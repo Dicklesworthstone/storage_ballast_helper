@@ -6112,6 +6112,7 @@ mod tests {
             state.rates.insert(
                 mount.into(),
                 MountRateState {
+                    observation: None,
                     bytes_per_sec: estimate.bytes_per_second,
                     forecast_rate_bytes_per_sec: estimate.forecast_rate_bytes_per_second,
                     accel: estimate.acceleration,

@@ -9272,6 +9272,7 @@ impl MonitoringDaemon {
                 .collect::<Vec<_>>()
         });
 
+        let observation_clock = (Instant::now(), chrono::Utc::now());
         let mut mounts_changed = false;
         // Update monitors for each active mount.
         for (mount_path, sample) in stats_by_mount {
@@ -9664,6 +9665,10 @@ impl MonitoringDaemon {
                 uncalibrated_predictive_action,
                 imminent_danger,
                 rate: MountRateState {
+                    observation: crate::daemon::self_monitor::MountRateObservation::from_sample(
+                        &sample,
+                        observation_clock,
+                    ),
                     bytes_per_sec: rate_estimate.bytes_per_second,
                     forecast_rate_bytes_per_sec: rate_estimate.forecast_rate_bytes_per_second,
                     accel: rate_estimate.acceleration,

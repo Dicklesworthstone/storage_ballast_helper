@@ -888,6 +888,7 @@ mod tests {
         rates.insert(
             "/data".to_string(),
             MountRateState {
+                observation: None,
                 bytes_per_sec: 2048.5,
                 forecast_rate_bytes_per_sec: None,
                 accel: 0.0,

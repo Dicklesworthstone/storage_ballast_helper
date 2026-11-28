@@ -17023,7 +17023,11 @@ fn run_check(cli: &Cli, args: &CheckArgs) -> Result<(), CliError> {
     let unprotected = daemon_state
         .as_ref()
         .ok()
-        .and_then(|state| unprotected_pressure_at(state, &capacity.mount_point, observed_at));
+        .and_then(|state| {
+            let incident = unprotected_pressure_at(state, &capacity.mount_point, observed_at)?;
+            check_mount_rate(state, &check_path, &capacity, observed_at).ok()?;
+            Some(incident)
+        });
     let unprotected_json = unprotected.as_ref().map_or(Value::Null, |u| {
         json!({
             "reason": UNPROTECTED_PRESSURE,
@@ -17250,12 +17254,16 @@ fn run_check(cli: &Cli, args: &CheckArgs) -> Result<(), CliError> {
         let window_secs = predict_minutes as f64 * 60.0;
         let min_confidence = config.pressure.prediction.min_confidence;
         let forecast = daemon_state.as_ref().map_err(ToString::to_string).and_then(|state| {
-            mount_forecast(state, &capacity.mount_point)
-                .ok_or_else(|| "daemon has no rate for this mount".to_string())
+            let (rate, age) = check_mount_rate(state, &check_path, &capacity, chrono::Utc::now())
+                .map_err(str::to_owned)?;
+            MountForecast::from_rate(rate)
+                .map(|forecast| (forecast.remaining_after(age), age))
+                .ok_or_else(|| "daemon rate is malformed".to_string())
         });
         match forecast {
-            Ok(forecast) => {
+            Ok((forecast, age)) => {
                 forecast_json = forecast.to_json(min_confidence);
+                forecast_json["sample_age_seconds"] = json!(age.as_secs_f64());
                 if let Some(failure) = forecast.check_window(
                     capacity.available_bytes,
                     capacity.total_bytes,
@@ -17717,6 +17725,29 @@ impl MountForecast {
         })
     }
 
+    /// A published time to a boundary starts at native collection. A build
+    /// launched later has only the remaining part of that runway.
+    fn remaining_after(mut self, age: Duration) -> Self {
+        let remaining = |seconds: f64| (seconds - age.as_secs_f64()).max(0.0);
+        let unknown = self.runway_unknown();
+        self.seconds_to_red = self.seconds_to_red.map(remaining);
+        self.seconds_to_full = self.seconds_to_full.map(remaining);
+        self.tte_lo = self.tte_lo.map(remaining);
+        if let Some(calibration) = self.forecast.as_mut().and_then(Value::as_object_mut) {
+            for key in ["tte_point_s", "tte_lo_s"] {
+                if let Some(value) = calibration.get_mut(key)
+                    && let Some(seconds) = value.as_f64()
+                {
+                    *value = json!(remaining(seconds));
+                }
+            }
+            if unknown {
+                calibration.insert("runway_unknown".to_string(), Value::Bool(true));
+            }
+        }
+        self
+    }
+
     /// The seconds-to-red a decision should use: the conformal lower bound
     /// when the daemon published one, else the point estimate.
     fn acting_seconds_to_red(&self) -> Option<f64> {
@@ -17775,9 +17806,15 @@ impl MountForecast {
     /// Keep the same reporting rule as the daemon, including older snapshots
     /// that predate the explicit unknown flag or retain a tiny positive bound.
     fn runway_unknown(&self) -> bool {
-        self.point_seconds_to_red()
-            .zip(self.tte_lo)
-            .is_some_and(|(point, lower)| runway_is_unknown(point, lower))
+        self.forecast
+            .as_ref()
+            .and_then(|forecast| forecast.get("runway_unknown"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || self
+                .point_seconds_to_red()
+                .zip(self.tte_lo)
+                .is_some_and(|(point, lower)| runway_is_unknown(point, lower))
     }
 
     fn red_horizon_description(&self) -> String {
@@ -17828,9 +17865,26 @@ impl MountForecast {
     }
 }
 
-/// Read a mount's forecast from the same publication used by the reclaim gate.
-fn mount_forecast(state: &Value, mount: &Path) -> Option<MountForecast> {
-    MountForecast::from_rate(state.get("rates")?.get(mount.to_str()?)?)
+/// Check both gates against the target at use time. Older rows remain useful
+/// for status, but lack a native observation to authorize a preflight verdict.
+fn check_mount_rate<'a>(
+    state: &'a Value,
+    target: &Path,
+    capacity: &Capacity,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<(&'a Value, Duration), &'static str> {
+    let rate = capacity
+        .mount_point
+        .to_str()
+        .and_then(|mount| state.get("rates")?.get(mount))
+        .ok_or("daemon has no rate for this mount")?;
+    let binding: storage_ballast_helper::daemon::self_monitor::MountRateObservation =
+        serde_json::from_value(rate.get("observation").ok_or("daemon rate lacks mount evidence")?.clone())
+            .map_err(|_| "daemon rate has invalid mount evidence")?;
+    let age = binding
+        .age_for_target(target, capacity, now)
+        .ok_or("filesystem observation expired or target mount changed")?;
+    Ok((rate, age))
 }
 
 /// One human status line for a mount's forecast.
@@ -24631,12 +24685,15 @@ mod tests {
     fn unprotected_pressure_gate_reads_fresh_state_only() {
         let dir = tempfile::tempdir().unwrap();
         let state_path = dir.path().join("state.json");
+        let _lock =
+            storage_ballast_helper::daemon::self_monitor::DaemonLock::acquire(&state_path).unwrap();
         let write = |controllers: &str| {
             std::fs::write(
                 &state_path,
                 serde_json::to_vec(&json!({
                     "schema_version": 2,
                     "last_updated": chrono::Utc::now().to_rfc3339(),
+                    "pid": std::process::id(),
                     "mount_controllers": serde_json::from_str::<Value>(controllers).unwrap(),
                 }))
                 .unwrap(),
@@ -24736,8 +24793,10 @@ mod tests {
             read_live_daemon_state(&path, chrono::Utc::now(), None),
             Err(DaemonStateUnavailable::Missing)
         );
+        let _lock = storage_ballast_helper::daemon::self_monitor::DaemonLock::acquire(&path).unwrap();
         let now = chrono::Utc::now();
         std::fs::write(&path, json!({
+            "pid": std::process::id(),
             "schema_version": 2,
             "last_updated": now.to_rfc3339(),
             "rates": {"/data": {"bytes_per_sec": 2048.5, "accel": 1.5, "confidence": 0.8,
@@ -24745,7 +24804,7 @@ mod tests {
         }).to_string()).unwrap();
         let fresh = read_live_daemon_state(&path, chrono::Utc::now(), None).unwrap();
         assert_eq!(
-            mount_forecast(&fresh, Path::new("/data")),
+            MountForecast::from_rate(&fresh["rates"]["/data"]),
             Some(MountForecast {
                 bytes_per_sec: 2048.5,
                 forecast_rate_bytes_per_sec: None,
@@ -24757,12 +24816,40 @@ mod tests {
                 forecast: None,
             })
         );
-        assert_eq!(mount_forecast(&fresh, Path::new("/srv")), None);
+        assert_eq!(MountForecast::from_rate(&fresh["rates"]["/srv"]), None);
         let old = SystemTime::from(now) - Duration::from_secs(DAEMON_STATE_STALE_THRESHOLD_SECS);
         filetime::set_file_mtime(&path, filetime::FileTime::from_system_time(old)).unwrap();
         assert_eq!(
             read_live_daemon_state(&path, now, None),
             Err(DaemonStateUnavailable::Stale { age_secs: DAEMON_STATE_STALE_THRESHOLD_SECS })
+        );
+    }
+
+    #[test]
+    fn check_predict_counts_the_runway_remaining_when_the_build_starts() {
+        let raw = json!({
+            "bytes_per_sec": 5.0,
+            "seconds_to_red": 75.0,
+            "seconds_to_full": 135.0,
+            "forecast": {"tte_point_s": 85.0, "tte_lo_s": 75.0}
+        });
+        let forecast = MountForecast::from_rate(&raw).unwrap();
+        assert_eq!(forecast.check_window(1000, 2000, 10.0, false, 60.0), None);
+        let later = forecast.remaining_after(Duration::from_secs(30));
+        assert_eq!(
+            later.check_window(1000, 2000, 10.0, false, 60.0),
+            Some(CheckRunwayFailure::Red(45.0))
+        );
+        let report = later.to_json(0.7);
+        assert_eq!(report["seconds_to_red"], 45.0);
+        assert_eq!(report["seconds_to_red_point"], 55.0);
+        assert_eq!(report["seconds_to_full"], 105.0);
+        let legacy_state = json!({"rates": {"/data": raw}});
+        let mut capacity = detect_platform().unwrap().capacity(Path::new(".")).unwrap();
+        capacity.mount_point = PathBuf::from("/data");
+        assert_eq!(
+            check_mount_rate(&legacy_state, Path::new("/data"), &capacity, chrono::Utc::now()),
+            Err("daemon rate lacks mount evidence")
         );
     }
 

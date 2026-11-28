@@ -910,10 +910,66 @@ pub fn nearest_existing_ancestor(path: &Path) -> Option<PathBuf> {
     None
 }
 
+/// Native evidence for the filesystem and time a rate was measured on.
+/// Rewriting state.json does not renew the underlying observation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MountRateObservation {
+    device_id: u64,
+    mount_inode: u64,
+    total_bytes: u64,
+    observed_at_unix_ms: i64,
+}
+
+impl MountRateObservation {
+    pub(crate) fn from_sample(
+        sample: &crate::monitor::fs_stats::FsStatsSample,
+        clock: (Instant, chrono::DateTime<chrono::Utc>),
+    ) -> Option<Self> {
+        let (device_id, mount_inode) = sample.mount_directory_identity()?;
+        let age = chrono::Duration::from_std(clock.0.checked_duration_since(sample.collected_at)?).ok()?;
+        Some(Self {
+            device_id,
+            mount_inode,
+            total_bytes: sample.stats.total_bytes,
+            observed_at_unix_ms: clock.1.checked_sub_signed(age)?.timestamp_millis(),
+        })
+    }
+
+    /// Return the sample age only if the requested path and the recorded
+    /// mount still identify the same volume with the same capacity.
+    pub fn age_for_target(
+        &self,
+        target: &Path,
+        capacity: &crate::platform::types::Capacity,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Option<Duration> {
+        use crate::scanner::walker::identity_for_path;
+
+        let observed_at = chrono::DateTime::from_timestamp_millis(self.observed_at_unix_ms)?;
+        let age = now.signed_duration_since(observed_at).to_std().ok()?;
+        if age >= Duration::from_secs(DAEMON_STATE_STALE_THRESHOLD_SECS)
+            || self.total_bytes != capacity.total_bytes
+        {
+            return None;
+        }
+        // A service with ProtectSystem and ReadWritePaths sees its own mount
+        // IDs and read-only flags. Physical directory identity and capacity
+        // remain comparable to a foreground caller in the host namespace.
+        let mount = identity_for_path(&capacity.mount_point, true).ok()?;
+        (self.device_id == mount.device_id
+            && self.mount_inode == mount.inode
+            && self.device_id == identity_for_path(target, true).ok()?.device_id)
+            .then_some(age)
+    }
+}
+
 /// EWMA rate estimate for one mount.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MountRateState {
+    /// Required by build preflight. Older publications remain readable for status.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observation: Option<MountRateObservation>,
     /// Net fill rate; negative means the mount is recovering.
     pub bytes_per_sec: f64,
     /// Projection rate corroborated by measured net consumption. At an
@@ -1916,6 +1972,44 @@ fn empty_self_stats() -> SelfStats {
 mod state_schema_tests {
     use super::{DaemonState, MountRateState, STATE_SCHEMA_VERSION, ThreadState, ThreadsState};
 
+    #[cfg(unix)]
+    #[test]
+    fn preflight_observation_expires_and_cannot_follow_a_replaced_mount_path() {
+        use crate::monitor::fs_stats::ObservedDirectory;
+        use crate::platform::pal::detect_platform;
+        use std::time::Duration;
+
+        let fixture = tempfile::tempdir().unwrap();
+        let mount = fixture.path().join("mount");
+        std::fs::create_dir(&mount).unwrap();
+        let directory = ObservedDirectory::collect(&mount).unwrap();
+        let platform = detect_platform().unwrap();
+        let mut capacity = platform.capacity(&mount).unwrap().with_volume_available_limit();
+        capacity.mount_point.clone_from(&mount);
+        let time = chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let observation = super::MountRateObservation {
+            device_id: directory.identity.device_id,
+            mount_inode: directory.identity.inode,
+            total_bytes: capacity.total_bytes,
+            observed_at_unix_ms: time.timestamp_millis(),
+        };
+        let now = time + chrono::Duration::seconds(30);
+        assert_eq!(observation.age_for_target(&mount, &capacity, now), Some(Duration::from_secs(30)));
+        assert!(observation.age_for_target(&mount, &capacity, time - chrono::Duration::seconds(1)).is_none());
+        assert!(observation.age_for_target(&mount, &capacity, time + chrono::Duration::seconds(90)).is_none());
+        let mut resized = capacity.clone();
+        resized.is_readonly = !resized.is_readonly;
+        assert_eq!(observation.age_for_target(&mount, &resized, now), Some(Duration::from_secs(30)));
+        resized.total_bytes = resized.total_bytes.saturating_add(1);
+        assert!(observation.age_for_target(&mount, &resized, now).is_none());
+
+        // Keep the old directory alive. Its replacement on the same device
+        // has the same geometry and spelling but a distinct directory identity.
+        std::fs::rename(&mount, fixture.path().join("old")).unwrap();
+        std::fs::create_dir(&mount).unwrap();
+        assert!(observation.age_for_target(&mount, &capacity, now).is_none());
+    }
+
     /// C-STATE: a v1 file (no v2 sections) still parses, with every v2 field
     /// at its default, and a v2 record round-trips unchanged.
     #[test]
@@ -1951,6 +2045,7 @@ mod state_schema_tests {
         v2.rates.insert(
             "/".to_string(),
             MountRateState {
+                observation: None,
                 bytes_per_sec: 1_048_576.0,
                 forecast_rate_bytes_per_sec: Some(524_288.0),
                 accel: -12.5,
