@@ -10030,12 +10030,12 @@ impl MonitoringDaemon {
                 .any(|tick| &tick.response.causing_mount == mount)
         });
         let mut pending_scans = Vec::new();
-        let mut ballast_release_attempted = HashSet::new();
+        let mut release_attempted_mounts = HashSet::new();
         // All views of one physical reserve honor its recovery hold, even if
         // an alias is sampled before the failing mount (or it is not sampled
         // this tick). Ordinary and predictive releases cannot bypass the
         // recovery retry clock through another name for the same pool.
-        let recovery_pools: HashSet<_> = self
+        let mut recovery_pools: HashSet<_> = self
             .mount_controllers
             .iter()
             .filter(|(_, controller)| controller.state() == MountState::Recovery)
@@ -10243,7 +10243,7 @@ impl MonitoringDaemon {
                 // Recovery owns this reserve attempt, including its retry
                 // cadence and policy holds. A Green forecast below must not
                 // bypass them or spend the same reserve a second time.
-                ballast_release_attempted.insert(self.pool_mount(&mount));
+                recovery_pools.insert(refill_mount.clone());
             }
 
             // The replenish cooldown watches every tick, whatever the mount
@@ -10340,7 +10340,7 @@ impl MonitoringDaemon {
                         && release_here
                         && !recovery_pools.contains(&refill_mount)
                     {
-                        ballast_release_attempted.insert(refill_mount.clone());
+                        release_attempted_mounts.insert(mount.clone());
                         files_released = self.release_ballast_for_tick(tick).unwrap_or(0);
                         self.last_tick_cleanup_ran |= files_released > 0;
                     }
@@ -10445,8 +10445,13 @@ impl MonitoringDaemon {
             if predictive_ballast_intent(tick, &self.config.pressure.prediction).is_none() {
                 continue;
             }
-            let pool = self.pool_mount(&tick.filesystem_response.causing_mount);
-            if !ballast_release_attempted.contains(&pool) && !recovery_pools.contains(&pool) {
+            let mount = &tick.filesystem_response.causing_mount;
+            // Each alias may contribute a stronger forecast than the physical
+            // release already requested by another alias. The releaser merges
+            // them into one pool worker after every view has contributed.
+            if !release_attempted_mounts.contains(mount)
+                && !recovery_pools.contains(&self.pool_mount(mount))
+            {
                 let _ = self.release_ballast_for_tick(tick);
             }
         }
@@ -20293,6 +20298,62 @@ mod tests {
         assert_eq!(daemon.pool_mount(&alias), mount.as_path());
         assert_eq!(daemon.pool_mount(&observed_alias), mount.as_path());
         (fixture, mount, alias, observed_alias)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_reserve_admits_a_stronger_alias_forecast_in_either_order() {
+        for (forecast, alias_first, expected) in
+            [(false, false, 1), (true, false, 2), (true, true, 2)]
+        {
+            let (mut fixture, mount, _, alias) = recovery_reserve_alias_fixture();
+            let daemon = &mut fixture.daemon;
+            *daemon.policy_engine.lock() = PolicyEngine::new(PolicyConfig {
+                initial_mode: ActiveMode::Enforce,
+                ..PolicyConfig::default()
+            });
+            let provisioned = daemon
+                .ballast_coordinator
+                .provision_all(daemon.platform.as_ref())
+                .unwrap();
+            assert_eq!(provisioned.total_files_created(), 2);
+            wait_for_ballast_observation(daemon, &mount, 2);
+            let sample = daemon.fs_collector.collect_admission_sample(&alias).unwrap();
+            daemon
+                .evaluate_pressure_samples(HashMap::from([(alias.clone(), sample)]), Instant::now())
+                .unwrap();
+            daemon.behavior_state = PressureBehaviorState::new(
+                behavior_table_from_config(&daemon.config),
+                MemoryPressureLevel::Normal,
+                PressureLevel::Orange,
+            );
+
+            let mut physical = quarantine_tick(PressureLevel::Orange, &mount);
+            physical.response.urgency = 0.4;
+            physical.filesystem_response = physical.response.clone();
+            let mut predicted = quarantine_tick(PressureLevel::Green, &alias);
+            predicted.response.urgency = 0.0;
+            predicted.filesystem_response = predicted.response.clone();
+            if forecast {
+                predicted.imminent_danger = true;
+                predicted.prediction_confident = true;
+                predicted.predictive_action = PredictiveAction::ImminentDanger {
+                    mount: alias,
+                    minutes_remaining: 1.0,
+                    critical: true,
+                };
+            }
+            let worst = physical.response.clone();
+            daemon.mount_responses = if alias_first {
+                vec![predicted, physical]
+            } else {
+                vec![physical, predicted]
+            };
+            let (scan_tx, scan_rx) = bounded(4);
+            let (del_tx, _del_rx) = bounded(4);
+            daemon.handle_pressure(&worst, &scan_tx, &scan_rx, &del_tx);
+            assert_eq!(finish_ballast_releases(daemon), expected);
+        }
     }
 
     #[cfg(unix)]
