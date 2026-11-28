@@ -45,6 +45,32 @@ const NETWORK_FILESYSTEMS: &[&str] = &["nfs", "nfs4", "cifs", "smbfs", "fuse.ssh
 
 // ──────────────────── types ────────────────────
 
+/// Filesystem discovery hints shared by the daemon and offline pool actions.
+pub fn ballast_discovery_paths(
+    config: &crate::core::config::Config,
+    special_locations: &crate::monitor::special_locations::SpecialLocationRegistry,
+) -> Vec<PathBuf> {
+    let mut paths = Vec::with_capacity(config.scanner.root_paths.len() + 4);
+    let mut add = |path: &Path| {
+        if !paths.iter().any(|existing| existing == path) {
+            paths.push(path.to_owned());
+        }
+    };
+    for root in &config.scanner.root_paths {
+        add(root);
+    }
+    for location in special_locations.all() {
+        add(&location.path);
+    }
+    if let Some(parent) = config.paths.state_file.parent() {
+        add(parent);
+    }
+    if let Some(parent) = config.paths.ballast_dir.parent() {
+        add(parent);
+    }
+    paths
+}
+
 /// Provisioning strategy based on filesystem type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProvisionStrategy {
@@ -1176,17 +1202,50 @@ impl BallastPoolCoordinator {
         manager_platform: &Arc<dyn Platform>,
         configured_ballast_dir: Option<&Path>,
     ) -> Result<Self> {
-        let PoolPlan {
-            planned,
-            skipped: mut skipped_pools,
-            aliases,
-        } = Self::plan_pools(
+        let plan = Self::plan_pools(
             config,
             watched_paths,
             platform,
             configured_ballast_dir,
             None,
         )?;
+        Ok(Self::from_plan(plan, manager_platform))
+    }
+
+    /// Open only the pool the operator saw, if live discovery still selects
+    /// that directory for the requested mount. Planning has no side effects.
+    #[cfg(feature = "tui")]
+    pub(crate) fn discover_confirmed_pool(
+        config: &BallastConfig,
+        watched_paths: &[PathBuf],
+        platform: &Arc<dyn Platform>,
+        configured_ballast_dir: &Path,
+        mount: &Path,
+        displayed_dir: &Path,
+    ) -> Result<Option<Self>> {
+        let plan = Self::plan_pools(
+            config,
+            watched_paths,
+            platform.as_ref(),
+            Some(configured_ballast_dir),
+            Some(mount),
+        )?;
+        if !plan
+            .planned
+            .iter()
+            .any(|pool| pool.ballast_dir == displayed_dir)
+        {
+            return Ok(None);
+        }
+        Ok(Some(Self::from_plan(plan, platform)))
+    }
+
+    fn from_plan(plan: PoolPlan, manager_platform: &Arc<dyn Platform>) -> Self {
+        let PoolPlan {
+            planned,
+            skipped: mut skipped_pools,
+            aliases,
+        } = plan;
         let mut pools = HashMap::new();
         for plan in planned {
             let refill_device = provision::mount_device(&plan.mount_point);
@@ -1235,13 +1294,13 @@ impl BallastPoolCoordinator {
             );
         }
 
-        Ok(Self {
+        Self {
             pools,
             skipped_pools,
             aliases,
             worker_origin: Arc::new(()),
             pool_revisions: HashMap::new(),
-        })
+        }
     }
 
     /// The mount whose pool serves `mount_path` (itself unless it is an

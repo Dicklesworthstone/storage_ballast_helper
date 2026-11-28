@@ -5533,31 +5533,7 @@ fn current_scan_cpu_secs() -> Option<f64> {
     current_scan_cpu_micros().map(|micros| micros as f64 / 1_000_000.0)
 }
 
-/// Paths whose mounts get a ballast pool.
-///
-/// Scan roots, special locations, the state dir and the configured ballast
-/// dir's parent. Shared by the daemon and the CLI so `sbh ballast status`
-/// enumerates exactly the daemon's pools.
-#[must_use]
-pub fn ballast_discovery_paths(
-    config: &Config,
-    special_locations: &SpecialLocationRegistry,
-) -> Vec<PathBuf> {
-    let mut paths = Vec::with_capacity(config.scanner.root_paths.len() + 4);
-    for root in &config.scanner.root_paths {
-        push_unique_path(&mut paths, root.clone());
-    }
-    for location in special_locations.all() {
-        push_unique_path(&mut paths, location.path.clone());
-    }
-    if let Some(parent) = config.paths.state_file.parent() {
-        push_unique_path(&mut paths, parent.to_path_buf());
-    }
-    if let Some(parent) = config.paths.ballast_dir.parent() {
-        push_unique_path(&mut paths, parent.to_path_buf());
-    }
-    paths
-}
+pub use crate::ballast::coordinator::ballast_discovery_paths;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ScanEnqueueStatus {

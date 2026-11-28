@@ -9,6 +9,7 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use ftui::{Buffer, BufferDiff, Event, Frame, GraphemePool, KeyEventKind};
@@ -30,13 +31,14 @@ use super::telemetry::{
 use super::terminal_guard::{TerminalGuard, Wait};
 use super::theme::AccessibilityProfile;
 use super::{input, render, update};
-use crate::ballast::manager::BallastManager;
+use crate::ballast::coordinator::{BallastPoolCoordinator, ballast_discovery_paths};
 #[cfg(feature = "legacy-crossterm-dashboard")]
 use crate::cli::dashboard::{self, DashboardConfig as LegacyDashboardConfig};
-use crate::core::config::BallastConfig;
+use crate::core::config::Config;
 use crate::core::hex_lower;
 use crate::daemon::control;
 use crate::daemon::self_monitor::{DaemonLockProbe, DaemonState, probe_daemon_lock};
+use crate::platform::pal::Platform;
 
 /// Which runtime path to execute.
 ///
@@ -70,12 +72,11 @@ pub struct DashboardRuntimeConfig {
     pub replay: Option<super::replay::ReplayConfig>,
 }
 
-/// The `[ballast]` settings and provisioning floor the cockpit needs to
-/// change a pool itself, the way `sbh ballast release`/`replenish` do.
+/// Configuration source for rebuilding the serving pool plan at confirmation.
 #[derive(Debug, Clone)]
 pub struct BallastFallback {
-    pub config: BallastConfig,
-    pub provision_floor: crate::ballast::manager::ProvisionFloor,
+    /// An explicit `--config`, or normal configuration discovery when absent.
+    pub config_path: Option<PathBuf>,
 }
 
 impl DashboardRuntimeConfig {
@@ -836,22 +837,121 @@ fn ballast_route(state_file: &Path) -> Result<BallastRoute, String> {
     }
 }
 
-/// The pool manager for the direct route, or the refusal when the cockpit
-/// was not given the pool settings.
+/// Rebuild the selected pool from live mount discovery and the current config.
+/// A directory from the last daemon snapshot is only a confirmation witness.
 fn direct_pool(
+    state_file: &Path,
     fallback: Option<&BallastFallback>,
+    mount: &str,
     ballast_dir: &str,
-) -> Result<BallastManager, String> {
+    platform: &Arc<dyn Platform>,
+) -> Result<BallastPoolCoordinator, String> {
     let fallback = fallback.ok_or_else(|| {
         "no running daemon and no pool settings; start sbh or use `sbh ballast release`".to_string()
     })?;
-    let mut manager = BallastManager::new(
-        crate::ballast::coordinator::resolve_configured_pool_alias(Path::new(ballast_dir)),
-        fallback.config.clone(),
+    let config = Config::load(fallback.config_path.as_deref())
+        .map_err(|err| format!("cannot read ballast configuration: {err}"))?;
+    if config.paths.state_file != state_file {
+        return Err("the configured daemon state file changed; reopen the dashboard".into());
+    }
+    let special = crate::monitor::special_locations::SpecialLocationRegistry::discover(
+        platform.as_ref(),
+        &[],
     )
-    .map_err(|err| format!("ballast pool {ballast_dir}: {err}"))?;
-    manager.set_provision_floor_rule(fallback.provision_floor);
-    Ok(manager)
+    .map_err(|err| format!("cannot discover ballast locations: {err}"))?;
+    let paths = ballast_discovery_paths(&config, &special);
+    let mut coordinator = BallastPoolCoordinator::discover_confirmed_pool(
+        &config.ballast,
+        &paths,
+        platform,
+        &config.paths.ballast_dir,
+        Path::new(mount),
+        Path::new(ballast_dir),
+    )
+    .map_err(|err| format!("ballast discovery on {mount} failed: {err}"))?
+    .ok_or_else(|| {
+        format!("no current ballast pool on {mount} matches the displayed directory {ballast_dir}")
+    })?;
+    coordinator.set_provision_floor_rule(config.ballast_provision_floor());
+    Ok(coordinator)
+}
+
+/// Mutations a stopped daemon normally performs for the selected reserve.
+enum DirectBallastAction {
+    Release(usize),
+    Replenish,
+}
+
+impl DirectBallastAction {
+    fn run(
+        self,
+        state_file: &Path,
+        fallback: Option<&BallastFallback>,
+        mount: &str,
+        ballast_dir: &str,
+    ) -> Result<String, String> {
+        let platform = crate::platform::pal::detect_platform().map_err(|err| err.to_string())?;
+        self.run_with_platform(state_file, fallback, mount, ballast_dir, &platform)
+    }
+
+    fn run_with_platform(
+        self,
+        state_file: &Path,
+        fallback: Option<&BallastFallback>,
+        mount: &str,
+        ballast_dir: &str,
+        platform: &Arc<dyn Platform>,
+    ) -> Result<String, String> {
+        let mut coordinator = direct_pool(state_file, fallback, mount, ballast_dir, platform)?;
+        let still_offline = || matches!(ballast_route(state_file), Ok(BallastRoute::Direct));
+        match self {
+            Self::Release(count) => {
+                let mut task = coordinator
+                    .prepare_release(Path::new(mount))
+                    .ok_or_else(|| format!("ballast release on {mount}: pool unavailable"))?;
+                let report = task.run_manual(count, &still_offline);
+                if !report.errors.is_empty() {
+                    return Err(format!(
+                        "ballast release on {mount}: released {} file(s), {} freed; {}",
+                        report.files_released,
+                        super::widgets::human_bytes(report.bytes_freed),
+                        report.errors.join("; ")
+                    ));
+                }
+                if report.files_released == 0 {
+                    return Err(format!("ballast release on {mount}: no file available"));
+                }
+                Ok(format!(
+                    "released {} ballast file(s) on {mount} directly (no daemon), {} freed",
+                    report.files_released,
+                    super::widgets::human_bytes(report.bytes_freed)
+                ))
+            }
+            Self::Replenish => {
+                let mut task = coordinator
+                    .prepare_initial_provision(Path::new(mount))
+                    .ok_or_else(|| format!("ballast replenish on {mount}: pool unavailable"))?;
+                let report = task
+                    .run(&still_offline)
+                    .map_err(|err| format!("ballast replenish on {mount} failed: {err}"))?;
+                if !report.errors.is_empty() {
+                    return Err(format!(
+                        "ballast replenish on {mount}: recreated {} file(s), {}; {}",
+                        report.files_created,
+                        super::widgets::human_bytes(report.total_bytes),
+                        report.errors.join("; ")
+                    ));
+                }
+                summarise_replenish(
+                    mount,
+                    report.files_created,
+                    report.skipped_for_floor,
+                    report.total_bytes,
+                    " directly (no daemon)",
+                )
+            }
+        }
+    }
 }
 
 /// Release `count` ballast files on `mount`, through the daemon beside
@@ -867,21 +967,7 @@ fn release_ballast(
     match ballast_route(state_file)? {
         BallastRoute::Daemon(endpoint) => release_ballast_at(&endpoint, mount, count),
         BallastRoute::Direct => {
-            let mut manager = direct_pool(fallback, ballast_dir)?;
-            if manager.available_count() == 0 {
-                return Err(format!("ballast release on {mount}: no file available"));
-            }
-            let report = manager
-                .release(count)
-                .map_err(|err| format!("ballast release on {mount} failed: {err}"))?;
-            if report.files_released == 0 {
-                return Err(format!("ballast release on {mount}: nothing released"));
-            }
-            Ok(format!(
-                "released {} ballast file(s) on {mount} directly (no daemon), {} freed",
-                report.files_released,
-                super::widgets::human_bytes(report.bytes_freed)
-            ))
+            DirectBallastAction::Release(count).run(state_file, fallback, mount, ballast_dir)
         }
     }
 }
@@ -897,17 +983,7 @@ fn replenish_ballast(
     match ballast_route(state_file)? {
         BallastRoute::Daemon(endpoint) => replenish_ballast_at(&endpoint, mount),
         BallastRoute::Direct => {
-            let mut manager = direct_pool(fallback, ballast_dir)?;
-            let report = manager
-                .replenish(None)
-                .map_err(|err| format!("ballast replenish on {mount} failed: {err}"))?;
-            summarise_replenish(
-                mount,
-                report.files_created,
-                report.skipped_for_floor,
-                report.total_bytes,
-                " directly (no daemon)",
-            )
+            DirectBallastAction::Replenish.run(state_file, fallback, mount, ballast_dir)
         }
     }
 }
@@ -920,20 +996,68 @@ fn replenish_ballast_at(
     let args = serde_json::json!({ "replenish": true, "mount": mount });
     let response = control::request(&endpoint.socket, &endpoint.token, "ballast", &args)
         .map_err(|err| format!("ballast replenish failed: {err}"))?;
-    if !response.ok {
-        let detail = response
-            .error
-            .map_or_else(|| "daemon refused".to_string(), |err| err.message);
-        return Err(format!("ballast replenish refused: {detail}"));
+    let (pool, failure) = control_ballast_receipt(&response, mount, "replenish")?;
+    let created = pool["created"]
+        .as_u64()
+        .ok_or_else(|| format!("ballast replenish on {mount}: daemon did not report a file count"))?;
+    let bytes = pool["bytes"].as_u64().unwrap_or(0);
+    if let Some(failure) = failure {
+        return Err(format!(
+            "ballast replenish on {mount}: recreated {created} ballast file(s), {}; {failure}",
+            super::widgets::human_bytes(bytes)
+        ));
     }
-    let pools = response.result["pools"]
+    if created == 0
+        && let Some(note) = pool["note"].as_str()
+    {
+        return Err(format!("ballast replenish on {mount}: {note}"));
+    }
+    let skipped_for_floor = pool["skipped_for_floor"].as_u64().unwrap_or(0);
+    summarise_replenish(
+        mount,
+        usize::try_from(created).unwrap_or(usize::MAX),
+        usize::try_from(skipped_for_floor).unwrap_or(usize::MAX),
+        bytes,
+        "",
+    )
+}
+
+/// A scoped command has one receipt for its requested mount, including when
+/// the daemon cancelled the remaining work after changing some files.
+fn control_ballast_receipt<'a>(
+    response: &'a control::ControlResponse,
+    mount: &str,
+    action: &str,
+) -> Result<(&'a serde_json::Value, Option<String>), String> {
+    let daemon_error = (!response.ok).then(|| {
+        response
+            .error
+            .as_ref()
+            .map_or("daemon refused", |err| err.message.as_str())
+    });
+    let mut matching = response.result["pools"]
         .as_array()
-        .cloned()
-        .unwrap_or_default();
-    let sum = |key: &str| -> u64 { pools.iter().filter_map(|pool| pool[key].as_u64()).sum() };
-    let created = usize::try_from(sum("created")).unwrap_or(usize::MAX);
-    let skipped_for_floor = usize::try_from(sum("skipped_for_floor")).unwrap_or(usize::MAX);
-    summarise_replenish(mount, created, skipped_for_floor, sum("bytes"), "")
+        .into_iter()
+        .flatten()
+        .filter(|pool| pool["mount"].as_str() == Some(mount));
+    let (Some(pool), None) = (matching.next(), matching.next()) else {
+        return Err(format!(
+            "ballast {action} on {mount}: {}",
+            daemon_error.unwrap_or("daemon did not return one receipt for the selected mount")
+        ));
+    };
+    let mut errors: Vec<&str> = pool["errors"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    if let Some(error) = daemon_error
+        && !errors.contains(&error)
+    {
+        errors.push(error);
+    }
+    Ok((pool, (!errors.is_empty()).then(|| errors.join("; "))))
 }
 
 /// The replenish notification: created files are a success, a floor-limited
@@ -975,29 +1099,21 @@ fn release_ballast_at(
     let args = serde_json::json!({ "release": count, "mount": mount });
     let response = control::request(&endpoint.socket, &endpoint.token, "ballast", &args)
         .map_err(|err| format!("ballast release failed: {err}"))?;
-    if !response.ok {
-        let detail = response
-            .error
-            .map_or_else(|| "daemon refused".to_string(), |err| err.message);
-        return Err(format!("ballast release refused: {detail}"));
+    let (pool, failure) = control_ballast_receipt(&response, mount, "release")?;
+    let released = pool["released"]
+        .as_u64()
+        .ok_or_else(|| format!("ballast release on {mount}: daemon did not report a file count"))?;
+    let bytes_freed = pool["bytes_freed"].as_u64().unwrap_or(0);
+    if let Some(failure) = failure {
+        return Err(format!(
+            "ballast release on {mount}: released {released} ballast file(s), {} freed; {failure}",
+            super::widgets::human_bytes(bytes_freed)
+        ));
     }
-    let pools = response.result["pools"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    let released: u64 = pools
-        .iter()
-        .filter_map(|pool| pool["released"].as_u64())
-        .sum();
-    let bytes_freed: u64 = pools
-        .iter()
-        .filter_map(|pool| pool["bytes_freed"].as_u64())
-        .sum();
     if released == 0 {
-        let note = pools
-            .iter()
-            .find_map(|pool| pool["note"].as_str().map(str::to_string))
-            .unwrap_or_else(|| "no ballast file was available".to_string());
+        let note = pool["note"]
+            .as_str()
+            .unwrap_or("no ballast file was available");
         return Err(format!(
             "ballast release on {mount}: nothing released ({note})"
         ));
@@ -1249,48 +1365,144 @@ mod tests {
     }
 
     #[test]
-    fn without_a_daemon_the_cockpit_changes_the_pool_directly() {
+    fn without_a_daemon_the_cockpit_confirms_the_pool_before_changing_it() {
+        use crate::ballast::manager::BallastManager;
+        use crate::core::config::BallastVolumeOverride;
+        use crate::platform::pal::{FsStats, MemoryInfo, MockPlatform, MountPoint, PlatformPaths};
+        use std::collections::HashMap;
+
         let temp = TempDir::new().unwrap();
-        let state = temp.path().join("state.json");
-        let dir = temp.path().join("ballast");
-        let config = BallastConfig {
-            file_count: 2,
-            file_size_bytes: 4096,
-            ..BallastConfig::default()
+        let mount = temp.path();
+        let dir = mount.join("ballast");
+        let state = mount.join("state.json");
+        let config_path = mount.join("config.toml");
+        let stats = FsStats {
+            total_bytes: 100 << 30,
+            free_bytes: 50 << 30,
+            available_bytes: 50 << 30,
+            fs_type: "ext4".into(),
+            mount_point: mount.to_owned(),
+            is_readonly: false,
         };
-        let mut manager = BallastManager::new_unfloored(dir.clone(), config.clone()).unwrap();
-        manager.provision(None).unwrap();
-        assert_eq!(manager.available_count(), 2);
-        drop(manager);
+        let platform: Arc<dyn Platform> = Arc::new(MockPlatform::new(
+            vec![MountPoint {
+                path: mount.to_owned(),
+                device: "/dev/cockpit-test".into(),
+                fs_type: "ext4".into(),
+                is_ram_backed: false,
+            }],
+            HashMap::from([(mount.to_owned(), stats)]),
+            MemoryInfo {
+                total_bytes: 1 << 30,
+                available_bytes: 1 << 29,
+                swap_total_bytes: 0,
+                swap_free_bytes: 0,
+            },
+            PlatformPaths::default(),
+        ));
+        let mount_text = mount.to_str().unwrap();
+        let dir_text = dir.to_str().unwrap();
+        let mut config = Config::default();
+        config.scanner.root_paths = vec![mount.to_owned()];
+        config.paths.state_file = state.clone();
+        config.paths.ballast_dir = dir.clone();
+        config.ballast.file_count = 1;
+        config.ballast.file_size_bytes = 1024 * 1024;
+        config.ballast.overrides.insert(
+            mount_text.to_owned(),
+            BallastVolumeOverride {
+                file_count: Some(2),
+                ..Default::default()
+            },
+        );
+        std::fs::write(&config_path, toml::to_string(&config).unwrap()).unwrap();
         let fallback = BallastFallback {
-            config,
-            provision_floor: crate::ballast::manager::ProvisionFloor::Fixed(0.0),
+            config_path: Some(config_path.clone()),
         };
-        let dir_text = dir.display().to_string();
+        let run = |action: DirectBallastAction, selected_mount: &str, displayed_dir: &str| {
+            action.run_with_platform(
+                &state,
+                Some(&fallback),
+                selected_mount,
+                displayed_dir,
+                &platform,
+            )
+        };
 
-        let ok = release_ballast(&state, Some(&fallback), "/data", &dir_text, 1).unwrap();
-        assert!(
-            ok.contains("released 1 ballast file(s) on /data directly"),
-            "{ok}"
+        let mut effective = config.ballast.clone();
+        effective.file_count = 2;
+        // The stale directory holds genuine reserve. Neither action may use it,
+        // or initialize the new configured directory on the refused request.
+        let stale = mount.join("previous");
+        let mut old_pool = BallastManager::new_unfloored(stale.clone(), effective.clone()).unwrap();
+        assert_eq!(old_pool.provision(None).unwrap().files_created, 2);
+        drop(old_pool);
+        for action in [
+            DirectBallastAction::Release(1),
+            DirectBallastAction::Replenish,
+        ] {
+            assert!(
+                run(action, mount_text, stale.to_str().unwrap())
+                    .unwrap_err()
+                    .contains("no current ballast pool")
+            );
+        }
+        assert_eq!(
+            BallastManager::new(stale, effective.clone())
+                .unwrap()
+                .available_count(),
+            2
         );
-        let left = BallastManager::new(dir.clone(), fallback.config.clone()).unwrap();
-        assert_eq!(left.available_count(), 1, "one file is gone from disk");
+        assert!(!dir.exists());
+        assert!(run(DirectBallastAction::Replenish, "/absent-mount", dir_text).is_err());
+        assert!(!dir.exists());
 
-        let ok = replenish_ballast(&state, Some(&fallback), "/data", &dir_text).unwrap();
+        // Real slot creation and release use this mount's two-file override.
+        let refill = run(DirectBallastAction::Replenish, mount_text, dir_text).unwrap();
+        assert!(refill.contains("recreated 2 ballast file(s)"), "{refill}");
+        let released = run(DirectBallastAction::Release(1), mount_text, dir_text).unwrap();
         assert!(
-            ok.contains("recreated 1 ballast file(s) on /data directly"),
-            "{ok}"
+            released.contains("released 1 ballast file(s)"),
+            "{released}"
         );
-        let full = BallastManager::new(dir, fallback.config.clone()).unwrap();
-        assert_eq!(full.available_count(), 2);
+        assert_eq!(
+            BallastManager::new(dir.clone(), effective.clone())
+                .unwrap()
+                .available_count(),
+            1
+        );
+        let refill = run(DirectBallastAction::Replenish, mount_text, dir_text).unwrap();
+        assert!(refill.contains("recreated 1 ballast file(s)"), "{refill}");
+        assert!(
+            run(DirectBallastAction::Replenish, mount_text, dir_text)
+                .unwrap_err()
+                .contains("already full")
+        );
+        run(DirectBallastAction::Release(2), mount_text, dir_text).unwrap();
+        assert!(
+            run(DirectBallastAction::Release(1), mount_text, dir_text)
+                .unwrap_err()
+                .contains("no file available")
+        );
 
-        let err = replenish_ballast(&state, Some(&fallback), "/data", &dir_text).unwrap_err();
-        assert!(err.contains("already full"), "{err}");
-
-        // Release everything, then a further release has nothing to give.
-        release_ballast(&state, Some(&fallback), "/data", &dir_text, 2).unwrap();
-        let err = release_ballast(&state, Some(&fallback), "/data", &dir_text, 1).unwrap_err();
-        assert!(err.contains("no file available"), "{err}");
+        config
+            .ballast
+            .overrides
+            .get_mut(mount_text)
+            .unwrap()
+            .enabled = false;
+        std::fs::write(&config_path, toml::to_string(&config).unwrap()).unwrap();
+        assert!(
+            run(DirectBallastAction::Replenish, mount_text, dir_text)
+                .unwrap_err()
+                .contains("no current ballast pool")
+        );
+        assert_eq!(
+            BallastManager::new(dir, effective)
+                .unwrap()
+                .available_count(),
+            0
+        );
     }
 
     #[test]
@@ -1308,6 +1520,16 @@ mod tests {
                 match command {
                     ControlCommand::Ballast(BallastAction::Release { count, mount }) => {
                         let mount = mount.map(|m| m.display().to_string()).unwrap_or_default();
+                        if mount == "/partial" {
+                            let mut response =
+                                ControlResponse::failure("failed", "release interrupted");
+                            response.result = serde_json::json!({ "pools": [
+                                { "mount": "/sibling", "released": 99, "bytes_freed": 99999 },
+                                { "mount": mount, "released": 1, "bytes_freed": 1_048_576,
+                                  "errors": ["pool lock lost"] }
+                            ] });
+                            return response;
+                        }
                         if mount == "/empty" {
                             return ControlResponse::success(serde_json::json!({
                                 "pools": [{ "mount": mount, "released": 0, "bytes_freed": 0,
@@ -1321,6 +1543,15 @@ mod tests {
                     }
                     ControlCommand::Ballast(BallastAction::Replenish { mount }) => {
                         let mount = mount.map(|m| m.display().to_string()).unwrap_or_default();
+                        if mount == "/partial" {
+                            let mut response =
+                                ControlResponse::failure("failed", "refill interrupted");
+                            response.result = serde_json::json!({ "pools": [
+                                { "mount": mount, "created": 1, "bytes": 1_048_576,
+                                  "errors": ["allocation failed"] }
+                            ] });
+                            return response;
+                        }
                         let (created, floor) = if mount == "/floor" { (0, 2) } else { (2, 0) };
                         ControlResponse::success(serde_json::json!({
                             "pools": [{ "mount": mount, "created": created,
@@ -1345,6 +1576,15 @@ mod tests {
         let ok = release_ballast_at(&endpoint, "/data", 2).unwrap();
         assert!(ok.contains("released 2 ballast file(s) on /data"), "{ok}");
         assert!(ok.contains("2.0 GB freed"), "{ok}");
+
+        let partial = release_ballast_at(&endpoint, "/partial", 2).unwrap_err();
+        assert!(partial.contains("released 1 ballast file(s), 1.0 MB freed"), "{partial}");
+        assert!(partial.contains("release interrupted"), "{partial}");
+        assert!(partial.contains("pool lock lost"), "{partial}");
+        let partial = replenish_ballast_at(&endpoint, "/partial").unwrap_err();
+        assert!(partial.contains("recreated 1 ballast file(s), 1.0 MB"), "{partial}");
+        assert!(partial.contains("refill interrupted"), "{partial}");
+        assert!(partial.contains("allocation failed"), "{partial}");
 
         let nothing = release_ballast_at(&endpoint, "/empty", 1).unwrap_err();
         assert!(nothing.contains("nothing released"), "{nothing}");

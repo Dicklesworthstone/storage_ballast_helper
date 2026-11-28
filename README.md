@@ -449,8 +449,8 @@ including `--auto --dry-run --json`.
 | --- | --- |
 | `sbh ballast status` | Show per-volume ballast inventory |
 | `sbh ballast provision` | Create ballast pools/files idempotently |
-| `sbh ballast release N` | Release ballast files on demand |
-| `sbh ballast replenish` | Rebuild released ballast |
+| `sbh ballast release N [--mount MOUNT]` | Release N files from the configured pool, or ask the running daemon to release them on one mount |
+| `sbh ballast replenish [--mount MOUNT]` | Rebuild the configured pool, or ask the running daemon to run a replenishment step on one mount |
 | `sbh ballast verify` | Verify ballast integrity |
 | `sbh protect <path>` | Add `.sbh-protect` marker |
 | `sbh protect --list` | List all protected paths |
@@ -623,7 +623,9 @@ The tables are generated from the dashboard's keymap (`sbh docs --section dashbo
 | `Home` / `End` | Replay (`--replay`) | Jump to the first / last event (pauses) |
 <!-- sbh-docs:end -->
 
-Confirmed ballast actions (`x`, `Shift-X`, `p` then `Enter`) go through the running daemon's control socket, scoped to the selected mount; with no daemon running the dashboard changes the pool directly, the way `sbh ballast release`/`replenish` do. The outcome, or the daemon's refusal, is shown as a notification, and each released or recreated file is a `ballast_release`/`ballast_replenish` event on the Timeline.
+To operate on a specific volume from the CLI, copy its exact absolute mount point from `sbh ballast status`. For example, `sbh ballast release 2 --mount /data` and `sbh ballast replenish --mount /data` use the running daemon's control socket. A scoped command reports the daemon's per-mount receipt, including partial progress, and exits nonzero when it cannot complete the requested action. Without `--mount`, these commands operate directly on the configured local pool.
+
+When you confirm a ballast action (`x`, `Shift-X`, or `p` followed by `Enter`), the dashboard sends it to the running daemon for the selected mount. With the daemon stopped, the dashboard rereads the configuration and checks which reserve directory currently serves that mount. If it still matches the displayed directory, the dashboard applies the volume's configured reserve size and free-space floor. The dashboard shows the outcome in a notification.
 
 **Mouse support:**
 
