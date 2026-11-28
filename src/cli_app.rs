@@ -726,7 +726,7 @@ enum BallastCommand {
     /// Release N ballast files.
     Release(ReleaseBallastArgs),
     /// Replenish previously released ballast.
-    Replenish,
+    Replenish(BallastMountArgs),
     /// Verify ballast integrity.
     Verify,
 }
@@ -736,6 +736,25 @@ struct ReleaseBallastArgs {
     /// Number of ballast files to release.
     #[arg(value_name = "COUNT")]
     count: usize,
+    #[command(flatten)]
+    scope: BallastMountArgs,
+}
+
+#[derive(Debug, Clone, Args, Serialize)]
+struct BallastMountArgs {
+    /// Ask the running daemon to act on this exact mount from ballast status.
+    #[arg(long, value_name = "MOUNT", value_parser = parse_ballast_mount)]
+    mount: Option<String>,
+}
+
+fn parse_ballast_mount(value: &str) -> Result<String, String> {
+    if !Path::new(value).is_absolute()
+        || value.contains('\0')
+        || value.split('/').any(|part| matches!(part, "." | ".."))
+    {
+        return Err("expected an absolute mount point without '.' or '..' components".into());
+    }
+    Ok(value.to_owned())
 }
 
 #[derive(Debug, Clone, Args, Serialize, Default)]
@@ -8427,8 +8446,148 @@ fn ballast_volume_json(
     })
 }
 
+struct ScopedBallast<'a> {
+    mount: &'a str,
+    release: Option<usize>,
+}
+
+impl<'a> ScopedBallast<'a> {
+    fn from_command(command: &'a BallastCommand) -> Option<Self> {
+        let (scope, release) = match command {
+            BallastCommand::Release(args) => (&args.scope, Some(args.count)),
+            BallastCommand::Replenish(scope) => (scope, None),
+            _ => return None,
+        };
+        Some(Self {
+            mount: scope.mount.as_deref()?,
+            release,
+        })
+    }
+
+    fn request(&self) -> Result<Value, CliError> {
+        match self.release {
+            Some(0) => Err(CliError::User("release count must be > 0".into())),
+            Some(count) => Ok(json!({"mount": self.mount, "release": count})),
+            None => Ok(json!({"mount": self.mount, "replenish": true})),
+        }
+    }
+
+    fn check_receipt(
+        &self,
+        response: &storage_ballast_helper::daemon::control::ControlResponse,
+    ) -> Result<(), CliError> {
+        let mount = self.mount;
+        let refused = || {
+            let message = response.error.as_ref().map_or("unknown error", |e| &e.message);
+            CliError::Runtime(format!("daemon refused ballast on {mount}: {message}"))
+        };
+        let malformed = || {
+            CliError::Runtime(format!(
+                "could not verify a single ballast receipt for {mount}; inspect ballast status before retrying"
+            ))
+        };
+        let pools = response.result["pools"].as_array();
+        if !response.ok && pools.is_none_or(Vec::is_empty) {
+            return Err(refused());
+        }
+        let [row] = pools.ok_or_else(malformed)?.as_slice() else {
+            return Err(malformed());
+        };
+        if row["mount"].as_str() != Some(mount) {
+            return Err(malformed());
+        }
+        if let Some(note) = row["note"].as_str() {
+            return Err(CliError::User(format!("ballast on {mount}: {note}")));
+        }
+
+        let number = |key: &str| row[key].as_u64().ok_or_else(malformed);
+        let errors = row["errors"].as_array().ok_or_else(malformed)?;
+        if !errors.iter().all(Value::is_string) {
+            return Err(malformed());
+        }
+        let (completed, incomplete) = if let Some(requested) = self.release {
+            let released = number("released")?;
+            let _bytes = number("bytes_freed")?;
+            if released > requested as u64 {
+                return Err(malformed());
+            }
+            (released, (released < requested as u64).then(|| {
+                format!("released {released} of {requested} requested files")
+            }))
+        } else {
+            let created = number("created")?;
+            let skipped = number("skipped_for_floor")?;
+            let _existing = number("skipped")?;
+            let _bytes = number("bytes")?;
+            (created, (skipped > 0).then(|| {
+                format!("created {created} files; headroom floor prevented {skipped}")
+            }))
+        };
+        let reason = if !response.ok {
+            Some(refused().to_string())
+        } else if !errors.is_empty() {
+            Some(errors.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", "))
+        } else {
+            incomplete
+        };
+        if let Some(reason) = reason {
+            let message = format!("ballast on {mount}: {reason}");
+            return Err(if completed > 0 {
+                CliError::Partial(message)
+            } else if !response.ok || !errors.is_empty() {
+                CliError::Runtime(message)
+            } else {
+                CliError::User(message)
+            });
+        }
+        Ok(())
+    }
+
+    fn run(&self, cli: &Cli) -> Result<(), CliError> {
+        let command = if self.release.is_some() {
+            "ballast release"
+        } else {
+            "ballast replenish"
+        };
+        let exchange = self.request().and_then(|args| control_request(cli, "ballast", &args));
+        let (socket, response, outcome) = match exchange {
+            Ok((socket, response)) => {
+                let outcome = self.check_receipt(&response);
+                (Some(socket), Some(response), outcome)
+            }
+            Err(error) => (None, None, Err(error)),
+        };
+        let result = response.as_ref().map(|r| &r.result);
+        match output_mode(cli) {
+            OutputMode::Json => write_json_line(&json!({
+                "command": command, "mount": self.mount, "requested": self.release,
+                "socket": socket, "ok": outcome.is_ok(), "result": result,
+                "error": outcome.as_ref().err().map(ToString::to_string),
+                "daemon_error": response.as_ref().and_then(|r| r.error.as_ref()),
+            }))?,
+            OutputMode::Human => {
+                if let Some(pools) = result.and_then(|v| v["pools"].as_array()) {
+                    for row in pools {
+                        println!("{command} receipt for {}", row["mount"].as_str().unwrap_or("?"));
+                        if let Some(fields) = row.as_object() {
+                            for (key, value) in fields.iter().filter(|(key, _)| *key != "mount") {
+                                println!("  {key}: {value}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        outcome
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 fn run_ballast(cli: &Cli, args: &BallastArgs) -> Result<(), CliError> {
+    if let Some(scoped) = args.command.as_ref().and_then(ScopedBallast::from_command) {
+        return scoped.run(cli);
+    }
+
     let config =
         Config::load(cli.config.as_deref()).map_err(|e| CliError::Runtime(e.to_string()))?;
 
@@ -8724,7 +8883,7 @@ fn run_ballast(cli: &Cli, args: &BallastArgs) -> Result<(), CliError> {
                 )))
             }
         }
-        Some(BallastCommand::Replenish) => {
+        Some(BallastCommand::Replenish(_)) => {
             let platform = detect_platform().map_err(|e| CliError::Runtime(e.to_string()))?;
             let collector = FsStatsCollector::new(platform, std::time::Duration::from_millis(500));
             #[allow(clippy::redundant_clone)]
@@ -20797,6 +20956,71 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn scoped_ballast_sends_only_the_named_mount() {
+        let args_for = |argv: &[&str]| {
+            let cli = Cli::try_parse_from(argv).unwrap();
+            let Command::Ballast(args) = cli.command else { panic!("expected ballast"); };
+            args.command.as_ref().and_then(ScopedBallast::from_command).map(|s| s.request())
+        };
+        assert_eq!(
+            args_for(&["sbh", "ballast", "release", "3", "--mount", "/data set"]).unwrap().unwrap(),
+            json!({"release": 3, "mount": "/data set"})
+        );
+        assert_eq!(
+            args_for(&["sbh", "ballast", "replenish", "--mount", "/"]).unwrap().unwrap(),
+            json!({"replenish": true, "mount": "/"})
+        );
+        assert!(args_for(&["sbh", "ballast", "release", "0", "--mount", "/"]).unwrap().is_err());
+        assert!(args_for(&["sbh", "ballast", "release", "1"]).is_none());
+        assert!(args_for(&["sbh", "ballast", "replenish"]).is_none());
+        for path in ["", "data", "/data/../other", "/data/./child", "/a\0b"] {
+            assert!(Cli::try_parse_from(["sbh", "ballast", "replenish", "--mount", path]).is_err());
+        }
+    }
+
+    #[test]
+    fn scoped_ballast_release_validates_target_and_preserves_partial_receipts() {
+        use storage_ballast_helper::daemon::control::ControlResponse;
+        let release = ScopedBallast { mount: "/data", release: Some(2) };
+        let row = |mount, released| json!({
+            "mount": mount, "released": released, "bytes_freed": 123, "warnings": [], "errors": []
+        });
+        let receipt = |pools: Value| ControlResponse::success(json!({"pools": pools}));
+        assert!(release.check_receipt(&receipt(json!([row("/data", 2)]))).is_ok());
+        for pools in [
+            json!([]), json!([row("/other", 2)]), json!([row("/data", 3)]),
+            json!([row("/data", 2), row("/other", 1)]),
+            json!([{"mount": "/data", "released": 2}]),
+        ] {
+            assert_eq!(release.check_receipt(&receipt(pools)).unwrap_err().exit_code(), 2);
+        }
+        let mut partial = receipt(json!([row("/data", 1)]));
+        assert_eq!(release.check_receipt(&partial).unwrap_err().exit_code(), 4);
+        partial.ok = false;
+        partial.error = ControlResponse::failure("failed", "deadline expired").error;
+        assert_eq!(release.check_receipt(&partial).unwrap_err().exit_code(), 4);
+        assert_eq!(partial.result["pools"][0]["bytes_freed"], 123);
+        assert_eq!(release.check_receipt(&receipt(json!([row("/data", 0)]))).unwrap_err().exit_code(), 1);
+    }
+
+    #[test]
+    fn scoped_ballast_replenish_distinguishes_full_pool_floor_and_missing_pool() {
+        use storage_ballast_helper::daemon::control::ControlResponse;
+        let replenish = ScopedBallast { mount: "/data", release: None };
+        let receipt = |created, skipped, floor| ControlResponse::success(json!({
+            "pools": [{"mount": "/data", "created": created, "skipped": skipped,
+                       "skipped_for_floor": floor, "bytes": 0, "errors": []}]
+        }));
+        assert!(replenish.check_receipt(&receipt(0, 3, 0)).is_ok());
+        assert_eq!(replenish.check_receipt(&receipt(0, 0, 1)).unwrap_err().exit_code(), 1);
+        assert_eq!(replenish.check_receipt(&receipt(1, 0, 1)).unwrap_err().exit_code(), 4);
+        let missing = ControlResponse::success(json!({
+            "pools": [{"mount": "/data", "created": 0, "note": "no pool on this mount"}]
+        }));
+        assert_eq!(replenish.check_receipt(&missing).unwrap_err().exit_code(), 1);
     }
 
     #[test]
