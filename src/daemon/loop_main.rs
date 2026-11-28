@@ -3109,7 +3109,7 @@ fn predictive_cleanup_mount(tick: &MountTickResponse) -> Option<&Path> {
 fn predictive_ballast_intent(
     tick: &MountTickResponse,
     config: &crate::core::config::PredictionConfig,
-) -> Option<ForecastRelease> {
+) -> Option<(ForecastRelease, Duration)> {
     if !config.enabled
         || !tick.prediction_confident
         || !tick.imminent_danger
@@ -3146,11 +3146,13 @@ fn predictive_ballast_intent(
     {
         return None;
     }
-    Some(if *critical {
+    let runway = Duration::try_from_secs_f64(*minutes_remaining * 60.0).ok()?;
+    let tier = if *critical {
         ForecastRelease::Critical
     } else {
         ForecastRelease::Imminent
-    })
+    };
+    Some((tier, runway))
 }
 
 /// A warning uses the same mount, exhaustion horizon and confidence as the
@@ -11639,7 +11641,7 @@ impl MonitoringDaemon {
             .allows_deletion()
             .then(|| predictive_ballast_intent(tick, &self.config.pressure.prediction))
             .flatten()
-            .and_then(|intent| {
+            .and_then(|(intent, runway)| {
                 let sample = &self
                     .mount_monitors
                     .get(mount)?
@@ -11650,9 +11652,9 @@ impl MonitoringDaemon {
                     && Instant::now()
                         .checked_duration_since(sample.collected_at)
                         .is_some_and(|age| {
-                            age < Self::filesystem_observation_max_age(&self.config)
+                            age < Self::filesystem_observation_max_age(&self.config).min(runway)
                         }))
-                .then(|| (intent, sample.clone()))
+                .then(|| (intent, runway, sample.clone()))
             });
         let physical_release =
             behavior_should_release_ballast(self.behavior_state.table().mode_for(
@@ -11683,7 +11685,7 @@ impl MonitoringDaemon {
         mount: &Path,
         response: &PressureResponse,
         recovery: bool,
-        forecast: Option<(ForecastRelease, FsStatsSample)>,
+        forecast: Option<(ForecastRelease, Duration, FsStatsSample)>,
     ) -> Result<bool> {
         let pool_mount = self.pool_mount(mount);
         if self.config.policy.kill_switch
@@ -11733,13 +11735,22 @@ impl MonitoringDaemon {
         let Some(device_id) = sample.mount_device_id() else {
             return Ok(false);
         };
-        let (forecast, observed_at) = if let Some((intent, evidence)) = forecast {
+        let max_age = Self::filesystem_observation_max_age(&self.config);
+        let (forecast, observed_at, max_age) = if let Some((intent, runway, evidence)) = forecast {
             if evidence.mount_owner().path != mount || !sample.same_filesystem_as(&evidence) {
                 return Ok(false);
             }
-            (Some(intent), sample.collected_at.min(evidence.collected_at))
+            let observed_at = sample.collected_at.min(evidence.collected_at);
+            // Age the worker permission against both original clocks: the
+            // oldest native binding and the actual forecast's runway. An
+            // older admission sample cannot move the forecast's issue time.
+            let until_exhaustion = evidence
+                .collected_at
+                .duration_since(observed_at)
+                .saturating_add(runway);
+            (Some(intent), observed_at, max_age.min(until_exhaustion))
         } else {
-            (None, sample.collected_at)
+            (None, sample.collected_at, max_age)
         };
         self.ballast_releaser.request(ReleaseRequest {
             pool: pool_mount,
@@ -11747,7 +11758,7 @@ impl MonitoringDaemon {
             recovery,
             forecast,
             observed_at,
-            max_age: Self::filesystem_observation_max_age(&self.config),
+            max_age,
             policy_transitions: self.policy_engine.lock().transitions_total(),
             device_id,
         });
@@ -20955,7 +20966,7 @@ mod tests {
         };
         assert_eq!(
             predictive_ballast_intent(&predictive, &daemon.config.pressure.prediction),
-            Some(ForecastRelease::Critical),
+            Some((ForecastRelease::Critical, Duration::from_secs(60))),
         );
         let alias_tick = quarantine_tick(PressureLevel::Critical, &alias);
         for alias_view in [predictive, alias_tick.clone()] {
@@ -21051,7 +21062,7 @@ mod tests {
             };
             assert_eq!(
                 predictive_ballast_intent(&tick, &daemon.config.pressure.prediction),
-                Some(ForecastRelease::Critical),
+                Some((ForecastRelease::Critical, Duration::from_secs(60))),
             );
             let (scan_tx, scan_rx) = bounded(4);
             let (del_tx, _del_rx) = bounded(4);
@@ -27012,6 +27023,37 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn queued_forecast_release_expires_at_the_predicted_runway() {
+        let (mut fixture, [_, filling, _]) = green_predictive_fixture();
+        let daemon = &mut fixture.daemon;
+        daemon.config.pressure.poll_interval_ms = 120_000;
+        let observed_at = daemon.mount_monitors[&filling]
+            .last_observation
+            .as_ref()
+            .unwrap()
+            .sample
+            .collected_at;
+        let mut tick = green_predictive_tick(&filling);
+        tick.imminent_danger = true;
+        tick.prediction_confident = true;
+        tick.predictive_action = PredictiveAction::ImminentDanger {
+            mount: filling.clone(),
+            minutes_remaining: 1.0,
+            critical: true,
+        };
+        daemon.release_ballast_for_tick(&tick).unwrap();
+        let pool = daemon.pool_mount(&filling);
+        assert!(daemon.ballast_releaser.requested(&pool));
+        // The native frame remains fresh for four minutes. A queued worker
+        // may not spend the reserve against a one-minute forecast after that
+        // minute has passed without another pressure observation.
+        daemon.start_ballast_releases(observed_at + Duration::from_secs(61));
+        assert!(!daemon.ballast_releaser.busy_mount(&pool));
+        assert!(!daemon.ballast_releaser.requested(&pool));
+    }
+
+    #[cfg(unix)]
+    #[test]
     #[allow(clippy::too_many_lines)]
     fn predictive_ballast_refuses_held_missing_stale_or_mismatched_evidence() {
         use crate::monitor::conformal::CoverageState;
@@ -27031,6 +27073,7 @@ mod tests {
             "mixed-pressure",
             "missing-observation",
             "stale-observation",
+            "expired-runway",
             "future-observation",
             "resized-filesystem",
             "observe",
@@ -27119,7 +27162,8 @@ mod tests {
                 "missing-observation" => {
                     daemon.mount_monitors.remove(&filling);
                 }
-                "stale-observation" | "future-observation" | "resized-filesystem" => {
+                "stale-observation" | "future-observation" | "resized-filesystem"
+                | "expired-runway" => {
                     let max_age = MonitoringDaemon::filesystem_observation_max_age(&daemon.config);
                     let sample = &mut daemon
                         .mount_monitors
@@ -27131,6 +27175,14 @@ mod tests {
                         .sample;
                     if refusal == "resized-filesystem" {
                         sample.stats.total_bytes += 1;
+                    } else if refusal == "expired-runway" {
+                        sample.collected_at =
+                            Instant::now().checked_sub(Duration::from_secs(2)).unwrap();
+                        if let PredictiveAction::ImminentDanger { minutes_remaining, .. } =
+                            &mut tick.predictive_action
+                        {
+                            *minutes_remaining = 0.01;
+                        }
                     } else {
                         sample.collected_at = if refusal == "stale-observation" {
                             Instant::now()
