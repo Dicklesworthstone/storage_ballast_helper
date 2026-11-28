@@ -148,10 +148,21 @@ fn subcommand_help_flags_work() {
 #[allow(clippy::too_many_lines)]
 fn check_predict_keeps_collapsed_bounds_conservative_without_claiming_zero_runway() {
     use storage_ballast_helper::core::config::PathsConfig;
+    use storage_ballast_helper::scanner::walker::identity_for_path;
 
+    const TOTAL_BYTES: u64 = 100_000_000_000;
     let fixture = tempfile::tempdir().unwrap();
     let mount = fs::canonicalize(fixture.path()).unwrap();
     let mount_key = mount.to_string_lossy().into_owned();
+    let identity = identity_for_path(&mount, true).unwrap();
+    let observation = || {
+        serde_json::json!({
+            "device_id": identity.device_id,
+            "mount_inode": identity.inode,
+            "total_bytes": TOTAL_BYTES,
+            "observed_at_unix_ms": chrono::Utc::now().timestamp_millis() - 250,
+        })
+    };
     let config = Config::with_paths(PathsConfig {
         config_file: mount.join("config.toml"),
         ballast_dir: mount.join("ballast"),
@@ -164,7 +175,7 @@ fn check_predict_keeps_collapsed_bounds_conservative_without_claiming_zero_runwa
         "mounts": [{
             "path": &mount,
             "fs_type": "ext4",
-            "total": 100_000_000_000_u64,
+            "total": TOTAL_BYTES,
             "free": 80_000_000_000_u64,
         }],
     })
@@ -196,6 +207,7 @@ fn check_predict_keeps_collapsed_bounds_conservative_without_claiming_zero_runwa
         (0.0, 0.0, Some(0.0), false),
     ] {
         let rate = serde_json::json!({
+            "observation": observation(),
             "bytes_per_sec": 1_538_757.0,
             "confidence": 0.71,
             "seconds_to_red": reported,
@@ -227,27 +239,29 @@ fn check_predict_keeps_collapsed_bounds_conservative_without_claiming_zero_runwa
         assert_eq!(payload["status"], "warning", "{payload}");
         assert_eq!(payload["runway_unknown"], unknown, "{payload}");
         assert_eq!(payload["forecast"]["runway_unknown"], unknown, "{payload}");
-        assert_eq!(payload["seconds_to_red_lower_bound"], lower, "{payload}");
-        assert_eq!(
-            payload["forecast"]["seconds_to_red"].as_f64(),
-            (!unknown).then_some(lower),
-            "{payload}",
-        );
-        assert_eq!(
-            payload["forecast"]["seconds_to_red_point"], point,
-            "{payload}"
-        );
-        assert_eq!(payload["forecast"]["seconds_to_red_lo"], lower, "{payload}");
-        assert_eq!(
-            payload["seconds_to_red"].as_f64(),
-            (!unknown).then_some(lower),
-            "{payload}",
-        );
-        assert_eq!(
-            payload["minutes_until_red"].as_f64(),
-            (!unknown).then_some(lower / 60.0),
-            "{payload}",
-        );
+        let forecast = &payload["forecast"];
+        let age = forecast["sample_age_seconds"].as_f64().unwrap();
+        assert!(age >= 0.25, "{payload}");
+        let lower = (lower - age).max(0.0);
+        let point = (point - age).max(0.0);
+        let eta = (!unknown).then_some(lower);
+        for (actual, expected) in [
+            (&payload["seconds_to_red_lower_bound"], Some(lower)),
+            (&forecast["seconds_to_red_point"], Some(point)),
+            (&forecast["seconds_to_red_lo"], Some(lower)),
+            (&forecast["seconds_to_red"], eta),
+            (&payload["seconds_to_red"], eta),
+            (&payload["minutes_until_red"], eta.map(|s| s / 60.0)),
+        ] {
+            if let Some(seconds) = expected {
+                assert!(
+                    (actual.as_f64().unwrap() - seconds).abs() < 1e-8,
+                    "{actual} differs from {seconds}: {payload}",
+                );
+            } else {
+                assert!(actual.is_null(), "{payload}");
+            }
+        }
 
         let human = run(false);
         let stdout = String::from_utf8_lossy(&human.stdout);
@@ -279,7 +293,10 @@ fn check_predict_keeps_collapsed_bounds_conservative_without_claiming_zero_runwa
                 "mount": mount_key, "state": "observe_only", "surface": "none",
                 "level": "critical", "urgency": 1.0, "reclaim_capability": "none"
             }],
-            "rates": { (mount_key.clone()): {"bytes_per_sec": 1_000.0, "confidence": 1.0, "seconds_to_red": 1.0} }
+            "rates": { (mount_key.clone()): {
+                "observation": observation(),
+                "bytes_per_sec": 1_000.0, "confidence": 1.0, "seconds_to_red": 1.0
+            } }
         });
         fs::write(&config.paths.state_file, serde_json::to_vec(&publication).unwrap()).unwrap();
         let output = run(true);
@@ -289,6 +306,26 @@ fn check_predict_keeps_collapsed_bounds_conservative_without_claiming_zero_runwa
         assert!(payload["unprotected"].is_null(), "{payload}");
         assert!(payload["forecast"].as_str().unwrap().contains("unknown"), "{payload}");
     }
+
+    // An active legacy daemon can publish a fresh heartbeat without the
+    // native observation needed to bind its rate to this filesystem.
+    let legacy = serde_json::json!({
+        "schema_version": 2,
+        "last_updated": chrono::Utc::now().to_rfc3339(),
+        "rates": { (mount_key): {
+            "bytes_per_sec": 1_000.0, "confidence": 1.0, "seconds_to_red": 1.0
+        } }
+    });
+    fs::write(&config.paths.state_file, serde_json::to_vec(&legacy).unwrap()).unwrap();
+    let output = run(true);
+    let payload: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(output.status.code(), Some(0), "{payload}");
+    assert_eq!(payload["status"], "ok", "{payload}");
+    assert_eq!(
+        payload["forecast"],
+        "unknown (daemon rate lacks mount evidence)",
+        "{payload}",
+    );
 }
 
 #[cfg(target_os = "linux")]
