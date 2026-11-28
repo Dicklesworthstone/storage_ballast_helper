@@ -18091,9 +18091,7 @@ fn emergency_pressure_skip(
     args: &EmergencyArgs,
 ) -> Option<SkipReason> {
     let target_inodes = args.target_free_inodes;
-    if target_inodes.is_none() && !args.require_target {
-        return target_free_skip(collector, path, args.target_free);
-    }
+
     if !(0.0..=100.0).contains(&args.target_free)
         || target_inodes.is_some_and(|target| !(0.0..=100.0).contains(&target))
     {
@@ -18250,6 +18248,50 @@ struct EmergencyRecoveryGoal {
     issue: Option<String>,
 }
 
+/// Renew the operator's requested root after the potentially blocking capacity
+/// probe. Candidates are walked without following links or crossing devices.
+/// A more specific requested root cannot borrow its parent's authority after
+/// replacement; duplicate spellings of that same root may still authorize it.
+fn emergency_mutation_skip(
+    roots: &[EmergencyRecoveryRoot],
+    collector: &FsStatsCollector,
+    platform: &dyn Platform,
+    path: &Path,
+    args: &EmergencyArgs,
+) -> Option<SkipReason> {
+    use storage_ballast_helper::scanner::walker::identity_for_path;
+
+    let pressure = emergency_pressure_skip(collector, platform, path, args);
+    let Some((owner, _)) = roots
+        .iter()
+        .filter_map(|root| root.binding.as_ref().ok())
+        .filter(|(root, _)| path.starts_with(root))
+        .max_by_key(|(root, _)| root.components().count())
+    else {
+        return Some(SkipReason::IdentityMismatch);
+    };
+    let (Ok(resolved), Ok(identity), Ok(owner_identity)) = (
+        path.canonicalize(),
+        identity_for_path(path, false),
+        identity_for_path(owner, false),
+    ) else {
+        return Some(SkipReason::IdentityUnavailable);
+    };
+    if resolved.as_path() != path
+        || identity.device_id != owner_identity.device_id
+        || !roots.iter().any(|root| {
+            root.binding.as_ref().is_ok_and(|(original, expected)| {
+                original == owner
+                    && *expected == owner_identity
+                    && root.requested.canonicalize().as_ref().ok() == Some(owner)
+            })
+        })
+    {
+        return Some(SkipReason::IdentityMismatch);
+    }
+    pressure
+}
+
 fn emergency_recovery_goals(
     roots: &[EmergencyRecoveryRoot],
     args: &EmergencyArgs,
@@ -18385,7 +18427,7 @@ fn drain_emergency_quarantine(
         if records.is_empty() {
             continue;
         }
-        if let Some(reason) = pressure_check(root) {
+        if let Some(reason) = pressure_check(store.root()) {
             for _ in &records {
                 report.skips.record(reason);
             }
@@ -18416,7 +18458,7 @@ fn drain_emergency_quarantine(
                     .is_some_and(|reviewed| confirmed_quarantine_record(reviewed, fresh))
             },
             |_| {
-                pressure_hold = pressure_check(root);
+                pressure_hold = pressure_check(store.root());
                 pressure_hold.is_none()
             },
         );
@@ -18647,8 +18689,9 @@ fn run_emergency(cli: &Cli, args: &EmergencyArgs) -> Result<(), CliError> {
     // to discard its undo copy. Authorize the reviewed entries before purging.
     let platform = detect_platform().map_err(|error| CliError::Runtime(error.to_string()))?;
     let collector = FsStatsCollector::new(std::sync::Arc::clone(&platform), Duration::ZERO);
-    let pressure_check =
-        |path: &Path| emergency_pressure_skip(&collector, platform.as_ref(), path, args);
+    let pressure_check = |path: &Path| {
+        emergency_mutation_skip(&recovery_roots, &collector, platform.as_ref(), path, args)
+    };
     let quarantine = drain_emergency_quarantine(
         &root_paths,
         args,
@@ -23303,6 +23346,72 @@ mod tests {
             Some(SkipReason::PressureUnavailable)
         );
         assert!(goals(std::slice::from_ref(&root))[0].issue.is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn emergency_rechecks_requested_roots_before_purging_or_deleting() {
+        let directory = tempfile::tempdir_in("/tmp").unwrap();
+        let parent = directory.path().canonicalize().unwrap();
+        let old = parent.join("old");
+        let peer = parent.join("peer");
+        let alias = parent.join("active");
+        std::fs::create_dir(&old).unwrap();
+        std::fs::create_dir(&peer).unwrap();
+        std::os::unix::fs::symlink(&old, &alias).unwrap();
+        let roots = capture_emergency_roots(&[alias.clone(), peer.clone()]);
+        let platform = std::sync::Arc::new(EmergencyInodePlatform::new(&parent));
+        platform.stats.lock().available_bytes = 20;
+        let collector = FsStatsCollector::new(platform.clone(), Duration::ZERO);
+        let args = EmergencyArgs::default();
+        let check = |path: &Path| {
+            emergency_mutation_skip(&roots, &collector, platform.as_ref(), path, &args)
+        };
+        let (store, _) = undo_fixture(&old, "retained", RecoveryState::Intact);
+        let original = store.record("retained").unwrap().unwrap();
+        let old_item = old.join("old.o");
+        let peer_item = peer.join("peer.o");
+        for path in [&old_item, &peer_item] {
+            std::fs::write(path, "obj").unwrap();
+            assert_eq!(check(path), None);
+        }
+        let executor = DeletionExecutor::new(
+            DeletionConfig {
+                check_open_files: false,
+                require_identity: true,
+                ..DeletionConfig::default()
+            },
+            None,
+        );
+        let plan = executor.plan(vec![
+            clean_receipt_candidate(&old_item),
+            clean_receipt_candidate(&peer_item),
+        ]);
+        let ledger = parent.join("activity.sqlite3");
+        let drain = drain_emergency_quarantine(
+            std::slice::from_ref(&old),
+            &args,
+            &ledger,
+            &check,
+            |_, _| {
+                // The original files, their IDs and low free-space readings
+                // all survive the prompt. Only the requested alias changes.
+                let replacement = parent.join("new-link");
+                std::os::unix::fs::symlink(&peer, &replacement).unwrap();
+                std::fs::rename(replacement, &alias).unwrap();
+                Ok(true)
+            },
+        )
+        .unwrap();
+        assert!(drain.removals.is_empty());
+        assert!(drain.unfinished);
+        assert_eq!(store.record("retained").unwrap().unwrap(), original);
+        assert!(!ledger.exists());
+        let report = executor.execute(&plan, Some(&check));
+        assert_eq!(report.skipped_by_reason.get("identity_mismatch"), Some(&1));
+        assert_eq!(report.items_deleted, 1);
+        assert!(old_item.exists());
+        assert!(!peer_item.exists());
     }
 
     #[cfg(unix)]
