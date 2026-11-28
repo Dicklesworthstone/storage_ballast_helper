@@ -15861,18 +15861,20 @@ fn run_clean(cli: &Cli, args: &CleanArgs) -> Result<(), CliError> {
         args.paths.clone()
     };
 
-    let root_paths: Vec<PathBuf> = raw_roots
-        .into_iter()
-        .filter_map(|p| match p.canonicalize() {
-            Ok(abs) => Some(abs),
-            Err(e) => {
+    let bindings = capture_cleanup_roots(&raw_roots);
+    let root_paths: Vec<PathBuf> = bindings
+        .iter()
+        .filter_map(|root| match &root.binding {
+            Ok((path, _)) => Some(path.clone()),
+            Err(error) => {
                 if output_mode(cli) == OutputMode::Human {
-                    eprintln!("Warning: skipping invalid path {}: {}", p.display(), e);
+                    eprintln!("Warning: skipping invalid path {}: {error}", root.requested.display());
                 }
                 None
             }
         })
         .collect();
+
 
     if root_paths.is_empty() {
         return Err(CliError::User("no valid scan paths found".to_string()));
@@ -16129,7 +16131,9 @@ fn run_clean(cli: &Cli, args: &CleanArgs) -> Result<(), CliError> {
                 )?;
             }
         }
-    } else if !io::stdout().is_terminal() && !args.yes {
+        return Ok(());
+    }
+    if !io::stdout().is_terminal() && !args.yes {
         // Non-TTY without --yes: refuse to delete silently.
         match output_mode(cli) {
             OutputMode::Human => {
@@ -16147,15 +16151,15 @@ fn run_clean(cli: &Cli, args: &CleanArgs) -> Result<(), CliError> {
         return Err(CliError::User(
             "pass --yes to confirm deletion in non-interactive mode".to_string(),
         ));
-    } else if args.yes || !io::stdout().is_terminal() {
-        // Automatic mode: confirmed via --yes.
-        let platform = detect_platform().map_err(|e| CliError::Runtime(e.to_string()))?;
-        let collector = std::sync::Arc::new(FsStatsCollector::new(
-            platform,
-            std::time::Duration::from_millis(500),
-        ));
-        let pressure_check = build_pressure_check(args.target_free, collector);
-        let report = executor.execute(&plan, pressure_check.as_ref().map(|f| f as SkipCheck));
+    }
+
+    let platform = detect_platform().map_err(|e| CliError::Runtime(e.to_string()))?;
+    let collector = FsStatsCollector::new(platform, Duration::ZERO);
+    let check = |path: &Path| {
+        clean_mutation_skip(&bindings, &config.scanner, &collector, path, args.target_free)
+    };
+    if args.yes {
+        let report = executor.execute(&plan, Some(&check));
 
         match output_mode(cli) {
             OutputMode::Human => {
@@ -16179,7 +16183,7 @@ fn run_clean(cli: &Cli, args: &CleanArgs) -> Result<(), CliError> {
             cli,
             &executor,
             &plan,
-            args,
+            &check,
             &batch_plan,
             dir_count,
             scan_elapsed,
@@ -16429,16 +16433,16 @@ fn candidate_decision_id(candidate: &CandidacyScore) -> String {
     )
 }
 
-/// Build a pressure check closure if --target-free was specified.
-#[allow(clippy::type_complexity)]
-fn build_pressure_check(
+/// Renew root authorization even when no byte target was requested.
+fn clean_mutation_skip(
+    roots: &[CleanupRoot],
+    scanner: &storage_ballast_helper::core::config::ScannerConfig,
+    collector: &FsStatsCollector,
+    path: &Path,
     target_free: Option<f64>,
-    collector: std::sync::Arc<FsStatsCollector>,
-) -> Option<Box<dyn Fn(&Path) -> Option<SkipReason>>> {
-    let target = target_free?;
-    Some(Box::new(move |path: &Path| {
-        target_free_skip(&collector, path, target)
-    }))
+) -> Option<SkipReason> {
+    let pressure = target_free.and_then(|target| target_free_skip(collector, path, target));
+    cleanup_root_skip(roots, path, scanner.follow_symlinks, scanner.cross_devices).or(pressure)
 }
 
 fn target_free_skip(collector: &FsStatsCollector, path: &Path, target: f64) -> Option<SkipReason> {
@@ -16552,21 +16556,16 @@ fn run_interactive_clean(
     cli: &Cli,
     executor: &DeletionExecutor,
     plan: &DeletionPlan,
-    args: &CleanArgs,
+    check: SkipCheck<'_>,
     batch_plan: &CliCleanupPlan,
     dir_count: usize,
     scan_elapsed: std::time::Duration,
     protected_count: usize,
 ) -> Result<(), CliError> {
-    let platform = detect_platform().map_err(|e| CliError::Runtime(e.to_string()))?;
-    // A target met while the user considers a prompt must take effect before
-    // mutation. Do not reuse a pre-prompt capacity reading, even briefly.
-    let collector = FsStatsCollector::new(platform, Duration::ZERO);
-    let result = run_confirmed_cleanup(
+    let result = run_confirmed_cleanup_with_check(
         executor,
         plan,
-        args.target_free,
-        &collector,
+        check,
         &mut io::stdin().lock(),
         &mut io::stderr().lock(),
     );
@@ -16622,21 +16621,6 @@ fn cleanup_confirmation_error(error: CliError, completed: usize, failed: usize) 
 /// Both interactive commands share consent and the full execution path. Only
 /// the operator's answer is retained; pressure and safety evidence are renewed
 /// after every answer, including each remaining item authorized by "all".
-fn run_confirmed_cleanup(
-    executor: &DeletionExecutor,
-    plan: &DeletionPlan,
-    target_free: Option<f64>,
-    collector: &FsStatsCollector,
-    input: &mut impl io::BufRead,
-    output: &mut impl Write,
-) -> Result<DeletionReport, DeletionConfirmationError<CliError>> {
-    let pressure_check =
-        |path: &Path| target_free.and_then(|target| target_free_skip(collector, path, target));
-    run_confirmed_cleanup_with_check(executor, plan, &pressure_check, input, output)
-}
-
-/// Share consent and renewed mutation checks across byte-only cleanup and
-/// emergency recovery with an explicitly requested inode target.
 fn run_confirmed_cleanup_with_check(
     executor: &DeletionExecutor,
     plan: &DeletionPlan,
@@ -18261,12 +18245,12 @@ fn emergency_capacity_snapshot(
 
 /// Keep the requested spelling and the object it identified before any
 /// quarantine or scanner work. A replacement cannot satisfy that request.
-struct EmergencyRecoveryRoot {
+struct CleanupRoot {
     requested: PathBuf,
     binding: Result<(PathBuf, FsIdentity), String>,
 }
 
-fn capture_emergency_roots(paths: &[PathBuf]) -> Vec<EmergencyRecoveryRoot> {
+fn capture_cleanup_roots(paths: &[PathBuf]) -> Vec<CleanupRoot> {
     use storage_ballast_helper::scanner::walker::identity_for_path;
 
     let mut seen = HashSet::new();
@@ -18278,7 +18262,7 @@ fn capture_emergency_roots(paths: &[PathBuf]) -> Vec<EmergencyRecoveryRoot> {
                 let identity = identity_for_path(&resolved, false)?;
                 Ok((resolved, identity))
             });
-            EmergencyRecoveryRoot {
+            CleanupRoot {
                 requested: path.clone(),
                 binding: binding.map_err(|error| error.to_string()),
             }
@@ -18302,20 +18286,28 @@ struct EmergencyRecoveryGoal {
     issue: Option<String>,
 }
 
-/// Renew the operator's requested root after the potentially blocking capacity
-/// probe. Candidates are walked without following links or crossing devices.
-/// A more specific requested root cannot borrow its parent's authority after
-/// replacement; duplicate spellings of that same root may still authorize it.
 fn emergency_mutation_skip(
-    roots: &[EmergencyRecoveryRoot],
+    roots: &[CleanupRoot],
     collector: &FsStatsCollector,
     platform: &dyn Platform,
     path: &Path,
     args: &EmergencyArgs,
 ) -> Option<SkipReason> {
+    let pressure = emergency_pressure_skip(collector, platform, path, args);
+    cleanup_root_skip(roots, path, false, false).or(pressure)
+}
+
+/// Verify the original requested root after any potentially blocking pressure
+/// check. A more specific root cannot borrow its parent's authority after
+/// replacement. Apply the same symlink and device limits as this command's walk.
+fn cleanup_root_skip(
+    roots: &[CleanupRoot],
+    path: &Path,
+    follow_symlinks: bool,
+    cross_devices: bool,
+) -> Option<SkipReason> {
     use storage_ballast_helper::scanner::walker::identity_for_path;
 
-    let pressure = emergency_pressure_skip(collector, platform, path, args);
     let Some((owner, _)) = roots
         .iter()
         .filter_map(|root| root.binding.as_ref().ok())
@@ -18324,30 +18316,61 @@ fn emergency_mutation_skip(
     else {
         return Some(SkipReason::IdentityMismatch);
     };
-    let (Ok(resolved), Ok(identity), Ok(owner_identity)) = (
-        path.canonicalize(),
-        identity_for_path(path, false),
-        identity_for_path(owner, false),
-    ) else {
+    let (Ok(resolved), Ok(identity)) = (path.canonicalize(), identity_for_path(path, follow_symlinks)) else {
         return Some(SkipReason::IdentityUnavailable);
     };
-    if resolved.as_path() != path
-        || identity.device_id != owner_identity.device_id
-        || !roots.iter().any(|root| {
+    let live_binding = |scope: &Path| {
+        let actual = identity_for_path(scope, false).ok()?;
+        roots.iter().any(|root| {
             root.binding.as_ref().is_ok_and(|(original, expected)| {
-                original == owner
-                    && *expected == owner_identity
-                    && root.requested.canonicalize().as_ref().ok() == Some(owner)
+                original == scope
+                    && *expected == actual
+                    && root.requested.canonicalize().ok().as_deref() == Some(scope)
             })
-        })
+        }).then_some(actual)
+    };
+    let Some(owner_identity) = live_binding(owner) else {
+        return Some(SkipReason::IdentityMismatch);
+    };
+    if (!follow_symlinks && resolved.as_path() != path)
+        || (!cross_devices && identity.device_id != owner_identity.device_id)
     {
         return Some(SkipReason::IdentityMismatch);
     }
-    pressure
+    if follow_symlinks && resolved.as_path() != path
+        && let Some((destination, _)) = roots.iter()
+            .filter_map(|root| root.binding.as_ref().ok())
+            .filter(|(root, _)| resolved.starts_with(root))
+            .max_by_key(|(root, _)| root.components().count())
+        && destination != owner && live_binding(destination).is_none()
+    {
+        return Some(SkipReason::IdentityMismatch);
+    }
+    // A recursive candidate can enclose another requested root. Verify that
+    // boundary too. A previously missing root that appears during the walk
+    // supplied no initial identity; it cannot acquire authority through a
+    // broader root. Another still-live binding to its exact path suffices.
+    for root in roots {
+        match &root.binding {
+            Ok((nested, _)) if nested != owner
+                && (nested.starts_with(path) || nested.starts_with(&resolved))
+                && live_binding(nested).is_none() => {
+                    return Some(SkipReason::IdentityMismatch);
+                }
+            Err(_) if root.requested.canonicalize().is_ok_and(|appeared| {
+                appeared != *owner && appeared.starts_with(owner)
+                    && (path.starts_with(&appeared) || appeared.starts_with(path)
+                        || resolved.starts_with(&appeared) || appeared.starts_with(&resolved))
+                    && live_binding(&appeared).is_none()
+            }) => return Some(SkipReason::IdentityUnavailable),
+            _ => {}
+        }
+    }
+    None
 }
 
 fn emergency_recovery_goals(
-    roots: &[EmergencyRecoveryRoot],
+    roots: &[CleanupRoot],
     args: &EmergencyArgs,
     collector: &FsStatsCollector,
     platform: &dyn Platform,
@@ -18715,7 +18738,7 @@ fn run_emergency(cli: &Cli, args: &EmergencyArgs) -> Result<(), CliError> {
     // Walk the initially resolved roots. Reobserve the operator's original
     // paths when reporting, so a moved or lost alias cannot inherit an old
     // target's healthy reading.
-    let recovery_roots = capture_emergency_roots(&raw_roots);
+    let recovery_roots = capture_cleanup_roots(&raw_roots);
     let mut root_paths = Vec::new();
     for root in &recovery_roots {
         let path = &root.requested;
@@ -23113,11 +23136,89 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn enclosing_clean_candidate_cannot_inherit_a_changed_or_new_nested_root() {
+        let directory = tempfile::tempdir_in("/tmp").unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let artifact = root.join("target");
+        let nested = artifact.join("nested");
+        let missing = artifact.join("appears-later");
+        let peer = root.join("peer");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::create_dir(&peer).unwrap();
+        let shortcut = root.join("shortcut");
+        std::os::unix::fs::symlink(&nested, &shortcut).unwrap();
+        let roots = capture_cleanup_roots(&[root.clone(), nested.clone(), missing.clone()]);
+        assert_eq!(cleanup_root_skip(&roots, &shortcut, true, false), None);
+        let check = |path: &Path| cleanup_root_skip(&roots, path, false, false);
+        assert_eq!(check(&artifact), None);
+        std::fs::create_dir(&missing).unwrap();
+        assert_eq!(check(&missing), Some(SkipReason::IdentityUnavailable));
+        assert_eq!(check(&artifact), Some(SkipReason::IdentityUnavailable));
+        assert_eq!(check(&peer), None);
+        std::fs::rename(&nested, root.join("moved-aside")).unwrap();
+        std::fs::create_dir(&nested).unwrap();
+        assert_eq!(check(&nested), Some(SkipReason::IdentityMismatch));
+        assert_eq!(cleanup_root_skip(&roots, &shortcut, true, false), Some(SkipReason::IdentityMismatch));
+        assert_eq!(check(&artifact), Some(SkipReason::IdentityMismatch));
+        assert_eq!(check(&peer), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clean_keeps_quarantined_data_and_rejects_a_retargeted_nested_root() {
+        let directory = tempfile::tempdir_in("/tmp").unwrap();
+        let parent = directory.path().canonicalize().unwrap();
+        let old = parent.join("old");
+        let peer = parent.join("peer");
+        let alias = parent.join("active");
+        let preserved = old.join("keep.o");
+        let selected = peer.join("clear.o");
+        std::fs::create_dir(&old).unwrap();
+        std::fs::create_dir(&peer).unwrap();
+        std::fs::write(&preserved, b"keep").unwrap();
+        std::fs::write(&selected, b"clear").unwrap();
+        std::os::unix::fs::symlink(&old, &alias).unwrap();
+        // The parent remains valid, but cannot authorize a replaced nested root.
+        let roots = capture_cleanup_roots(&[parent.clone(), alias.clone(), peer.clone()]);
+        let config = Config::default();
+        let collector = emergency_test_collector(&[(&parent, 50)]);
+        let check = |path: &Path| clean_mutation_skip(&roots, &config.scanner, &collector, path, None);
+        let executor = DeletionExecutor::new(
+            DeletionConfig {
+                check_open_files: false,
+                mode: DeletionMode::Quarantine,
+                quarantine_roots: vec![old.clone(), peer.clone()],
+                ..DeletionConfig::default()
+            },
+            None,
+        );
+        let plan = executor.plan(vec![
+            clean_receipt_candidate(&preserved),
+            clean_receipt_candidate(&selected),
+        ]);
+        assert_eq!(plan.candidates.len(), 2);
+        let replacement = parent.join("new-link");
+        std::os::unix::fs::symlink(&peer, &replacement).unwrap();
+        std::fs::rename(replacement, alias).unwrap();
+        let report = executor.execute(&plan, Some(&check));
+        assert_eq!(report.skipped_by_reason.get("identity_mismatch"), Some(&1));
+        assert_eq!(report.items_quarantined, 1);
+        assert_eq!(report.bytes_freed, 0);
+        assert_eq!(std::fs::read(preserved).unwrap(), b"keep");
+        let records = QuarantineStore::under(&peer).records().unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].original_path, selected);
+        assert_eq!(std::fs::read(&records[0].quarantine_path).unwrap(), b"clear");
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn automatic_cleanup_stops_when_capacity_recovers_inside_the_cache_ttl() {
         for remaining in [500, usize::MAX] {
             let directory = tempfile::tempdir_in("/tmp").unwrap();
-            let first = directory.path().join("first-target");
-            let second = directory.path().join("second-target");
+            let root = directory.path().canonicalize().unwrap();
+            let first = root.join("first-target");
+            let second = root.join("second-target");
             for target in [&first, &second] {
                 std::fs::create_dir(target).unwrap();
                 std::fs::write(target.join("a.o"), b"obj").unwrap();
@@ -23127,9 +23228,12 @@ mod tests {
                 available: AtomicUsize::new(50),
             });
             let after_removal = std::sync::Arc::clone(&platform);
-            let collector =
-                std::sync::Arc::new(FsStatsCollector::new(platform, Duration::from_hours(1)));
-            let pressure = build_pressure_check(Some(10.0), collector).unwrap();
+            let collector = FsStatsCollector::new(platform, Duration::from_hours(1));
+            let roots = capture_cleanup_roots(&[root]);
+            let config = Config::default();
+            let pressure = |path: &Path| {
+                clean_mutation_skip(&roots, &config.scanner, &collector, path, Some(10.0))
+            };
             let executor = DeletionExecutor::new(
                 DeletionConfig {
                     check_open_files: false,
@@ -23149,7 +23253,7 @@ mod tests {
             plan.candidates
                 .sort_by_key(|candidate| candidate.path != first);
             assert_eq!(plan.candidates.len(), 2);
-            let report = executor.execute(&plan, Some(pressure.as_ref()));
+            let report = executor.execute(&plan, Some(&pressure));
             assert_eq!(report.items_deleted, 1);
             assert_eq!(report.items_failed, 0);
             let reason = if remaining == usize::MAX {
@@ -23322,7 +23426,7 @@ mod tests {
         std::fs::create_dir(&peer).unwrap();
         let alias = parent.join("active");
         std::os::unix::fs::symlink(&root, &alias).unwrap();
-        let roots = capture_emergency_roots(&[root.clone(), alias.clone(), peer.clone()]);
+        let roots = capture_cleanup_roots(&[root.clone(), alias.clone(), peer.clone()]);
         let platform = std::sync::Arc::new(EmergencyInodePlatform::new(&parent));
         let collector = FsStatsCollector::new(platform.clone(), Duration::ZERO);
         let args = EmergencyArgs {
@@ -23363,7 +23467,7 @@ mod tests {
         };
         let goals = |paths: &[PathBuf]| {
             emergency_recovery_goals(
-                &capture_emergency_roots(paths),
+                &capture_cleanup_roots(paths),
                 &args,
                 &collector,
                 platform.as_ref(),
@@ -23413,7 +23517,7 @@ mod tests {
         std::fs::create_dir(&old).unwrap();
         std::fs::create_dir(&peer).unwrap();
         std::os::unix::fs::symlink(&old, &alias).unwrap();
-        let roots = capture_emergency_roots(&[alias.clone(), peer.clone()]);
+        let roots = capture_cleanup_roots(&[alias.clone(), peer.clone()]);
         let platform = std::sync::Arc::new(EmergencyInodePlatform::new(&parent));
         platform.stats.lock().available_bytes = 20;
         let collector = FsStatsCollector::new(platform.clone(), Duration::ZERO);
@@ -23539,7 +23643,7 @@ mod tests {
             assert!(!first.exists());
             assert!(second.exists());
             let goals = emergency_recovery_goals(
-                &capture_emergency_roots(std::slice::from_ref(&root)),
+                &capture_cleanup_roots(std::slice::from_ref(&root)),
                 &args,
                 &collector,
                 platform.as_ref(),
@@ -23713,7 +23817,7 @@ mod tests {
                 *platform.inodes.lock() = None;
             }
             let goals = emergency_recovery_goals(
-                &capture_emergency_roots(std::slice::from_ref(&root)),
+                &capture_cleanup_roots(std::slice::from_ref(&root)),
                 &args,
                 &collector,
                 platform.as_ref(),
@@ -23788,13 +23892,11 @@ mod tests {
                 None,
             );
             let plan = executor.plan(candidates);
-            let collector = emergency_test_collector(&[(&root, 50)]);
             let mut output = Vec::new();
-            let report = run_confirmed_cleanup(
+            let report = run_confirmed_cleanup_with_check(
                 &executor,
                 &plan,
-                None,
-                &collector,
+                &|_| None,
                 &mut io::Cursor::new(answers),
                 &mut output,
             )
@@ -23848,11 +23950,10 @@ mod tests {
             None,
         );
         let plan = executor.plan(candidates);
-        let report = run_confirmed_cleanup(
+        let report = run_confirmed_cleanup_with_check(
             &executor,
             &plan,
-            None,
-            &emergency_test_collector(&[(&root, 50)]),
+            &|_| None,
             &mut io::Cursor::new("all\n"),
             &mut Vec::new(),
         )
@@ -23901,11 +24002,10 @@ mod tests {
             clean_receipt_candidate(&second),
         ]);
         let mut input = io::BufReader::new(io::Read::chain(io::Cursor::new("y\n"), BrokenInput));
-        let failure = run_confirmed_cleanup(
+        let failure = run_confirmed_cleanup_with_check(
             &executor,
             &plan,
-            None,
-            &emergency_test_collector(&[(&root, 50)]),
+            &|_| None,
             &mut input,
             &mut Vec::new(),
         )
