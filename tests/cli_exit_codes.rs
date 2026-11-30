@@ -513,6 +513,9 @@ fn emergency_byte_target_reports_capacity_and_can_require_it() {
             "--target-free",
             target,
         ];
+        if target == "100" {
+            args.push("--force");
+        }
         if required {
             args.push("--require-target");
         }
@@ -534,7 +537,7 @@ fn emergency_byte_target_reports_capacity_and_can_require_it() {
 fn emergency_fixture_command(directory: &Path, root: &Path, yes: bool) -> Output {
     let mut command = Command::new(common::sbh_bin_path());
     command
-        .args(["--json", "emergency", "--target-free", "100"])
+        .args(["--json", "emergency", "--target-free", "100", "--force"])
         .arg(root)
         .env("HOME", directory.join("home"))
         .env("XDG_CONFIG_HOME", directory.join("config"))
@@ -572,6 +575,51 @@ fn quarantined_emergency_fixture(
         )
         .unwrap();
     (root, record)
+}
+
+/// A high free-space goal must not use emergency deletion rules merely
+/// because --yes was supplied. Reject before even opening a quarantine store.
+#[cfg(unix)]
+#[test]
+fn emergency_extended_target_is_rejected_before_quarantine_or_receipt_writes() {
+    use storage_ballast_helper::scanner::quarantine::QuarantineStore;
+
+    let directory = tempfile::tempdir().unwrap();
+    let (root, record) = quarantined_emergency_fixture(directory.path(), 3);
+    let bad_config = directory.path().join("bad-config.toml");
+    fs::write(&bad_config, "[").unwrap();
+    let receipts = directory.path().join("receipts");
+    let output = Command::new(common::sbh_bin_path())
+        .arg("--config")
+        .arg(&bad_config)
+        .args(["--json", "emergency", "--yes", "--target-free", "25"])
+        .arg(&root)
+        .arg("--receipt-dir")
+        .arg(&receipts)
+        .env("HOME", directory.path().join("home"))
+        .env("XDG_CONFIG_HOME", directory.path().join("config"))
+        .env("XDG_DATA_HOME", directory.path().join("data"))
+        .env("XDG_STATE_HOME", directory.path().join("state"))
+        .env("SBH_USE_XDG_PATHS", "1")
+        .env_remove("SBH_TEST_MODE")
+        .env_remove("SBH_TEST_FS_STATS")
+        .output()
+        .expect("run guarded emergency recovery");
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(stderr(&output).contains("--force"), "{output:?}");
+    assert!(stderr(&output).contains("sbh clean"), "{output:?}");
+    assert_eq!(fs::read(record.quarantine_path.join("a.o")).unwrap(), b"obj");
+    assert_eq!(
+        QuarantineStore::under(&root)
+            .record("emergency-held")
+            .unwrap()
+            .unwrap(),
+        record,
+    );
+    for absent in ["receipts", "home", "config", "data", "state"] {
+        assert!(!directory.path().join(absent).exists(), "{absent}");
+    }
+    assert_eq!(fs::read(bad_config).unwrap(), b"[");
 }
 
 /// Merely asking for emergency recovery must not discard an undo copy before

@@ -2415,12 +2415,20 @@ After a quarantine drain physically removes payloads and finalizes their recover
 
 The emergency command scans the specified paths, scores candidates using the standard multi-factor engine, and presents them for immediate deletion. With `--yes`, it executes deletions immediately without interactive confirmation, prioritizing the highest-scoring candidates until the target free space is reached or all candidates are exhausted. Because no config is read, `--min-age <MINUTES>` (default 5) is the only age floor: artifacts modified more recently are left alone, and `--min-age 0` reclaims fresh builds too. Every candidate is printed with its decision id (`id <hex>` in the plan, `candidates[].decision_id` in `--json`), the same id `sbh scan` and `sbh clean` would record, so a later `sbh explain --id` can be matched against what emergency acted on.
 
+The normal emergency byte target is 10% free. A larger `--target-free` requires
+`--force` because emergency admits Review-classified artifacts that ordinary
+cleanup retains. The command rejects an unacknowledged larger target before
+scanning or purging quarantine. Use `sbh clean --target-free N` for routine
+headroom maintenance. `--force` acknowledges only the larger recovery target;
+`--yes` or interactive consent and every protection, identity, age and open-file
+check still apply. Emergency uses this built-in ceiling without reading config.
+
 The final report measures available bytes on each requested path, including
 when the scan finds no candidates. A script can require verified headroom
 before restarting work.
 
 ```bash
-sbh emergency /data --target-free 15 --require-target --yes
+sbh emergency /data --target-free 15 --force --require-target --yes
 ```
 
 Success then requires verified recovery on every path. An unmet target exits

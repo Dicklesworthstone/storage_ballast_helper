@@ -807,6 +807,11 @@ struct VersionArgs {
     verbose: bool,
 }
 
+// Emergency uses built-in policy even when configuration is unreadable. Keep
+// its ordinary recovery ceiling tied to the default target, so an unattended
+// routine sweep cannot silently opt into emergency Review-class deletion.
+const EMERGENCY_RECOVERY_TARGET_PCT: f64 = 10.0;
+
 #[derive(Debug, Clone, Args, Serialize)]
 struct EmergencyArgs {
     /// Write completion receipts in this private directory (can be on another filesystem).
@@ -815,9 +820,13 @@ struct EmergencyArgs {
     /// Paths to target for emergency recovery.
     #[arg(value_name = "PATH")]
     paths: Vec<PathBuf>,
-    /// Target free percentage to recover immediately.
-    #[arg(long, default_value_t = 10.0, value_name = "PERCENT", value_parser = parse_free_percentage)]
+    /// Target free percentage to recover immediately. Above 10% requires --force.
+    #[arg(long, default_value_t = EMERGENCY_RECOVERY_TARGET_PCT, value_name = "PERCENT", value_parser = parse_free_percentage)]
     target_free: f64,
+    /// Allow an extended byte recovery target above 10%. Confirmation and
+    /// all age, source, protection, identity, and open-file checks still apply.
+    #[arg(long)]
+    force: bool,
     /// Return a nonzero exit status unless every requested path's byte target
     /// is verified after cleanup. An inode target already requires verification.
     #[arg(long)]
@@ -841,7 +850,8 @@ impl Default for EmergencyArgs {
         Self {
             paths: Vec::new(),
             receipt_dir: None,
-            target_free: 10.0,
+            target_free: EMERGENCY_RECOVERY_TARGET_PCT,
+            force: false,
             require_target: false,
             target_free_inodes: None,
             yes: false,
@@ -18356,6 +18366,24 @@ fn require_emergency_authorization(yes: bool, interactive: bool) -> Result<(), C
     Ok(())
 }
 
+/// A large free-space goal is a separate opt-in from confirmation: emergency
+/// admits Review candidates that routine cleanup would keep. Do not read the
+/// configuration or inspect/mutate a scan root to authorize this escalation.
+fn require_emergency_recovery_target(args: &EmergencyArgs) -> Result<(), CliError> {
+    if !(0.0..=100.0).contains(&args.target_free) {
+        return Err(CliError::User(
+            "emergency --target-free must be finite and within 0..=100".to_string(),
+        ));
+    }
+    if args.target_free > EMERGENCY_RECOVERY_TARGET_PCT && !args.force {
+        return Err(CliError::User(format!(
+            "emergency --target-free {}% exceeds the built-in {EMERGENCY_RECOVERY_TARGET_PCT}% recovery ceiling; use `sbh clean --target-free {}` for routine cleanup, or add --force to explicitly extend emergency recovery (all safety checks still apply)",
+            args.target_free, args.target_free,
+        )));
+    }
+    Ok(())
+}
+
 /// An inode target is an additional explicit recovery goal. Byte-only clean
 /// and emergency commands keep their existing stopping rule.
 fn emergency_pressure_skip(
@@ -18957,6 +18985,7 @@ fn emergency_completion_result(
 fn run_emergency(cli: &Cli, args: &EmergencyArgs) -> Result<(), CliError> {
     // This must precede every mutation, including permanent quarantine purge.
     require_emergency_authorization(args.yes, io::stdout().is_terminal())?;
+    require_emergency_recovery_target(args)?;
     let start = std::time::Instant::now();
 
     // Use defaults only — no config file or pre-cleanup ledger writes.
@@ -23635,6 +23664,74 @@ mod tests {
                 Some(SkipReason::PressureUnavailable)
             );
         }
+    }
+
+    #[test]
+    fn emergency_extended_target_requires_force_without_weakening_consent_or_validation() {
+        let cli = Cli::try_parse_from(["sbh", "emergency", "--yes"]).unwrap();
+        let Command::Emergency(defaults) = cli.command else {
+            panic!("expected emergency");
+        };
+        assert!(!defaults.force);
+        assert!((defaults.target_free - EMERGENCY_RECOVERY_TARGET_PCT).abs() < f64::EPSILON);
+        assert!(require_emergency_recovery_target(&defaults).is_ok());
+
+        for target in [0.0, 0.1, 10.0, 10.01, 25.0, 100.0] {
+            for force in [false, true] {
+                let args = EmergencyArgs {
+                    target_free: target,
+                    force,
+                    yes: true,
+                    ..EmergencyArgs::default()
+                };
+                let result = require_emergency_recovery_target(&args);
+                if force || target <= EMERGENCY_RECOVERY_TARGET_PCT {
+                    assert!(result.is_ok(), "target={target} force={force}");
+                } else {
+                    let error = result.unwrap_err();
+                    assert_eq!(error.exit_code(), 1);
+                    assert!(error.to_string().contains("--force"));
+                    assert!(error.to_string().contains("sbh clean"));
+                }
+            }
+        }
+
+        for target in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0, 101.0] {
+            let args = EmergencyArgs {
+                target_free: target,
+                force: true,
+                ..EmergencyArgs::default()
+            };
+            assert!(require_emergency_recovery_target(&args).is_err());
+        }
+
+        let cli = Cli::try_parse_from([
+            "sbh", "emergency", "--target-free", "25", "--force",
+        ])
+        .unwrap();
+        let Command::Emergency(forced) = cli.command else {
+            panic!("expected emergency");
+        };
+        assert!(forced.force);
+        assert!(!forced.yes, "force does not imply deletion consent");
+        assert!(require_emergency_recovery_target(&forced).is_ok());
+        assert!(require_emergency_authorization(forced.yes, false).is_err());
+    }
+
+    #[test]
+    fn emergency_help_names_the_extended_target_boundary_and_preserved_checks() {
+        let mut command = Cli::command();
+        let help = command
+            .find_subcommand_mut("emergency")
+            .unwrap()
+            .render_long_help()
+            .to_string()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(help.contains("Above 10% requires --force"), "{help}");
+        assert!(help.contains("--force"), "{help}");
+        assert!(help.contains("open-file checks still apply"), "{help}");
     }
 
     #[test]

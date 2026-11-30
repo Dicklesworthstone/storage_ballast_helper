@@ -655,7 +655,7 @@ fn emergency_prints_decision_ids_and_writes_no_ledger() {
     command
         .args(["--json", "emergency"])
         .arg(&root_json)
-        .args(["--yes", "--target-free", "100", "--min-age", "0", "--receipt-dir"])
+        .args(["--yes", "--force", "--target-free", "100", "--min-age", "0", "--receipt-dir"])
         .arg(&receipts)
         .env("HOME", &home)
         .env_remove("XDG_DATA_HOME")
@@ -741,7 +741,7 @@ fn emergency_prints_decision_ids_and_writes_no_ledger() {
     command
         .arg("emergency")
         .arg(&root_human)
-        .args(["--yes", "--target-free", "100", "--min-age", "0", "--receipt-dir"])
+        .args(["--yes", "--force", "--target-free", "100", "--min-age", "0", "--receipt-dir"])
         .arg(&receipts)
         .env("SBH_OUTPUT_FORMAT", "human")
         .env("HOME", &home)
