@@ -179,6 +179,48 @@ fn sustained_writer_keeps_protection_when_the_immediate_forecast_takes_over() {
 }
 
 #[test]
+fn imminent_writer_can_be_confirmed_before_the_long_forecast_warms_up() {
+    // After 150 seconds at 2 MB/s the burst median still projects nearly
+    // 48 minutes after another 6 GB is consumed. Distinguish a full minute
+    // of 100 MB/s writes from the same loss in one late spike or across an
+    // unobserved minute. The disk has only 57 seconds left at the new rate.
+    let start = Instant::now();
+    let threshold = 5_680_000_000;
+    let mut estimator = DiskRateEstimator::new(0.3, 0.1, 0.8, 5);
+    let mut free = 12_000_000_000;
+    estimator.update(free, start, threshold);
+    for second in (5..=150_u64).step_by(5) {
+        free -= 10_000_000;
+        estimator.update(free, start + Duration::from_secs(second), threshold);
+    }
+
+    let mut spike = estimator.clone();
+    let mut sparse = estimator.clone();
+    let mut remaining = free;
+    for second in (5..=60_u64).step_by(5) {
+        remaining -= 500_000_000;
+        let at = start + Duration::from_secs(150 + second);
+        let steady = estimator.update(remaining, at, threshold);
+        let spiking_free = free - second.saturating_sub(40) * 300_000_000;
+        let transient = spike.update(spiking_free, at, threshold);
+        if second == 60 {
+            assert_eq!(spiking_free, remaining);
+            assert!(steady.burst_state.calibrated);
+            assert_eq!(steady.burst_state.median_rate, 2_000_000.0);
+            assert_eq!(steady.forecast_rate_bytes_per_second, Some(100_000_000.0));
+            let action = |sample: &RateEstimate| policy().evaluate(sample, 9.0, "/data".into());
+            assert!(action(&steady).should_release_ballast(), "{steady:?}");
+            let single_interval = sparse.update(remaining, at, threshold);
+            for unconfirmed in [transient, single_interval] {
+                assert!(unconfirmed.seconds_to_threshold <= 300.0);
+                assert!(unconfirmed.forecast_rate_bytes_per_second.is_none());
+                assert!(!action(&unconfirmed).should_release_ballast(), "{unconfirmed:?}");
+            }
+        }
+    }
+}
+
+#[test]
 fn transient_writer_near_a_boundary_does_not_gain_sustained_authority() {
     let mut estimator = DiskRateEstimator::new(0.3, 0.1, 0.8, 5);
     let start = Instant::now();

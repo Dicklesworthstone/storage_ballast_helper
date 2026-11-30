@@ -378,9 +378,6 @@ impl DiskRateEstimator {
     /// crossing a nearby pressure boundary.
     fn forecast_rate(&self, free_bytes: u64, at: Instant, threshold_distance: u64) -> Option<f64> {
         let elapsed = at.checked_duration_since(self.forecast_history.front()?.at)?;
-        if elapsed < FORECAST_HISTORY_MIN {
-            return None;
-        }
         let danger_distance = if threshold_distance == 0 {
             free_bytes
         } else {
@@ -389,10 +386,20 @@ impl DiskRateEstimator {
         let immediate_danger =
             project_time(self.ewma_rate, danger_distance as f64) <= FORECAST_FAST_HORIZON;
 
-        let window = elapsed.min(FORECAST_HISTORY_WINDOW);
-        let net_rate = self.trend_rate(free_bytes, at, window)?;
+        // The five-minute minimum belongs to the long-window trend. A newly
+        // monitored disk can fill before then. Its immediate forecast can
+        // already be corroborated by a full minute of measured drain.
+        if !immediate_danger && elapsed < FORECAST_HISTORY_MIN {
+            return None;
+        }
+        let long_window_rate =
+            || self.trend_rate(free_bytes, at, elapsed.min(FORECAST_HISTORY_WINDOW));
         if !self.recent_change_observed(at) {
-            return (!immediate_danger).then_some(net_rate);
+            return if immediate_danger {
+                None
+            } else {
+                long_window_rate()
+            };
         }
 
         // A new steady writer (or sustained recovery) must not wait half a
@@ -428,6 +435,7 @@ impl DiskRateEstimator {
             return (consistent && min_rate > 0.0 && projection_rate <= 2.0 * min_rate)
                 .then_some(projection_rate);
         }
+        let net_rate = long_window_rate()?;
         let changed = recent_rate.signum() != net_rate.signum()
             || recent_rate.abs() > 2.0 * net_rate.abs()
             || 2.0 * recent_rate.abs() < net_rate.abs();
