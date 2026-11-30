@@ -2432,7 +2432,7 @@ before restarting work.
 sbh emergency /data --target-free 15 --force --require-target --yes
 ```
 
-Success then requires verified recovery on every path. An unmet target exits
+Success then requires verified recovery on every path. When all requested byte and inode targets are already met, verified recovery reports the measurements immediately and skips the directory walk. A quarantine drain that supplies the remaining headroom also avoids a subsequent scan. An unmet target exits
 1, unavailable evidence exits 2, and either condition after a completed removal
 exits 4. Without `--require-target`, byte-only cleanup keeps its usual exit
 behavior. Both modes report the measured outcome in `--json` under

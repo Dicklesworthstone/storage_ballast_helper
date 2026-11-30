@@ -533,6 +533,33 @@ fn emergency_byte_target_reports_capacity_and_can_require_it() {
     }
 }
 
+/// Repeated verified-recovery requests should observe capacity without
+/// reopening the quarantine inventory or walking the artifact tree.
+#[cfg(unix)]
+#[test]
+fn verified_emergency_skips_quarantine_and_walk_on_an_already_recovered_filesystem() {
+    use storage_ballast_helper::scanner::quarantine::QuarantineStore;
+
+    let directory = disk_tempdir();
+    let config = config_in(directory.path());
+    let (root, record) = quarantined_emergency_fixture(directory.path(), 3);
+    fs::create_dir_all(root.join("build/debug/deps")).unwrap();
+    let result = sbh(
+        &config,
+        &[
+            "--json", "emergency", "--yes", "--require-target", "--target-free", "0",
+            root.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(result.status.code(), Some(0), "{result:?}");
+    let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(report["scanned_directories"], 0, "{report}");
+    assert_eq!(report["quarantine_drain"]["candidates_count"], 0, "{report}");
+    assert_eq!(report["items_deleted"], 0);
+    assert_eq!(report["recovery_goals"][0]["targets_met"], true);
+    assert_eq!(QuarantineStore::under(&root).record("emergency-held").unwrap(), Some(record));
+}
+
 #[cfg(unix)]
 fn emergency_fixture_command(directory: &Path, root: &Path, yes: bool) -> Output {
     let mut command = Command::new(common::sbh_bin_path());

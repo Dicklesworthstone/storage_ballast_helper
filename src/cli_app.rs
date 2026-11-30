@@ -18924,9 +18924,8 @@ fn drain_emergency_quarantine(
     Ok(report)
 }
 
-/// Obtain the executor's report defaults without a process sweep or mutation.
-#[cfg(test)]
-fn empty_emergency_report() -> DeletionReport {
+/// Build a no-work result without surveying processes or touching candidates.
+fn empty_emergency_batch() -> (DeletionPlan, DeletionReport) {
     let executor = DeletionExecutor::new(
         DeletionConfig {
             check_open_files: false,
@@ -18934,7 +18933,14 @@ fn empty_emergency_report() -> DeletionReport {
         },
         None,
     );
-    executor.execute(&executor.plan(Vec::new()), None)
+    let plan = executor.plan(Vec::new());
+    let report = executor.execute(&plan, None);
+    (plan, report)
+}
+
+#[cfg(test)]
+fn empty_emergency_report() -> DeletionReport {
+    empty_emergency_batch().1
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -19108,6 +19114,30 @@ fn run_emergency(cli: &Cli, args: &EmergencyArgs) -> Result<(), CliError> {
     let pressure_check = |path: &Path| {
         emergency_mutation_skip(&recovery_roots, &collector, platform.as_ref(), path, args)
     };
+    // Scripts requesting a verified recovery can stop as soon as every
+    // original root has fresh evidence for every requested resource. Ordinary
+    // best-effort runs keep their candidate inventory even on healthy disks.
+    let finish_if_recovered = |quarantine: &EmergencyQuarantineReport| -> Result<bool, CliError> {
+        if !args.require_target && args.target_free_inodes.is_none() {
+            return Ok(false);
+        }
+        let goals = emergency_recovery_goals(&recovery_roots, args, &collector, platform.as_ref());
+        if goals.is_empty()
+            || goals
+                .iter()
+                .any(|goal| goal.issue.is_some() || !goal.targets_met)
+        {
+            return Ok(false);
+        }
+        let (plan, report) = empty_emergency_batch();
+        finish_emergency_report(
+            cli, &plan, report, quarantine, 0, start.elapsed(), &goals, None,
+        )?;
+        Ok(true)
+    };
+    if finish_if_recovered(&EmergencyQuarantineReport::default())? {
+        return Ok(());
+    }
     let receipts = std::sync::Arc::new(EmergencyReceipts::new(args.receipt_dir.clone()));
     let quarantine = drain_emergency_quarantine(
         &root_paths,
@@ -19124,6 +19154,10 @@ fn run_emergency(cli: &Cli, args: &EmergencyArgs) -> Result<(), CliError> {
             )
         },
     )?;
+
+    if !quarantine.removals.is_empty() && finish_if_recovered(&quarantine)? {
+        return Ok(());
+    }
 
     // Marker-only protection: honors .sbh-protect files on disk, no config patterns.
     let protection = ProtectionRegistry::marker_only();
