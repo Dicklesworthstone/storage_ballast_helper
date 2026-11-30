@@ -709,8 +709,9 @@ fn opaque_tree_allocated_size(
 /// the newest modification time seen, both bounded by the entry budget.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OpaqueTreeProbe {
-    /// Allocated bytes of everything below the root (the root's own blocks
-    /// are the caller's).
+    /// Allocated bytes attributable to the visited entries below the root.
+    /// Inodes also linked outside the measured set contribute zero. The
+    /// caller accounts for the root directory's own blocks.
     pub allocated_bytes: u64,
     /// False when the budget, a cancel, or an unreadable subtree cut the walk
     /// short: `allocated_bytes` is then a lower bound and `newest_mtime` may
@@ -786,22 +787,17 @@ pub(crate) fn opaque_tree_probe(
     budget: usize,
     cancel: &AtomicBool,
 ) -> OpaqueTreeProbe {
-    let mut total: u64 = 0;
+    let mut allocation = ReclaimableAllocation::default();
     let mut newest: Option<SystemTime> = None;
     let mut signals = StructuralSignals::default();
     let mut seen: usize = 0;
     let mut complete = true;
     let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
-    // Multiply-linked inodes are counted once, matching `du`: the second link
-    // frees nothing, so counting it would break the "reclaiming this frees N
-    // bytes" property that `allocated_size` exists to preserve. Only entries
-    // with nlink > 1 are tracked, so the set stays empty for ordinary trees.
-    let mut linked: HashSet<(u64, u64)> = HashSet::new();
 
     while let Some((dir, depth)) = stack.pop() {
         if cancel.load(Ordering::Relaxed) {
             return OpaqueTreeProbe {
-                allocated_bytes: total,
+                allocated_bytes: allocation.bytes(),
                 complete: false,
                 truncated: true,
                 newest_mtime: newest,
@@ -819,7 +815,7 @@ pub(crate) fn opaque_tree_probe(
         for entry in entries {
             if cancel.load(Ordering::Relaxed) {
                 return OpaqueTreeProbe {
-                    allocated_bytes: total,
+                    allocated_bytes: allocation.bytes(),
                     complete: false,
                     truncated: true,
                     newest_mtime: newest,
@@ -835,7 +831,7 @@ pub(crate) fn opaque_tree_probe(
             seen += 1;
             if seen > budget {
                 return OpaqueTreeProbe {
-                    allocated_bytes: total,
+                    allocated_bytes: allocation.bytes(),
                     complete: false,
                     truncated: true,
                     newest_mtime: newest,
@@ -867,25 +863,14 @@ pub(crate) fn opaque_tree_probe(
                 newest = Some(newest.map_or(modified, |seen_newest| seen_newest.max(modified)));
             }
             note_opaque_signal(&mut signals, depth, &entry, meta.is_dir());
+            allocation.observe(&meta);
             if meta.is_dir() {
-                // Directory blocks count toward `du -sk`, which is what the
-                // deletion report and rch's reaper use to state "freed N KB".
-                // The caller contributes the root dir's own blocks.
-                total = total.saturating_add(allocated_size(&meta));
                 stack.push((entry.path(), depth + 1));
-            } else {
-                // A second link to an inode already counted frees nothing.
-                if let Some(key) = hardlink_key(&meta)
-                    && !linked.insert(key)
-                {
-                    continue;
-                }
-                total = total.saturating_add(allocated_size(&meta));
             }
         }
     }
     OpaqueTreeProbe {
-        allocated_bytes: total,
+        allocated_bytes: allocation.bytes(),
         complete,
         truncated: false,
         newest_mtime: newest,
@@ -947,7 +932,7 @@ fn sample_tree_activity(
     mut visit: impl FnMut(usize, &fs::DirEntry, &fs::Metadata) -> bool,
 ) -> OpaqueTreeProbe {
     let mut newest: Option<SystemTime> = None;
-    let mut allocated: u64 = 0;
+    let mut allocation = ReclaimableAllocation::default();
     let mut seen: usize = 0;
     let mut complete = true;
     let mut queue: VecDeque<(PathBuf, usize)> = VecDeque::from([(root.to_path_buf(), 0)]);
@@ -965,7 +950,7 @@ fn sample_tree_activity(
             if seen > max_entries {
                 // Truncated: the size is a lower bound on the sampled tree.
                 return OpaqueTreeProbe {
-                    allocated_bytes: allocated,
+                    allocated_bytes: allocation.bytes(),
                     complete: false,
                     truncated: true,
                     newest_mtime: newest,
@@ -979,7 +964,7 @@ fn sample_tree_activity(
             if meta.file_type().is_symlink() || !visit(depth, &entry, &meta) {
                 continue;
             }
-            allocated = allocated.saturating_add(allocated_size(&meta));
+            allocation.observe(&meta);
             if let Ok(modified) = meta.modified() {
                 newest = Some(newest.map_or(modified, |seen_newest| seen_newest.max(modified)));
             }
@@ -989,7 +974,7 @@ fn sample_tree_activity(
         }
     }
     OpaqueTreeProbe {
-        allocated_bytes: allocated,
+        allocated_bytes: allocation.bytes(),
         complete,
         truncated: false,
         newest_mtime: newest,
@@ -1090,24 +1075,61 @@ pub fn classify_dir_as_walked(
     }
 }
 
-/// Identity of a multiply-linked file, for counting its blocks exactly once.
-///
-/// Returns `None` for single-link files (the common case) so callers do not pay
-/// set insertions for a tree with no hardlinks, and on non-Unix where the link
-/// count is unavailable.
-fn hardlink_key(meta: &fs::Metadata) -> Option<(u64, u64)> {
+/// Count blocks that can be released by removing the entries in one candidate.
+/// An inode also linked into a shared store survives removal of the candidate.
+#[derive(Default)]
+struct ReclaimableAllocation {
+    unshared: u64,
+    // Only multiply-linked non-directories require bookkeeping. The caller's
+    // listing or probe budget bounds the map, including on incomplete scans.
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if meta.nlink() > 1 {
-            return Some((meta.dev(), meta.ino()));
+    shared: HashMap<(u64, u64), LinkAllocation>,
+}
+
+#[cfg(unix)]
+struct LinkAllocation {
+    observed: u64,
+    required: u64,
+    bytes: u64,
+}
+
+impl ReclaimableAllocation {
+    fn observe(&mut self, meta: &fs::Metadata) {
+        let bytes = allocated_size(meta);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            // A directory's link count includes its children's parent links.
+            if !meta.is_dir() && meta.nlink() > 1 {
+                let links = self
+                    .shared
+                    .entry((meta.dev(), meta.ino()))
+                    .or_insert(LinkAllocation {
+                        observed: 0,
+                        required: meta.nlink(),
+                        bytes,
+                    });
+                links.observed += 1;
+                links.required = links.required.max(meta.nlink());
+                links.bytes = bytes;
+                return;
+            }
         }
-        None
+        self.unshared = self.unshared.saturating_add(bytes);
     }
-    #[cfg(not(unix))]
-    {
-        let _ = meta;
-        None
+
+    fn bytes(self) -> u64 {
+        #[cfg(unix)]
+        {
+            self.shared
+                .into_values()
+                .filter(|links| links.observed == links.required)
+                .fold(self.unshared, |total, links| total.saturating_add(links.bytes))
+        }
+        #[cfg(not(unix))]
+        {
+            self.unshared
+        }
     }
 }
 
@@ -1636,6 +1658,7 @@ fn process_directory(
         read
     };
     let reservation = ReadReservation::new(&windows.reads, dir_path, &read);
+    let mut allocation = ReclaimableAllocation::default();
     let mut names_this_visit = 0;
     while !read.is_exhausted() {
         // Large flat directories can take a long time to iterate. Honor
@@ -1787,13 +1810,7 @@ fn process_directory(
         // skips this (see `DirectoryWalker::without_file_sizes`).
         if measure_files && !is_dir {
             match entry.metadata() {
-                Ok(child_meta) => {
-                    // Allocated blocks, not apparent length (see `allocated_size`):
-                    // sparse files must not inflate the directory's reclaim estimate.
-                    read.content_size = read
-                        .content_size
-                        .saturating_add(allocated_size(&child_meta));
-                }
+                Ok(child_meta) => allocation.observe(&child_meta),
                 Err(_) => read.entries_incomplete = true,
             }
         }
@@ -1807,6 +1824,10 @@ fn process_directory(
             // Apply it below, every time a retained listing is dispatched.
             Arc::make_mut(&mut read.children).push(name_os);
         }
+    }
+
+    if measure_files {
+        read.content_size = allocation.bytes();
     }
 
     if read.reused {
@@ -2362,13 +2383,16 @@ pub fn immediate_file_bytes(dir: &Path) -> u64 {
     let Ok(entries) = fs::read_dir(dir) else {
         return 0;
     };
-    entries
+    let mut allocation = ReclaimableAllocation::default();
+    for meta in entries
         .take(MAX_ENTRIES_PER_DIR as usize)
         .flatten()
         .filter(|entry| entry.file_type().is_ok_and(|ft| ft.is_file()))
         .filter_map(|entry| entry.metadata().ok())
-        .map(|meta| allocated_size(&meta))
-        .fold(0u64, u64::saturating_add)
+    {
+        allocation.observe(&meta);
+    }
+    allocation.bytes()
 }
 
 /// Structural signals for one directory from its immediate children, for
@@ -5342,6 +5366,79 @@ mod tests {
             before, after,
             "hardlinks must not inflate the total: {before} -> {after}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_store_links_are_excluded_from_live_and_replayed_reclaim_estimates() {
+        let tmp = TempDir::new().unwrap();
+        let tree = tmp.path().join("cache");
+        let nested = tree.join("nested");
+        fs::create_dir_all(&nested).unwrap();
+        let file = tree.join("object");
+        fs::write(&file, vec![1u8; 256 * 1024]).unwrap();
+        fs::hard_link(&file, nested.join("alias")).unwrap();
+        let file_bytes = allocated_size(&fs::metadata(&file).unwrap());
+        let dir_bytes = allocated_size(&fs::metadata(&nested).unwrap());
+        let root_meta = fs::metadata(&tree).unwrap();
+        let cancel = AtomicBool::new(false);
+        let check = |expected| {
+            let probe = opaque_tree_probe(
+                &tree,
+                false,
+                device_id(&root_meta),
+                OPAQUE_SIZE_PROBE_BUDGET,
+                &cancel,
+            );
+            let replay = replay_opaque_tree_probe(&tree, &root_meta, false);
+            assert!(probe.complete && replay.complete);
+            assert_eq!(probe.allocated_bytes, expected);
+            assert_eq!(replay.allocated_bytes, expected);
+        };
+        assert!(file_bytes > 0);
+        check(dir_bytes + file_bytes);
+        // A new link outside the candidate retains all the file's blocks.
+        fs::hard_link(&file, tmp.path().join("store-object")).unwrap();
+        check(dir_bytes);
+        assert_eq!(immediate_file_bytes(&tree), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn partial_probes_only_credit_a_hardlinked_file_after_seeing_every_link() {
+        let tmp = TempDir::new().unwrap();
+        let tree = tmp.path().join("build-out");
+        fs::create_dir(&tree).unwrap();
+        let file = tree.join("a");
+        fs::write(&file, vec![2u8; 64 * 1024]).unwrap();
+        fs::hard_link(&file, tree.join("b")).unwrap();
+        let dir_meta = fs::metadata(&tree).unwrap();
+        let root_dev = device_id(&dir_meta);
+        let cancel = AtomicBool::new(false);
+        let allocated = allocated_size(&fs::metadata(&file).unwrap());
+        assert!(allocated > 0);
+
+        let cut = opaque_tree_probe(&tree, false, root_dev, 1, &cancel);
+        let sample = tree_newest_mtime(&tree, 1, TREE_IDLE_PROBE_MAX_DEPTH);
+        assert!(cut.truncated && sample.truncated);
+        assert_eq!(cut.allocated_bytes, 0);
+        assert_eq!(sample.allocated_bytes, 0);
+
+        let walked = || {
+            DirectoryWalker::new(test_config(tmp.path()), ProtectionRegistry::marker_only())
+                .walk()
+                .unwrap()
+                .into_iter()
+                .find(|entry| entry.path == tree)
+                .unwrap()
+        };
+        assert_eq!(immediate_file_bytes(&tree), allocated);
+        assert_eq!(walked().metadata.content_size_bytes, allocated);
+        fs::hard_link(&file, tmp.path().join("external")).unwrap();
+        assert_eq!(immediate_file_bytes(&tree), 0);
+        // With no attributable file bytes the ordinary walk uses the
+        // candidate directory's own allocation.
+        assert_eq!(walked().metadata.content_size_bytes, allocated_size(&dir_meta));
     }
 
     /// One unreadable subdirectory must not discard the whole measurement:
