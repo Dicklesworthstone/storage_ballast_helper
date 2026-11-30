@@ -394,26 +394,16 @@ impl DiskRateEstimator {
         }
         let long_window_rate =
             || self.trend_rate(free_bytes, at, elapsed.min(FORECAST_HISTORY_WINDOW));
-        if !self.recent_change_observed(at) {
+        let Some((recent_rates, recent_rate)) = self.recent_change_rates(free_bytes, at) else {
             return if immediate_danger {
                 None
             } else {
                 long_window_rate()
             };
-        }
+        };
 
-        // A new steady writer (or sustained recovery) must not wait half a
-        // fifteen-minute median window. Three non-overlapping measured windows
-        // must agree in sign and within a factor of two. A short burst followed
-        // by idle time or deletion therefore cannot establish a new regime.
-        let mut recent_rates = [0.0; 3];
-        let mut newer_consumption = 0.0;
-        for (step, rate) in (1..=3).zip(&mut recent_rates) {
-            let older = self.consumed_since(free_bytes, at, FORECAST_CHANGE_INTERVAL * step)?;
-            *rate = (older - newer_consumption) / FORECAST_CHANGE_INTERVAL.as_secs_f64();
-            newer_consumption = older;
-        }
-        let recent_rate = newer_consumption / (FORECAST_CHANGE_INTERVAL * 3).as_secs_f64();
+        // Three independently measured windows must agree before a new writer
+        // or sustained recovery can replace the long-window trend.
         let min_rate = recent_rates.into_iter().fold(f64::INFINITY, f64::min);
         let max_rate = recent_rates.into_iter().fold(f64::NEG_INFINITY, f64::max);
         let consistent = (min_rate > 0.0 && max_rate <= 2.0 * min_rate)
@@ -479,6 +469,40 @@ impl DiskRateEstimator {
             previous_delta = delta;
         }
         Some(-12.0 * covariance / seconds)
+    }
+
+    /// Compare three non-overlapping intervals spanning at least a minute.
+    /// Dense sampling supports fixed 20-second windows. At slower cadences,
+    /// use three actual counter differences so one long interval cannot be
+    /// mistaken for multiple independent observations.
+    fn recent_change_rates(&self, free_bytes: u64, at: Instant) -> Option<([f64; 3], f64)> {
+        let mut rates = [0.0; 3];
+        if self.recent_change_observed(at) {
+            let mut newer_consumption = 0.0;
+            for (step, rate) in (1..=3).zip(&mut rates) {
+                let older = self.consumed_since(free_bytes, at, FORECAST_CHANGE_INTERVAL * step)?;
+                *rate = (older - newer_consumption) / FORECAST_CHANGE_INTERVAL.as_secs_f64();
+                newer_consumption = older;
+            }
+            return Some((
+                rates,
+                newer_consumption / (FORECAST_CHANGE_INTERVAL * 3).as_secs_f64(),
+            ));
+        }
+
+        let mut observations = self.forecast_history.iter().rev();
+        let (mut newer_free, mut newer_at) = (free_bytes, at);
+        for rate in &mut rates {
+            let older = observations.find(|sample| {
+                newer_at.saturating_duration_since(sample.at) >= FORECAST_CHANGE_INTERVAL
+            })?;
+            let elapsed = newer_at.duration_since(older.at).as_secs_f64();
+            *rate = (i128::from(older.free_bytes) - i128::from(newer_free)) as f64 / elapsed;
+            newer_free = older.free_bytes;
+            newer_at = older.at;
+        }
+        let total = (i128::from(newer_free) - i128::from(free_bytes)) as f64;
+        Some((rates, total / at.duration_since(newer_at).as_secs_f64()))
     }
 
     /// Three interpolated windows are not three observations. In particular,
@@ -1416,6 +1440,32 @@ mod tests {
         assert!(estimate.forecast_rate_bytes_per_second.unwrap() < 20_000_000.0);
         assert!(estimate.seconds_to_exhaustion > 3600.0);
         assert!(!estimator.recent_change_observed(start + Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn slower_polls_recognize_a_confirmed_new_writer_and_its_stop() {
+        for intervals in [[30, 30, 30], [27, 41, 32], [60, 60, 60]] {
+            let (mut estimator, mut at, mut free) = warm_long_forecast();
+            for (index, interval) in intervals.into_iter().enumerate() {
+                at += Duration::from_secs(interval);
+                free -= 100_000_000 * interval;
+                let estimate = estimator.update(free, at, 0);
+                if index < 2 {
+                    // The first two drains could still be a short allocation burst.
+                    assert!(estimate.seconds_to_exhaustion > 3600.0, "{estimate:?}");
+                } else {
+                    assert_eq!(estimate.forecast_rate_bytes_per_second, Some(100_000_000.0));
+                    assert!(estimate.seconds_to_exhaustion < 15.0 * 60.0);
+                }
+            }
+            let estimate = intervals.map(|interval| {
+                at += Duration::from_secs(interval);
+                estimator.update(free, at, 0)
+            });
+            let estimate = &estimate[2];
+            assert_eq!(estimate.forecast_rate_bytes_per_second, Some(0.0));
+            assert!(estimate.seconds_to_exhaustion.is_infinite());
+        }
     }
 
     #[test]
