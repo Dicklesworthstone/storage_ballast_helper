@@ -39,8 +39,12 @@ not treated as a completed restore. Normal purge also syncs the payload removal
 before discarding the manifest.
 
 Purge and undo validate the manifest's id, containing directory, payload path,
-and recorded device/inode. They refuse substituted payloads and symlinked entry
-directories. A purge removes only the approved payload, not unrelated siblings
+and recorded inode against the opened store's current filesystem. Device
+numbers can change across a reboot, including on ZFS. New manifests also
+bind the store directory inode and the admitted payload type. Older manifests
+still require a regular file or directory with the recorded inode on the store
+filesystem. These checks also apply when recovering an interrupted transaction.
+Purge and undo refuse substituted payloads and symlinked entry directories. A purge removes only the approved payload, not unrelated siblings
 placed in its decision directory. An already missing payload contributes zero
 reclaimed bytes. Malformed manifests are not silently treated as valid deletion
 instructions; direct record/undo/purge requests fail, while a bulk inventory can

@@ -2051,6 +2051,7 @@ mod tests {
                     original_path: path.into(),
                     quarantine_path: "/quarantine/0123456789ab/held".into(),
                     device_id: 7,
+                    identity_anchor: None,
                     inode: 11,
                     size_bytes,
                     quarantined_at: 1,

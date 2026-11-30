@@ -16,8 +16,8 @@ use serde::{Serialize, de::DeserializeOwned};
 
 use super::budget::PurgeBudget;
 use super::{
-    QuarantineCompletion, QuarantineRecord, QuarantineStore, QuarantineUnavailable, RecoveryState,
-    RestoreOutcome, TransferAuthorization, now_secs,
+    QuarantineAnchor, QuarantineCompletion, QuarantineRecord, QuarantineStore, QuarantineUnavailable,
+    RecoveryState, RestoreOutcome, TransferAuthorization, now_secs,
 };
 use crate::core::errors::{Result, SbhError};
 
@@ -209,6 +209,29 @@ pub(super) fn read_record(store: &QuarantineStore, id: &str) -> Result<Option<Qu
     read_record_at(store, id, &root)
 }
 
+// The source was renamed into this store on the same filesystem. Its inode
+// survives a reboot, but its device number can change (e.g. on ZFS). Bind
+// the in-memory record to the opened store so selection, purge, and restore
+// all use the same current device. Never derive that device from the payload.
+fn read_store_manifest(
+    root: &Directory,
+    name: &OsStr,
+) -> io::Result<(QuarantineRecord, transaction::Identity)> {
+    let (mut record, manifest) = root.read_json_identified::<QuarantineRecord>(name)?;
+    let store = root.identity()?;
+    if manifest.device != store.device
+        || record
+            .identity_anchor
+            .is_some_and(|anchor| anchor.store_inode != store.inode)
+    {
+        return Err(invalid(
+            "quarantine manifest does not belong to the opened store",
+        ));
+    }
+    record.device_id = store.device;
+    Ok((record, manifest))
+}
+
 fn read_manifest_at(
     store: &QuarantineStore,
     id: &str,
@@ -216,12 +239,10 @@ fn read_manifest_at(
 ) -> Result<Option<(QuarantineRecord, bool)>> {
     validate_id(id).map_err(|e| SbhError::io(store.root(), e))?;
     let ((mut record, manifest_identity), pending) =
-        match root.read_json_identified::<QuarantineRecord>(OsStr::new(&format!("{id}.json"))) {
+        match read_store_manifest(root, OsStr::new(&format!("{id}.json"))) {
             Ok(record) => (record, false),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                match root
-                    .read_json_identified::<QuarantineRecord>(OsStr::new(&format!("{id}.pending")))
-                {
+                match read_store_manifest(root, OsStr::new(&format!("{id}.pending"))) {
                     Ok(record) => (record, true),
                     Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
                     Err(e) => return Err(SbhError::io(pending_path(store, id), e)),
@@ -300,7 +321,7 @@ fn recover_reservation(
     if root.inspect(OsStr::new(&pending))?.is_none() {
         return Ok(());
     }
-    let record = root.read_json::<QuarantineRecord>(OsStr::new(&pending))?;
+    let (record, _) = read_store_manifest(root, OsStr::new(&pending))?;
     validate_record(store, id, &record)?;
     if source_path != std::path::absolute(&record.original_path)?.as_path()
         || !source.identity.matches_record(&record)
@@ -383,7 +404,8 @@ fn quarantine_with_hook(
     let lock = lock_store(store.root()).map_err(unavailable)?;
     let root = Directory::from_locked(&lock).map_err(unavailable)?;
     source.verify().map_err(unavailable)?;
-    if source.identity.device != root.identity().map_err(unavailable)?.device {
+    let store_identity = root.identity().map_err(unavailable)?;
+    if source.identity.device != store_identity.device {
         return Err(QuarantineUnavailable::CrossDevice);
     }
     source.parent.require_outside(&root).map_err(unavailable)?;
@@ -407,6 +429,10 @@ fn quarantine_with_hook(
         original_path,
         quarantine_path: std::path::absolute(dir.join(&source.name)).map_err(unavailable)?,
         device_id: source.identity.device,
+        identity_anchor: Some(QuarantineAnchor {
+            store_inode: store_identity.inode,
+            is_directory: source.identity.kind == Kind::Directory,
+        }),
         inode: source.identity.inode,
         size_bytes,
         quarantined_at: timestamp,

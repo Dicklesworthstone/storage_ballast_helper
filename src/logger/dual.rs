@@ -2099,6 +2099,7 @@ mod tests {
                 original_path: PathBuf::from(path),
                 quarantine_path: PathBuf::from("/quarantine/0123456789ab/held"),
                 device_id: 7,
+                identity_anchor: None,
                 inode: 11,
                 size_bytes,
                 quarantined_at: 1_789_000_000,

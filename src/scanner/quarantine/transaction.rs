@@ -45,7 +45,7 @@ pub(super) struct Identity {
 impl Identity {
     pub(super) fn matches_record(self, record: &QuarantineRecord) -> bool {
         matches!(self.kind, Kind::File | Kind::Directory)
-            && (self.device, self.inode) == (record.device_id, record.inode)
+            && record.matches_payload(self.device, self.inode, self.kind == Kind::Directory)
     }
 
     #[cfg(unix)]
@@ -535,6 +535,66 @@ mod tests {
             .quarantine(&source, "held", 9, Duration::ZERO, None)
             .unwrap();
         (store, record)
+    }
+
+    #[test]
+    fn renumbered_device_allows_restore_and_purge_of_current_and_legacy_entries() {
+        for legacy in [false, true] {
+            for pending in [false, true] {
+                for restore in [false, true] {
+                    let temp = tempfile::tempdir().unwrap();
+                    let (store, record) = held(temp.path());
+                    let mut manifest = serde_json::to_value(&record).unwrap();
+                    manifest["device_id"] = (record.device_id ^ 1).into();
+                    if legacy {
+                        manifest.as_object_mut().unwrap().remove("identity_anchor");
+                        manifest.as_object_mut().unwrap().remove("recovery_state");
+                    }
+                    let path = store.record_path("held");
+                    fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+                    if pending {
+                        fs::rename(path, store.root().join("held.pending")).unwrap();
+                    }
+                    let selected = store.records().unwrap().pop().unwrap();
+                    assert_eq!(selected.device_id, record.device_id);
+                    if restore {
+                        let result = store.restore("held", false).unwrap();
+                        assert_eq!(fs::read(result.restored_to).unwrap(), b"only copy");
+                    } else {
+                        assert_eq!(store.purge("held").unwrap(), 9);
+                    }
+                    assert!(store.records().unwrap().is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn renumbering_preserves_substitution_and_store_checks() {
+        for mismatch in ["inode", "type", "store"] {
+            let temp = tempfile::tempdir().unwrap();
+            let (store, record) = held(temp.path());
+            let mut manifest = serde_json::to_value(&record).unwrap();
+            manifest["device_id"] = (record.device_id ^ 1).into();
+            match mismatch {
+                "inode" => {
+                    fs::rename(&record.quarantine_path, temp.path().join("retained")).unwrap();
+                    fs::write(&record.quarantine_path, b"replacement").unwrap();
+                }
+                "type" => manifest["identity_anchor"]["is_directory"] = true.into(),
+                _ => {
+                    manifest["identity_anchor"]["store_inode"] =
+                        (record.identity_anchor.unwrap().store_inode ^ 1).into();
+                }
+            }
+            let path = store.record_path("held");
+            fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+            assert!(store.restore("held", false).is_err(), "{mismatch}");
+            assert!(store.purge("held").is_err(), "{mismatch}");
+            assert!(path.exists());
+            assert!(record.quarantine_path.exists());
+            assert!(store.root().join("held.intact").exists());
+        }
     }
 
     fn write_source(path: &Path, directory: bool, contents: &[u8]) -> std::path::PathBuf {

@@ -260,6 +260,15 @@ impl RecoveryState {
     }
 }
 
+/// Identity evidence captured when a payload is moved into the store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuarantineAnchor {
+    /// Inode of the store directory that owns the manifest and payload.
+    pub store_inode: u64,
+    /// Whether the admitted payload was a directory.
+    pub is_directory: bool,
+}
+
 /// The record kept next to a quarantined entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuarantineRecord {
@@ -269,8 +278,11 @@ pub struct QuarantineRecord {
     pub original_path: PathBuf,
     /// Where it is held now (`<root>/<decision-id>/<basename>`).
     pub quarantine_path: PathBuf,
-    /// Device of the entry at quarantine time.
+    /// Device at admission on disk, refreshed from the opened store on read.
     pub device_id: u64,
+    /// Store and payload evidence. Older manifests lack this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity_anchor: Option<QuarantineAnchor>,
     /// Inode of the entry at quarantine time.
     pub inode: u64,
     /// Size estimate at decision time (bytes).
@@ -289,6 +301,14 @@ pub struct QuarantineRecord {
 }
 
 impl QuarantineRecord {
+    fn matches_payload(&self, device: u64, inode: u64, is_directory: bool) -> bool {
+        self.device_id == device
+            && self.inode == inode
+            && self
+                .identity_anchor
+                .is_none_or(|anchor| anchor.is_directory == is_directory)
+    }
+
     /// Structural classification captured by the original cleanup decision.
     /// Legacy or malformed snapshots stay unknown; paths are never guessed.
     #[must_use]

@@ -393,8 +393,12 @@ mod unix {
             entry.sync_all()?;
             return Ok(Some(false));
         };
-        if (payload.device, payload.inode) != (record.device_id, record.inode)
-            || !matches!(payload.kind, FileType::RegularFile | FileType::Directory)
+        if !matches!(payload.kind, FileType::RegularFile | FileType::Directory)
+            || !record.matches_payload(
+                payload.device,
+                payload.inode,
+                payload.kind == FileType::Directory,
+            )
         {
             return Err(invalid(
                 "quarantine payload identity changed; refusing purge",
