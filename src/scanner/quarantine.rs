@@ -507,6 +507,15 @@ impl QuarantineStore {
     /// Every entry a drain has failed to unlink, oldest failure first.
     /// Markers whose record is already gone are dropped as they are found.
     pub fn stuck_entries(&self) -> Result<Vec<StuckEntry>> {
+        self.list_stuck_entries(true)
+    }
+
+    /// Read failed-purge markers for status or doctor without changing the store.
+    pub fn inspect_stuck_entries(&self) -> Result<Vec<StuckEntry>> {
+        self.list_stuck_entries(false)
+    }
+
+    fn list_stuck_entries(&self, remove_orphans: bool) -> Result<Vec<StuckEntry>> {
         let mut stuck = Vec::new();
         let entries = match fs::read_dir(&self.root) {
             Ok(entries) => entries,
@@ -527,7 +536,7 @@ impl QuarantineStore {
                     || safety::has_pending_record(self, &marker.decision_id)
                 {
                     stuck.push(marker);
-                } else {
+                } else if remove_orphans {
                     let _ = fs::remove_file(&path);
                 }
             }
@@ -1663,6 +1672,21 @@ mod tests {
         let out = store.drain_expired(1_500 + STUCK_RETRY_SECS).unwrap();
         assert_eq!(out.entries, 1);
         assert!(out.failures.is_empty());
+        assert!(store.stuck_entries().unwrap().is_empty());
+        assert!(!store.stuck_path("d0").exists());
+    }
+
+    #[test]
+    fn diagnostic_inventory_leaves_orphan_failure_markers_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = expired_store(dir.path(), 1);
+        let record = store.record("d0").unwrap().unwrap();
+        let marker = store.note_stuck(&record, "failed purge", record.quarantined_at);
+        assert_eq!(store.inspect_stuck_entries().unwrap(), vec![marker]);
+        fs::remove_file(store.record_path("d0")).unwrap();
+
+        assert!(store.inspect_stuck_entries().unwrap().is_empty());
+        assert!(store.stuck_path("d0").exists());
         assert!(store.stuck_entries().unwrap().is_empty());
         assert!(!store.stuck_path("d0").exists());
     }

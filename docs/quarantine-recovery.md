@@ -112,6 +112,22 @@ cannot indefinitely hold the monitor or unrelated emergency cleanup. Held
 inventory is updated from completed observations; an unavailable observation
 does not replace the previous inventory with a fabricated zero.
 
+## Failed purges
+
+A failed purge records its error and attempt count in a `.stuck` sidecar. When
+the store can persist that marker, automatic expiry, size-cap and pressure
+sweeps wait 1, 2, 4 and 8 hours between attempts. The fifth failure places
+the entry on hold for an operator. Eligible siblings can still drain. Entries
+with markers from older versions receive a fresh attempt after upgrade.
+
+`sbh status --json` lists these entries under `quarantine.stuck_entries`.
+An entry with `needs_operator: true` has no scheduled retry. Run
+`sbh doctor --system` to see the path and error, then correct the reported
+condition. Use `sbh undo <decision-id>` to attempt restoration, or an explicit
+`sbh emergency` to retry permanent removal when its pressure and confirmation
+checks permit it. Status and doctor inspect failure markers without modifying
+the store.
+
 ## Relief from inode or swap pressure
 
 At Orange or worse, inode and tmpfs swap relief gives an admitted quarantine

@@ -304,13 +304,14 @@ mod tests {
     fn pressure_recovery_preserves_payload_manifest_and_failure_history() {
         let temp = tempfile::tempdir().unwrap();
         let (store, record) = held_tree(temp.path(), "recovered", 8);
-        store.note_stuck(&record, "previous refusal", record.quarantined_at);
+        let marker = store.note_stuck(&record, "previous refusal", record.quarantined_at);
+        let next_retry = marker.next_retry_at().unwrap();
         let manifest = fs::read(store.record_path("recovered")).unwrap();
         let stuck = fs::read(store.root().join("recovered.stuck")).unwrap();
         let mut checks = 0;
         let out = store
             .sweep_with_pressure_gate(
-                record.quarantined_at,
+                next_retry,
                 crate::scanner::quarantine::SweepMode::Pressure,
                 |selected| {
                     assert_eq!(selected, &record);

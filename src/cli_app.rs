@@ -9926,7 +9926,7 @@ fn quarantine_retry_entries(config: &Config) -> (Vec<StuckEntry>, Vec<String>) {
     let mut stuck = Vec::new();
     let mut unreadable: Vec<String> = Vec::new();
     for root in &config.scanner.root_paths {
-        match QuarantineStore::under(root).stuck_entries() {
+        match QuarantineStore::under(root).inspect_stuck_entries() {
             Ok(entries) => stuck.extend(entries),
             Err(e) => unreadable.push(format!("{}: {e}", root.display())),
         }
