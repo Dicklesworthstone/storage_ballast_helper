@@ -823,7 +823,7 @@ struct EmergencyArgs {
     /// Target free percentage to recover immediately. Above 10% requires --force.
     #[arg(long, default_value_t = EMERGENCY_RECOVERY_TARGET_PCT, value_name = "PERCENT", value_parser = parse_free_percentage)]
     target_free: f64,
-    /// Allow an extended byte recovery target above 10%. Confirmation and
+    /// Allow a byte or inode recovery target above 10%. Confirmation and
     /// all age, source, protection, identity, and open-file checks still apply.
     #[arg(long)]
     force: bool,
@@ -833,6 +833,7 @@ struct EmergencyArgs {
     require_target: bool,
     /// Also recover this percentage of available filesystem inodes. Requires
     /// finite inode accounting; stops only when both recovery targets are met.
+    /// Above 10% requires --force.
     #[arg(long, value_name = "PERCENT", value_parser = parse_free_percentage)]
     target_free_inodes: Option<f64>,
     /// Skip confirmation prompt.
@@ -18381,6 +18382,18 @@ fn require_emergency_recovery_target(args: &EmergencyArgs) -> Result<(), CliErro
             args.target_free, args.target_free,
         )));
     }
+    if let Some(target) = args.target_free_inodes {
+        if !(0.0..=100.0).contains(&target) {
+            return Err(CliError::User(
+                "emergency --target-free-inodes must be finite and within 0..=100".to_string(),
+            ));
+        }
+        if target > EMERGENCY_RECOVERY_TARGET_PCT && !args.force {
+            return Err(CliError::User(format!(
+                "emergency --target-free-inodes {target}% exceeds the built-in {EMERGENCY_RECOVERY_TARGET_PCT}% recovery ceiling; add --force to explicitly extend inode recovery (all safety checks still apply)",
+            )));
+        }
+    }
     Ok(())
 }
 
@@ -23716,6 +23729,32 @@ mod tests {
         assert!(!forced.yes, "force does not imply deletion consent");
         assert!(require_emergency_recovery_target(&forced).is_ok());
         assert!(require_emergency_authorization(forced.yes, false).is_err());
+    }
+
+    #[test]
+    fn high_inode_targets_require_force_even_with_healthy_byte_headroom() {
+        for (target, force, allowed) in [
+            (10.0, false, true),
+            (10.01, false, false),
+            (100.0, false, false),
+            (100.0, true, true),
+            (101.0, true, false),
+            (f64::NAN, true, false),
+        ] {
+            let args = EmergencyArgs {
+                target_free: 0.0,
+                target_free_inodes: Some(target),
+                force,
+                yes: true,
+                ..EmergencyArgs::default()
+            };
+            let result = require_emergency_recovery_target(&args);
+            assert_eq!(result.is_ok(), allowed, "inodes={target}, force={force}");
+            if let Err(error) = result {
+                assert_eq!(error.exit_code(), 1);
+                assert!(error.to_string().contains("--target-free-inodes"));
+            }
+        }
     }
 
     #[test]

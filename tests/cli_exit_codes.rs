@@ -589,25 +589,30 @@ fn emergency_extended_target_is_rejected_before_quarantine_or_receipt_writes() {
     let bad_config = directory.path().join("bad-config.toml");
     fs::write(&bad_config, "[").unwrap();
     let receipts = directory.path().join("receipts");
-    let output = Command::new(common::sbh_bin_path())
-        .arg("--config")
-        .arg(&bad_config)
-        .args(["--json", "emergency", "--yes", "--target-free", "25"])
-        .arg(&root)
-        .arg("--receipt-dir")
-        .arg(&receipts)
-        .env("HOME", directory.path().join("home"))
-        .env("XDG_CONFIG_HOME", directory.path().join("config"))
-        .env("XDG_DATA_HOME", directory.path().join("data"))
-        .env("XDG_STATE_HOME", directory.path().join("state"))
-        .env("SBH_USE_XDG_PATHS", "1")
-        .env_remove("SBH_TEST_MODE")
-        .env_remove("SBH_TEST_FS_STATS")
-        .output()
-        .expect("run guarded emergency recovery");
-    assert_eq!(output.status.code(), Some(1), "{output:?}");
-    assert!(stderr(&output).contains("--force"), "{output:?}");
-    assert!(stderr(&output).contains("sbh clean"), "{output:?}");
+    for (target_flag, target) in [("--target-free", "25"), ("--target-free-inodes", "100")] {
+        let output = Command::new(common::sbh_bin_path())
+            .arg("--config")
+            .arg(&bad_config)
+            .args(["--json", "emergency", "--yes", target_flag, target])
+            .arg(&root)
+            .arg("--receipt-dir")
+            .arg(&receipts)
+            .env("HOME", directory.path().join("home"))
+            .env("XDG_CONFIG_HOME", directory.path().join("config"))
+            .env("XDG_DATA_HOME", directory.path().join("data"))
+            .env("XDG_STATE_HOME", directory.path().join("state"))
+            .env("SBH_USE_XDG_PATHS", "1")
+            .env_remove("SBH_TEST_MODE")
+            .env_remove("SBH_TEST_FS_STATS")
+            .output()
+            .expect("run guarded emergency recovery");
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(stderr(&output).contains("--force"), "{output:?}");
+        assert!(stderr(&output).contains(target_flag), "{output:?}");
+        if target_flag == "--target-free" {
+            assert!(stderr(&output).contains("sbh clean"), "{output:?}");
+        }
+    }
     assert_eq!(fs::read(record.quarantine_path.join("a.o")).unwrap(), b"obj");
     assert_eq!(
         QuarantineStore::under(&root)
