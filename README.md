@@ -1962,6 +1962,13 @@ When local snapshots are present, `sbh ballast release` emits a warning for the 
 
 When a mount has been Green for the full `ballast.replenish_cooldown_minutes`, the replenishment controller rebuilds its missing ballast files one per cycle, at most one every five minutes, while the volume stays above the headroom floor. The cooldown is observed on every daemon tick, whatever the mount is doing: a Yellow or Orange excursion of more than three ticks (a compilation burst is forgiven, a real pressure episode is not) restarts it, and any release resets it. The controller also counts the files it released on each mount since the last completed Green cooldown, so the reserve being rebuilt is visible; a reserve that is short for any other reason (an operator deleted files, a floor-limited provision) is rebuilt the same way, up to the configured count.
 
+`ballast.auto_provision = false` disables both startup provisioning and periodic
+automatic refill. Status and reserve alerts report `auto_provision_disabled`
+instead of promising an automatic rebuild. Existing reserve remains available
+for pressure relief, and explicit `sbh ballast provision` or dashboard refill
+commands can still rebuild it. Re-enabling the setting resumes automatic
+refill through the ordinary pressure and cooldown checks.
+
 Automatic refill runs on one background worker across all pools, so writing and syncing a reserve file does not stall the pressure monitor. Each allocation boundary renews permission, file identity and the headroom needed for the remaining bytes. Renewed pressure, missing monitor evidence, a config reload or shutdown cancels the attempt; a cancelled worker keeps its slot until native I/O returns. Emergency release never waits for its pool lock and retries after the writer stops. Only completed files receive replenishment credit, and a late worker result cannot overwrite inventory from a newer release or reload.
 
 When `ballast.auto_provision` is enabled, initial provisioning uses that same

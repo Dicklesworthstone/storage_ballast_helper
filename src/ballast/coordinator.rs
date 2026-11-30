@@ -227,6 +227,7 @@ impl BallastReserveState {
 #[serde(rename_all = "snake_case")]
 pub enum BallastRefillBlocker {
     NotEvaluated,
+    AutoProvisionDisabled,
     PressurePolicy,
     Forecast,
     RamPressure,
@@ -249,6 +250,7 @@ impl BallastRefillBlocker {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::NotEvaluated => "not_evaluated",
+            Self::AutoProvisionDisabled => "auto_provision_disabled",
             Self::PressurePolicy => "pressure_policy",
             Self::Forecast => "forecast",
             Self::RamPressure => "ram_pressure",
@@ -271,6 +273,7 @@ impl BallastRefillBlocker {
     pub const fn explanation(self) -> &'static str {
         match self {
             Self::NotEvaluated => "automatic refill eligibility has not been evaluated",
+            Self::AutoProvisionDisabled => "ballast.auto_provision is disabled; provision explicitly",
             Self::PressurePolicy => "the current pressure policy suppresses refill",
             Self::Forecast => "the pressure forecast indicates imminent danger",
             Self::RamPressure => "RAM-backed pressure is being relieved",

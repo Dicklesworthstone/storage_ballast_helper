@@ -10458,6 +10458,10 @@ impl MonitoringDaemon {
         for blockers in self.ballast_refill_blockers.values_mut() {
             for (blocked, reason) in [
                 (
+                    !self.config.ballast.auto_provision,
+                    BallastRefillBlocker::AutoProvisionDisabled,
+                ),
+                (
                     self.config.policy.kill_switch,
                     BallastRefillBlocker::KillSwitch,
                 ),
@@ -10472,7 +10476,8 @@ impl MonitoringDaemon {
                 }
             }
         }
-        if self.config.policy.kill_switch
+        if !self.config.ballast.auto_provision
+            || self.config.policy.kill_switch
             || self.config.scanner.dry_run
             || self.signal_handler.should_shutdown()
             || self.discovery_pending()
@@ -11447,7 +11452,11 @@ impl MonitoringDaemon {
         level: PressureLevel,
         observed_at: Instant,
     ) -> bool {
-        if self.ballast_replenisher.busy()
+        // Automatic growth is opt-in for the entire pool lifecycle, not only
+        // the initial startup fill. Explicit operator commands use their own
+        // worker and remain available while automatic provisioning is disabled.
+        if !self.config.ballast.auto_provision
+            || self.ballast_replenisher.busy()
             || self.config.policy.kill_switch
             || self.config.scanner.dry_run
             || self.signal_handler.should_shutdown()
@@ -12813,6 +12822,10 @@ impl MonitoringDaemon {
     fn report_ballast_reserves_without_pressure(&mut self, now: Instant) {
         let mut blockers = vec![BallastRefillBlocker::NotEvaluated];
         for (blocked, reason) in [
+            (
+                !self.config.ballast.auto_provision,
+                BallastRefillBlocker::AutoProvisionDisabled,
+            ),
             (
                 self.config.policy.kill_switch,
                 BallastRefillBlocker::KillSwitch,
@@ -23916,6 +23929,7 @@ mod tests {
             .unwrap();
         for reason in [
             BallastRefillBlocker::NotEvaluated,
+            BallastRefillBlocker::AutoProvisionDisabled,
             BallastRefillBlocker::KillSwitch,
             BallastRefillBlocker::DryRun,
         ] {
@@ -33492,9 +33506,150 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn auto_provision_disabled_blocks_initial_and_periodic_growth_but_keeps_operator_control() {
+        let (mut fixture, mount) = ballast_release_fixture();
+        let daemon = &mut fixture.daemon;
+        daemon.release_controller = BallastReleaseController::new(0);
+        daemon
+            .release_controller
+            .observe_level(&mount, PressureLevel::Green);
+
+        // Both the normal cooldown path and an unconsumed startup intent
+        // must honor the disabled setting, before spending an attempt slot.
+        assert!(!daemon.config.ballast.auto_provision);
+        assert!(!daemon.maybe_replenish_pool(&mount, PressureLevel::Green, Instant::now()));
+        daemon.initial_provision.insert(mount.clone());
+        assert!(!daemon.maybe_replenish_pool(&mount, PressureLevel::Green, Instant::now()));
+        let tick = quarantine_tick(PressureLevel::Green, &mount);
+        daemon.mount_responses = vec![tick.clone()];
+        let (scan_tx, scan_rx) = bounded(4);
+        let (del_tx, _del_rx) = bounded(4);
+        daemon.handle_pressure(&tick.response, &scan_tx, &scan_rx, &del_tx);
+        assert!(!daemon.ballast_replenisher.busy());
+        assert_eq!(daemon.ballast_coordinator.total_releasable(), 0);
+        assert!(!daemon.config.paths.ballast_dir.exists());
+        assert!(
+            daemon.ballast_refill_blockers[&mount]
+                .contains(&BallastRefillBlocker::AutoProvisionDisabled)
+        );
+
+        // No refused attempt consumed the ordinary refill clock. Once enabled,
+        // the same observed Green cooldown can admit a real single-file refill.
+        daemon.initial_provision.clear();
+        daemon.config.ballast.auto_provision = true;
+        assert!(daemon.maybe_replenish_pool(&mount, PressureLevel::Green, Instant::now()));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while daemon.ballast_replenisher.busy() {
+            daemon.poll_ballast_replenishment();
+            assert!(Instant::now() < deadline, "automatic refill did not finish");
+            thread::yield_now();
+        }
+        assert_eq!(daemon.ballast_coordinator.total_releasable(), 8192);
+
+        // Disabling automatic writes does not withdraw an operator's explicit
+        // request, or make an existing reserve unavailable for release.
+        daemon.config.ballast.auto_provision = false;
+        let refill = daemon
+            .execute_ballast_action(&ControlBallastAction::Replenish {
+                mount: Some(mount.clone()),
+            })
+            .unwrap();
+        assert_eq!(refill["pools"][0]["created"], 1, "{refill}");
+        assert_eq!(daemon.ballast_coordinator.total_releasable(), 16_384);
+        let released = daemon
+            .execute_ballast_action(&ControlBallastAction::Release {
+                mount: Some(mount),
+                count: 2,
+            })
+            .unwrap();
+        assert_eq!(released["pools"][0]["released"], 2, "{released}");
+        assert_eq!(daemon.ballast_coordinator.total_releasable(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn auto_provision_disabled_on_reload_revokes_blocked_growth_and_prevents_restart() {
+        let (mut fixture, mount) = ballast_release_fixture();
+        let daemon = &mut fixture.daemon;
+        daemon.config.ballast.auto_provision = true;
+        daemon.config.ballast.replenish_cooldown_minutes = 0;
+        daemon.release_controller = BallastReleaseController::new(0);
+        let armed = Arc::new(AtomicBool::new(false));
+        let worker_armed = Arc::clone(&armed);
+        let (entered_tx, entered_rx) = bounded(1);
+        let (resume_tx, resume_rx) = bounded(1);
+        let manager_platform: Arc<dyn Platform> = Arc::new(ReloadProbePlatform {
+            inner: Arc::clone(&daemon.platform),
+            before_probe: Box::new(move || {
+                if worker_armed.swap(false, Ordering::AcqRel) {
+                    entered_tx.send(()).unwrap();
+                    resume_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                }
+            }),
+        });
+        daemon.ballast_coordinator = BallastPoolCoordinator::discover_inner(
+            &daemon.config.ballast,
+            &daemon.config.scanner.root_paths,
+            daemon.platform.as_ref(),
+            &manager_platform,
+            Some(&daemon.config.paths.ballast_dir),
+        )
+        .unwrap();
+        daemon
+            .release_controller
+            .observe_level(&mount, PressureLevel::Green);
+        armed.store(true, Ordering::Release);
+        assert!(daemon.maybe_replenish_pool(&mount, PressureLevel::Green, Instant::now()));
+        entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+
+        // Exercise the real reload path while native I/O holds the worker.
+        // Discovery waits for it, but cancellation and the new policy do not.
+        daemon.discovery = Some(RetainedDiscovery::default());
+        let mut disabled = daemon.config.clone();
+        disabled.ballast.auto_provision = false;
+        daemon.apply_config_reload(Ok(disabled));
+        assert!(!daemon.config.ballast.auto_provision);
+        assert!(daemon.ballast_replenisher.busy());
+        assert!(daemon.ballast_replenisher.active_mount().is_none());
+        resume_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while daemon.ballast_replenisher.busy() || daemon.discovery_pending() {
+            daemon.poll_ballast_replenishment();
+            daemon.poll_discovery();
+            assert!(Instant::now() < deadline, "cancelled refill did not finish");
+            thread::yield_now();
+        }
+        assert_eq!(daemon.ballast_coordinator.total_releasable(), 0);
+        assert!(
+            !daemon
+                .config
+                .paths
+                .ballast_dir
+                .join("SBH_BALLAST_FILE_00001.dat")
+                .exists()
+        );
+
+        // Even a fully elapsed cooldown and a new Green tick cannot restart
+        // growth after the replacement discovery has completed.
+        daemon.release_controller = BallastReleaseController::new(0);
+        let tick = quarantine_tick(PressureLevel::Green, &mount);
+        daemon.mount_responses = vec![tick.clone()];
+        let (scan_tx, scan_rx) = bounded(4);
+        let (del_tx, _del_rx) = bounded(4);
+        daemon.handle_pressure(&tick.response, &scan_tx, &scan_rx, &del_tx);
+        assert!(!daemon.ballast_replenisher.busy());
+        assert!(
+            daemon.ballast_refill_blockers[&mount]
+                .contains(&BallastRefillBlocker::AutoProvisionDisabled)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn ballast_refill_monitor_cancels_blocked_growth_and_publishes_recovery() {
         let mut fixture = RegretDaemonFixture::new();
         let daemon = &mut fixture.daemon;
+        daemon.config.ballast.auto_provision = true;
         daemon.config.ballast.file_count = 2;
         daemon.config.ballast.file_size_bytes = 8192;
         daemon.config.notifications.enabled = false;
