@@ -19,6 +19,7 @@ use crate::daemon::loop_main::{
 };
 use crate::daemon::policy::{BehaviorDispatchTable, BehaviorMode};
 use crate::daemon::target_tier::is_excluded;
+use crate::monitor::fs_stats::ObservedDirectory;
 use crate::monitor::pid::{
     PidConfig, PidPressureController, PressureLevel, PressureReading, PressureResponse,
 };
@@ -46,6 +47,7 @@ pub struct ScanNowScope {
     paths: Vec<ScanPath>,
     scanner: ScannerConfig,
     force: bool,
+    signal: bool,
     mount: Option<PathBuf>,
     dispatch: Option<(Arc<RwLock<ScanNowPolicy>>, u64)>,
 }
@@ -112,6 +114,7 @@ impl ScanNowScope {
             paths,
             scanner: scanner.clone(),
             force,
+            signal: false,
             mount: None,
             dispatch: None,
         })
@@ -149,10 +152,45 @@ impl ScanNowScope {
                 paths,
                 scanner: self.scanner.clone(),
                 force: self.force,
+                signal: self.signal,
                 mount: Some(mount),
                 dispatch: None,
             })
             .collect())
+    }
+
+    /// SIGUSR1 selects configured roots themselves. Their canonical paths and
+    /// directory identities come from the pressure worker, so admission does
+    /// not stat or canonicalize a potentially stalled mount on the monitor.
+    pub(crate) fn from_signal_roots(
+        scanner: &ScannerConfig,
+        mount: PathBuf,
+        roots: Vec<ObservedDirectory>,
+    ) -> Self {
+        let paths = roots
+            .into_iter()
+            .map(|root| ScanPath {
+                requested: root.original.clone(),
+                root: root.original.clone(),
+                resolved_root: root.resolved.clone(),
+                root_identity: root.identity,
+                path: root.original,
+                resolved_path: root.resolved,
+                path_identity: root.identity,
+            })
+            .collect();
+        Self {
+            paths,
+            scanner: scanner.clone(),
+            force: true,
+            signal: true,
+            mount: Some(mount),
+            dispatch: None,
+        }
+    }
+
+    pub(crate) fn is_signal(&self) -> bool {
+        self.signal
     }
 
     pub(crate) fn paths(&self) -> Vec<PathBuf> {
@@ -478,7 +516,16 @@ impl ScanNowQueue {
     ) -> usize {
         let before = self.pending.len();
         self.pending.retain_mut(|pending| {
-            if !pending.scope.authorized(scanner) {
+            // Signal admission uses worker-captured root identities. Renew
+            // them and marker protections on the scanner before traversal and
+            // on the executor before mutation. Never block the signal path's
+            // monitor thread on synchronous filesystem lookups.
+            let current = if pending.scope.is_signal() {
+                pending.scope.configuration_current(scanner)
+            } else {
+                pending.scope.authorized(scanner)
+            };
+            if !current {
                 return false;
             }
             pending.response = pending.scope.mount.as_ref().and_then(|mount| {

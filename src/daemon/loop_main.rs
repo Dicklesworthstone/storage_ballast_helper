@@ -14,7 +14,7 @@
 #![allow(clippy::cast_precision_loss)]
 
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
@@ -1822,8 +1822,8 @@ fn scan_reason_for_request(request: &ScanRequest) -> &'static str {
     if request.maintenance {
         return "maintenance";
     }
-    if request.scan_now.is_some() {
-        return "operator";
+    if let Some(scope) = &request.scan_now {
+        return if scope.is_signal() { "forced" } else { "operator" };
     }
     if request.force_full_scan {
         return "forced";
@@ -4305,9 +4305,9 @@ pub struct MonitoringDaemon {
     /// place ahead of peers that repeatedly refresh an already queued scope.
     last_scan_admission: HashMap<PathBuf, Instant>,
     scan_channel_warn_suppressed: u64,
-    /// When a SIGUSR1 scan the full scan queue could not take yet arrived;
-    /// it is retried every tick until queued.
-    forced_scan_pending_since: Option<Instant>,
+    /// Configured roots of the last SIGUSR1 not yet admitted to the bounded
+    /// operator queue. Accepted partitions are never repeated on retry.
+    pending_signal_roots: Vec<PathBuf>,
     /// Accepted operator work cannot be replaced by routine pressure scans.
     scan_now_queue: Arc<Mutex<ScanNowQueue>>,
     /// Rate-limit for the B5 "pressured device has no root_path" warning so the
@@ -6600,7 +6600,7 @@ impl MonitoringDaemon {
             swap_thrash_active: false,
             last_scan_channel_warn: None,
             last_scan_admission: HashMap::new(),
-            forced_scan_pending_since: None,
+            pending_signal_roots: Vec::new(),
             scan_now_queue: Arc::new(Mutex::new(ScanNowQueue::default())),
             scan_channel_warn_suppressed: 0,
             last_device_affinity_warn: None,
@@ -8420,15 +8420,9 @@ impl MonitoringDaemon {
                     continue;
                 }
             };
-            // handle_pressure consumes the per-mount ticks. Keep this tick's
-            // actual filesystem response for all-root forced scans and their
-            // retries; swap relief has its own narrower request authority.
-            let forced_scan_response = self.forced_filesystem_response();
-            let operator_scan_responses: Vec<PressureResponse> = self
-                .mount_responses
-                .iter()
-                .map(|tick| tick.filesystem_response.clone())
-                .collect();
+            // The pressure handler consumes these ticks. Both kinds of
+            // operator scan must retain each mount's physical response.
+            let operator_scan_responses = self.operator_scan_responses();
             self.watchdog.maybe_notify("pressure checked");
 
             // 4. Record every filesystem's actual transition. Queue rejection
@@ -8491,37 +8485,12 @@ impl MonitoringDaemon {
             // 7b. Drain worker reports so summaries and future state writes are current.
             self.drain_worker_reports(&report_rx);
 
-            // 9. Forced scan signal (SIGUSR1). Also wakes idle mounts next tick.
-            // A full scan queue defers it to the next tick instead of
-            // dropping it.
+            // 9. A signal asks for every configured root. Capture only native
+            // filesystem pressure for each partition, including on retries.
+            let signaled = self.signal_handler.should_scan();
+            self.queue_signal_scans(signaled, &operator_scan_responses, CONTROL_CHANNEL_CAP);
             self.refresh_operator_scans(&operator_scan_responses);
-            if self.signal_handler.should_scan() {
-                if self.forced_scan_pending_since.is_none()
-                    && !Self::trigger_forced_scan(
-                        &self.config.scanner,
-                        &scan_tx,
-                        forced_scan_response.as_ref(),
-                    )
-                {
-                    self.forced_scan_pending_since = Some(Instant::now());
-                    eprintln!(
-                        "[SBH-DAEMON] forced scan deferred (SIGUSR1): awaiting queue space or filesystem pressure evidence, retrying every tick"
-                    );
-                }
-                self.wake_next_tick.forced_scan = true;
-            } else if let Some(since) = self.forced_scan_pending_since
-                && Self::trigger_forced_scan(
-                    &self.config.scanner,
-                    &scan_tx,
-                    forced_scan_response.as_ref(),
-                )
-            {
-                self.forced_scan_pending_since = None;
-                eprintln!(
-                    "[SBH-DAEMON] deferred forced scan queued after {:.1}s",
-                    since.elapsed().as_secs_f64()
-                );
-            }
+            self.wake_next_tick.forced_scan |= signaled;
 
             // 10. Thread health check.
             if last_health_check.elapsed() >= THREAD_HEALTH_CHECK_INTERVAL
@@ -10909,6 +10878,7 @@ impl MonitoringDaemon {
     /// The current physical sample for operations that do not carry bounded
     /// RAM relief authority. Missing observations defer work; they never
     /// borrow the swap-raised response or stale mount controller state.
+    #[cfg(test)]
     fn worst_filesystem_response(&self) -> Option<PressureResponse> {
         self.mount_responses
             .iter()
@@ -10919,22 +10889,6 @@ impl MonitoringDaemon {
                     .then_with(|| left.urgency.total_cmp(&right.urgency))
             })
             .cloned()
-    }
-
-    /// SIGUSR1 requests the complete configured scope. Preserve that request
-    /// for retry until every root is observed, rather than either losing part
-    /// of the operator's scope or handing a stalled root to the sole scanner.
-    fn forced_filesystem_response(&self) -> Option<PressureResponse> {
-        if !self
-            .config
-            .scanner
-            .root_paths
-            .iter()
-            .all(|root| self.fs_collector.collect(root).is_ok())
-        {
-            return None;
-        }
-        self.worst_filesystem_response()
     }
 
     /// Dedicated cleanup tiers do not carry RAM relief's finite allowance or
@@ -12268,9 +12222,13 @@ impl MonitoringDaemon {
         status
     }
 
-    /// Queue the SIGUSR1 scan from physical filesystem pressure. `false` means
-    /// the queue is full or a fresh physical sample is missing, so the caller
-    /// retries next tick; a disconnected queue is logged and given up.
+    fn operator_scan_responses(&self) -> Vec<PressureResponse> {
+        self.mount_responses
+            .iter()
+            .map(|tick| tick.filesystem_response.clone())
+            .collect()
+    }
+
     fn refresh_operator_scans(&self, responses: &[PressureResponse]) {
         let paths = {
             let queue = self.scan_now_queue.lock();
@@ -12327,43 +12285,55 @@ impl MonitoringDaemon {
         }
     }
 
-    fn trigger_forced_scan(
-        scanner: &ScannerConfig,
-        scan_tx: &Sender<ScanRequest>,
-        response: Option<&PressureResponse>,
-    ) -> bool {
-        let Some(response) = response else {
-            return false;
-        };
-        let request = ScanRequest {
-            paths: scanner.root_paths.clone(),
-            admitted_scanner: Arc::new(scanner.clone()),
-            filesystem_reclaim: None,
-            predictive_reclaim: None,
-            urgency: response.urgency.max(0.5), // at least moderate urgency for forced scans
-            pressure_level: response.level,
-            free_pct: Some(response.free_pct),
-            max_delete_batch: response.max_delete_batch,
-            force_full_scan: true,
-            scan_now: None,
-            inode_reclaim: None,
-            config_update: None,
-            catalog_roots: Vec::new(),
-            maintenance: false,
-            target_bytes: None,
-            ram_reclaim: None,
-        };
-        // Block briefly: the scanner may be about to take the next request.
-        match scan_tx.send_timeout(request, Duration::from_millis(100)) {
-            Ok(()) => {
-                eprintln!("[SBH-DAEMON] forced scan triggered (SIGUSR1)");
-                true
+    /// Keep the whole signal pending while a configured root lacks native
+    /// evidence. Once all are observed, submit one local scan per mount.
+    /// Larger configurations drain in pieces as operator queue slots open.
+    fn queue_signal_scans(
+        &mut self,
+        signaled: bool,
+        responses: &[PressureResponse],
+        capacity: usize,
+    ) {
+        if signaled && self.pending_signal_roots.is_empty() {
+            self.pending_signal_roots
+                .clone_from(&self.config.scanner.root_paths);
+        }
+        if self.pending_signal_roots.is_empty() {
+            return;
+        }
+
+        let mut by_mount = BTreeMap::new();
+        for root in &self.pending_signal_roots {
+            let Ok(sample) = self.fs_collector.collect_admission_sample(root) else {
+                return;
+            };
+            let Some(directory) = sample.query_directory() else {
+                return;
+            };
+            if &directory.original != root
+                || !responses
+                    .iter()
+                    .any(|response| response.causing_mount == sample.stats.mount_point)
+            {
+                return;
             }
-            Err(SendTimeoutError::Timeout(_)) => false,
-            Err(SendTimeoutError::Disconnected(_)) => {
-                eprintln!("[SBH-DAEMON] forced scan dropped (SIGUSR1): scan channel disconnected");
-                true
+            by_mount
+                .entry(sample.stats.mount_point.clone())
+                .or_insert_with(Vec::new)
+                .push(directory.clone());
+        }
+        let mut queue = self.scan_now_queue.lock();
+        for (mount, roots) in by_mount {
+            let scope = ScanNowScope::from_signal_roots(&self.config.scanner, mount, roots);
+            let paths = scope.paths();
+            if queue.enqueue(vec![scope], capacity).is_err() {
+                break;
             }
+            self.pending_signal_roots
+                .retain(|root| !paths.contains(root));
+        }
+        if self.pending_signal_roots.is_empty() {
+            eprintln!("[SBH-DAEMON] forced scan triggered (SIGUSR1)");
         }
     }
 
@@ -13129,6 +13099,7 @@ impl MonitoringDaemon {
                     if self.fs_collector.is_background() {
                         self.prime_filesystem_observations();
                     }
+                    self.pending_signal_roots.clear();
                     let revoked_scans = self.scan_now_queue.lock().revoke();
                     if revoked_scans > 0 {
                         self.logger_handle.send(ActivityEvent::Info {
@@ -22010,12 +21981,10 @@ mod tests {
         daemon.report_pressure_changes(Instant::now());
         let (scan_tx, scan_rx) = bounded(4);
         let (del_tx, _del_rx) = bounded(4);
-        assert!(!MonitoringDaemon::trigger_forced_scan(
-            &daemon.config.scanner,
-            &scan_tx,
-            daemon.forced_filesystem_response().as_ref(),
-        ));
-        assert!(scan_rx.is_empty());
+        let responses = daemon.operator_scan_responses();
+        daemon.queue_signal_scans(true, &responses, CONTROL_CHANNEL_CAP);
+        assert_eq!(daemon.pending_signal_roots, daemon.config.scanner.root_paths);
+        assert!(daemon.scan_now_queue.lock().paths().is_empty());
         daemon.handle_pressure(&response, &scan_tx, &scan_rx, &del_tx);
         let scans: Vec<_> = scan_rx.try_iter().collect();
         assert!(scans.iter().any(|scan| scan.paths.contains(&healthy)));
@@ -22038,25 +22007,31 @@ mod tests {
 
         release_tx.send(()).unwrap();
         let deadline = Instant::now() + Duration::from_secs(2);
-        let forced = loop {
+        loop {
             let _ = daemon.check_pressure();
-            if let Some(response) = daemon.forced_filesystem_response() {
-                break response;
+            let responses = daemon.operator_scan_responses();
+            daemon.queue_signal_scans(false, &responses, CONTROL_CHANNEL_CAP);
+            if daemon.pending_signal_roots.is_empty() {
+                daemon.refresh_operator_scans(&responses);
+                break;
             }
             assert!(
                 Instant::now() < deadline,
                 "recovered forced scope stayed unavailable"
             );
             thread::yield_now();
-        };
-        assert!(MonitoringDaemon::trigger_forced_scan(
-            &daemon.config.scanner,
-            &scan_tx,
-            Some(&forced),
-        ));
-        let request = scan_rx.try_recv().unwrap();
-        assert!(request.force_full_scan);
-        assert_eq!(request.paths, daemon.config.scanner.root_paths);
+        }
+        let mut scanned = Vec::new();
+        while let Some(claim) = ScanNowClaim::take(&daemon.scan_now_queue, Instant::now()) {
+            let request = claim.request();
+            assert!(request.force_full_scan);
+            assert_eq!(request.paths.len(), 1);
+            scanned.extend(request.paths);
+        }
+        scanned.sort();
+        let mut expected = daemon.config.scanner.root_paths.clone();
+        expected.sort();
+        assert_eq!(scanned, expected);
     }
 
     #[cfg(unix)]
@@ -30429,12 +30404,11 @@ mod tests {
     #[test]
     fn tmpfs_forced_scans_and_retries_keep_physical_pressure_after_tick_dispatch() {
         let mut fixture = RegretDaemonFixture::new();
-        let (forced_tx, forced_rx) = bounded(1);
-        for (free, level) in [
+        for (free, ram_level) in [
             (29_u64 << 30, PressureLevel::Green),
             (12_u64 << 30, PressureLevel::Orange),
         ] {
-            install_tmpfs_pressure_probe(
+            let (ram, disk) = install_tmpfs_pressure_probe(
                 &mut fixture,
                 exhausted_swap_sample(),
                 "tmpfs",
@@ -30444,50 +30418,44 @@ mod tests {
             let daemon = &mut fixture.daemon;
             let effective = daemon.check_pressure().unwrap();
             assert_eq!(effective.level, PressureLevel::Critical);
-            // Capture where run() does, before the normal pressure handler
-            // takes the ticks. Keep the entire physical response, including
-            // its batch limit, not just its less urgent pressure level.
-            let physical = daemon.worst_filesystem_response().unwrap();
-            assert_eq!(physical.level, level);
+            let physical = daemon.operator_scan_responses();
             let (scan_tx, scan_rx) = bounded(4);
             let (del_tx, _del_rx) = bounded(4);
             daemon.handle_pressure(&effective, &scan_tx, &scan_rx, &del_tx);
-            assert!(daemon.worst_filesystem_response().is_none());
-            let roots = &daemon.config.scanner.root_paths;
+            assert!(daemon.operator_scan_responses().is_empty());
 
-            // A full queue leaves the signal pending. When room returns,
-            // both the first attempt and its retry use physical pressure.
-            assert!(MonitoringDaemon::trigger_forced_scan(
-                &daemon.config.scanner,
-                &forced_tx,
-                Some(&physical),
-            ));
-            assert!(!MonitoringDaemon::trigger_forced_scan(
-                &daemon.config.scanner,
-                &forced_tx,
-                Some(&physical),
-            ));
-            for retry in [false, true] {
-                if retry {
-                    assert!(MonitoringDaemon::trigger_forced_scan(
-                        &daemon.config.scanner,
-                        &forced_tx,
-                        Some(&physical),
-                    ));
-                }
-                let queued = forced_rx.try_recv().unwrap();
-                assert!(queued.force_full_scan);
-                assert_eq!(queued.paths, *roots);
-                assert_eq!(queued.pressure_level, level);
-                assert_eq!(queued.max_delete_batch, physical.max_delete_batch);
-                assert_eq!(queued.free_pct, Some(physical.free_pct));
-                assert_eq!(
-                    queued.urgency.to_bits(),
-                    physical.urgency.max(0.5).to_bits(),
-                );
-                assert!(queued.ram_reclaim.is_none());
-                assert!(queued.target_bytes.is_none());
+            // One slot for two volumes forces the real SIGUSR1 retry. Each
+            // root is admitted once with its own physical sample, even when
+            // effective Critical belongs to swap and its peer is healthy.
+            daemon.queue_signal_scans(true, &physical, 1);
+            assert_eq!(daemon.pending_signal_roots.len(), 1);
+            daemon.queue_signal_scans(false, &physical, 1);
+            assert_eq!(daemon.pending_signal_roots.len(), 1);
+            let mut seen = HashMap::new();
+            for _ in 0..2 {
+                daemon.refresh_operator_scans(&physical);
+                let claim = ScanNowClaim::take(&daemon.scan_now_queue, Instant::now()).unwrap();
+                let request = claim.request();
+                assert!(request.force_full_scan && request.bypass_scan_pacing());
+                assert_eq!(scan_reason_for_request(&request), "forced");
+                assert_eq!(request.paths.len(), 1);
+                let root = &request.paths[0];
+                let observed = physical
+                    .iter()
+                    .find(|response| &response.causing_mount == root)
+                    .unwrap();
+                assert_eq!(request.free_pct, Some(observed.free_pct));
+                assert_eq!(request.urgency.to_bits(), observed.urgency.to_bits());
+                assert!(request.max_delete_batch <= observed.max_delete_batch);
+                assert!(request.ram_reclaim.is_none());
+                assert!(request.inode_reclaim.is_none());
+                assert!(seen.insert(root.clone(), request.pressure_level).is_none());
+                drop(claim);
+                daemon.queue_signal_scans(false, &physical, 1);
             }
+            assert!(daemon.pending_signal_roots.is_empty());
+            assert_eq!(seen.get(&ram), Some(&ram_level));
+            assert_eq!(seen.get(&disk), Some(&PressureLevel::Green));
         }
     }
 
@@ -45450,64 +45418,29 @@ mod tests {
         assert_eq!(args.watchdog_sec, 0);
     }
 
-    /// SIGUSR1 used to `send_timeout` and ignore the result: with the scan
-    /// queue full the forced scan was dropped while the log said triggered.
+    #[cfg(unix)]
     #[test]
-    fn a_forced_scan_reports_a_full_queue_and_queues_once_there_is_room() {
-        let response = PressureResponse {
-            level: PressureLevel::Green,
-            urgency: 0.0,
-            scan_interval: Duration::from_secs(3),
-            release_ballast_files: 0,
-            max_delete_batch: 7,
-            fallback_active: false,
-            causing_mount: PathBuf::from("/"),
-            free_pct: 60.0,
-            predicted_seconds: None,
-        };
-        let roots = [PathBuf::from("/data/tmp")];
-        let scanner = ScannerConfig {
-            root_paths: roots.to_vec(),
-            ..ScannerConfig::default()
-        };
-        let (scan_tx, scan_rx) = bounded::<ScanRequest>(1);
-        assert!(!MonitoringDaemon::trigger_forced_scan(
-            &scanner, &scan_tx, None,
-        ));
-        assert!(scan_rx.try_recv().is_err(), "missing evidence must defer");
-        assert!(MonitoringDaemon::trigger_forced_scan(
-            &scanner,
-            &scan_tx,
-            Some(&response)
-        ));
-        assert!(!MonitoringDaemon::trigger_forced_scan(
-            &scanner,
-            &scan_tx,
-            Some(&response)
-        ));
-        let queued = scan_rx.try_recv().unwrap();
-        assert!(queued.force_full_scan);
-        assert_eq!(queued.paths, roots);
-        assert!(
-            scan_rx.try_recv().is_err(),
-            "the full-queue attempt queued nothing"
-        );
-        assert!(MonitoringDaemon::trigger_forced_scan(
-            &scanner,
-            &scan_tx,
-            Some(&response)
-        ));
-        assert_eq!(
-            scan_reason_for_request(&scan_rx.try_recv().unwrap()),
-            "forced"
-        );
-        drop(scan_rx);
-        // Disconnected: given up (true) rather than retried forever.
-        assert!(MonitoringDaemon::trigger_forced_scan(
-            &scanner,
-            &scan_tx,
-            Some(&response)
-        ));
+    fn signal_scan_ignores_critical_pressure_outside_its_configured_roots() {
+        let mut fixture = RegretDaemonFixture::new();
+        let daemon = &mut fixture.daemon;
+        let root = daemon.config.scanner.root_paths[0].clone();
+        let platform = disk_pressure_platform(vec![
+            disk_pressure_sample("/", 1_000_000, 1_000),
+            disk_pressure_sample(&root.to_string_lossy(), 1_000_000, 500_000),
+        ]);
+        daemon.platform = Arc::new(platform);
+        daemon.fs_collector = FsStatsCollector::new(Arc::clone(&daemon.platform), Duration::ZERO);
+        let response = daemon.check_pressure().unwrap();
+        assert_eq!(response.level, PressureLevel::Critical);
+        let responses = daemon.operator_scan_responses();
+        daemon.queue_signal_scans(true, &responses, CONTROL_CHANNEL_CAP);
+        daemon.refresh_operator_scans(&responses);
+        let claim = ScanNowClaim::take(&daemon.scan_now_queue, Instant::now()).unwrap();
+        let request = claim.request();
+        assert_eq!(request.paths, vec![root]);
+        assert_eq!(request.pressure_level, PressureLevel::Green);
+        assert_eq!(request.free_pct, Some(50.0));
+        assert_eq!(scan_reason_for_request(&request), "forced");
     }
 
     #[test]
