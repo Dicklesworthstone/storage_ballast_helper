@@ -9922,8 +9922,8 @@ fn burst_reserve_recommendations(
 /// stuck entry still holds space that `held_bytes` counts and the TTL will
 /// never reclaim, so it has to be visible somewhere other than the journal —
 /// a version check is not a liveness check.
-fn quarantine_stuck_doctor_check(config: &Config) -> DoctorCheck {
-    let mut stuck: Vec<StuckEntry> = Vec::new();
+fn quarantine_retry_entries(config: &Config) -> (Vec<StuckEntry>, Vec<String>) {
+    let mut stuck = Vec::new();
     let mut unreadable: Vec<String> = Vec::new();
     for root in &config.scanner.root_paths {
         match QuarantineStore::under(root).stuck_entries() {
@@ -9931,7 +9931,13 @@ fn quarantine_stuck_doctor_check(config: &Config) -> DoctorCheck {
             Err(e) => unreadable.push(format!("{}: {e}", root.display())),
         }
     }
-    if !unreadable.is_empty() {
+    stuck.sort_by_key(|entry| std::cmp::Reverse((entry.needs_operator(), entry.failures)));
+    (stuck, unreadable)
+}
+
+fn quarantine_stuck_doctor_check(config: &Config) -> DoctorCheck {
+    let (stuck, unreadable) = quarantine_retry_entries(config);
+    if stuck.is_empty() && !unreadable.is_empty() {
         return doctor_check(
             "quarantine.stuck",
             "Quarantine drain",
@@ -9957,10 +9963,10 @@ fn quarantine_stuck_doctor_check(config: &Config) -> DoctorCheck {
             None,
         );
     }
-    stuck.sort_by_key(|entry| std::cmp::Reverse(entry.failures));
     let worst = &stuck[0];
-    let detail = format!(
-        "{} entr{} will not unlink; worst is {} after {} failed drain{} ({})",
+    let needs_operator = stuck.iter().filter(|entry| entry.needs_operator()).count();
+    let mut detail = format!(
+        "{} entr{} will not unlink; {needs_operator} need operator intervention. Worst is {} after {} failed drain{} ({})",
         stuck.len(),
         if stuck.len() == 1 { "y" } else { "ies" },
         worst.path.display(),
@@ -9968,14 +9974,18 @@ fn quarantine_stuck_doctor_check(config: &Config) -> DoctorCheck {
         if worst.failures == 1 { "" } else { "s" },
         worst.last_error,
     );
+    if !unreadable.is_empty() {
+        detail.push_str("; could not inspect ");
+        detail.push_str(&unreadable.join(", "));
+    }
     doctor_check(
         "quarantine.stuck",
         "Quarantine drain",
         "FAIL",
         detail,
         Some(format!(
-            "Inspect {} — a mountpoint, an immutable bit or an open handle under the entry \
-             will block `remove_dir_all`. `sbh undo {}` restores it instead.",
+            "Inspect {} and correct the reported failure. To attempt recovery use \
+             `sbh undo {}`; an explicit `sbh emergency` can retry permanent removal under pressure.",
             worst.path.display(),
             worst.decision_id,
         )),
@@ -12080,6 +12090,11 @@ fn render_status(cli: &Cli) -> Result<(), CliError> {
     // daemon logs it to the journal and activity log, which nobody reads
     // during a sweep, so status repeats the latest report per mount.
     let space_reports = read_space_reports(&config.paths.sqlite_db);
+    let (stuck_entries, unreadable_quarantine_roots) = quarantine_retry_entries(&config);
+    let needs_operator = stuck_entries
+        .iter()
+        .filter(|entry| entry.needs_operator())
+        .count();
     let memory_info = platform.memory_info().ok();
     let memory_pressure = platform.memory_pressure().ok();
     let process_visibility =
@@ -12485,23 +12500,24 @@ fn render_status(cli: &Cli) -> Result<(), CliError> {
             // holds space the TTL will never reclaim, and before the drains
             // became best-effort it also blocked every later entry behind it,
             // so it must not be journal-only. Silent in the normal case.
-            let stuck_entries: Vec<StuckEntry> = config
-                .scanner
-                .root_paths
-                .iter()
-                .filter_map(|root| QuarantineStore::under(root).stuck_entries().ok())
-                .flatten()
-                .collect();
+            for error in &unreadable_quarantine_roots {
+                println!("  WARNING: could not inspect quarantine: {error}");
+            }
             if !stuck_entries.is_empty() {
                 println!("\nQuarantine:");
                 println!(
-                    "  WARNING: {} stuck entr{} (run `sbh doctor --system`)",
+                    "  WARNING: {} stuck entr{}, {needs_operator} need operator intervention (run `sbh doctor --system`)",
                     stuck_entries.len(),
                     if stuck_entries.len() == 1 { "y" } else { "ies" },
                 );
                 for entry in stuck_entries.iter().take(3) {
+                    let state = if entry.needs_operator() {
+                        "needs operator"
+                    } else {
+                        "retry scheduled"
+                    };
                     println!(
-                        "    {} after {} failed drain{}: {}",
+                        "    {} ({state}) after {} failed drain{}: {}",
                         entry.path.display(),
                         entry.failures,
                         if entry.failures == 1 { "" } else { "s" },
@@ -12637,6 +12653,18 @@ fn render_status(cli: &Cli) -> Result<(), CliError> {
                 "command": "status",
                 "schema_version": 2,
                 "version": version,
+                "quarantine": {
+                    "needs_operator_count": needs_operator,
+                    "unreadable_roots": unreadable_quarantine_roots,
+                    "stuck_entries": stuck_entries.iter().map(|entry| json!({
+                        "decision_id": entry.decision_id,
+                        "path": entry.path,
+                        "failures": entry.failures,
+                        "last_error": entry.last_error,
+                        "needs_operator": entry.needs_operator(),
+                        "next_retry_at": entry.next_retry_at(),
+                    })).collect::<Vec<_>>(),
+                },
                 "daemon_running": daemon_running,
                 "source": status_source,
                 "daemon_state_reason": liveness.reason,
@@ -18679,7 +18707,7 @@ fn drain_emergency_quarantine(
         let mut pressure_hold = None;
         let outcome = store.sweep_with_pressure_filter(
             now,
-            SweepMode::Pressure,
+            SweepMode::OperatorEmergency,
             |fresh| {
                 approved
                     .get(&fresh.decision_id)

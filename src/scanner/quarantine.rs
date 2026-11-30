@@ -50,17 +50,10 @@ pub const DEFAULT_TTL_HOURS: u64 = 24;
 /// entries are unlinked to make room.
 pub const DEFAULT_MAX_BYTES_PCT: f64 = 5.0;
 
-/// How long an entry that failed to unlink is left alone before a drain
-/// tries it again.
-///
-/// A drain must not retry a stuck entry every sweep: at
-/// `QUARANTINE_SWEEP_INTERVAL` that is a failed `remove_dir_all` per minute
-/// forever, and the log line that reports it drowns out everything else.
-/// Conditions do change — a busy mount is unmounted, a lock is dropped, an
-/// immutable bit is cleared — so the entry is retried, just not hot. Pressure
-/// and `emergency` ignore this cooldown: when the disk is filling, one more
-/// `EBUSY` costs less than the space does.
+/// Initial delay after a failed automatic purge. Subsequent failures double
+/// the delay until automatic attempts stop and the entry needs an operator.
 pub const STUCK_RETRY_SECS: u64 = 3600;
+const MAX_PURGE_FAILURES: u32 = 5;
 
 /// Extension of the sidecar that remembers a failed purge. Deliberately not
 /// `json`, so `records()` can never mistake it for a record.
@@ -84,8 +77,10 @@ pub struct DrainFailure {
 /// How [`QuarantineStore::sweep`] drains a store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SweepMode {
-    /// The mount is under pressure: drain everything, cooldowns ignored.
+    /// The mount is under pressure: drain eligible entries, respecting retry holds.
     Pressure,
+    /// Explicit emergency operation: retry even held entries under the caller's gates.
+    OperatorEmergency,
     /// Routine upkeep: expired entries, then the oldest toward `cap_bytes`.
     Maintenance {
         /// Most bytes the store may hold; `None` skips the cap.
@@ -146,7 +141,7 @@ pub struct DrainOutcome {
     pub completed: Vec<QuarantineCompletion>,
     /// Entries that would not unlink this pass.
     pub failures: Vec<DrainFailure>,
-    /// Entries skipped because they are still cooling down after a failure.
+    /// Entries skipped because they are cooling down or need operator intervention.
     pub skipped_stuck: usize,
     /// Selected entries deferred without a deletion failure because of a
     /// budget pause, pressure hold, lock contention or changed inventory.
@@ -205,12 +200,39 @@ pub struct StuckEntry {
     pub path: PathBuf,
     /// Consecutive failed drains.
     pub failures: u32,
+    /// Failures since bounded retries were introduced. Old markers get a fresh
+    /// attempt so an upgrade that repairs their underlying cause can recover them.
+    #[serde(default)]
+    pub retry_failures: u32,
     /// Unix seconds of the first failure.
     pub first_failed_at: u64,
     /// Unix seconds of the most recent failure.
     pub last_failed_at: u64,
     /// The most recent error.
     pub last_error: String,
+}
+
+impl StuckEntry {
+    /// Automatic sweeps have stopped. Explicit restore and emergency retain
+    /// their normal identity, protection and confirmation checks.
+    #[must_use]
+    pub const fn needs_operator(&self) -> bool {
+        self.retry_failures >= MAX_PURGE_FAILURES
+    }
+
+    /// Earliest Unix second an automatic purge can retry. A legacy marker is
+    /// immediately eligible and a terminal marker has no scheduled retry.
+    #[must_use]
+    pub const fn next_retry_at(&self) -> Option<u64> {
+        if self.needs_operator() {
+            None
+        } else if self.retry_failures == 0 {
+            Some(0)
+        } else {
+            let delay = STUCK_RETRY_SECS << (self.retry_failures - 1);
+            Some(self.last_failed_at.saturating_add(delay))
+        }
+    }
 }
 
 /// What durable recovery metadata proves about the held payload.
@@ -442,6 +464,9 @@ impl QuarantineStore {
             failures: previous
                 .as_ref()
                 .map_or(1, |p| p.failures.saturating_add(1)),
+            retry_failures: previous
+                .as_ref()
+                .map_or(1, |p| p.retry_failures.saturating_add(1)),
             first_failed_at: previous.as_ref().map_or(now_unix, |p| p.first_failed_at),
             last_failed_at: now_unix,
             last_error: error.to_string(),
@@ -453,10 +478,10 @@ impl QuarantineStore {
         marker
     }
 
-    /// Whether a previously-failed entry is still inside its retry cooldown.
+    /// Automatic sweeps respect both a scheduled delay and a terminal hold.
     fn cooling_down(&self, decision_id: &str, now_unix: u64) -> bool {
         self.stuck(decision_id)
-            .is_some_and(|s| now_unix.saturating_sub(s.last_failed_at) < STUCK_RETRY_SECS)
+            .is_some_and(|s| s.next_retry_at().is_none_or(|at| now_unix < at))
     }
 
     /// Every entry a drain has failed to unlink, oldest failure first.
@@ -735,7 +760,7 @@ impl QuarantineStore {
     }
 
     /// `drain_oldest`, ignoring the stuck cooldown, not the work allowance.
-    /// For pressure and `emergency`, where held space should be retried promptly.
+    /// For an explicit retry even when automatic sweeps have stopped.
     pub fn drain_oldest_forced(&self, bytes_needed: u64) -> Result<DrainOutcome> {
         self.drain_oldest_inner(bytes_needed, now_secs(), true, DEFAULT_DRAIN_WORK)
     }
@@ -791,7 +816,7 @@ impl QuarantineStore {
     }
 
     /// One sweep over a single read of the records: in [`SweepMode::Pressure`]
-    /// drain everything (cooldowns ignored, like [`Self::drain_all`]); in
+    /// drain eligible entries while honoring persistent retry holds; in
     /// [`SweepMode::Maintenance`] drain expired entries, then the oldest toward
     /// the byte cap (like [`Self::drain_expired`] then [`Self::enforce_cap`]).
     /// Reports what is still held. The daemon sweeps every store each minute,
@@ -845,12 +870,19 @@ impl QuarantineStore {
         &self,
         records: &[QuarantineRecord],
         now_unix: u64,
+        mode: SweepMode,
         select: &mut impl FnMut(&QuarantineRecord) -> bool,
         gate: &mut impl FnMut(&QuarantineRecord) -> bool,
     ) -> DrainOutcome {
         let mut drained = DrainOutcome::default();
         let mut budget = PurgeBudget::bounded(DEFAULT_DRAIN_WORK);
         for entry in records {
+            if mode != SweepMode::OperatorEmergency
+                && self.cooling_down(&entry.decision_id, now_unix)
+            {
+                drained.skipped_stuck += 1;
+                continue;
+            }
             if !self.try_purge_with_filter(entry, now_unix, &mut drained, &mut budget, select, gate)
             {
                 break;
@@ -913,11 +945,12 @@ impl QuarantineStore {
         let mut drained = DrainOutcome::default();
         let mut reason = "ttl";
         match mode {
-            SweepMode::Pressure => {
+            SweepMode::Pressure | SweepMode::OperatorEmergency => {
                 reason = "pressure";
                 drained = self.drain_pressure_records(
                     &records,
                     now_unix,
+                    mode,
                     &mut select,
                     &mut pressure_gate,
                 );
@@ -1516,7 +1549,7 @@ mod tests {
     }
 
     #[test]
-    fn pressure_drain_retries_an_entry_that_is_cooling_down() {
+    fn explicit_drain_retries_an_entry_that_is_cooling_down() {
         let dir = tempfile::tempdir().unwrap();
         let store = expired_store(dir.path(), 2);
         poison(&store, "d0");
@@ -1525,12 +1558,63 @@ mod tests {
         assert_eq!(cooled.failures.len(), 1);
         assert_eq!(cooled.entries, 1, "d1 drains");
 
-        // `drain_all` is the pressure path: it must not honour the cooldown,
-        // because held bytes are the cheapest space available at Orange+.
+        // The force-drain API remains available for explicit recovery.
         let forced = store.drain_all().unwrap();
-        assert_eq!(forced.skipped_stuck, 0, "pressure ignores the cooldown");
+        assert_eq!(forced.skipped_stuck, 0, "the force-drain API bypasses the hold");
         assert_eq!(forced.failures.len(), 1);
         assert_eq!(forced.failures[0].decision_id, "d0");
+    }
+
+    #[test]
+    fn repeated_failures_back_off_across_restarts_and_eventually_need_an_operator() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = expired_store(dir.path(), 2);
+        poison(&store, "d0");
+        let mut now = 1_500;
+        for attempt in 1..=MAX_PURGE_FAILURES {
+            let reopened = QuarantineStore::at(store.root().to_path_buf());
+            let sweep = reopened.sweep(now, SweepMode::Pressure).unwrap();
+            assert_eq!(sweep.drained.entries, usize::from(attempt == 1));
+            assert_eq!(sweep.drained.failures[0].failures, attempt);
+            let marker = reopened.stuck_entries().unwrap().pop().unwrap();
+            if attempt < MAX_PURGE_FAILURES {
+                now += STUCK_RETRY_SECS << (attempt - 1);
+                assert_eq!(marker.next_retry_at(), Some(now));
+                assert_eq!(reopened.drain_expired(now - 1).unwrap().skipped_stuck, 1);
+                let early = reopened.sweep(now - 1, SweepMode::Pressure).unwrap();
+                assert_eq!(early.drained.skipped_stuck, 1);
+            } else {
+                assert!(marker.needs_operator());
+                assert_eq!(marker.next_retry_at(), None);
+            }
+        }
+        assert_eq!(store.drain_expired(u64::MAX).unwrap().skipped_stuck, 1);
+        let held = store.sweep(u64::MAX, SweepMode::Pressure).unwrap();
+        assert_eq!(held.drained.skipped_stuck, 1);
+        let explicit = store.sweep(now, SweepMode::OperatorEmergency).unwrap();
+        assert_eq!(explicit.drained.failures[0].failures, MAX_PURGE_FAILURES + 1);
+    }
+
+    #[test]
+    fn upgrade_rechecks_even_a_legacy_marker_with_a_million_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = expired_store(dir.path(), 1);
+        let record = store.record("d0").unwrap().unwrap();
+        safety::write_json(
+            &store.stuck_path("d0"),
+            &serde_json::json!({
+                "decision_id": "d0",
+                "path": record.quarantine_path,
+                "failures": 1_164_036,
+                "first_failed_at": 1_100,
+                "last_failed_at": 1_499,
+                "last_error": "payload identity changed"
+            }),
+        )
+        .unwrap();
+        let out = store.sweep(1_500, SweepMode::Pressure).unwrap();
+        assert_eq!(out.drained.entries, 1);
+        assert!(store.stuck_entries().unwrap().is_empty());
     }
 
     #[test]
