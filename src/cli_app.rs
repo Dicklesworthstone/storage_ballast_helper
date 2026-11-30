@@ -87,7 +87,7 @@ use storage_ballast_helper::scanner::planner::{
 use storage_ballast_helper::scanner::protection::{self, ProtectionRegistry};
 use storage_ballast_helper::scanner::quarantine::{
     QuarantineCompletion, QuarantineRecord, QuarantineStore, RecoveryState, RestoreOutcome,
-    StuckEntry, SweepMode,
+    StuckEntry,
 };
 use storage_ballast_helper::scanner::scoring::{
     ActiveReferenceSummary, CandidacyScore, CandidateInput, ScoringEngine,
@@ -18817,6 +18817,7 @@ fn confirmed_quarantine_record(reviewed: &QuarantineRecord, fresh: &QuarantineRe
 fn drain_emergency_quarantine(
     roots: &[PathBuf],
     args: &EmergencyArgs,
+    mut receipt: impl FnMut(&QuarantineCompletion),
     mut record: impl FnMut(Vec<QuarantineCompletion>),
     pressure_check: SkipCheck<'_>,
     mut confirm: impl FnMut(&Path, &[QuarantineRecord]) -> Result<bool, CliError>,
@@ -18864,9 +18865,8 @@ fn drain_emergency_quarantine(
             .unwrap_or_default()
             .as_secs();
         let mut pressure_hold = None;
-        let outcome = store.sweep_with_pressure_filter(
+        let outcome = store.drain_emergency_with_receipts(
             now,
-            SweepMode::OperatorEmergency,
             |fresh| {
                 approved
                     .get(&fresh.decision_id)
@@ -18876,10 +18876,10 @@ fn drain_emergency_quarantine(
                 pressure_hold = pressure_check(store.root());
                 pressure_hold.is_none()
             },
+            &mut receipt,
         );
         match outcome {
-            Ok(outcome) => {
-                let drained = outcome.drained;
+            Ok(drained) => {
                 report.metadata_only_entries = report
                     .metadata_only_entries
                     .saturating_add(drained.entries.saturating_sub(drained.completed.len()));
@@ -19112,12 +19112,8 @@ fn run_emergency(cli: &Cli, args: &EmergencyArgs) -> Result<(), CliError> {
     let quarantine = drain_emergency_quarantine(
         &root_paths,
         args,
-        |completed| {
-            for completion in &completed {
-                receipts.purge(completion);
-            }
-            record_quarantine_completions(&config.paths.sqlite_db, completed);
-        },
+        |completion| receipts.purge(completion),
+        |completed| record_quarantine_completions(&config.paths.sqlite_db, completed),
         &pressure_check,
         |root, records| {
             confirm_emergency_quarantine(
@@ -24104,6 +24100,7 @@ mod tests {
         let drain = drain_emergency_quarantine(
             std::slice::from_ref(&old),
             &args,
+            |_| {},
             |completed| record_quarantine_completions(&ledger, completed),
             &check,
             |_, _| {
@@ -24340,6 +24337,7 @@ mod tests {
         let report = drain_emergency_quarantine(
             std::slice::from_ref(&root),
             &args,
+            |_| {},
             |completed| record_quarantine_completions(&ledger, completed),
             &check,
             |_, records| {
@@ -24597,6 +24595,7 @@ mod tests {
             let report = drain_emergency_quarantine(
                 std::slice::from_ref(&root),
                 &EmergencyArgs::default(),
+                |_| {},
                 |completed| record_quarantine_completions(&ledger, completed),
                 &|path| target_free_skip(&collector, path, 10.0),
                 |root, records| {
@@ -24637,6 +24636,7 @@ mod tests {
         let quarantine = drain_emergency_quarantine(
             std::slice::from_ref(&root),
             &args,
+            |_| {},
             |completed| record_quarantine_completions(&ledger, completed),
             &|path| target_free_skip(&collector, path, args.target_free),
             |_, _| panic!("unavailable pressure must be held before prompting"),
@@ -24676,6 +24676,50 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn emergency_quarantine_syncs_each_completion_before_the_next_pressure_check() {
+        let directory = tempfile::tempdir_in("/tmp").unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let (store, _) = undo_fixture(&root, "first", RecoveryState::Intact);
+        undo_fixture(&root, "second", RecoveryState::Intact);
+        let receipt_dir = root.join("receipts");
+        let receipts = EmergencyReceipts::new(Some(receipt_dir.clone()));
+        let checked = std::cell::Cell::new(false);
+        let report = drain_emergency_quarantine(
+            std::slice::from_ref(&root),
+            &EmergencyArgs {
+                yes: true,
+                ..EmergencyArgs::default()
+            },
+            |completion| receipts.purge(completion),
+            |batch| assert_eq!(batch.len(), 1),
+            &|_| {
+                if store.root().join("first.json").exists() {
+                    return None;
+                }
+                // The second entry is still held. Even if this pressure
+                // check never returns, the first removal is auditable.
+                let file = std::fs::read_dir(&receipt_dir)
+                    .unwrap()
+                    .next()
+                    .unwrap()
+                    .unwrap()
+                    .path();
+                let receipt: Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+                assert_eq!(receipt["decision_id"], "first");
+                assert_eq!(receipt["event"], "emergency_quarantine_deletion");
+                checked.set(true);
+                Some(SkipReason::TargetFreeReached)
+            },
+            |_, _| panic!("--yes must not prompt"),
+        )
+        .unwrap();
+        assert!(checked.get());
+        assert_eq!(report.removals.len(), 1);
+        assert!(store.record("second").unwrap().is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn emergency_quarantine_confirmation_does_not_cover_later_entries() {
         let directory = tempfile::tempdir_in("/tmp").unwrap();
         let root = directory.path().canonicalize().unwrap();
@@ -24684,6 +24728,7 @@ mod tests {
         let report = drain_emergency_quarantine(
             std::slice::from_ref(&root),
             &EmergencyArgs::default(),
+            |_| {},
             |completed| record_quarantine_completions(&root.join("activity.sqlite3"), completed),
             &|path| target_free_skip(&collector, path, 10.0),
             |root, records| {
@@ -24733,6 +24778,7 @@ mod tests {
                 yes: true,
                 ..EmergencyArgs::default()
             },
+            |_| {},
             |completed| record_quarantine_completions(&root.join("activity.sqlite3"), completed),
             &|path| target_free_skip(&collector, path, 10.0),
             |_, _| panic!("--yes must not prompt"),
@@ -24770,6 +24816,7 @@ mod tests {
                 yes: true,
                 ..EmergencyArgs::default()
             },
+            |_| {},
             |completed| record_quarantine_completions(&root.join("activity.sqlite3"), completed),
             &|path| target_free_skip(&collector, path, 10.0),
             |_, _| panic!("--yes must not prompt"),

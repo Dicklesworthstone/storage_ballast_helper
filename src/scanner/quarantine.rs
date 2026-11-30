@@ -895,6 +895,27 @@ impl QuarantineStore {
         self.sweep_with_gates(now_unix, mode, select, gate, |_| true)
     }
 
+    /// Purge operator-approved entries under fresh pressure checks. After each
+    /// confirmed payload removal and durable manifest finalization, release the
+    /// store lock and deliver its receipt before attempting another entry.
+    /// Metadata-only repairs, partial work and failures produce no receipt.
+    pub fn drain_emergency_with_receipts(
+        &self,
+        now_unix: u64,
+        mut select: impl FnMut(&QuarantineRecord) -> bool,
+        mut gate: impl FnMut(&QuarantineRecord) -> bool,
+        mut completed: impl FnMut(&QuarantineCompletion),
+    ) -> Result<DrainOutcome> {
+        Ok(self.drain_pressure_records(
+            &self.records()?,
+            now_unix,
+            SweepMode::OperatorEmergency,
+            &mut select,
+            &mut gate,
+            &mut completed,
+        ))
+    }
+
     fn drain_pressure_records(
         &self,
         records: &[QuarantineRecord],
@@ -902,6 +923,7 @@ impl QuarantineStore {
         mode: SweepMode,
         select: &mut impl FnMut(&QuarantineRecord) -> bool,
         gate: &mut impl FnMut(&QuarantineRecord) -> bool,
+        completed: &mut impl FnMut(&QuarantineCompletion),
     ) -> DrainOutcome {
         let mut drained = DrainOutcome::default();
         let mut budget = PurgeBudget::bounded(DEFAULT_DRAIN_WORK);
@@ -912,8 +934,13 @@ impl QuarantineStore {
                 drained.skipped_stuck += 1;
                 continue;
             }
-            if !self.try_purge_with_filter(entry, now_unix, &mut drained, &mut budget, select, gate)
-            {
+            let previous = drained.completed.len();
+            let keep_going =
+                self.try_purge_with_filter(entry, now_unix, &mut drained, &mut budget, select, gate);
+            for completion in &drained.completed[previous..] {
+                completed(completion);
+            }
+            if !keep_going {
                 break;
             }
         }
@@ -982,6 +1009,7 @@ impl QuarantineStore {
                     mode,
                     &mut select,
                     &mut pressure_gate,
+                    &mut |_| {},
                 );
             }
             SweepMode::Maintenance { cap_bytes } => {
