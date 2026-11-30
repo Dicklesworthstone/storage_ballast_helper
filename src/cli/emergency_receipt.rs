@@ -125,6 +125,18 @@ fn visit_private_file(
     read_receipts(file.take(meta.len()), visit)
 }
 
+/// Recognize a completed emergency action in both default and imported receipts.
+pub fn is_emergency_completion(record: &Value) -> bool {
+    record["event"].as_str().is_some_and(|event| {
+        event.eq_ignore_ascii_case("emergency_deletion")
+            || event.eq_ignore_ascii_case("emergency_quarantine_deletion")
+    }) && record["decision_id"].as_str().is_some_and(|id| !id.is_empty())
+        && record.get("ok").is_none_or(|ok| ok.as_bool() == Some(true))
+        && record
+            .get("quarantined")
+            .is_none_or(|held| held.as_bool() == Some(false))
+}
+
 /// Read one file up to its observed EOF. A short write, an oversized line
 /// or malformed JSON is never completion evidence. Resume at the next
 /// newline so damage to one record cannot hide later intact receipts.
@@ -145,11 +157,7 @@ fn read_receipts(input: impl Read, mut visit: impl FnMut(DateTime<Utc>, Value)) 
             continue;
         }
         if let Ok(record) = serde_json::from_slice::<Value>(&line)
-            && matches!(
-                record["event"].as_str(),
-                Some("emergency_deletion" | "emergency_quarantine_deletion")
-            )
-            && record["decision_id"].as_str().is_some_and(|id| !id.is_empty())
+            && is_emergency_completion(&record)
             && let Some(time) = record["timestamp"]
                 .as_str()
                 .and_then(|time| time.parse::<DateTime<Utc>>().ok())

@@ -1289,3 +1289,71 @@ fn update_transactions_refuse_contention_but_allow_read_only_commands() {
     assert_eq!(after.len(), before.len());
     assert_eq!(after.modified().unwrap(), before.modified().unwrap());
 }
+
+#[test]
+fn deletion_log_merges_default_receipts_and_operates_without_daemon_history() {
+    use std::io::Write;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = config_in(dir.path());
+    let receipts = dir.path().join("sbh/emergency");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&receipts)
+        .unwrap();
+    let path = receipts.join("20990101T000003.000000000Z-123-0.jsonl");
+    let mut file = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(path)
+        .unwrap();
+    let receipt = serde_json::json!({
+        "event": "emergency_deletion", "decision_id": "ab1234567890",
+        "timestamp": "2099-01-01T00:00:03Z", "path": "/tmp/receipt",
+        "estimated_bytes": 100, "invocation": {"pid": 123},
+    });
+    writeln!(file, "{receipt}").unwrap();
+
+    // The newest daemon completion is outside the tail of the file. Delayed
+    // earlier completions and later failures must not displace it.
+    fs::write(
+        dir.path().join("data/activity.jsonl"),
+        concat!(
+            "{\"ts\":\"2099-01-01T00:00:04Z\",\"event\":\"quarantine_purge\",\"ok\":true}\n",
+            "{\"ts\":\"2099-01-01T00:00:01Z\",\"event\":\"artifact_delete\",\"ok\":true}\n",
+            "{\"ts\":\"2099-01-01T00:00:02Z\",\"event\":\"artifact_delete\",\"ok\":true}\n",
+            "{\"ts\":\"2099-01-01T00:00:05Z\",\"event\":\"artifact_delete\",\"ok\":false}\n",
+            "{\"ts\":\"2099-01-01T00:00:06Z\",\"event\":\"deletion_failed\"}\n",
+            "damaged deletion entry\n",
+        ),
+    )
+    .unwrap();
+
+    let query = |tail: &str| {
+        let output = Command::new(common::sbh_bin_path())
+            .arg("--config")
+            .arg(&config)
+            .args(["--json", "log", "--type", "Deletion", "--tail", tail])
+            .env("XDG_STATE_HOME", dir.path())
+            .env("HOME", dir.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        stdout(&output)
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let entries = query("2");
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0], receipt);
+    assert_eq!(entries[1]["event"], "quarantine_purge");
+    assert!(query("0").is_empty());
+
+    // The emergency reader must still work after configuration breaks.
+    fs::write(&config, "[invalid-toml").unwrap();
+    assert_eq!(query("1"), [receipt]);
+}

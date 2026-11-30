@@ -79,9 +79,26 @@ fn matches_filter(line: &str, filter: Option<&str>) -> bool {
     if let Ok(value) = serde_json::from_str::<Value>(line)
         && let Some(event) = value.get("event").and_then(Value::as_str)
     {
-        return event.to_lowercase().contains(filter);
+        let event = event.to_lowercase();
+        if filter == "deletion" {
+            if value.get("quarantined").and_then(Value::as_bool) == Some(true) {
+                return false;
+            }
+            return match event.as_str() {
+                "artifact_delete" | "quarantine_purge" | "deletion" => {
+                    value.get("ok").and_then(Value::as_bool) == Some(true)
+                }
+                // The receipt writer emits these only after physical completion.
+                "emergency_deletion" | "emergency_quarantine_deletion" => {
+                    super::emergency_receipt::is_emergency_completion(&value)
+                }
+                _ => false,
+            };
+        }
+        return event.contains(filter);
     }
-    line.to_lowercase().contains(filter)
+    // An unstructured line cannot establish that a physical removal occurred.
+    filter != "deletion" && line.to_lowercase().contains(filter)
 }
 
 /// Find a byte boundary, keeping only one bounded record while walking back
@@ -176,7 +193,12 @@ impl ActivityLogReader {
         emit: &mut impl FnMut(&str) -> io::Result<()>,
     ) -> io::Result<()> {
         let end = self.file.metadata()?.len();
-        self.offset = tail_start(&mut self.file, end, count, follow, self.filter.as_deref())?;
+        self.offset = if count == usize::MAX && !follow {
+            // An all-record snapshot starts at zero without a reverse pass.
+            0
+        } else {
+            tail_start(&mut self.file, end, count, follow, self.filter.as_deref())?
+        };
         self.file.seek(SeekFrom::Start(self.offset))?;
         self.pending.clear();
         self.restart = false;
@@ -418,6 +440,38 @@ mod tests {
             ],
         );
         assert!(tail(&mut reader, 0, false).is_empty());
+    }
+
+    #[test]
+    fn deletion_filter_includes_completed_daemon_and_emergency_removals() {
+        let filter = Some("deletion");
+        for event in ["artifact_delete", "quarantine_purge", "deletion"] {
+            let line = format!(r#"{{"event":"{event}","ok":true}}"#);
+            assert!(matches_filter(&line, filter));
+        }
+        for event in ["emergency_deletion", "emergency_quarantine_deletion"] {
+            let line = format!(r#"{{"event":"{event}","decision_id":"123"}}"#);
+            assert!(matches_filter(&line, filter));
+        }
+        for line in [
+            r#"{"event":"artifact_delete","ok":true,"quarantined":true}"#,
+            r#"{"event":"artifact_delete","ok":false}"#,
+            r#"{"event":"artifact_delete"}"#,
+            r#"{"event":"quarantine_purge","ok":false}"#,
+            r#"{"event":"emergency_deletion","decision_id":"123","ok":false}"#,
+            r#"{"event":"emergency_deletion","decision_id":"123","quarantined":true}"#,
+            r#"{"event":"emergency_deletion"}"#,
+            r#"{"event":"deletion_failed","ok":true}"#,
+            r#"{"event":"info","path":"/tmp/deletion"}"#,
+            r#"{"message":"deletion"}"#,
+            "damaged deletion entry",
+        ] {
+            assert!(!matches_filter(line, filter), "{line}");
+        }
+        assert!(matches_filter(
+            r#"{"event":"artifact_delete","ok":false}"#,
+            Some("artifact")
+        ));
     }
 
     #[test]

@@ -1196,10 +1196,11 @@ struct LogArgs {
     /// Number of recent log entries to display (default 50).
     #[arg(long, short = 'n', default_value_t = 50, value_name = "N")]
     tail: usize,
-    /// Follow new entries through log rotation (like `tail -F`).
+    /// Follow the selected file through rotation (like `tail -F`).
     #[arg(long, short = 'f')]
     follow: bool,
-    /// Filter by event type (deletion, scan, pressure, error).
+    /// Filter by event type. A deletion snapshot includes completed removals from
+    /// the activity log and this user's default emergency receipt directories.
     #[arg(long, value_name = "TYPE")]
     r#type: Option<String>,
 }
@@ -1559,10 +1560,7 @@ fn run_explain(cli: &Cli, args: &ExplainArgs) -> Result<(), CliError> {
         let mut latest = None;
         reader.tail(usize::MAX, false, &mut |line| {
             if let Ok(receipt) = serde_json::from_str::<Value>(line)
-                && matches!(
-                    receipt["event"].as_str(),
-                    Some("emergency_deletion" | "emergency_quarantine_deletion")
-                )
+                && storage_ballast_helper::cli::emergency_receipt::is_emergency_completion(&receipt)
                 && receipt["decision_id"].as_str() == Some(id)
             {
                 latest = Some(receipt);
@@ -12903,6 +12901,17 @@ fn render_status(cli: &Cli) -> Result<(), CliError> {
 fn run_log(cli: &Cli, args: &LogArgs) -> Result<(), CliError> {
     use storage_ballast_helper::cli::logs::{ActivityLogReader, write_json_entry};
 
+    if !args.follow
+        && args.emergency_receipt.is_none()
+        && args
+            .r#type
+            .as_deref()
+            .is_some_and(|kind| kind.eq_ignore_ascii_case("deletion"))
+        && emit_deletion_snapshot(cli, args.tail)?
+    {
+        return Ok(());
+    }
+
     let config;
     let log_path = if let Some(path) = &args.emergency_receipt {
         path.as_path()
@@ -13007,6 +13016,120 @@ fn run_log(cli: &Cli, args: &LogArgs) -> Result<(), CliError> {
         }
     }
     Ok(())
+}
+
+/// Return false when neither source can be read so the ordinary activity
+/// reader can report its config, path and permission diagnostics.
+fn emit_deletion_snapshot(cli: &Cli, limit: usize) -> Result<bool, CliError> {
+    use storage_ballast_helper::cli::emergency_receipt::visit_default_receipts;
+    use storage_ballast_helper::cli::logs::{ActivityLogReader, write_json_entry};
+
+    let mut recent = RecentDeletionEntries::new(limit);
+    let mut found = false;
+    let discovery = visit_default_receipts(|_, completed_at, receipt| {
+        found = true;
+        recent.insert(Some(completed_at), || receipt.to_string());
+    });
+    if let Err(error) = discovery {
+        eprintln!("Warning: emergency receipt history may be incomplete: {error}");
+    }
+
+    match Config::load(cli.config.as_deref()) {
+        Ok(config) => {
+            let path = &config.paths.jsonl_log;
+            match ActivityLogReader::open(path, Some("deletion")) {
+                Ok(mut reader) => {
+                    // Daemon events can be delivered out of timestamp order.
+                    // An earlier line can therefore belong in the newest N.
+                    let count = if limit == 0 { 0 } else { usize::MAX };
+                    if let Err(error) = reader.tail(count, false, &mut |line| {
+                        recent.insert_activity(line);
+                        Ok(())
+                    }) {
+                        if !found {
+                            return Err(CliError::Runtime(format!("failed to read log: {error}")));
+                        }
+                        eprintln!(
+                            "Warning: activity log {} could only be read in part: {error}",
+                            path.display()
+                        );
+                    }
+                }
+                Err(_) if !found => return Ok(false),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    eprintln!(
+                        "Warning: could not read activity log {}: {error}",
+                        path.display()
+                    );
+                }
+            }
+        }
+        Err(_) if !found => return Ok(false),
+        Err(error) => eprintln!("Warning: showing emergency receipts only: {error}"),
+    }
+    let mode = output_mode(cli);
+    let mut output = io::stdout().lock();
+    for line in recent.entries.into_values() {
+        match mode {
+            OutputMode::Human => writeln!(output, "{}", format_log_line(&line))?,
+            OutputMode::Json => write_json_entry(&mut output, &line)?,
+        }
+    }
+    output.flush()?;
+    Ok(true)
+}
+
+struct RecentDeletionEntries {
+    limit: usize,
+    sequence: u64,
+    entries: std::collections::BTreeMap<(Option<chrono::DateTime<chrono::Utc>>, u64), String>,
+}
+
+impl RecentDeletionEntries {
+    const fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            sequence: 0,
+            entries: std::collections::BTreeMap::new(),
+        }
+    }
+
+    // Receipt files can be visited out of time order. Keep only the requested
+    // tail across all sources. Sequence preserves activity order within a tick.
+    fn insert(
+        &mut self,
+        timestamp: Option<chrono::DateTime<chrono::Utc>>,
+        line: impl FnOnce() -> String,
+    ) {
+        self.sequence += 1;
+        let key = (timestamp, self.sequence);
+        if self.limit == 0
+            || (self.entries.len() == self.limit
+                && self
+                    .entries
+                    .first_key_value()
+                    .is_some_and(|(oldest, _)| *oldest > key))
+        {
+            return;
+        }
+        if self.entries.len() == self.limit {
+            self.entries.pop_first();
+        }
+        self.entries.insert(key, line());
+    }
+
+    fn insert_activity(&mut self, line: &str) {
+        let timestamp = serde_json::from_str::<Value>(line).ok().and_then(|entry| {
+            entry
+                .get("ts")
+                .or_else(|| entry.get("timestamp"))?
+                .as_str()?
+                .parse()
+                .ok()
+        });
+        self.insert(timestamp, || line.to_owned());
+    }
 }
 
 fn format_log_line(line: &str) -> String {
