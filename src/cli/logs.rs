@@ -43,14 +43,21 @@ impl FileIdentity {
     }
 }
 
-fn open_regular(path: &Path) -> io::Result<(File, Metadata)> {
+fn open_regular(path: &Path, archive: bool) -> io::Result<(File, Metadata)> {
     let mut options = OpenOptions::new();
     options.read(true);
     // A replaced path must not block the reader indefinitely if it is a FIFO.
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NONBLOCK);
+        options.custom_flags(libc::O_NONBLOCK | if archive { libc::O_NOFOLLOW } else { 0 });
+    }
+    #[cfg(not(unix))]
+    if archive && std::fs::symlink_metadata(path)?.file_type().is_symlink() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "symlinked log archive",
+        ));
     }
     let file = options.open(path)?;
     let metadata = file.metadata()?;
@@ -170,7 +177,47 @@ pub struct ActivityLogReader {
 impl ActivityLogReader {
     /// Open a regular log file; normalize the event filter once per reader.
     pub fn open(path: &Path, type_filter: Option<&str>) -> io::Result<Self> {
-        let (file, metadata) = open_regular(path)?;
+        Self::open_generation(path, type_filter, false)
+    }
+
+    /// Open the active file and the numbered generations kept by the daemon.
+    /// Pin descriptors before scanning so a rename cannot replay the same
+    /// inode. Return them oldest first to preserve order for tied timestamps.
+    pub fn open_retained(
+        path: &Path,
+        type_filter: Option<&str>,
+        mut warn: impl FnMut(&Path, io::Error),
+    ) -> Vec<Self> {
+        use crate::logger::jsonl::{DAEMON_MAX_ROTATED_FILES, rotated_name};
+
+        let mut readers = Vec::<Self>::new();
+        for generation in 0..=DAEMON_MAX_ROTATED_FILES {
+            let name = if generation == 0 {
+                path.to_owned()
+            } else {
+                rotated_name(path, generation)
+            };
+            match Self::open_generation(&name, type_filter, generation != 0) {
+                Ok(reader) => {
+                    if !readers.iter().any(|old| old.identity == reader.identity) {
+                        readers.push(reader);
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => warn(&name, error),
+            }
+        }
+        readers.reverse();
+        readers
+    }
+
+    /// Filename used to open this generation, for diagnostics.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn open_generation(path: &Path, type_filter: Option<&str>, archive: bool) -> io::Result<Self> {
+        let (file, metadata) = open_regular(path, archive)?;
         Ok(Self {
             path: path.to_path_buf(),
             file,
@@ -250,7 +297,7 @@ impl ActivityLogReader {
             // Re-stat the opened descriptor: the filename can rotate again
             // between metadata() and open(), and its earlier identity is not
             // authority for whichever file was actually opened.
-            let (file, metadata) = match open_regular(&self.path) {
+            let (file, metadata) = match open_regular(&self.path, false) {
                 Ok(opened) => opened,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
                     return Ok(self.offset > before);

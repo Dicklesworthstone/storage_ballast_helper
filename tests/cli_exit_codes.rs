@@ -1353,6 +1353,24 @@ fn deletion_log_merges_default_receipts_and_operates_without_daemon_history() {
     assert_eq!(entries[1]["event"], "quarantine_purge");
     assert!(query("0").is_empty());
 
+    // Rotate away the active file. A later completion in an older generation
+    // must still win the global tail. A repeated inode must appear only once.
+    let data = dir.path().join("data");
+    fs::rename(data.join("activity.jsonl"), data.join("activity.jsonl.1")).unwrap();
+    fs::hard_link(data.join("activity.jsonl.1"), data.join("activity.jsonl.2")).unwrap();
+    let archived = serde_json::json!({
+        "ts": "2099-01-01T00:00:07Z", "event": "artifact_delete", "ok": true,
+    });
+    fs::write(data.join("activity.jsonl.5"), format!("{archived}\n")).unwrap();
+    let external = dir.path().join("outside.jsonl");
+    fs::write(&external, format!("{archived}\n")).unwrap();
+    std::os::unix::fs::symlink(&external, data.join("activity.jsonl.3")).unwrap();
+    let entries = query("3");
+    assert_eq!(entries.len(), 3);
+    assert_eq!(entries[0], receipt);
+    assert_eq!(entries[1]["event"], "quarantine_purge");
+    assert_eq!(entries[2], archived);
+
     // The emergency reader must still work after configuration breaks.
     fs::write(&config, "[invalid-toml").unwrap();
     assert_eq!(query("1"), [receipt]);

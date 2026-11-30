@@ -13037,32 +13037,36 @@ fn emit_deletion_snapshot(cli: &Cli, limit: usize) -> Result<bool, CliError> {
     match Config::load(cli.config.as_deref()) {
         Ok(config) => {
             let path = &config.paths.jsonl_log;
-            match ActivityLogReader::open(path, Some("deletion")) {
-                Ok(mut reader) => {
-                    // Daemon events can be delivered out of timestamp order.
-                    // An earlier line can therefore belong in the newest N.
-                    let count = if limit == 0 { 0 } else { usize::MAX };
-                    if let Err(error) = reader.tail(count, false, &mut |line| {
-                        recent.insert_activity(line);
-                        Ok(())
-                    }) {
-                        if !found {
-                            return Err(CliError::Runtime(format!("failed to read log: {error}")));
-                        }
+            let readers = ActivityLogReader::open_retained(path, Some("deletion"), |name, error| {
+                eprintln!(
+                    "Warning: could not open activity log {}: {error}",
+                    name.display()
+                );
+            });
+            if readers.is_empty() && !found {
+                return Ok(false);
+            }
+            // Delayed events may appear in any generation. Apply the tail once,
+            // after considering every available completion and receipt.
+            let count = if limit == 0 { 0 } else { usize::MAX };
+            let mut last_error = None;
+            for mut reader in readers {
+                match reader.tail(count, false, &mut |line| {
+                    recent.insert_activity(line);
+                    Ok(())
+                }) {
+                    Ok(()) => found = true,
+                    Err(error) => {
                         eprintln!(
                             "Warning: activity log {} could only be read in part: {error}",
-                            path.display()
+                            reader.path().display()
                         );
+                        last_error = Some(error);
                     }
                 }
-                Err(_) if !found => return Ok(false),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => {
-                    eprintln!(
-                        "Warning: could not read activity log {}: {error}",
-                        path.display()
-                    );
-                }
+            }
+            if !found && let Some(error) = last_error {
+                return Err(CliError::Runtime(format!("failed to read log: {error}")));
             }
         }
         Err(_) if !found => return Ok(false),

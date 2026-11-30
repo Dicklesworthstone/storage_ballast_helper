@@ -907,7 +907,7 @@ fn open_append(path: &Path) -> Result<(File, u64)> {
 }
 
 /// Build a rotated filename: `foo.jsonl` → `foo.jsonl.3`.
-fn rotated_name(base: &Path, index: u32) -> PathBuf {
+pub(crate) fn rotated_name(base: &Path, index: u32) -> PathBuf {
     let mut name = base.as_os_str().to_owned();
     name.push(format!(".{index}"));
     PathBuf::from(name)
