@@ -611,6 +611,21 @@ fn tree_fingerprint(dir: &Path) -> Vec<(PathBuf, u64, SystemTime)> {
 }
 
 #[test]
+fn explain_emergency_receipt_accepts_legacy_quarantine_ids_without_configuration() {
+    let tmp = scratch();
+    let receipt = tmp.path().join("emergency.jsonl");
+    fs::write(&receipt, b"{\"event\":\"emergency_quarantine_deletion\",\"decision_id\":\"Legacy-Entry_1\"}\n").unwrap();
+    let bad_config = tmp.path().join("bad.toml");
+    fs::write(&bad_config, "[").unwrap();
+    let output = Command::new(common::sbh_bin_path())
+        .args(["--json", "--config"]).arg(bad_config)
+        .args(["explain", "--id", "Legacy-Entry_1", "--emergency-receipt"]).arg(receipt)
+        .output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(stdout_json(&output)["receipt"]["decision_id"], "Legacy-Entry_1");
+}
+
+#[test]
 #[allow(clippy::too_many_lines)]
 fn emergency_prints_decision_ids_and_writes_no_ledger() {
     // bd-1ouz: a non-root macOS user cannot see other users' processes, so
@@ -620,6 +635,7 @@ fn emergency_prints_decision_ids_and_writes_no_ledger() {
         return;
     }
     let dir = scratch();
+    let receipts = dir.path().join("receipts");
     let home = dir.path().join("home");
     let data = home.join(".local").join("share").join("sbh");
     fs::create_dir_all(&data).unwrap();
@@ -639,7 +655,8 @@ fn emergency_prints_decision_ids_and_writes_no_ledger() {
     command
         .args(["--json", "emergency"])
         .arg(&root_json)
-        .args(["--yes", "--target-free", "100", "--min-age", "0"])
+        .args(["--yes", "--target-free", "100", "--min-age", "0", "--receipt-dir"])
+        .arg(&receipts)
         .env("HOME", &home)
         .env_remove("XDG_DATA_HOME")
         .env_remove("XDG_CONFIG_HOME");
@@ -657,6 +674,7 @@ fn emergency_prints_decision_ids_and_writes_no_ledger() {
             "every candidate is refused: {payload}"
         );
         assert!(target.exists(), "emergency deleted nothing");
+        assert!(!receipts.exists(), "no completion opens a receipt");
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(stderr.contains("sudo sbh emergency"), "{stderr}");
         assert_eq!(
@@ -687,6 +705,31 @@ fn emergency_prints_decision_ids_and_writes_no_ledger() {
     );
     assert!(!target.exists(), "emergency deleted the target");
 
+    let receipt = fs::read_dir(&receipts).unwrap().next().unwrap().unwrap().path();
+    let log = Command::new(common::sbh_bin_path())
+        .args(["--json", "--config"])
+        .arg(data.join("activity.sqlite3")) // intentionally malformed as TOML
+        .args(["log", "--emergency-receipt"])
+        .arg(&receipt)
+        .output().unwrap();
+    assert!(log.status.success(), "{}", String::from_utf8_lossy(&log.stderr));
+    let events: Vec<Value> = String::from_utf8(log.stdout).unwrap().lines()
+        .map(|line| serde_json::from_str(line).unwrap()).collect();
+    assert_eq!(events.len(), candidates.len());
+    let event = events.iter().find(|e| e["path"].as_str() == canonical_target.to_str()).unwrap();
+    assert_eq!(event["event"], "emergency_deletion");
+    assert!(event["mtime"].is_string() && event["score"].is_number());
+    assert!(event["invocation"]["pid"].is_number());
+    let explain = Command::new(common::sbh_bin_path())
+        .args(["--json", "--config"])
+        .arg(data.join("activity.sqlite3"))
+        .args(["explain", "--emergency-receipt"])
+        .arg(&receipt)
+        .args(["--id", event["decision_id"].as_str().unwrap()])
+        .output().unwrap();
+    assert!(explain.status.success(), "{}", String::from_utf8_lossy(&explain.stderr));
+    assert_eq!(&stdout_json(&explain)["receipt"], event);
+
     // Human: the plan names each candidate's id.
     let root_human = dir.path().join("root-human");
     definite_target(
@@ -698,7 +741,8 @@ fn emergency_prints_decision_ids_and_writes_no_ledger() {
     command
         .arg("emergency")
         .arg(&root_human)
-        .args(["--yes", "--target-free", "100", "--min-age", "0"])
+        .args(["--yes", "--target-free", "100", "--min-age", "0", "--receipt-dir"])
+        .arg(&receipts)
         .env("SBH_OUTPUT_FORMAT", "human")
         .env("HOME", &home)
         .env_remove("XDG_DATA_HOME")

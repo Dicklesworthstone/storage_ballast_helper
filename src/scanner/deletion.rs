@@ -959,12 +959,14 @@ type UnlinkObserver<'a> = &'a dyn Fn(&CandidacyScore, Instant);
 pub type SkipCheck<'a> = &'a dyn Fn(&Path) -> Option<SkipReason>;
 
 type ActivityObserver = Arc<dyn Fn(&ActivityEvent) + Send + Sync>;
+type UnlinkReceipt = Arc<dyn Fn(&CandidacyScore, &fs::Metadata) + Send + Sync>;
 
 /// The deletion executor: takes scored candidates and deletes them safely.
 pub struct DeletionExecutor {
     config: DeletionConfig,
     logger: Option<ActivityLoggerHandle>,
     activity_observer: Option<ActivityObserver>,
+    unlink_receipt: Option<UnlinkReceipt>,
     platform: Option<Arc<dyn Platform>>,
 }
 
@@ -1005,6 +1007,7 @@ impl DeletionExecutor {
             config,
             logger,
             activity_observer: None,
+            unlink_receipt: None,
             platform: None,
         }
     }
@@ -1019,6 +1022,17 @@ impl DeletionExecutor {
         observer: impl Fn(&ActivityEvent) + Send + Sync + 'static,
     ) -> Self {
         self.activity_observer = Some(Arc::new(observer));
+        self
+    }
+
+    /// Receive permanent removals made by `execute` and `execute_confirmed`,
+    /// with the metadata checked before mutation. Skips and previews produce no receipt.
+    #[must_use]
+    pub fn with_unlink_receipt(
+        mut self,
+        observer: impl Fn(&CandidacyScore, &fs::Metadata) + Send + Sync + 'static,
+    ) -> Self {
+        self.unlink_receipt = Some(Arc::new(observer));
         self
     }
 
@@ -1522,6 +1536,9 @@ impl DeletionExecutor {
                     // slow free-space query. Restart backoff must not wait for
                     // the later regret outcome to know this deletion happened.
                     self.log_deletion_success(candidate, duration_ms, quarantined);
+                    if !quarantined && let Some(record) = &self.unlink_receipt {
+                        record(candidate, &metadata);
+                    }
                     if !quarantined && let Some(on_unlinked) = on_unlinked {
                         on_unlinked(candidate, completed_at);
                     }

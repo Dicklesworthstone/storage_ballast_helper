@@ -25,6 +25,7 @@ use storage_ballast_helper::ballast::manager::{
     BallastAvailability, BallastHealth, BallastManager,
 };
 use storage_ballast_helper::cli::RELEASE_REPOSITORY;
+use storage_ballast_helper::cli::emergency_receipt::EmergencyReceipts;
 use storage_ballast_helper::cli::update::{
     BinaryTrustPolicy, UpdateOptions, UpdateReport, UpdateServiceRestart, UpdateStep,
     verify_binary_trust,
@@ -502,6 +503,9 @@ struct ServiceLogsArgs {
     after_long_help = "Levels:\n  0  one-line verdict\n  1  weighted factor table\n  2  posterior, expected loss, calibration, guards (default)\n  3  full serialized trace\n\nSources: the daemon's SQLite decision_log (read-only), falling back to `decision` lines in the JSONL activity log.\nIds are stable per artifact version (path + inode + size) and appear in `scan --json`, `clean --json`, and artifact_delete events."
 )]
 struct ExplainArgs {
+    /// Look up an id in an emergency JSONL receipt file.
+    #[arg(long, value_name = "FILE", requires = "id")]
+    emergency_receipt: Option<PathBuf>,
     /// Decision id (12 hex chars) as printed by scan/clean and activity events.
     #[arg(long, value_name = "ID", group = "selector")]
     id: Option<String>,
@@ -805,6 +809,9 @@ struct VersionArgs {
 
 #[derive(Debug, Clone, Args, Serialize)]
 struct EmergencyArgs {
+    /// Write completion receipts in this private directory (can be on another filesystem).
+    #[arg(long, value_name = "DIR")]
+    receipt_dir: Option<PathBuf>,
     /// Paths to target for emergency recovery.
     #[arg(value_name = "PATH")]
     paths: Vec<PathBuf>,
@@ -833,6 +840,7 @@ impl Default for EmergencyArgs {
     fn default() -> Self {
         Self {
             paths: Vec::new(),
+            receipt_dir: None,
             target_free: 10.0,
             require_target: false,
             target_free_inodes: None,
@@ -1171,6 +1179,9 @@ struct SetupArgs {
 
 #[derive(Debug, Clone, Args, Serialize, Default)]
 struct LogArgs {
+    /// Read a standalone emergency receipt file, even without a working configuration.
+    #[arg(long, value_name = "FILE")]
+    emergency_receipt: Option<PathBuf>,
     /// Number of recent log entries to display (default 50).
     #[arg(long, short = 'n', default_value_t = 50, value_name = "N")]
     tail: usize,
@@ -1486,6 +1497,40 @@ fn run_explain(cli: &Cli, args: &ExplainArgs) -> Result<(), CliError> {
         ExplainLevel, format_explain, is_decision_id,
     };
 
+    if let Some(path) = &args.emergency_receipt {
+        // Older quarantine manifests preserve case and may use identifiers
+        // outside the decision ledger's newer 12-hex format.
+        let id = args.id.as_deref().unwrap_or_default().trim();
+        let mut reader = storage_ballast_helper::cli::logs::ActivityLogReader::open(path, None)
+            .map_err(|error| {
+                CliError::Runtime(format!("cannot open emergency receipt {}: {error}", path.display()))
+            })?;
+        let mut latest = None;
+        reader.tail(usize::MAX, false, &mut |line| {
+            if let Ok(receipt) = serde_json::from_str::<Value>(line)
+                && matches!(
+                    receipt["event"].as_str(),
+                    Some("emergency_deletion" | "emergency_quarantine_deletion")
+                )
+                && receipt["decision_id"].as_str() == Some(id)
+            {
+                latest = Some(receipt);
+            }
+            Ok(())
+        })?;
+        let receipt = latest.ok_or_else(|| {
+            CliError::User(format!("no completed deletion with id {id} in {}", path.display()))
+        })?;
+        return match output_mode(cli) {
+            OutputMode::Json => write_json_line(&json!({
+                "command": "explain", "source": "emergency_receipt", "receipt": receipt,
+            })),
+            OutputMode::Human => {
+                println!("{}", serde_json::to_string_pretty(&receipt)?);
+                Ok(())
+            }
+        };
+    }
     let config =
         Config::load(cli.config.as_deref()).map_err(|e| CliError::Runtime(e.to_string()))?;
     let level = ExplainLevel::from_int(args.level.min(3));
@@ -12786,14 +12831,26 @@ fn render_status(cli: &Cli) -> Result<(), CliError> {
 fn run_log(cli: &Cli, args: &LogArgs) -> Result<(), CliError> {
     use storage_ballast_helper::cli::logs::{ActivityLogReader, write_json_entry};
 
-    let config =
-        Config::load(cli.config.as_deref()).map_err(|e| CliError::Runtime(e.to_string()))?;
-    let log_path = &config.paths.jsonl_log;
+    let config;
+    let log_path = if let Some(path) = &args.emergency_receipt {
+        path.as_path()
+    } else {
+        config = Config::load(cli.config.as_deref()).map_err(|e| CliError::Runtime(e.to_string()))?;
+        &config.paths.jsonl_log
+    };
 
     // Read-side command on a system install: the daemon's log usually lives
     // in the system data dir and belongs to another user. Say so instead of
     // failing with a bare "not found"/EACCES.
     let reader = ActivityLogReader::open(log_path, args.r#type.as_deref());
+    if args.emergency_receipt.is_some()
+        && let Err(error) = &reader
+    {
+        return Err(CliError::Runtime(format!(
+            "cannot open emergency receipt {}: {error}",
+            log_path.display()
+        )));
+    }
     let permission_denied = reader
         .as_ref()
         .is_err_and(|error| error.kind() == io::ErrorKind::PermissionDenied);
@@ -15481,8 +15538,8 @@ fn record_cli_plan(cli: &Cli, config: &Config, batch_plan: &BatchPlan) {
 }
 
 /// Give manual cleanup the daemon's receipt encoding without a second
-/// asynchronous logger or a competing JSONL rotation owner. Emergency keeps
-/// its bare executor; only completed quarantine drains persist receipts.
+/// asynchronous logger or a competing JSONL rotation owner. Emergency records
+/// its own receipts independently of this database.
 fn clean_executor_with_receipts(
     deletion_config: DeletionConfig,
     ledger_path: &Path,
@@ -17036,7 +17093,7 @@ fn clean_report_payload(
         .collect();
 
     // The plan the report acted on, each with the id `sbh explain --id`
-    // resolves (emergency runs with no ledger, so stdout is the only trail).
+    // resolves, including for the separate emergency receipt reader.
     let candidates: Vec<Value> = plan
         .candidates
         .iter()
@@ -18658,7 +18715,7 @@ fn confirmed_quarantine_record(reviewed: &QuarantineRecord, fresh: &QuarantineRe
 fn drain_emergency_quarantine(
     roots: &[PathBuf],
     args: &EmergencyArgs,
-    ledger: &Path,
+    mut record: impl FnMut(Vec<QuarantineCompletion>),
     pressure_check: SkipCheck<'_>,
     mut confirm: impl FnMut(&Path, &[QuarantineRecord]) -> Result<bool, CliError>,
 ) -> Result<EmergencyQuarantineReport, CliError> {
@@ -18751,7 +18808,7 @@ fn drain_emergency_quarantine(
                     }));
                 // Preserve the emergency contract: no ledger is opened until
                 // a payload was actually removed, and receipt failure is advisory.
-                record_quarantine_completions(ledger, drained.completed);
+                record(drained.completed);
             }
             Err(error) => report.errors.push(DeletionError {
                 path: store.root().to_path_buf(),
@@ -18948,10 +19005,16 @@ fn run_emergency(cli: &Cli, args: &EmergencyArgs) -> Result<(), CliError> {
     let pressure_check = |path: &Path| {
         emergency_mutation_skip(&recovery_roots, &collector, platform.as_ref(), path, args)
     };
+    let receipts = std::sync::Arc::new(EmergencyReceipts::new(args.receipt_dir.clone()));
     let quarantine = drain_emergency_quarantine(
         &root_paths,
         args,
-        &config.paths.sqlite_db,
+        |completed| {
+            for completion in &completed {
+                receipts.purge(completion);
+            }
+            record_quarantine_completions(&config.paths.sqlite_db, completed);
+        },
         &pressure_check,
         |root, records| {
             confirm_emergency_quarantine(
@@ -19077,7 +19140,8 @@ fn run_emergency(cli: &Cli, args: &EmergencyArgs) -> Result<(), CliError> {
         excluded_paths: config.scanner.excluded_paths,
         ..Default::default()
     };
-    let executor = DeletionExecutor::new(deletion_config, None);
+    let executor = DeletionExecutor::new(deletion_config, None)
+        .with_unlink_receipt(move |candidate, metadata| receipts.unlink(candidate, metadata));
     // A child or alias can carry the veto that protects a whole deletion scope.
     // Admit the complete walk before applying emergency Review eligibility.
     let plan = executor.plan(walk.admit(scored));
@@ -23143,6 +23207,56 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn emergency_batch_and_confirmed_unlinks_sync_the_checked_evidence() {
+        for interactive in [false, true] {
+            let dir = tempfile::tempdir_in("/tmp").unwrap();
+            let target = dir.path().join("target");
+            std::fs::create_dir(&target).unwrap();
+            std::fs::write(target.join("a.o"), b"obj").unwrap();
+            let candidate = clean_receipt_candidate(&target);
+            let id = candidate_decision_id(&candidate);
+            let receipt_dir = dir.path().join("receipts");
+            let receipts = EmergencyReceipts::new(Some(receipt_dir.clone()));
+            let executor = DeletionExecutor::new(
+                DeletionConfig {
+                    check_open_files: false,
+                    require_identity: true,
+                    ..DeletionConfig::default()
+                },
+                None,
+            )
+            .with_unlink_receipt(move |score, metadata| receipts.unlink(score, metadata));
+            let plan = executor.plan(vec![candidate]);
+            assert!(!receipt_dir.exists());
+            if interactive {
+                let declined = executor.execute_confirmed(&plan, None, |_, _| {
+                    Ok::<_, ()>(DeletionConfirmation::Decline)
+                }).unwrap();
+                assert_eq!(declined.items_deleted, 0);
+                assert!(!receipt_dir.exists());
+                let accepted = executor.execute_confirmed(&plan, None, |_, _| {
+                    Ok::<_, ()>(DeletionConfirmation::Accept)
+                }).unwrap();
+                assert_eq!(accepted.items_deleted, 1);
+            } else {
+                assert_eq!(executor.execute(&plan, None).items_deleted, 1);
+            }
+            assert!(!target.exists());
+            let file = std::fs::read_dir(&receipt_dir).unwrap().next().unwrap().unwrap().path();
+            let data = std::fs::read_to_string(file).unwrap();
+            let event: Value = serde_json::from_str(&data).unwrap();
+            assert_eq!(event["decision_id"], id);
+            assert_eq!(event["path"].as_str(), target.to_str());
+            assert_eq!(event["kind"], "RustTarget");
+            assert_eq!(event["estimated_bytes"], 3);
+            assert_eq!(event["score"], 0.9);
+            assert!(event["mtime"].is_string());
+            assert!(event["invocation"]["pid"].is_number());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn clean_receipts_persist_batch_and_checked_mutations_with_their_reversibility() {
         use storage_ballast_helper::scanner::deletion::CheckedDeletion;
 
@@ -23793,7 +23907,7 @@ mod tests {
         let drain = drain_emergency_quarantine(
             std::slice::from_ref(&old),
             &args,
-            &ledger,
+            |completed| record_quarantine_completions(&ledger, completed),
             &check,
             |_, _| {
                 // The original files, their IDs and low free-space readings
@@ -24029,7 +24143,7 @@ mod tests {
         let report = drain_emergency_quarantine(
             std::slice::from_ref(&root),
             &args,
-            &ledger,
+            |completed| record_quarantine_completions(&ledger, completed),
             &check,
             |_, records| {
                 assert_eq!(records.len(), 1);
@@ -24286,7 +24400,7 @@ mod tests {
             let report = drain_emergency_quarantine(
                 std::slice::from_ref(&root),
                 &EmergencyArgs::default(),
-                &ledger,
+                |completed| record_quarantine_completions(&ledger, completed),
                 &|path| target_free_skip(&collector, path, 10.0),
                 |root, records| {
                     confirm_emergency_quarantine(root, records, &mut input, &mut prompt)
@@ -24326,7 +24440,7 @@ mod tests {
         let quarantine = drain_emergency_quarantine(
             std::slice::from_ref(&root),
             &args,
-            &ledger,
+            |completed| record_quarantine_completions(&ledger, completed),
             &|path| target_free_skip(&collector, path, args.target_free),
             |_, _| panic!("unavailable pressure must be held before prompting"),
         )
@@ -24373,7 +24487,7 @@ mod tests {
         let report = drain_emergency_quarantine(
             std::slice::from_ref(&root),
             &EmergencyArgs::default(),
-            &root.join("activity.sqlite3"),
+            |completed| record_quarantine_completions(&root.join("activity.sqlite3"), completed),
             &|path| target_free_skip(&collector, path, 10.0),
             |root, records| {
                 assert_eq!(records.len(), 1);
@@ -24422,7 +24536,7 @@ mod tests {
                 yes: true,
                 ..EmergencyArgs::default()
             },
-            &root.join("activity.sqlite3"),
+            |completed| record_quarantine_completions(&root.join("activity.sqlite3"), completed),
             &|path| target_free_skip(&collector, path, 10.0),
             |_, _| panic!("--yes must not prompt"),
         )
@@ -24459,7 +24573,7 @@ mod tests {
                 yes: true,
                 ..EmergencyArgs::default()
             },
-            &root.join("activity.sqlite3"),
+            |completed| record_quarantine_completions(&root.join("activity.sqlite3"), completed),
             &|path| target_free_skip(&collector, path, 10.0),
             |_, _| panic!("--yes must not prompt"),
         )

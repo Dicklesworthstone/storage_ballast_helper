@@ -10,6 +10,7 @@ pub mod bootstrap;
 #[cfg(feature = "legacy-crossterm-dashboard")]
 pub mod dashboard;
 pub mod docs;
+pub mod emergency_receipt;
 pub mod from_source;
 pub mod install;
 pub mod logs;
