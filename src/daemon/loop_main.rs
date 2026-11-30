@@ -7844,8 +7844,15 @@ impl MonitoringDaemon {
         }
     }
 
-    fn emit_status_dump(&self, response: &PressureResponse) {
-        let mount_stats = self.fs_collector.collect(&response.causing_mount).ok();
+    fn status_dump_payload(&self, response: &PressureResponse) -> Value {
+        // The current response was computed from this mount observation,
+        // which may have arrived under a configured subdirectory's cache
+        // key. Re-querying the mount could return a different or pending frame.
+        let mount_stats = self
+            .mount_monitors
+            .get(&response.causing_mount)
+            .and_then(|monitor| monitor.last_observation.as_ref())
+            .map(|observation| &observation.sample.stats);
         let ballast_inventory = self.ballast_coordinator.inventory_cached();
         let ballast_available = ballast_inventory
             .iter()
@@ -7872,11 +7879,9 @@ impl MonitoringDaemon {
             pid: std::process::id(),
             uptime_seconds: self.start_time.elapsed().as_secs(),
             response,
-            mount_free_pct: mount_stats
-                .as_ref()
-                .map(crate::platform::pal::FsStats::free_pct),
-            mount_total_bytes: mount_stats.as_ref().map(|stats| stats.total_bytes),
-            mount_available_bytes: mount_stats.as_ref().map(|stats| stats.available_bytes),
+            mount_free_pct: mount_stats.map(crate::platform::pal::FsStats::free_pct),
+            mount_total_bytes: mount_stats.map(|stats| stats.total_bytes),
+            mount_available_bytes: mount_stats.map(|stats| stats.available_bytes),
             ballast_available,
             ballast_total,
             memory_info: memory_info.as_ref(),
@@ -7904,9 +7909,7 @@ impl MonitoringDaemon {
             },
             thread_status: &health.thread_status,
         };
-        let payload = build_status_dump_payload(&payload_input);
-
-        eprintln!("{payload}");
+        build_status_dump_payload(&payload_input)
     }
 
     /// Only the atomic destination directory's own current inode shortage can
@@ -7990,13 +7993,9 @@ impl MonitoringDaemon {
         // No successful observation means unknown pressure. Do not fabricate
         // a response or run another filesystem probe while reporting failure.
         let observed_pressure = response.map(|response| {
-            let free_pct = self
-                .fs_collector
-                .collect(&response.causing_mount)
-                .map_or(0.0, |stats| stats.free_pct());
             (
                 response.level,
-                free_pct,
+                response.free_pct,
                 response.causing_mount.to_string_lossy().into_owned(),
             )
         });
@@ -8442,7 +8441,7 @@ impl MonitoringDaemon {
             // Foreground status requests should be responsive even when the
             // next cleanup/special-location pass is expensive.
             if self.signal_handler.should_dump_status() {
-                self.emit_status_dump(&response);
+                eprintln!("{}", self.status_dump_payload(&response));
             }
 
             // Check daemon memory limits before scheduling cleanup work. A hard
@@ -45441,6 +45440,52 @@ mod tests {
         assert_eq!(request.pressure_level, PressureLevel::Green);
         assert_eq!(request.free_pct, Some(50.0));
         assert_eq!(scan_reason_for_request(&request), "forced");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn status_keeps_the_pressure_samples_capacity_when_the_mount_query_is_unavailable() {
+        let mut fixture = RegretDaemonFixture::new();
+        let mount = fixture.directory.path().join("volume");
+        let root = mount.join("project");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut stats = disk_pressure_sample(&mount.to_string_lossy(), 1_000_000, 120_000);
+        stats.free_bytes = 150_000; // Reserved blocks are not available to the caller.
+        let platform = disk_pressure_platform(vec![
+            disk_pressure_sample("/", 1_000_000, 500_000),
+            stats,
+        ]);
+        let daemon = &mut fixture.daemon;
+        daemon.config.scanner.root_paths = vec![root];
+        daemon.platform = Arc::new(platform);
+        daemon.fs_collector = FsStatsCollector::new(Arc::clone(&daemon.platform), Duration::ZERO);
+        let response = daemon.check_pressure().unwrap();
+        assert_eq!(response.causing_mount, mount);
+
+        // The tick succeeded via a child path, but an independent probe at
+        // publication time is unavailable. Every field must describe the tick.
+        daemon.fs_collector = unavailable_pressure_collector();
+        let payload = daemon.status_dump_payload(&response);
+        assert_eq!(payload["pressure"]["free_pct"], 12.0);
+        assert_eq!(payload["pressure"]["available_bytes"], 120_000);
+        assert_eq!(payload["pressure"]["total_bytes"], 1_000_000);
+
+        // The state writer also supports writing after per-mount dispatch
+        // has consumed the tick list. Its single-mount fallback uses the
+        // measured percentage, and a later lost tick still reports unknown.
+        daemon.mount_responses.clear();
+        daemon.self_monitor.force_next_write();
+        daemon.maybe_write_self_monitor_state(&response);
+        let state = SelfMonitor::read_state(&daemon.config.paths.state_file).unwrap();
+        assert_eq!(state.pressure.mounts.len(), 1);
+        assert!((state.pressure.mounts[0].free_pct - 12.0).abs() < f64::EPSILON);
+
+        assert!(daemon.check_pressure().is_err());
+        daemon.self_monitor.force_next_write();
+        daemon.maybe_write_pressure_state(None);
+        let state = SelfMonitor::read_state(&daemon.config.paths.state_file).unwrap();
+        assert_eq!(state.pressure.overall, "unknown");
+        assert!(state.pressure.mounts.is_empty());
     }
 
     #[test]
