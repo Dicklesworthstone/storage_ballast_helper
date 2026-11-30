@@ -7697,7 +7697,7 @@ impl MonitoringDaemon {
                 self.ballast_releaser.cancel_mount(&pool_mount);
                 self.ballast_replenisher.cancel_mount(&pool_mount);
                 if self.ballast_releaser.busy_mount(&pool_mount)
-                    || self.ballast_replenisher.worker_mount() == Some(pool_mount.as_path())
+                    || self.ballast_replenisher.busy_mount(&pool_mount)
                     || self.ballast_control.busy_mount(&pool_mount)
                 {
                     // A blocked pool retains its native owner while another
@@ -9998,7 +9998,7 @@ impl MonitoringDaemon {
             )
             .collect();
         let mut cadence = Vec::with_capacity(responses.len());
-        let mut replenish_mounts = HashMap::new();
+        let mut replenish_mounts = HashSet::new();
         let mut refill_refused = HashSet::new();
         let mut refill_levels = HashMap::new();
         self.ballast_refill_blockers.clear();
@@ -10335,7 +10335,7 @@ impl MonitoringDaemon {
                     }
                 }
                 MountState::Maintain => {
-                    replenish_mounts.insert(refill_mount, mount.clone());
+                    replenish_mounts.insert(refill_mount);
                 }
                 MountState::ObserveOnly => {
                     if tick.response.level != PressureLevel::Green {
@@ -10349,7 +10349,7 @@ impl MonitoringDaemon {
                     }
                 }
                 MountState::Idle if replenish_level == PressureLevel::Green => {
-                    replenish_mounts.insert(refill_mount, mount.clone());
+                    replenish_mounts.insert(refill_mount);
                 }
                 MountState::Recovery
                     if !entered_recovery
@@ -10361,7 +10361,7 @@ impl MonitoringDaemon {
                 MountState::Recovery | MountState::Idle => {}
             }
             if initial_provision {
-                replenish_mounts.insert(self.pool_mount(&mount), mount.clone());
+                replenish_mounts.insert(self.pool_mount(&mount));
             }
 
             // Truthful emergency events: this mount's real free percent, the
@@ -10413,7 +10413,7 @@ impl MonitoringDaemon {
         for (pool, level) in refill_levels {
             self.release_controller.observe_level(&pool, level);
         }
-        replenish_mounts.retain(|pool, _| {
+        replenish_mounts.retain(|pool| {
             !refill_refused.contains(pool)
                 && !self.ballast_releaser.busy_mount(pool)
                 && !self.ballast_releaser.requested(pool)
@@ -10457,25 +10457,25 @@ impl MonitoringDaemon {
                 blockers.push(BallastRefillBlocker::NotEvaluated);
             }
         }
-        let eligible_refills = replenish_mounts.keys().cloned().collect();
-        self.ballast_replenisher.observe(&eligible_refills, now);
-        // One allocation worker across the whole daemon, including a cancelled
-        // worker still blocked in native I/O. Cooldown admission remains per pool.
-        let mut refill_order: Vec<_> = replenish_mounts.into_values().collect();
-        refill_order.sort();
-        for mount in refill_order {
-            if self.ballast_replenisher.busy()
-                || self.maybe_replenish_pool(&mount, PressureLevel::Green, now)
-            {
+        self.ballast_replenisher.observe(&replenish_mounts, now);
+        // Rotate eligible physical pools so a stalled allocation on one mount
+        // leaves the remaining capacity available to every other mount.
+        let refill_order = self
+            .ballast_replenisher
+            .refill_order(replenish_mounts.into_iter());
+        for pool in refill_order {
+            if self.ballast_replenisher.at_capacity() {
                 break;
             }
+            self.maybe_replenish_pool(&pool, PressureLevel::Green, now);
         }
-        if self.ballast_replenisher.busy() {
-            let active = self.ballast_replenisher.active_mount();
-            for (mount, blockers) in &mut self.ballast_refill_blockers {
-                if blockers.is_empty() && active != Some(mount.as_path()) {
-                    blockers.push(BallastRefillBlocker::WorkerBusy);
-                }
+        let replenisher = &self.ballast_replenisher;
+        for (mount, blockers) in &mut self.ballast_refill_blockers {
+            if blockers.is_empty()
+                && (replenisher.at_capacity() || replenisher.busy_mount(mount))
+                && !replenisher.active_mounts().any(|active| active == mount.as_path())
+            {
+                blockers.push(BallastRefillBlocker::WorkerBusy);
             }
         }
 
@@ -11409,7 +11409,7 @@ impl MonitoringDaemon {
         // the initial startup fill. Explicit operator commands use their own
         // worker and remain available while automatic provisioning is disabled.
         if !self.config.ballast.auto_provision
-            || self.ballast_replenisher.busy()
+            || self.ballast_replenisher.at_capacity()
             || self.config.policy.kill_switch
             || self.config.scanner.dry_run
             || self.signal_handler.should_shutdown()
@@ -11420,6 +11420,9 @@ impl MonitoringDaemon {
         // An alias mount's inventory row is skipped and names its keeper's
         // default directory: pace the pool under its own mount instead.
         let pool_mount = self.pool_mount(mount);
+        if self.ballast_replenisher.busy_mount(&pool_mount) {
+            return false;
+        }
         if self.ballast_releaser.busy_mount(&pool_mount)
             || self.ballast_releaser.requested(&pool_mount)
             || self.ballast_control.busy_mount(&pool_mount)
@@ -11479,23 +11482,16 @@ impl MonitoringDaemon {
 
     /// Publish finished reserve inventory and account only completed files.
     fn poll_ballast_replenishment(&mut self) {
-        let worker_mount = self
-            .ballast_replenisher
-            .worker_mount()
-            .map(Path::to_path_buf);
-        let Some(completed) = self.ballast_replenisher.poll() else {
-            return;
-        };
-        if let Some(mount) = worker_mount {
+        while let Some((mount, completed)) = self.ballast_replenisher.poll() {
             self.initial_provision.remove(&mount);
+            let Ok((task, result)) = completed else {
+                eprintln!(
+                    "[SBH-BALLAST] refill worker panicked; the next paced attempt will revalidate the pool"
+                );
+                continue;
+            };
+            self.finish_ballast_replenishment(task, &result);
         }
-        let Ok((task, result)) = completed else {
-            eprintln!(
-                "[SBH-BALLAST] refill worker panicked; the next paced attempt will revalidate the pool"
-            );
-            return;
-        };
-        self.finish_ballast_replenishment(task, &result);
     }
 
     /// Account a native refill receipt through the same revision checks for
@@ -11639,7 +11635,7 @@ impl MonitoringDaemon {
         self.ballast_replenisher.cancel_mount(&pool_mount);
         // A cancelled allocation retains ownership until its native call
         // returns. Releasing another pool remains independently admissible.
-        if self.ballast_replenisher.worker_mount() == Some(pool_mount.as_path()) {
+        if self.ballast_replenisher.busy_mount(&pool_mount) {
             return Ok(false);
         }
         if self.ballast_control.busy_mount(&pool_mount) {
@@ -12824,7 +12820,7 @@ impl MonitoringDaemon {
             .retain_reserve_pools(self.ballast_reserve_monitor.pool_scopes());
         let (events, changed) = self.ballast_reserve_monitor.report(
             &self.ballast_refill_blockers,
-            self.ballast_replenisher.active_mount(),
+            self.ballast_replenisher.active_mounts(),
         );
         if changed || !events.is_empty() {
             self.self_monitor.force_next_write();
@@ -23915,7 +23911,7 @@ mod tests {
                 .contains(&BallastRefillBlocker::FilesystemStatsUnavailable)
         );
         assert!(!reserve.refill_in_progress);
-        assert!(daemon.ballast_replenisher.active_mount().is_none());
+        assert!(daemon.ballast_replenisher.active_mounts().next().is_none());
         assert!(daemon.mount_responses.is_empty());
         daemon.config.policy.kill_switch = saved_kill_switch;
         daemon.config.scanner.dry_run = saved_dry_run;
@@ -33577,7 +33573,7 @@ mod tests {
         daemon.apply_config_reload(Ok(disabled));
         assert!(!daemon.config.ballast.auto_provision);
         assert!(daemon.ballast_replenisher.busy());
-        assert!(daemon.ballast_replenisher.active_mount().is_none());
+        assert!(daemon.ballast_replenisher.active_mounts().next().is_none());
         resume_tx.send(()).unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
         while daemon.ballast_replenisher.busy() || daemon.discovery_pending() {

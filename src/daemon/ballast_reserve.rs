@@ -302,11 +302,12 @@ impl BallastReserveMonitor {
     /// Attach decisions from the existing admission path. The boolean asks
     /// for a state write when explanations change, even in the same reserve
     /// band. Only a band transition produces a notification.
-    pub(super) fn report(
+    pub(super) fn report<'a>(
         &mut self,
         blockers: &HashMap<PathBuf, Vec<BallastRefillBlocker>>,
-        active_refill: Option<&Path>,
+        active_refills: impl IntoIterator<Item = &'a Path>,
     ) -> (Vec<NotificationEvent>, bool) {
+        let active_refills: HashSet<_> = active_refills.into_iter().collect();
         let mut events = Vec::new();
         let mut changed = false;
         let mut mounts: Vec<_> = self.observations.keys().cloned().collect();
@@ -324,7 +325,7 @@ impl BallastReserveMonitor {
                 .get(&mount)
                 .cloned()
                 .unwrap_or_else(|| vec![BallastRefillBlocker::NotEvaluated]);
-            snapshot.refill_in_progress = active_refill == Some(mount.as_path());
+            snapshot.refill_in_progress = active_refills.contains(mount.as_path());
             if stale {
                 push_blocker(snapshot, BallastRefillBlocker::ObservationStale);
             } else if !snapshot.inventory_authoritative && !observation.pending && !readonly {

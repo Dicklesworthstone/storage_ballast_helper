@@ -1,4 +1,4 @@
-//! One retained background worker for automatic reserve growth.
+//! Bounded, per-pool background workers for automatic reserve growth.
 //!
 //! Admission and completion are memory-only. The worker owns a separate pool
 //! snapshot, so a slow allocation never owns the monitor's coordinator. A
@@ -20,6 +20,9 @@ use crate::core::errors::Result;
 
 /// Expired monitor evidence cannot authorize another allocation chunk.
 const PERMISSION_MAX_AGE: Duration = Duration::from_secs(60);
+
+// One blocked filesystem can retain a slot while another pool rebuilds.
+const MAX_REFILL_WORKERS: usize = 2;
 
 type ReplenishmentResult = (BallastReplenishment, Result<ProvisionReport>);
 
@@ -50,25 +53,42 @@ struct Worker {
 /// Automatic refill scheduling state; never waits for a running worker.
 #[derive(Default)]
 pub(super) struct BallastReplenisher {
-    worker: Option<Worker>,
+    workers: Vec<Worker>,
+    last_started: Option<PathBuf>,
 }
 
 impl BallastReplenisher {
     pub(super) fn busy(&self) -> bool {
-        self.worker.is_some()
+        !self.workers.is_empty()
     }
 
-    pub(super) fn worker_mount(&self) -> Option<&Path> {
-        self.worker.as_ref().map(|worker| worker.mount.as_path())
+    pub(super) fn at_capacity(&self) -> bool {
+        self.workers.len() >= MAX_REFILL_WORKERS
     }
 
-    /// The pool still authorized to refill. A cancelled worker retains its
-    /// slot, but must not be reported as rebuilding protection.
-    pub(super) fn active_mount(&self) -> Option<&Path> {
-        self.worker
-            .as_ref()
+    pub(super) fn busy_mount(&self, mount: &Path) -> bool {
+        self.workers.iter().any(|worker| worker.mount == mount)
+    }
+
+    /// Cancelled workers retain ownership until they exit, but are no longer
+    /// rebuilding protection.
+    pub(super) fn active_mounts(&self) -> impl Iterator<Item = &Path> {
+        self.workers
+            .iter()
             .filter(|worker| worker.permission.allowed())
             .map(|worker| worker.mount.as_path())
+    }
+
+    /// Rotate physical pools after the last successful start. This also
+    /// shares the remaining slot if a native call hangs on the other mount.
+    pub(super) fn refill_order(&self, pools: impl Iterator<Item = PathBuf>) -> Vec<PathBuf> {
+        let mut pools: Vec<_> = pools.collect();
+        pools.sort();
+        if let Some(last) = &self.last_started {
+            let split = pools.partition_point(|pool| pool <= last);
+            pools.rotate_left(split);
+        }
+        pools
     }
 
     pub(super) fn start(
@@ -77,10 +97,11 @@ impl BallastReplenisher {
         shutdown: Arc<AtomicBool>,
         now: Instant,
     ) -> std::io::Result<bool> {
-        if self.busy() || shutdown.load(Ordering::Acquire) {
+        let mount = task.mount();
+        if self.at_capacity() || self.busy_mount(mount) || shutdown.load(Ordering::Acquire) {
             return Ok(false);
         }
-        let mount = task.mount().to_path_buf();
+        let mount = mount.to_path_buf();
         let permission = Arc::new(Permission {
             cancelled: AtomicBool::new(false),
             observed_at: Mutex::new(now),
@@ -93,7 +114,8 @@ impl BallastReplenisher {
                 let report = task.run(&|| worker_permission.allowed());
                 (task, report)
             })?;
-        self.worker = Some(Worker {
+        self.last_started = Some(mount.clone());
+        self.workers.push(Worker {
             mount,
             permission,
             handle,
@@ -104,7 +126,7 @@ impl BallastReplenisher {
     /// Renew only from this tick's eligible physical pools. Cancellation is
     /// irreversible even if pressure recovers before a blocked syscall returns.
     pub(super) fn observe(&self, eligible: &HashSet<PathBuf>, now: Instant) {
-        if let Some(worker) = &self.worker {
+        for worker in &self.workers {
             if eligible.contains(&worker.mount) && worker.permission.allowed() {
                 *worker.permission.observed_at.lock() = now;
             } else {
@@ -114,30 +136,26 @@ impl BallastReplenisher {
     }
 
     pub(super) fn cancel_mount(&self, mount: &Path) {
-        if let Some(worker) = &self.worker
-            && worker.mount == mount
-        {
+        if let Some(worker) = self.workers.iter().find(|worker| worker.mount == mount) {
             worker.permission.cancel();
         }
     }
 
     pub(super) fn cancel(&self) {
-        if let Some(worker) = &self.worker {
+        for worker in &self.workers {
             worker.permission.cancel();
         }
     }
 
     /// Join only a finished thread. The result's generation is checked again
     /// by the coordinator before its inventory can become current.
-    pub(super) fn poll(&mut self) -> Option<std::thread::Result<ReplenishmentResult>> {
-        if !self
-            .worker
-            .as_ref()
-            .is_some_and(|worker| worker.handle.is_finished())
-        {
-            return None;
-        }
-        self.worker.take().map(|worker| worker.handle.join())
+    pub(super) fn poll(&mut self) -> Option<(PathBuf, std::thread::Result<ReplenishmentResult>)> {
+        let finished = self
+            .workers
+            .iter()
+            .position(|worker| worker.handle.is_finished())?;
+        let worker = self.workers.swap_remove(finished);
+        Some((worker.mount, worker.handle.join()))
     }
 }
 
@@ -277,7 +295,7 @@ mod tests {
     fn finish(worker: &mut BallastReplenisher) -> ReplenishmentResult {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            if let Some(result) = worker.poll() {
+            if let Some((_, result)) = worker.poll() {
                 return result.unwrap();
             }
             assert!(Instant::now() < deadline, "refill worker did not finish");
@@ -338,6 +356,63 @@ mod tests {
     }
 
     #[test]
+    fn blocked_pool_leaves_bounded_capacity_for_other_reserves() {
+        let stalled = Fixture::new();
+        let mut healthy = Fixture::new();
+        let mut waiting = Fixture::new();
+        let mut worker = BallastReplenisher::default();
+        let shutdown = Arc::new(AtomicBool::new(false));
+
+        for fixture in [&stalled, &healthy] {
+            fixture.platform.block_next.store(true, Ordering::Release);
+            assert!(
+                worker
+                    .start(fixture.task(), Arc::clone(&shutdown), Instant::now())
+                    .unwrap()
+            );
+            fixture.wait_for_probe();
+        }
+        let eligible = HashSet::from([
+            healthy.directory.path().to_path_buf(),
+            waiting.directory.path().to_path_buf(),
+        ]);
+        worker.observe(&eligible, Instant::now());
+        let active: Vec<_> = worker.active_mounts().collect();
+        assert_eq!(active, vec![healthy.directory.path()]);
+        assert!(worker.at_capacity());
+        assert!(
+            !worker
+                .start(waiting.task(), Arc::clone(&shutdown), Instant::now())
+                .unwrap()
+        );
+
+        healthy.release.send(()).unwrap();
+        let (task, report) = finish(&mut worker);
+        assert_eq!(task.mount(), healthy.directory.path());
+        assert_eq!(report.unwrap().files_created, 1);
+        assert!(healthy.coordinator.finish_replenishment(task));
+        assert_eq!(healthy.coordinator.total_releasable(), 8192);
+        assert!(worker.busy_mount(stalled.directory.path()));
+        assert!(!worker.at_capacity());
+        let order = worker.refill_order(eligible.into_iter());
+        assert_eq!(order[0], waiting.directory.path());
+        assert!(
+            worker
+                .start(waiting.task(), shutdown, Instant::now())
+                .unwrap()
+        );
+        let (task, report) = finish(&mut worker);
+        assert_eq!(task.mount(), waiting.directory.path());
+        assert_eq!(report.unwrap().files_created, 1);
+        assert!(waiting.coordinator.finish_replenishment(task));
+        assert_eq!(waiting.coordinator.total_releasable(), 8192);
+
+        stalled.release.send(()).unwrap();
+        assert_eq!(finish(&mut worker).1.unwrap().files_created, 0);
+        assert!(!worker.busy());
+    }
+
+    #[test]
     fn ballast_refill_pressure_cancels_only_its_own_pool() {
         let fixture = Fixture::new();
         let mut worker = BallastReplenisher::default();
@@ -372,8 +447,8 @@ mod tests {
             fixture.wait_for_probe();
             if expired {
                 *worker
-                    .worker
-                    .as_ref()
+                    .workers
+                    .first()
                     .unwrap()
                     .permission
                     .observed_at
