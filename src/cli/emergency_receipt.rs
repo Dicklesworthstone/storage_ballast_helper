@@ -1,9 +1,10 @@
 //! Append-only receipts for irreversible emergency actions. A run opens a
 //! private file only after its first removal; a recording error is advisory.
 
-use std::ffi::OsString;
+use std::collections::HashSet;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -13,13 +14,14 @@ use std::time::SystemTime;
 use chrono::{DateTime, Utc};
 use nix::unistd::Uid;
 use parking_lot::Mutex;
-use rustix::fs::{Mode, OFlags, openat};
+use rustix::fs::{Dir, FileType, Mode, OFlags, openat};
 use serde_json::{Value, json};
 
 use crate::scanner::decision_record::stable_decision_id;
 use crate::scanner::quarantine::QuarantineCompletion;
 use crate::scanner::scoring::CandidacyScore;
 
+const MAX_RECEIPT_LINE: u64 = 1024 * 1024;
 const MAX_ARGV_BYTES: usize = 32 * 1024;
 
 fn directories() -> Vec<PathBuf> {
@@ -40,6 +42,123 @@ fn directories() -> Vec<PathBuf> {
     paths
 }
 
+/// Stream completed emergency actions from this user's existing default
+/// receipt stores. Neither config nor the daemon ledger is needed. Stores
+/// and records are visited in filesystem order, without allocating a list.
+pub fn visit_default_receipts(visit: impl FnMut(&Path, DateTime<Utc>, Value)) -> io::Result<()> {
+    visit_receipts_in(&directories(), visit)
+}
+
+fn visit_receipts_in(
+    directories: &[PathBuf],
+    mut visit: impl FnMut(&Path, DateTime<Utc>, Value),
+) -> io::Result<()> {
+    let mut seen = HashSet::new();
+    let mut first_error = None;
+    for dir in directories {
+        let parent = match fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(dir)
+        {
+            Ok(parent) => parent,
+            Err(error) => {
+                if !matches!(
+                    error.raw_os_error(),
+                    Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP)
+                ) {
+                    first_error.get_or_insert(error);
+                }
+                continue;
+            }
+        };
+        let result = (|| -> io::Result<()> {
+            let meta = parent.metadata()?;
+            // XDG_STATE_HOME and HOME can name the same directory.
+            if !is_owner_private(&meta) || !seen.insert((meta.dev(), meta.ino())) {
+                return Ok(());
+            }
+            for entry in Dir::read_from(&parent)? {
+                let entry = entry?;
+                let name = OsStr::from_bytes(entry.file_name().to_bytes());
+                if Path::new(name).extension() != Some(OsStr::new("jsonl"))
+                    || !matches!(entry.file_type(), FileType::RegularFile | FileType::Unknown)
+                {
+                    continue;
+                }
+                let path = dir.join(name);
+                if let Err(error) = visit_private_file(&parent, name, |time, record| {
+                    visit(&path, time, record);
+                }) {
+                    first_error.get_or_insert(error);
+                }
+            }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            first_error.get_or_insert(error);
+        }
+    }
+    first_error.map_or(Ok(()), Err)
+}
+
+fn is_owner_private(meta: &fs::Metadata) -> bool {
+    meta.uid() == Uid::effective().as_raw() && meta.mode() & 0o077 == 0
+}
+
+fn visit_private_file(
+    parent: &File,
+    name: &OsStr,
+    visit: impl FnMut(DateTime<Utc>, Value),
+) -> io::Result<()> {
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let file = match openat(parent, name, flags, Mode::empty()) {
+        Ok(fd) => File::from(fd),
+        // Rotation or replacement between enumeration and opening.
+        Err(rustix::io::Errno::NOENT | rustix::io::Errno::LOOP) => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() || !is_owner_private(&meta) || meta.nlink() != 1 {
+        return Ok(());
+    }
+    read_receipts(file.take(meta.len()), visit)
+}
+
+/// Read one file up to its observed EOF. A short write, an oversized line
+/// or malformed JSON is never completion evidence. Resume at the next
+/// newline so damage to one record cannot hide later intact receipts.
+fn read_receipts(input: impl Read, mut visit: impl FnMut(DateTime<Utc>, Value)) -> io::Result<()> {
+    let mut input = BufReader::new(input);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if (&mut input)
+            .take(MAX_RECEIPT_LINE + 1)
+            .read_until(b'\n', &mut line)?
+            == 0
+        {
+            return Ok(());
+        }
+        if line.last() != Some(&b'\n') {
+            input.skip_until(b'\n')?;
+            continue;
+        }
+        if let Ok(record) = serde_json::from_slice::<Value>(&line)
+            && matches!(
+                record["event"].as_str(),
+                Some("emergency_deletion" | "emergency_quarantine_deletion")
+            )
+            && record["decision_id"].as_str().is_some_and(|id| !id.is_empty())
+            && let Some(time) = record["timestamp"]
+                .as_str()
+                .and_then(|time| time.parse::<DateTime<Utc>>().ok())
+        {
+            visit(time, record);
+        }
+    }
+}
+
 fn open_run(dir: &Path) -> io::Result<(File, PathBuf)> {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -52,7 +171,7 @@ fn open_run(dir: &Path) -> io::Result<(File, PathBuf)> {
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(dir)?;
     let meta = parent.metadata()?;
-    if meta.uid() != Uid::effective().as_raw() || meta.mode() & 0o077 != 0 {
+    if !is_owner_private(&meta) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "expected an owner-private receipt directory",
@@ -279,6 +398,35 @@ mod tests {
         assert_eq!(bytes, 50_005);
         assert_eq!(args[0], "sbh");
         assert_eq!(args[1].len(), MAX_ARGV_BYTES - 5);
+    }
+
+
+    #[test]
+    fn discovery_skips_unsafe_files_and_preserves_intact_records_after_damage() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("receipts");
+        let (mut file, path) = open_run(&dir).unwrap();
+        let line = br#"{"timestamp":"2026-11-30T00:00:00Z","event":"emergency_deletion","decision_id":"first"}"#;
+        file.write_all(line).unwrap();
+        file.write_all(b"\n{damaged}\n").unwrap();
+        file.write_all(&vec![b'x'; usize::try_from(MAX_RECEIPT_LINE + 10).unwrap()]).unwrap();
+        file.write_all(b"\n").unwrap();
+        file.write_all(line).unwrap();
+        file.write_all(b"\n").unwrap();
+        file.write_all(line).unwrap(); // unterminated write is not a completion
+
+        let (mut public, public_path) = open_run(&dir).unwrap();
+        public.write_all(line).unwrap();
+        public.write_all(b"\n").unwrap();
+        fs::set_permissions(public_path, fs::Permissions::from_mode(0o644)).unwrap();
+        symlink(&path, dir.join("alias.jsonl")).unwrap();
+        nix::unistd::mkfifo(&dir.join("fifo.jsonl"), nix::sys::stat::Mode::S_IRWXU).unwrap();
+        let mut found = Vec::new();
+        visit_receipts_in(&[dir.clone(), dir], |source, _, record| {
+            found.push((source.to_owned(), record["decision_id"].clone()));
+        })
+        .unwrap();
+        assert_eq!(found, vec![(path.clone(), json!("first")), (path, json!("first"))]);
     }
 
     #[test]

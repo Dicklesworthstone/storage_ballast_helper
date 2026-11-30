@@ -626,6 +626,48 @@ fn explain_emergency_receipt_accepts_legacy_quarantine_ids_without_configuration
 }
 
 #[test]
+fn explain_discovers_default_receipts_without_config_or_a_ledger() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = scratch();
+    let state = tmp.path().join("state");
+    let dir = state.join("sbh/emergency");
+    fs::create_dir_all(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let id = "Legacy-Case_1";
+    for (name, timestamp) in [
+        ("older.jsonl", "2026-11-29T23:00:00Z"),
+        ("newer.jsonl", "2026-11-29T21:30:00-05:00"),
+    ] {
+        let path = dir.join(name);
+        let record = json!({
+            "event": "emergency_quarantine_deletion", "decision_id": id,
+            "timestamp": timestamp, "path": "/tmp/build",
+        });
+        fs::write(&path, format!("{record}\n")).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let bad_config = tmp.path().join("bad.toml");
+    fs::write(&bad_config, "[").unwrap();
+    let explain = |id: &str| {
+        Command::new(common::sbh_bin_path())
+            .args(["--json", "--config"])
+            .arg(&bad_config)
+            .args(["explain", "--id", id])
+            .env("XDG_STATE_HOME", &state)
+            .env("HOME", tmp.path())
+            .output()
+            .unwrap()
+    };
+    let result = explain(id);
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    let response: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(response["source"], "emergency_receipt");
+    assert_eq!(response["receipt"]["timestamp"], "2026-11-29T21:30:00-05:00");
+    assert!(!explain("legacy-case_1").status.success());
+}
+
+#[test]
 #[allow(clippy::too_many_lines)]
 fn emergency_prints_decision_ids_and_writes_no_ledger() {
     // bd-1ouz: a non-root macOS user cannot see other users' processes, so
@@ -635,7 +677,8 @@ fn emergency_prints_decision_ids_and_writes_no_ledger() {
         return;
     }
     let dir = scratch();
-    let receipts = dir.path().join("receipts");
+    let state = dir.path().join("state");
+    let receipts = state.join("sbh/emergency");
     let home = dir.path().join("home");
     let data = home.join(".local").join("share").join("sbh");
     fs::create_dir_all(&data).unwrap();
@@ -729,6 +772,17 @@ fn emergency_prints_decision_ids_and_writes_no_ledger() {
         .output().unwrap();
     assert!(explain.status.success(), "{}", String::from_utf8_lossy(&explain.stderr));
     assert_eq!(&stdout_json(&explain)["receipt"], event);
+
+    let discovered = Command::new(common::sbh_bin_path())
+        .args(["--json", "--config"])
+        .arg(data.join("activity.sqlite3"))
+        .args(["explain", "--id", event["decision_id"].as_str().unwrap()])
+        .env("XDG_STATE_HOME", &state)
+        .env("HOME", &home)
+        .output()
+        .unwrap();
+    assert!(discovered.status.success(), "{}", String::from_utf8_lossy(&discovered.stderr));
+    assert_eq!(&serde_json::from_slice::<Value>(&discovered.stdout).unwrap()["receipt"], event);
 
     // Human: the plan names each candidate's id.
     let root_human = dir.path().join("root-human");

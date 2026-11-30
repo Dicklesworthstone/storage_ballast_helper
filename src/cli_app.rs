@@ -506,7 +506,7 @@ struct ExplainArgs {
     /// Look up an id in an emergency JSONL receipt file.
     #[arg(long, value_name = "FILE", requires = "id")]
     emergency_receipt: Option<PathBuf>,
-    /// Decision id (12 hex chars) as printed by scan/clean and activity events.
+    /// Decision id from scan/clean or a completed emergency receipt in a default store.
     #[arg(long, value_name = "ID", group = "selector")]
     id: Option<String>,
     /// Show the N most recent decisions.
@@ -1471,12 +1471,12 @@ fn decisions_from_jsonl(
     )
 }
 
-fn open_explain_source(cli: &Cli, config: &Config) -> Result<ExplainSource, CliError> {
+fn available_explain_source(cli: &Cli, config: &Config) -> Option<ExplainSource> {
     let db_path = &config.paths.sqlite_db;
     if db_path.exists()
         && let Ok(db) = SqliteLogger::open_read_only(db_path)
     {
-        return Ok(ExplainSource::Sqlite(db));
+        return Some(ExplainSource::Sqlite(db));
     }
     if let Some(records) = decisions_from_jsonl(&config.paths.jsonl_log) {
         if cli.verbose {
@@ -1487,8 +1487,16 @@ fn open_explain_source(cli: &Cli, config: &Config) -> Result<ExplainSource, CliE
                 config.paths.jsonl_log.display()
             );
         }
-        return Ok(ExplainSource::Jsonl(records));
+        return Some(ExplainSource::Jsonl(records));
     }
+    None
+}
+
+fn open_explain_source(cli: &Cli, config: &Config) -> Result<ExplainSource, CliError> {
+    if let Some(source) = available_explain_source(cli, config) {
+        return Ok(source);
+    }
+    let db_path = &config.paths.sqlite_db;
     // Neither source is readable: emit the standard permission-aware hint.
     open_activity_db_for_reading(cli, "explain", config)?.map_or_else(
         || {
@@ -1500,6 +1508,38 @@ fn open_explain_source(cli: &Cli, config: &Config) -> Result<ExplainSource, CliE
         },
         |db| Ok(ExplainSource::Sqlite(db)),
     )
+}
+
+fn default_receipt_for_id(id: &str) -> Option<Value> {
+    use storage_ballast_helper::cli::emergency_receipt::visit_default_receipts;
+    use storage_ballast_helper::scanner::decision_record::is_decision_id;
+
+    let id = id.trim();
+    let modern = is_decision_id(&id.to_ascii_lowercase());
+    let mut latest = None;
+    let result = visit_default_receipts(|_, time, record| {
+        if record["decision_id"].as_str().is_some_and(|found| {
+            found == id || (modern && found.eq_ignore_ascii_case(id))
+        }) && latest.as_ref().is_none_or(|(previous, _)| time >= *previous) {
+            latest = Some((time, record));
+        }
+    });
+    if let Err(error) = result {
+        eprintln!("[SBH-EXPLAIN] could not read all emergency receipts: {error}");
+    }
+    latest.map(|(_, record)| record)
+}
+
+fn print_emergency_explanation(cli: &Cli, receipt: &Value) -> Result<(), CliError> {
+    match output_mode(cli) {
+        OutputMode::Json => write_json_line(&json!({
+            "command": "explain", "source": "emergency_receipt", "receipt": receipt,
+        })),
+        OutputMode::Human => {
+            println!("{}", serde_json::to_string_pretty(receipt)?);
+            Ok(())
+        }
+    }
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1532,18 +1572,14 @@ fn run_explain(cli: &Cli, args: &ExplainArgs) -> Result<(), CliError> {
         let receipt = latest.ok_or_else(|| {
             CliError::User(format!("no completed deletion with id {id} in {}", path.display()))
         })?;
-        return match output_mode(cli) {
-            OutputMode::Json => write_json_line(&json!({
-                "command": "explain", "source": "emergency_receipt", "receipt": receipt,
-            })),
-            OutputMode::Human => {
-                println!("{}", serde_json::to_string_pretty(&receipt)?);
-                Ok(())
-            }
-        };
+        return print_emergency_explanation(cli, &receipt);
     }
-    let config =
-        Config::load(cli.config.as_deref()).map_err(|e| CliError::Runtime(e.to_string()))?;
+    let receipt = args.id.as_deref().and_then(default_receipt_for_id);
+    let config = match (Config::load(cli.config.as_deref()), &receipt) {
+        (Ok(config), _) => config,
+        (Err(_), Some(receipt)) => return print_emergency_explanation(cli, receipt),
+        (Err(error), None) => return Err(CliError::Runtime(error.to_string())),
+    };
     let level = ExplainLevel::from_int(args.level.min(3));
     if let Some(path) = &args.why_not {
         return run_explain_why_not(cli, &config, path, args.counterfactual, level);
@@ -1555,6 +1591,9 @@ fn run_explain(cli: &Cli, args: &ExplainArgs) -> Result<(), CliError> {
     let selector = if let Some(id) = &args.id {
         let id = id.trim().to_ascii_lowercase();
         if !is_decision_id(&id) {
+            if let Some(receipt) = &receipt {
+                return print_emergency_explanation(cli, receipt);
+            }
             return Err(CliError::User(format!(
                 "{id:?} is not a decision id (12 hex characters); find ids with `sbh explain --last 20`"
             )));
@@ -1572,8 +1611,24 @@ fn run_explain(cli: &Cli, args: &ExplainArgs) -> Result<(), CliError> {
         ));
     };
 
-    let source = open_explain_source(cli, &config)?;
-    let (records, shared_count) = source.select(&selector, limit)?;
+    // The ordinary ledger retains its scored decision and outcomes when an
+    // emergency acted on the same artifact version. An unreadable or empty
+    // ledger must not hide a completed action or emit an extra error object.
+    let source = if let Some(receipt) = &receipt {
+        let Some(source) = available_explain_source(cli, &config) else {
+            return print_emergency_explanation(cli, receipt);
+        };
+        source
+    } else {
+        open_explain_source(cli, &config)?
+    };
+    let (records, shared_count) = match (source.select(&selector, limit), &receipt) {
+        (Ok((records, _)), Some(receipt)) if records.is_empty() => {
+            return print_emergency_explanation(cli, receipt);
+        }
+        (Err(_), Some(receipt)) => return print_emergency_explanation(cli, receipt),
+        (selection, _) => selection?,
+    };
     if records.is_empty() {
         let recent = source.recent_ids(3);
         let hint = if recent.is_empty() {
@@ -1631,6 +1686,9 @@ fn run_explain(cli: &Cli, args: &ExplainArgs) -> Result<(), CliError> {
             if let Some(count) = shared_count {
                 payload["records_with_id"] = json!(count);
             }
+            if let Some(receipt) = receipt {
+                payload["emergency_receipt"] = receipt;
+            }
             write_json_line(&payload)?;
         }
         OutputMode::Human => {
@@ -1652,6 +1710,9 @@ fn run_explain(cli: &Cli, args: &ExplainArgs) -> Result<(), CliError> {
                     source.label()
                 );
                 print!("{}", format_explain(record, level));
+                if let Some(receipt) = &receipt {
+                    println!("  Emergency completion: {}", serde_json::to_string(receipt)?);
+                }
                 if let ExplainSource::Sqlite(db) = &source {
                     if let Some(recovery) = recovery_explanation(db, &record.id) {
                         println!(
