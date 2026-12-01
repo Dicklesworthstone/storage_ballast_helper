@@ -438,7 +438,7 @@ including `--auto --dry-run --json`.
 | `sbh check` | Pre-flight space check and recommendations |
 | `sbh check --agent-scratch [PATH]` | Read-only inventory of Claude session scratch, sizes, process references, and tree/transcript inactivity |
 | `sbh scan` | Manual candidate discovery and scoring report |
-| `sbh clean` | Manual cleanup with confirmation/dry-run |
+| `sbh clean` | Manual cleanup with confirmation, dry run, and per-filesystem byte or inode recovery targets |
 | `sbh undo` | Restore quarantined entries (`<decision-id>`, `--path`, `--all-since`, `--list`) |
 | `sbh relocate` | Report dormant protected scratch, apply verified backup relocation, or restore a relocated tree ([guide](docs/relocation.md)) |
 | `sbh emergency` | Immediate recovery on critically full disks; optional `--target-free-inodes PERCENT` for inode exhaustion |
@@ -1409,7 +1409,7 @@ quarantine setting still applies. Use `--no-quarantine` only when permanent
 removal is intended. Omitting `--require-target` keeps a best-effort cleanup's
 usual exit status and still reports the measurements.
 
-Use `sbh clean /data/tmp --target-free-inodes 10 --no-quarantine --dry-run --json` to preview inode recovery on a filesystem with finite inode accounting. A live inode-targeted cleanup verifies the available inode count on each selected filesystem. Combine `--target-free-inodes` with `--target-free` when both resources are scarce. The planner admits eligible artifacts within the configured risk and item budgets and checks the live counters before each action. In quarantine mode, an inode-targeted run reports the shortage and leaves the files in place. A same-filesystem move retains their inodes and can consume more for quarantine metadata. Use `--no-quarantine` on a live run to authorize permanent removal. If one filesystem cannot supply usable inode counters, its plan includes an `inode_issue`. Cleanup holds that volume and any enclosing candidate, continues on independently verified filesystems, and reports the final outcome for each target.
+Use `sbh clean /data/tmp --target-free-inodes 10 --no-quarantine --dry-run --json` to preview inode recovery on a filesystem with finite inode accounting. A live inode-targeted cleanup verifies the available inode count on each selected filesystem. Combine `--target-free-inodes` with `--target-free` when both resources are scarce. The planner admits eligible artifacts within the configured risk and item budgets and checks the live counters before each action. In quarantine mode, an inode-targeted run reports the shortage and leaves the files in place. When the selected roots cover the relevant mounts, it reports this directly without walking the artifact tree or opening the decision ledger. A same-filesystem move retains their inodes and can consume more for quarantine metadata. Use `--no-quarantine` on a live run to authorize permanent removal. If one filesystem cannot supply usable inode counters, its plan includes an `inode_issue`. Cleanup holds that volume and any enclosing candidate, continues on independently verified filesystems, and reports the final outcome for each target.
 
 #### macOS Xcode DerivedData
 

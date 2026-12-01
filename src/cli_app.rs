@@ -16943,7 +16943,7 @@ fn run_clean(cli: &Cli, args: &CleanArgs) -> Result<(), CliError> {
         DeletionMode::Quarantine
     };
     if verify_goals
-        && finish_clean_if_recovered(cli, args, &config, &bindings, &root_paths, mode, start)?
+        && finish_clean_without_inventory(cli, args, &config, &bindings, &root_paths, mode, start)?
     {
         return Ok(());
     }
@@ -17259,9 +17259,9 @@ fn run_clean(cli: &Cli, args: &CleanArgs) -> Result<(), CliError> {
     result
 }
 
-/// A verified request with sufficient live capacity needs no candidate inventory.
+/// Skip the inventory when the goals are met or quarantine cannot perform inode recovery.
 /// Preserve discovery when the ordinary walk could encounter another mount.
-fn finish_clean_if_recovered(
+fn finish_clean_without_inventory(
     cli: &Cli,
     args: &CleanArgs,
     config: &Config,
@@ -17283,7 +17283,11 @@ fn finish_clean_if_recovered(
         &collector,
         platform.as_ref(),
     );
-    if goals.is_empty() || goals.iter().any(|goal| !goal.targets_met || goal.issue.is_some()) {
+    let holds_inodes = args.target_free_inodes.is_some() && mode == DeletionMode::Quarantine;
+    let verified = |goals: &[RecoveryGoal]| {
+        !goals.is_empty() && goals.iter().all(|goal| goal.targets_met && goal.issue.is_none())
+    };
+    if !holds_inodes && !verified(&goals) {
         return Ok(false);
     }
     // Use native mount-lookup spellings (including APFS firmlinks). If an
@@ -17312,11 +17316,11 @@ fn finish_clean_if_recovered(
         args.target_free_inodes.map(|pct| (pct, mode)),
         0,
     )?;
-    if !batch.summary.target_met {
+    if !holds_inodes && !batch.summary.target_met {
         return Ok(false);
     }
     // The mount and planning lookups may block; renew original path identities
-    // and capacities before returning the positive verification to the caller.
+    // and capacities before reporting the result to the caller.
     let goals = observe_recovery_goals(
         roots.iter(),
         args.target_free,
@@ -17325,27 +17329,39 @@ fn finish_clean_if_recovered(
         &collector,
         platform.as_ref(),
     );
-    if goals.iter().any(|goal| !goal.targets_met || goal.issue.is_some()) {
+    let (plan, report) = empty_cleanup_batch(mode);
+    let result = recovery_target_result(&goals, &report);
+    let reason = if verified(&goals) && batch.summary.target_met {
+        "targets_already_met"
+    } else if holds_inodes && result.is_err() {
+        eprintln!(
+            "[SBH-CLEAN] quarantine retains filesystem inodes; use --no-quarantine to authorize permanent removal toward the recovery target"
+        );
+        "quarantine_retains_inodes"
+    } else {
         return Ok(false);
-    }
+    };
     match output_mode(cli) {
         OutputMode::Human => {
-            println!("Recovery targets already met. Skipped candidate scan.");
+            if result.is_ok() {
+                println!("Recovery targets already met. Skipped candidate scan.");
+            } else {
+                println!("Skipped candidate scan because quarantine retains inodes.");
+            }
             print_recovery_goals(&goals);
         }
         OutputMode::Json => {
-            let (plan, report) = empty_cleanup_batch(mode);
             let mut payload = clean_report_payload(
                 &plan, &report, 0, started.elapsed(), 0, "clean", Some(&batch.summary),
             );
             payload["plans_by_mount"] = json!(batch.filesystems);
             payload["recovery_goals"] = json!(goals);
-            payload["scan_skipped_reason"] = json!("targets_already_met");
-            payload["exit_code"] = json!(0);
+            payload["scan_skipped_reason"] = json!(reason);
+            payload["exit_code"] = json!(result.as_ref().err().map_or(0, CliError::exit_code));
             write_json_line(&payload)?;
         }
     }
-    Ok(true)
+    result.map(|()| true)
 }
 
 #[derive(Debug, Clone)]
@@ -25242,7 +25258,12 @@ mod tests {
                 "{invalid}"
             );
         }
-        assert!(Cli::try_parse_from(["sbh", "clean", "--target-free-inodes", "10"]).is_err());
+        let cli = Cli::try_parse_from(["sbh", "clean", "--target-free-inodes", "10"]).unwrap();
+        let Command::Clean(clean) = cli.command else {
+            panic!("expected clean");
+        };
+        assert_eq!(clean.target_free_inodes, Some(10.0));
+        assert!(clean.target_free.is_none());
         assert_eq!(recovery_target_count(3, 34.0), 2);
         assert_eq!(recovery_target_count(3, 0.1), 1);
         assert_eq!(recovery_target_count(3, 0.0), 0);
