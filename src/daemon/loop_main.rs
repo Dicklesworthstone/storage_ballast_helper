@@ -3643,30 +3643,43 @@ fn prescan_age(path: &Path, classified_tree_modified: Option<SystemTime>) -> Dur
     newest.elapsed().unwrap_or(Duration::ZERO)
 }
 
-/// Recursive allocated size of a pre-scan directory candidate.
-///
-/// The pre-scan used to plan every directory at a flat 100 MiB, so a 2 MiB
-/// `.ruff_cache` was planned and logged as 100 MiB (css 2026-09-25,
-/// `freed=104857600B observed_freed=2195456B`). This uses the walker's
-/// bounded probe and, like the walker, keeps the floor only when the probe
-/// was cut short and the remainder could be any size.
-fn prescan_dir_size(path: &Path, cross_devices: bool, cancel: &AtomicBool) -> u64 {
-    use crate::scanner::walker::{OPAQUE_CANDIDATE_SIZE_FLOOR, OPAQUE_SIZE_PROBE_BUDGET};
-    let Ok(meta) = path.symlink_metadata() else {
-        return OPAQUE_CANDIDATE_SIZE_FLOOR;
-    };
+/// Renew a provisional deletion score with the bytes and activity observed by
+/// its recursive probe. Both priority nominations and ordinary non-opaque
+/// directories reach this point with only a shallow view of the tree.
+fn measure_nominated_directory(
+    input: &mut crate::scanner::scoring::CandidateInput,
+    metadata: &crate::scanner::walker::EntryMetadata,
+    request: &ScanRequest,
+    scanner: &ScannerConfig,
+    cancel: &AtomicBool,
+) -> bool {
     let probe = crate::scanner::walker::opaque_tree_probe(
-        path,
-        cross_devices,
-        crate::scanner::walker::device_id(&meta),
-        OPAQUE_SIZE_PROBE_BUDGET,
+        &input.path,
+        scanner.cross_devices
+            && request.filesystem_reclaim.is_none()
+            && request.predictive_reclaim.is_none()
+            && !request.has_resource_reclaim()
+            && request.scan_now.is_none(),
+        metadata.device_id,
+        crate::scanner::walker::OPAQUE_SIZE_PROBE_BUDGET,
         cancel,
     );
-    if probe.truncated {
-        probe.allocated_bytes.max(OPAQUE_CANDIDATE_SIZE_FLOOR)
-    } else {
-        probe.allocated_bytes
+    input.size_bytes = metadata.size_bytes.saturating_add(probe.allocated_bytes);
+    // A complete classification or earlier shallow sample may have seen a
+    // newer member than this bounded probe. Keep the youngest observed age.
+    if let Some(newest) = probe.newest_mtime {
+        input.age = input.age.min(adjusted_candidate_age(
+            newest.elapsed().unwrap_or(Duration::ZERO),
+            scanner.min_file_age_minutes,
+            request.pressure_level,
+            &input.path,
+            &input.classification,
+        ));
     }
+    input.signals.has_git |= probe.signals.has_git;
+    input.signals.has_cargo_toml |= probe.signals.has_cargo_toml;
+    input.signals.has_pyvenv_cfg |= probe.signals.has_pyvenv_cfg;
+    probe.complete
 }
 
 /// Leave Recovery only after a private allocation/writeback probe succeeds on
@@ -14726,8 +14739,6 @@ fn scanner_thread_main(
     scan_now_queue: Option<&Arc<Mutex<ScanNowQueue>>>,
     policy_engine: &Mutex<PolicyEngine>,
 ) {
-    const DIR_SIZE_FLOOR: u64 = 100 * 1_048_576; // 100 MiB
-
     // Initialize pattern registry (default built-ins).
     let pattern_registry = ArtifactPatternRegistry::default();
     let visibility_gap =
@@ -15799,6 +15810,15 @@ fn scanner_thread_main(
                             break 'priority_roots;
                         }
                         'score_candidate: {
+                            // Bind classification, measurement and dispatch to the same
+                            // directory. A replacement must earn its own nomination.
+                            let Ok(meta) = candidate_path.symlink_metadata() else {
+                                break 'score_candidate;
+                            };
+                            let metadata = crate::scanner::walker::entry_metadata(&meta);
+                            if !metadata.is_dir {
+                                break 'score_candidate;
+                            }
                             if should_skip_protected_daemon_candidate(
                                 &mut protection,
                                 &candidate_path,
@@ -15808,11 +15828,7 @@ fn scanner_thread_main(
                             ) {
                                 scan_safety.observe(
                                     &candidate_path,
-                                    crate::scanner::walker::identity_for_path(
-                                        &candidate_path,
-                                        false,
-                                    )
-                                    .ok(),
+                                    Some(metadata.identity()),
                                     true,
                                 );
                                 break 'score_candidate;
@@ -15847,19 +15863,11 @@ fn scanner_thread_main(
                                 break 'score_candidate;
                             }
                             let age = prescan_age(&candidate_path, classified_tree_modified);
-                            // For directories, metadata().len() only returns the
-                            // dir entry size (~4KB), not the recursive contents.
-                            // Use a heuristic floor: known artifact dirs (target/,
-                            // node_modules/) are typically 100MB+, so using 100MB
-                            // prevents the size factor from penalizing them.
-                            // The general walker will compute precise recursive
-                            // sizes if these candidates survive to that stage.
-                            let raw_size = candidate_path.metadata().map_or(0, |m| m.len());
-                            let size = if candidate_path.is_dir() {
-                                raw_size.max(DIR_SIZE_FLOOR)
-                            } else {
-                                raw_size
-                            };
+                            // Nominate using a size hint; only a possible deletion
+                            // warrants the bounded recursive probe and a final score.
+                            let size = metadata
+                                .size_bytes
+                                .max(crate::scanner::walker::OPAQUE_CANDIDATE_SIZE_FLOOR);
                             let mut input = crate::scanner::scoring::CandidateInput {
                                 path: candidate_path.clone(),
                                 size_bytes: size,
@@ -15878,28 +15886,32 @@ fn scanner_thread_main(
                             };
                             mark_visibility_gap(&mut input, visibility_gap);
                             let mut score = prescan_engine.score_candidate(&input, request.urgency);
-                            // Nomination keeps the floor in the size factor; only a
-                            // directory that would be deleted pays for a real size
-                            // probe, and that measured size is what the planner
-                            // ranks and the executor reports.
-                            let measured_size = (score.decision.action
-                                == crate::scanner::scoring::DecisionAction::Delete
-                                && !score.vetoed
-                                && candidate_path.is_dir())
-                            .then(|| {
-                                prescan_dir_size(
-                                    &candidate_path,
-                                    current_scanner_config.cross_devices
-                                        && !request.has_resource_reclaim()
-                                        && request.scan_now.is_none(),
-                                    shutdown,
-                                )
-                            });
+                            let mut probe_size = size;
                             if score.decision.action
                                 == crate::scanner::scoring::DecisionAction::Delete
                                 && !score.vetoed
-                                && active_reference_scan
-                                    .should_probe_candidate(size, score.classification.category)
+                            {
+                                let complete = measure_nominated_directory(
+                                    &mut input,
+                                    &metadata,
+                                    &request,
+                                    &current_scanner_config,
+                                    shutdown,
+                                );
+                                probe_size = if complete {
+                                    size.max(input.size_bytes)
+                                } else {
+                                    u64::MAX
+                                };
+                                score = prescan_engine.score_candidate(&input, request.urgency);
+                            }
+                            if score.decision.action
+                                == crate::scanner::scoring::DecisionAction::Delete
+                                && !score.vetoed
+                                && active_reference_scan.should_probe_candidate(
+                                    probe_size,
+                                    score.classification.category,
+                                )
                             {
                                 if has_active_reference_scan_budget(
                                     scan_deadline,
@@ -15921,13 +15933,8 @@ fn scanner_thread_main(
                                                 logger,
                                             )
                                         });
-                                    if let Ok(identity) = crate::scanner::walker::identity_for_path(
-                                        &candidate_path,
-                                        current_scanner_config.follow_symlinks,
-                                    ) {
-                                        input.active_references =
-                                            active_references.summary_for_identity(identity);
-                                    }
+                                    input.active_references =
+                                        active_references.summary_for_identity(metadata.identity());
                                     input.is_open = !input.active_references.is_empty()
                                         || crate::scanner::walker::is_path_open_by_ancestor(
                                             &candidate_path,
@@ -15965,11 +15972,7 @@ fn scanner_thread_main(
                                     &sacred_overlaps,
                                 );
                             }
-                            score.identity = crate::scanner::walker::identity_for_path(
-                                &candidate_path,
-                                current_scanner_config.follow_symlinks,
-                            )
-                            .ok();
+                            score.identity = Some(metadata.identity());
                             let observation = SafetyObservation::from(&score);
                             let vetoed = observation.vetoed;
                             scan_safety.observe(
@@ -15977,11 +15980,6 @@ fn scanner_thread_main(
                                 observation.identity,
                                 observation.vetoed,
                             );
-                            // Rank future nominations using the measured size.
-                            // Replay renews its dispatch estimate on disk.
-                            if let Some(measured) = measured_size {
-                                score.size_bytes = measured;
-                            }
                             let mut scanner_index_backoff_active = false;
                             if scanner_index_enabled {
                                 match CandidateIndexRecord::from_candidate_score(
@@ -16022,9 +16020,6 @@ fn scanner_thread_main(
                                         held_by_certainty += 1;
                                     }
                                 } else if !scanner_index_backoff_active {
-                                    if let Some(measured) = measured_size {
-                                        score.size_bytes = measured;
-                                    }
                                     priority_candidates.push(score);
                                 }
                             }
@@ -16638,6 +16633,20 @@ fn scanner_thread_main(
             mark_visibility_gap(&mut input, visibility_gap);
 
             let mut score = engine.score_candidate(&input, request.urgency);
+            if score.decision.action == crate::scanner::scoring::DecisionAction::Delete
+                && !score.vetoed
+                && entry.metadata.is_dir
+                && entry.opaque_tree.is_none()
+            {
+                measure_nominated_directory(
+                    &mut input,
+                    &entry.metadata,
+                    &request,
+                    &current_scanner_config,
+                    shutdown,
+                );
+                score = engine.score_candidate(&input, request.urgency);
+            }
             // A maintenance pass's point is to reclaim what is definitely
             // stale, so say why a classified entry was not: once per verdict,
             // then hourly, since the same entries recur on every pass.
@@ -16736,25 +16745,6 @@ fn scanner_thread_main(
                 );
             }
 
-            // A walked (not opaque-measured) directory carries only its
-            // immediate files' size. Measure one that is about to be recorded
-            // and dispatched, as the pre-scan does (bd-3rlm): on hz2 two such
-            // candidates, 4 KiB each on paper, freed 2.5 GB, and a byte target
-            // counted in paper bytes is never met, so the pass kept choosing.
-            if score.decision.action == crate::scanner::scoring::DecisionAction::Delete
-                && !score.vetoed
-                && entry.metadata.is_dir
-                && entry.opaque_tree.is_none()
-            {
-                score.size_bytes = score.size_bytes.max(prescan_dir_size(
-                    &entry.path,
-                    current_scanner_config.cross_devices
-                        && !request.has_resource_reclaim()
-                        && request.scan_now.is_none(),
-                    shutdown,
-                ));
-            }
-
             score.identity = Some(entry.metadata.identity());
             let observation = SafetyObservation::from(&score);
             scan_safety.observe(observation.path, observation.identity, observation.vetoed);
@@ -16763,7 +16753,7 @@ fn scanner_thread_main(
                 match CandidateIndexRecord::from_candidate_score(
                     &score,
                     entry.opaque_tree.as_ref(),
-                    entry.structural_signals,
+                    input.signals,
                     scanner_index_event_generation,
                 ) {
                     Ok(Some(record)) => {
@@ -35964,23 +35954,61 @@ mod tests {
         assert!(clear.stage_changed);
     }
 
-    /// A small complete tree is planned at its measured size, not the 100 MiB
-    /// floor the pre-scan used to apply to every directory.
+    /// A nomination sees a small tree from its name and shallow age. Its
+    /// recursive measurement must feed the final score, including a write
+    /// below the shallow sample and a linked worktree's nested .git file.
     #[test]
     fn prescan_measures_small_directory_candidates() {
         let temp = tempfile::tempdir().unwrap();
         let cache = temp.path().join(".ruff_cache");
-        std::fs::create_dir_all(cache.join("0.6")).unwrap();
-        std::fs::write(cache.join("0.6").join("blob"), vec![7u8; 2 * 1_048_576]).unwrap();
+        let deep = cache.join("a/b/c/deeper");
+        std::fs::create_dir_all(&deep).unwrap();
+        let blob = deep.join("blob");
+        std::fs::write(&blob, vec![7u8; 2 * 1_048_576]).unwrap();
+        let future = SystemTime::now() + Duration::from_mins(1);
+        filetime::set_file_mtime(&blob, filetime::FileTime::from_system_time(future)).unwrap();
+        std::fs::write(cache.join("a/.git"), b"gitdir: elsewhere").unwrap();
+        let metadata = crate::scanner::walker::entry_metadata(&cache.symlink_metadata().unwrap());
+        let registry = ArtifactPatternRegistry::default();
+        let signals = StructuralSignals::default();
+        let mut input = crate::scanner::scoring::CandidateInput {
+            classification: registry.classify(&cache, signals),
+            path: cache.clone(),
+            signals,
+            age: Duration::from_hours(48),
+            size_bytes: crate::scanner::walker::OPAQUE_CANDIDATE_SIZE_FLOOR,
+            active_references: ActiveReferenceSummary::default(),
+            is_open: false,
+            excluded: false,
+        };
+        let request = event_test_request(vec![cache]);
         let cancel = AtomicBool::new(false);
+        assert!(measure_nominated_directory(
+            &mut input,
+            &metadata,
+            &request,
+            &request.admitted_scanner,
+            &cancel
+        ));
+        assert!(input.size_bytes >= 2 * 1_048_576);
+        assert!(input.size_bytes < crate::scanner::walker::OPAQUE_CANDIDATE_SIZE_FLOOR);
+        assert_eq!(input.age, Duration::ZERO);
+        assert!(input.signals.has_git);
+        let score =
+            ScoringEngine::from_config(&Config::default().scoring, 0).score_candidate(&input, 1.0);
+        assert_eq!(score.veto_reason.as_deref(), Some("path contains .git"));
 
-        let size = prescan_dir_size(&cache, false, &cancel);
-
-        assert!(size >= 2 * 1_048_576, "{size}");
-        assert!(
-            size < crate::scanner::walker::OPAQUE_CANDIDATE_SIZE_FLOOR,
-            "a complete 2 MiB tree must not be floored to 100 MiB: {size}"
-        );
+        // Even if only the root could be measured, the size remains an
+        // allocation on disk; the 100 MiB hint must never reach a budget.
+        cancel.store(true, Ordering::Relaxed);
+        assert!(!measure_nominated_directory(
+            &mut input,
+            &metadata,
+            &request,
+            &request.admitted_scanner,
+            &cancel
+        ));
+        assert_eq!(input.size_bytes, metadata.size_bytes);
     }
 
     /// css 2026-09-25: busy agent temp dirs holding a live `.db` were re-walked
