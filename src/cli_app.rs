@@ -16804,6 +16804,17 @@ fn run_clean(cli: &Cli, args: &CleanArgs) -> Result<(), CliError> {
         return Err(CliError::User("no valid scan paths found".to_string()));
     }
 
+    let mode = if args.no_quarantine || !config.scanner.quarantine_enabled {
+        DeletionMode::Unlink
+    } else {
+        DeletionMode::Quarantine
+    };
+    if verify_goals
+        && finish_clean_if_recovered(cli, args, &config, &bindings, &root_paths, mode, start)?
+    {
+        return Ok(());
+    }
+
     // Build protection registry.
     let protection_patterns = if config.scanner.protected_paths.is_empty() {
         None
@@ -16908,19 +16919,13 @@ fn run_clean(cli: &Cli, args: &CleanArgs) -> Result<(), CliError> {
         require_identity: matches!(config.scanner.engine, ScannerEngineMode::V2),
         sacred_paths,
         excluded_paths: config.scanner.excluded_paths.clone(),
-        // Layer 7: a manual clean has time to keep the bytes around.
-        mode: if args.no_quarantine || !config.scanner.quarantine_enabled {
-            DeletionMode::Unlink
-        } else {
-            DeletionMode::Quarantine
-        },
+        mode,
         quarantine_ttl: Duration::from_secs(
             config.scanner.quarantine_ttl_hours.saturating_mul(3600),
         ),
         quarantine_roots: root_paths.clone(),
         ..Default::default()
     };
-    let mode = deletion_config.mode;
     let executor = clean_executor_with_receipts(deletion_config, &config.paths.sqlite_db);
     // Record every scored, non-vetoed candidate (keep, review and delete
     // verdicts alike) before planning, so `sbh explain` can also answer
@@ -17106,6 +17111,95 @@ fn run_clean(cli: &Cli, args: &CleanArgs) -> Result<(), CliError> {
         }
     }
     result
+}
+
+/// A verified request with sufficient live capacity needs no candidate inventory.
+/// Preserve discovery when the ordinary walk could encounter another mount.
+fn finish_clean_if_recovered(
+    cli: &Cli,
+    args: &CleanArgs,
+    config: &Config,
+    roots: &[CleanupRoot],
+    paths: &[PathBuf],
+    mode: DeletionMode,
+    started: std::time::Instant,
+) -> Result<bool, CliError> {
+    if config.scanner.follow_symlinks {
+        return Ok(false);
+    }
+    let platform = detect_platform().map_err(|error| CliError::Runtime(error.to_string()))?;
+    let collector = FsStatsCollector::new(platform.clone(), Duration::ZERO);
+    let goals = observe_recovery_goals(
+        roots.iter(),
+        args.target_free,
+        args.target_free_inodes,
+        true,
+        &collector,
+        platform.as_ref(),
+    );
+    if goals.is_empty() || goals.iter().any(|goal| !goal.targets_met || goal.issue.is_some()) {
+        return Ok(false);
+    }
+    // Use native mount-lookup spellings (including APFS firmlinks). If an
+    // unrequested nested volume may carry independent capacity, retain the
+    // normal walk and its per-filesystem plan even when its parent is healthy.
+    let Ok(selected) = paths
+        .iter()
+        .map(|path| platform.observe_mount_lookup_path(path))
+        .collect::<Result<BTreeSet<_>, _>>()
+    else {
+        return Ok(false);
+    };
+    let Ok(mounts) = platform.mount_points() else {
+        return Ok(false);
+    };
+    if mounts.iter().any(|mount| {
+        !selected.contains(&mount.path) && selected.iter().any(|root| mount.path.starts_with(root))
+    }) {
+        return Ok(false);
+    }
+    let (_, batch) = plan_cli_cleanup(
+        config,
+        paths,
+        Vec::new(),
+        args.target_free,
+        args.target_free_inodes.map(|pct| (pct, mode)),
+        0,
+    )?;
+    if !batch.summary.target_met {
+        return Ok(false);
+    }
+    // The mount and planning lookups may block; renew original path identities
+    // and capacities before returning the positive verification to the caller.
+    let goals = observe_recovery_goals(
+        roots.iter(),
+        args.target_free,
+        args.target_free_inodes,
+        true,
+        &collector,
+        platform.as_ref(),
+    );
+    if goals.iter().any(|goal| !goal.targets_met || goal.issue.is_some()) {
+        return Ok(false);
+    }
+    match output_mode(cli) {
+        OutputMode::Human => {
+            println!("Recovery targets already met. Skipped candidate scan.");
+            print_recovery_goals(&goals);
+        }
+        OutputMode::Json => {
+            let (plan, report) = empty_cleanup_batch(mode);
+            let mut payload = clean_report_payload(
+                &plan, &report, 0, started.elapsed(), 0, "clean", Some(&batch.summary),
+            );
+            payload["plans_by_mount"] = json!(batch.filesystems);
+            payload["recovery_goals"] = json!(goals);
+            payload["scan_skipped_reason"] = json!("targets_already_met");
+            payload["exit_code"] = json!(0);
+            write_json_line(&payload)?;
+        }
+    }
+    Ok(true)
 }
 
 #[derive(Debug, Clone)]
@@ -19580,9 +19674,10 @@ fn drain_emergency_quarantine(
 }
 
 /// Build a no-work result without surveying processes or touching candidates.
-fn empty_emergency_batch() -> (DeletionPlan, DeletionReport) {
+fn empty_cleanup_batch(mode: DeletionMode) -> (DeletionPlan, DeletionReport) {
     let executor = DeletionExecutor::new(
         DeletionConfig {
+            mode,
             check_open_files: false,
             ..DeletionConfig::default()
         },
@@ -19595,7 +19690,7 @@ fn empty_emergency_batch() -> (DeletionPlan, DeletionReport) {
 
 #[cfg(test)]
 fn empty_emergency_report() -> DeletionReport {
-    empty_emergency_batch().1
+    empty_cleanup_batch(DeletionMode::Unlink).1
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -19801,7 +19896,7 @@ fn run_emergency(cli: &Cli, args: &EmergencyArgs) -> Result<(), CliError> {
         {
             return Ok(false);
         }
-        let (plan, report) = empty_emergency_batch();
+        let (plan, report) = empty_cleanup_batch(DeletionMode::Unlink);
         finish_emergency_report(
             cli,
             &plan,

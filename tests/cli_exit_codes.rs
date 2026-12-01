@@ -573,6 +573,48 @@ fn clean_reports_inode_recovery_and_fails_closed_without_inode_accounting() {
     assert_eq!(unknown.status.code(), Some(2), "{unknown:?}");
 }
 
+/// Healthy verified clean requests should have no scanning or ledger side effects.
+#[test]
+fn verified_clean_skips_inventory_and_ledger_but_preserves_nested_mount_discovery() {
+    let dir = disk_tempdir();
+    let config = config_in(dir.path());
+    let root = dir.path().join("root").canonicalize().unwrap();
+    let nested = root.join("nested");
+    fs::create_dir_all(nested.join("debug/deps")).unwrap();
+    let mount = |path: &Path, free: u64| serde_json::json!({
+        "path": path, "fs_type": "ext4", "total": 1000, "free": free,
+        "inodes": {"total": 1000, "free": 120, "available": 100},
+    });
+    let run = |mounts: Vec<serde_json::Value>, args: &[&str]| {
+        let output = Command::new(common::sbh_bin_path())
+            .arg("--config").arg(&config).args(["--json", "clean"])
+            .args(args).arg(&root)
+            .env("SBH_TEST_MODE", "1")
+            .env("SBH_TEST_FS_STATS", serde_json::json!({"mounts":mounts}).to_string())
+            .output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+    for args in [
+        vec!["--target-free", "90", "--require-target"],
+        vec!["--target-free-inodes", "10"],
+    ] {
+        let report = run(vec![mount(&root, 900)], &args);
+        assert_eq!(report["scan_skipped_reason"], "targets_already_met", "{report}");
+        assert_eq!(report["scanned_directories"], 0);
+        assert_eq!(report["items_deleted"], 0);
+        assert_eq!(report["recovery_goals"][0]["targets_met"], true);
+        assert_eq!(report["plans_by_mount"].as_array().unwrap().len(), 1);
+        assert!(!dir.path().join("data/activity.sqlite3").exists());
+    }
+    let nested_report = run(
+        vec![mount(&root, 900), mount(&nested, 10)],
+        &["--target-free", "20", "--require-target", "--yes"],
+    );
+    assert!(nested_report["scan_skipped_reason"].is_null());
+    assert!(nested_report["scanned_directories"].as_u64().unwrap() > 0);
+}
+
 /// Repeated verified-recovery requests should observe capacity without
 /// reopening the quarantine inventory or walking the artifact tree.
 #[cfg(unix)]
