@@ -1724,6 +1724,16 @@ location hint. Explicit `--root` constraints always take precedence. The
 manifest is checked again under the store lock before restoration, so a
 changed origin or reused decision ID must be reviewed again.
 
+If configuration is missing, unreadable, or invalid, recovery remains available
+with `sbh undo <decision-id> --root <original-scope>` or
+`sbh undo --path <original>`. `undo --list --root <original-scope>` can inspect
+that scope first. Only the explicit scope is searched; a failed configuration
+load never substitutes default roots. Recovery warns that the decision ledger
+cannot be updated in this mode. Without `--root` or `--path`, fix the configuration
+before using an ID, `--list`, or `--all-since`. Legacy IDs retain their exact case;
+uppercase input for a generated hexadecimal ID is accepted only if there is no
+exact matching held entry.
+
 Recovery completeness survives daemon restarts. New entries start with a
 durable intact witness; before a purge may unlink anything, the store records
 that purging has started. A bounded or interrupted purge can therefore leave

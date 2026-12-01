@@ -696,7 +696,8 @@ impl Default for CleanArgs {
     after_long_help = "Quarantine:\n  At Green, and for `sbh clean`, candidates are moved into \
 `<root>/.sbh/quarantine/<decision-id>/` instead of removed; the decision id is printed on the \
 `[SBH-QUARANTINE]` line and by `sbh explain`. Entries expire after scanner.quarantine_ttl_hours and \
-are drained oldest-first when the mount reaches Orange."
+are drained oldest-first when the mount reaches Orange.\n  If configuration is unavailable, \
+use --root PATH or --path ORIGINAL to recover only that scope without a decision ledger."
 )]
 struct UndoArgs {
     /// Decision id of the entry to restore.
@@ -16662,28 +16663,49 @@ fn discover_undo_entries(roots: &[PathBuf], exact_hint: Option<&Path>) -> UndoIn
 /// `sbh undo`: put the remaining quarantined payloads back (Layer 7).
 #[allow(clippy::too_many_lines)]
 fn run_undo(cli: &Cli, args: &UndoArgs) -> Result<(), CliError> {
-    let config =
-        Config::load(cli.config.as_deref()).map_err(|e| CliError::Runtime(e.to_string()))?;
+    use storage_ballast_helper::scanner::decision_record::is_decision_id;
+
+    // Restore authority comes from the reviewed quarantine manifest and the
+    // operator's selected original-path scope, not the daemon's current
+    // cleanup policy. A damaged configuration must not strand that payload.
+    // Never replace a failed load with default roots or a default ledger.
+    let config = match Config::load(cli.config.as_deref()) {
+        Ok(config) => Some(config),
+        Err(error) if !args.roots.is_empty() || args.path.is_some() => {
+            eprintln!(
+                "[SBH-UNDO] configuration unavailable: {error}; recovering only the explicit scope; the decision ledger will not be updated"
+            );
+            None
+        }
+        Err(error) => {
+            return Err(CliError::Runtime(format!(
+                "cannot discover quarantine with unavailable configuration: {error}; pass --root PATH to select an original-path scope, or --path ORIGINAL to recover one path"
+            )));
+        }
+    };
     let roots: Vec<PathBuf> = if args.roots.is_empty() {
-        config.scanner.root_paths.clone()
+        config
+            .as_ref()
+            .map_or_else(Vec::new, |config| config.scanner.root_paths.clone())
     } else {
         args.roots.clone()
     };
     let selected_path = args.path.as_deref().map(resolve_undo_origin).transpose()?;
-    let selected_id = args.id.as_ref().map(|id| id.trim().to_ascii_lowercase());
+    let selected_id = args.id.as_deref().map(str::trim);
     let exact_hint = if args.roots.is_empty() {
         // Matching uses the normalized origin, but discovery also needs the
         // supplied spelling when a store's manifests retain a root alias.
         args.path.clone().or_else(|| {
-            let id = selected_id.as_deref()?;
-            Some(
-                SqliteLogger::open_read_only(&config.paths.sqlite_db)
-                    .ok()?
-                    .decision_by_id(id)
-                    .ok()??
-                    .0
-                    .path,
-            )
+            let config = config.as_ref()?;
+            let id = selected_id?;
+            let ledger = SqliteLogger::open_read_only(&config.paths.sqlite_db).ok()?;
+            let normalized = id.to_ascii_lowercase();
+            let decision = ledger.decision_by_id(id).ok().flatten().or_else(|| {
+                is_decision_id(&normalized)
+                    .then(|| ledger.decision_by_id(&normalized).ok().flatten())
+                    .flatten()
+            })?;
+            Some(decision.0.path)
         })
     } else {
         None
@@ -16731,8 +16753,18 @@ fn run_undo(cli: &Cli, args: &UndoArgs) -> Result<(), CliError> {
         return Ok(());
     }
 
-    let selected: Vec<&(QuarantineStore, QuarantineRecord)> = if let Some(id) = &selected_id {
-        held.iter().filter(|(_, r)| &r.decision_id == id).collect()
+    let selected: Vec<&(QuarantineStore, QuarantineRecord)> = if let Some(id) = selected_id {
+        let exact: Vec<_> = held.iter().filter(|(_, r)| r.decision_id == id).collect();
+        let normalized = id.to_ascii_lowercase();
+        if exact.is_empty() && is_decision_id(&normalized) {
+            // Generated ledger IDs are lowercase hex, but older quarantine
+            // IDs are case-sensitive. An exact match always takes precedence.
+            held.iter()
+                .filter(|(_, r)| r.decision_id == normalized)
+                .collect()
+        } else {
+            exact
+        }
     } else if let Some(path) = &selected_path {
         held.iter()
             .filter(|(_, r)| {
@@ -16761,7 +16793,9 @@ fn run_undo(cli: &Cli, args: &UndoArgs) -> Result<(), CliError> {
         )));
     }
 
-    let ledger = SqliteLogger::open(&config.paths.sqlite_db).ok();
+    let ledger = config
+        .as_ref()
+        .and_then(|config| SqliteLogger::open(&config.paths.sqlite_db).ok());
     let mut restored = Vec::new();
     let mut failed = Vec::new();
     for (store, record) in selected {
@@ -20445,6 +20479,9 @@ fn run_update(cli: &Cli, args: &UpdateArgs) -> Result<(), CliError> {
 
     // Handle --prune.
     if let Some(keep) = args.prune {
+        if args.dry_run || args.check {
+            return preview_backup_pruning(cli, args, &store, keep);
+        }
         match store.prune(keep) {
             Ok(result) => {
                 match output_mode(cli) {
@@ -20486,6 +20523,46 @@ fn run_update(cli: &Cli, args: &UpdateArgs) -> Result<(), CliError> {
     } else {
         Err(CliError::Runtime("update failed".to_string()))
     }
+}
+
+/// Inventory-only preview: never invoke the destructive prune operation.
+fn preview_backup_pruning(
+    cli: &Cli,
+    args: &UpdateArgs,
+    store: &storage_ballast_helper::cli::update::BackupStore,
+    keep: usize,
+) -> Result<(), CliError> {
+    let entries = store.list();
+    let would_keep = entries.len().min(keep);
+    let would_remove_ids: Vec<&str> = entries
+        .iter()
+        .skip(would_keep)
+        .map(|entry| entry.id.as_str())
+        .collect();
+    match output_mode(cli) {
+        OutputMode::Human => {
+            for id in &would_remove_ids {
+                println!("  Would remove backup {id}");
+            }
+            println!(
+                "Would prune {} backup(s), keeping {would_keep}. No backups changed.",
+                would_remove_ids.len(),
+            );
+        }
+        OutputMode::Json => write_json_line(&serde_json::json!({
+            "success": true,
+            "applied": false,
+            "dry_run": args.dry_run,
+            "check_only": args.check,
+            "kept": entries.len(),
+            "removed": 0,
+            "removed_ids": [],
+            "would_keep": would_keep,
+            "would_remove": would_remove_ids.len(),
+            "would_remove_ids": would_remove_ids,
+        }))?,
+    }
+    Ok(())
 }
 
 /// Resolve lifecycle control only after an actual rollback. Use the same

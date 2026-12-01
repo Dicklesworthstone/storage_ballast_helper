@@ -586,3 +586,78 @@ fn rollback_selection_failure_is_structured_and_has_no_activation_side_effects()
     assert!(!fixture.root().join("bus-calls").exists());
     assert!(acquire_update_lock(&fixture.binary).is_ok());
 }
+
+#[test]
+fn prune_previews_preserve_rollback_history_and_report_only_planned_removals() {
+    let fixture = Fixture::new("custom destination");
+    let store = BackupStore::open(fixture.root().join("home/.local/share/sbh/backups"));
+    let candidate = fixture.root().join("backup-candidate");
+    for version in ["v1", "v2", "v3"] {
+        fs::write(&candidate, version).unwrap();
+        store.create(&candidate, version).unwrap();
+    }
+    let snapshots = store.list();
+    let contents: Vec<_> = snapshots
+        .iter()
+        .map(|snapshot| {
+            (
+                fs::read(&snapshot.path).unwrap(),
+                fs::read(snapshot.path.parent().unwrap().join("backup.json")).unwrap(),
+            )
+        })
+        .collect();
+    let installed = digest(&fixture.binary);
+    let guard = acquire_update_lock(&fixture.binary).unwrap();
+    for preview in ["--dry-run", "--check"] {
+        for keep in [0, 1, 10] {
+            let output = fixture
+                .command()
+                .args(["--prune", &keep.to_string(), preview])
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(0), "{output:?}");
+            let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+            let would_remove: Vec<_> = snapshots.iter().skip(keep).map(|row| &row.id).collect();
+            assert_eq!(report["success"], true, "{report}");
+            assert_eq!(report["applied"], false, "{report}");
+            assert_eq!(report["dry_run"], preview == "--dry-run");
+            assert_eq!(report["check_only"], preview == "--check");
+            assert_eq!(report["kept"], snapshots.len());
+            assert_eq!(report["removed"], 0);
+            assert_eq!(report["removed_ids"], json!([]));
+            assert_eq!(report["would_keep"], keep.min(snapshots.len()));
+            assert_eq!(report["would_remove"], would_remove.len());
+            assert_eq!(report["would_remove_ids"], json!(would_remove));
+            for (snapshot, (binary, metadata)) in snapshots.iter().zip(&contents) {
+                assert_eq!(fs::read(&snapshot.path).unwrap(), *binary);
+                assert_eq!(
+                    fs::read(snapshot.path.parent().unwrap().join("backup.json")).unwrap(),
+                    *metadata
+                );
+            }
+        }
+    }
+    drop(guard);
+
+    // Actual pruning still removes only the planned older snapshots.
+    let output = fixture.command().args(["--prune", "1"]).output().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["kept"], 1);
+    assert_eq!(report["removed"], 2);
+    assert_eq!(
+        report["removed_ids"],
+        json!(
+            snapshots
+                .iter()
+                .skip(1)
+                .map(|row| &row.id)
+                .collect::<Vec<_>>()
+        )
+    );
+    assert!(snapshots[0].path.is_file());
+    assert!(snapshots.iter().skip(1).all(|row| !row.path.exists()));
+    assert_eq!(digest(&fixture.binary), installed);
+    assert!(!fixture.root().join("calls").exists());
+    assert!(!fixture.root().join("bus-calls").exists());
+}

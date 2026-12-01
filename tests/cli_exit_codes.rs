@@ -506,14 +506,7 @@ fn cleanup_byte_target_reports_capacity_and_can_require_it() {
     let root = root.to_str().unwrap();
     for command in ["clean", "emergency"] {
         for (target, required, expected) in [("100", false, 0), ("100", true, 1), ("0", true, 0)] {
-            let mut args = vec![
-                "--json",
-                command,
-                "--yes",
-                root,
-                "--target-free",
-                target,
-            ];
+            let mut args = vec!["--json", command, "--yes", root, "--target-free", target];
             if command == "emergency" && target == "100" {
                 args.push("--force");
             }
@@ -528,7 +521,9 @@ fn cleanup_byte_target_reports_capacity_and_can_require_it() {
             let goal = &payload["recovery_goals"][0];
             assert_eq!(goal["required"], required);
             assert_eq!(goal["targets_met"], target == "0");
-            assert!(goal["total_bytes"].as_u64().unwrap() > goal["available_bytes"].as_u64().unwrap());
+            assert!(
+                goal["total_bytes"].as_u64().unwrap() > goal["available_bytes"].as_u64().unwrap()
+            );
             assert!(goal["target_free_inodes_pct"].is_null());
             assert!(goal["issue"].is_null());
         }
@@ -629,17 +624,30 @@ fn verified_emergency_skips_quarantine_and_walk_on_an_already_recovered_filesyst
     let result = sbh(
         &config,
         &[
-            "--json", "emergency", "--yes", "--require-target", "--target-free", "0",
+            "--json",
+            "emergency",
+            "--yes",
+            "--require-target",
+            "--target-free",
+            "0",
             root.to_str().unwrap(),
         ],
     );
     assert_eq!(result.status.code(), Some(0), "{result:?}");
     let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
     assert_eq!(report["scanned_directories"], 0, "{report}");
-    assert_eq!(report["quarantine_drain"]["candidates_count"], 0, "{report}");
+    assert_eq!(
+        report["quarantine_drain"]["candidates_count"], 0,
+        "{report}"
+    );
     assert_eq!(report["items_deleted"], 0);
     assert_eq!(report["recovery_goals"][0]["targets_met"], true);
-    assert_eq!(QuarantineStore::under(&root).record("emergency-held").unwrap(), Some(record));
+    assert_eq!(
+        QuarantineStore::under(&root)
+            .record("emergency-held")
+            .unwrap(),
+        Some(record)
+    );
 }
 
 #[cfg(unix)]
@@ -686,6 +694,250 @@ fn quarantined_emergency_fixture(
     (root, record)
 }
 
+#[cfg(unix)]
+fn undo_fixture_command(directory: &Path, config: &Path, args: &[&str]) -> Output {
+    Command::new(common::sbh_bin_path())
+        .arg("--config")
+        .arg(config)
+        .args(["--json", "undo"])
+        .args(args)
+        .env("HOME", directory.join("home"))
+        .env("XDG_CONFIG_HOME", directory.join("config"))
+        .env("XDG_DATA_HOME", directory.join("data"))
+        .env("XDG_STATE_HOME", directory.join("state"))
+        .env("SBH_USE_XDG_PATHS", "1")
+        .env_remove("SBH_TEST_MODE")
+        .output()
+        .expect("run fixture quarantine restore")
+}
+
+/// The restore manifest contains its own authority. Missing, malformed and
+/// unreadable configurations cannot strand a payload in an explicit scope.
+#[cfg(unix)]
+#[test]
+fn undo_explicit_scope_restores_with_unavailable_configuration() {
+    for config_kind in ["missing", "malformed", "directory"] {
+        let directory = tempfile::tempdir().unwrap();
+        let (root, record) = quarantined_emergency_fixture(directory.path(), 3);
+        let config = directory.path().join("unavailable.toml");
+        match config_kind {
+            "malformed" => fs::write(&config, "[invalid-toml").unwrap(),
+            "directory" => fs::create_dir(&config).unwrap(),
+            _ => {}
+        }
+        let listing = undo_fixture_command(
+            directory.path(),
+            &config,
+            &["--list", "--root", root.to_str().unwrap()],
+        );
+        assert_eq!(listing.status.code(), Some(0), "{config_kind}: {listing:?}");
+        let inventory: serde_json::Value = serde_json::from_slice(&listing.stdout).unwrap();
+        assert_eq!(inventory["held"].as_array().unwrap().len(), 1);
+        assert_eq!(inventory["held"][0]["decision_id"], record.decision_id);
+        assert_eq!(inventory["exit_code"], 0);
+        assert!(stderr(&listing).contains("configuration unavailable"));
+        assert!(!record.original_path.exists());
+
+        // A missing original can itself be the authorized scope; discovery
+        // must still find the ancestor store without selecting its siblings.
+        let restored = undo_fixture_command(
+            directory.path(),
+            &config,
+            &[
+                &record.decision_id,
+                "--root",
+                record.original_path.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(
+            restored.status.code(),
+            Some(0),
+            "{config_kind}: {restored:?}"
+        );
+        let report: serde_json::Value = serde_json::from_slice(&restored.stdout).unwrap();
+        assert_eq!(report["restored"].as_array().unwrap().len(), 1);
+        assert_eq!(report["restored"][0]["decision_id"], record.decision_id);
+        assert_eq!(report["restored"][0]["completeness"], "intact");
+        assert_eq!(fs::read(record.original_path.join("a.o")).unwrap(), b"obj");
+        assert!(!record.quarantine_path.exists());
+        for absent in ["home", "config", "data", "state"] {
+            assert!(
+                !directory.path().join(absent).exists(),
+                "{config_kind}: {absent}"
+            );
+        }
+        match config_kind {
+            "malformed" => assert_eq!(fs::read(&config).unwrap(), b"[invalid-toml"),
+            "directory" => assert!(fs::read_dir(&config).unwrap().next().is_none()),
+            _ => assert!(!config.exists()),
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn undo_path_without_configuration_keeps_exact_scope_and_explicit_root_boundaries() {
+    use std::os::unix::fs::symlink;
+    use storage_ballast_helper::scanner::quarantine::QuarantineStore;
+
+    let directory = tempfile::tempdir().unwrap();
+    let (root, record) = quarantined_emergency_fixture(directory.path(), 3);
+    let store = QuarantineStore::under(&root);
+    let sibling = root.join("other-artifact");
+    fs::create_dir(&sibling).unwrap();
+    fs::write(sibling.join("a.o"), b"keep sibling").unwrap();
+    let other = store
+        .quarantine(
+            &sibling,
+            "unrelated",
+            12,
+            std::time::Duration::from_hours(24),
+            None,
+        )
+        .unwrap();
+    let alias = directory.path().join("scan-alias");
+    symlink(&root, &alias).unwrap();
+    let requested = alias.join("held-artifact");
+    let excluded = directory.path().join("different-scope");
+    fs::create_dir(&excluded).unwrap();
+    let config = directory.path().join("unavailable.toml");
+    fs::write(&config, "[invalid-toml").unwrap();
+
+    let refused = undo_fixture_command(
+        directory.path(),
+        &config,
+        &[
+            "--path",
+            requested.to_str().unwrap(),
+            "--root",
+            excluded.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    assert!(!record.original_path.exists());
+    assert!(store.record(&record.decision_id).unwrap().is_some());
+
+    let restored = undo_fixture_command(
+        directory.path(),
+        &config,
+        &["--path", requested.to_str().unwrap()],
+    );
+    assert_eq!(restored.status.code(), Some(0), "{restored:?}");
+    let report: serde_json::Value = serde_json::from_slice(&restored.stdout).unwrap();
+    assert_eq!(report["restored"].as_array().unwrap().len(), 1);
+    assert_eq!(report["restored"][0]["decision_id"], record.decision_id);
+    assert_eq!(fs::read(record.original_path.join("a.o")).unwrap(), b"obj");
+    assert_eq!(
+        fs::read(other.quarantine_path.join("a.o")).unwrap(),
+        b"keep sibling"
+    );
+    assert!(!sibling.exists());
+    for absent in ["home", "config", "data", "state"] {
+        assert!(!directory.path().join(absent).exists(), "{absent}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn undo_unavailable_configuration_requires_a_scope_before_searching() {
+    let directory = tempfile::tempdir().unwrap();
+    let (_, record) = quarantined_emergency_fixture(directory.path(), 3);
+    let config = directory.path().join("missing.toml");
+    for selector in [
+        vec![record.decision_id.as_str()],
+        vec!["--list"],
+        vec!["--all-since", "1h"],
+    ] {
+        let output = undo_fixture_command(directory.path(), &config, &selector);
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert!(stderr(&output).contains("pass --root PATH"), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        assert_eq!(
+            fs::read(record.quarantine_path.join("a.o")).unwrap(),
+            b"obj"
+        );
+        assert!(!record.original_path.exists());
+    }
+    for absent in ["home", "config", "data", "state", "missing.toml"] {
+        assert!(!directory.path().join(absent).exists(), "{absent}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn undo_preserves_legacy_id_case_and_prefers_exact_hex_matches() {
+    use storage_ballast_helper::scanner::quarantine::QuarantineStore;
+
+    let directory = tempfile::tempdir().unwrap();
+    let config = config_in(directory.path());
+    let root = directory.path().join("root");
+    // Distinct stores let both case spellings exist on case-insensitive
+    // filesystems too; selection must distinguish their manifest IDs.
+    let first = root.join("first");
+    let second = root.join("second");
+    let first_store = QuarantineStore::under(&first);
+    let second_store = QuarantineStore::under(&second);
+    for (id, scope, store) in [
+        ("Legacy_Recovery-X9", &first, &first_store),
+        ("ABCDEF123456", &first, &first_store),
+        ("abcdef123456", &second, &second_store),
+    ] {
+        let source = scope.join(format!("artifact-{id}"));
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("a.o"), id.as_bytes()).unwrap();
+        store
+            .quarantine(
+                &source,
+                id,
+                u64::try_from(id.len()).unwrap(),
+                std::time::Duration::from_hours(24),
+                None,
+            )
+            .unwrap();
+    }
+    let run = |id| {
+        undo_fixture_command(
+            directory.path(),
+            &config,
+            &[
+                id,
+                "--root",
+                first.to_str().unwrap(),
+                "--root",
+                second.to_str().unwrap(),
+            ],
+        )
+    };
+    let refused = run("legacy_recovery-x9");
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    assert_eq!(first_store.records().unwrap().len(), 2);
+    assert_eq!(second_store.records().unwrap().len(), 1);
+
+    for (requested, expected, scope) in [
+        ("Legacy_Recovery-X9", "Legacy_Recovery-X9", &first),
+        ("ABCDEF123456", "ABCDEF123456", &first),
+        // Uppercase input remains accepted for a generated lowercase ID
+        // only after the exact, distinct legacy entry is no longer held.
+        ("ABCDEF123456", "abcdef123456", &second),
+    ] {
+        let restored = run(requested);
+        assert_eq!(restored.status.code(), Some(0), "{restored:?}");
+        let report: serde_json::Value = serde_json::from_slice(&restored.stdout).unwrap();
+        assert_eq!(report["restored"].as_array().unwrap().len(), 1);
+        assert_eq!(report["restored"][0]["decision_id"], expected);
+        assert_eq!(
+            fs::read(scope.join(format!("artifact-{expected}/a.o"))).unwrap(),
+            expected.as_bytes()
+        );
+        if expected == "ABCDEF123456" {
+            assert!(second_store.record("abcdef123456").unwrap().is_some());
+            assert!(!second.join("artifact-abcdef123456").exists());
+        }
+    }
+    assert!(first_store.records().unwrap().is_empty());
+    assert!(second_store.records().unwrap().is_empty());
+}
+
 /// A high free-space goal must not use emergency deletion rules merely
 /// because --yes was supplied. Reject before even opening a quarantine store.
 #[cfg(unix)]
@@ -722,7 +974,10 @@ fn emergency_extended_target_is_rejected_before_quarantine_or_receipt_writes() {
             assert!(stderr(&output).contains("sbh clean"), "{output:?}");
         }
     }
-    assert_eq!(fs::read(record.quarantine_path.join("a.o")).unwrap(), b"obj");
+    assert_eq!(
+        fs::read(record.quarantine_path.join("a.o")).unwrap(),
+        b"obj"
+    );
     assert_eq!(
         QuarantineStore::under(&root)
             .record("emergency-held")
@@ -1218,7 +1473,10 @@ mod truncate_logs {
             assert_eq!(payload["dry_run"], dry_run);
             assert_eq!(payload["error_count"], 1);
             assert_eq!(payload["files_skipped"], 1);
-            assert_eq!(payload["errors"][0]["path"], too_deep.to_string_lossy().as_ref());
+            assert_eq!(
+                payload["errors"][0]["path"],
+                too_deep.to_string_lossy().as_ref()
+            );
             assert!(
                 payload["errors"][0]["error"]
                     .as_str()
@@ -1266,8 +1524,16 @@ mod truncate_logs {
         assert_eq!(payload["error_count"], 0);
         assert!(payload["errors"].as_array().unwrap().is_empty());
         let skipped = payload["skipped"].as_array().unwrap();
-        assert!(skipped.iter().any(|item| item["reason"] == "symlink_rejected"));
-        assert!(skipped.iter().any(|item| item["reason"] == "not_a_regular_file"));
+        assert!(
+            skipped
+                .iter()
+                .any(|item| item["reason"] == "symlink_rejected")
+        );
+        assert!(
+            skipped
+                .iter()
+                .any(|item| item["reason"] == "not_a_regular_file")
+        );
         assert_eq!(fs::read(&log).unwrap(), contents);
     }
 }
