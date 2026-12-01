@@ -148,7 +148,8 @@ pub struct EntryMetadata {
     /// length: sparse files count only the blocks they actually consume.
     pub size_bytes: u64,
     /// Estimated content size for directories: sum of immediate children's file
-    /// sizes observed during iteration. For files, equals `size_bytes`.
+    /// sizes observed during iteration. A single-file candidate with other
+    /// hard links carries zero reclaimable content bytes.
     /// This is a lower bound (capped at `MAX_ENTRIES_PER_DIR` children, does not
     /// recurse into subdirectories), but far more useful for scoring than the
     /// inode entry size (~4096) that `size_bytes` returns for directories.
@@ -912,7 +913,9 @@ pub(crate) fn replay_opaque_tree_probe(
     let mut probe = sample_tree_activity(
         root,
         TREE_IDLE_PROBE_MAX_ENTRIES,
-        TREE_IDLE_PROBE_MAX_DEPTH,
+        // The same entry budget bounds I/O, while a small, deeply nested
+        // cache can contribute the blocks at the bottom of its tree.
+        usize::MAX,
         |depth, entry, meta| {
             if !cross_devices && device_id(meta) != root_device {
                 return false;
@@ -1124,7 +1127,9 @@ impl ReclaimableAllocation {
             self.shared
                 .into_values()
                 .filter(|links| links.observed == links.required)
-                .fold(self.unshared, |total, links| total.saturating_add(links.bytes))
+                .fold(self.unshared, |total, links| {
+                    total.saturating_add(links.bytes)
+                })
         }
         #[cfg(not(unix))]
         {
@@ -2573,14 +2578,16 @@ pub(crate) fn entry_metadata(meta: &fs::Metadata) -> EntryMetadata {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        // Allocated blocks, not apparent length: a sparse file's `len()` can be
-        // orders of magnitude larger than the space it consumes on disk (and a
-        // hard-linked/cloned tree smaller). Scoring, ranking, and the reclaim
-        // estimate all consume this field as "bytes freed if removed".
         let size = allocated_size(meta);
         EntryMetadata {
             size_bytes: size,
-            content_size_bytes: size, // Overridden for directories in process_directory.
+            // Removing one of several names releases no file blocks. Directory
+            // link counts have different semantics; the walker sizes their contents.
+            content_size_bytes: if !meta.is_dir() && meta.nlink() > 1 {
+                0
+            } else {
+                size
+            },
             modified: meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
             created: meta.created().ok(),
             tree_last_modified: None,
@@ -5434,11 +5441,17 @@ mod tests {
         };
         assert_eq!(immediate_file_bytes(&tree), allocated);
         assert_eq!(walked().metadata.content_size_bytes, allocated);
+        let file_entry = entry_metadata(&fs::metadata(&file).unwrap());
+        assert_eq!(file_entry.size_bytes, allocated);
+        assert_eq!(file_entry.content_size_bytes, 0);
         fs::hard_link(&file, tmp.path().join("external")).unwrap();
         assert_eq!(immediate_file_bytes(&tree), 0);
         // With no attributable file bytes the ordinary walk uses the
         // candidate directory's own allocation.
-        assert_eq!(walked().metadata.content_size_bytes, allocated_size(&dir_meta));
+        assert_eq!(
+            walked().metadata.content_size_bytes,
+            allocated_size(&dir_meta)
+        );
     }
 
     /// One unreadable subdirectory must not discard the whole measurement:

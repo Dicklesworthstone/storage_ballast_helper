@@ -14127,8 +14127,8 @@ fn replay_indexed_record(
     };
     use crate::scanner::scoring::{CandidateInput, DecisionAction};
     use crate::scanner::walker::{
-        identity_for_path, is_path_open_by_ancestor, replay_opaque_tree_probe,
-        structural_signals_for_path,
+        entry_metadata, identity_for_path, immediate_file_bytes, is_path_open_by_ancestor,
+        replay_opaque_tree_probe, structural_signals_for_path,
     };
 
     let path = &record.path;
@@ -14205,6 +14205,9 @@ fn replay_indexed_record(
         && request.filesystem_reclaim.is_none()
         && request.predictive_reclaim.is_none()
         && !request.has_resource_reclaim();
+    // A checkpoint ranks nominations. External hard links or changes deep
+    // in a cache can invalidate its byte estimate without touching the root.
+    let mut size_estimate = entry_metadata(&meta).content_size_bytes;
     if meta.is_dir() {
         let mut tree_modified = classified_tree_modified;
         if renew_structure
@@ -14218,11 +14221,22 @@ fn replay_indexed_record(
                 return Err(ReplayDrop::Vetoed("source tree markers".to_string()));
             }
             if renew_structure {
+                // Only count blocks attributable to the observed entries. A
+                // bounded or unreadable probe can underestimate the remainder.
+                size_estimate = size_estimate.saturating_add(probe.allocated_bytes);
                 let root_venv = signals.has_pyvenv_cfg;
                 signals = probe.signals;
                 signals.has_pyvenv_cfg |= root_venv || record.structural_signals.has_pyvenv_cfg;
             }
             tree_modified = tree_modified.max(probe.newest_mtime);
+        }
+        if !renew_structure {
+            // Match the ordinary walk's immediate-file measurement and its
+            // directory-inode fallback when no file blocks can be credited.
+            let immediate = immediate_file_bytes(path);
+            if immediate > 0 {
+                size_estimate = immediate;
+            }
         }
         if let Some(modified) = tree_modified {
             newest = newest.max(modified);
@@ -14231,26 +14245,9 @@ fn replay_indexed_record(
     let age = SystemTime::now()
         .duration_since(newest)
         .unwrap_or(Duration::ZERO);
-    #[cfg(unix)]
-    let allocated = {
-        use std::os::unix::fs::MetadataExt;
-        meta.blocks().saturating_mul(512)
-    };
-    #[cfg(not(unix))]
-    let allocated = meta.len();
-    // Records written before 0.6.18 could carry the pre-scan's nomination
-    // floor instead of a measured size; exactly the floor means "never
-    // measured", so measure it now rather than dispatch and report 100 MiB.
-    let size_estimate = if meta.is_dir()
-        && record.size_estimate_bytes == crate::scanner::walker::OPAQUE_CANDIDATE_SIZE_FLOOR
-    {
-        prescan_dir_size(path, cross_devices, &AtomicBool::new(false))
-    } else {
-        record.size_estimate_bytes
-    };
     let mut input = CandidateInput {
         path: path.clone(),
-        size_bytes: size_estimate.max(allocated),
+        size_bytes: size_estimate,
         age: adjusted_candidate_age(
             age,
             scanner_config.min_file_age_minutes,
@@ -15980,12 +15977,8 @@ fn scanner_thread_main(
                                 observation.identity,
                                 observation.vetoed,
                             );
-                            // Before the index record is made: the record's
-                            // size is what every later replay dispatches and
-                            // reports. Recording the 100 MiB nomination floor
-                            // made fmd log 73 GB "freed" for a few MB of tiny
-                            // node_modules (2026-09-29), and the byte target
-                            // counted that fiction as progress.
+                            // Rank future nominations using the measured size.
+                            // Replay renews its dispatch estimate on disk.
                             if let Some(measured) = measured_size {
                                 score.size_bytes = measured;
                             }
@@ -35487,9 +35480,27 @@ mod tests {
                 None,
                 &logger,
             )
-            .map(|s| (s.factors.structure.to_bits(), s.decision.certainty))
+            .map(|s| {
+                (
+                    s.factors.structure.to_bits(),
+                    s.decision.certainty,
+                    s.size_bytes,
+                )
+            })
         };
         let intact = scored(&measured_target, &mut protection).unwrap();
+        assert!(intact.2 < measured_target.size_estimate_bytes);
+        // A link in a store outside the scan tree changes neither the root
+        // identity nor the generation. The same index record must release
+        // its claim on those blocks before spending an emergency byte budget.
+        let artifact = target.join("debug/deps/libfoo.rlib");
+        let file_bytes =
+            crate::scanner::walker::entry_metadata(&std::fs::metadata(&artifact).unwrap())
+                .size_bytes;
+        assert!(file_bytes > 0);
+        std::fs::hard_link(&artifact, temp.path().join("stored-rlib")).unwrap();
+        let linked = scored(&measured_target, &mut protection).unwrap();
+        assert_eq!(linked.2.checked_add(file_bytes), Some(intact.2));
         let saved = temp.path().join("old-layout");
         std::fs::create_dir(&saved).unwrap();
         let profile = target.join("debug");
@@ -35500,7 +35511,7 @@ mod tests {
         let renewed = scored(&measured_target, &mut protection);
         assert_eq!(renewed, scored(&record(3), &mut protection));
         match renewed {
-            Ok((structure, _)) => assert!(structure < intact.0),
+            Ok((structure, _, _)) => assert!(structure < intact.0),
             Err(ReplayDrop::NotDelete(_)) => {}
             other => panic!("expected lower structural score or a held candidate: {other:?}"),
         }
