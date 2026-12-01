@@ -8,7 +8,7 @@ use crate::core::errors::Result;
 use crate::platform::pal::{Platform, detect_platform};
 use crate::scanner::planner::{SafetyObservation, hard_veto, rejected_scopes};
 use crate::scanner::protection::ProtectionRegistry;
-use crate::scanner::scoring::CandidacyScore;
+use crate::scanner::scoring::{CandidacyScore, WalkScore};
 use crate::scanner::walker::{
     DirectoryWalker, FsIdentity, WalkEntry, WalkerConfig, identity_for_path,
 };
@@ -225,8 +225,26 @@ impl CleanupWalk {
         &'a self,
         scores: impl IntoIterator<Item = &'a CandidacyScore, IntoIter: Clone>,
     ) -> Vec<WalkRejection> {
-        let scores = scores.into_iter();
-        let vetoes = if scores.clone().any(hard_veto) {
+        self.rejections_with_markers(scores.into_iter().map(|score| (score, &[][..])))
+    }
+
+    /// Apply scoped source markers from the same scoring observation.
+    pub fn walk_rejections<'a>(
+        &'a self,
+        scores: impl IntoIterator<Item = &'a WalkScore, IntoIter: Clone>,
+    ) -> Vec<WalkRejection> {
+        self.rejections_with_markers(
+            scores
+                .into_iter()
+                .map(|observation| (observation.score(), observation.source_markers.as_slice())),
+        )
+    }
+
+    fn rejections_with_markers<'a>(
+        &'a self,
+        scores: impl Iterator<Item = (&'a CandidacyScore, &'a [(PathBuf, FsIdentity)])> + Clone,
+    ) -> Vec<WalkRejection> {
+        let vetoes = if scores.clone().any(|(score, _)| hard_veto(score)) {
             let roots = self.roots.iter().map(|(path, identity)| SafetyObservation {
                 path,
                 identity: *identity,
@@ -237,10 +255,46 @@ impl CleanupWalk {
                 identity: Some(entry.metadata.identity()),
                 vetoed: false,
             });
+            let mut local_vetoes = HashSet::new();
+            let mut marker_observations = Vec::new();
+            for (index, (score, markers)) in scores.clone().enumerate() {
+                if markers.is_empty()
+                    || score.decision.category_suspended
+                    || !score
+                        .identity
+                        .is_some_and(|id| identity_for_path(&score.path, false).ok() == Some(id))
+                {
+                    continue;
+                }
+                // Only narrow when every witness can still be bound. The
+                // project remains an identity bridge, so deleting an alias
+                // of it, an enclosing tree, or the marker itself is refused.
+                let start = marker_observations.len();
+                for (path, id) in markers {
+                    if identity_for_path(path, false).ok() == Some(*id) {
+                        marker_observations.push(SafetyObservation {
+                            path,
+                            identity: Some(*id),
+                            vetoed: true,
+                        });
+                    }
+                }
+                if marker_observations.len() - start == markers.len() {
+                    // Key by observation, not by path. A second independent
+                    // veto of the very same directory must keep its full scope.
+                    local_vetoes.insert(index);
+                }
+            }
+            let observations = scores.clone().enumerate().map(|(index, (score, _))| {
+                let mut observation = SafetyObservation::from(score);
+                if local_vetoes.contains(&index) {
+                    observation.vetoed = false;
+                }
+                observation
+            });
             rejected_scopes(
-                scores
-                    .clone()
-                    .map(SafetyObservation::from)
+                observations
+                    .chain(marker_observations)
                     .chain(roots)
                     .chain(entries),
             )
@@ -253,7 +307,7 @@ impl CleanupWalk {
             .map(|gaps| self.coverage.covered(gaps, None));
         scores
             .zip(vetoes)
-            .map(|(score, vetoed)| {
+            .map(|((score, _), vetoed)| {
                 if vetoed {
                     WalkRejection::Veto
                 } else if covered.as_ref().is_some_and(|check| check(score))
@@ -267,6 +321,18 @@ impl CleanupWalk {
                 } else {
                     WalkRejection::Uncovered
                 }
+            })
+            .collect()
+    }
+
+    /// Retain the eligible scores after resolving all source markers and vetoes.
+    pub fn admit_walk_scores(&self, scores: Vec<WalkScore>) -> Vec<CandidacyScore> {
+        let reasons = self.walk_rejections(&scores);
+        scores
+            .into_iter()
+            .zip(reasons)
+            .filter_map(|(score, reason)| {
+                (reason == WalkRejection::Admitted).then(|| score.into_score())
             })
             .collect()
     }

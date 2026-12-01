@@ -90,7 +90,7 @@ use storage_ballast_helper::scanner::quarantine::{
     RecoveryState, RestoreOutcome, StuckEntry,
 };
 use storage_ballast_helper::scanner::scoring::{
-    ActiveReferenceSummary, CandidacyScore, CandidateInput, ScoringEngine,
+    ActiveReferenceSummary, CandidacyScore, CandidateInput, ScoringEngine, WalkScore,
 };
 use storage_ballast_helper::scanner::walker::{
     ActiveReferenceIndex, ActiveReferenceScanConfig, DirectoryWalker, FsIdentity, WalkerConfig,
@@ -2747,11 +2747,15 @@ fn why_not_report(
     candidate.active_references = active_references;
 
     let sacred_paths = active_sacred_paths(config)?;
-    let (mut score, sacred_overlaps) =
-        score_candidate_with_deferred_sacred_check(&engine, &candidate, 0.0, &sacred_paths, |_| {
-            true
-        });
-    score.identity = Some(entry.metadata.identity());
+    let (observation, sacred_overlaps) = score_candidate_with_deferred_sacred_check(
+        &entry,
+        &engine,
+        &candidate,
+        0.0,
+        &sacred_paths,
+        |_| true,
+    );
+    let score = observation.into_score();
     let min_file_age_seconds = config.scanner.min_file_age_minutes.saturating_mul(60);
     report.trace = Some(build_scan_trace(
         &candidate,
@@ -15169,7 +15173,12 @@ fn nominate_cli_entry(
         excluded: false,
     };
     let mut score = engine.score_candidate(&input, urgency);
-    let mut reference_size = input.size_bytes;
+    let mut reference_size = if entry.is_source_container(&input.classification) {
+        // A manifest alone cannot narrow an in-use or unobservable project.
+        u64::MAX
+    } else {
+        input.size_bytes
+    };
     if entry.metadata.is_dir
         && entry.opaque_tree.is_none()
         && !score.vetoed
@@ -15200,27 +15209,31 @@ fn nominate_cli_entry(
 }
 
 fn score_candidate_with_deferred_sacred_check<F>(
+    entry: &storage_ballast_helper::scanner::walker::WalkEntry,
     engine: &ScoringEngine,
     input: &CandidateInput,
     urgency: f64,
     sacred_paths: &[storage_ballast_helper::platform::types::SacredPath],
     should_check: F,
-) -> (CandidacyScore, Vec<protection::SacredOverlap>)
+) -> (WalkScore, Vec<protection::SacredOverlap>)
 where
     F: FnOnce(&CandidacyScore) -> bool,
 {
     let base_score = engine.score_candidate(input, urgency);
-    if !should_check(&base_score) {
-        return (base_score, Vec::new());
+    if !should_check(&base_score) && !entry.is_source_container(&input.classification) {
+        return (WalkScore::new(base_score, entry), Vec::new());
     }
 
     match protection::find_sacred_overlaps(&input.path, sacred_paths) {
         Ok(overlaps) => {
-            let score = engine.score_candidate_with_sacred_overlaps(input, urgency, &overlaps);
+            let score = engine.score_walked_source_container(entry, input, urgency, &overlaps);
             (score, overlaps)
         }
         Err(err) => (
-            engine.hard_veto(input, format!("sacred overlap check failed: {err}")),
+            WalkScore::new(
+                engine.hard_veto(input, format!("sacred overlap check failed: {err}")),
+                entry,
+            ),
             Vec::new(),
         ),
     }
@@ -15630,7 +15643,8 @@ fn run_scan(cli: &Cli, args: &ScanArgs) -> Result<(), CliError> {
             let (mut candidate, cheap_score, reference_size) =
                 nominate_cli_entry(entry, &registry, &engine, now, 0.0, args.min_score)?;
             // A low-scoring child can still veto a higher-scoring parent or alias.
-            let should_collect_active_references = args.explain && !cheap_score.vetoed;
+            let should_collect_active_references = (args.explain && !cheap_score.vetoed)
+                || entry.is_source_container(&candidate.classification);
             let active_reference_checked = if should_collect_active_references {
                 candidate.is_open = open_status_for_candidate(
                     &mut open_paths,
@@ -15655,26 +15669,34 @@ fn run_scan(cli: &Cli, args: &ScanArgs) -> Result<(), CliError> {
                 false
             };
 
-            let (mut score, sacred_overlaps) = score_candidate_with_deferred_sacred_check(
+            let (observation, sacred_overlaps) = score_candidate_with_deferred_sacred_check(
+                entry,
                 &engine,
                 &candidate,
                 0.0,
                 &sacred_paths,
                 |_| args.explain,
             );
-            score.identity = Some(entry.metadata.identity());
             let trace = build_scan_trace(
                 &candidate,
-                &score,
+                observation.score(),
                 min_file_age_seconds,
                 active_reference_checked,
                 &sacred_overlaps,
             );
-            Some(ScoredScanEntry { score, trace })
+            Some((observation, trace))
         })
         .collect::<Vec<_>>();
 
-    let rejections = walk.rejections(scored_entries.iter().map(|entry| &entry.score));
+    let rejections =
+        walk.walk_rejections(scored_entries.iter().map(|(observation, _)| observation));
+    let scored_entries = scored_entries
+        .into_iter()
+        .map(|(observation, trace)| ScoredScanEntry {
+            score: observation.into_score(),
+            trace,
+        })
+        .collect();
     let rows = scan_report_rows(
         scored_entries,
         rejections,
@@ -16998,14 +17020,16 @@ fn run_clean(cli: &Cli, args: &CleanArgs) -> Result<(), CliError> {
     let mut active_reference_index = None;
 
     let scored: Vec<CandidacyScore> = walk
-        .admit(
+        .admit_walk_scores(
             entries
                 .iter()
                 .filter_map(|entry| {
                     // As `sbh scan` and the daemon walk classify (bd-10yj).
                     let (mut candidate, cheap_score, reference_size) =
                         nominate_cli_entry(entry, &registry, &engine, now, 0.0, args.min_score)?;
-                    if !cheap_score.vetoed && cheap_score.total_score >= args.min_score {
+                    if (!cheap_score.vetoed && cheap_score.total_score >= args.min_score)
+                        || entry.is_source_container(&candidate.classification)
+                    {
                         candidate.is_open = open_status_for_candidate(
                             &mut open_paths,
                             &root_paths,
@@ -17025,15 +17049,15 @@ fn run_clean(cli: &Cli, args: &CleanArgs) -> Result<(), CliError> {
                         );
                         candidate.active_references = active_references;
                     }
-                    let (mut score, _) = score_candidate_with_deferred_sacred_check(
+                    let (observation, _) = score_candidate_with_deferred_sacred_check(
+                        entry,
                         &engine,
                         &candidate,
                         0.0,
                         &sacred_paths,
                         |base_score| !base_score.vetoed && base_score.total_score >= args.min_score,
                     );
-                    score.identity = Some(entry.metadata.identity());
-                    Some(score)
+                    Some(observation)
                 })
                 .collect(),
         )
@@ -20141,7 +20165,7 @@ fn run_emergency(cli: &Cli, args: &EmergencyArgs) -> Result<(), CliError> {
     let sacred_paths = active_sacred_paths(&config)?;
     let now = SystemTime::now();
 
-    let scored: Vec<CandidacyScore> = entries
+    let scored: Vec<WalkScore> = entries
         .iter()
         .filter_map(|entry| {
             // As `sbh scan` and the daemon walk classify (bd-10yj).
@@ -20153,7 +20177,9 @@ fn run_emergency(cli: &Cli, args: &EmergencyArgs) -> Result<(), CliError> {
                 0.8,
                 config.scoring.min_score,
             )?;
-            if !cheap_score.vetoed && cheap_score.total_score >= config.scoring.min_score {
+            if (!cheap_score.vetoed && cheap_score.total_score >= config.scoring.min_score)
+                || entry.is_source_container(&candidate.classification)
+            {
                 candidate.is_open = open_status_for_candidate(
                     &mut open_paths,
                     &root_paths,
@@ -20173,7 +20199,8 @@ fn run_emergency(cli: &Cli, args: &EmergencyArgs) -> Result<(), CliError> {
                 );
                 candidate.active_references = active_references;
             }
-            let (mut score, _) = score_candidate_with_deferred_sacred_check(
+            let (observation, _) = score_candidate_with_deferred_sacred_check(
+                entry,
                 &engine,
                 &candidate,
                 0.8,
@@ -20182,8 +20209,7 @@ fn run_emergency(cli: &Cli, args: &EmergencyArgs) -> Result<(), CliError> {
                     !base_score.vetoed && base_score.total_score >= config.scoring.min_score
                 },
             );
-            score.identity = Some(entry.metadata.identity());
-            Some(score)
+            Some(observation)
         })
         .collect();
 
@@ -20215,7 +20241,7 @@ fn run_emergency(cli: &Cli, args: &EmergencyArgs) -> Result<(), CliError> {
     );
     // A child or alias can carry the veto that protects a whole deletion scope.
     // Admit the complete walk before applying emergency Review eligibility.
-    let plan = executor.plan(walk.admit(scored));
+    let plan = executor.plan(walk.admit_walk_scores(scored));
 
     if plan.candidates.is_empty() {
         if output_mode(cli) == OutputMode::Human {

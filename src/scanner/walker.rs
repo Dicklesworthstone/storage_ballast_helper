@@ -7790,6 +7790,86 @@ mod tests {
     }
 
     #[test]
+    fn source_container_boundary_requires_unchanged_markers_and_independent_clearance() {
+        use crate::scanner::coverage::{CleanupWalk, WalkRejection};
+        use crate::scanner::scoring::WalkScore;
+
+        let tmp = TempDir::new().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let project = root.join("project");
+        let output = project.join("output");
+        fs::create_dir_all(&output).unwrap();
+        let manifest = project.join("Cargo.toml");
+        fs::write(&manifest, "[workspace]").unwrap();
+        let walk =
+            CleanupWalk::collect(test_config(&root), ProtectionRegistry::marker_only()).unwrap();
+        let entry = walk
+            .entries
+            .iter()
+            .find(|entry| entry.path == project)
+            .unwrap();
+        let child = walk
+            .entries
+            .iter()
+            .find(|entry| entry.path == output)
+            .unwrap();
+        let engine = ScoringEngine::from_config(&ScoringConfig::default(), 0);
+        let input = CandidateInput {
+            path: project.clone(),
+            size_bytes: 0,
+            age: Duration::from_hours(48),
+            classification: ArtifactClassification::unknown(),
+            signals: entry.structural_signals,
+            active_references: ActiveReferenceSummary::default(),
+            is_open: false,
+            excluded: false,
+        };
+        let score =
+            |input: &CandidateInput| engine.score_walked_source_container(entry, input, 0.0, &[]);
+        let observe = |parent: &WalkScore| {
+            let child_score = WalkScore::new(per_item_artifact(&output), child);
+            walk.walk_rejections([parent, &child_score])
+        };
+        let parent = score(&input);
+        assert!(parent.score().vetoed);
+        assert_eq!(
+            observe(&parent),
+            [WalkRejection::Veto, WalkRejection::Admitted]
+        );
+
+        // A project-wide exclusion, open handle, or incomplete process probe
+        // retains its full scope even when a manifest would explain a veto.
+        let mut held = input.clone();
+        held.excluded = true;
+        assert_eq!(observe(&score(&held))[1], WalkRejection::Veto);
+        let mut held = input.clone();
+        held.is_open = true;
+        assert_eq!(observe(&score(&held))[1], WalkRejection::Veto);
+        let mut held = input.clone();
+        held.active_references
+            .mark_incomplete("process probe incomplete");
+        assert_eq!(observe(&score(&held))[1], WalkRejection::Veto);
+
+        // The marker-only observation and a second recursive veto may come
+        // from different observers at exactly the same path and identity.
+        let independent = WalkScore::new(engine.hard_veto(&input, "second observer"), entry);
+        let child_score = WalkScore::new(per_item_artifact(&output), child);
+        assert_eq!(
+            walk.walk_rejections([&parent, &independent, &child_score])[2],
+            WalkRejection::Veto
+        );
+
+        // A replacement at the same name cannot inherit the marker's prior
+        // identity, and disappearance before or after scoring fails closed.
+        fs::rename(&manifest, project.join("old-manifest")).unwrap();
+        fs::write(&manifest, "[workspace]").unwrap();
+        assert_eq!(observe(&parent)[1], WalkRejection::Veto);
+        fs::remove_file(&manifest).unwrap();
+        assert_eq!(observe(&parent)[1], WalkRejection::Veto);
+        assert_eq!(observe(&score(&input))[1], WalkRejection::Veto);
+    }
+
+    #[test]
     fn build_scope_references_cover_nested_candidates_and_narrow_roots() {
         let tmp = TempDir::new().unwrap();
         let root = fs::canonicalize(tmp.path()).unwrap();

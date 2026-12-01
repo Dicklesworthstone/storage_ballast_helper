@@ -366,6 +366,34 @@ pub struct DecisionOutcome {
     pub category_suspended: bool,
 }
 
+/// A score paired with evidence that is meaningful only during admission
+/// against the completed walk that observed the source container.
+pub struct WalkScore {
+    score: CandidacyScore,
+    pub(crate) source_markers: Vec<(PathBuf, FsIdentity)>,
+}
+
+impl WalkScore {
+    #[must_use]
+    pub fn new(mut score: CandidacyScore, entry: &crate::scanner::walker::WalkEntry) -> Self {
+        score.identity = (score.path == entry.path).then(|| entry.metadata.identity());
+        Self {
+            score,
+            source_markers: Vec::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn score(&self) -> &CandidacyScore {
+        &self.score
+    }
+
+    #[must_use]
+    pub fn into_score(self) -> CandidacyScore {
+        self.score
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct CandidacyScore {
     pub path: PathBuf,
@@ -517,6 +545,60 @@ impl ScoringEngine {
         self.score_candidate_inner(input, urgency, sacred_overlaps)
     }
 
+    /// Preserve independent protections before narrowing a fully walked source
+    /// container to its directly witnessed markers. Other consumers still see
+    /// a hard Keep, including when the score is used outside a completed walk.
+    #[must_use]
+    pub fn score_walked_source_container(
+        &self,
+        entry: &crate::scanner::walker::WalkEntry,
+        input: &CandidateInput,
+        urgency: f64,
+        sacred_overlaps: &[SacredOverlap],
+    ) -> WalkScore {
+        let markers = entry.source_container_markers(&input.classification);
+        if entry.path != input.path || markers.is_empty() {
+            return WalkScore::new(
+                self.score_candidate_with_sacred_overlaps(input, urgency, sacred_overlaps),
+                entry,
+            );
+        }
+        // A built-in match on the directly observed marker has the identical
+        // boundary. All other sacred matches, including truncated scans and
+        // protected ancestors, retain their recursive protection.
+        let independent = sacred_overlaps
+            .iter()
+            .filter(|overlap| {
+                !(overlap.kind == crate::scanner::protection::SacredOverlapKind::ContainsSacred
+                    && overlap.source == crate::platform::types::SacredPathSource::Builtin
+                    && markers
+                        .iter()
+                        .any(|(path, _)| path == &overlap.matched_path))
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        if let Some(reason) = self.veto_reason(input, urgency, &independent, true) {
+            return WalkScore::new(self.vetoed(input, reason), entry);
+        }
+        if self
+            .suspended_categories
+            .contains(&format!("{:?}", input.classification.category))
+        {
+            return WalkScore::new(
+                self.hard_veto(input, "cleanup is suspended for this category"),
+                entry,
+            );
+        }
+        let reason = if entry.structural_signals.has_git {
+            "path contains .git"
+        } else {
+            "contains Cargo.toml without build-artifact markers"
+        };
+        let mut observation = WalkScore::new(self.hard_veto(input, reason), entry);
+        observation.source_markers = markers;
+        observation
+    }
+
     #[must_use]
     pub fn hard_veto(
         &self,
@@ -533,7 +615,7 @@ impl ScoringEngine {
         urgency: f64,
         sacred_overlaps: &[SacredOverlap],
     ) -> CandidacyScore {
-        if let Some(reason) = self.veto_reason(input, urgency, sacred_overlaps) {
+        if let Some(reason) = self.veto_reason(input, urgency, sacred_overlaps, false) {
             return self.vetoed(input, reason);
         }
 
@@ -728,8 +810,9 @@ impl ScoringEngine {
         input: &CandidateInput,
         urgency: f64,
         sacred_overlaps: &[SacredOverlap],
+        source_container: bool,
     ) -> Option<Cow<'static, str>> {
-        if has_git_component(&input.path) || input.signals.has_git {
+        if has_git_component(&input.path) || (!source_container && input.signals.has_git) {
             return Some(Cow::Borrowed("path contains .git"));
         }
         if let Some(reason) = report_only_cleanup_rule_veto_reason(input) {
@@ -771,7 +854,8 @@ impl ScoringEngine {
         if std::fs::symlink_metadata(&input.path).is_ok_and(|meta| meta.file_type().is_symlink()) {
             return Some(Cow::Borrowed("symlink: removing it frees nothing"));
         }
-        if input.signals.has_cargo_toml
+        if !source_container
+            && input.signals.has_cargo_toml
             && !input.signals.has_strong_signal()
             && !cleanup_rule_allows_embedded_manifest(&input.classification)
         {
@@ -817,15 +901,18 @@ impl ScoringEngine {
         // re-dispatch from the index every pass and an "empty pass" back-off
         // (fmd: 902 refused plans an hour, hz1: 58 back-offs at Critical,
         // 2026-09-30). The executor keeps its own checks.
-        if crate::scanner::deletion::is_hardcoded_source_tree_given(
-            &input.path,
-            input.signals.has_strong_signal(),
-        ) {
+        if !source_container
+            && crate::scanner::deletion::is_hardcoded_source_tree_given(
+                &input.path,
+                input.signals.has_strong_signal(),
+            )
+        {
             return Some(Cow::Borrowed(
                 "inside a project source tree and not an obvious build-artifact name",
             ));
         }
-        if input.classification.category != ArtifactCategory::GoCache
+        if !source_container
+            && input.classification.category != ArtifactCategory::GoCache
             && crate::scanner::deletion::source_marker_within(&input.path, 4096)
         {
             return Some(Cow::Borrowed("contains source-code marker files"));
