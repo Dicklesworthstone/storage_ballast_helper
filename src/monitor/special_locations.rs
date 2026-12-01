@@ -509,6 +509,10 @@ pub struct AlertThrottle {
 }
 
 impl AlertThrottle {
+    pub(crate) fn forget(&mut self, path: &Path) {
+        self.last.remove(path);
+    }
+
     /// Whether an alert of `severity` for `path` should be emitted now.
     /// `SpecialAlert::None` clears the location (the recovery is reported
     /// once) and never repeats.

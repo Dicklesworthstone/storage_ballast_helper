@@ -4285,7 +4285,7 @@ pub struct MonitoringDaemon {
     /// Host swap evidence from this tick's existing memory sample. It is a
     /// resource observation, never a synthetic filesystem free percentage.
     swap_pressure_observation: Option<PressureObservation>,
-    last_special_scan: HashMap<PathBuf, Instant>,
+    last_special_scan: HashMap<PathBuf, SpecialLocationScan>,
     /// Per-special-location alert episode: (highest level accepted by a
     /// notification channel, when its alert was last seen). Green means no
     /// channel has accepted an alert yet. See [`special_episode_step`] and
@@ -4663,6 +4663,13 @@ fn path_is_same_or_descendant(candidate: &Path, ancestor: &Path) -> bool {
         return false;
     };
     candidate == ancestor || candidate.starts_with(ancestor)
+}
+
+/// Keep the last valid binding through a failed observation. A path may be
+/// reused by another filesystem before the previous alert ever clears.
+struct SpecialLocationScan {
+    checked_at: Instant,
+    observation: Option<FsStatsSample>,
 }
 
 /// One tick of a special location's alert episode. `previous` is the level
@@ -6776,7 +6783,7 @@ impl MonitoringDaemon {
                     self.startup_pool_history.clear();
                 }
                 self.ballast_coordinator = snapshot.ballast_coordinator;
-                self.special_locations = snapshot.special_locations;
+                self.replace_special_locations(snapshot.special_locations);
                 self.invalidate_logging_ram_observations();
                 self.logging_placement = snapshot.logging_placement;
                 self.self_monitor
@@ -12554,6 +12561,24 @@ impl MonitoringDaemon {
 
     // ──────────────────── special locations ────────────────────
 
+    fn reset_special_episode(&mut self, path: &Path) {
+        self.last_special_notify.remove(path);
+        self.special_alerts.forget(path);
+        self.notification_manager.forget_special_pressure(path);
+    }
+
+    fn replace_special_locations(&mut self, locations: SpecialLocationRegistry) {
+        let retained: HashSet<_> = locations.all().iter().map(|loc| &loc.path).collect();
+        for old in std::mem::take(&mut self.special_locations).all() {
+            if !retained.contains(&old.path) {
+                self.last_special_scan.remove(&old.path);
+                self.reset_special_episode(&old.path);
+            }
+        }
+        self.special_rates.retain(&locations);
+        self.special_locations = locations;
+    }
+
     #[allow(clippy::too_many_lines)]
     fn check_special_locations(
         &mut self,
@@ -12565,7 +12590,6 @@ impl MonitoringDaemon {
 
         let now = Instant::now();
         let locations = self.special_locations.all().to_vec();
-        self.special_rates.retain(&self.special_locations);
 
         let rule = HorizonRule {
             alert_horizon: Duration::from_secs(
@@ -12578,7 +12602,10 @@ impl MonitoringDaemon {
             Duration::from_secs(self.config.special_locations.alert_interval_minutes.max(1) * 60);
 
         for location in &locations {
-            let last_scan = self.last_special_scan.get(&location.path).copied();
+            let last_scan = self
+                .last_special_scan
+                .get(&location.path)
+                .map(|scan| scan.checked_at);
             if !location.scan_due(last_scan, now) {
                 continue;
             }
@@ -12589,7 +12616,21 @@ impl MonitoringDaemon {
             };
             let stats = &sample.stats;
 
-            self.last_special_scan.insert(location.path.clone(), now);
+            let scan = self
+                .last_special_scan
+                .entry(location.path.clone())
+                .or_insert(SpecialLocationScan {
+                    checked_at: now,
+                    observation: None,
+                });
+            scan.checked_at = now;
+            if scan.observation.as_ref().is_some_and(|old| {
+                sample.collected_at < old.collected_at
+                    || (sample.collected_at == old.collected_at
+                        && !sample.same_mount_binding_as(old))
+            }) {
+                continue;
+            }
 
             // Q2: alert on time-to-harm and real shortage of room, not on a
             // percentage alone. Special-only mounts (typically /dev/shm)
@@ -12616,6 +12657,14 @@ impl MonitoringDaemon {
             ) else {
                 continue;
             };
+            let replaced = scan
+                .observation
+                .as_ref()
+                .is_some_and(|old| !sample.same_mount_binding_as(old));
+            scan.observation = Some(sample.clone());
+            if replaced {
+                self.reset_special_episode(&location.path);
+            }
             let assessment = rule.assess(location, stats, rate, ram_backed);
             let emit = self.special_alerts.should_emit(
                 &location.path,
@@ -12968,8 +13017,10 @@ impl MonitoringDaemon {
                         );
                         // Derived mount-table paths regain automatic special
                         // scope only from the replacement complete plan.
-                        self.special_locations =
-                            SpecialLocationRegistry::from_mounts(Vec::new(), &[]);
+                        self.replace_special_locations(SpecialLocationRegistry::from_mounts(
+                            Vec::new(),
+                            &[],
+                        ));
                     }
                     self.quarantine_sweeper.cancel();
                     self.compress_tier.update_config(&new_config);
@@ -33353,9 +33404,98 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn install_special_tmpfs_sample(
+        daemon: &mut MonitoringDaemon,
+        special: &Path,
+        device: &str,
+        total_gib: u64,
+        free_gib: u64,
+    ) {
+        use crate::platform::pal::{FsStats, MountPoint, PlatformPaths};
+
+        let platform: Arc<dyn Platform> = Arc::new(MockPlatform::new(
+            vec![MountPoint {
+                path: special.to_path_buf(),
+                device: device.into(),
+                fs_type: "tmpfs".into(),
+                is_ram_backed: true,
+            }],
+            HashMap::from([(
+                special.to_path_buf(),
+                FsStats {
+                    total_bytes: total_gib << 30,
+                    free_bytes: free_gib << 30,
+                    available_bytes: free_gib << 30,
+                    fs_type: "tmpfs".into(),
+                    mount_point: special.to_path_buf(),
+                    is_readonly: false,
+                },
+            )]),
+            MockPlatform::healthy().memory_info().unwrap(),
+            PlatformPaths::default(),
+        ));
+        daemon.fs_collector = FsStatsCollector::new(Arc::clone(&platform), Duration::ZERO);
+        daemon.platform = platform;
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn special_pressure_rearms_on_replacement_and_removal_but_not_resize_or_invalid_data() {
+        let mut fixture = RegretDaemonFixture::new();
+        let special = fixture.directory.path().join("replaceable-tmpfs");
+        let notifications = fixture.directory.path().join("replacements.jsonl");
+        std::fs::create_dir(&special).unwrap();
+        let daemon = &mut fixture.daemon;
+        daemon.config.notifications.enabled = true;
+        daemon.config.notifications.channels = vec!["file".into()];
+        daemon.config.notifications.file.path = notifications.clone();
+        daemon.config.notifications.min_notify_interval_secs = 3600;
+        daemon.config.notifications.urgent_notify_interval_secs = 3600;
+        daemon.notification_manager = NotificationManager::from_config(&daemon.config.notifications);
+        let locations = SpecialLocationRegistry::new(vec![SpecialLocation {
+            path: special.clone(),
+            kind: SpecialKind::DevShm,
+            buffer_pct: 20,
+            scan_interval: Duration::ZERO,
+            priority: 255,
+        }]);
+        daemon.replace_special_locations(locations.clone());
+        for (device, total, free, count) in [
+            ("a", 16, 1, 1),
+            ("b", 16, 17, 1), // Invalid counters do not establish a new owner.
+            ("a", 32, 1, 1), // Same filesystem, resized and still under pressure.
+            ("b", 32, 1, 2), // The new mount gets its own alert immediately.
+            ("b", 32, 1, 2),
+        ] {
+            install_special_tmpfs_sample(daemon, &special, device, total, free);
+            daemon.check_special_locations(None);
+            assert!(daemon.notification_manager.drain(Duration::from_secs(2)));
+            assert_eq!(
+                std::fs::read_to_string(&notifications).unwrap().lines().count(),
+                count,
+                "device={device} total={total} free={free}"
+            );
+        }
+
+        daemon.replace_special_locations(SpecialLocationRegistry::default());
+        assert!(!daemon.last_special_notify.contains_key(&special));
+        assert!(!daemon.last_special_scan.contains_key(&special));
+        daemon.replace_special_locations(locations);
+        daemon.check_special_locations(None);
+        assert!(daemon.notification_manager.drain(Duration::from_secs(2)));
+        let delivered = std::fs::read_to_string(&notifications).unwrap();
+        assert_eq!(delivered.lines().count(), 3);
+        for line in delivered.lines() {
+            let event: Value = serde_json::from_str(line).unwrap();
+            assert_eq!(event["from"], "Green");
+            assert_eq!(event["to"], "Red");
+            assert_eq!(event["mount"], special.to_string_lossy().as_ref());
+        }
+    }
+
+    #[cfg(unix)]
     #[test]
     fn special_only_mount_learns_horizon_without_expanding_scan_roots() {
-        use crate::platform::pal::{FsStats, MountPoint, PlatformPaths};
 
         let mut fixture = RegretDaemonFixture::new();
         let special = fixture.directory.path().join("special-only");
@@ -33386,29 +33526,7 @@ mod tests {
         // not seed fresh local observations or defeat the warm-up/recovery.
         daemon.mount_rates.insert(special.clone(), 1e12);
         let observe = |daemon: &mut MonitoringDaemon, free_gib: u64, device: &str| {
-            let platform: Arc<dyn Platform> = Arc::new(MockPlatform::new(
-                vec![MountPoint {
-                    path: special.clone(),
-                    device: device.into(),
-                    fs_type: "tmpfs".into(),
-                    is_ram_backed: true,
-                }],
-                HashMap::from([(
-                    special.clone(),
-                    FsStats {
-                        total_bytes: 16 << 30,
-                        free_bytes: free_gib << 30,
-                        available_bytes: free_gib << 30,
-                        fs_type: "tmpfs".into(),
-                        mount_point: special.clone(),
-                        is_readonly: false,
-                    },
-                )]),
-                MockPlatform::healthy().memory_info().unwrap(),
-                PlatformPaths::default(),
-            ));
-            daemon.fs_collector = FsStatsCollector::new(Arc::clone(&platform), Duration::ZERO);
-            daemon.platform = platform;
+            install_special_tmpfs_sample(daemon, &special, device, 16, free_gib);
         };
         let (scan_tx, scan_rx) = crossbeam_channel::bounded(8);
         for step in 0..=4 {

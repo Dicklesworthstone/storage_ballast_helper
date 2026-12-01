@@ -1373,6 +1373,17 @@ impl NotificationManager {
         self.forget_pending_on_device(category, scope, None);
     }
 
+    /// A new filesystem mounted at the same special path has its own
+    /// incident, including fresh eligibility for every configured channel.
+    pub(super) fn forget_special_pressure(&mut self, path: &Path) {
+        let key = (
+            SPECIAL_LOCATION_ALERT_SCOPE,
+            NotificationSubject::Named(path.to_string_lossy().into_owned()),
+        );
+        self.pending_notifications.remove(&key);
+        self.last_send_by_scope.remove(&key);
+    }
+
     pub(super) fn forget_pending_on_device(
         &mut self,
         category: &'static str,
