@@ -30,6 +30,8 @@ use crate::scanner::walker::{FsEntryKind, FsIdentity};
 mod checkpoint;
 mod replay;
 
+pub(crate) use replay::ReplayObjective;
+
 /// Older checkpoints could discard an alias's veto or encode a suspended
 /// category as safe. Rediscover once before trusting their replay hints.
 const CHECKPOINT_VERSION: u32 = 3;
@@ -502,7 +504,7 @@ impl ScannerCandidateIndex {
     /// with fresh vetoes before dispatch (`replay_indexed_record`).
     #[must_use]
     pub fn ranked_records(&self, now: SystemTime, limit: usize) -> Vec<CandidateIndexRecord> {
-        self.ranked_matching(now, limit, |_| true)
+        self.ranked_matching(now, limit, ReplayObjective::Bytes, |_| true)
     }
 
     /// [`Self::ranked_records`] restricted to records under one of `roots`.
@@ -515,7 +517,23 @@ impl ScannerCandidateIndex {
         now: SystemTime,
         limit: usize,
     ) -> Vec<CandidateIndexRecord> {
-        self.ranked_matching(now, limit, |record| {
+        self.ranked_matching(now, limit, ReplayObjective::Bytes, |record| {
+            roots.iter().any(|root| record.path.starts_with(root))
+        })
+    }
+
+    /// Inode-relief hints under the currently admitted roots. Unlike a byte
+    /// shortlist, this includes zero-byte directory identities: their removal
+    /// may release inodes without releasing allocated blocks. Every returned
+    /// hint still needs fresh scoring and resource-specific mutation authority.
+    #[must_use]
+    pub fn ranked_inode_records_within(
+        &self,
+        roots: &[PathBuf],
+        now: SystemTime,
+        limit: usize,
+    ) -> Vec<CandidateIndexRecord> {
+        self.ranked_matching(now, limit, ReplayObjective::Inodes, |record| {
             roots.iter().any(|root| record.path.starts_with(root))
         })
     }
@@ -535,6 +553,7 @@ impl ScannerCandidateIndex {
         &self,
         now: SystemTime,
         limit: usize,
+        objective: ReplayObjective,
         within_scope: impl Fn(&CandidateIndexRecord) -> bool,
     ) -> Vec<CandidateIndexRecord> {
         if limit == 0 {
@@ -551,7 +570,7 @@ impl ScannerCandidateIndex {
         let admitted = |i: usize, row: &CandidateIndexRecord| {
             denied.as_ref().is_none_or(|flags| !flags[i])
                 && within_scope(row)
-                && replay::eligible(row, self.event_generation, now_nanos)
+                && replay::eligible(row, self.event_generation, now_nanos, objective)
         };
         // A scoped pass may see only an alternate spelling. Keep one usable
         // spelling per object and renew alternate bindings before nomination.
@@ -578,7 +597,13 @@ impl ScannerCandidateIndex {
                 alternate.get(&record.identity).copied()
             }
         });
-        replay::ranked_records(eligible_scope, self.event_generation, now_nanos, limit)
+        replay::ranked_records(
+            eligible_scope,
+            self.event_generation,
+            now_nanos,
+            limit,
+            objective,
+        )
     }
 
     /// Forget a record whose path is gone or now names another object. A

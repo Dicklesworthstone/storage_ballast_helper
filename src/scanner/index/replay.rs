@@ -5,8 +5,15 @@ use std::cmp::Ordering;
 use std::collections::{BTreeSet, BinaryHeap};
 use std::path::Path;
 
-use super::{CandidateIndexRecord, CandidateSafetyState, ScannerCandidateIndex};
+use super::{CandidateIndexRecord, CandidateSafetyState, IndexedEntryKind, ScannerCandidateIndex};
 use crate::scanner::planner::{SafetyObservation, rejected_scopes};
+
+/// Resource a shortlist may help recover. This selects hints, never authority.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplayObjective {
+    Bytes,
+    Inodes,
+}
 
 impl ScannerCandidateIndex {
     /// Revoke replay hints overlapping changed paths or reconciliation scopes.
@@ -127,14 +134,22 @@ impl Ord for RankedRecord<'_> {
     }
 }
 
-pub(super) fn eligible(record: &CandidateIndexRecord, generation: u64, now_nanos: u128) -> bool {
+pub(super) fn eligible(
+    record: &CandidateIndexRecord,
+    generation: u64,
+    now_nanos: u128,
+    objective: ReplayObjective,
+) -> bool {
     record.event_generation == generation
         // A zero-byte hint cannot contribute to the planner's byte objective.
         // Exclude it BEFORE the bounded heap: rejecting it only in the planner
         // lets high-scored empty targets starve lower-scored useful candidates.
-        // Keep the stored record and all its safety/backoff evidence unchanged;
-        // a later walk can refresh its size without an artificial cooldown.
-        && record.size_estimate_bytes > 0
+        // Inode relief can use an observed directory's own inode even without
+        // allocated bytes. That separate objective still requires fresh
+        // classification, exact-device permission and current inode pressure.
+        && (record.size_estimate_bytes > 0
+            || (objective == ReplayObjective::Inodes
+                && record.identity.kind == IndexedEntryKind::Directory))
         && matches!(
             record.safety_state,
             CandidateSafetyState::Safe | CandidateSafetyState::Failed
@@ -152,6 +167,7 @@ pub(super) fn ranked_records<'a>(
     generation: u64,
     now_nanos: u128,
     limit: usize,
+    objective: ReplayObjective,
 ) -> Vec<CandidateIndexRecord> {
     if limit == 0 {
         return Vec::new();
@@ -159,7 +175,7 @@ pub(super) fn ranked_records<'a>(
     // Do not reserve `limit`: a caller may request usize::MAX from a tiny
     // index. References, not cloned paths/records, occupy the bounded heap.
     let mut best = BinaryHeap::new();
-    for record in records.filter(|record| eligible(record, generation, now_nanos)) {
+    for record in records.filter(|record| eligible(record, generation, now_nanos, objective)) {
         let candidate = RankedRecord(record);
         if best.len() < limit {
             best.push(candidate);
@@ -482,7 +498,7 @@ mod tests {
             records.push(bad);
         }
         records.push(record(3));
-        let ranked = ranked_records(records.iter(), 0, 0, 1);
+        let ranked = ranked_records(records.iter(), 0, 0, 1, ReplayObjective::Bytes);
         assert_eq!(ranked.len(), 1);
         assert_eq!(ranked[0].identity, record(3).identity);
     }
@@ -504,9 +520,15 @@ mod tests {
         reference.sort_by(compare);
         for limit in [0, 1, 7, 32, 512, usize::MAX] {
             let expected = &reference[..limit.min(reference.len())];
-            assert_eq!(ranked_records(records.iter(), 0, 0, limit), expected);
+            assert_eq!(
+                ranked_records(records.iter(), 0, 0, limit, ReplayObjective::Bytes),
+                expected
+            );
             records.reverse();
-            assert_eq!(ranked_records(records.iter(), 0, 0, limit), expected);
+            assert_eq!(
+                ranked_records(records.iter(), 0, 0, limit, ReplayObjective::Bytes),
+                expected
+            );
         }
     }
 
@@ -515,7 +537,7 @@ mod tests {
         let records = std::iter::from_fn(|| -> Option<&CandidateIndexRecord> {
             panic!("zero-capacity selection must not scan the index")
         });
-        assert!(ranked_records(records, 0, 0, 0).is_empty());
+        assert!(ranked_records(records, 0, 0, 0, ReplayObjective::Bytes).is_empty());
     }
 
     #[test]
@@ -525,7 +547,10 @@ mod tests {
         let mut second = record(1);
         second.path = PathBuf::from("/cache/b");
         let records = [second, first.clone()];
-        assert_eq!(ranked_records(records.iter(), 0, 0, 1), vec![first]);
+        assert_eq!(
+            ranked_records(records.iter(), 0, 0, 1, ReplayObjective::Bytes),
+            vec![first]
+        );
     }
 
     #[test]

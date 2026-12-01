@@ -120,8 +120,8 @@ use crate::scanner::events::{
     EventInvalidation, EventSourceConfig, EventSourceStats, ScannerEventSource,
 };
 use crate::scanner::index::{
-    CandidateIndexRecord, IndexedIdentity, ScannerCandidateIndex, ScannerIndexContext,
-    ScannerIndexLoadStatus,
+    CandidateIndexRecord, IndexedIdentity, ReplayObjective, ScannerCandidateIndex,
+    ScannerIndexContext, ScannerIndexLoadStatus,
 };
 use crate::scanner::patterns::{
     ArtifactCategory, ArtifactClassification, ArtifactPatternRegistry, OpaqueTreeDisposition,
@@ -1380,8 +1380,9 @@ impl ScanRequest {
         index: &ScannerCandidateIndex,
         now: SystemTime,
         limit: usize,
+        objective: ReplayObjective,
     ) -> Vec<CandidateIndexRecord> {
-        index.ranked_matching(now, limit, |record| {
+        index.ranked_matching(now, limit, objective, |record| {
             let device = record.identity.device_id;
             let may_match = |admitted| device == 0 || admitted == 0 || device == admitted;
             self.paths.iter().any(|root| record.path.starts_with(root))
@@ -13545,7 +13546,8 @@ impl MonitoringDaemon {
 
         // The control socket goes first: a client must not reach a daemon
         // that is draining, and the socket file must be gone when we exit.
-        // The burst windows are a week of evidence; keep them across restarts.
+        // The burst windows are a week of evidence. Queue their final cache
+        // refresh without delaying socket shutdown on a stalled filesystem.
         self.burst_stats.persist_in_background();
         if let Some(server) = self.control_server.take() {
             server.stop();
@@ -14000,6 +14002,47 @@ fn scanner_replay_limit(request: &ScanRequest, config: &SharedExecutorConfig) ->
         .min(config.max_batch_size.load(Ordering::Relaxed))
         .saturating_mul(EARLY_DISPATCH_MULTIPLIER)
         .min(SCAN_ENTRY_BUDGET)
+}
+
+/// Select a bounded replay shortlist for the resource this pass may relieve.
+/// A queued inode request must renew its permission before zero-byte directory
+/// hints enter that shortlist. Fresh scoring and executor checks still decide
+/// whether each observed object may actually be removed.
+fn scanner_replay_records(
+    index: &ScannerCandidateIndex,
+    request: &ScanRequest,
+    scanner: &ScannerConfig,
+    config: &SharedExecutorConfig,
+    platform: &dyn Platform,
+) -> Vec<CandidateIndexRecord> {
+    let limit = scanner_replay_limit(request, config);
+    if limit == 0 {
+        return Vec::new();
+    }
+    let now = SystemTime::now();
+    let Some(relief) = &request.inode_reclaim else {
+        return request.ranked_index_records(index, now, limit, ReplayObjective::Bytes);
+    };
+    if request.ram_reclaim.is_some()
+        || request.scan_now.is_some()
+        || request.predictive_reclaim.is_some()
+        || request.target_bytes.is_some()
+        || request.pressure_level < PressureLevel::Orange
+        || !request.catalog_roots.is_empty()
+        || config
+            .dispatch_certainty_for(request.pressure_level, false, true)
+            .is_err()
+        || relief
+            .authorize_policy(&config.inode_pressure.read())
+            .is_err()
+        || relief.authorize_mount(platform).is_err()
+        || request.paths.iter().any(|path| {
+            !relief.contains_path(path) || relief.authorize_scope(path, scanner).is_err()
+        })
+    {
+        return Vec::new();
+    }
+    request.ranked_index_records(index, now, limit, ReplayObjective::Inodes)
 }
 
 /// Finish a pass without draining alternatives after its dispatch target was
@@ -15591,10 +15634,12 @@ fn scanner_thread_main(
             // classification and age) before it may be dispatched. Anything
             // the fresh evidence rejects is backed off in the index.
             let replay_now = SystemTime::now();
-            let records = request.ranked_index_records(
+            let records = scanner_replay_records(
                 index,
-                replay_now,
-                scanner_replay_limit(&request, executor_config),
+                &request,
+                &current_scanner_config,
+                executor_config,
+                platform.as_ref(),
             );
             let index_generation = index.event_generation();
             let mut indexed_candidates: Vec<CandidacyScore> = Vec::with_capacity(records.len());
@@ -48385,7 +48430,7 @@ mod tests {
         let now = SystemTime::now();
         assert!(
             request
-                .ranked_index_records(&index, now, 2)
+                .ranked_index_records(&index, now, 2, ReplayObjective::Bytes)
                 .iter()
                 .all(|record| record.identity.device_id == foreign)
         );
@@ -48417,10 +48462,14 @@ mod tests {
             ..request
         };
         for scoped in [ram, inode, manual] {
-            let ranked = scoped.ranked_index_records(&index, now, 2);
+            let ranked = scoped.ranked_index_records(&index, now, 2, ReplayObjective::Bytes);
             let paths: Vec<_> = ranked.iter().map(|record| &record.path).collect();
             assert_eq!(paths, [&eligible, &unknown]);
-            assert!(scoped.ranked_index_records(&index, now, 0).is_empty());
+            assert!(
+                scoped
+                    .ranked_index_records(&index, now, 0, ReplayObjective::Bytes)
+                    .is_empty()
+            );
         }
     }
 
@@ -48462,10 +48511,12 @@ mod tests {
                 structural_signals: StructuralSignals::default(),
             });
         }
-        let records = index.ranked_records_within(
-            &request.paths,
-            SystemTime::now(),
-            scanner_replay_limit(&request, &config),
+        let records = scanner_replay_records(
+            &index,
+            &request,
+            &scanner,
+            &config,
+            &MockPlatform::healthy(),
         );
         assert_eq!(records.len(), 4);
         // Supply the fresh scores that successful revalidation would return;
@@ -48497,6 +48548,233 @@ mod tests {
         config.max_batch_size.store(usize::MAX, Ordering::Relaxed);
         request.max_delete_batch = usize::MAX;
         assert_eq!(scanner_replay_limit(&request, &config), SCAN_ENTRY_BUDGET);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn inode_replay_renews_pressure_and_rescores_zero_byte_hints_before_dispatch() {
+        use crate::platform::pal::{InodeStats, PlatformPaths};
+        use crate::scanner::index::{CandidateSafetyState, IndexedPruneDecision};
+        use crate::scanner::walker::identity_for_path;
+
+        let mut fixture = RegretDaemonFixture::new();
+        let (mount, _) = install_inode_pressure_probe(&mut fixture, InodeStats::new(10_000, 0, 0));
+        let target = mount.join("project/target");
+        for child in ["debug/deps", "debug/incremental", "debug/.fingerprint"] {
+            std::fs::create_dir_all(target.join(child)).unwrap();
+        }
+        std::fs::write(
+            target.parent().unwrap().join("Cargo.toml"),
+            "[package]\nname = \"inode-replay\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        write_cargo_cachedir_tag(&target);
+        let daemon = &mut fixture.daemon;
+        daemon.config.scanner.min_file_age_minutes = 0;
+        daemon.config.scanner.active_reference_min_size_bytes = 0;
+        daemon.config.scoring.min_score = 0.0;
+        let response = daemon.check_pressure().unwrap();
+        assert_eq!(response.level, PressureLevel::Critical);
+        assert!(
+            (response.free_pct - 70.0).abs() < f64::EPSILON,
+            "this is inode pressure, not byte pressure"
+        );
+        daemon.update_behavior_mode(
+            MemoryPressureLevel::Normal,
+            response.level,
+            "startup",
+            Duration::ZERO,
+        );
+        let tick = daemon
+            .mount_responses
+            .iter()
+            .find(|tick| tick.response.causing_mount == mount)
+            .unwrap()
+            .clone();
+        let request = daemon
+            .prepare_scan_request(
+                &tick.response,
+                std::slice::from_ref(&mount),
+                None,
+                tick.inode_reclaim,
+            )
+            .unwrap();
+        assert!(request.inode_reclaim.is_some());
+        assert_eq!(request.target_bytes, None);
+        let request = ScanRequest {
+            max_delete_batch: 1,
+            ..request
+        };
+        let config = &daemon.shared_executor_config;
+        let scanner = &daemon.config.scanner;
+        let mut index = ScannerCandidateIndex::new(ScannerIndexContext::from_roots_and_config(
+            &scanner.root_paths,
+            scanner,
+        ));
+        let identity = identity_for_path(&target, false).unwrap();
+        // A previous pass observed no reclaimable blocks. It still knows a
+        // directory which can help the independent inode objective. Fresh
+        // replay is free to revise its byte estimate from the actual tree.
+        let record = CandidateIndexRecord {
+            path: target.clone(),
+            identity: identity.into(),
+            parent_identity: None,
+            parent_mtime_nanos: None,
+            candidate_mtime_nanos: 0,
+            candidate_ctime_nanos: None,
+            size_estimate_bytes: 0,
+            prune_decision: IndexedPruneDecision::CandidateOpaque,
+            score: Some(0.99),
+            safety_state: CandidateSafetyState::Safe,
+            fail_count: 0,
+            cooldown_until_nanos: None,
+            event_generation: 0,
+            structural_signals: StructuralSignals::default(),
+        };
+        index.upsert(record.clone());
+        // Nested foreign mounts can have higher-scored cached hints. They
+        // must not consume the finite replay window ahead of this mount's
+        // zero-byte directory, even before the fresh path checks run.
+        for inode in 1..=8 {
+            let mut foreign = record.clone();
+            foreign.path = mount.join(format!("nested/foreign-{inode}"));
+            foreign.identity.device_id = identity.device_id.wrapping_add(1).max(1);
+            foreign.identity.inode = inode;
+            foreign.size_estimate_bytes = 8192;
+            foreign.score = Some(1.0);
+            index.upsert(foreign);
+        }
+        let shortlist =
+            |request: &ScanRequest, scanner: &ScannerConfig, platform: &dyn Platform| {
+                scanner_replay_records(&index, request, scanner, config, platform)
+            };
+        assert_eq!(
+            shortlist(&request, scanner, daemon.platform.as_ref()),
+            vec![record.clone()]
+        );
+
+        let mut ordinary = request.clone();
+        ordinary.inode_reclaim = None;
+        assert!(
+            shortlist(&ordinary, scanner, daemon.platform.as_ref())
+                .iter()
+                .all(|hint| hint.identity != record.identity && hint.size_estimate_bytes > 0)
+        );
+        let mut mixed = request.clone();
+        mixed.target_bytes = Some(4096);
+        assert!(shortlist(&mixed, scanner, daemon.platform.as_ref()).is_empty());
+        config.inode_pressure.write().enabled = false;
+        assert!(shortlist(&request, scanner, daemon.platform.as_ref()).is_empty());
+        config.inode_pressure.write().enabled = true;
+        config.inode_cleanup_enabled.store(false, Ordering::Release);
+        assert!(shortlist(&request, scanner, daemon.platform.as_ref()).is_empty());
+        config.inode_cleanup_enabled.store(true, Ordering::Release);
+        let mut excluded = scanner.clone();
+        excluded.excluded_paths.push(mount.clone());
+        assert!(shortlist(&request, &excluded, daemon.platform.as_ref()).is_empty());
+
+        let mounts = daemon.platform.mount_points().unwrap();
+        let stats = mounts
+            .iter()
+            .map(|mount| {
+                (
+                    mount.path.clone(),
+                    daemon.platform.fs_stats(&mount.path).unwrap(),
+                )
+            })
+            .collect();
+        let recovered = MockPlatform::new(
+            mounts,
+            stats,
+            daemon.platform.memory_info().unwrap(),
+            PlatformPaths::default(),
+        )
+        .with_inode_stats(HashMap::from([(
+            mount.clone(),
+            InodeStats::new(10_000, 9_000, 9_000).unwrap(),
+        )]));
+        assert!(shortlist(&request, scanner, &recovered).is_empty());
+        assert_eq!(
+            shortlist(&request, scanner, daemon.platform.as_ref()).len(),
+            1
+        );
+
+        let registry = ArtifactPatternRegistry::default();
+        let engine = ScoringEngine::from_config(&daemon.config.scoring, 0);
+        let replay = |open_files: &HashSet<PathBuf>, references: Option<ActiveReferenceSummary>| {
+            replay_indexed_record(
+                &record,
+                index.event_generation(),
+                &registry,
+                &engine,
+                scanner,
+                &request,
+                &mut ProtectionRegistry::marker_only(),
+                &[],
+                open_files,
+                None,
+                &mut |observed| {
+                    assert_eq!(observed, identity);
+                    references.clone()
+                },
+                &daemon.logger_handle,
+            )
+        };
+        let score = replay(&HashSet::new(), Some(ActiveReferenceSummary::default()))
+            .expect("inode hint must receive a fresh scoring verdict");
+        assert_eq!(score.identity, Some(identity));
+        assert_eq!(score.decision.certainty, ArtifactCertainty::Definite);
+        assert!(request.permits_reclaim_candidate(&score));
+        let (send, receive) = bounded(1);
+        assert!(dispatch_with_behavior_gate(
+            &mut vec![score],
+            &request,
+            &send,
+            &mut PassDispatch::default(),
+            config,
+        ));
+        let batch = receive
+            .try_recv()
+            .expect("fresh inode replay reaches the executor queue");
+        assert_eq!(batch.candidates[0].path, target);
+        assert!(batch.inode_reclaim.is_some());
+        assert_eq!(batch.target_bytes, None);
+        assert_eq!(
+            batch.plan_request(config, 10).objective,
+            PlanObjective::ArtifactRemovals
+        );
+
+        assert!(matches!(
+            replay(
+                &HashSet::from([target.clone()]),
+                Some(ActiveReferenceSummary::default())
+            ),
+            Err(ReplayDrop::Vetoed(_))
+        ));
+        let mut busy = ActiveReferenceSummary::default();
+        busy.add_working_directory(42, Some("cargo".to_string()));
+        assert!(matches!(
+            replay(&HashSet::new(), Some(busy)),
+            Err(ReplayDrop::Vetoed(_))
+        ));
+        assert_eq!(
+            replay(&HashSet::new(), None).unwrap_err(),
+            ReplayDrop::NeedsWalk
+        );
+        let git_marker = target.join("debug/.git");
+        std::fs::write(&git_marker, "gitdir: /protected-checkout").unwrap();
+        assert!(matches!(
+            replay(&HashSet::new(), Some(ActiveReferenceSummary::default())),
+            Err(ReplayDrop::Vetoed(_))
+        ));
+        std::fs::rename(git_marker, mount.join("retired-git-marker")).unwrap();
+        std::fs::rename(&target, mount.join("retired-target")).unwrap();
+        std::fs::create_dir(&target).unwrap();
+        assert_eq!(
+            replay(&HashSet::new(), Some(ActiveReferenceSummary::default())).unwrap_err(),
+            ReplayDrop::IdentityChanged
+        );
     }
 
     #[test]
