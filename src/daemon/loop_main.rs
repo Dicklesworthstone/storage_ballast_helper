@@ -6521,7 +6521,7 @@ impl MonitoringDaemon {
         let process_io_history = ProcessIoSampler::new(
             ProcessIoHistory::snapshot_path_for_state_file(&config.paths.state_file),
         );
-        let burst_stats = BurstStats::load_or_new(BurstStats::snapshot_path_for_state_file(
+        let burst_stats = BurstStats::load_in_background(BurstStats::snapshot_path_for_state_file(
             &config.paths.state_file,
         ));
 
@@ -13546,7 +13546,7 @@ impl MonitoringDaemon {
         // The control socket goes first: a client must not reach a daemon
         // that is draining, and the socket file must be gone when we exit.
         // The burst windows are a week of evidence; keep them across restarts.
-        self.burst_stats.persist();
+        self.burst_stats.persist_in_background();
         if let Some(server) = self.control_server.take() {
             server.stop();
         }

@@ -19,12 +19,13 @@
 
 #![allow(missing_docs)]
 
-use std::collections::{BTreeMap, VecDeque};
-use std::fs;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+
+mod snapshot;
 
 /// File beside `state.json` that carries the digests across restarts.
 pub const SNAPSHOT_FILE_NAME: &str = "burst_stats.bin";
@@ -68,7 +69,9 @@ pub struct Centroid {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TDigest {
     compression: usize,
+    #[serde(deserialize_with = "snapshot::deserialize_centroids")]
     centroids: Vec<Centroid>,
+    #[serde(deserialize_with = "snapshot::deserialize_buffer")]
     buffer: Vec<f64>,
     count: f64,
     min: f64,
@@ -126,7 +129,7 @@ impl TDigest {
 
     /// Merge the buffer into the centroids under the size bound.
     pub fn compress(&mut self) {
-        if self.buffer.is_empty() {
+        if self.buffer.is_empty() && self.centroids.is_empty() {
             return;
         }
         let mut all: Vec<Centroid> = std::mem::take(&mut self.centroids);
@@ -162,6 +165,17 @@ impl TDigest {
         }
         merged.push(current);
         self.centroids = merged;
+    }
+
+    /// Merge an older, already validated digest without expanding weighted
+    /// centroids back into their individual samples.
+    fn merge_older(&mut self, older: Self) {
+        self.count += older.count;
+        self.min = self.min.min(older.min);
+        self.max = self.max.max(older.max);
+        self.centroids.extend(older.centroids);
+        self.buffer.extend(older.buffer);
+        self.compress();
     }
 
     /// The `q` quantile by interpolation between centroid centers, clamped to
@@ -463,6 +477,7 @@ impl ReserveEstimate {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MountBurstTracker {
     digest: TDigest,
+    #[serde(deserialize_with = "snapshot::deserialize_raw")]
     raw: VecDeque<f64>,
     windows: u64,
     #[serde(skip)]
@@ -549,6 +564,26 @@ impl MountBurstTracker {
         self.windows
     }
 
+    /// A slow startup read may finish after live windows have closed. Keep
+    /// their samples and active window, and retain only the bounded raw tail.
+    fn merge_older(&mut self, mut older: Self) {
+        if older.windows == 0 {
+            return;
+        }
+        if self.windows == 0 {
+            older.window = self.window;
+            *self = older;
+            return;
+        }
+        self.digest.merge_older(older.digest);
+        older.raw.append(&mut self.raw);
+        while older.raw.len() > RAW_WINDOWS_KEPT {
+            older.raw.pop_front();
+        }
+        self.raw = older.raw;
+        self.windows = self.windows.saturating_add(older.windows);
+    }
+
     /// The reserve this mount needs for ballast files of `file_size_bytes`.
     #[must_use]
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -591,6 +626,7 @@ impl MountBurstTracker {
 struct BurstSnapshot {
     version: u32,
     reaction: ReactionWindow,
+    #[serde(deserialize_with = "snapshot::deserialize_mounts")]
     mounts: Vec<(PathBuf, MountBurstTracker)>,
 }
 
@@ -603,6 +639,10 @@ pub struct BurstStats {
     mounts: BTreeMap<PathBuf, MountBurstTracker>,
     last_persist: Option<Instant>,
     dirty: bool,
+    background: Option<snapshot::Background>,
+    /// A reused mount must never inherit the old cache after its tracker was
+    /// explicitly replaced while the startup read was still outstanding.
+    load_invalidated: BTreeSet<PathBuf>,
 }
 
 impl BurstStats {
@@ -614,6 +654,8 @@ impl BurstStats {
             mounts: BTreeMap::new(),
             last_persist: None,
             dirty: false,
+            background: None,
+            load_invalidated: BTreeSet::new(),
         }
     }
 
@@ -630,17 +672,52 @@ impl BurstStats {
     #[must_use]
     pub fn load_or_new(snapshot_path: PathBuf) -> Self {
         let mut stats = Self::new(snapshot_path);
-        if let Ok(raw) = fs::read(&stats.snapshot_path)
-            && let Ok((snapshot, _)) = bincode::serde::decode_from_slice::<BurstSnapshot, _>(
-                &raw,
-                bincode::config::standard(),
-            )
-            && snapshot.version == SNAPSHOT_VERSION
-        {
+        if let Some(snapshot) = snapshot::read(&stats.snapshot_path) {
             stats.reaction = snapshot.reaction;
             stats.mounts = snapshot.mounts.into_iter().collect();
         }
         stats
+    }
+
+    /// Start with live statistics immediately. One retained worker loads and
+    /// refreshes the optional cache without native I/O on the monitoring
+    /// thread, even if the state filesystem stops responding.
+    #[must_use]
+    pub fn load_in_background(snapshot_path: PathBuf) -> Self {
+        let mut stats = Self::new(snapshot_path.clone());
+        stats.background = Some(snapshot::Background::new(snapshot_path, true));
+        stats
+    }
+
+    fn poll_background(&mut self) {
+        let Some(background) = self.background.as_mut() else {
+            return;
+        };
+        let update = background.poll();
+        self.dirty |= update.write_failed;
+        let snapshot::LoadResult::Complete(loaded) = update.loaded else {
+            return;
+        };
+        if let Some(loaded) = loaded {
+            // A measured live cycle takes precedence over the older EWMA.
+            if self.reaction.observations() == 0 {
+                self.reaction = loaded.reaction;
+            }
+            for (mount, older) in loaded.mounts {
+                if self.load_invalidated.contains(&mount) {
+                    continue;
+                }
+                match self.mounts.entry(mount) {
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        entry.insert(older);
+                    }
+                    std::collections::btree_map::Entry::Occupied(mut entry) => {
+                        entry.get_mut().merge_older(older);
+                    }
+                }
+            }
+        }
+        self.load_invalidated.clear();
     }
 
     #[must_use]
@@ -656,6 +733,7 @@ impl BurstStats {
     /// Feed one mount's reading; persists every five minutes while windows
     /// keep closing.
     pub fn observe(&mut self, mount: &Path, now: Instant, used_bytes: u64) {
+        self.poll_background();
         let window_secs = self.reaction.secs();
         let tracker = self.mounts.entry(mount.to_path_buf()).or_default();
         let windows_before = tracker.windows;
@@ -666,9 +744,9 @@ impl BurstStats {
         if self.dirty
             && self
                 .last_persist
-                .is_none_or(|last| now.duration_since(last) >= PERSIST_INTERVAL)
+                .is_none_or(|last| now.saturating_duration_since(last) >= PERSIST_INTERVAL)
+            && self.persist_current()
         {
-            self.persist();
             self.last_persist = Some(now);
         }
     }
@@ -680,6 +758,13 @@ impl BurstStats {
 
     pub fn mount_mut(&mut self, mount: &Path) -> &mut MountBurstTracker {
         self.dirty = true;
+        if self
+            .background
+            .as_ref()
+            .is_some_and(snapshot::Background::loading)
+        {
+            self.load_invalidated.insert(mount.to_path_buf());
+        }
         self.mounts.entry(mount.to_path_buf()).or_default()
     }
 
@@ -698,10 +783,8 @@ impl BurstStats {
             .map(|(mount, tracker)| (mount.as_path(), tracker))
     }
 
-    /// Write the snapshot atomically; failures are silent because the file
-    /// is a cache of what the next windows will rebuild.
-    pub fn persist(&mut self) {
-        let snapshot = BurstSnapshot {
+    fn snapshot(&self) -> BurstSnapshot {
+        BurstSnapshot {
             version: SNAPSHOT_VERSION,
             reaction: self.reaction,
             mounts: self
@@ -709,21 +792,53 @@ impl BurstStats {
                 .iter()
                 .map(|(mount, tracker)| (mount.clone(), tracker.clone()))
                 .collect(),
+        }
+    }
+
+    fn persist_current(&mut self) -> bool {
+        // A stalled startup read cannot accept a refresh yet. Avoid cloning
+        // all retained history on every pressure tick while it is blocked.
+        if self
+            .background
+            .as_ref()
+            .is_some_and(snapshot::Background::loading)
+        {
+            return false;
+        }
+        let snapshot = self.snapshot();
+        let accepted = if let Some(background) = self.background.as_mut() {
+            background.queue(snapshot)
+        } else {
+            snapshot::write(&self.snapshot_path, &snapshot)
         };
-        let Ok(encoded) = bincode::serde::encode_to_vec(&snapshot, bincode::config::standard())
-        else {
-            return;
-        };
-        let temp = self.snapshot_path.with_extension("bin.tmp");
-        if fs::write(&temp, encoded).is_ok() && fs::rename(&temp, &self.snapshot_path).is_ok() {
+        if accepted {
             self.dirty = false;
         }
+        accepted
+    }
+
+    /// Write atomically, or coalesce the newest snapshot when this instance
+    /// uses background persistence. Failures retain the live statistics.
+    pub fn persist(&mut self) {
+        self.poll_background();
+        self.persist_current();
+    }
+
+    /// Queue a best-effort final snapshot without waiting for native I/O.
+    /// A stalled startup read leaves the older cache intact; an outstanding
+    /// write keeps its one worker and at most one newer queued snapshot.
+    pub fn persist_in_background(&mut self) {
+        if self.background.is_none() {
+            self.background = Some(snapshot::Background::new(self.snapshot_path.clone(), false));
+        }
+        self.persist();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     fn digest_of(values: &[f64]) -> TDigest {
         let mut digest = TDigest::default();
