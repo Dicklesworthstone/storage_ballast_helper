@@ -78,6 +78,10 @@ impl BallastInventoryObservation {
         })
     }
 
+    pub(crate) const fn device_id(self) -> u64 {
+        self.identity.device_id
+    }
+
     pub(crate) fn same_pool(self, other: Self) -> bool {
         self.identity == other.identity
     }

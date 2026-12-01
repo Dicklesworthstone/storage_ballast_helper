@@ -1336,6 +1336,59 @@ impl BallastPoolCoordinator {
         Ok(Self::observe_plan(plan))
     }
 
+    /// Release only reserve on an exact configured mount (including a known
+    /// alias) while its daemon is offline. Bind the requested directory before
+    /// discovery and renew that binding and process permission around each unlink.
+    pub fn release_offline_mount(
+        config: &crate::core::config::Config,
+        watched_paths: &[PathBuf],
+        mount: &Path,
+        count: usize,
+        platform: &Arc<dyn Platform>,
+        still_offline: &dyn Fn() -> bool,
+    ) -> Result<ReleaseReport> {
+        use super::release::BallastInventoryObservation;
+        use crate::core::errors::SbhError;
+
+        let refuse = |reason: &str| SbhError::SafetyVeto {
+            path: mount.to_owned(),
+            reason: reason.to_owned(),
+        };
+        if count == 0 || !still_offline() {
+            return Err(refuse(
+                "offline ballast release needs a positive count and a stopped daemon",
+            ));
+        }
+        if !config.ballast.is_volume_enabled(&mount.to_string_lossy()) {
+            return Err(refuse("ballast is disabled on the requested mount"));
+        }
+        let binding = BallastInventoryObservation::capture(mount, 0)
+            .ok_or_else(|| refuse("cannot verify the requested mount directory"))?;
+        let plan = Self::plan_pools(
+            &config.ballast,
+            watched_paths,
+            platform.as_ref(),
+            Some(&config.paths.ballast_dir),
+            Some(mount),
+        )?;
+        let mut coordinator = Self::from_plan(plan, platform);
+        let Some(mut task) = coordinator.prepare_release(mount) else {
+            let key = coordinator.pool_key(mount);
+            return Err(refuse(
+                coordinator
+                    .skipped_pools
+                    .get(key)
+                    .map_or("no ballast pool serves this mount", |pool| pool.reason.as_str()),
+            ));
+        };
+        let allowed = || {
+            BallastInventoryObservation::capture(mount, 0)
+                .is_some_and(|current| binding.same_pool(current))
+                && still_offline()
+        };
+        Ok(task.run_scoped(binding.device_id(), ReleaseCount::Operator(count), &allowed))
+    }
+
     /// Observe the checked mount's local reserve without enumerating other
     /// pools' files. Select the physical pool using all the daemon's watched
     /// paths so an unwatched bind alias resolves to the same serving mount.
@@ -3647,6 +3700,66 @@ mod tests {
 
         let pool_b = coordinator.pool_for_mount(dir_b.path()).unwrap();
         assert_eq!(pool_b.available_count(), 3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stopped_daemon_releases_only_the_named_pool_and_honors_takeover() {
+        use crate::core::config::Config;
+
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let watched = vec![first.path().to_owned(), second.path().to_owned()];
+        let platform: Arc<dyn Platform> =
+            Arc::new(mock_platform_two_volumes(first.path(), second.path()));
+        let mut config = Config::default();
+        config.paths.ballast_dir = first.path().join("custom-reserve");
+        config.ballast = tiny_ballast_config();
+        let mut initial = BallastPoolCoordinator::discover_inner(
+            &config.ballast,
+            &watched,
+            platform.as_ref(),
+            &platform,
+            Some(&config.paths.ballast_dir),
+        )
+        .unwrap();
+        initial.set_provision_floor(0.0);
+        assert_eq!(
+            initial.provision_all(platform.as_ref()).unwrap().total_files_created(),
+            6
+        );
+        drop(initial);
+
+        config.ballast.auto_provision = false;
+        let second_pool = second.path().join(BALLAST_SUBDIR);
+        let count_slots = |pool: &Path| {
+            fs::read_dir(pool)
+                .unwrap()
+                .flatten()
+                .filter(|entry| entry.file_name().to_string_lossy().ends_with(".dat"))
+                .count()
+        };
+        let release = |mount: &Path, count, offline: &dyn Fn() -> bool| {
+            BallastPoolCoordinator::release_offline_mount(
+                &config, &watched, mount, count, &platform, offline,
+            )
+        };
+        assert!(release(second.path(), 3, &|| false).is_err());
+        // An interior path is on a pooled filesystem but is not a named mount.
+        assert!(release(&second_pool, 1, &|| true).is_err());
+        assert_eq!(count_slots(&second_pool), 3);
+
+        let partial = release(second.path(), 3, &|| count_slots(&second_pool) == 3).unwrap();
+        assert_eq!(partial.files_released, 1);
+        assert_eq!(partial.bytes_freed, config.ballast.file_size_bytes);
+        assert_eq!(count_slots(&second_pool), 2);
+        assert_eq!(count_slots(&config.paths.ballast_dir), 3);
+
+        let remaining = release(second.path(), 2, &|| true).unwrap();
+        assert_eq!(remaining.files_released, 2);
+        assert!(remaining.errors.is_empty());
+        assert_eq!(count_slots(&second_pool), 0);
+        assert_eq!(count_slots(&config.paths.ballast_dir), 3);
     }
 
     #[test]

@@ -756,7 +756,7 @@ struct ReleaseBallastArgs {
 
 #[derive(Debug, Clone, Args, Serialize)]
 struct BallastMountArgs {
-    /// Ask the running daemon to act on this exact mount from ballast status.
+    /// Select this exact mount from ballast status. Release also works with the daemon stopped.
     #[arg(long, value_name = "MOUNT", value_parser = parse_ballast_mount)]
     mount: Option<String>,
 }
@@ -3563,10 +3563,24 @@ fn control_request(
     ),
     CliError,
 > {
-    use storage_ballast_helper::daemon::control::{read_endpoint, request};
-
     let config =
         Config::load(cli.config.as_deref()).map_err(|e| CliError::Runtime(e.to_string()))?;
+    control_request_for_config(&config, cmd, args)
+}
+
+fn control_request_for_config(
+    config: &Config,
+    cmd: &str,
+    args: &Value,
+) -> Result<
+    (
+        PathBuf,
+        storage_ballast_helper::daemon::control::ControlResponse,
+    ),
+    CliError,
+> {
+    use storage_ballast_helper::daemon::control::{read_endpoint, request};
+
     let Some(endpoint) = read_endpoint(&config.paths.state_file) else {
         return Err(CliError::User(format!(
             "no running daemon: the lock beside {} is free or carries no control token (is the daemon running with [core] control_socket_enabled = true, and readable by this user?)",
@@ -9065,19 +9079,77 @@ impl<'a> ScopedBallast<'a> {
         Ok(())
     }
 
+    fn exchange(
+        &self,
+        cli: &Cli,
+    ) -> Result<
+        (
+            Option<PathBuf>,
+            storage_ballast_helper::daemon::control::ControlResponse,
+        ),
+        CliError,
+    > {
+        use storage_ballast_helper::ballast::coordinator::{
+            BallastPoolCoordinator, ballast_discovery_paths,
+        };
+        use storage_ballast_helper::daemon::control::ControlResponse;
+        use storage_ballast_helper::daemon::self_monitor::{DaemonLockProbe, probe_daemon_lock};
+        use storage_ballast_helper::monitor::special_locations::SpecialLocationRegistry;
+
+        let args = self.request()?;
+        let config =
+            Config::load(cli.config.as_deref()).map_err(|e| CliError::Runtime(e.to_string()))?;
+        let offline = || {
+            matches!(
+                probe_daemon_lock(&config.paths.state_file),
+                DaemonLockProbe::Free | DaemonLockProbe::Absent
+            )
+        };
+        if let Some(count) = self.release
+            && offline()
+        {
+            let platform = detect_platform().map_err(|err| CliError::Runtime(err.to_string()))?;
+            let special = SpecialLocationRegistry::discover(platform.as_ref(), &[])
+                .map_err(|err| CliError::Runtime(err.to_string()))?;
+            let watched = ballast_discovery_paths(&config, &special);
+            let report = BallastPoolCoordinator::release_offline_mount(
+                &config,
+                &watched,
+                Path::new(self.mount),
+                count,
+                &platform,
+                &offline,
+            )
+            .map_err(|err| CliError::Runtime(err.to_string()))?;
+            let receipt = ControlResponse::success(json!({
+                "offline": true,
+                "pools": [{
+                    "mount": self.mount,
+                    "released": report.files_released,
+                    "bytes_freed": report.bytes_freed,
+                    "warnings": report.warnings,
+                    "errors": report.errors,
+                }]
+            }));
+            return Ok((None, receipt));
+        }
+
+        // The daemon may have acted even when a reply is lost. Once this
+        // route is selected, never replay the request through the direct path.
+        control_request_for_config(&config, "ballast", &args)
+            .map(|(socket, response)| (Some(socket), response))
+    }
+
     fn run(&self, cli: &Cli) -> Result<(), CliError> {
         let command = if self.release.is_some() {
             "ballast release"
         } else {
             "ballast replenish"
         };
-        let exchange = self
-            .request()
-            .and_then(|args| control_request(cli, "ballast", &args));
-        let (socket, response, outcome) = match exchange {
+        let (socket, response, outcome) = match self.exchange(cli) {
             Ok((socket, response)) => {
                 let outcome = self.check_receipt(&response);
-                (Some(socket), Some(response), outcome)
+                (socket, Some(response), outcome)
             }
             Err(error) => (None, None, Err(error)),
         };
