@@ -1409,6 +1409,8 @@ quarantine setting still applies. Use `--no-quarantine` only when permanent
 removal is intended. Omitting `--require-target` keeps a best-effort cleanup's
 usual exit status and still reports the measurements.
 
+Use `sbh clean /data/tmp --target-free-inodes 10 --no-quarantine --dry-run --json` to preview inode recovery on a filesystem with finite inode accounting. A live inode-targeted cleanup verifies the available inode count on each selected filesystem. Combine `--target-free-inodes` with `--target-free` when both resources are scarce. The planner admits eligible artifacts within the configured risk and item budgets and checks the live counters before each action. In quarantine mode, an inode-targeted run reports the shortage and leaves the files in place. A same-filesystem move retains their inodes and can consume more for quarantine metadata. Use `--no-quarantine` on a live run to authorize permanent removal.
+
 #### macOS Xcode DerivedData
 
 On macOS, `sbh` recognizes immediate children of `~/Library/Developer/Xcode/DerivedData/` as `xcode-derived-data` cleanup candidates. The DerivedData root itself is not deleted as one broad target; per-project subdirectories are ranked independently and still pass through age, active-file, parent, and sacred-overlap checks.

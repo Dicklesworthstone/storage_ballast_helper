@@ -630,6 +630,7 @@ struct ScanArgs {
 
 #[derive(Debug, Clone, Args, Serialize)]
 #[command(
+    group(clap::ArgGroup::new("clean_goal").args(["target_free", "target_free_inodes"]).multiple(true)),
     after_long_help = "Platform notes:\n  On macOS, --thin-local-snapshots asks Time Machine/APFS to reclaim local snapshot space.\n  It does not delete user paths and may require sudo/root."
 )]
 #[allow(clippy::struct_excessive_bools)]
@@ -646,8 +647,12 @@ struct CleanArgs {
     /// Target free percentage to recover.
     #[arg(long, value_name = "PERCENT", value_parser = parse_free_percentage)]
     target_free: Option<f64>,
-    /// Verify the free-space goal after cleanup and exit nonzero if it is unmet or unobservable.
-    #[arg(long, requires = "target_free", conflicts_with_all = ["dry_run", "thin_local_snapshots"])]
+    /// Target available filesystem inodes, alone or together with --target-free.
+    /// Live cleanup requires finite inode accounting and verifies the result.
+    #[arg(long, value_name = "PERCENT", value_parser = parse_free_percentage, conflicts_with = "thin_local_snapshots")]
+    target_free_inodes: Option<f64>,
+    /// Verify recovery after cleanup and exit nonzero if a goal is unmet or unobservable.
+    #[arg(long, requires = "clean_goal", conflicts_with_all = ["dry_run", "thin_local_snapshots"])]
     require_target: bool,
     /// Minimum score to include in deletion candidates.
     #[arg(long, default_value_t = 0.7, value_name = "SCORE")]
@@ -674,6 +679,7 @@ impl Default for CleanArgs {
             thin_local_snapshots: false,
             local_snapshot_mount: None,
             target_free: None,
+            target_free_inodes: None,
             require_target: false,
             min_score: 0.7,
             max_items: None,
@@ -2138,6 +2144,8 @@ struct CliFilesystemPlan {
     device_id: u64,
     mounts: BTreeSet<PathBuf>,
     free_pct: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    inode_goal: Option<CliInodeGoal>,
     plan: BatchPlan,
 }
 
@@ -2149,11 +2157,42 @@ struct CliCleanupPlan {
     filesystems: Vec<CliFilesystemPlan>,
 }
 
+#[derive(Clone, Copy, Serialize)]
+struct CliInodeGoal {
+    stats: InodeStats,
+    target_available: u64,
+    quarantine_retains_inodes: bool,
+}
+
+impl CliInodeGoal {
+    fn unmet(self) -> bool {
+        self.stats.available < self.target_available
+    }
+}
+
 struct CliFilesystemCandidates {
     device_id: u64,
     stats: FsStats,
+    inode_goal: Option<CliInodeGoal>,
     mounts: BTreeSet<PathBuf>,
     candidates: Vec<CandidacyScore>,
+}
+
+impl CliFilesystemCandidates {
+    fn pressure(&self, config: &Config) -> (PressureLevel, f64) {
+        let (level, _) = cli_filesystem_target(config, &self.stats, None);
+        let byte_pct = self.stats.free_pct();
+        let Some(goal) = self.inode_goal.filter(|goal| goal.unmet()) else {
+            return (level, byte_pct);
+        };
+        let inode_level =
+            classify_inode_pressure(goal.stats, &config.pressure.inodes, PressureLevel::Green)
+                .map_or(PressureLevel::Green, |evidence| evidence.pressure_level());
+        (
+            level.max(inode_level),
+            byte_pct.min(goal.stats.available_pct().unwrap_or(byte_pct)),
+        )
+    }
 }
 
 /// Preserve a zero byte target: a satisfied filesystem plans no new removals.
@@ -2177,10 +2216,11 @@ fn plan_cli_cleanup(
     roots: &[PathBuf],
     candidates: Vec<CandidacyScore>,
     target_free: Option<f64>,
+    inode_request: Option<(f64, DeletionMode)>,
     max_items: usize,
 ) -> Result<(Vec<CandidacyScore>, CliCleanupPlan), CliError> {
     let platform = detect_platform().map_err(|error| CliError::Runtime(error.to_string()))?;
-    let collector = FsStatsCollector::new(platform, Duration::from_millis(500));
+    let collector = FsStatsCollector::new(platform.clone(), Duration::from_millis(500));
     let paths: Vec<_> = roots
         .iter()
         .cloned()
@@ -2191,25 +2231,72 @@ fn plan_cli_cleanup(
     let observations = collector.collect_many(&paths).map_err(|error| {
         CliError::Runtime(format!("cannot determine cleanup filesystems: {error}"))
     })?;
-    plan_cli_cleanup_with(config, roots, candidates, target_free, max_items, |path| {
-        use storage_ballast_helper::scanner::walker::identity_for_path;
-
-        let stats = observations.get(path).ok_or_else(|| {
-            CliError::Runtime(format!(
-                "missing filesystem observation for {}",
-                path.display()
-            ))
-        })?;
-        let identity = identity_for_path(path, false)?;
-        let owner = identity_for_path(&stats.mount_point, false)?;
-        if identity.device_id != owner.device_id {
+    // Observe inode capacity once per filesystem. Individual entries already
+    // share the mount generation used by the byte planner.
+    let inode_goal = |stats: &FsStats, device: u64| {
+        let Some((pct, mode)) = inode_request else {
+            return Ok(None);
+        };
+        let mount = &stats.mount_point;
+        let owner = storage_ballast_helper::scanner::walker::identity_for_path(mount, false)?;
+        let binding = (mount.canonicalize()?, owner);
+        let (renewed, inodes) =
+            recovery_capacity_snapshot(&collector, platform.as_ref(), mount, true, Some(&binding))
+                .map_err(|reason| {
+                    CliError::Runtime(format!(
+                        "cannot plan inode recovery on {}: {reason}",
+                        mount.display()
+                    ))
+                })?;
+        if owner.device_id != device
+            || renewed.total_bytes != stats.total_bytes
+            || renewed.fs_type != stats.fs_type
+            || renewed.mount_point != *mount
+        {
             return Err(CliError::Runtime(format!(
-                "filesystem ownership changed while planning {}",
-                path.display()
+                "filesystem changed while planning inode recovery on {}",
+                mount.display()
             )));
         }
-        Ok((identity, stats.clone()))
-    })
+        let counts = inodes.ok_or_else(|| {
+            CliError::Runtime(format!(
+                "inode accounting unavailable on {}",
+                mount.display()
+            ))
+        })?;
+        Ok(Some(CliInodeGoal {
+            stats: counts,
+            target_available: recovery_target_count(counts.total, pct),
+            quarantine_retains_inodes: mode == DeletionMode::Quarantine,
+        }))
+    };
+    plan_cli_cleanup_with(
+        config,
+        roots,
+        candidates,
+        target_free,
+        max_items,
+        inode_goal,
+        |path| {
+            use storage_ballast_helper::scanner::walker::identity_for_path;
+
+            let stats = observations.get(path).ok_or_else(|| {
+                CliError::Runtime(format!(
+                    "missing filesystem observation for {}",
+                    path.display()
+                ))
+            })?;
+            let identity = identity_for_path(path, false)?;
+            let owner = identity_for_path(&stats.mount_point, false)?;
+            if identity.device_id != owner.device_id {
+                return Err(CliError::Runtime(format!(
+                    "filesystem ownership changed while planning {}",
+                    path.display()
+                )));
+            }
+            Ok((identity, stats.clone()))
+        },
+    )
 }
 
 fn cli_filesystem_key(device_id: u64, stats: &FsStats) -> (u64, Option<PathBuf>) {
@@ -2250,6 +2337,7 @@ fn add_cli_filesystem(
             key,
             CliFilesystemCandidates {
                 device_id,
+                inode_goal: None,
                 mounts: BTreeSet::from([stats.mount_point.clone()]),
                 stats,
                 candidates: Vec::new(),
@@ -2266,6 +2354,7 @@ fn plan_cli_cleanup_with(
     candidates: Vec<CandidacyScore>,
     target_free: Option<f64>,
     max_items: usize,
+    mut inode_goal: impl FnMut(&FsStats, u64) -> Result<Option<CliInodeGoal>, CliError>,
     mut observe: impl FnMut(&Path) -> Result<(FsIdentity, FsStats), CliError>,
 ) -> Result<(Vec<CandidacyScore>, CliCleanupPlan), CliError> {
     let mut groups = BTreeMap::new();
@@ -2293,21 +2382,32 @@ fn plan_cli_cleanup_with(
         }
     }
     let mut groups: Vec<_> = groups.into_values().collect();
+    for group in &mut groups {
+        group.inode_goal = inode_goal(&group.stats, group.device_id)?;
+    }
     // The command-wide item cap goes to pressured filesystems first, not to
     // whichever root happened to be first on the command line.
     groups.sort_by(|a, b| {
-        let (a_level, _) = cli_filesystem_target(config, &a.stats, target_free);
-        let (b_level, _) = cli_filesystem_target(config, &b.stats, target_free);
+        let (a_level, a_pct) = a.pressure(config);
+        let (b_level, b_pct) = b.pressure(config);
         b_level
             .cmp(&a_level)
-            .then_with(|| a.stats.free_pct().total_cmp(&b.stats.free_pct()))
+            .then_with(|| a_pct.total_cmp(&b_pct))
             .then_with(|| a.device_id.cmp(&b.device_id))
     });
     let mut chosen = Vec::new();
     let mut selected_paths = BTreeSet::<PathBuf>::new();
     let mut filesystems = Vec::with_capacity(groups.len());
     for mut group in groups {
-        let (level, target) = cli_filesystem_target(config, &group.stats, target_free);
+        let (level, _) = group.pressure(config);
+        let (_, mut target) = cli_filesystem_target(config, &group.stats, target_free);
+        let inode_relief = group.inode_goal.is_some_and(CliInodeGoal::unmet);
+        if inode_relief {
+            // Only the live inode counter can establish recovery.
+            target = None;
+        } else if group.inode_goal.is_some() && target.is_none() {
+            target = Some(0);
+        }
         // Preserve disjoint deletion scopes even when a parent and a nested
         // mount were both observed. Same-device aliases are handled together
         // by the ordinary planner's identity admission.
@@ -2321,12 +2421,23 @@ fn plan_cli_cleanup_with(
                     .next()
                     .is_some_and(|path| path.starts_with(&candidate.path))
         });
-        let request = cli_plan_request(
+        let mut request = cli_plan_request(
             config,
             level,
             target,
             max_items.saturating_sub(chosen.len()),
         );
+        // Staging on the same filesystem keeps every payload inode and may
+        // allocate more for quarantine metadata. Never escalate staging to unlink.
+        if group
+            .inode_goal
+            .is_some_and(|goal| goal.quarantine_retains_inodes)
+        {
+            request.max_items = 0;
+        }
+        if inode_relief {
+            request.objective = PlanObjective::ArtifactRemovals;
+        }
         let (selected, plan) = plan_batch(group.candidates, &request);
         selected_paths.extend(selected.iter().map(|candidate| candidate.path.clone()));
         chosen.extend(selected);
@@ -2334,6 +2445,7 @@ fn plan_cli_cleanup_with(
             device_id: group.device_id,
             mounts: group.mounts,
             free_pct: group.stats.free_pct(),
+            inode_goal: group.inode_goal,
             plan,
         });
     }
@@ -2343,7 +2455,17 @@ fn plan_cli_cleanup_with(
     )
     .1;
     summary.risk_budget = Some(0.0);
-    summary.target_met = target_free.is_some();
+    let have_inode_goal = filesystems.iter().any(|fs| fs.inode_goal.is_some());
+    summary.target_met = target_free.is_some() || have_inode_goal;
+    if have_inode_goal {
+        summary.target_bytes = Some(0);
+        if filesystems
+            .iter()
+            .any(|fs| fs.plan.objective == PlanObjective::ArtifactRemovals)
+        {
+            summary.objective = PlanObjective::ArtifactRemovals;
+        }
+    }
     for filesystem in &filesystems {
         let plan = &filesystem.plan;
         summary.planned_bytes = summary.planned_bytes.saturating_add(plan.planned_bytes);
@@ -15598,6 +15720,7 @@ fn run_scan(cli: &Cli, args: &ScanArgs) -> Result<(), CliError> {
                     .map(|entry| entry.score)
                     .collect(),
                 None,
+                None,
                 config.scanner.max_delete_batch,
             )?;
             let mut payload = json!({
@@ -16650,7 +16773,8 @@ fn run_clean(cli: &Cli, args: &CleanArgs) -> Result<(), CliError> {
     };
 
     let bindings = capture_cleanup_roots(&raw_roots);
-    if args.require_target {
+    let verify_goals = args.require_target || (args.target_free_inodes.is_some() && !args.dry_run);
+    if verify_goals {
         for root in &bindings {
             if let Err(error) = &root.binding {
                 return Err(CliError::Runtime(format!(
@@ -16796,6 +16920,7 @@ fn run_clean(cli: &Cli, args: &CleanArgs) -> Result<(), CliError> {
         quarantine_roots: root_paths.clone(),
         ..Default::default()
     };
+    let mode = deletion_config.mode;
     let executor = clean_executor_with_receipts(deletion_config, &config.paths.sqlite_db);
     // Record every scored, non-vetoed candidate (keep, review and delete
     // verdicts alike) before planning, so `sbh explain` can also answer
@@ -16808,6 +16933,7 @@ fn run_clean(cli: &Cli, args: &CleanArgs) -> Result<(), CliError> {
         &root_paths,
         scored,
         args.target_free,
+        args.target_free_inodes.map(|pct| (pct, mode)),
         args.max_items.unwrap_or(config.scanner.max_delete_batch),
     )?;
     for filesystem in &batch_plan.filesystems {
@@ -16816,6 +16942,15 @@ fn run_clean(cli: &Cli, args: &CleanArgs) -> Result<(), CliError> {
             filesystem.plan.summary_line(),
             filesystem.mounts
         );
+        if filesystem
+            .inode_goal
+            .is_some_and(|goal| goal.quarantine_retains_inodes)
+            && !filesystem.plan.target_met
+        {
+            eprintln!(
+                "[SBH-CLEAN] quarantine retains filesystem inodes; use --no-quarantine to authorize permanent removal toward the recovery target"
+            );
+        }
         record_cli_plan(cli, &config, &filesystem.plan);
     }
     let mut plan = executor.plan(chosen);
@@ -16883,7 +17018,8 @@ fn run_clean(cli: &Cli, args: &CleanArgs) -> Result<(), CliError> {
     // Cross-device plans can contain filesystems below a requested root.
     // Their observations are for reporting only. The mutation guard always
     // uses just the roots the caller selected before the walk.
-    let mount_goals = if args.target_free.is_some() && config.scanner.cross_devices {
+    let has_goal = args.target_free.is_some() || args.target_free_inodes.is_some();
+    let mount_goals = if has_goal && config.scanner.cross_devices {
         clean_mount_goal_roots(&bindings, &batch_plan)
     } else {
         Vec::new()
@@ -16895,6 +17031,7 @@ fn run_clean(cli: &Cli, args: &CleanArgs) -> Result<(), CliError> {
             &collector,
             path,
             args.target_free,
+            args.target_free_inodes.map(|pct| (platform.as_ref(), pct)),
         )
     };
     let (report, confirmation_error) = if args.yes || args.dry_run || plan.candidates.is_empty() {
@@ -16911,16 +17048,18 @@ fn run_clean(cli: &Cli, args: &CleanArgs) -> Result<(), CliError> {
             Err(failure) => (*failure.report, Some(failure.error)),
         }
     };
-    let goals = args.target_free.map_or_else(Vec::new, |target| {
+    let goals = if has_goal {
         observe_recovery_goals(
             bindings.iter().chain(&mount_goals),
-            target,
-            None,
-            args.require_target,
+            args.target_free,
+            args.target_free_inodes,
+            verify_goals,
             &collector,
             platform.as_ref(),
         )
-    });
+    } else {
+        Vec::new()
+    };
     let result = confirmation_error.map_or_else(
         || clean_completion_result(&report).and_then(|()| recovery_target_result(&goals, &report)),
         |error| {
@@ -17215,8 +17354,14 @@ fn clean_mutation_skip(
     collector: &FsStatsCollector,
     path: &Path,
     target_free: Option<f64>,
+    inode_target: Option<(&dyn Platform, f64)>,
 ) -> Option<SkipReason> {
-    let pressure = target_free.and_then(|target| target_free_skip(collector, path, target));
+    let pressure = match inode_target {
+        Some((platform, pct)) => {
+            resource_pressure_skip(collector, platform, path, target_free, Some(pct))
+        }
+        None => target_free.and_then(|target| target_free_skip(collector, path, target)),
+    };
     cleanup_root_skip(roots, path, scanner.follow_symlinks, scanner.cross_devices).or(pressure)
 }
 
@@ -18919,9 +19064,23 @@ fn emergency_pressure_skip(
     path: &Path,
     args: &EmergencyArgs,
 ) -> Option<SkipReason> {
-    let target_inodes = args.target_free_inodes;
+    resource_pressure_skip(
+        collector,
+        platform,
+        path,
+        Some(args.target_free),
+        args.target_free_inodes,
+    )
+}
 
-    if !(0.0..=100.0).contains(&args.target_free)
+fn resource_pressure_skip(
+    collector: &FsStatsCollector,
+    platform: &dyn Platform,
+    path: &Path,
+    target_free: Option<f64>,
+    target_inodes: Option<f64>,
+) -> Option<SkipReason> {
+    if target_free.is_some_and(|target| !(0.0..=100.0).contains(&target))
         || target_inodes.is_some_and(|target| !(0.0..=100.0).contains(&target))
     {
         return Some(SkipReason::PressureUnavailable);
@@ -18931,7 +19090,8 @@ fn emergency_pressure_skip(
     else {
         return Some(SkipReason::PressureUnavailable);
     };
-    (stats.available_bytes >= recovery_target_count(stats.total_bytes, args.target_free)
+    (target_free
+        .is_none_or(|pct| stats.available_bytes >= recovery_target_count(stats.total_bytes, pct))
         && target_inodes.is_none_or(|percentage| {
             inodes.is_some_and(|counts| {
                 counts.available >= recovery_target_count(counts.total, percentage)
@@ -19063,7 +19223,7 @@ fn capture_cleanup_roots(paths: &[PathBuf]) -> Vec<CleanupRoot> {
 #[derive(Debug, Serialize)]
 struct RecoveryGoal {
     path: PathBuf,
-    target_free_pct: f64,
+    target_free_pct: Option<f64>,
     target_free_inodes_pct: Option<f64>,
     required: bool,
     available_bytes: Option<u64>,
@@ -19192,7 +19352,7 @@ fn emergency_recovery_goals(
 ) -> Vec<RecoveryGoal> {
     observe_recovery_goals(
         roots.iter(),
-        args.target_free,
+        Some(args.target_free),
         args.target_free_inodes,
         args.require_target || args.target_free_inodes.is_some(),
         collector,
@@ -19202,7 +19362,7 @@ fn emergency_recovery_goals(
 
 fn observe_recovery_goals<'a>(
     roots: impl Iterator<Item = &'a CleanupRoot>,
-    target_free: f64,
+    target_free: Option<f64>,
     target_inodes: Option<f64>,
     required: bool,
     collector: &FsStatsCollector,
@@ -19224,7 +19384,7 @@ fn observe_recovery_goals<'a>(
                 targets_met: false,
                 issue: None,
             };
-            if !(0.0..=100.0).contains(&target_free)
+            if target_free.is_some_and(|target| !(0.0..=100.0).contains(&target))
                 || target_inodes.is_some_and(|target| !(0.0..=100.0).contains(&target))
             {
                 goal.issue = Some("recovery percentages must be finite and within 0..=100".into());
@@ -19249,8 +19409,9 @@ fn observe_recovery_goals<'a>(
                     goal.available_bytes = Some(stats.available_bytes);
                     goal.total_bytes = Some(stats.total_bytes);
                     goal.free_pct = Some(stats.free_pct());
-                    goal.targets_met = stats.available_bytes
-                        >= recovery_target_count(stats.total_bytes, target_free);
+                    goal.targets_met = target_free.is_none_or(|pct| {
+                        stats.available_bytes >= recovery_target_count(stats.total_bytes, pct)
+                    });
                     if let (Some(inodes), Some(percentage)) = (inodes, target_inodes) {
                         let target = recovery_target_count(inodes.total, percentage);
                         goal.total_inodes = Some(inodes.total);
@@ -19491,12 +19652,21 @@ fn print_recovery_goals(goals: &[RecoveryGoal]) {
                 "  Recovery on {}: unverified ({issue}).",
                 goal.path.display()
             );
+        } else if goal.target_free_pct.is_none() {
+            println!(
+                "  Recovery on {}: {} / {} inodes available (target {}), {}.",
+                goal.path.display(),
+                goal.available_inodes.unwrap_or_default(),
+                goal.total_inodes.unwrap_or_default(),
+                goal.target_available_inodes.unwrap_or_default(),
+                if goal.targets_met { "met" } else { "unmet" }
+            );
         } else if goal.target_free_inodes_pct.is_some() {
             println!(
                 "  Recovery on {}: {:.2}% bytes free (target {:.2}%), {} / {} inodes available (target {}); targets {}.",
                 goal.path.display(),
                 goal.free_pct.unwrap_or_default(),
-                goal.target_free_pct,
+                goal.target_free_pct.unwrap_or_default(),
                 goal.available_inodes.unwrap_or_default(),
                 goal.total_inodes.unwrap_or_default(),
                 goal.target_available_inodes.unwrap_or_default(),
@@ -19507,7 +19677,7 @@ fn print_recovery_goals(goals: &[RecoveryGoal]) {
                 "  Recovery on {}: {:.2}% bytes free (target {:.2}%, {}).",
                 goal.path.display(),
                 goal.free_pct.unwrap_or_default(),
-                goal.target_free_pct,
+                goal.target_free_pct.unwrap_or_default(),
                 if goal.targets_met { "met" } else { "unmet" },
             );
         }
@@ -23658,9 +23828,15 @@ mod tests {
         ];
         let capacities = [("/healthy", 1, 800), ("/full", 2, 100)];
         let run = |roots: &[PathBuf]| {
-            plan_cli_cleanup_with(&config, roots, candidates.clone(), Some(20.0), 2, |path| {
-                cli_filesystem_observation(path, &candidates, &capacities)
-            })
+            plan_cli_cleanup_with(
+                &config,
+                roots,
+                candidates.clone(),
+                Some(20.0),
+                2,
+                |_, _| Ok(None),
+                |path| cli_filesystem_observation(path, &candidates, &capacities),
+            )
             .unwrap()
         };
         let (chosen, plan) = run(&roots);
@@ -23707,6 +23883,7 @@ mod tests {
             candidates.clone(),
             Some(20.0),
             10,
+            |_, _| Ok(None),
             |path| {
                 cli_filesystem_observation(
                     path,
@@ -23737,6 +23914,7 @@ mod tests {
             candidates.clone(),
             Some(20.0),
             10,
+            |_, _| Ok(None),
             |path| {
                 cli_filesystem_observation(
                     path,
@@ -23772,6 +23950,7 @@ mod tests {
             candidates.clone(),
             Some(20.0),
             2,
+            |_, _| Ok(None),
             |path| {
                 let (identity, mut stats) = cli_filesystem_observation(
                     path,
@@ -23811,6 +23990,7 @@ mod tests {
             candidates.clone(),
             None,
             1,
+            |_, _| Ok(None),
             |path| {
                 cli_filesystem_observation(
                     path,
@@ -23845,6 +24025,7 @@ mod tests {
             candidates.clone(),
             Some(20.0),
             1,
+            |_, _| Ok(None),
             |path| {
                 let (mut identity, stats) =
                     cli_filesystem_observation(path, &candidates, &[("/full", 2, 1)])?;
@@ -23864,6 +24045,7 @@ mod tests {
                 candidates.clone(),
                 target,
                 1,
+                |_, _| Ok(None),
                 |path| {
                     let (identity, mut stats) =
                         cli_filesystem_observation(path, &candidates, &[("/full", 2, 0)])?;
@@ -23881,6 +24063,7 @@ mod tests {
             candidates,
             Some(20.0),
             1,
+            |_, _| Ok(None),
             |_| Err(CliError::Runtime("capacity unavailable".to_string())),
         );
         assert!(matches!(missing, Err(CliError::Runtime(_))));
@@ -23904,6 +24087,7 @@ mod tests {
             candidates.clone(),
             None,
             10,
+            |_, _| Ok(None),
             |path| {
                 cli_filesystem_observation(
                     path,
@@ -23915,6 +24099,67 @@ mod tests {
         .unwrap();
         assert_eq!(chosen.len(), 1);
         assert_eq!(chosen[0].path, Path::new("/data/parent/nested/cache"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clean_inode_goal_uses_eligible_removals_only_on_constrained_filesystems() {
+        let mut config = Config::default();
+        config.pressure.inodes.enabled = true;
+        let roots = [PathBuf::from("/roomy"), PathBuf::from("/inode-full")];
+        let candidates = vec![
+            cli_filesystem_candidate("/roomy/large-target", 1, 2, 80_000),
+            cli_filesystem_candidate("/inode-full/empty-target", 2, 3, 0),
+        ];
+        let plan_with = |inode_available: u64, bytes: Option<f64>, quarantine: bool| {
+            plan_cli_cleanup_with(
+                &config,
+                &roots,
+                candidates.clone(),
+                bytes,
+                1,
+                |_, device| {
+                    let available = if device == 2 { inode_available } else { 900 };
+                    Ok(Some(CliInodeGoal {
+                        stats: InodeStats::new(1000, 900, available).unwrap(),
+                        target_available: 100,
+                        quarantine_retains_inodes: quarantine,
+                    }))
+                },
+                |path| {
+                    cli_filesystem_observation(
+                        path,
+                        &candidates,
+                        &[("/roomy", 1, 800), ("/inode-full", 2, 900)],
+                    )
+                },
+            )
+            .unwrap()
+        };
+        for bytes in [None, Some(50.0)] {
+            let (chosen, plan) = plan_with(1, bytes, false);
+            assert_eq!(chosen.len(), 1);
+            assert_eq!(chosen[0].path, Path::new("/inode-full/empty-target"));
+            assert_eq!(plan.filesystems[0].device_id, 2);
+            assert_eq!(
+                plan.filesystems[0].plan.objective,
+                PlanObjective::ArtifactRemovals
+            );
+            assert!(!plan.summary.target_met);
+            assert_eq!(plan.summary.planned_bytes, 0);
+            let (chosen, recovered) = plan_with(100, bytes, false);
+            assert!(chosen.is_empty());
+            assert!(recovered.summary.target_met);
+        }
+        // On recovery of the inode objective, any remaining byte deficit again
+        // selects by allocated bytes and uses the ordinary per-mount budget.
+        let (staged, held) = plan_with(1, None, true);
+        assert!(staged.is_empty());
+        assert!(!held.summary.target_met);
+        let (chosen, remaining) = plan_with(100, Some(85.0), false);
+        assert_eq!(chosen.len(), 1);
+        assert_eq!(chosen[0].path, Path::new("/roomy/large-target"));
+        assert_eq!(remaining.summary.objective, PlanObjective::Bytes);
     }
 
     #[cfg(unix)]
@@ -24436,8 +24681,9 @@ mod tests {
         let roots = capture_cleanup_roots(&[parent.clone(), alias.clone(), peer.clone()]);
         let config = Config::default();
         let collector = emergency_test_collector(&[(&parent, 50)]);
-        let check =
-            |path: &Path| clean_mutation_skip(&roots, &config.scanner, &collector, path, None);
+        let check = |path: &Path| {
+            clean_mutation_skip(&roots, &config.scanner, &collector, path, None, None)
+        };
         let executor = DeletionExecutor::new(
             DeletionConfig {
                 check_open_files: false,
@@ -24490,7 +24736,7 @@ mod tests {
             let roots = capture_cleanup_roots(&[root]);
             let config = Config::default();
             let pressure = |path: &Path| {
-                clean_mutation_skip(&roots, &config.scanner, &collector, path, Some(10.0))
+                clean_mutation_skip(&roots, &config.scanner, &collector, path, Some(10.0), None)
             };
             let executor = DeletionExecutor::new(
                 DeletionConfig {
@@ -26026,6 +26272,7 @@ mod tests {
                     .collect(),
                 None,
                 1,
+                |_, _| Ok(None),
                 |path| {
                     cli_filesystem_observation(
                         path,

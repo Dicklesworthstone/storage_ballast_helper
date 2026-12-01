@@ -535,6 +535,44 @@ fn cleanup_byte_target_reports_capacity_and_can_require_it() {
     }
 }
 
+/// An ordinary cleanup can verify a finite inode goal independently of bytes.
+#[test]
+fn clean_reports_inode_recovery_and_fails_closed_without_inode_accounting() {
+    let dir = disk_tempdir();
+    let config = config_in(dir.path());
+    let root = dir.path().join("root").canonicalize().unwrap();
+    let run = |inodes: serde_json::Value, args: &[&str]| {
+        let table = serde_json::json!({"mounts": [{
+            "path": &root, "fs_type": "ext4", "total": 1000, "free": 900,
+            "inodes": inodes
+        }]});
+        Command::new(common::sbh_bin_path())
+            .arg("--config").arg(&config)
+            .args(["--json", "clean", "--target-free-inodes", "10", "--yes"])
+            .args(args).arg(&root)
+            .env("SBH_TEST_MODE", "1").env("SBH_TEST_FS_STATS", table.to_string())
+            .output().unwrap()
+    };
+    for (available, other_args, exit) in [
+        (99, vec![], 1),
+        (100, vec!["--require-target"], 0),
+        (100, vec!["--target-free", "95"], 1),
+        (100, vec!["--target-free", "90"], 0),
+    ] {
+        let out = run(serde_json::json!({"total": 1000, "free": 200, "available": available}), &other_args);
+        assert_eq!(out.status.code(), Some(exit), "{out:?}");
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let goal = &report["recovery_goals"][0];
+        assert_eq!(goal["available_inodes"], available);
+        assert_eq!(goal["target_available_inodes"], 100);
+        assert_eq!(goal["targets_met"], exit == 0);
+        assert_eq!(goal["required"], true);
+        assert_eq!(goal["target_free_pct"].is_null(), !other_args.contains(&"--target-free"));
+    }
+    let unknown = run(serde_json::Value::Null, &[]);
+    assert_eq!(unknown.status.code(), Some(2), "{unknown:?}");
+}
+
 /// Repeated verified-recovery requests should observe capacity without
 /// reopening the quarantine inventory or walking the artifact tree.
 #[cfg(unix)]
