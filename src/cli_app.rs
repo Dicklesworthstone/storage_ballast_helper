@@ -1318,9 +1318,8 @@ enum ExplainSelector {
 /// Where `sbh explain` reads decisions from: the daemon's SQLite ledger
 /// (read-only) or, when that is absent or unreadable, the `decision` lines of
 /// the JSONL activity log.
-enum ExplainSource {
-    Sqlite(SqliteLogger),
-    Jsonl(Vec<storage_ballast_helper::scanner::decision_record::DecisionRecord>),
+enum ExplainSource {    Sqlite(SqliteLogger),
+    Jsonl(Vec<storage_ballast_helper::cli::logs::ActivityLogReader>),
 }
 
 #[derive(Debug, Serialize)]
@@ -1352,7 +1351,7 @@ impl ExplainSource {
     /// Records matching the selector, newest first, plus (for `--id`) how
     /// many ledger rows share that id.
     fn select(
-        &self,
+        &mut self,
         selector: &ExplainSelector,
         limit: u32,
     ) -> Result<
@@ -1390,86 +1389,111 @@ impl ExplainSource {
                     (db.decisions_since(&since, limit).map_err(runtime)?, None)
                 }
             }),
-            Self::Jsonl(records) => {
-                // `records` are oldest-first as written; render newest first.
-                let newest_first = records.iter().rev();
-                Ok(match selector {
-                    ExplainSelector::Id(id) => {
-                        let matching: Vec<_> = newest_first
-                            .filter(|record| &record.id == id)
-                            .cloned()
-                            .collect();
-                        let count = matching.len();
-                        (matching.into_iter().take(1).collect(), Some(count))
-                    }
-                    ExplainSelector::Last(n) => {
-                        (newest_first.take((*n).max(1)).cloned().collect(), None)
-                    }
-                    ExplainSelector::Path(path) => (
-                        newest_first
-                            .filter(|record| &record.path == path)
-                            .take(usize::try_from(limit).unwrap_or(usize::MAX))
-                            .cloned()
-                            .collect(),
-                        None,
-                    ),
-                    ExplainSelector::Since(window) => {
-                        let since = (chrono::Utc::now()
-                            - chrono::Duration::from_std(*window).unwrap_or(chrono::Duration::MAX))
-                        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-                        (
-                            newest_first
-                                .filter(|record| record.timestamp >= since)
-                                .take(usize::try_from(limit).unwrap_or(usize::MAX))
-                                .cloned()
-                                .collect(),
-                            None,
-                        )
-                    }
-                })
-            }
+            Self::Jsonl(readers) => select_jsonl_decisions(readers, selector, limit),
         }
     }
 
     /// The most recent ids, for the "no match" hint.
-    fn recent_ids(&self, n: u32) -> Vec<String> {
-        match self {
-            Self::Sqlite(db) => db
-                .recent_decisions(n)
-                .unwrap_or_default()
-                .into_iter()
-                .map(|record| record.id)
-                .collect(),
-            Self::Jsonl(records) => records
-                .iter()
-                .rev()
-                .take(usize::try_from(n).unwrap_or(usize::MAX))
-                .map(|record| record.id.clone())
-                .collect(),
-        }
+    fn recent_ids(&mut self, n: u32) -> Vec<String> {
+        self.select(
+            &ExplainSelector::Last(usize::try_from(n).unwrap_or(usize::MAX)),
+            n,
+        )
+        .map(|(records, _)| records.into_iter().map(|record| record.id).collect())
+        .unwrap_or_default()
     }
 }
 
-/// Parse the `decision` lines of a JSONL activity log into records
-/// (oldest first). Lines that are not decisions, or fail to parse, are
-/// skipped: the JSONL log is append-only and may hold older schemas.
-fn decisions_from_jsonl(
-    path: &Path,
-) -> Option<Vec<storage_ballast_helper::scanner::decision_record::DecisionRecord>> {
-    let contents = std::fs::read_to_string(path).ok()?;
-    Some(
-        contents
-            .lines()
-            .filter(|line| line.contains("\"event\":\"decision\""))
-            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-            .filter(|entry| entry["event"] == "decision")
-            .filter_map(|entry| {
-                entry["details"].as_str().and_then(
-                    storage_ballast_helper::scanner::decision_record::parse_decision_from_details,
+fn select_jsonl_decisions(
+    readers: &mut [storage_ballast_helper::cli::logs::ActivityLogReader],
+    selector: &ExplainSelector,
+    limit: u32,
+) -> Result<
+    (
+        Vec<storage_ballast_helper::scanner::decision_record::DecisionRecord>,
+        Option<usize>,
+    ),
+    CliError,
+> {
+    use storage_ballast_helper::scanner::decision_record::parse_decision_from_details;
+
+    let keep = match selector {
+        ExplainSelector::Id(_) => 1,
+        ExplainSelector::Last(n) => (*n).max(1),
+        _ => usize::try_from(limit).unwrap_or(usize::MAX),
+    };
+    let since = match selector {
+        ExplainSelector::Since(window) => Some(
+            chrono::Utc::now()
+                .checked_sub_signed(
+                    chrono::Duration::from_std(*window).unwrap_or(chrono::Duration::MAX),
                 )
-            })
-            .collect(),
-    )
+                .unwrap_or(chrono::DateTime::<chrono::Utc>::MIN_UTC),
+        ),
+        _ => None,
+    };
+    let mut recent = std::collections::VecDeque::new();
+    let mut count = 0_usize;
+    let mut readable = false;
+    let mut last_error = None;
+    for reader in readers {
+        let result = reader.visit_snapshot(|line| {
+            let Ok(entry) = serde_json::from_str::<Value>(line) else {
+                return;
+            };
+            if entry["event"] != "decision" {
+                return;
+            }
+            let Some(record) = entry["details"]
+                .as_str()
+                .and_then(parse_decision_from_details)
+            else {
+                return;
+            };
+            let matches = match selector {
+                ExplainSelector::Id(id) => &record.id == id,
+                ExplainSelector::Path(path) => &record.path == path,
+                ExplainSelector::Since(_) => record
+                    .timestamp
+                    .parse::<chrono::DateTime<chrono::Utc>>()
+                    .ok()
+                    .zip(since)
+                    .is_some_and(|(time, start)| time >= start),
+                ExplainSelector::Last(_) => true,
+            };
+            if matches {
+                count = count.saturating_add(1);
+                if keep > 0 {
+                    if recent.len() == keep {
+                        recent.pop_front();
+                    }
+                    recent.push_back(record);
+                }
+            }
+        });
+        match result {
+            Ok(()) => readable = true,
+            Err(error) => {
+                eprintln!(
+                    "Warning: failed to read decision log {}: {error}",
+                    reader.path().display()
+                );
+                last_error = Some(error);
+            }
+        }
+    }
+    if !readable
+        && recent.is_empty()
+        && let Some(error) = last_error
+    {
+        return Err(CliError::Runtime(format!(
+            "failed to read decision history: {error}"
+        )));
+    }
+    Ok((
+        recent.into_iter().rev().collect(),
+        matches!(selector, ExplainSelector::Id(_)).then_some(count),
+    ))
 }
 
 fn available_explain_source(cli: &Cli, config: &Config) -> Option<ExplainSource> {
@@ -1479,16 +1503,25 @@ fn available_explain_source(cli: &Cli, config: &Config) -> Option<ExplainSource>
     {
         return Some(ExplainSource::Sqlite(db));
     }
-    if let Some(records) = decisions_from_jsonl(&config.paths.jsonl_log) {
+    let readers = storage_ballast_helper::cli::logs::ActivityLogReader::open_retained(
+        &config.paths.jsonl_log,
+        None,
+        |path, error| {
+            eprintln!(
+                "Warning: could not open decision log {}: {error}",
+                path.display()
+            )
+        },
+    );
+    if !readers.is_empty() {
         if cli.verbose {
             eprintln!(
-                "[SBH-EXPLAIN] decision ledger {} unavailable; reading {} decision line(s) from {}",
+                "[SBH-EXPLAIN] decision ledger {} unavailable; reading {} activity log generation(s)",
                 db_path.display(),
-                records.len(),
-                config.paths.jsonl_log.display()
+                readers.len()
             );
         }
-        return Some(ExplainSource::Jsonl(records));
+        return Some(ExplainSource::Jsonl(readers));
     }
     None
 }
@@ -1612,7 +1645,7 @@ fn run_explain(cli: &Cli, args: &ExplainArgs) -> Result<(), CliError> {
     // The ordinary ledger retains its scored decision and outcomes when an
     // emergency acted on the same artifact version. An unreadable or empty
     // ledger must not hide a completed action or emit an extra error object.
-    let source = if let Some(receipt) = &receipt {
+    let mut source = if let Some(receipt) = &receipt {
         let Some(source) = available_explain_source(cli, &config) else {
             return print_emergency_explanation(cli, receipt);
         };
@@ -2700,7 +2733,7 @@ fn run_explain_replay(cli: &Cli, config: &Config, id: &str) -> Result<(), CliErr
             "{id:?} is not a decision id (12 hex characters); find ids with `sbh explain --last 20`"
         )));
     }
-    let source = open_explain_source(cli, config)?;
+    let mut source = open_explain_source(cli, config)?;
     let (records, _) = source.select(&ExplainSelector::Id(id.clone()), 1)?;
     let Some(record) = records.into_iter().next() else {
         return Err(CliError::User(format!(
@@ -13048,13 +13081,13 @@ fn emit_deletion_snapshot(cli: &Cli, limit: usize) -> Result<bool, CliError> {
             }
             // Delayed events may appear in any generation. Apply the tail once,
             // after considering every available completion and receipt.
-            let count = if limit == 0 { 0 } else { usize::MAX };
             let mut last_error = None;
             for mut reader in readers {
-                match reader.tail(count, false, &mut |line| {
-                    recent.insert_activity(line);
-                    Ok(())
-                }) {
+                if limit == 0 {
+                    found = true;
+                    break;
+                }
+                match reader.visit_snapshot(|line| recent.insert_activity(line)) {
                     Ok(()) => found = true,
                     Err(error) => {
                         eprintln!(

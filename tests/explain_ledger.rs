@@ -856,6 +856,50 @@ enabled = false
     path
 }
 
+#[test]
+fn explain_queries_rotated_decisions_after_an_oversized_row_without_sqlite() {
+    let dir = scratch();
+    let config = explain_config(dir.path(), "");
+    let data = dir.path().join("data");
+    let id = "ab1234567890";
+    let decision = |size| {
+        let record = json!({
+            "id": id, "decision_id": 1, "trace_id": "test",
+            "timestamp": "2099-01-01T00:00:00.000Z", "policy_mode": "live",
+            "path": "/tmp/archived-build", "age_secs": 100, "size_bytes": size,
+            "classification": {"pattern_name": "target", "category": "RustTarget", "combined_confidence": 1.0},
+            "factors": {"location": 1, "name": 1, "age": 1, "size": 1, "structure": 1, "pressure_multiplier": 1},
+            "factor_contributions": [], "total_score": 1, "posterior_abandoned": 1,
+            "expected_loss_keep": 1, "expected_loss_delete": 0, "calibration_score": 1,
+            "fallback_active": false, "vetoed": false, "action": "delete", "summary": "fixture",
+        });
+        json!({"event": "decision", "details": record.to_string()}).to_string()
+    };
+    fs::write(data.join("activity.jsonl.5"), decision(10)).unwrap();
+    fs::write(
+        data.join("activity.jsonl.1"),
+        format!("{}\n{}\n", "x".repeat(1024 * 1024 + 1), decision(20)),
+    )
+    .unwrap();
+    let query = |selector: &[&str]| {
+        let mut args = vec!["--json", "explain", "--level", "3"];
+        args.extend_from_slice(selector);
+        let output = sbh(&config, &args);
+        assert!(output.status.success(), "{output:?}");
+        stdout_json(&output)
+    };
+    let by_id = query(&["--id", id]);
+    assert_eq!(by_id["source"], "jsonl");
+    assert_eq!(by_id["records_with_id"], 2);
+    assert_eq!(by_id["decisions"][0]["size_bytes"], 20);
+    let by_path = query(&["--path", "/tmp/archived-build", "--limit", "1"]);
+    assert_eq!(by_path["count"], 1);
+    assert_eq!(by_path["decisions"][0]["size_bytes"], 20);
+    let last = query(&["--last", "2"]);
+    assert_eq!(last["decisions"][1]["size_bytes"], 10);
+    assert!(!data.join("activity.sqlite3").exists());
+}
+
 fn why_not(config: &Path, path: &Path, counterfactual: bool) -> Value {
     let mut args = vec!["--json", "explain", "--why-not", path.to_str().unwrap()];
     if counterfactual {

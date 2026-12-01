@@ -6,7 +6,7 @@
 //! never be joined. Memory is bounded independently of the requested tail size.
 
 use std::fs::{File, Metadata, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
@@ -228,6 +228,36 @@ impl ActivityLogReader {
             checkpoint: Vec::new(),
             restart: false,
         })
+    }
+
+    /// Stream this generation to its observed EOF for a retrospective query.
+    /// Skip a damaged oversized line and resume at the next record boundary.
+    pub fn visit_snapshot(&mut self, mut visit: impl FnMut(&str)) -> io::Result<()> {
+        let end = self.file.metadata()?.len();
+        self.file.rewind()?;
+        let mut input = BufReader::new((&mut self.file).take(end));
+        let mut bytes = Vec::new();
+        loop {
+            bytes.clear();
+            if (&mut input)
+                .take(MAX_RECORD_BYTES as u64 + 1)
+                .read_until(b'\n', &mut bytes)?
+                == 0
+            {
+                return Ok(());
+            }
+            if bytes.last() == Some(&b'\n') {
+                bytes.pop();
+            } else if bytes.len() > MAX_RECORD_BYTES {
+                input.skip_until(b'\n')?;
+                continue;
+            }
+            let line = String::from_utf8_lossy(&bytes);
+            let line = line.trim_end_matches('\r');
+            if !line.trim().is_empty() && matches_filter(line, self.filter.as_deref()) {
+                visit(line);
+            }
+        }
     }
 
     /// Emit the last `count` matching records, oldest first. In follow mode,
