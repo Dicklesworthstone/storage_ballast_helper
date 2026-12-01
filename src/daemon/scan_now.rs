@@ -75,7 +75,20 @@ impl ScanNowScope {
             })?;
             let path_identity = directory_identity(&requested)?;
             let mut authorized = None;
-            for root in &scanner.root_paths {
+            // Direct selections must not canonicalize unrelated roots on
+            // unavailable volumes before checking their own configured root.
+            // Other spellings still receive the same native alias checks.
+            let roots = scanner
+                .root_paths
+                .iter()
+                .filter(|root| requested.starts_with(root))
+                .chain(
+                    scanner
+                        .root_paths
+                        .iter()
+                        .filter(|root| !requested.starts_with(root)),
+                );
+            for root in roots {
                 let Ok(resolved_root) = root.canonicalize() else {
                     continue;
                 };
@@ -206,7 +219,7 @@ impl ScanNowScope {
             && self.paths.iter().all(|path| path.authorized(scanner))
     }
 
-    fn configuration_current(&self, scanner: &ScannerConfig) -> bool {
+    pub(crate) fn configuration_current(&self, scanner: &ScannerConfig) -> bool {
         self.dispatch
             .as_ref()
             .is_none_or(|(policy, epoch)| policy.read().epoch == *epoch)
@@ -453,6 +466,10 @@ pub(crate) struct ScanNowQueue {
 }
 
 impl ScanNowQueue {
+    pub(crate) fn epoch(&self) -> u64 {
+        self.policy.read().epoch
+    }
+
     pub(crate) fn enqueue(
         &mut self,
         scopes: Vec<ScanNowScope>,
@@ -523,16 +540,12 @@ impl ScanNowQueue {
     ) -> usize {
         let before = self.pending.len();
         self.pending.retain_mut(|pending| {
-            // Signal admission uses worker-captured root identities. Renew
-            // them and marker protections on the scanner before traversal and
-            // on the executor before mutation. Never block the signal path's
-            // monitor thread on synchronous filesystem lookups.
-            let current = if pending.scope.is_signal() {
-                pending.scope.configuration_current(scanner)
-            } else {
-                pending.scope.authorized(scanner)
-            };
-            if !current {
+            // Explicit and signal admission both use worker-captured root
+            // identities. Renew those and marker protections on the scanner
+            // before traversal and on the executor before every mutation.
+            // Queue refresh runs on the monitor, where native revalidation
+            // could block pressure relief on an unavailable filesystem.
+            if !pending.scope.configuration_current(scanner) {
                 return false;
             }
             pending.response = pending.scope.mount.as_ref().and_then(|mount| {

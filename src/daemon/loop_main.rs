@@ -2188,19 +2188,28 @@ fn send_worker_report(
 /// main loop's state (the self monitor, the ballast coordinator).
 pub const CONTROL_CHANNEL_CAP: usize = 16;
 
+/// Retain occupied native slots even after their control requests expire.
+/// Requests sharing a root or a previously observed owner share one slot;
+/// aliases without ownership evidence remain subject to this global limit.
+const SCAN_ADMISSION_WORKER_LIMIT: usize = 2;
+
 /// The monitor claims a queued command before mutating state. The connection
 /// worker can cancel an unclaimed command when its reply deadline expires.
 #[derive(Debug)]
 struct ControlAdmission {
     deadline: Instant,
-    available: AtomicBool,
+    state: AtomicU8,
 }
 
 impl ControlAdmission {
+    const PENDING: u8 = 0;
+    const STARTED: u8 = 1;
+    const CANCELLED: u8 = 2;
+
     fn new(budget: Duration) -> Self {
         Self {
             deadline: Instant::now() + budget,
-            available: AtomicBool::new(true),
+            state: AtomicU8::new(Self::PENDING),
         }
     }
 
@@ -2208,8 +2217,30 @@ impl ControlAdmission {
         Instant::now() >= self.deadline
     }
 
+    fn pending(&self) -> bool {
+        !self.expired() && self.state.load(Ordering::Acquire) == Self::PENDING
+    }
+
+    fn cancel(&self) {
+        let _ = self.state.compare_exchange(
+            Self::PENDING,
+            Self::CANCELLED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+
     fn try_start(&self) -> bool {
-        !self.expired() && self.available.swap(false, Ordering::AcqRel)
+        !self.expired()
+            && self
+                .state
+                .compare_exchange(
+                    Self::PENDING,
+                    Self::STARTED,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
     }
 
     fn expired_response() -> ControlResponse {
@@ -2226,13 +2257,21 @@ impl ControlAdmission {
                 "the daemon stopped handling the queued command before it started",
             ),
         };
-        if self.available.swap(false, Ordering::AcqRel) {
-            ControlResponse::failure(code, before_start)
-        } else {
+        let previous = match self.state.compare_exchange(
+            Self::PENDING,
+            Self::CANCELLED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(state) | Err(state) => state,
+        };
+        if previous == Self::STARTED {
             ControlResponse::failure(
                 code,
                 "the daemon admitted the command but its outcome is unknown; inspect status before retrying",
             )
+        } else {
+            ControlResponse::failure(code, before_start)
         }
     }
 }
@@ -2256,6 +2295,32 @@ enum MainLoopCommand {
         admission: Arc<ControlAdmission>,
         reply: Sender<ControlResponse>,
     },
+}
+
+/// Routing hints only: a previous observation may serialize requests, never
+/// authorize them. Keep the root spelling too when ownership changes.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum ScanAdmissionOwner {
+    Filesystem(PressureObservationKey),
+    Root(PathBuf),
+    Unresolved,
+}
+
+struct PendingScanAdmission {
+    owners: HashSet<ScanAdmissionOwner>,
+    epoch: u64,
+    force: bool,
+    admission: Arc<ControlAdmission>,
+    reply: Option<Sender<ControlResponse>>,
+    worker: thread::JoinHandle<std::result::Result<Vec<ScanNowScope>, ControlResponse>>,
+}
+
+struct ScanAdmissionWake(Sender<MainLoopCommand>);
+
+impl Drop for ScanAdmissionWake {
+    fn drop(&mut self) {
+        let _ = self.0.try_send(MainLoopCommand::Wake);
+    }
 }
 
 /// Pending operator batches own their reply until all started native work has
@@ -4406,6 +4471,7 @@ pub struct MonitoringDaemon {
     control_rx: Receiver<MainLoopCommand>,
     control_server: Option<ControlServer>,
     pending_control: Vec<MainLoopCommand>,
+    pending_scan_admissions: Vec<PendingScanAdmission>,
     pending_ballast_control: Vec<PendingBallastControl>,
     next_ballast_control_id: u64,
     pending_state_replies: Vec<Sender<()>>,
@@ -6689,6 +6755,7 @@ impl MonitoringDaemon {
             control_rx,
             control_server: None,
             pending_control: Vec::new(),
+            pending_scan_admissions: Vec::new(),
             pending_ballast_control: Vec::new(),
             next_ballast_control_id: 0,
             pending_state_replies: Vec::new(),
@@ -7458,6 +7525,7 @@ impl MonitoringDaemon {
                     // A worker's wake can arrive just before its thread exits.
                     // Retry completion without waiting for the next pressure
                     // tick or spawning another worker over the occupied slot.
+                    self.poll_scan_admissions();
                     self.poll_ballast_control();
                     // Consume uncovered-volume probes before their evidence
                     // expires, without running a faster pressure-control tick.
@@ -7507,6 +7575,7 @@ impl MonitoringDaemon {
 
     /// Run everything the control socket queued for the main loop.
     fn drain_control_commands(&mut self) {
+        self.poll_scan_admissions();
         let mut commands = std::mem::take(&mut self.pending_control);
         while let Ok(command) = self.control_rx.try_recv() {
             commands.push(command);
@@ -7524,41 +7593,7 @@ impl MonitoringDaemon {
                     admission,
                     reply,
                 } => {
-                    if admission.expired() {
-                        let _ = reply.try_send(ControlAdmission::expired_response());
-                        continue;
-                    }
-                    let scopes = ScanNowScope::capture(&paths, force, &self.config.scanner)
-                        .and_then(|scope| {
-                            scope.partition(|path| {
-                                self.fs_collector
-                                    .collect(path)
-                                    .ok()
-                                    .map(|stats| stats.mount_point)
-                            })
-                        });
-                    let response = match scopes {
-                        Ok(_) if !admission.try_start() => ControlAdmission::expired_response(),
-                        Ok(scopes) => {
-                            let paths: Vec<PathBuf> =
-                                scopes.iter().flat_map(ScanNowScope::paths).collect();
-                            let enqueued = self
-                                .scan_now_queue
-                                .lock()
-                                .enqueue(scopes, CONTROL_CHANNEL_CAP);
-                            match enqueued {
-                                Ok(()) => ControlResponse::success(json!({
-                                    "queued": true,
-                                    "paths": paths,
-                                    "force": force,
-                                    "note": "the selected paths will be reconciled under current filesystem pressure and safety policy",
-                                })),
-                                Err(error) => ControlResponse::failure("busy", error),
-                            }
-                        }
-                        Err(error) => ControlResponse::failure("bad_request", error),
-                    };
-                    let _ = reply.try_send(response);
+                    self.queue_scan_admission(paths, force, admission, reply);
                 }
                 MainLoopCommand::Ballast {
                     action,
@@ -7569,7 +7604,204 @@ impl MonitoringDaemon {
                 }
             }
         }
+        self.poll_scan_admissions();
         self.poll_ballast_control();
+    }
+
+    /// Schedule using in-memory hints. Native scope and mount proof belong to
+    /// the retained worker; no lookup here may touch a selected filesystem.
+    fn scan_admission_owners(&self, paths: &[PathBuf]) -> HashSet<ScanAdmissionOwner> {
+        let paths = if paths.is_empty() {
+            &self.config.scanner.root_paths
+        } else {
+            paths
+        };
+        let mut owners = HashSet::new();
+        for path in paths {
+            let Some(root) = self
+                .config
+                .scanner
+                .root_paths
+                .iter()
+                .filter(|root| path.starts_with(root))
+                .max_by_key(|root| root.components().count())
+            else {
+                // Unresolved aliases share one slot until native validation
+                // identifies them. Varying their spelling must not fill it.
+                owners.insert(ScanAdmissionOwner::Unresolved);
+                continue;
+            };
+            owners.insert(ScanAdmissionOwner::Root(root.clone()));
+            if let Some(source) = self
+                .pressure_observation_recovery
+                .sources
+                .iter()
+                .filter(|(source, _)| path.starts_with(source) && source.starts_with(root))
+                .max_by_key(|(source, _)| source.components().count())
+                .map(|(_, source)| source)
+            {
+                owners.insert(ScanAdmissionOwner::Filesystem(source.key.clone()));
+            }
+        }
+        owners
+    }
+
+    fn queue_scan_admission(
+        &mut self,
+        paths: Vec<PathBuf>,
+        force: bool,
+        admission: Arc<ControlAdmission>,
+        reply: Sender<ControlResponse>,
+    ) {
+        if !admission.pending() {
+            let _ = reply.try_send(ControlAdmission::expired_response());
+            return;
+        }
+        let owners = self.scan_admission_owners(&paths);
+        if self.pending_scan_admissions.len() >= SCAN_ADMISSION_WORKER_LIMIT
+            || self
+                .pending_scan_admissions
+                .iter()
+                .any(|pending| !pending.owners.is_disjoint(&owners))
+        {
+            let _ = reply.try_send(ControlResponse::failure(
+                "busy",
+                "scan scope validation workers are busy; retry after pending validation completes",
+            ));
+            return;
+        }
+        let shutdown = self.signal_handler.shutdown_token();
+        if shutdown.load(Ordering::Acquire) {
+            let _ = reply.try_send(ControlResponse::failure(
+                "unavailable",
+                "the daemon is shutting down",
+            ));
+            return;
+        }
+        let scanner = self.config.scanner.clone();
+        let epoch = self.scan_now_queue.lock().epoch();
+        let platform = Arc::clone(&self.platform);
+        let permission = Arc::clone(&admission);
+        let wake = ScanAdmissionWake(self.control_tx.clone());
+        let worker = thread::Builder::new()
+            .name("sbh-scan-admission".into())
+            .spawn(move || {
+                let _wake = wake;
+                let allowed = || permission.pending() && !shutdown.load(Ordering::Acquire);
+                if !allowed() {
+                    return Err(ControlAdmission::expired_response());
+                }
+                let scope = ScanNowScope::capture(&paths, force, &scanner)
+                    .map_err(|error| ControlResponse::failure("bad_request", error))?;
+                // A new selected path need not have a cached pressure sample.
+                // Collect its complete native owner frame on this worker.
+                // Later pressure ticks independently decide when it can run.
+                let collector = FsStatsCollector::new(platform, Duration::ZERO);
+                scope
+                    .partition(|path| {
+                        allowed()
+                            .then(|| collector.collect_admission_sample(path).ok())
+                            .flatten()
+                            .map(|sample| sample.stats.mount_point)
+                    })
+                    .map_err(|error| ControlResponse::failure("unavailable", error))
+            });
+        match worker {
+            Ok(worker) => self.pending_scan_admissions.push(PendingScanAdmission {
+                owners,
+                epoch,
+                force,
+                admission,
+                reply: Some(reply),
+                worker,
+            }),
+            Err(error) => {
+                let _ = reply.try_send(ControlResponse::failure(
+                    "unavailable",
+                    format!("cannot start scan scope validation: {error}"),
+                ));
+            }
+        }
+    }
+
+    /// A cancelled command loses its reply and authority immediately, but its
+    /// native slot stays occupied until the thread finishes. Never join a live
+    /// worker or revalidate a pathname on the monitoring thread.
+    fn poll_scan_admissions(&mut self) {
+        let epoch = self.scan_now_queue.lock().epoch();
+        let shutting_down = self.signal_handler.should_shutdown();
+        let mut index = 0;
+        while index < self.pending_scan_admissions.len() {
+            let pending = &mut self.pending_scan_admissions[index];
+            let refusal = if !pending.admission.pending() {
+                Some(ControlAdmission::expired_response())
+            } else if pending.epoch != epoch {
+                Some(ControlResponse::failure(
+                    "cancelled",
+                    "scan scope validation was cancelled by config reload; request the desired scope again",
+                ))
+            } else if shutting_down {
+                Some(ControlResponse::failure(
+                    "unavailable",
+                    "the daemon stopped before scan scope validation completed",
+                ))
+            } else {
+                None
+            };
+            if let Some(response) = refusal {
+                pending.admission.cancel();
+                if let Some(reply) = pending.reply.take() {
+                    let _ = reply.try_send(response);
+                }
+            }
+            if !pending.worker.is_finished() {
+                index += 1;
+                continue;
+            }
+            let pending = self.pending_scan_admissions.swap_remove(index);
+            let outcome = pending.worker.join();
+            let Some(reply) = pending.reply else {
+                continue;
+            };
+            let response = match outcome {
+                Ok(Ok(scopes))
+                    if scopes
+                        .iter()
+                        .any(|scope| !scope.configuration_current(&self.config.scanner)) =>
+                {
+                    ControlResponse::failure(
+                        "cancelled",
+                        "the configured scan scope changed during native validation",
+                    )
+                }
+                Ok(Ok(_)) if !pending.admission.try_start() => {
+                    ControlAdmission::expired_response()
+                }
+                Ok(Ok(scopes)) => {
+                    let paths: Vec<PathBuf> =
+                        scopes.iter().flat_map(ScanNowScope::paths).collect();
+                    match self
+                        .scan_now_queue
+                        .lock()
+                        .enqueue(scopes, CONTROL_CHANNEL_CAP)
+                    {
+                        Ok(()) => ControlResponse::success(json!({
+                            "queued": true,
+                            "paths": paths,
+                            "force": pending.force,
+                            "note": "the selected paths will be reconciled under current filesystem pressure and safety policy",
+                        })),
+                        Err(error) => ControlResponse::failure("busy", error),
+                    }
+                }
+                Ok(Err(response)) => response,
+                Err(_) => ControlResponse::failure(
+                    "unavailable",
+                    "scan scope validation worker panicked",
+                ),
+            };
+            let _ = reply.try_send(response);
+        }
     }
 
     /// Answer the `status` requests that waited for this tick's state write.
@@ -13203,6 +13435,7 @@ impl MonitoringDaemon {
                     }
                     self.pending_signal_roots.clear();
                     let revoked_scans = self.scan_now_queue.lock().revoke();
+                    self.poll_scan_admissions();
                     if revoked_scans > 0 {
                         self.logger_handle.send(ActivityEvent::Info {
                             message: format!("cancelled {revoked_scans} pending operator scans after config reload; request the desired scope again"),
@@ -20780,8 +21013,22 @@ mod tests {
         assert_eq!(result.try_recv().unwrap().error.unwrap().code, "timeout");
         assert!(daemon.scan_now_queue.lock().paths().is_empty());
 
+        let cancelled = ControlAdmission::new(Duration::from_secs(60));
+        cancelled.cancel();
+        assert!(!cancelled.try_start());
+        assert!(
+            cancelled
+                .close_wait(RecvTimeoutError::Timeout)
+                .error
+                .unwrap()
+                .message
+                .contains("before it started"),
+            "a cancelled admission is not an unknown mutation outcome"
+        );
+
         let admitted = ControlAdmission::new(Duration::from_secs(60));
         assert!(admitted.try_start());
+        admitted.cancel();
         assert!(
             admitted
                 .close_wait(crossbeam_channel::RecvTimeoutError::Timeout)
@@ -24655,7 +24902,237 @@ mod tests {
             .unwrap();
         daemon.pending_control.push(command);
         daemon.drain_control_commands();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !client.is_finished() {
+            daemon.drain_control_commands();
+            assert!(Instant::now() < deadline, "operator admission did not finish");
+            thread::sleep(Duration::from_millis(1));
+        }
         client.join().unwrap()
+    }
+
+    #[cfg(unix)]
+    fn hold_first_scan_admission(daemon: &mut MonitoringDaemon) -> (Receiver<()>, Sender<()>) {
+        let (entered_tx, entered_rx) = bounded(1);
+        let (resume_tx, resume_rx) = bounded(1);
+        let monitor = thread::current().id();
+        let first = AtomicBool::new(true);
+        daemon.platform = Arc::new(ReloadProbePlatform {
+            inner: Arc::clone(&daemon.platform),
+            before_probe: Box::new(move || {
+                if first.swap(false, Ordering::AcqRel) {
+                    assert_ne!(
+                        thread::current().id(),
+                        monitor,
+                        "native admission ran on the monitor"
+                    );
+                    entered_tx.send(()).unwrap();
+                    resume_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+                }
+            }),
+        });
+        (entered_rx, resume_tx)
+    }
+
+    #[cfg(unix)]
+    fn queue_test_scan_admission(
+        daemon: &mut MonitoringDaemon,
+        path: PathBuf,
+        admission: Arc<ControlAdmission>,
+    ) -> Receiver<ControlResponse> {
+        let (reply, result) = bounded(1);
+        daemon.pending_control.push(MainLoopCommand::ScanNow {
+            paths: vec![path],
+            force: true,
+            admission,
+            reply,
+        });
+        daemon.drain_control_commands();
+        result
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scoped_scan_now_keeps_monitor_and_peer_live_while_native_admission_blocks() {
+        let mut fixture = RegretDaemonFixture::new();
+        let daemon = &mut fixture.daemon;
+        let root = daemon.config.scanner.root_paths[0].clone();
+        let peer = fixture.directory.path().join("peer");
+        std::fs::create_dir(&peer).unwrap();
+        daemon.config.scanner.root_paths.push(peer.clone());
+        let (entered, resume) = hold_first_scan_admission(daemon);
+        let admission = Arc::new(ControlAdmission::new(Duration::from_secs(60)));
+        let stalled = queue_test_scan_admission(daemon, root.clone(), Arc::clone(&admission));
+        entered.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(stalled.is_empty());
+        assert_eq!(daemon.pending_scan_admissions.len(), 1);
+
+        let (state_reply, state_result) = bounded(1);
+        daemon
+            .pending_control
+            .push(MainLoopCommand::WriteState(state_reply));
+        let duplicate = queue_test_scan_admission(
+            daemon,
+            root.clone(),
+            Arc::new(ControlAdmission::new(Duration::from_secs(60))),
+        );
+        assert_eq!(duplicate.try_recv().unwrap().error.unwrap().code, "busy");
+        assert_eq!(daemon.pending_state_replies.len(), 1);
+        daemon.flush_state_replies();
+        assert!(state_result.try_recv().is_ok());
+
+        let healthy = queue_test_scan_admission(
+            daemon,
+            peer.clone(),
+            Arc::new(ControlAdmission::new(Duration::from_secs(60))),
+        );
+        assert!(daemon.check_pressure().is_ok(), "native admission held up pressure sampling");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let healthy = loop {
+            daemon.drain_control_commands();
+            if let Ok(reply) = healthy.try_recv() {
+                break reply;
+            }
+            assert!(Instant::now() < deadline, "healthy peer waited for unavailable root");
+            thread::sleep(Duration::from_millis(1));
+        };
+        assert!(healthy.ok, "{healthy:?}");
+        assert_eq!(daemon.scan_now_queue.lock().paths(), vec![peer.clone()]);
+        assert_eq!(daemon.pending_scan_admissions.len(), 1);
+
+        // A client timeout cancels an unclaimed command. Its native thread
+        // still owns the slot, so retrying cannot accumulate stuck workers.
+        assert!(admission.close_wait(RecvTimeoutError::Timeout).error.is_some());
+        daemon.drain_control_commands();
+        assert_eq!(stalled.try_recv().unwrap().error.unwrap().code, "timeout");
+        let retry = queue_test_scan_admission(
+            daemon,
+            root,
+            Arc::new(ControlAdmission::new(Duration::from_secs(60))),
+        );
+        assert_eq!(retry.try_recv().unwrap().error.unwrap().code, "busy");
+        assert_eq!(daemon.pending_scan_admissions.len(), 1);
+        resume.send(()).unwrap();
+        while !daemon.pending_scan_admissions.is_empty() {
+            daemon.drain_control_commands();
+            assert!(Instant::now() < deadline, "finished native admission retained its slot");
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(daemon.scan_now_queue.lock().paths(), vec![peer]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scoped_scan_now_revokes_native_admission_on_reload_and_shutdown() {
+        for change in ["protection", "unchanged-scope", "shutdown"] {
+            let mut fixture = RegretDaemonFixture::new();
+            let daemon = &mut fixture.daemon;
+            let root = daemon.config.scanner.root_paths[0].clone();
+            let platform = Arc::clone(&daemon.platform);
+            let (entered, resume) = hold_first_scan_admission(daemon);
+            let reply = queue_test_scan_admission(
+                daemon,
+                root.clone(),
+                Arc::new(ControlAdmission::new(Duration::from_secs(60))),
+            );
+            entered.recv_timeout(Duration::from_secs(10)).unwrap();
+            // The pending worker keeps its captured platform. Reload itself
+            // uses the normal fixture, so no test gate can mask its behavior.
+            daemon.platform = platform;
+            if change == "shutdown" {
+                daemon
+                    .signal_handler
+                    .shutdown_token()
+                    .store(true, Ordering::Release);
+                daemon.drain_control_commands();
+            } else {
+                let mut updated = daemon.config.clone();
+                updated.notifications.min_notify_interval_secs += 1;
+                if change == "protection" {
+                    updated
+                        .scanner
+                        .protected_paths
+                        .push(root.display().to_string());
+                }
+                std::fs::write(
+                    &updated.paths.config_file,
+                    toml::to_string(&updated).unwrap(),
+                )
+                .unwrap();
+                let (scan_tx, _scan_rx) = bounded(1);
+                daemon.handle_config_reload(&scan_tx);
+            }
+            let response = reply.try_recv().unwrap();
+            assert!(!response.ok, "{change}");
+            assert_eq!(
+                response.error.unwrap().code,
+                if change == "shutdown" { "unavailable" } else { "cancelled" },
+                "{change}",
+            );
+            assert_eq!(daemon.pending_scan_admissions.len(), 1, "{change}");
+            resume.send(()).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !daemon.pending_scan_admissions.is_empty() {
+                daemon.drain_control_commands();
+                assert!(Instant::now() < deadline, "{change}: native slot did not drain");
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert!(daemon.scan_now_queue.lock().paths().is_empty(), "{change}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scoped_scan_now_admits_a_new_selection_without_a_cached_pressure_sample() {
+        let mut fixture = RegretDaemonFixture::new();
+        let selected = fixture.daemon.config.scanner.root_paths[0].join("selected");
+        std::fs::create_dir(&selected).unwrap();
+        fixture.daemon.fs_collector = FsStatsCollector::new_background(
+            Arc::clone(&fixture.daemon.platform),
+            Duration::from_secs(60),
+            Duration::from_secs(120),
+        );
+        let response = submit_operator_scan(&mut fixture.daemon, vec![selected.clone()], true);
+        assert!(response.ok, "{response:?}");
+        assert_eq!(fixture.daemon.scan_now_queue.lock().paths(), vec![selected]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scoped_scan_now_refresh_preserves_worker_alias_and_marker_checks() {
+        for change in ["replaced-directory", "protection-marker"] {
+            let mut fixture = RegretDaemonFixture::new();
+            let root = fixture.daemon.config.scanner.root_paths[0].clone();
+            let selected = root.join("selected");
+            std::fs::create_dir(&selected).unwrap();
+            assert!(submit_operator_scan(&mut fixture.daemon, vec![selected.clone()], true).ok);
+            match change {
+                "replaced-directory" => {
+                    std::fs::rename(&selected, root.join("previous")).unwrap();
+                    std::fs::create_dir(&selected).unwrap();
+                }
+                "protection-marker" => {
+                    std::fs::write(selected.join(".sbh-protect"), b"").unwrap();
+                }
+                _ => unreachable!(),
+            }
+            let candidate = selected.join("artifact");
+            std::fs::write(&candidate, b"preserve").unwrap();
+            fixture.daemon.check_pressure().unwrap();
+            let physical = fixture.daemon.worst_filesystem_response().unwrap();
+            fixture.daemon.refresh_operator_scans(&[physical]);
+            // Refresh only checks memory. Native scope proof still refuses
+            // the changed directory/marker at the scanner and mutation gates.
+            let claim = ScanNowClaim::take(&fixture.daemon.scan_now_queue, Instant::now()).unwrap();
+            let request = claim.request();
+            let scope = request.scan_now.as_ref().unwrap();
+            assert!(!scope.authorized(&fixture.daemon.config.scanner), "{change}");
+            assert!(
+                !scope.authorizes_candidate(&candidate, &fixture.daemon.config.scanner),
+                "{change}"
+            );
+            assert_eq!(std::fs::read(candidate).unwrap(), b"preserve", "{change}");
+        }
     }
 
     #[cfg(unix)]
@@ -24823,6 +25300,7 @@ mod tests {
             },
             PlatformPaths::default(),
         ));
+        fixture.daemon.platform = Arc::clone(&platform);
         fixture.daemon.fs_collector = FsStatsCollector::new(platform, Duration::ZERO);
         assert!(submit_operator_scan(&mut fixture.daemon, vec![nested.clone()], true).ok);
         let response = PressureResponse {
