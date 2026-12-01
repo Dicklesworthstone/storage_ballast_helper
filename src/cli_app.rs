@@ -18836,18 +18836,24 @@ fn cleanup_root_skip(
     {
         return Some(SkipReason::IdentityMismatch);
     }
-    if follow_symlinks && resolved.as_path() != path {
+    let destination_owner = if follow_symlinks && resolved.as_path() != path {
         // A followed link may lead to another selected root. Both selected
         // spellings must still be live; an unselected destination has no authority.
-        let destination = roots
+        let Some((destination, _)) = roots
             .iter()
             .filter_map(|root| root.binding.as_ref().ok())
             .filter(|(root, _)| resolved.starts_with(root))
-            .max_by_key(|(root, _)| root.components().count());
-        if !destination.is_some_and(|(root, _)| root == owner || live_binding(root).is_some()) {
+            .max_by_key(|(root, _)| root.components().count())
+        else {
+            return Some(SkipReason::IdentityMismatch);
+        };
+        if destination != owner && live_binding(destination).is_none() {
             return Some(SkipReason::IdentityMismatch);
         }
-    }
+        destination
+    } else {
+        owner
+    };
     // A recursive candidate can enclose another requested root. Verify that
     // boundary too. A previously missing root that appears during the walk
     // supplied no initial identity; it cannot acquire authority through a
@@ -18860,9 +18866,13 @@ fn cleanup_root_skip(
                     return Some(SkipReason::IdentityMismatch);
                 }
             Err(_) if root.requested.canonicalize().is_ok_and(|appeared| {
-                appeared != *owner && appeared.starts_with(owner)
-                    && (path.starts_with(&appeared) || appeared.starts_with(path)
-                        || resolved.starts_with(&appeared) || appeared.starts_with(&resolved))
+                // A new boundary on either side of a followed link also
+                // protects the candidate's descendants and ancestors.
+                let overlaps = |candidate: &Path, scope: &Path| {
+                    appeared.starts_with(scope)
+                        && (candidate.starts_with(&appeared) || appeared.starts_with(candidate))
+                };
+                (overlaps(path, owner) || overlaps(&resolved, destination_owner))
                     && live_binding(&appeared).is_none()
             }) => return Some(SkipReason::IdentityUnavailable),
             _ => {}
@@ -23898,6 +23908,36 @@ mod tests {
         assert_eq!(cleanup_root_skip(&roots, &shortcut, true, false), Some(SkipReason::IdentityMismatch));
         assert_eq!(check(&artifact), Some(SkipReason::IdentityMismatch));
         assert_eq!(check(&peer), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cross_root_cleanup_honors_new_destination_boundaries_through_a_link() {
+        let fixture = tempfile::tempdir_in("/tmp").unwrap();
+        let base = fixture.path().canonicalize().unwrap();
+        let origin = base.join("origin");
+        let destination = base.join("destination");
+        let shortcut = origin.join("shortcut");
+        let missing = destination.join("target/new-root");
+        std::fs::create_dir(&origin).unwrap();
+        std::fs::create_dir_all(destination.join("target/peer")).unwrap();
+        std::os::unix::fs::symlink(&destination, &shortcut).unwrap();
+        let roots = capture_cleanup_roots(&[origin, destination.clone(), missing.clone()]);
+        let check = |path: &Path| cleanup_root_skip(&roots, path, true, false);
+
+        assert_eq!(check(&shortcut.join("target")), None);
+        std::fs::create_dir_all(missing.join("leaf")).unwrap();
+        for spelling in [&shortcut, &destination] {
+            for involved in ["target", "target/new-root", "target/new-root/leaf"] {
+                assert_eq!(
+                    check(&spelling.join(involved)),
+                    Some(SkipReason::IdentityUnavailable),
+                    "{}",
+                    spelling.join(involved).display()
+                );
+            }
+            assert_eq!(check(&spelling.join("target/peer")), None);
+        }
     }
 
     #[cfg(unix)]
