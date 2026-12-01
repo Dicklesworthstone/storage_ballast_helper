@@ -16929,16 +16929,8 @@ fn run_clean(cli: &Cli, args: &CleanArgs) -> Result<(), CliError> {
 
     let bindings = capture_cleanup_roots(&raw_roots);
     let verify_goals = args.require_target || (args.target_free_inodes.is_some() && !args.dry_run);
-    if verify_goals {
-        for root in &bindings {
-            if let Err(error) = &root.binding {
-                return Err(CliError::Runtime(format!(
-                    "cannot verify cleanup root {}: {error}",
-                    root.requested.display()
-                )));
-            }
-        }
-    }
+    // Each captured root keeps its own recovery result. An unavailable peer
+    // cannot stop work whose original root and mutation scope still verify.
     let root_paths: Vec<PathBuf> = bindings
         .iter()
         .filter_map(|root| match &root.binding {
@@ -16956,6 +16948,11 @@ fn run_clean(cli: &Cli, args: &CleanArgs) -> Result<(), CliError> {
         .collect();
 
     if root_paths.is_empty() {
+        if verify_goals && !bindings.is_empty() {
+            return Err(CliError::Runtime(
+                "cannot verify any requested cleanup root".to_string(),
+            ));
+        }
         return Err(CliError::User("no valid scan paths found".to_string()));
     }
 
@@ -20045,12 +20042,6 @@ fn run_emergency(cli: &Cli, args: &EmergencyArgs) -> Result<(), CliError> {
         let path = &root.requested;
         match &root.binding {
             Ok((resolved, _)) => root_paths.push(resolved.clone()),
-            Err(error) if args.require_target || args.target_free_inodes.is_some() => {
-                return Err(CliError::Runtime(format!(
-                    "cannot verify emergency recovery path {}: {error}",
-                    path.display(),
-                )));
-            }
             Err(error) => {
                 if output_mode(cli) == OutputMode::Human {
                     eprintln!("Warning: skipping invalid path {}: {error}", path.display());
@@ -20060,6 +20051,11 @@ fn run_emergency(cli: &Cli, args: &EmergencyArgs) -> Result<(), CliError> {
     }
 
     if root_paths.is_empty() {
+        if (args.require_target || args.target_free_inodes.is_some()) && !recovery_roots.is_empty() {
+            return Err(CliError::Runtime(
+                "cannot verify any requested emergency recovery root".to_string(),
+            ));
+        }
         return Err(CliError::User("no valid scan paths found".to_string()));
     }
 

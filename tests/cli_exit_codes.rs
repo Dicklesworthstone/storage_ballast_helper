@@ -530,6 +530,94 @@ fn cleanup_byte_target_reports_capacity_and_can_require_it() {
     }
 }
 
+/// A missing requested volume cannot prevent recovery of an independently
+/// verified live root, nor disappear from the final capacity report.
+#[cfg(unix)]
+#[test]
+fn verified_cleanup_recovers_live_roots_and_reports_missing_peers() {
+    for command in ["clean", "emergency"] {
+        for inode_goal in [false, true] {
+            let directory = tempfile::tempdir_in("/tmp").unwrap();
+            let config = config_in(directory.path());
+            let root = directory.path().join("root").canonicalize().unwrap();
+            let missing = directory.path().join("unavailable-volume");
+            let cache = root.join("cache");
+            fs::create_dir(&cache).unwrap();
+            fs::write(
+                cache.join("CACHEDIR.TAG"),
+                "Signature: 8a477f597d28d172789f06886806bc55\n",
+            )
+            .unwrap();
+            fs::write(cache.join("payload.bin"), vec![7_u8; 262_144]).unwrap();
+            fs::write(root.join("keep.txt"), "keep ordinary data").unwrap();
+            let table = serde_json::json!({"mounts": [{
+                "path": &root, "fs_type": "ext4",
+                "total": 1_000_000, "free": 1_000,
+                "inodes": {"total": 1_000, "free": 10, "available": 1}
+            }]});
+            let run = || {
+                let mut process = Command::new(common::sbh_bin_path());
+                process
+                    .arg("--config")
+                    .arg(&config)
+                    .args(["--json", command, "--yes", "--require-target"])
+                    .args(["--target-free", if inode_goal { "0" } else { "10" }])
+                    // The failing path comes first to expose the old global
+                    // early return before the valid peer could be scanned.
+                    .arg(&missing)
+                    .arg(&root)
+                    .env("SBH_TEST_MODE", "1")
+                    .env("SBH_TEST_FS_STATS", table.to_string())
+                    .env("SBH_USE_XDG_PATHS", "1")
+                    .env("XDG_CONFIG_HOME", directory.path().join("config"))
+                    .env("XDG_DATA_HOME", directory.path().join("data"))
+                    .env("XDG_STATE_HOME", directory.path().join("state"));
+                if inode_goal {
+                    process.args(["--target-free-inodes", "10"]);
+                }
+                if command == "clean" {
+                    process.args(["--no-quarantine", "--min-score", "0"]);
+                } else {
+                    process
+                        .args(["--min-age", "0", "--receipt-dir"])
+                        .arg(directory.path().join("receipts"));
+                }
+                process.output().expect("run verified multi-root cleanup")
+            };
+
+            let recovered = run();
+            assert_eq!(recovered.status.code(), Some(4), "{recovered:?}");
+            let report: serde_json::Value =
+                serde_json::from_slice(&recovered.stdout).unwrap();
+            assert_eq!(report["items_deleted"], 1, "{report}");
+            assert_eq!(report["exit_code"], 4, "{report}");
+            let goals = report["recovery_goals"].as_array().unwrap();
+            assert_eq!(goals.len(), 2, "{report}");
+            let unavailable = goals
+                .iter()
+                .find(|goal| goal["path"] == missing.to_str().unwrap())
+                .unwrap();
+            assert!(unavailable["issue"].is_string(), "{report}");
+            assert_eq!(unavailable["targets_met"], false, "{report}");
+            assert!(!cache.exists());
+            assert!(!missing.exists());
+            assert_eq!(
+                fs::read(root.join("keep.txt")).unwrap(),
+                b"keep ordinary data"
+            );
+
+            // No deletion on a second run: observation failure is exit 2,
+            // rather than claiming another partial recovery or success.
+            let repeated = run();
+            assert_eq!(repeated.status.code(), Some(2), "{repeated:?}");
+            let report: serde_json::Value =
+                serde_json::from_slice(&repeated.stdout).unwrap();
+            assert_eq!(report["items_deleted"], 0, "{report}");
+            assert_eq!(report["exit_code"], 2, "{report}");
+        }
+    }
+}
+
 /// An ordinary cleanup can verify a finite inode goal independently of bytes.
 #[test]
 fn clean_reports_inode_recovery_and_fails_closed_without_inode_accounting() {
