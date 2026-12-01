@@ -655,7 +655,7 @@ impl ScannerCandidateIndex {
 
     /// A fresh replay can discover a veto after the shortlist was built.
     /// Record the direct refusal separately from retry backoff.
-    pub(crate) fn mark_observed_veto(&mut self, path: &Path, identity: IndexedIdentity) {
+    pub(crate) fn mark_observed_veto(&mut self, path: &Path, identity: IndexedIdentity) -> bool {
         let row = if self.paths.get(path) == Some(&identity) {
             self.records.get_mut(&identity)
         } else {
@@ -667,6 +667,7 @@ impl ScannerCandidateIndex {
             if !row.safety_state.is_veto() {
                 row.safety_state = CandidateSafetyState::Vetoed;
             }
+            row.may_still_name_object()
         } else if let Ok(Some(mut row)) =
             CandidateIndexRecord::from_binding(path, identity, self.event_generation)
         {
@@ -674,6 +675,9 @@ impl ScannerCandidateIndex {
             // keeping a later replay of their enclosing artifact safe.
             row.safety_state = CandidateSafetyState::Vetoed;
             self.upsert(row);
+            true
+        } else {
+            false
         }
     }
 
@@ -686,12 +690,18 @@ impl ScannerCandidateIndex {
     ) -> bool {
         let mut first = std::collections::HashMap::new();
         let mut dirty = false;
+        let mut unbound = Vec::new();
         for row in observations {
             let Some(identity) = row.identity.map(IndexedIdentity::from) else {
+                if row.vetoed {
+                    unbound.push(row.path);
+                }
                 continue;
             };
             if row.vetoed {
-                self.mark_observed_veto(row.path, identity);
+                if !self.mark_observed_veto(row.path, identity) {
+                    unbound.push(row.path);
+                }
                 // Replay may already have applied it to the in-memory index.
                 dirty = true;
             }
@@ -710,7 +720,11 @@ impl ScannerCandidateIndex {
                 dirty |= self.remember_bridge(row.path, identity);
             }
         }
-        dirty
+        // A witness may have vanished between the walk and publication.
+        // Revoke enclosing positive hints across the newly recorded aliases;
+        // a later walk may re-score them, while older hard vetoes stay intact.
+        let revoked = self.invalidate_paths(unbound);
+        dirty || revoked > 0
     }
 
     fn remember_bridge(&mut self, path: &Path, identity: IndexedIdentity) -> bool {

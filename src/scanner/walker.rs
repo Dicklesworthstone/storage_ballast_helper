@@ -1016,6 +1016,53 @@ fn sample_tree_activity(
 }
 
 impl WalkEntry {
+    /// Whether the walk saw a marker immediately inside an ordinary project
+    /// container. Only these observations can qualify for a narrower veto.
+    #[must_use]
+    pub fn is_source_container(&self, classification: &ArtifactClassification) -> bool {
+        self.metadata.is_dir
+            && self.opaque_tree.is_none()
+            && classification.category == crate::scanner::patterns::ArtifactCategory::Unknown
+            && (self.structural_signals.has_git || self.structural_signals.has_cargo_toml)
+    }
+
+    /// Direct source markers of an ordinary, unclassified project directory.
+    /// Opaque probes may report markers buried inside an artifact, so their
+    /// observations can never establish this narrower boundary.
+    #[must_use]
+    pub fn source_container_markers(
+        &self,
+        classification: &ArtifactClassification,
+    ) -> Vec<(PathBuf, FsIdentity)> {
+        if !self.is_source_container(classification) {
+            return Vec::new();
+        }
+        let mut markers = Vec::new();
+        if self.structural_signals.has_git {
+            let git = self.path.join(".git");
+            let Ok(identity) = identity_for_path(&git, false) else {
+                return Vec::new();
+            };
+            markers.push((git, identity));
+        }
+        if self.structural_signals.has_cargo_toml {
+            // A disappeared or unreadable witness cannot narrow the veto.
+            let count = markers.len();
+            for name in ["Cargo.toml", "cargo.toml"] {
+                let path = self.path.join(name);
+                match identity_for_path(&path, false) {
+                    Ok(id) => markers.push((path, id)),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => return Vec::new(),
+                }
+            }
+            if markers.len() == count {
+                return Vec::new();
+            }
+        }
+        markers
+    }
+
     /// The timestamp this entry's age is measured from.
     ///
     /// Files use their `mtime`. Directories use the newest of their own

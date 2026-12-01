@@ -13716,6 +13716,27 @@ impl ScanSafety {
             .or_default() |= vetoed;
     }
 
+    fn observe_source_marker(&mut self, marker: &Path) {
+        // Keep the marker and every directory containing it. A sibling such
+        // as target/ still needs its own independent admission decision.
+        // Do not follow a linked manifest or worktree marker outside the tree.
+        self.observe(
+            marker,
+            crate::scanner::walker::identity_for_path(marker, false).ok(),
+            true,
+        );
+    }
+
+    fn observed_scopes(&self) -> impl Iterator<Item = SafetyObservation<'_>> + Clone {
+        self.observations
+            .iter()
+            .map(|((path, identity), vetoed)| SafetyObservation {
+                path,
+                identity: *identity,
+                vetoed: *vetoed,
+            })
+    }
+
     /// The recursive walker does not score roots, Git projects or unclassified
     /// directories. Prove that ancestry before sending a pruned unit early.
     fn isolated_opaque(&mut self, path: &Path, patterns: &ArtifactPatternRegistry) -> bool {
@@ -13780,14 +13801,7 @@ impl ScanSafety {
         if rows.is_empty() {
             return;
         }
-        let latest = self
-            .observations
-            .iter()
-            .map(|((path, identity), vetoed)| SafetyObservation {
-                path,
-                identity: *identity,
-                vetoed: *vetoed,
-            });
+        let latest = self.observed_scopes();
         let persisted = index
             .into_iter()
             .flat_map(ScannerCandidateIndex::safety_observations);
@@ -14123,13 +14137,7 @@ fn persist_scanner_index_records(
     // Priority, replay and recursive scoring may disagree about the same
     // binding in one pass. Keep its direct refusal after all upserts; a
     // separately rescored safe sibling stays independently replayable.
-    dirty |= index.remember_pass_safety(safety.observations.iter().map(
-        |((path, identity), vetoed)| SafetyObservation {
-            path,
-            identity: *identity,
-            vetoed: *vetoed,
-        },
-    ));
+    dirty |= index.remember_pass_safety(safety.observed_scopes());
     if !dirty {
         return;
     }
@@ -16712,7 +16720,7 @@ fn scanner_thread_main(
 
             // Skip directories already known to contain .git (project roots).
             if entry.metadata.is_dir && known_git_dirs.contains(&entry.path) {
-                scan_safety.observe(&entry.path.join(".git"), None, true);
+                scan_safety.observe_source_marker(&entry.path.join(".git"));
                 continue;
             }
 
@@ -16756,18 +16764,37 @@ fn scanner_thread_main(
                 .elapsed()
                 .unwrap_or(Duration::ZERO);
 
-            // Skip unknown artifacts to save scoring cycles.
+            // Unknown directories are never nominations. A directly observed
+            // source marker still protects the container, including through
+            // another spelling of its directory in the persistent index.
             if classification.category == crate::scanner::patterns::ArtifactCategory::Unknown {
+                if entry.is_source_container(&classification) {
+                    let markers = entry.source_container_markers(&classification);
+                    if markers.is_empty() {
+                        // The walk saw a marker but cannot renew its binding.
+                        // Hold this pass and revoke stale positive index hints.
+                        scan_safety.observe(&entry.path, None, true);
+                    }
+                    for (marker, identity) in markers {
+                        scan_safety.observe(&marker, Some(identity), true);
+                    }
+                }
                 continue;
             }
 
             // Check for .git before scoring — project roots should never be
             // deletion candidates. This catches cases the priority pre-scan
             // missed (deeper directories, newly created repos).
-            if entry.metadata.is_dir && entry.path.join(".git").exists() {
-                known_git_dirs.insert(entry.path.clone());
-                scan_safety.observe(&entry.path.join(".git"), None, true);
-                continue;
+            if entry.metadata.is_dir {
+                let marker = entry.path.join(".git");
+                if let Ok(identity) = crate::scanner::walker::identity_for_path(&marker, false)
+                    && (identity.kind != crate::scanner::walker::FsEntryKind::Symlink
+                        || marker.exists())
+                {
+                    known_git_dirs.insert(entry.path.clone());
+                    scan_safety.observe(&marker, Some(identity), true);
+                    continue;
+                }
             }
 
             // This entry is classified: the scan cursor must not cache it or
@@ -48838,6 +48865,94 @@ mod tests {
             ready[0].path, other_device.path,
             "another volume cannot contain its alias"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn source_marker_veto_survives_index_restart_without_holding_sibling_output() {
+        use crate::scanner::walker::identity_for_path;
+
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        let project = workspace.join("project");
+        let target = project.join("target");
+        let mirror = dir.path().join("mirror");
+        let alias = mirror.join("project");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(project.join("Cargo.toml"), "[workspace]").unwrap();
+        std::os::unix::fs::symlink(&workspace, &mirror).unwrap();
+        let binding = |path: &Path| Some(identity_for_path(path, false).unwrap());
+        let candidates = || {
+            [&workspace, &project, &target]
+                .map(|path| {
+                    let mut score = test_candidate(path.to_str().unwrap(), 1.0);
+                    score.identity = binding(path);
+                    score
+                })
+                .to_vec()
+        };
+        let ctx = ScannerIndexContext {
+            root_fingerprint: "workspace".into(),
+            config_fingerprint: "source-markers".into(),
+        };
+        let mut index = ScannerCandidateIndex::new(ctx.clone());
+        for score in candidates() {
+            let record =
+                CandidateIndexRecord::from_candidate_score(&score, None, Default::default(), 0)
+                    .unwrap()
+                    .unwrap();
+            index.upsert(record);
+        }
+        let mut safety = ScanSafety::default();
+        safety.observe(&project, binding(&project), false);
+        safety.observe(&alias, binding(&alias), false);
+        safety.observe_source_marker(&alias.join("Cargo.toml"));
+        let mut live = candidates();
+        safety.admit(&mut live, None);
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].path, target);
+
+        assert!(index.remember_pass_safety(safety.observed_scopes()));
+        let checkpoint = dir.path().join("index");
+        index.save_checkpoint(&checkpoint).unwrap();
+        let (restored, status) = ScannerCandidateIndex::load_checkpoint(&checkpoint, ctx);
+        assert_eq!(status, ScannerIndexLoadStatus::Loaded);
+        let ranked = restored.ranked_records(SystemTime::now(), 10);
+        assert_eq!(ranked.len(), 1);
+        assert_eq!(ranked[0].path, target);
+
+        // A witnessed file can disappear before its checkpoint is bound.
+        // Parent scores must not survive unprotected behind an alias bridge.
+        let mut raced = index.clone();
+        let marker = alias.join("Cargo.toml");
+        std::fs::remove_file(&marker).unwrap();
+        assert!(raced.remember_pass_safety(safety.observed_scopes()));
+        raced.evict_stale(SystemTime::now());
+        let ranked = raced.ranked_records(SystemTime::now(), 10);
+        assert_eq!(ranked.len(), 1);
+        assert_eq!(ranked[0].path, target);
+        assert!(
+            raced
+                .get(binding(&project).unwrap().into())
+                .unwrap()
+                .score
+                .is_none()
+        );
+
+        // A fresh marker cannot disprove an earlier recursive hold on the
+        // same project. Keep it even when the event generation has advanced.
+        let mut restored = restored;
+        let mut independent = ScanSafety::default();
+        independent.observe(&alias, binding(&alias), true);
+        assert!(restored.remember_pass_safety(independent.observed_scopes()));
+        restored.mark_event_overflow();
+        std::fs::write(&marker, "[workspace]").unwrap();
+        safety.observe_source_marker(&marker);
+        restored.remember_pass_safety(safety.observed_scopes());
+        restored.evict_stale(SystemTime::now());
+        let mut protected = candidates();
+        safety.admit(&mut protected, Some(&restored));
+        assert!(protected.is_empty());
     }
 
     #[test]
