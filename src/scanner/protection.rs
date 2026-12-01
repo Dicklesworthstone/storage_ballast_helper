@@ -1154,6 +1154,8 @@ pub fn scan_stowaways_bounded(
     let mut entries_examined: usize = 0;
     let mut dirs_opened: usize = 0;
 
+    let managed_git_deadline = crate::scanner::deletion::managed_checkout_deadline();
+
     // Test one entry against every rule, recording a match. Returns `true` when
     // the caller should stop the whole walk (definitive positive under
     // `stop_after_first`).
@@ -1164,8 +1166,20 @@ pub fn scan_stowaways_bounded(
                 .map(|name| name.to_string_lossy().to_string())
                 .unwrap_or_default();
             let relative_path = normalized_relative_path(&root, path);
+            let mut managed_git = None;
             for rule in &rules {
                 if rule.matches(&file_name, &relative_path, is_dir) {
+                    if rule.is_builtin_git_marker()
+                        && *managed_git.get_or_insert_with(|| {
+                            crate::scanner::deletion::managed_checkout_marker(
+                                &root,
+                                path,
+                                managed_git_deadline,
+                            )
+                        })
+                    {
+                        continue;
+                    }
                     matches.push(StowawayMatch {
                         path: path.to_path_buf(),
                         depth,
@@ -1582,6 +1596,15 @@ enum StowawayMatcher {
 }
 
 impl StowawayRule {
+    fn is_builtin_git_marker(&self) -> bool {
+        self.source == SacredPathSource::Builtin
+            && matches!(
+                &self.matcher,
+                StowawayMatcher::ContainsDirName(name) | StowawayMatcher::ExactName(name)
+                    if name == ".git"
+            )
+    }
+
     fn matches(&self, file_name: &str, relative_path: &str, is_dir: bool) -> bool {
         match &self.matcher {
             StowawayMatcher::ContainsDirName(name) => is_dir && file_name == name,

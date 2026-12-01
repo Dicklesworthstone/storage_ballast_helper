@@ -996,7 +996,7 @@ fn is_cargo_home(dir: &Path) -> bool {
 
 /// A regenerable store directly inside a cargo-home root:
 /// `<cargo home>/registry/{cache,src,index}` or `<cargo home>/git/{checkouts,db}`.
-fn is_cargo_cache_store(path: &Path) -> bool {
+pub(crate) fn is_cargo_cache_store(path: &Path) -> bool {
     let (Some(name), Some(root)) = (
         path.file_name().and_then(|name| name.to_str()),
         path.parent(),

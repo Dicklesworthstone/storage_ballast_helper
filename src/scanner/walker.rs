@@ -735,10 +735,12 @@ pub struct OpaqueTreeProbe {
 /// manifest markers, and the Rust build layout one or two levels down
 /// (`debug/deps`, `debug/incremental`, ...).
 fn note_opaque_signal(
+    root: &Path,
     signals: &mut StructuralSignals,
     depth: usize,
     entry: &fs::DirEntry,
     is_dir: bool,
+    managed_git_deadline: Instant,
 ) {
     let name = entry.file_name();
     let Some(name) = name.to_str() else {
@@ -758,7 +760,13 @@ fn note_opaque_signal(
     }
     // A checkout or linked worktree anywhere in the observed tree protects
     // its ancestor. Only positive build-layout evidence has a depth limit.
-    if name.eq_ignore_ascii_case(".git") {
+    if name.eq_ignore_ascii_case(".git")
+        && !crate::scanner::deletion::managed_checkout_marker(
+            root,
+            &entry.path(),
+            managed_git_deadline,
+        )
+    {
         signals.has_git = true;
     }
     if depth <= 2 && is_dir {
@@ -787,6 +795,7 @@ pub(crate) fn opaque_tree_probe(
 ) -> OpaqueTreeProbe {
     let mut allocation = ReclaimableAllocation::default();
     let mut newest: Option<SystemTime> = None;
+    let managed_git_deadline = crate::scanner::deletion::managed_checkout_deadline();
     let mut signals = StructuralSignals::default();
     let mut seen: usize = 0;
     let mut complete = true;
@@ -860,7 +869,14 @@ pub(crate) fn opaque_tree_probe(
             {
                 newest = Some(newest.map_or(modified, |seen_newest| seen_newest.max(modified)));
             }
-            note_opaque_signal(&mut signals, depth, &entry, meta.is_dir());
+            note_opaque_signal(
+                root,
+                &mut signals,
+                depth,
+                &entry,
+                meta.is_dir(),
+                managed_git_deadline,
+            );
             allocation.observe(&meta);
             if meta.is_dir() {
                 stack.push((entry.path(), depth + 1));
@@ -928,6 +944,7 @@ pub(crate) fn replay_opaque_tree_probe(
     cross_devices: bool,
 ) -> OpaqueTreeProbe {
     let root_device = device_id(root_meta);
+    let managed_git_deadline = crate::scanner::deletion::managed_checkout_deadline();
     let mut signals = StructuralSignals::default();
     let mut probe = sample_tree_activity(
         root,
@@ -948,7 +965,14 @@ pub(crate) fn replay_opaque_tree_probe(
                     .eq_ignore_ascii_case(b".git");
                 return false;
             }
-            note_opaque_signal(&mut signals, depth, entry, meta.is_dir());
+            note_opaque_signal(
+                root,
+                &mut signals,
+                depth,
+                entry,
+                meta.is_dir(),
+                managed_git_deadline,
+            );
             true
         },
     );

@@ -47,7 +47,9 @@ use crate::scanner::scoring::{CandidacyScore, DecisionAction, ScoreFactors};
 use crate::scanner::source_roots::SourceRootPolicy;
 use crate::scanner::walker;
 
+mod cargo_cache;
 mod eligibility;
+pub(crate) use cargo_cache::{managed_checkout_deadline, managed_checkout_marker};
 mod incremental;
 #[cfg(test)]
 mod source_root_tests;
@@ -2963,6 +2965,7 @@ where
     if globs.matches(globs.root(), true) {
         return DeepContainment::ConfiguredPath;
     }
+    let managed_git_deadline = managed_checkout_deadline();
     let mut queue = std::collections::VecDeque::from([(globs.root().to_path_buf(), 0usize)]);
     let mut opened = 0usize;
     while let Some((dir, depth)) = queue.pop_front() {
@@ -2986,6 +2989,12 @@ where
                 return DeepContainment::ConfiguredPath;
             }
             if name == ".git" {
+                if managed_checkout_marker(path, &entry.path(), managed_git_deadline) {
+                    // Cargo metadata is regenerable, but markers, leases and
+                    // configured protections inside it still apply.
+                    queue.push_back((entry.path(), child_depth));
+                    continue;
+                }
                 if child_depth <= NESTED_GIT_ANY_DEPTH {
                     return DeepContainment::Repository;
                 }
@@ -3067,7 +3076,7 @@ const GIT_UNMATCHED_PATHSPEC: &str = "did not match any file(s) known to git";
 /// in `.git`, an index that makes it print without end): bound both its run
 /// time and how much of its stderr is kept. Hitting either keeps the candidate.
 const GIT_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
-const GIT_QUERY_MAX_STDERR_BYTES: u64 = 8192;
+const GIT_QUERY_MAX_STDERR_BYTES: usize = 8192;
 
 /// A gitfile is one `gitdir: <path>` line; anything larger is not one.
 #[cfg(unix)]
@@ -3100,10 +3109,6 @@ fn contains_tracked_git_content(path: &Path) -> bool {
         let Ok(relative) = path.strip_prefix(root) else {
             return true;
         };
-        #[cfg(unix)]
-        let euid = nix::unistd::geteuid().as_raw();
-        #[cfg(not(unix))]
-        let euid = u32::MAX;
         // Match the path literally but without regard to case. On a
         // case-insensitive volume (macOS APFS by default) a tracked `Build/`
         // renamed on disk to `build/` is still tracked as far as Git is
@@ -3112,39 +3117,11 @@ fn contains_tracked_git_content(path: &Path) -> bool {
         // tracked `Build/`, which errs toward keeping.
         let mut pathspec = std::ffi::OsString::from(":(literal,icase)");
         pathspec.push(relative);
-        let mut git = std::process::Command::new("git");
-        git.args(["--no-optional-locks", "-c", "core.fsmonitor=false", "-C"])
-            .arg(root)
-            .args(["ls-files", "--cached", "--error-unmatch", "--"])
-            .arg(pathspec)
-            // Nothing from the daemon's environment reaches Git.
-            .env_clear()
-            .env("PATH", git_query_path(euid == 0))
-            .env("HOME", "/nonexistent")
-            .env("LC_ALL", "C")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::piped());
-        // If `root/.git` cannot be validated, Git must not fall back to an
-        // enclosing repository and answer "untracked" for this one.
-        if let Some(parent) = root.parent() {
-            git.env("GIT_CEILING_DIRECTORIES", parent);
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt as _;
-            match git_query_identity(euid, &dot_git, &marker) {
-                Ok(Some((uid, gid))) => {
-                    git.uid(uid).gid(gid);
-                }
-                Ok(None) => {}
-                Err(()) => return true,
-            }
-        }
-        #[cfg(not(unix))]
-        let _ = marker;
+        let Some(mut git) = git_query_command(root, &dot_git, &marker) else {
+            return true;
+        };
+        git.args(["ls-files", "--cached", "--error-unmatch", "--"])
+            .arg(pathspec);
         // Only Git's explicit unmatched-path result permits continuing.
         if !git_reports_unmatched(&mut git) {
             return true;
@@ -3153,13 +3130,148 @@ fn contains_tracked_git_content(path: &Path) -> bool {
     false
 }
 
-/// Run the tracked-content query with a deadline and report whether Git
-/// answered "unmatched" (exit 1 with its own message). Git's stderr stays in
-/// the pipe until it exits and only the first bytes are read, so a Git that
-/// writes without end blocks on the pipe and is killed at the deadline.
+/// Construct a read-only Git query with the same owner and environment
+/// isolation used by tracked-source protection and managed-cache validation.
+fn git_query_command(
+    root: &Path,
+    dot_git: &Path,
+    marker: &fs::Metadata,
+) -> Option<std::process::Command> {
+    #[cfg(unix)]
+    let euid = nix::unistd::geteuid().as_raw();
+    #[cfg(not(unix))]
+    let euid = u32::MAX;
+    let mut git = std::process::Command::new("git");
+    git.args(["--no-optional-locks", "-c", "core.fsmonitor=false", "-C"])
+        .arg(root)
+        .env_clear()
+        .env("PATH", git_query_path(euid == 0))
+        .env("HOME", "/nonexistent")
+        .env("LC_ALL", "C")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_ALLOW_PROTOCOL", "")
+        .stdin(std::process::Stdio::null());
+    if let Some(parent) = root.parent() {
+        git.env("GIT_CEILING_DIRECTORIES", parent);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        if let Some((uid, gid)) = git_query_identity(euid, dot_git, marker).ok()? {
+            git.uid(uid).gid(gid);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (dot_git, marker);
+    Some(git)
+}
+
+/// Only Git's explicit unmatched-path result permits reclaiming untracked
+/// output. Errors, timeout, excessive output and an unfinished pipe hold it.
+#[cfg(unix)]
+fn git_reports_unmatched(git: &mut std::process::Command) -> bool {
+    let Some(output) = git_query_output(
+        git,
+        Instant::now() + GIT_QUERY_TIMEOUT,
+        GIT_QUERY_MAX_STDERR_BYTES,
+    ) else {
+        return false;
+    };
+    output.status.code() == Some(1)
+        && String::from_utf8_lossy(&output.stderr).contains(GIT_UNMATCHED_PATHSPEC)
+}
+
+/// Drain both bounded pipes while polling. Large output cannot block on a
+/// full pipe; waiting for EOF from an inherited pipe checks the same deadline.
+#[cfg(unix)]
+fn git_query_output(
+    git: &mut std::process::Command,
+    deadline: Instant,
+    limit: usize,
+) -> Option<std::process::Output> {
+    use nix::fcntl::{FcntlArg, OFlag, fcntl};
+
+    if Instant::now() >= deadline {
+        return None;
+    }
+    let mut child = git
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .ok()?;
+    let output = (|| {
+        let mut stdout = child.stdout.take()?;
+        let mut stderr = child.stderr.take()?;
+        for pipe in [
+            std::os::fd::AsFd::as_fd(&stdout),
+            std::os::fd::AsFd::as_fd(&stderr),
+        ] {
+            let flags = OFlag::from_bits_retain(fcntl(pipe, FcntlArg::F_GETFL).ok()?);
+            fcntl(pipe, FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK)).ok()?;
+        }
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        loop {
+            let out_done = read_git_query_pipe(&mut stdout, &mut out, limit).ok()?;
+            let err_done = read_git_query_pipe(&mut stderr, &mut err, limit).ok()?;
+            if let Some(status) = child.try_wait().ok()? {
+                if out_done && err_done {
+                    return Some(std::process::Output {
+                        status,
+                        stdout: out,
+                        stderr: err,
+                    });
+                }
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    })();
+    if output.is_none() {
+        let _ = child.kill();
+    }
+    let _ = child.wait();
+    output
+}
+
+#[cfg(unix)]
+fn read_git_query_pipe(
+    pipe: &mut impl std::io::Read,
+    bytes: &mut Vec<u8>,
+    limit: usize,
+) -> std::io::Result<bool> {
+    use std::io::{Error, ErrorKind, Read as _};
+
+    let remaining = u64::try_from(limit.saturating_sub(bytes.len()))
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+    let result = pipe.take(remaining).read_to_end(bytes);
+    if bytes.len() > limit {
+        return Err(Error::other("Git query output exceeded its allowance"));
+    }
+    match result {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == ErrorKind::WouldBlock => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+// Preserve the existing tracked-source query on non-Unix platforms. The
+// managed Cargo exemption itself is Unix-only.
+#[cfg(not(unix))]
 fn git_reports_unmatched(git: &mut std::process::Command) -> bool {
     use std::io::Read as _;
-    let Ok(mut child) = git.spawn() else {
+
+    let Ok(mut child) = git
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+    else {
         return false;
     };
     let deadline = Instant::now() + GIT_QUERY_TIMEOUT;
@@ -3181,7 +3293,7 @@ fn git_reports_unmatched(git: &mut std::process::Command) -> bool {
         return false;
     };
     if pipe
-        .take(GIT_QUERY_MAX_STDERR_BYTES)
+        .take(GIT_QUERY_MAX_STDERR_BYTES as u64)
         .read_to_end(&mut stderr)
         .is_err()
     {
