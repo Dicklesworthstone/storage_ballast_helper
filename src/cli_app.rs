@@ -19312,7 +19312,13 @@ fn run_emergency(cli: &Cli, args: &EmergencyArgs) -> Result<(), CliError> {
     if finish_if_recovered(&EmergencyQuarantineReport::default())? {
         return Ok(());
     }
-    let receipts = std::sync::Arc::new(EmergencyReceipts::new(args.receipt_dir.clone()));
+    let receipts = std::sync::Arc::new(EmergencyReceipts::for_recovery(
+        args.receipt_dir.clone(),
+        recovery_roots.iter().filter_map(|root| {
+            let (_, identity) = root.binding.as_ref().ok()?;
+            Some((root.requested.clone(), *identity))
+        }),
+    ));
     let quarantine = drain_emergency_quarantine(
         &root_paths,
         args,

@@ -18,7 +18,9 @@ use rustix::fs::{Dir, FileType, Mode, OFlags, openat};
 use serde_json::{Value, json};
 
 use crate::scanner::decision_record::stable_decision_id;
-use crate::scanner::quarantine::QuarantineCompletion;
+use crate::scanner::protection::MARKER_FILENAME;
+use crate::scanner::quarantine::{QuarantineCompletion, open_beneath};
+use crate::scanner::walker::{FsEntryKind, FsIdentity};
 use crate::scanner::scoring::CandidacyScore;
 
 const MAX_RECEIPT_LINE: u64 = 1024 * 1024;
@@ -168,8 +170,6 @@ fn read_receipts(input: impl Read, mut visit: impl FnMut(DateTime<Utc>, Value)) 
 }
 
 fn open_run(dir: &Path) -> io::Result<(File, PathBuf)> {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -178,8 +178,13 @@ fn open_run(dir: &Path) -> io::Result<(File, PathBuf)> {
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(dir)?;
-    let meta = parent.metadata()?;
-    if !is_owner_private(&meta) {
+    open_run_at(&parent, dir)
+}
+
+fn open_run_at(parent: &File, dir: &Path) -> io::Result<(File, PathBuf)> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    if !is_owner_private(&parent.metadata()?) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "expected an owner-private receipt directory",
@@ -192,7 +197,7 @@ fn open_run(dir: &Path) -> io::Result<(File, PathBuf)> {
         NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
     );
     let file = File::from(openat(
-        &parent,
+        parent,
         name.as_str(),
         OFlags::WRONLY
             | OFlags::APPEND
@@ -204,6 +209,81 @@ fn open_run(dir: &Path) -> io::Result<(File, PathBuf)> {
     )?);
     parent.sync_all()?;
     Ok((file, dir.join(name)))
+}
+
+/// Pin the originally requested directory before creating its single child.
+/// The owner and sticky bit must protect that child against unrelated users.
+fn open_target_run(target: &Path, expected: FsIdentity) -> io::Result<(File, PathBuf)> {
+    let root = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NONBLOCK)
+        .open(target)?;
+    let meta = root.metadata()?;
+    let uid = Uid::effective().as_raw();
+    if expected.kind != FsEntryKind::Directory
+        || (meta.dev(), meta.ino()) != (expected.device_id, expected.inode)
+        || (meta.uid() != uid && meta.uid() != 0)
+        || (meta.mode() & 0o022 != 0 && meta.mode() & 0o1000 == 0)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "recovery root changed or cannot protect a receipt directory",
+        ));
+    }
+    let name = format!(".sbh-emergency-{uid}");
+    match rustix::fs::mkdirat(&root, name.as_str(), Mode::RUSR | Mode::WUSR | Mode::XUSR) {
+        Ok(()) => root.sync_all()?,
+        Err(rustix::io::Errno::EXIST) => {}
+        Err(error) => return Err(error.into()),
+    }
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let dir = File::from(open_beneath(&root, OsStr::new(&name), flags)?);
+    let private = dir.metadata()?;
+    if private.dev() != meta.dev() || !is_owner_private(&private) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "unsafe target receipt directory",
+        ));
+    }
+    // An empty protection marker keeps later walks out of this audit store.
+    // Leave an existing marker untouched and refuse a substituted special file.
+    match openat(
+        &dir,
+        MARKER_FILENAME,
+        OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    ) {
+        Ok(_) => {}
+        Err(rustix::io::Errno::EXIST) => {
+            let marker = rustix::fs::statat(
+                &dir,
+                MARKER_FILENAME,
+                rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+            )?;
+            if FileType::from_raw_mode(marker.st_mode) != FileType::RegularFile {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid target receipt protection marker",
+                ));
+            }
+        }
+        Err(error) => return Err(error.into()),
+    }
+    open_run_at(&dir, &target.join(name))
+}
+
+enum Destination {
+    State(PathBuf),
+    Target(PathBuf, FsIdentity),
+}
+
+impl Destination {
+    fn open(&self) -> io::Result<(File, PathBuf)> {
+        match self {
+            Self::State(path) => open_run(path),
+            Self::Target(path, identity) => open_target_run(path, *identity),
+        }
+    }
 }
 
 fn timestamp(time: SystemTime) -> String {
@@ -266,7 +346,7 @@ struct Output {
 
 /// One run's receipt stream, shared by the quarantine and unlink paths.
 pub struct EmergencyReceipts {
-    directories: Vec<PathBuf>,
+    directories: Vec<Destination>,
     output: Mutex<Output>,
     invocation: OnceLock<Value>,
 }
@@ -274,8 +354,28 @@ pub struct EmergencyReceipts {
 impl EmergencyReceipts {
     /// Resolve destinations without creating files or touching the filesystem.
     pub fn new(directory: Option<PathBuf>) -> Self {
+        Self::for_recovery(directory, std::iter::empty())
+    }
+
+    /// Try captured recovery roots in request order after the ordinary stores.
+    /// An explicit receipt directory always remains the sole destination.
+    pub fn for_recovery(
+        directory: Option<PathBuf>,
+        roots: impl IntoIterator<Item = (PathBuf, FsIdentity)>,
+    ) -> Self {
+        let directories = if let Some(dir) = directory {
+            vec![Destination::State(dir)]
+        } else {
+            directories()
+                .into_iter()
+                .map(Destination::State)
+                .chain(roots.into_iter().filter_map(|(path, id)| {
+                    (id.kind == FsEntryKind::Directory).then_some(Destination::Target(path, id))
+                }))
+                .collect()
+        };
         Self {
-            directories: directory.map_or_else(directories, |dir| vec![dir]),
+            directories,
             output: Mutex::default(),
             invocation: OnceLock::new(),
         }
@@ -332,7 +432,7 @@ impl EmergencyReceipts {
             if failed == Some(index) {
                 continue;
             }
-            match open_run(dir).and_then(|(mut file, path)| {
+            match dir.open().and_then(|(mut file, path)| {
                 write(&mut file)?;
                 Ok((file, path))
             }) {
@@ -445,7 +545,10 @@ mod tests {
         let bad = tmp.path().join("read-only-descriptor");
         fs::write(&bad, b"sentinel").unwrap();
         let receipts = EmergencyReceipts {
-            directories: vec![tmp.path().join("unavailable"), dir.clone()],
+            directories: vec![
+                Destination::State(tmp.path().join("unavailable")),
+                Destination::State(dir.clone()),
+            ],
             output: Mutex::new(Output {
                 file: Some((0, File::open(&bad).unwrap())),
                 warned: false,
@@ -488,6 +591,66 @@ mod tests {
         assert!(records[0]["kind"].is_null());
         assert_eq!(records[1], records[0]);
         assert_eq!(fs::read(&bad).unwrap(), b"sentinel");
+    }
+
+    #[test]
+    fn exhausted_state_store_records_each_completion_on_the_recovery_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("target");
+        fs::create_dir(&target).unwrap();
+        let id = crate::scanner::walker::identity_for_path(&target, false).unwrap();
+        let fallback = target.join(format!(".sbh-emergency-{}", Uid::effective().as_raw()));
+        let unavailable = tmp.path().join("state");
+        fs::write(&unavailable, b"not a directory").unwrap();
+
+        let mut history = EmergencyReceipts::for_recovery(None, [(target.clone(), id)]);
+        // Substitute a failing state path without using the host's real stores.
+        history.directories.retain(|d| matches!(d, Destination::Target(..)));
+        history.directories.insert(0, Destination::State(unavailable.clone()));
+        let record = json!({
+            "timestamp": "2026-11-29T00:00:00Z",
+            "event": "emergency_deletion",
+            "decision_id": "a1b2c3d4e5f6",
+        });
+        assert!(!fallback.exists());
+        let explicit = EmergencyReceipts::for_recovery(Some(unavailable), [(target.clone(), id)]);
+        explicit.append(record.clone(), &target.join("declared"));
+        assert!(!fallback.exists(), "an explicit destination must be exclusive");
+
+        for artifact in ["one", "two"] {
+            history.append(record.clone(), &target.join(artifact));
+        }
+        let mut paths = Vec::new();
+        visit_receipts_in(std::slice::from_ref(&fallback), |_, _, row| {
+            paths.push(row["path"].clone());
+        })
+        .unwrap();
+        assert_eq!(paths, [json!(target.join("one")), json!(target.join("two"))]);
+        assert!(fallback.join(MARKER_FILENAME).is_file());
+        assert_eq!(fs::read_dir(&fallback).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn target_fallback_refuses_replacement_shared_parents_and_child_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("source");
+        let other = tmp.path().join("replacement");
+        fs::create_dir(&target).unwrap();
+        fs::create_dir(&other).unwrap();
+        let id = crate::scanner::walker::identity_for_path(&target, false).unwrap();
+        let alias = tmp.path().join("alias");
+        symlink(&other, &alias).unwrap();
+        assert!(open_target_run(&alias, id).is_err());
+        assert_eq!(fs::read_dir(&other).unwrap().count(), 0);
+
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(open_target_run(&target, id).is_err());
+        assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o1777)).unwrap();
+        let child = target.join(format!(".sbh-emergency-{}", Uid::effective().as_raw()));
+        symlink(&other, &child).unwrap();
+        assert!(open_target_run(&target, id).is_err());
+        assert_eq!(fs::read_dir(&other).unwrap().count(), 0);
     }
 
     #[test]
