@@ -68,6 +68,7 @@ use crate::daemon::predictive_reclaim::{
 };
 use crate::daemon::pressure_notifications::{PressureNotifications, PressureObservation};
 use crate::daemon::process_io_history::{ProcessIoHistory, ProcessIoSampler};
+use crate::daemon::quota_notifications::QuotaNotifications;
 use crate::daemon::ram_reclaim::RamReclaimRequest;
 use crate::daemon::rch_staging::RchStagingTier;
 use crate::daemon::recovery_probe::{BackgroundProbes, RecoveryGeneration, RecoveryHolds};
@@ -4406,6 +4407,8 @@ pub struct MonitoringDaemon {
     /// Physical filesystem transitions are independent of the aggregate
     /// control level; one full volume cannot hide another volume's escalation.
     pressure_notifications: PressureNotifications,
+    /// Independent, reporting-only native tmpfs user quota observations.
+    quota_notifications: QuotaNotifications,
     /// Host swap evidence from this tick's existing memory sample. It is a
     /// resource observation, never a synthetic filesystem free percentage.
     swap_pressure_observation: Option<PressureObservation>,
@@ -6739,6 +6742,7 @@ impl MonitoringDaemon {
             start_time,
             last_pressure_level: PressureLevel::Green,
             pressure_notifications: PressureNotifications::default(),
+            quota_notifications: QuotaNotifications::default(),
             swap_pressure_observation: None,
             last_special_scan: HashMap::new(),
             last_special_notify: HashMap::new(),
@@ -7577,6 +7581,7 @@ impl MonitoringDaemon {
                     // tick or spawning another worker over the occupied slot.
                     self.poll_scan_admissions();
                     self.poll_ballast_control();
+                    self.poll_quota_notifications();
                     // Consume uncovered-volume probes before their evidence
                     // expires, without running a faster pressure-control tick.
                     self.poll_uncovered_during_sleep();
@@ -8737,6 +8742,7 @@ impl MonitoringDaemon {
             self.poll_ballast_replenishment();
             self.poll_ballast_releases();
             self.drain_control_commands();
+            self.poll_quota_notifications();
 
             // 2. Check config reload signal.
             if self.signal_handler.should_reload() {
@@ -10137,6 +10143,20 @@ impl MonitoringDaemon {
         }
         observations.extend(self.swap_pressure_observation.clone());
         self.report_pressure_observations(&observations, now);
+    }
+
+    fn poll_quota_notifications(&mut self) {
+        let platform = Arc::clone(&self.platform);
+        self.quota_notifications.poll(
+            Instant::now(),
+            move || {
+                platform
+                    .tmpfs_user_quotas()
+                    .map_err(|error| error.to_string())
+            },
+            |event| self.logger_handle.send(event),
+            |event, device| self.notification_manager.notify_on_device(event, device),
+        );
     }
 
     fn report_pressure_observations(&mut self, observations: &[PressureObservation], now: Instant) {
@@ -12715,6 +12735,7 @@ impl MonitoringDaemon {
             return;
         }
         self.pressure_notifications.rearm_notifications();
+        self.quota_notifications.rearm_notifications();
         self.last_reclaim_notify.clear();
         for (notified, _) in self.last_special_notify.values_mut() {
             *notified = PressureLevel::Green;

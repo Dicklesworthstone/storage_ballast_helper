@@ -9,12 +9,15 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use crate::daemon::notifications::{NotificationDispatchOutcome, NotificationEvent};
+use crate::daemon::notifications::{
+    NotificationDispatchOutcome, NotificationEvent, UserQuotaResource,
+};
 use crate::logger::dual::ActivityEvent;
 use crate::monitor::inode_pressure::InodePressureEvidence;
 use crate::monitor::pid::{PressureLevel, PressureResponse, classify_level};
 use crate::monitor::ram_scratch::swap_reclaim_pressure;
 use crate::platform::pal::{FsStats, InodeStats, MemoryInfo};
+use crate::platform::quota::{UserQuotaUsage, quota_level};
 
 const NOTIFY_COOLDOWN: Duration = Duration::from_mins(5);
 
@@ -38,14 +41,20 @@ enum FilesystemKey {
 enum PressureKey {
     Bytes(FilesystemKey),
     Inodes(FilesystemKey),
+    UserQuota(FilesystemKey, u32, UserQuotaResource),
     HostSwap,
 }
 
 impl PressureKey {
     fn device_id(&self) -> Option<u64> {
         match self {
-            Self::Bytes(FilesystemKey::Device(id)) | Self::Inodes(FilesystemKey::Device(id)) => Some(*id),
-            Self::Bytes(FilesystemKey::Path(_)) | Self::Inodes(FilesystemKey::Path(_)) | Self::HostSwap => None,
+            Self::Bytes(FilesystemKey::Device(id))
+            | Self::Inodes(FilesystemKey::Device(id))
+            | Self::UserQuota(FilesystemKey::Device(id), _, _) => Some(*id),
+            Self::Bytes(FilesystemKey::Path(_))
+            | Self::Inodes(FilesystemKey::Path(_))
+            | Self::UserQuota(FilesystemKey::Path(_), _, _)
+            | Self::HostSwap => None,
         }
     }
 }
@@ -62,6 +71,15 @@ enum PressureEvidence {
         total: u64,
         available: u64,
         free_pct: f64,
+    },
+    UserQuota {
+        mount: PathBuf,
+        uid: u32,
+        user: String,
+        resource: UserQuotaResource,
+        used: u64,
+        limit: u64,
+        used_pct: f64,
     },
     Swap {
         total_bytes: u64,
@@ -129,6 +147,47 @@ impl PressureObservation {
         })
     }
 
+    pub(super) fn user_quota(
+        mount: &Path,
+        usage: &UserQuotaUsage,
+        resource: UserQuotaResource,
+        collected_at: Instant,
+        device_id: Option<u64>,
+    ) -> Option<Self> {
+        let (used, limit, used_pct) = match resource {
+            UserQuotaResource::Bytes => (
+                usage.used_bytes,
+                usage.block_limit_bytes()?,
+                usage.block_used_pct()?,
+            ),
+            UserQuotaResource::Inodes => (
+                usage.used_inodes,
+                usage.inode_limit()?,
+                usage.inode_used_pct()?,
+            ),
+        };
+        let level = match quota_level(used, limit) {
+            "green" => PressureLevel::Green,
+            "red" => PressureLevel::Red,
+            "critical" => PressureLevel::Critical,
+            _ => return None,
+        };
+        Some(Self {
+            key: PressureKey::UserQuota(FilesystemKey::new(mount, device_id), usage.uid, resource),
+            level,
+            collected_at,
+            evidence: PressureEvidence::UserQuota {
+                mount: mount.to_path_buf(),
+                uid: usage.uid,
+                user: usage.user.clone(),
+                resource,
+                used,
+                limit,
+                used_pct,
+            },
+        })
+    }
+
     #[allow(clippy::cast_precision_loss)]
     pub(super) fn swap(
         memory: &MemoryInfo,
@@ -166,7 +225,9 @@ impl PressureObservation {
     fn mount(&self) -> &Path {
         match &self.evidence {
             PressureEvidence::Bytes { stats, .. } => &stats.mount_point,
-            PressureEvidence::Inodes { mount, .. } => mount,
+            PressureEvidence::Inodes { mount, .. } | PressureEvidence::UserQuota { mount, .. } => {
+                mount
+            }
             PressureEvidence::Swap { .. } => Path::new(""),
         }
     }
@@ -193,6 +254,25 @@ impl PressureObservation {
                 total_inodes: *total,
                 available_inodes: *available,
                 free_pct: *free_pct,
+            },
+            PressureEvidence::UserQuota {
+                mount,
+                uid,
+                user,
+                resource,
+                used,
+                limit,
+                used_pct,
+            } => NotificationEvent::UserQuotaPressureChanged {
+                from,
+                to,
+                mount: mount.to_string_lossy().into_owned(),
+                uid: *uid,
+                user: user.clone(),
+                resource: *resource,
+                used: *used,
+                limit: *limit,
+                used_pct: *used_pct,
             },
             PressureEvidence::Swap {
                 total_bytes,
@@ -225,7 +305,9 @@ impl PressureObservation {
                 ewma_rate: *rate_bps,
                 pid_output: Some(*urgency),
             },
-            PressureEvidence::Inodes { .. } | PressureEvidence::Swap { .. } => ActivityEvent::Info {
+            PressureEvidence::Inodes { .. }
+            | PressureEvidence::UserQuota { .. }
+            | PressureEvidence::Swap { .. } => ActivityEvent::Info {
                 message: self.notification(from).summary(),
             },
         }
@@ -267,8 +349,14 @@ impl PressureNotifications {
         mut notify: impl FnMut(&NotificationEvent, Option<u64>) -> NotificationDispatchOutcome,
     ) {
         let mut grouped: Vec<(PressureKey, &PressureObservation)> = Vec::new();
+        // Quota reports can contain thousands of distinct users. Preserve
+        // encounter order without a linear alias search for every resource.
+        let mut grouped_indices: HashMap<PressureKey, usize> = HashMap::new();
         for observation in observations {
-            if now.checked_duration_since(observation.collected_at).is_none() {
+            if now
+                .checked_duration_since(observation.collected_at)
+                .is_none()
+            {
                 continue;
             }
             let key = observation.key.clone();
@@ -292,10 +380,14 @@ impl PressureNotifications {
                     observation.mount().to_path_buf(),
                 )
             };
-            match grouped.iter_mut().find(|entry| entry.0 == key) {
-                Some(entry) if rank(observation) < rank(entry.1) => entry.1 = observation,
-                Some(_) => {}
-                None => grouped.push((key, observation)),
+            if let Some(index) = grouped_indices.get(&key) {
+                let entry = &mut grouped[*index];
+                if rank(observation) < rank(entry.1) {
+                    entry.1 = observation;
+                }
+            } else {
+                grouped_indices.insert(key.clone(), grouped.len());
+                grouped.push((key, observation));
             }
         }
         for (key, observation) in grouped {
@@ -533,7 +625,8 @@ mod tests {
                 |event, device| {
                     assert_eq!(device, Some(7));
                     notices.push(event.clone());
-                    if tick == 0 && matches!(event, NotificationEvent::InodePressureChanged { .. }) {
+                    if tick == 0 && matches!(event, NotificationEvent::InodePressureChanged { .. })
+                    {
                         NotificationDispatchOutcome::Unavailable
                     } else {
                         NotificationDispatchOutcome::Accepted
@@ -603,9 +696,11 @@ mod tests {
         }
         assert_eq!(logs.len(), 1);
         assert_eq!(notices.len(), 2);
-        assert!(matches!(&notices[1], NotificationEvent::SwapPressureChanged {
+        assert!(
+            matches!(&notices[1], NotificationEvent::SwapPressureChanged {
             from, to, swap_total_bytes: 1_000, swap_free_bytes: 0, free_pct,
-        } if from == "Green" && to == "Critical" && *free_pct == 0.0));
+        } if from == "Green" && to == "Critical" && *free_pct == 0.0)
+        );
 
         let invalid = MemoryInfo {
             swap_total_bytes: 0,
@@ -761,8 +856,16 @@ mod tests {
                 NotificationDispatchOutcome::Accepted
             },
         );
-        assert_eq!(logs.len(), 2, "recovery is logged despite the alert cooldown");
-        assert_eq!(notices.len(), 1, "cooldown still suppresses oscillation noise");
+        assert_eq!(
+            logs.len(),
+            2,
+            "recovery is logged despite the alert cooldown"
+        );
+        assert_eq!(
+            notices.len(),
+            1,
+            "cooldown still suppresses oscillation noise"
+        );
         assert!(
             matches!(&logs[1], ActivityEvent::PressureChanged { from, to, .. }
             if from == "Critical" && to == "Green")
@@ -835,10 +938,16 @@ mod tests {
                     },
                 );
                 assert_eq!(logs.len(), if prior_critical { 3 } else { 1 });
-                assert_eq!(notices.len(), 1, "delivered Critical still suppresses oscillation");
-                assert!(matches!(logs.last().unwrap(), ActivityEvent::PressureChanged {
+                assert_eq!(
+                    notices.len(),
+                    1,
+                    "delivered Critical still suppresses oscillation"
+                );
+                assert!(
+                    matches!(logs.last().unwrap(), ActivityEvent::PressureChanged {
                     from, to, mount_point, ..
-                } if from == "Green" && to == "Critical" && mount_point == "/critical"));
+                } if from == "Green" && to == "Critical" && mount_point == "/critical")
+                );
             }
         }
     }
@@ -955,5 +1064,215 @@ mod tests {
             |_, _| panic!("delivered absent evidence"),
         );
         assert!(tracker.filesystems.is_empty());
+    }
+    fn quota_usage(uid: u32, used_bytes: u64, used_inodes: u64) -> UserQuotaUsage {
+        UserQuotaUsage {
+            uid,
+            user: format!("dev-{uid}"),
+            used_bytes,
+            block_soft_limit_bytes: 0,
+            block_hard_limit_bytes: 1000,
+            used_inodes,
+            inode_soft_limit: 0,
+            inode_hard_limit: 100,
+        }
+    }
+
+    #[test]
+    fn quota_alerts_name_each_user_resource_and_share_physical_alias_receipts() {
+        let now = Instant::now();
+        let primary = quota_usage(1000, 970, 100);
+        let peer = quota_usage(1001, 980, 1);
+        let bytes = |mount: &str, user: &UserQuotaUsage| {
+            PressureObservation::user_quota(
+                Path::new(mount),
+                user,
+                UserQuotaResource::Bytes,
+                now,
+                Some(7),
+            )
+            .unwrap()
+        };
+        let healthy_filesystem = Sample::new("/dev/shm", Some(7), 800, now);
+        assert_eq!(healthy_filesystem.response.level, PressureLevel::Green);
+        let observations = [
+            healthy_filesystem.observation(),
+            bytes("/mnt/shm/alias", &primary),
+            bytes("/dev/shm", &primary),
+            PressureObservation::user_quota(
+                Path::new("/dev/shm"),
+                &primary,
+                UserQuotaResource::Inodes,
+                now,
+                Some(7),
+            )
+            .unwrap(),
+            bytes("/dev/shm", &peer),
+        ];
+        let mut tracker = PressureNotifications::default();
+        let mut logs = Vec::new();
+        let mut notices = Vec::new();
+        for tick in 0..3 {
+            tracker.observe(
+                &observations,
+                now + Duration::from_secs(tick),
+                |event| logs.push(event),
+                |event, device| {
+                    assert_eq!(device, Some(7));
+                    notices.push(event.clone());
+                    if tick == 0
+                        && matches!(
+                            event,
+                            NotificationEvent::UserQuotaPressureChanged {
+                                uid: 1000,
+                                resource: UserQuotaResource::Bytes,
+                                ..
+                            }
+                        )
+                    {
+                        NotificationDispatchOutcome::Unavailable
+                    } else {
+                        NotificationDispatchOutcome::Accepted
+                    }
+                },
+            );
+        }
+        assert_eq!(
+            logs.len(),
+            3,
+            "quota bytes, inodes and a peer user are distinct"
+        );
+        assert_eq!(
+            notices.len(),
+            4,
+            "only the rejected user/resource receipt retries"
+        );
+        assert!(
+            matches!(&notices[0], NotificationEvent::UserQuotaPressureChanged {
+            mount, uid: 1000, user, resource: UserQuotaResource::Bytes,
+            used: 970, limit: 1000, used_pct, from, to,
+        } if mount == "/dev/shm" && user == "dev-1000" && *used_pct == 97.0
+            && from == "Green" && to == "Red")
+        );
+        assert!(
+            matches!(&notices[1], NotificationEvent::UserQuotaPressureChanged {
+            resource: UserQuotaResource::Inodes, used: 100, limit: 100, to, ..
+        } if to == "Critical")
+        );
+        assert!(matches!(
+            &notices[2],
+            NotificationEvent::UserQuotaPressureChanged {
+                uid: 1001,
+                resource: UserQuotaResource::Bytes,
+                used: 980,
+                limit: 1000,
+                ..
+            }
+        ));
+        assert!(
+            logs.iter()
+                .all(|event| matches!(event, ActivityEvent::Info { message }
+            if message.contains("Tmpfs user quota") && message.contains("uid")))
+        );
+        assert_eq!(healthy_filesystem.response.level, PressureLevel::Green);
+    }
+
+    #[test]
+    fn quota_recovery_requires_current_finite_user_counters() {
+        let now = Instant::now();
+        let urgent_at = now + Duration::from_secs(1);
+        let urgent = PressureObservation::user_quota(
+            Path::new("/dev/shm"),
+            &quota_usage(1000, 1000, 0),
+            UserQuotaResource::Bytes,
+            urgent_at,
+            Some(7),
+        )
+        .unwrap();
+        let old_healthy = PressureObservation::user_quota(
+            Path::new("/alias"),
+            &quota_usage(1000, 500, 0),
+            UserQuotaResource::Bytes,
+            now,
+            Some(7),
+        )
+        .unwrap();
+        let mut no_limit = quota_usage(1000, 1000, 0);
+        no_limit.block_hard_limit_bytes = 0;
+        let unlimited: Vec<_> = PressureObservation::user_quota(
+            Path::new("/dev/shm"),
+            &no_limit,
+            UserQuotaResource::Bytes,
+            urgent_at + Duration::from_secs(1),
+            Some(7),
+        )
+        .into_iter()
+        .collect();
+        assert!(unlimited.is_empty());
+        let mut tracker = PressureNotifications::default();
+        let mut logs = Vec::new();
+        let mut notices = Vec::new();
+        for observations in [vec![urgent], Vec::new(), unlimited, vec![old_healthy]] {
+            tracker.observe(
+                &observations,
+                urgent_at + Duration::from_secs(2),
+                |event| logs.push(event),
+                |event, _| {
+                    notices.push(event.clone());
+                    NotificationDispatchOutcome::Accepted
+                },
+            );
+        }
+        assert_eq!(
+            logs.len(),
+            1,
+            "unknown or stale quotas cannot prove recovery"
+        );
+        assert_eq!(notices.len(), 1);
+        let recovered_at = now + Duration::from_secs(304);
+        let recovered = PressureObservation::user_quota(
+            Path::new("/dev/shm"),
+            &quota_usage(1000, 800, 0),
+            UserQuotaResource::Bytes,
+            recovered_at,
+            Some(7),
+        )
+        .unwrap();
+        tracker.observe(
+            &[recovered],
+            recovered_at,
+            |event| logs.push(event),
+            |event, _| {
+                notices.push(event.clone());
+                NotificationDispatchOutcome::Accepted
+            },
+        );
+        assert_eq!((logs.len(), notices.len()), (2, 2));
+        assert!(
+            matches!(&notices[1], NotificationEvent::UserQuotaPressureChanged {
+            from, to, uid: 1000, used: 800, limit: 1000, ..
+        } if from == "Critical" && to == "Green")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn quota_notification_paths_use_lossy_display_without_serializing_native_pathbufs() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt as _;
+        let mount = PathBuf::from(OsString::from_vec(b"/tmp/quota-\xff".to_vec()));
+        let observation = PressureObservation::user_quota(
+            &mount,
+            &quota_usage(1000, 970, 0),
+            UserQuotaResource::Bytes,
+            Instant::now(),
+            Some(7),
+        )
+        .unwrap();
+        let event = observation.notification(PressureLevel::Green);
+        let json = serde_json::to_value(&event).unwrap();
+        assert_eq!(json["mount"], "/tmp/quota-\u{fffd}");
+        assert_eq!(json["uid"], 1000);
+        assert_eq!(json["used"], 970);
     }
 }

@@ -81,6 +81,24 @@ impl fmt::Display for NotificationLevel {
 
 // ──────────────────── notification events ────────────────────
 
+/// The finite per-user tmpfs quota resource described by an alert.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UserQuotaResource {
+    Bytes,
+    Inodes,
+}
+
+impl UserQuotaResource {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Bytes => "bytes",
+            Self::Inodes => "inodes",
+        }
+    }
+}
+
 /// A structured notification event.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -107,6 +125,19 @@ pub enum NotificationEvent {
         swap_total_bytes: u64,
         swap_free_bytes: u64,
         free_pct: f64,
+    },
+    /// Per-user tmpfs limits are reported independently of mount-wide free
+    /// capacity. This event supplies no deletion or pressure-control authority.
+    UserQuotaPressureChanged {
+        from: String,
+        to: String,
+        mount: String,
+        uid: u32,
+        user: String,
+        resource: UserQuotaResource,
+        used: u64,
+        limit: u64,
+        used_pct: f64,
     },
     PredictiveWarning {
         mount: String,
@@ -194,7 +225,8 @@ impl NotificationEvent {
 
             Self::PressureChanged { to, .. }
             | Self::InodePressureChanged { to, .. }
-            | Self::SwapPressureChanged { to, .. } => match to.as_str() {
+            | Self::SwapPressureChanged { to, .. }
+            | Self::UserQuotaPressureChanged { to, .. } => match to.as_str() {
                 "Critical" | "critical" => NotificationLevel::Critical,
                 "Red" | "red" => NotificationLevel::Red,
                 "Orange" | "orange" => NotificationLevel::Orange,
@@ -276,6 +308,7 @@ impl NotificationEvent {
             Self::PressureChanged { .. } => "pressure_changed",
             Self::InodePressureChanged { .. } => "inode_pressure_changed",
             Self::SwapPressureChanged { .. } => "swap_pressure_changed",
+            Self::UserQuotaPressureChanged { .. } => "user_quota_pressure_changed",
             Self::PredictiveWarning { .. } => "predictive_warning",
             Self::CleanupCompleted { .. } => "cleanup_completed",
             Self::BallastReleased { .. } => "ballast_released",
@@ -304,6 +337,7 @@ impl NotificationEvent {
         match self {
             Self::PressureChanged { mount, .. }
             | Self::InodePressureChanged { mount, .. }
+            | Self::UserQuotaPressureChanged { mount, .. }
             | Self::PredictiveWarning { mount, .. }
             | Self::CleanupCompleted { mount, .. }
             | Self::BallastReleased { mount, .. }
@@ -321,7 +355,25 @@ impl NotificationEvent {
     }
 
     fn delivery_scope(&self, device: Option<u64>) -> NotificationScope {
-        (self.type_key(), NotificationSubject::on_device(device, self.throttle_scope()))
+        let subject = match self {
+            Self::UserQuotaPressureChanged {
+                mount,
+                uid,
+                resource,
+                ..
+            } => NotificationSubject::UserQuota {
+                device,
+                mount: if device.is_some() {
+                    String::new()
+                } else {
+                    mount.clone()
+                },
+                uid: *uid,
+                resource: *resource,
+            },
+            _ => NotificationSubject::on_device(device, self.throttle_scope()),
+        };
+        (self.type_key(), subject)
     }
 
     /// Short human-readable summary line.
@@ -352,6 +404,20 @@ impl NotificationEvent {
                 free_pct,
             } => format!(
                 "Host swap pressure {from} -> {to} ({swap_free_bytes}/{swap_total_bytes} bytes free, {free_pct:.1}% free)"
+            ),
+            Self::UserQuotaPressureChanged {
+                from,
+                to,
+                mount,
+                uid,
+                user,
+                resource,
+                used,
+                limit,
+                used_pct,
+            } => format!(
+                "Tmpfs user quota pressure {from} -> {to} on {mount}: {user} (uid {uid}) uses {used}/{limit} {} ({used_pct:.1}% of quota)",
+                resource.as_str()
             ),
             Self::PredictiveWarning {
                 mount,
@@ -894,6 +960,11 @@ impl WebhookChannel {
             NotificationEvent::SwapPressureChanged { free_pct, .. } => {
                 ("host swap".into(), format!("{free_pct:.1}"))
             }
+            NotificationEvent::UserQuotaPressureChanged { mount, .. } => {
+                // Per-user limits do not measure filesystem headroom. The
+                // summary carries the explicit user/resource quota counters.
+                (mount.clone(), "N/A".to_owned())
+            }
             NotificationEvent::BallastReserveChanged { mount, reserve, .. } => (
                 mount.clone(),
                 reserve.headroom.as_ref().map_or_else(
@@ -1137,6 +1208,12 @@ impl ChannelWorker {
 enum NotificationSubject {
     Device(u64),
     Named(String),
+    UserQuota {
+        device: Option<u64>,
+        mount: String,
+        uid: u32,
+        resource: UserQuotaResource,
+    },
 }
 
 impl From<&str> for NotificationSubject {
@@ -3857,5 +3934,140 @@ mod tests {
         );
         assert_eq!(macos_notification_argv(&script, 0, Some(0)), None);
         assert_eq!(macos_notification_argv(&script, 0, None), None);
+    }
+    fn quota_event(mount: &str, uid: u32, resource: UserQuotaResource) -> NotificationEvent {
+        NotificationEvent::UserQuotaPressureChanged {
+            from: "Green".into(),
+            to: "Red".into(),
+            mount: mount.into(),
+            uid,
+            user: format!("dev-{uid}"),
+            resource,
+            used: 970,
+            limit: 1000,
+            used_pct: 97.0,
+        }
+    }
+
+    #[test]
+    fn quota_notifications_keep_user_resource_and_device_receipts_independent() {
+        let (_directory, config, mut manager) = notification_fixture();
+        let now = Instant::now();
+        for (mount, device, uid, resource, expected) in [
+            (
+                "/dev/shm",
+                Some(7),
+                1000,
+                UserQuotaResource::Bytes,
+                NotificationDispatchOutcome::Accepted,
+            ),
+            (
+                "/dev/shm",
+                Some(7),
+                1001,
+                UserQuotaResource::Bytes,
+                NotificationDispatchOutcome::Accepted,
+            ),
+            (
+                "/dev/shm",
+                Some(7),
+                1000,
+                UserQuotaResource::Inodes,
+                NotificationDispatchOutcome::Accepted,
+            ),
+            (
+                "/alias",
+                Some(7),
+                1000,
+                UserQuotaResource::Bytes,
+                NotificationDispatchOutcome::Throttled,
+            ),
+            (
+                "/dev/shm",
+                Some(8),
+                1000,
+                UserQuotaResource::Bytes,
+                NotificationDispatchOutcome::Accepted,
+            ),
+            (
+                "/dev/shm",
+                None,
+                1000,
+                UserQuotaResource::Bytes,
+                NotificationDispatchOutcome::Accepted,
+            ),
+            (
+                "/tmp/unknown-device",
+                None,
+                1000,
+                UserQuotaResource::Bytes,
+                NotificationDispatchOutcome::Accepted,
+            ),
+            (
+                "/dev/shm",
+                None,
+                1000,
+                UserQuotaResource::Bytes,
+                NotificationDispatchOutcome::Throttled,
+            ),
+        ] {
+            let event = quota_event(mount, uid, resource);
+            assert_eq!(
+                manager.dispatch_at(&event, now, true, event.delivery_scope(device)),
+                expected,
+                "{event:?} on {device:?}"
+            );
+        }
+        let records = recorded_notifications(&config, &manager);
+        assert_eq!(
+            records.len(),
+            6,
+            "each finite UID/resource has its own receipt"
+        );
+        assert_eq!(records[0]["uid"], 1000);
+        assert_eq!(records[1]["uid"], 1001);
+        assert_eq!(records[2]["resource"], "inodes");
+    }
+
+    #[test]
+    fn quota_notification_rendering_names_user_usage_limit_and_mount() {
+        let (_directory, config, mut manager) = notification_fixture();
+        let event = quota_event("/dev/shm", 1000, UserQuotaResource::Bytes);
+        manager.notify(&pressure_event("/dev/shm", NotificationLevel::Critical));
+        manager.notify(&event);
+        let records = recorded_notifications(&config, &manager);
+        assert_eq!(
+            records.len(),
+            2,
+            "filesystem pressure cannot silence user quota pressure"
+        );
+        let quota = &records[1];
+        assert_eq!(quota["type"], "user_quota_pressure_changed");
+        assert_eq!(quota["level"], "red");
+        assert_eq!(quota["mount"], "/dev/shm");
+        assert_eq!(quota["uid"], 1000);
+        assert_eq!(quota["user"], "dev-1000");
+        assert_eq!(quota["resource"], "bytes");
+        assert_eq!(quota["used"], 970);
+        assert_eq!(quota["limit"], 1000);
+        assert_eq!(quota["used_pct"], 97.0);
+        assert!(
+            event
+                .summary()
+                .contains("dev-1000 (uid 1000) uses 970/1000 bytes")
+        );
+        assert!(event.summary().contains("97.0% of quota"));
+
+        let parsed: NotificationEvent =
+            serde_json::from_str(&serde_json::to_string(&event).unwrap()).unwrap();
+        assert_eq!(parsed.level(), NotificationLevel::Red);
+        let channel = WebhookChannel::new(&WebhookConfig {
+            template: r#"{"mount":"${MOUNT}","free":"${FREE_PCT}","summary":"${SUMMARY}"}"#.into(),
+            ..WebhookConfig::default()
+        });
+        let body: serde_json::Value = serde_json::from_str(&channel.render_body(&event)).unwrap();
+        assert_eq!(body["mount"], "/dev/shm");
+        assert_eq!(body["free"], "N/A");
+        assert!(body["summary"].as_str().unwrap().contains("970/1000 bytes"));
     }
 }

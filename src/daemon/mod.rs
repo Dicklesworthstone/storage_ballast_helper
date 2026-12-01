@@ -34,6 +34,8 @@ mod pressure_notifications;
 #[cfg(feature = "daemon")]
 pub mod process_io_history;
 #[cfg(feature = "daemon")]
+mod quota_notifications;
+#[cfg(feature = "daemon")]
 pub mod ram_reclaim;
 #[cfg(feature = "daemon")]
 pub mod rch_staging;
@@ -42,9 +44,9 @@ mod recovery_probe;
 #[cfg(feature = "daemon")]
 pub mod scan_now;
 pub mod self_monitor;
-mod state_writer;
 pub mod service;
 #[cfg(feature = "daemon")]
 pub mod signals;
+mod state_writer;
 #[cfg(feature = "daemon")]
 pub mod target_tier;
