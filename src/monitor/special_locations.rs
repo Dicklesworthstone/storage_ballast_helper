@@ -291,10 +291,12 @@ impl SpecialLocationRates {
                 }
             });
         if sample.collected_at > rate_state.sample.collected_at {
-            let estimate =
-                rate_state
-                    .estimator
-                    .update(stats.available_bytes, sample.collected_at, 0);
+            let estimate = rate_state.estimator.update_with_max_gap(
+                stats.available_bytes,
+                sample.collected_at,
+                0,
+                max_gap,
+            );
             // A flat or freeing interval can be part of a sustained net
             // drain. Only the elapsed-time forecast can carry that evidence
             // across such an interval; a trailing EWMA or mount prior cannot.

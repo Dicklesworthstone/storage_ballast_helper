@@ -3923,6 +3923,8 @@ impl MountMonitor {
             .last_observation
             .as_ref()
             .is_none_or(|last| sample.collected_at > last.sample.collected_at);
+        let max_gap = MonitoringDaemon::filesystem_observation_max_age(config)
+            .max(TICK_THROTTLE_MAX_BACKOFF.saturating_mul(2));
         let filesystem_changed = fresh
             && self
                 .last_observation
@@ -3935,8 +3937,6 @@ impl MountMonitor {
             // Allow two normal collection periods, including throttled ticks.
             // A writer seen before a longer gap cannot establish current drain,
             // and a pressure crossing could have gone unobserved within it.
-            let max_gap = MonitoringDaemon::filesystem_observation_max_age(config)
-                .max(TICK_THROTTLE_MAX_BACKOFF.saturating_mul(2));
             if sample
                 .collected_at
                 .saturating_duration_since(previous.sample.collected_at)
@@ -3986,10 +3986,11 @@ impl MountMonitor {
 
         if fresh {
             let threshold_bytes = Self::red_threshold(config, sample.stats.total_bytes);
-            let rate = self.rate_estimator.update(
+            let rate = self.rate_estimator.update_with_max_gap(
                 sample.stats.available_bytes,
                 sample.collected_at,
                 threshold_bytes,
+                max_gap,
             );
             self.observe_guard(
                 sample.collected_at,
@@ -28359,12 +28360,30 @@ mod tests {
                 Instant::now(),
             );
             monitor.observe_filesystem(sample.clone(), &config);
-            sample.collected_at += Duration::from_secs(seconds);
-            sample.stats.available_bytes -= 1 << 30;
-            sample.stats.free_bytes = sample.stats.available_bytes;
-            let next = monitor.observe_filesystem(sample, &config);
-            assert_eq!(next.observation.rate.sample_count, 1);
-            assert!(next.observation.rate.bytes_per_second > 0.0);
+            for interval in 1..=5 {
+                sample.collected_at += Duration::from_secs(seconds);
+                sample.stats.available_bytes -= seconds * (1 << 20);
+                sample.stats.free_bytes = sample.stats.available_bytes;
+                let rate = monitor
+                    .observe_filesystem(sample.clone(), &config)
+                    .observation
+                    .rate;
+                assert_eq!(rate.sample_count, interval);
+                assert!(rate.bytes_per_second > 0.0);
+                if interval < 3 {
+                    assert_eq!(rate.forecast_rate_bytes_per_second, None);
+                } else if interval * seconds >= 300 {
+                    let measured = rate.forecast_rate_bytes_per_second.unwrap();
+                    assert!((measured - 1_048_576.0).abs() < 1e-6);
+                }
+            }
+            for _ in 0..3 {
+                sample.collected_at += Duration::from_secs(seconds);
+                monitor.observe_filesystem(sample.clone(), &config);
+            }
+            let stopped = &monitor.last_observation.as_ref().unwrap().rate;
+            assert_eq!(stopped.forecast_rate_bytes_per_second, Some(0.0));
+            assert!(stopped.seconds_to_exhaustion.is_infinite());
         }
     }
 

@@ -242,6 +242,24 @@ impl DiskRateEstimator {
         observed_at: Instant,
         threshold_free_bytes: u64,
     ) -> RateEstimate {
+        self.update_with_max_gap(
+            free_bytes,
+            observed_at,
+            threshold_free_bytes,
+            FORECAST_HISTORY_MAX_GAP,
+        )
+    }
+
+    /// Use the caller's native observation cadence to decide when a gap
+    /// breaks the sustained-drain forecast. The instantaneous EWMA still
+    /// receives the actual interval.
+    pub(crate) fn update_with_max_gap(
+        &mut self,
+        free_bytes: u64,
+        observed_at: Instant,
+        threshold_free_bytes: u64,
+        max_gap: Duration,
+    ) -> RateEstimate {
         let Some(previous) = self.last else {
             let initial = SampleState {
                 free_bytes,
@@ -293,7 +311,12 @@ impl DiskRateEstimator {
             at: observed_at,
             inst_rate,
         });
-        self.record_forecast_observation(free_bytes, observed_at, dt_duration);
+        // Never bridge an outage or treat an interval too coarse for three
+        // independent measurements in the forecast window as continuous.
+        if dt_duration > max_gap.min(FORECAST_HISTORY_WINDOW / 3) {
+            self.forecast_history.clear();
+        }
+        self.record_forecast_observation(free_bytes, observed_at);
 
         // Maintain rate history ring buffer for burst detection.
         self.rate_history.push_back(inst_rate);
@@ -345,11 +368,7 @@ impl DiskRateEstimator {
         }
     }
 
-    fn record_forecast_observation(&mut self, free_bytes: u64, at: Instant, gap: Duration) {
-        if gap > FORECAST_HISTORY_MAX_GAP {
-            // An unobserved interval is not evidence that a rate persisted.
-            self.forecast_history.clear();
-        }
+    fn record_forecast_observation(&mut self, free_bytes: u64, at: Instant) {
         if self
             .forecast_history
             .back()
@@ -392,15 +411,9 @@ impl DiskRateEstimator {
         if !immediate_danger && elapsed < FORECAST_HISTORY_MIN {
             return None;
         }
-        let long_window_rate =
-            || self.trend_rate(free_bytes, at, elapsed.min(FORECAST_HISTORY_WINDOW));
-        let Some((recent_rates, recent_rate)) = self.recent_change_rates(free_bytes, at) else {
-            return if immediate_danger {
-                None
-            } else {
-                long_window_rate()
-            };
-        };
+        // A slow native poll can span the whole warmup in one or two
+        // observations. Duration alone cannot corroborate a sustained rate.
+        let (recent_rates, recent_rate) = self.recent_change_rates(free_bytes, at)?;
 
         // Three independently measured windows must agree before a new writer
         // or sustained recovery can replace the long-window trend.
@@ -425,7 +438,7 @@ impl DiskRateEstimator {
             return (consistent && min_rate > 0.0 && projection_rate <= 2.0 * min_rate)
                 .then_some(projection_rate);
         }
-        let net_rate = long_window_rate()?;
+        let net_rate = self.trend_rate(free_bytes, at, elapsed.min(FORECAST_HISTORY_WINDOW))?;
         let changed = recent_rate.signum() != net_rate.signum()
             || recent_rate.abs() > 2.0 * net_rate.abs()
             || 2.0 * recent_rate.abs() < net_rate.abs();
@@ -1431,6 +1444,21 @@ mod tests {
         let estimate = estimator.update(free - 240_000_000, start + Duration::from_secs(120), 0);
         assert_eq!(estimate.forecast_rate_bytes_per_second, None);
         assert_eq!(estimator.forecast_history.len(), 1);
+    }
+
+    #[test]
+    fn sparse_forecast_requires_three_real_intervals_within_its_history_window() {
+        let (mut estimator, mut at, mut free) = warm_long_forecast();
+        // The caller may admit infrequent native samples for other uses.
+        // Even repeated slow drainage cannot corroborate a fifteen-minute
+        // projection if three intervals cannot fit inside that window.
+        for _ in 0..5 {
+            at += Duration::from_secs(301);
+            free -= 301_000_000;
+            let estimate = estimator.update_with_max_gap(free, at, 0, Duration::from_mins(15));
+            assert_eq!(estimate.forecast_rate_bytes_per_second, None);
+            assert_eq!(estimator.forecast_history.len(), 1);
+        }
     }
 
     #[test]
