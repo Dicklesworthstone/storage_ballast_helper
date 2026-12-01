@@ -766,7 +766,11 @@ mod tests {
                 ancestor.display()
             );
         }
-        assert!(git_root.join("db/dependency-0123456789abcdef/HEAD").is_file());
+        assert!(
+            git_root
+                .join("db/dependency-0123456789abcdef/HEAD")
+                .is_file()
+        );
         assert!(fixture.checkout.join("src/lib.rs").is_file());
     }
 

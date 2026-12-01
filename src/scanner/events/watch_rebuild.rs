@@ -20,6 +20,7 @@ use super::watch_planner::RootBinding;
 use super::{
     EventBackendKind, EventInvalidation, EventRateTracker, EventSourceBackend,
     EventSourceCapability, EventSourceConfig, EventSourcePlan, ScannerEventSource,
+    ScannerEventSourceMode, WATCH_REPAIR_INTERVAL,
 };
 
 fn global_gate() -> Arc<AtomicBool> {
@@ -28,6 +29,13 @@ fn global_gate() -> Arc<AtomicBool> {
 }
 
 fn root_audit_gate() -> Arc<AtomicBool> {
+    static GATE: OnceLock<Arc<AtomicBool>> = OnceLock::new();
+    Arc::clone(GATE.get_or_init(|| Arc::new(AtomicBool::new(false))))
+}
+
+fn absent_root_audit_gate() -> Arc<AtomicBool> {
+    // An unavailable absent path must not occupy the verification slot for
+    // healthy, already watched roots. Both slots survive source replacement.
     static GATE: OnceLock<Arc<AtomicBool>> = OnceLock::new();
     Arc::clone(GATE.get_or_init(|| Arc::new(AtomicBool::new(false))))
 }
@@ -78,8 +86,25 @@ impl RootAudit {
         // A busy or stalled audit must not repeatedly copy a large configured
         // root set on every drain merely to discover that it has no slot.
         let permit = Permit::acquire(root_audit_gate())?;
-        let bindings = bindings.to_vec();
-        let absent = absent.clone();
+        Self::check_roots(
+            permit,
+            bindings.to_vec(),
+            absent.iter().cloned().collect(),
+            now,
+        )
+    }
+
+    fn start_absent(absent: &[PathBuf], now: Instant) -> io::Result<Self> {
+        let permit = Permit::acquire(absent_root_audit_gate())?;
+        Self::check_roots(permit, Vec::new(), absent.to_vec(), now)
+    }
+
+    fn check_roots(
+        permit: Permit,
+        bindings: Vec<RootBinding>,
+        absent: Vec<PathBuf>,
+        now: Instant,
+    ) -> io::Result<Self> {
         Self::spawn_with_permit(permit, now, move |cancelled| {
             let started = Instant::now();
             let check = || {
@@ -168,6 +193,77 @@ impl Drop for RootAudit {
     fn drop(&mut self) {
         self.cancelled.store(true, Ordering::Release);
     }
+}
+
+/// Recheck missing configured roots without letting a stalled path lookup
+/// block event delivery or verification of the healthy watches. Unknown or
+/// expired absence cannot authorize a complete coverage claim.
+pub(super) fn poll_absent_roots(source: &mut ScannerEventSource, now: Instant) -> bool {
+    if source.config.mode == ScannerEventSourceMode::ReconciliationOnly
+        || source.config.watch_budget == 0
+        || source.capability.absent_roots.is_empty()
+    {
+        source.absent_audit = None;
+        return false;
+    }
+    if let Some(audit) = source.absent_audit.take() {
+        let Some(result) = audit.poll(now) else {
+            source.absent_audit = Some(audit);
+            return false;
+        };
+        return match result {
+            Ok(RootAuditOutcome::Unchanged) => {
+                // Queue residence does not renew the observation's lifetime.
+                source.absent_checked_at = audit.admitted_at;
+                false
+            }
+            Ok(RootAuditOutcome::AbsentRootChanged) => revoke_absence(
+                source,
+                now,
+                "previously absent event root changed; reconcile coverage".to_string(),
+            ),
+            Err(error) => revoke_absence(
+                source,
+                now,
+                format!("absent event root inspection unavailable: {error}"),
+            ),
+        };
+    }
+    let elapsed = now.saturating_duration_since(source.absent_checked_at);
+    if elapsed < WATCH_REPAIR_INTERVAL {
+        return false;
+    }
+    match RootAudit::start_absent(&source.capability.absent_roots, now) {
+        Ok(audit) => {
+            source.absent_audit = Some(audit);
+            false
+        }
+        // A replaced source may have left a native lookup running. Retry
+        // admission without copying its roots, but do not trust old absence
+        // indefinitely just because the occupied worker cannot be cancelled.
+        Err(error)
+            if error.kind() == io::ErrorKind::WouldBlock && elapsed < WATCH_REPAIR_INTERVAL * 2 =>
+        {
+            false
+        }
+        Err(error) => revoke_absence(
+            source,
+            now,
+            format!("absent event root inspection unavailable: {error}"),
+        ),
+    }
+}
+
+fn revoke_absence(source: &mut ScannerEventSource, now: Instant, reason: String) -> bool {
+    source.absent_checked_at = now;
+    source.capability.complete = false;
+    source.capability.absent_roots.clear();
+    source.capability.dirty_roots = source.config.root_paths().to_vec();
+    source.capability.reason.clone_from(&reason);
+    source
+        .pending
+        .mark_all_roots(source.config.root_paths(), reason, true);
+    true
 }
 
 #[derive(Debug)]
@@ -386,6 +482,10 @@ pub(super) fn poll_or_start(source: &mut ScannerEventSource, now: Instant) -> Ev
                 }
                 source.rates.retain_watched(&plan.watched_dirs);
                 source.capability = EventSourceCapability::from_plan(&plan);
+                // A completed plan has freshly verified its own absent set.
+                // An earlier asynchronous probe belongs to the retired plan.
+                source.absent_audit = None;
+                source.absent_checked_at = now;
                 task.retire(old);
                 invalidation
             }
@@ -491,7 +591,8 @@ pub(super) fn test_serial() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let deadline = Instant::now() + TEST_WAIT;
     let gate = global_gate();
-    while gate.load(Ordering::Acquire) {
+    let absent_gate = absent_root_audit_gate();
+    while gate.load(Ordering::Acquire) || absent_gate.load(Ordering::Acquire) {
         assert!(
             Instant::now() < deadline,
             "previous rebuild did not release its admission slot"
@@ -499,6 +600,21 @@ pub(super) fn test_serial() -> std::sync::MutexGuard<'static, ()> {
         thread::sleep(std::time::Duration::from_millis(1));
     }
     guard
+}
+
+#[cfg(test)]
+pub(super) fn drain_after_absent_audit(
+    source: &mut ScannerEventSource,
+    now: Instant,
+) -> EventInvalidation {
+    let deadline = Instant::now() + TEST_WAIT;
+    let mut invalidation = source.drain_at(now);
+    while source.absent_audit.is_some() {
+        assert!(Instant::now() < deadline, "absence audit did not complete");
+        invalidation.merge(source.drain_at(now));
+        thread::sleep(std::time::Duration::from_millis(1));
+    }
+    invalidation
 }
 
 #[cfg(test)]
@@ -667,8 +783,12 @@ mod tests {
                 .contains(&old_canary)
         );
 
-        let retry_at = completed_at + WATCH_REPAIR_INTERVAL;
-        assert!(source.drain_at(retry_at).requires_index_generation_bump());
+        // Discovery of the newly present root can trigger repair even just
+        // before the ordinary failed-rebuild retry becomes due.
+        let retry_at = (completed_at + WATCH_REPAIR_INTERVAL)
+            .checked_sub(Duration::from_nanos(1))
+            .unwrap();
+        assert!(drain_after_absent_audit(&mut source, retry_at).requires_index_generation_bump());
         let installed = finish_rebuild(&mut source, retry_at);
         assert!(installed.requires_index_generation_bump());
         assert!(source.capability().complete);
@@ -778,6 +898,192 @@ mod tests {
         release_tx.send(()).unwrap();
         assert!(cancel_rx.recv_timeout(TEST_WAIT).unwrap());
         wait_free(&gate);
+    }
+
+    #[test]
+    fn blocked_absence_audit_keeps_healthy_events_and_its_slot_across_source_replacement() {
+        let _serial = test_serial();
+        let temp = tempfile::tempdir().unwrap();
+        let healthy = temp.path().join("healthy");
+        let absent = temp.path().join("absent");
+        fs::create_dir(&healthy).unwrap();
+        let config = EventSourceConfig::from_scanner_config(
+            &[healthy.clone(), absent],
+            &ScannerConfig::default(),
+        );
+        let now = Instant::now();
+        let due = now + WATCH_REPAIR_INTERVAL;
+        let mut source = ScannerEventSource::start_at(config.clone(), now);
+        source.drain_at(now);
+        let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+        let (release_tx, release_rx) = mpsc::sync_channel(1);
+        let (cancelled_tx, cancelled_rx) = mpsc::sync_channel(1);
+        let absent_gate = absent_root_audit_gate();
+        source.absent_audit = Some(
+            RootAudit::spawn_with_permit(
+                Permit::acquire(Arc::clone(&absent_gate)).unwrap(),
+                due,
+                move |cancelled| {
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv_timeout(TEST_WAIT).unwrap();
+                    cancelled_tx
+                        .send(cancelled.load(Ordering::Acquire))
+                        .unwrap();
+                    Ok(RootAuditOutcome::Unchanged)
+                },
+            )
+            .unwrap(),
+        );
+        entered_rx.recv_timeout(TEST_WAIT).unwrap();
+
+        let first = healthy.join("first");
+        fs::write(&first, b"healthy event during absent lookup").unwrap();
+        assert!(source.drain_at(due).dirty_paths().contains(&first));
+        for _ in 0..20 {
+            source.drain_at(due);
+            assert!(source.capability().complete);
+            assert_eq!(source.stats().replans, 0);
+        }
+        // The present-root verification must have its own admission slot.
+        // Consume that result before crossing its original freshness bound.
+        wait_free(&root_audit_gate());
+        source.drain_at(due);
+        let second = healthy.join("second");
+        fs::write(&second, b"healthy events survive an absence timeout").unwrap();
+        let expired = source.drain_at(due + REBUILD_OVERDUE_AFTER);
+        assert!(expired.dirty_paths().contains(&second), "{expired:?}");
+        assert!(expired.requires_index_generation_bump());
+        assert!(!source.capability().complete);
+        assert!(source.capability().absent_roots.is_empty());
+        assert!(source.absent_audit.is_none());
+        drop(source);
+
+        assert!(absent_gate.load(Ordering::Acquire));
+        let mut replacement = ScannerEventSource::start_at(config, due);
+        replacement.drain_at(due);
+        for _ in 0..20 {
+            assert!(!poll_absent_roots(
+                &mut replacement,
+                due + WATCH_REPAIR_INTERVAL
+            ));
+            assert!(replacement.absent_audit.is_none());
+        }
+        assert_eq!(
+            RootAudit::start_absent(&replacement.capability.absent_roots, due)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert!(poll_absent_roots(
+            &mut replacement,
+            due + WATCH_REPAIR_INTERVAL * 2
+        ));
+        assert!(!replacement.capability().complete);
+        assert!(replacement.capability().absent_roots.is_empty());
+        release_tx.send(()).unwrap();
+        assert!(cancelled_rx.recv_timeout(TEST_WAIT).unwrap());
+        wait_free(&absent_gate);
+        assert!(!poll_absent_roots(
+            &mut replacement,
+            due + WATCH_REPAIR_INTERVAL * 2
+        ));
+        assert!(replacement.pending.requires_index_generation_bump());
+        assert!(!replacement.capability().complete);
+    }
+
+    #[test]
+    fn absent_audit_rejects_failures_and_expired_success_without_renewing_evidence() {
+        for (result, age) in [
+            (Ok(RootAuditOutcome::AbsentRootChanged), Duration::ZERO),
+            (
+                Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+                Duration::ZERO,
+            ),
+            (Ok(RootAuditOutcome::Unchanged), REBUILD_OVERDUE_AFTER),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let absent = temp.path().join("absent");
+            let config = EventSourceConfig::from_scanner_config(
+                std::slice::from_ref(&absent),
+                &ScannerConfig::default(),
+            );
+            let now = Instant::now();
+            let mut source = ScannerEventSource::start_at(config, now);
+            source.drain_at(now);
+            let (sender, completed) = mpsc::sync_channel(1);
+            sender.send(result).unwrap();
+            let cancelled = Arc::new(AtomicBool::new(false));
+            source.absent_audit = Some(RootAudit {
+                completed,
+                cancelled: Arc::clone(&cancelled),
+                admitted_at: now,
+            });
+            assert!(poll_absent_roots(&mut source, now + age));
+            assert!(cancelled.load(Ordering::Acquire));
+            assert!(source.capability().absent_roots.is_empty());
+            assert!(!source.capability().complete);
+            assert!(source.pending.requires_index_generation_bump());
+            assert!(source.pending.dirty_roots().contains(&absent));
+            assert!(!poll_absent_roots(&mut source, now + age));
+            assert!(!source.capability().complete);
+        }
+    }
+
+    #[test]
+    fn rebuilt_watch_coverage_discards_an_older_absence_audit() {
+        let _serial = test_serial();
+        let temp = tempfile::tempdir().unwrap();
+        let healthy = temp.path().join("healthy");
+        let later = temp.path().join("later");
+        fs::create_dir(&healthy).unwrap();
+        let config = EventSourceConfig::from_scanner_config(
+            &[healthy, later.clone()],
+            &ScannerConfig::default(),
+        );
+        let now = Instant::now();
+        let mut source = ScannerEventSource::start_at(config.clone(), now);
+        source.drain_at(now);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let (sender, completed) = mpsc::sync_channel(1);
+        source.absent_audit = Some(RootAudit {
+            completed,
+            cancelled: Arc::clone(&cancelled),
+            admitted_at: now,
+        });
+        fs::create_dir(&later).unwrap();
+        let prepared = build(
+            &config,
+            &EventRateTracker::default(),
+            now,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let rebuild_gate = gate();
+        source.rebuild =
+            Some(Rebuild::spawn(Arc::clone(&rebuild_gate), move |_| Ok(prepared)).unwrap());
+        let delivered_at = now + Duration::from_secs(1);
+        finish_rebuild(&mut source, delivered_at);
+        assert!(source.absent_audit.is_none());
+        assert!(cancelled.load(Ordering::Acquire));
+        assert!(source.capability().complete);
+        assert!(source.capability().absent_roots.is_empty());
+        assert_eq!(source.capability().watched_dirs, 2);
+        assert_eq!(source.absent_checked_at, delivered_at);
+        assert!(
+            sender
+                .send(Ok(RootAuditOutcome::AbsentRootChanged))
+                .is_err()
+        );
+        let canary = later.join("current-coverage");
+        fs::write(&canary, b"new root is watched").unwrap();
+        assert!(
+            source
+                .drain_at(delivered_at)
+                .dirty_paths()
+                .contains(&canary)
+        );
+        assert!(source.capability().complete);
+        wait_free(&rebuild_gate);
     }
 
     fn fixture() -> (tempfile::TempDir, ScannerEventSource, PathBuf, Instant) {

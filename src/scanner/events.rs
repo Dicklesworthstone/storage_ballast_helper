@@ -881,6 +881,8 @@ pub struct ScannerEventSource {
     replans: u64,
     #[cfg(target_os = "linux")]
     rebuild: Option<watch_rebuild::Rebuild>,
+    #[cfg(target_os = "linux")]
+    absent_audit: Option<watch_rebuild::RootAudit>,
 }
 
 impl ScannerEventSource {
@@ -970,6 +972,8 @@ impl ScannerEventSource {
             replans: 0,
             #[cfg(target_os = "linux")]
             rebuild: None,
+            #[cfg(target_os = "linux")]
+            absent_audit: None,
         }
     }
 
@@ -1072,10 +1076,16 @@ impl ScannerEventSource {
         }
     }
 
+    #[cfg(target_os = "linux")]
     fn absent_roots_changed(&mut self, now: Instant) -> bool {
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        watch_rebuild::poll_absent_roots(self, now)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn absent_roots_changed(&mut self, now: Instant) -> bool {
+        #[cfg(not(target_os = "macos"))]
         let _ = now;
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(target_os = "macos")]
         if self.config.mode != ScannerEventSourceMode::ReconciliationOnly
             && self.config.watch_budget > 0
             && !self.capability.absent_roots.is_empty()
@@ -1277,6 +1287,12 @@ mod tests {
         let startup = source.drain_at(t0);
         assert!(startup.requires_index_generation_bump());
         for seconds in [29, 30, 59] {
+            #[cfg(target_os = "linux")]
+            let quiet = watch_rebuild::drain_after_absent_audit(
+                &mut source,
+                t0 + Duration::from_secs(seconds),
+            );
+            #[cfg(target_os = "macos")]
             let quiet = source.drain_at(t0 + Duration::from_secs(seconds));
             assert!(!quiet.requires_reconciliation(), "{seconds}: {quiet:?}");
             assert!(source.capability().complete);
@@ -1289,6 +1305,9 @@ mod tests {
 
         fs::create_dir(&later).unwrap();
         let admitted_at = t0 + Duration::from_secs(60);
+        #[cfg(target_os = "linux")]
+        let appeared = watch_rebuild::drain_after_absent_audit(&mut source, admitted_at);
+        #[cfg(target_os = "macos")]
         let appeared = source.drain_at(admitted_at);
         assert!(appeared.requires_index_generation_bump());
         assert!(appeared.dirty_roots().contains(&later));
@@ -1346,15 +1365,20 @@ mod tests {
         source.drain_at(t0);
         for seconds in [30, 60] {
             assert!(
-                !source
-                    .drain_at(t0 + Duration::from_secs(seconds))
-                    .requires_reconciliation()
+                !watch_rebuild::drain_after_absent_audit(
+                    &mut source,
+                    t0 + Duration::from_secs(seconds),
+                )
+                .requires_reconciliation()
             );
             assert_eq!(source.stats().replans, 0);
         }
         fs::create_dir(&root).unwrap();
         let later = t0 + Duration::from_secs(90);
-        assert!(source.drain_at(later).requires_index_generation_bump());
+        assert!(
+            watch_rebuild::drain_after_absent_audit(&mut source, later)
+                .requires_index_generation_bump()
+        );
         watch_rebuild::finish_rebuild(&mut source, later);
         assert_eq!(
             source.capability().selected_backend,
