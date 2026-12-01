@@ -2633,6 +2633,16 @@ is logged with the caller's uid and pid.
 | `ballast {release: N \| replenish: true}` (protocol only) | Releases or rebuilds ballast through the coordinator |
 | `sbh daemon shutdown` | A clean stop; the socket file is removed as part of it |
 
+Reload applies pressure, scanner, policy, notification, and telemetry settings
+while preserving the current daemon identity. Changing `paths.state_file`,
+`paths.sqlite_db`, `paths.jsonl_log`, the active config pathname, or
+`core.control_socket_enabled` requires a daemon restart: those settings bind
+the run lease, control socket, and persistence workers at startup. A reload
+that changes any of them rejects the entire update, logs `SBH-1001` with the
+changed keys and a restart instruction, and retains the running configuration.
+`paths.ballast_dir` still supports live rediscovery, and
+`telemetry.metrics_enabled` takes effect on the next state publication.
+
 Selected scans retain their own bounded queue, so routine pressure work cannot
 replace an accepted request. Without `--force`, a selected request waits through
 scan cooldown, CPU budgeting, and duty-cycle pacing. `--force` changes scheduling;

@@ -1857,7 +1857,11 @@ fn scan_reason_for_request(request: &ScanRequest) -> &'static str {
         return "maintenance";
     }
     if let Some(scope) = &request.scan_now {
-        return if scope.is_signal() { "forced" } else { "operator" };
+        return if scope.is_signal() {
+            "forced"
+        } else {
+            "operator"
+        };
     }
     if request.force_full_scan {
         return "forced";
@@ -2713,15 +2717,13 @@ impl PressureObservationRecovery {
     fn observe_source(&mut self, path: &Path, sample: &FsStatsSample) -> bool {
         let key = PressureObservationKey::of(sample);
         let previous = self.sources.get(path);
-        let owner_changed = previous.is_some_and(|source| {
-            source.key != key || source.mount != sample.stats.mount_point
-        });
+        let owner_changed = previous
+            .is_some_and(|source| source.key != key || source.mount != sample.stats.mount_point);
         // A delayed result must not restore a superseded owner.
         if previous.is_some_and(|source| {
             source.observed_at > sample.collected_at
                 || (owner_changed && source.observed_at == sample.collected_at)
-        })
-        {
+        }) {
             return false;
         }
         let current = self
@@ -7837,12 +7839,9 @@ impl MonitoringDaemon {
                         "the configured scan scope changed during native validation",
                     )
                 }
-                Ok(Ok(_)) if !pending.admission.try_start() => {
-                    ControlAdmission::expired_response()
-                }
+                Ok(Ok(_)) if !pending.admission.try_start() => ControlAdmission::expired_response(),
                 Ok(Ok(scopes)) => {
-                    let paths: Vec<PathBuf> =
-                        scopes.iter().flat_map(ScanNowScope::paths).collect();
+                    let paths: Vec<PathBuf> = scopes.iter().flat_map(ScanNowScope::paths).collect();
                     match self
                         .scan_now_queue
                         .lock()
@@ -7858,10 +7857,9 @@ impl MonitoringDaemon {
                     }
                 }
                 Ok(Err(response)) => response,
-                Err(_) => ControlResponse::failure(
-                    "unavailable",
-                    "scan scope validation worker panicked",
-                ),
+                Err(_) => {
+                    ControlResponse::failure("unavailable", "scan scope validation worker panicked")
+                }
             };
             let _ = reply.try_send(response);
         }
@@ -10866,7 +10864,9 @@ impl MonitoringDaemon {
         for (mount, blockers) in &mut self.ballast_refill_blockers {
             if blockers.is_empty()
                 && (replenisher.at_capacity() || replenisher.busy_mount(mount))
-                && !replenisher.active_mounts().any(|active| active == mount.as_path())
+                && !replenisher
+                    .active_mounts()
+                    .any(|active| active == mount.as_path())
             {
                 blockers.push(BallastRefillBlocker::WorkerBusy);
             }
@@ -12838,7 +12838,9 @@ impl MonitoringDaemon {
             {
                 continue;
             }
-            if self.notification_manager.notify_on_device(&event, key.device_id())
+            if self
+                .notification_manager
+                .notify_on_device(&event, key.device_id())
                 == NotificationDispatchOutcome::Accepted
             {
                 self.last_predictive_warning.insert(key, (level, now));
@@ -13347,6 +13349,49 @@ impl MonitoringDaemon {
 
     // ──────────────────── config reload ────────────────────
 
+    /// These destinations belong to the logger, publication worker, run lease
+    /// and control backend created at startup. Publishing different config
+    /// paths without moving those owners would split reads from writes (and
+    /// could make a second daemon appear to own a different state directory).
+    /// Keep this check memory-only and ahead of every reload side effect.
+    fn validate_reload_bindings(&self, requested: &Config) -> Result<()> {
+        let changed: Vec<_> = [
+            (
+                "paths.config_file",
+                self.config.paths.config_file != requested.paths.config_file,
+            ),
+            (
+                "paths.state_file",
+                self.config.paths.state_file != requested.paths.state_file,
+            ),
+            (
+                "paths.sqlite_db",
+                self.config.paths.sqlite_db != requested.paths.sqlite_db,
+            ),
+            (
+                "paths.jsonl_log",
+                self.config.paths.jsonl_log != requested.paths.jsonl_log,
+            ),
+            (
+                "core.control_socket_enabled",
+                self.config.core.control_socket_enabled != requested.core.control_socket_enabled,
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(key, changed)| changed.then_some(key))
+        .collect();
+        if changed.is_empty() {
+            Ok(())
+        } else {
+            Err(SbhError::InvalidConfig {
+                details: format!(
+                    "daemon restart required to change {}; config reload rejected and the running configuration is unchanged",
+                    changed.join(", "),
+                ),
+            })
+        }
+    }
+
     fn handle_config_reload(&mut self, _scan_tx: &Sender<ScanRequest>) {
         eprintln!("[SBH-DAEMON] config reload requested (SIGHUP)");
         if let Some(loader) = &mut self.config_reload {
@@ -13371,7 +13416,11 @@ impl MonitoringDaemon {
 
     #[allow(clippy::too_many_lines)]
     fn apply_config_reload(&mut self, loaded: Result<Config>) {
-        match loaded {
+        let validated = loaded.and_then(|requested| {
+            self.validate_reload_bindings(&requested)?;
+            Ok(requested)
+        });
+        match validated {
             Ok(new_config) => {
                 let old_hash = self.config.stable_hash().unwrap_or_default();
                 let new_hash = new_config.stable_hash().unwrap_or_default();
@@ -13416,6 +13465,11 @@ impl MonitoringDaemon {
                         .set_replenish_cooldown(new_config.ballast.replenish_cooldown_minutes);
 
                     self.self_monitor.update_rss_limits(&new_config.telemetry);
+                    if new_config.telemetry.metrics_enabled != self.config.telemetry.metrics_enabled
+                    {
+                        self.self_monitor
+                            .set_metrics_enabled(new_config.telemetry.metrics_enabled);
+                    }
 
                     // Propagate pressure thresholds and EWMA params to all active monitors.
                     for monitor in self.mount_monitors.values_mut() {
@@ -13592,7 +13646,7 @@ impl MonitoringDaemon {
             Err(e) => {
                 eprintln!("[SBH-DAEMON] config reload failed: {e}");
                 self.logger_handle.send(ActivityEvent::Error {
-                    code: "SBH-1003".to_string(),
+                    code: e.code().to_string(),
                     message: format!("config reload failed: {e}"),
                 });
             }
@@ -13948,7 +14002,10 @@ impl MonitoringDaemon {
         // 3. Log shutdown and stamp the state file so readers can tell a
         //    stopped daemon from a stalled one.
         self.self_monitor.write_final_state(exit_reason);
-        if !self.self_monitor.finish_state_writes(Duration::from_secs(1)) {
+        if !self
+            .self_monitor
+            .finish_state_writes(Duration::from_secs(1))
+        {
             eprintln!("[SBH-SELFMON] final state publication incomplete; continuing shutdown");
         }
         self.logger_handle.send(ActivityEvent::DaemonStopped {
@@ -13992,8 +14049,7 @@ impl MonitoringDaemon {
                 .spawn(move || {
                     let _held = lease;
                     let _ = std::fs::remove_file(pidfile);
-                })
-            {
+                }) {
                 Ok(worker) => {
                     join_worker_with_timeout(
                         "pidfile cleanup",
@@ -14197,7 +14253,11 @@ impl ScanSafety {
             return;
         }
 
-        ready.extend(pending.into_iter().filter(self.coverage.covered(unfinished, popped)));
+        ready.extend(
+            pending
+                .into_iter()
+                .filter(self.coverage.covered(unfinished, popped)),
+        );
     }
 }
 
@@ -20852,7 +20912,10 @@ mod tests {
                 .unwrap();
             assert_eq!(provisioned.total_files_created(), 2);
             wait_for_ballast_observation(daemon, &mount, 2);
-            let sample = daemon.fs_collector.collect_admission_sample(&alias).unwrap();
+            let sample = daemon
+                .fs_collector
+                .collect_admission_sample(&alias)
+                .unwrap();
             daemon
                 .evaluate_pressure_samples(HashMap::from([(alias.clone(), sample)]), Instant::now())
                 .unwrap();
@@ -21104,7 +21167,11 @@ mod tests {
         assert!(!daemon.ballast_coordinator.has_pool(&alias));
         assert!(!daemon.ballast_coordinator.has_pool(&sibling));
         assert_eq!(
-            daemon.ballast_coordinator.pool_for_mount(&keeper).unwrap().ballast_dir,
+            daemon
+                .ballast_coordinator
+                .pool_for_mount(&keeper)
+                .unwrap()
+                .ballast_dir,
             original_pool_dir,
         );
         assert!(
@@ -21177,12 +21244,18 @@ mod tests {
         );
         daemon.enable_background_filesystem_observations();
         observe_owner(daemon, &root);
-        assert_eq!(daemon.discovery.as_ref().unwrap().generation(), generation + 1);
+        assert_eq!(
+            daemon.discovery.as_ref().unwrap().generation(),
+            generation + 1
+        );
         assert!(daemon.discovery_pending());
         assert!(!daemon.ballast_coordinator.has_pool(&root));
         for _ in 0..3 {
             daemon.check_pressure().unwrap();
-            assert_eq!(daemon.discovery.as_ref().unwrap().generation(), generation + 1);
+            assert_eq!(
+                daemon.discovery.as_ref().unwrap().generation(),
+                generation + 1
+            );
         }
 
         finish_discovery(daemon);
@@ -21209,7 +21282,10 @@ mod tests {
         daemon.platform = Arc::new(ballast_release_platform(&parent));
         daemon.enable_background_filesystem_observations();
         observe_owner(daemon, &parent);
-        assert_eq!(daemon.discovery.as_ref().unwrap().generation(), generation + 2);
+        assert_eq!(
+            daemon.discovery.as_ref().unwrap().generation(),
+            generation + 2
+        );
         finish_discovery(daemon);
         assert!(!daemon.ballast_coordinator.has_pool(&root));
         assert!(daemon.ballast_coordinator.has_pool(&parent));
@@ -21223,16 +21299,25 @@ mod tests {
         assert!(!daemon.maybe_write_pressure_state(None).state_write_failed);
         let old_sequence = daemon.self_monitor.published_sequence();
         let (reply, received) = bounded(1);
-        daemon.pending_control.push(MainLoopCommand::WriteState(reply));
+        daemon
+            .pending_control
+            .push(MainLoopCommand::WriteState(reply));
         daemon.drain_control_commands();
         daemon.flush_state_replies();
-        assert!(received.is_empty(), "an older readable file is not a fresh reply");
+        assert!(
+            received.is_empty(),
+            "an older readable file is not a fresh reply"
+        );
         assert!(daemon.pending_state_replies[0].sequence > old_sequence);
         assert!(!daemon.maybe_write_pressure_state(None).state_write_failed);
         daemon.flush_state_replies();
         assert!(received.try_recv().is_ok());
 
-        let obstruction = daemon.config.paths.state_file.with_file_name("blocked-state");
+        let obstruction = daemon
+            .config
+            .paths
+            .state_file
+            .with_file_name("blocked-state");
         std::fs::write(&obstruction, b"not a directory").unwrap();
         daemon.self_monitor = SelfMonitor::from_telemetry_config(
             obstruction.join("state.json"),
@@ -21243,7 +21328,9 @@ mod tests {
         for _ in 0..=CONTROL_CHANNEL_CAP {
             let (reply, received) = bounded(1);
             receivers.push(received);
-            daemon.pending_control.push(MainLoopCommand::WriteState(reply));
+            daemon
+                .pending_control
+                .push(MainLoopCommand::WriteState(reply));
         }
         daemon.drain_control_commands();
         assert_eq!(daemon.pending_state_replies.len(), CONTROL_CHANNEL_CAP);
@@ -21281,10 +21368,7 @@ mod tests {
         let sample = native_pressure_sample(&mounted, "mounted", 1_000, 500, at);
         for _ in 0..3 {
             daemon
-                .evaluate_pressure_samples(
-                    HashMap::from([(mounted.clone(), sample.clone())]),
-                    at,
-                )
+                .evaluate_pressure_samples(HashMap::from([(mounted.clone(), sample.clone())]), at)
                 .unwrap();
             assert_eq!(daemon.discovery.as_ref().unwrap().generation(), 1);
             assert!(daemon.discovery_pending());
@@ -21329,17 +21413,17 @@ mod tests {
             )
             .unwrap();
             assert!(!daemon.ballast_coordinator.has_pool(&mount));
-            assert_eq!(daemon.ballast_coordinator.recognizes_mount(&mount), disabled);
+            assert_eq!(
+                daemon.ballast_coordinator.recognizes_mount(&mount),
+                disabled
+            );
             daemon.discovery = Some(RetainedDiscovery::default());
             daemon.mount_monitors.clear();
             let at = Instant::now();
             let sample = native_pressure_sample(&mount, "returned", 1_000, 500, at);
             for _ in 0..2 {
                 daemon
-                    .evaluate_pressure_samples(
-                        HashMap::from([(mount.clone(), sample.clone())]),
-                        at,
-                    )
+                    .evaluate_pressure_samples(HashMap::from([(mount.clone(), sample.clone())]), at)
                     .unwrap();
                 assert_eq!(
                     daemon.discovery.as_ref().unwrap().generation(),
@@ -21383,7 +21467,10 @@ mod tests {
         observations.begin_tick(&paths);
         assert!(observations.observe_source(&root, &mounted));
         assert!(observations.observe_source(&peer, &mounted));
-        assert!(!observations.topology_changed, "cache replay is not hot-plug");
+        assert!(
+            !observations.topology_changed,
+            "cache replay is not hot-plug"
+        );
 
         let mut returned = parent;
         returned.collected_at = at + Duration::from_secs(2);
@@ -22850,7 +22937,10 @@ mod tests {
         let (del_tx, _del_rx) = bounded(4);
         let responses = daemon.operator_scan_responses();
         daemon.queue_signal_scans(true, &responses, CONTROL_CHANNEL_CAP);
-        assert_eq!(daemon.pending_signal_roots, daemon.config.scanner.root_paths);
+        assert_eq!(
+            daemon.pending_signal_roots,
+            daemon.config.scanner.root_paths
+        );
         assert!(daemon.scan_now_queue.lock().paths().is_empty());
         daemon.handle_pressure(&response, &scan_tx, &scan_rx, &del_tx);
         let scans: Vec<_> = scan_rx.try_iter().collect();
@@ -24522,7 +24612,10 @@ mod tests {
         critical.collected_at = start + Duration::from_secs(1);
         let original_key = PressureObservationKey::of(&critical);
         assert_eq!(original_key, PressureObservationKey::of(&older_alias));
-        assert!(matches!(original_key, PressureObservationKey::Device { .. }));
+        assert!(matches!(
+            original_key,
+            PressureObservationKey::Device { .. }
+        ));
         let replacement = native_pressure_sample(
             Path::new("/replacement"),
             "replacement-device",
@@ -24563,7 +24656,10 @@ mod tests {
             assert!(observations.holds_recovery());
             assert_eq!(observations.observed_level, Some(PressureLevel::Green));
             assert!(!observations.current.contains_key(&original_key));
-            assert_eq!(observations.known[&original_key].level, PressureLevel::Critical);
+            assert_eq!(
+                observations.known[&original_key].level,
+                PressureLevel::Critical
+            );
             assert_eq!(
                 observations.known[&original_key].observed_at,
                 critical.collected_at
@@ -25039,6 +25135,176 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[allow(clippy::too_many_lines)]
+    fn startup_bound_settings_reject_the_entire_reload_before_worker_mutations() {
+        for key in [
+            "paths.config_file",
+            "paths.state_file",
+            "paths.sqlite_db",
+            "paths.jsonl_log",
+            "core.control_socket_enabled",
+        ] {
+            let mut fixture = RegretDaemonFixture::new();
+            let daemon = &mut fixture.daemon;
+            let original = daemon.config.clone();
+            let scope = ScanNowScope::capture(&[], false, &original.scanner).unwrap();
+            daemon
+                .scan_now_queue
+                .lock()
+                .enqueue(vec![scope], 1)
+                .unwrap();
+            let queued = daemon.scan_now_queue.lock().paths();
+            assert!(!queued.is_empty());
+            let mut requested = original.clone();
+            let replacement = fixture.directory.path().join("replacement");
+            match key {
+                "paths.config_file" => requested.paths.config_file = replacement,
+                "paths.state_file" => requested.paths.state_file = replacement,
+                "paths.sqlite_db" => requested.paths.sqlite_db = replacement,
+                "paths.jsonl_log" => requested.paths.jsonl_log = replacement,
+                "core.control_socket_enabled" => {
+                    requested.core.control_socket_enabled = !original.core.control_socket_enabled;
+                }
+                _ => unreachable!(),
+            }
+            // A rejected migration cannot partially publish unrelated policy
+            // changes or withdraw the work admitted by the retained config.
+            requested.scanner.dry_run = !original.scanner.dry_run;
+            requested.scanner.max_delete_batch = 1;
+            requested.policy.kill_switch = !original.policy.kill_switch;
+            requested.scoring.min_score = 0.99;
+            daemon.platform = Arc::new(ReloadProbePlatform {
+                inner: Arc::clone(&daemon.platform),
+                before_probe: Box::new(|| panic!("rejected reload reached native discovery")),
+            });
+            if key == "paths.config_file" {
+                // Config::load binds this field to its input pathname. Check
+                // the apply boundary too, without pretending TOML redirects it.
+                daemon.apply_config_reload(Ok(requested));
+            } else {
+                std::fs::write(
+                    &original.paths.config_file,
+                    toml::to_string(&requested).unwrap(),
+                )
+                .unwrap();
+                let (scan_tx, _scan_rx) = bounded(1);
+                daemon.handle_config_reload(&scan_tx);
+            }
+            assert_eq!(daemon.config, original, "{key}");
+            assert_eq!(
+                *daemon.shared_scanner_config.read(),
+                original.scanner,
+                "{key}"
+            );
+            assert_eq!(
+                *daemon.shared_scoring_config.read(),
+                original.scoring,
+                "{key}"
+            );
+            assert_eq!(
+                daemon.policy_engine.lock().config(),
+                &original.policy,
+                "{key}"
+            );
+            assert_eq!(
+                daemon
+                    .shared_executor_config
+                    .dry_run
+                    .load(Ordering::Relaxed),
+                original.scanner.dry_run,
+                "{key}"
+            );
+            assert_eq!(daemon.regret.history.lock().path, original.paths.sqlite_db);
+            assert_eq!(daemon.scan_now_queue.lock().paths(), queued, "{key}");
+            assert!(!daemon.wake_next_tick.reload, "{key}");
+            assert_eq!(
+                daemon.self_monitor.state_file_path(),
+                &original.paths.state_file
+            );
+            fixture.flush_logger();
+            let events: Vec<Value> = std::fs::read_to_string(&original.paths.jsonl_log)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            let failure = events
+                .iter()
+                .find(|event| event["error_code"] == "SBH-1001")
+                .expect("rejected reload has an audit event in the original log");
+            let message = failure["error_message"].as_str().unwrap();
+            assert!(message.contains("restart required"), "{message}");
+            assert!(message.contains(key), "{message}");
+            assert!(message.contains("configuration is unchanged"), "{message}");
+            assert!(!events.iter().any(|event| event["event"] == "config_reload"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn live_reload_updates_metrics_export_and_keeps_ballast_paths_reloadable() {
+        let mut fixture = RegretDaemonFixture::new();
+        let daemon = &mut fixture.daemon;
+        let state_file = daemon.config.paths.state_file.clone();
+        let metrics_file = crate::daemon::metrics::metrics_file_path(&state_file);
+        daemon.self_monitor = SelfMonitor::with_background_state_writes(
+            state_file.clone(),
+            Arc::clone(&daemon.platform),
+            &daemon.config.telemetry,
+            Arc::clone(&daemon.daemon_lock),
+        )
+        .unwrap();
+        daemon.self_monitor.record_deletions(3, 4096);
+        // Ballast discovery remains asynchronous; changing its destination is
+        // supported without moving telemetry writers or the run lease.
+        daemon.discovery = Some(RetainedDiscovery::default());
+        for enabled in [true, false, true] {
+            let previous_publication = daemon.self_monitor.published_sequence();
+            let mut requested = daemon.config.clone();
+            requested.telemetry.metrics_enabled = enabled;
+            requested.paths.ballast_dir = fixture.directory.path().join("replacement-ballast");
+            std::fs::write(
+                &requested.paths.config_file,
+                toml::to_string(&requested).unwrap(),
+            )
+            .unwrap();
+            let (scan_tx, _scan_rx) = bounded(1);
+            daemon.handle_config_reload(&scan_tx);
+            assert_eq!(daemon.config.telemetry.metrics_enabled, enabled);
+            assert_eq!(daemon.config.paths.ballast_dir, requested.paths.ballast_dir);
+            let tick = daemon.self_monitor.maybe_write_state(
+                PressureLevel::Green,
+                50.0,
+                "/",
+                0,
+                0,
+                0,
+                "enforce",
+            );
+            assert!(!tick.state_write_failed);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while daemon.self_monitor.published_sequence() <= previous_publication {
+                assert!(daemon.self_monitor.poll_state_writes().is_none());
+                assert!(
+                    Instant::now() < deadline,
+                    "reloaded metrics were not published"
+                );
+                thread::yield_now();
+            }
+            assert_eq!(metrics_file.exists(), enabled);
+            let state = SelfMonitor::read_state(&state_file).unwrap();
+            assert_eq!(state.counters.deletions, 3);
+            assert_eq!(state.counters.bytes_freed, 4096);
+            assert_eq!(daemon.self_monitor.state_file_path(), &state_file);
+        }
+        assert!(
+            daemon
+                .self_monitor
+                .finish_state_writes(Duration::from_secs(5))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn config_reload_publishes_worker_restrictions_before_ballast_probes() {
         for change in [
             "dry-run",
@@ -25342,7 +25608,10 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(10);
         while !client.is_finished() {
             daemon.drain_control_commands();
-            assert!(Instant::now() < deadline, "operator admission did not finish");
+            assert!(
+                Instant::now() < deadline,
+                "operator admission did not finish"
+            );
             thread::sleep(Duration::from_millis(1));
         }
         client.join().unwrap()
@@ -25416,7 +25685,10 @@ mod tests {
         assert_eq!(duplicate.try_recv().unwrap().error.unwrap().code, "busy");
         assert_eq!(daemon.pending_state_replies.len(), 1);
         daemon.flush_state_replies();
-        assert!(state_result.try_recv().is_err(), "queued state is not published state");
+        assert!(
+            state_result.try_recv().is_err(),
+            "queued state is not published state"
+        );
         daemon.maybe_write_pressure_state(None);
         daemon.flush_state_replies();
         assert!(state_result.try_recv().is_ok());
@@ -25426,14 +25698,20 @@ mod tests {
             peer.clone(),
             Arc::new(ControlAdmission::new(Duration::from_secs(60))),
         );
-        assert!(daemon.check_pressure().is_ok(), "native admission held up pressure sampling");
+        assert!(
+            daemon.check_pressure().is_ok(),
+            "native admission held up pressure sampling"
+        );
         let deadline = Instant::now() + Duration::from_secs(10);
         let healthy = loop {
             daemon.drain_control_commands();
             if let Ok(reply) = healthy.try_recv() {
                 break reply;
             }
-            assert!(Instant::now() < deadline, "healthy peer waited for unavailable root");
+            assert!(
+                Instant::now() < deadline,
+                "healthy peer waited for unavailable root"
+            );
             thread::sleep(Duration::from_millis(1));
         };
         assert!(healthy.ok, "{healthy:?}");
@@ -25442,7 +25720,12 @@ mod tests {
 
         // A client timeout cancels an unclaimed command. Its native thread
         // still owns the slot, so retrying cannot accumulate stuck workers.
-        assert!(admission.close_wait(RecvTimeoutError::Timeout).error.is_some());
+        assert!(
+            admission
+                .close_wait(RecvTimeoutError::Timeout)
+                .error
+                .is_some()
+        );
         daemon.drain_control_commands();
         assert_eq!(stalled.try_recv().unwrap().error.unwrap().code, "timeout");
         let retry = queue_test_scan_admission(
@@ -25455,7 +25738,10 @@ mod tests {
         resume.send(()).unwrap();
         while !daemon.pending_scan_admissions.is_empty() {
             daemon.drain_control_commands();
-            assert!(Instant::now() < deadline, "finished native admission retained its slot");
+            assert!(
+                Instant::now() < deadline,
+                "finished native admission retained its slot"
+            );
             thread::sleep(Duration::from_millis(1));
         }
         assert_eq!(daemon.scan_now_queue.lock().paths(), vec![peer]);
@@ -25506,7 +25792,11 @@ mod tests {
             assert!(!response.ok, "{change}");
             assert_eq!(
                 response.error.unwrap().code,
-                if change == "shutdown" { "unavailable" } else { "cancelled" },
+                if change == "shutdown" {
+                    "unavailable"
+                } else {
+                    "cancelled"
+                },
                 "{change}",
             );
             assert_eq!(daemon.pending_scan_admissions.len(), 1, "{change}");
@@ -25514,7 +25804,10 @@ mod tests {
             let deadline = Instant::now() + Duration::from_secs(10);
             while !daemon.pending_scan_admissions.is_empty() {
                 daemon.drain_control_commands();
-                assert!(Instant::now() < deadline, "{change}: native slot did not drain");
+                assert!(
+                    Instant::now() < deadline,
+                    "{change}: native slot did not drain"
+                );
                 thread::sleep(Duration::from_millis(1));
             }
             assert!(daemon.scan_now_queue.lock().paths().is_empty(), "{change}");
@@ -25566,7 +25859,10 @@ mod tests {
             let claim = ScanNowClaim::take(&fixture.daemon.scan_now_queue, Instant::now()).unwrap();
             let request = claim.request();
             let scope = request.scan_now.as_ref().unwrap();
-            assert!(!scope.authorized(&fixture.daemon.config.scanner), "{change}");
+            assert!(
+                !scope.authorized(&fixture.daemon.config.scanner),
+                "{change}"
+            );
             assert!(
                 !scope.authorizes_candidate(&candidate, &fixture.daemon.config.scanner),
                 "{change}"
@@ -28360,8 +28656,9 @@ mod tests {
                     } else if refusal == "expired-runway" {
                         sample.collected_at =
                             Instant::now().checked_sub(Duration::from_secs(2)).unwrap();
-                        if let PredictiveAction::ImminentDanger { minutes_remaining, .. } =
-                            &mut tick.predictive_action
+                        if let PredictiveAction::ImminentDanger {
+                            minutes_remaining, ..
+                        } = &mut tick.predictive_action
                         {
                             *minutes_remaining = 0.01;
                         }
@@ -28721,7 +29018,8 @@ mod tests {
         };
         daemon.check_predictive_warnings(&escalated, now + Duration::from_secs(10));
         // Another physical volume takes over a still-throttled mount path.
-        daemon.check_predictive_warnings(&[tick("/other", Some(22))], now + Duration::from_secs(11));
+        daemon
+            .check_predictive_warnings(&[tick("/other", Some(22))], now + Duration::from_secs(11));
         assert!(daemon.notification_manager.drain(Duration::from_secs(2)));
 
         let warnings: Vec<(String, String)> = std::fs::read_to_string(&notifications)
@@ -34643,7 +34941,8 @@ mod tests {
         daemon.config.notifications.file.path = notifications.clone();
         daemon.config.notifications.min_notify_interval_secs = 3600;
         daemon.config.notifications.urgent_notify_interval_secs = 3600;
-        daemon.notification_manager = NotificationManager::from_config(&daemon.config.notifications);
+        daemon.notification_manager =
+            NotificationManager::from_config(&daemon.config.notifications);
         let locations = SpecialLocationRegistry::new(vec![SpecialLocation {
             path: special.clone(),
             kind: SpecialKind::DevShm,
@@ -34655,15 +34954,18 @@ mod tests {
         for (device, total, free, count) in [
             ("a", 16, 1, 1),
             ("b", 16, 17, 1), // Invalid counters do not establish a new owner.
-            ("a", 32, 1, 1), // Same filesystem, resized and still under pressure.
-            ("b", 32, 1, 2), // The new mount gets its own alert immediately.
+            ("a", 32, 1, 1),  // Same filesystem, resized and still under pressure.
+            ("b", 32, 1, 2),  // The new mount gets its own alert immediately.
             ("b", 32, 1, 2),
         ] {
             install_special_tmpfs_sample(daemon, &special, device, total, free);
             daemon.check_special_locations(None);
             assert!(daemon.notification_manager.drain(Duration::from_secs(2)));
             assert_eq!(
-                std::fs::read_to_string(&notifications).unwrap().lines().count(),
+                std::fs::read_to_string(&notifications)
+                    .unwrap()
+                    .lines()
+                    .count(),
                 count,
                 "device={device} total={total} free={free}"
             );
@@ -34676,7 +34978,13 @@ mod tests {
         daemon.replace_special_locations(locations.clone());
         daemon.check_special_locations(None);
         assert!(daemon.notification_manager.drain(Duration::from_secs(2)));
-        assert_eq!(std::fs::read_to_string(&notifications).unwrap().lines().count(), 2);
+        assert_eq!(
+            std::fs::read_to_string(&notifications)
+                .unwrap()
+                .lines()
+                .count(),
+            2
+        );
 
         daemon.special_locations = SpecialLocationRegistry::default();
         daemon.replace_special_locations(SpecialLocationRegistry::default());
@@ -34698,7 +35006,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn special_only_mount_learns_horizon_without_expanding_scan_roots() {
-
         let mut fixture = RegretDaemonFixture::new();
         let special = fixture.directory.path().join("special-only");
         let notifications = fixture.directory.path().join("special-notifications.jsonl");
@@ -46946,10 +47253,8 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let mut stats = disk_pressure_sample(&mount.to_string_lossy(), 1_000_000, 120_000);
         stats.free_bytes = 150_000; // Reserved blocks are not available to the caller.
-        let platform = disk_pressure_platform(vec![
-            disk_pressure_sample("/", 1_000_000, 500_000),
-            stats,
-        ]);
+        let platform =
+            disk_pressure_platform(vec![disk_pressure_sample("/", 1_000_000, 500_000), stats]);
         let daemon = &mut fixture.daemon;
         daemon.config.scanner.root_paths = vec![root];
         daemon.platform = Arc::new(platform);
@@ -49900,7 +50205,10 @@ mod tests {
         let mut other_device = sibling;
         other_device.identity = Some(id);
         evidence.coverage.isolated_roots.push(path("/other-device"));
-        evidence.coverage.root_devices.insert(path("/other-device"), 7);
+        evidence
+            .coverage
+            .root_devices
+            .insert(path("/other-device"), 7);
         evidence.release_covered(
             &mut ready,
             vec![other_device.clone()],
