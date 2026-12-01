@@ -725,10 +725,8 @@ pub struct OpaqueTreeProbe {
     pub truncated: bool,
     /// Newest `mtime` among the entries visited (symlinks excluded).
     pub newest_mtime: Option<SystemTime>,
-    /// Structural markers seen at the root (validated `CACHEDIR.TAG`,
-    /// `Cargo.toml`, `.git`) and within two levels (`incremental/`, `deps/`,
-    /// `build/`, `.fingerprint/`, `.git/`), so a pruned tree scores with the
-    /// same evidence a walked tree would.
+    /// Build markers from the root and its shallow layout, plus any Git
+    /// marker encountered while measuring the tree.
     pub signals: StructuralSignals,
 }
 
@@ -758,10 +756,9 @@ fn note_opaque_signal(
             _ => {}
         }
     }
-    // Linked worktrees and submodules have a .git file instead of a
-    // directory. Either spelling on a case-insensitive volume must veto
-    // reclaim of the opaque ancestor.
-    if depth <= 2 && name.eq_ignore_ascii_case(".git") {
+    // A checkout or linked worktree anywhere in the observed tree protects
+    // its ancestor. Only positive build-layout evidence has a depth limit.
+    if name.eq_ignore_ascii_case(".git") {
         signals.has_git = true;
     }
     if depth <= 2 && is_dir {
@@ -5060,6 +5057,41 @@ mod tests {
         assert!(renewed.complete);
         assert!(!renewed.signals.has_strong_signal());
         assert!(renewed.signals.has_git);
+    }
+
+    #[test]
+    fn opaque_measurement_and_replay_keep_deep_git_markers_scoped_to_their_tree() {
+        let tmp = TempDir::new().unwrap();
+        let cancel = AtomicBool::new(false);
+        for case in ["checkout", "linked-worktree", "artifacts"] {
+            let root = tmp.path().join(case);
+            let nested = root.join("debug/deps/generated/one/two/three");
+            fs::create_dir_all(nested.join("incremental")).unwrap();
+            match case {
+                "checkout" => fs::create_dir(nested.join(".git")).unwrap(),
+                "linked-worktree" => {
+                    fs::write(nested.join(".GIT"), "gitdir: /worktrees/example").unwrap();
+                }
+                _ => fs::write(nested.join("objects.rlib"), b"compiled").unwrap(),
+            }
+
+            let meta = fs::metadata(&root).unwrap();
+            for probe in [
+                opaque_tree_probe(
+                    &root,
+                    false,
+                    device_id(&meta),
+                    OPAQUE_SIZE_PROBE_BUDGET,
+                    &cancel,
+                ),
+                replay_opaque_tree_probe(&root, &meta, false),
+            ] {
+                assert!(probe.complete);
+                assert_eq!(probe.signals.has_git, case != "artifacts", "{case}");
+                assert!(probe.signals.has_deps);
+                assert!(!probe.signals.has_incremental);
+            }
+        }
     }
 
     #[test]
