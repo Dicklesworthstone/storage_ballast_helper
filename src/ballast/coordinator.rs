@@ -478,6 +478,9 @@ struct SkippedPoolInfo {
     fs_type: String,
     strategy: ProvisionStrategy,
     reason: String,
+    /// Missing native evidence is retryable when this mount first supplies a
+    /// pressure observation; configured/platform skips are settled decisions.
+    observation_failed: bool,
 }
 
 /// Aggregated provision report across all volumes.
@@ -1268,6 +1271,7 @@ impl BallastPoolCoordinator {
                             fs_type: plan.fs_type.clone(),
                             strategy: plan.strategy,
                             reason: format!("failed to initialize ballast manager: {err}"),
+                            observation_failed: true,
                         },
                     );
                     continue;
@@ -1530,7 +1534,7 @@ impl BallastPoolCoordinator {
                 .filter(|_| configured_owner_mount.as_deref() == Some(mount_path.as_path()));
             let resolved_dir = resolve_ballast_dir(mount_path, configured_for_mount);
             let skip_dir = resolved_dir.clone();
-            let mut skip_with = |reason: String| {
+            let mut skip_with = |reason: String, observation_failed: bool| {
                 skipped_pools.insert(
                     mount_path.clone(),
                     SkippedPoolInfo {
@@ -1538,6 +1542,7 @@ impl BallastPoolCoordinator {
                         fs_type: mount.fs_type.clone(),
                         strategy,
                         reason,
+                        observation_failed,
                     },
                 );
             };
@@ -1551,19 +1556,19 @@ impl BallastPoolCoordinator {
 
             // Check override: explicitly disabled?
             if !config.is_volume_enabled(&mount_str) {
-                skip_with("disabled via ballast volume override".to_string());
+                skip_with("disabled via ballast volume override".to_string(), false);
                 continue;
             }
 
             // Skip RAM-backed (tmpfs/ramfs) — ballast on RAM defeats the purpose.
             if mount.is_ram_backed || RAM_FILESYSTEMS.contains(&mount.fs_type.as_str()) {
-                skip_with("ram-backed filesystem (ballast disabled)".to_string());
+                skip_with("ram-backed filesystem (ballast disabled)".to_string(), false);
                 continue;
             }
 
             // Skip network filesystems — unreliable for ballast.
             if NETWORK_FILESYSTEMS.contains(&mount.fs_type.as_str()) {
-                skip_with("network filesystem (ballast disabled)".to_string());
+                skip_with("network filesystem (ballast disabled)".to_string(), false);
                 continue;
             }
 
@@ -1572,17 +1577,17 @@ impl BallastPoolCoordinator {
             let stats = match platform.fs_stats(mount_path) {
                 Ok(stats) => stats,
                 Err(err) => {
-                    skip_with(format!("failed to stat filesystem: {err}"));
+                    skip_with(format!("failed to stat filesystem: {err}"), true);
                     continue;
                 }
             };
             if stats.is_readonly {
-                skip_with("read-only filesystem".to_string());
+                skip_with("read-only filesystem".to_string(), false);
                 continue;
             }
 
             if strategy == ProvisionStrategy::Skip {
-                skip_with("filesystem strategy marked as skip".to_string());
+                skip_with("filesystem strategy marked as skip".to_string(), false);
                 continue;
             }
             if only_mount.is_some()
@@ -1590,7 +1595,10 @@ impl BallastPoolCoordinator {
                 && pool_filesystem_access(&resolved_dir, mount_path, &aliases, platform, &mounts)
                     != Some(true)
             {
-                skip_with("pool directory is not writable on the checked filesystem".into());
+                skip_with(
+                    "pool directory is not writable on the checked filesystem".into(),
+                    false,
+                );
                 continue;
             }
 
@@ -2165,6 +2173,18 @@ impl BallastPoolCoordinator {
         self.pools.contains_key(self.pool_key(mount_path))
     }
 
+    /// Whether the last complete plan decided this mount, including a
+    /// deliberate skip or an alias of another pool. A failed observation is
+    /// still unresolved. This never grants permission to allocate or release.
+    pub(crate) fn recognizes_mount(&self, mount_path: &Path) -> bool {
+        let key = self.pool_key(mount_path);
+        self.pools.contains_key(key)
+            || self
+                .skipped_pools
+                .get(key)
+                .is_some_and(|skipped| !skipped.observation_failed)
+    }
+
     /// Get the pool for a specific mount point (immutable).
     pub fn pool_for_mount(&self, mount_path: &Path) -> Option<&BallastPool> {
         self.pools.get(self.pool_key(mount_path))
@@ -2305,6 +2325,7 @@ fn record_folded_mounts(
                         "same filesystem as {} (its pool serves this mount)",
                         keeper.display()
                     ),
+                    observation_failed: false,
                 },
             );
         }

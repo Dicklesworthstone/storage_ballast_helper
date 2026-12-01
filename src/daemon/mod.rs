@@ -42,6 +42,7 @@ mod recovery_probe;
 #[cfg(feature = "daemon")]
 pub mod scan_now;
 pub mod self_monitor;
+mod state_writer;
 pub mod service;
 #[cfg(feature = "daemon")]
 pub mod signals;

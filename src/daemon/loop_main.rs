@@ -2323,6 +2323,12 @@ impl Drop for ScanAdmissionWake {
     }
 }
 
+struct PendingStateReply {
+    sequence: u64,
+    deadline: Instant,
+    reply: Sender<()>,
+}
+
 /// Pending operator batches own their reply until all started native work has
 /// finished. Unstarted pools remain available to automatic pressure relief.
 struct PendingBallastControl {
@@ -2680,6 +2686,9 @@ struct RememberedPressure {
 struct PressureObservationRecovery {
     initialized: bool,
     sources: HashMap<PathBuf, PressureObservationSource>,
+    /// Accepted paths can move between already-known mounts. A per-mount
+    /// monitor alone cannot notice an unmount or a retargeted configured root.
+    topology_changed: bool,
     known: HashMap<PressureObservationKey, RememberedPressure>,
     failed: HashMap<PathBuf, String>,
     current: HashMap<PressureObservationKey, RememberedPressure>,
@@ -2692,25 +2701,33 @@ impl PressureObservationRecovery {
     fn begin_tick(&mut self, paths: &[PathBuf]) {
         self.initialized = true;
         self.sources.retain(|path, _| paths.contains(path));
+        // A valid owner transition can accompany unusably old counters.
+        // Keep its read-only rediscovery request until an evaluated tick
+        // consumes it; an all-failed tick grants no pressure authority.
         self.failed.clear();
         self.current.clear();
         self.observed_level = None;
     }
 
     fn observe_source(&mut self, path: &Path, sample: &FsStatsSample) -> bool {
+        let key = PressureObservationKey::of(sample);
+        let previous = self.sources.get(path);
+        let owner_changed = previous.is_some_and(|source| {
+            source.key != key || source.mount != sample.stats.mount_point
+        });
         // A delayed result must not restore a superseded owner.
-        if self
-            .sources
-            .get(path)
-            .is_some_and(|source| source.observed_at > sample.collected_at)
+        if previous.is_some_and(|source| {
+            source.observed_at > sample.collected_at
+                || (owner_changed && source.observed_at == sample.collected_at)
+        })
         {
             return false;
         }
-        let key = PressureObservationKey::of(sample);
         let current = self
             .known
             .get(&key)
             .is_none_or(|known| sample.collected_at >= known.observed_at);
+        self.topology_changed |= owner_changed;
         // A different query can still be serving older counters from the
         // same filesystem. Retain its owner so a newly discovered alias keeps
         // that filesystem watched, but never let its earlier reading replace
@@ -4252,7 +4269,7 @@ pub struct MonitoringDaemon {
     /// consulted by the scanner before each discretionary pass.
     cpu_budget: Arc<Mutex<CpuBudget>>,
     /// Exclusive liveness lock next to `state.json`; held until the daemon exits.
-    daemon_lock: DaemonLock,
+    daemon_lock: Arc<DaemonLock>,
     /// Optional `--pidfile`, removed again on orderly shutdown.
     pidfile: Option<PathBuf>,
     fs_collector: FsStatsCollector,
@@ -4474,7 +4491,7 @@ pub struct MonitoringDaemon {
     pending_scan_admissions: Vec<PendingScanAdmission>,
     pending_ballast_control: Vec<PendingBallastControl>,
     next_ballast_control_id: u64,
-    pending_state_replies: Vec<Sender<()>>,
+    pending_state_replies: Vec<PendingStateReply>,
     behavior_state: PressureBehaviorState,
     pressure_observation_recovery: PressureObservationRecovery,
     /// Keep one live emergency until the notification queue accepts it.
@@ -6471,7 +6488,7 @@ impl MonitoringDaemon {
         // 0. Liveness lock. Taken before anything else so a second daemon on
         // the same state directory fails fast instead of racing the first
         // one for ballast pools, the scanner index, and state.json.
-        let daemon_lock = DaemonLock::acquire(&config.paths.state_file)?;
+        let daemon_lock = Arc::new(DaemonLock::acquire(&config.paths.state_file)?);
         if let Some(pidfile) = &args.pidfile
             && let Err(error) = std::fs::write(pidfile, format!("{}\n", std::process::id()))
         {
@@ -6587,11 +6604,23 @@ impl MonitoringDaemon {
         let target_tier = TargetTier::with_regret(Arc::clone(&regret));
 
         // 11. Self-monitor (writes state.json for CLI, tracks health).
-        let mut self_monitor = SelfMonitor::from_telemetry_config(
-            config.paths.state_file.clone(),
-            Arc::clone(&platform),
-            &config.telemetry,
-        );
+        let mut self_monitor = if background {
+            SelfMonitor::with_background_state_writes(
+                config.paths.state_file.clone(),
+                Arc::clone(&platform),
+                &config.telemetry,
+                Arc::clone(&daemon_lock),
+            )
+            .map_err(|source| SbhError::Runtime {
+                details: format!("could not start state publication worker: {source}"),
+            })?
+        } else {
+            SelfMonitor::from_telemetry_config(
+                config.paths.state_file.clone(),
+                Arc::clone(&platform),
+                &config.telemetry,
+            )
+        };
         self_monitor.set_run_id(run_id);
         self_monitor.set_logging_snapshot(logging_placement.clone());
         let process_io_history = ProcessIoSampler::new(
@@ -6876,18 +6905,31 @@ impl MonitoringDaemon {
                 self.ballast_releaser.cancel();
                 self.cancel_ballast_control("ballast discovery changed during the command");
                 self.ballast_reserve_monitor.invalidate_all();
-                self.initial_provision.clear();
+                let previous_initial = std::mem::take(&mut self.initial_provision);
+                if self.config.ballast.auto_provision {
+                    // A newly mounted pool needs the same guarded first fill
+                    // as a startup pool. Rediscovery must also preserve an
+                    // unchanged pool's not-yet-started bootstrap allocation.
+                    // Current pressure, policy and native headroom still gate
+                    // every allocation through the ordinary refill worker.
+                    self.initial_provision.extend(
+                        snapshot
+                            .inventory
+                            .iter()
+                            .filter(|pool| !pool.skipped && pool.configured_bytes > 0)
+                            .filter(|pool| {
+                                self.initial_discovery
+                                    || previous_initial.contains(&pool.mount_point)
+                                    || self
+                                        .ballast_coordinator
+                                        .pool_for_mount(&pool.mount_point)
+                                        .is_none_or(|old| old.ballast_dir != pool.ballast_dir)
+                            })
+                            .map(|pool| pool.mount_point.clone()),
+                    );
+                }
                 if self.initial_discovery {
                     self.release_controller = snapshot.release_controller;
-                    if self.config.ballast.auto_provision {
-                        self.initial_provision.extend(
-                            snapshot
-                                .inventory
-                                .iter()
-                                .filter(|pool| !pool.skipped && pool.configured_bytes > 0)
-                                .map(|pool| pool.mount_point.clone()),
-                        );
-                    }
                     self.initial_discovery = false;
                     self.startup_pool_history.clear();
                 }
@@ -7478,6 +7520,14 @@ impl MonitoringDaemon {
             if self.signal_handler.should_shutdown() {
                 break;
             }
+            // A Green tick may sleep longer than the status request budget.
+            // Poll publication without resampling or accelerating the pressure
+            // loop; queued state is never acknowledged as already on disk.
+            if let Some(error) = self.self_monitor.poll_state_writes() {
+                eprintln!("[SBH-SELFMON] failed to publish state file: {error}");
+                self.note_failed_state_write(error.raw_os_error());
+            }
+            self.flush_state_replies();
             let Some(remaining) = deadline.checked_duration_since(now) else {
                 break;
             };
@@ -7584,8 +7634,16 @@ impl MonitoringDaemon {
             match command {
                 MainLoopCommand::Wake => {}
                 MainLoopCommand::WriteState(reply) => {
+                    self.flush_state_replies();
+                    if self.pending_state_replies.len() >= CONTROL_CHANNEL_CAP {
+                        continue;
+                    }
                     self.self_monitor.force_next_write();
-                    self.pending_state_replies.push(reply);
+                    self.pending_state_replies.push(PendingStateReply {
+                        sequence: self.self_monitor.next_state_write_sequence(),
+                        deadline: Instant::now() + crate::daemon::control::STATUS_REPLY_BUDGET,
+                        reply,
+                    });
                 }
                 MainLoopCommand::ScanNow {
                     paths,
@@ -7806,9 +7864,18 @@ impl MonitoringDaemon {
 
     /// Answer the `status` requests that waited for this tick's state write.
     fn flush_state_replies(&mut self) {
-        for reply in self.pending_state_replies.drain(..) {
-            let _ = reply.try_send(());
-        }
+        let published = self.self_monitor.published_sequence();
+        let now = Instant::now();
+        self.pending_state_replies.retain(|pending| {
+            if now >= pending.deadline {
+                false
+            } else if published >= pending.sequence {
+                let _ = pending.reply.try_send(());
+                false
+            } else {
+                true
+            }
+        });
     }
 
     fn queue_ballast_control(
@@ -8205,8 +8272,8 @@ impl MonitoringDaemon {
     /// Only the atomic destination directory's own current inode shortage can
     /// explain an ENOSPC state-write failure. A pressured neighbor, a stale
     /// controller level or a state-file symlink target is not this evidence.
-    fn state_write_has_inode_pressure(&self, tick: SelfMonitorTick) -> bool {
-        if !tick.state_write_failed || tick.state_write_errno != Some(libc::ENOSPC) {
+    fn state_write_has_inode_pressure(&self, errno: Option<i32>) -> bool {
+        if errno != Some(libc::ENOSPC) {
             return false;
         }
         // A cached sample predating the failed write cannot grant this special
@@ -8224,8 +8291,12 @@ impl MonitoringDaemon {
         if !tick.state_write_failed {
             return;
         }
-        if !self.fs_collector.is_background() || tick.state_write_errno != Some(libc::ENOSPC) {
-            let inode_pressure = self.state_write_has_inode_pressure(tick);
+        self.note_failed_state_write(tick.state_write_errno);
+    }
+
+    fn note_failed_state_write(&mut self, errno: Option<i32>) {
+        if !self.fs_collector.is_background() || errno != Some(libc::ENOSPC) {
+            let inode_pressure = self.state_write_has_inode_pressure(errno);
             self.policy_engine
                 .lock()
                 .note_serialization_failure(inode_pressure);
@@ -8642,9 +8713,9 @@ impl MonitoringDaemon {
             self.start_control_server();
         }
 
-        // Startup is complete: workers are running and the first state file is
-        // written. Type=notify units wait for this READY=1 and are killed at
-        // TimeoutStartSec without it.
+        // Workers are running and the first state publication is submitted.
+        // Readiness must not depend on a writable or responsive telemetry
+        // filesystem. Status requests still require a completed publication.
         if let Err(error) = self.platform.service_manager().notify_ready() {
             eprintln!("[SBH-DAEMON] sd_notify READY=1 failed: {error}");
         }
@@ -9509,9 +9580,20 @@ impl MonitoringDaemon {
         });
 
         let observation_clock = (Instant::now(), chrono::Utc::now());
-        let mut mounts_changed = false;
+        let mut mounts_changed =
+            std::mem::take(&mut self.pressure_observation_recovery.topology_changed);
         // Update monitors for each active mount.
         for (mount_path, sample) in stats_by_mount {
+            // A late-mounted configured root has no previous per-mount
+            // monitor, so it cannot enter the binding-change branch below.
+            // Refresh once when it first appears outside the current plan;
+            // replayed samples and intentionally skipped volumes are neutral.
+            if self.discovery.is_some()
+                && !self.mount_monitors.contains_key(&mount_path)
+                && !self.ballast_coordinator.recognizes_mount(&mount_path)
+            {
+                mounts_changed = true;
+            }
             let monitor = self
                 .mount_monitors
                 .entry(mount_path.clone())
@@ -9944,8 +10026,9 @@ impl MonitoringDaemon {
         }
 
         if mounts_changed {
-            // Supersede even a pending plan: its mount table may predate the
-            // rebinding. Multiple changes in one tick need only one new plan.
+            // Supersede even a pending plan: its mount table may predate a
+            // new mount or changed root owner. Multiple changes in one tick
+            // need only one new plan; no native I/O occurs here.
             self.discovery
                 .get_or_insert_with(RetainedDiscovery::default)
                 .request();
@@ -13840,9 +13923,13 @@ impl MonitoringDaemon {
     /// Steps 3-4 of the shutdown sequence, which also end a stop requested
     /// before the workers start.
     fn finish_shutdown(&mut self, exit_reason: &str, uptime_secs: u64) {
+        let final_deadline = Instant::now() + Duration::from_secs(3);
         // 3. Log shutdown and stamp the state file so readers can tell a
         //    stopped daemon from a stalled one.
         self.self_monitor.write_final_state(exit_reason);
+        if !self.self_monitor.finish_state_writes(Duration::from_secs(1)) {
+            eprintln!("[SBH-SELFMON] final state publication incomplete; continuing shutdown");
+        }
         self.logger_handle.send(ActivityEvent::DaemonStopped {
             reason: exit_reason.to_string(),
             uptime_secs,
@@ -13866,12 +13953,35 @@ impl MonitoringDaemon {
         // 4. Shutdown logger thread.
         self.logger_handle.shutdown();
         if let Some(logger_join) = self.logger_join.take() {
-            let _ = logger_join.join();
+            join_worker_with_timeout(
+                "logger",
+                logger_join,
+                final_deadline.saturating_duration_since(Instant::now()),
+            );
         }
 
         if let Some(pidfile) = self.pidfile.take() {
-            // Best effort; the lock, not the pidfile, is the liveness signal.
-            let _ = std::fs::remove_file(pidfile);
+            // The optional pidfile can live on the same stalled filesystem.
+            // Keep cleanup within the remaining shutdown budget and hold the
+            // run lease until its native call returns, so it cannot unlink a
+            // replacement daemon's pidfile after our owner drops.
+            let lease = Arc::clone(&self.daemon_lock);
+            match thread::Builder::new()
+                .name("sbh-pidfile-cleanup".to_string())
+                .spawn(move || {
+                    let _held = lease;
+                    let _ = std::fs::remove_file(pidfile);
+                })
+            {
+                Ok(worker) => {
+                    join_worker_with_timeout(
+                        "pidfile cleanup",
+                        worker,
+                        final_deadline.saturating_duration_since(Instant::now()),
+                    );
+                }
+                Err(error) => eprintln!("[SBH-DAEMON] could not start pidfile cleanup: {error}"),
+            }
         }
 
         eprintln!("[SBH-DAEMON] shutdown complete (uptime={uptime_secs}s)");
@@ -20103,6 +20213,16 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn wait_for_state_publication(monitor: &mut SelfMonitor, sequence: u64) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while monitor.published_sequence() < sequence {
+            assert!(monitor.poll_state_writes().is_none());
+            assert!(Instant::now() < deadline, "state was not published");
+            thread::yield_now();
+        }
+    }
+
+    #[cfg(unix)]
     #[test]
     fn pending_startup_preserves_restart_credit_without_claiming_old_reserve() {
         use crate::ballast::coordinator::BallastReserveState;
@@ -20110,7 +20230,9 @@ mod tests {
         let daemon = &mut fixture.daemon;
         let expected = daemon.startup_pool_history[0].release_history;
         let response = daemon.initial_pressure_check().unwrap();
+        let sequence = daemon.self_monitor.next_state_write_sequence();
         daemon.maybe_write_self_monitor_state(&response);
+        wait_for_state_publication(&mut daemon.self_monitor, sequence);
         let pending = SelfMonitor::read_state(&daemon.config.paths.state_file).unwrap();
         assert!(pending.discovery.unwrap().pending);
         assert_eq!(pending.ballast.available, 0);
@@ -20163,7 +20285,9 @@ mod tests {
                 .contains("discovery is pending")
         );
         assert!(!daemon.maybe_replenish_pool(Path::new("/"), PressureLevel::Green, Instant::now()));
+        let sequence = daemon.self_monitor.next_state_write_sequence();
         daemon.maybe_write_self_monitor_state(&response);
+        wait_for_state_publication(&mut daemon.self_monitor, sequence);
         let state = SelfMonitor::read_state(&daemon.config.paths.state_file).unwrap();
         assert!(state.discovery.unwrap().pending);
         assert!(!daemon.config.paths.ballast_dir.exists());
@@ -20895,6 +21019,13 @@ mod tests {
         const GIB: u64 = 1 << 30;
         let (mut fixture, keeper, alias, sibling) = recovery_reserve_alias_fixture();
         let daemon = &mut fixture.daemon;
+        daemon.config.ballast.auto_provision = true;
+        let original_pool_dir = daemon
+            .ballast_coordinator
+            .pool_for_mount(&keeper)
+            .unwrap()
+            .ballast_dir
+            .clone();
         daemon
             .ballast_coordinator
             .provision_all(daemon.platform.as_ref())
@@ -20951,6 +21082,14 @@ mod tests {
         assert!(daemon.ballast_coordinator.has_pool(&keeper));
         assert!(!daemon.ballast_coordinator.has_pool(&alias));
         assert!(!daemon.ballast_coordinator.has_pool(&sibling));
+        assert_eq!(
+            daemon.ballast_coordinator.pool_for_mount(&keeper).unwrap().ballast_dir,
+            original_pool_dir,
+        );
+        assert!(
+            daemon.initial_provision.contains(&keeper),
+            "a replaced device needs a guarded first fill even at the same directory spelling"
+        );
         for n in 1..=2 {
             assert!(
                 daemon
@@ -20961,6 +21100,286 @@ mod tests {
                     .exists()
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn newly_mounted_root_gets_its_own_reserve_without_reload() {
+        let (mut fixture, parent) = ballast_release_fixture();
+        let daemon = &mut fixture.daemon;
+        let root = daemon.config.scanner.root_paths[0].clone();
+        daemon.config.ballast.auto_provision = true;
+        daemon.discovery = Some(RetainedDiscovery::default());
+        daemon.enable_background_filesystem_observations();
+
+        let observe_owner = |daemon: &mut MonitoringDaemon, owner: &Path| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let _ = daemon.check_pressure();
+                if daemon
+                    .pressure_observation_recovery
+                    .sources
+                    .get(&root)
+                    .is_some_and(|source| source.mount == owner)
+                {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "root owner was not observed");
+                thread::yield_now();
+            }
+        };
+        let finish_discovery = |daemon: &mut MonitoringDaemon| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while daemon.discovery_pending() {
+                daemon.poll_discovery();
+                assert!(Instant::now() < deadline, "current plan was not adopted");
+                thread::yield_now();
+            }
+        };
+        observe_owner(daemon, &parent);
+        finish_discovery(daemon);
+        assert!(!daemon.ballast_coordinator.has_pool(&root));
+        let generation = daemon.discovery.as_ref().unwrap().generation();
+        // Another pool is still waiting for its first safe opportunity to
+        // allocate. Discovering the new volume must not lose that work.
+        daemon.initial_provision.insert(parent.clone());
+
+        let system_stats = daemon.platform.fs_stats(Path::new("/")).unwrap();
+        let parent_stats = daemon.platform.fs_stats(&parent).unwrap();
+        let mut mounted_stats = parent_stats.clone();
+        mounted_stats.mount_point.clone_from(&root);
+        daemon.platform = Arc::new(
+            disk_pressure_platform(vec![system_stats, parent_stats, mounted_stats])
+                .with_home(&parent)
+                .with_temp_dirs(Vec::new())
+                .with_cache_roots(Vec::new()),
+        );
+        daemon.enable_background_filesystem_observations();
+        observe_owner(daemon, &root);
+        assert_eq!(daemon.discovery.as_ref().unwrap().generation(), generation + 1);
+        assert!(daemon.discovery_pending());
+        assert!(!daemon.ballast_coordinator.has_pool(&root));
+        for _ in 0..3 {
+            daemon.check_pressure().unwrap();
+            assert_eq!(daemon.discovery.as_ref().unwrap().generation(), generation + 1);
+        }
+
+        finish_discovery(daemon);
+        let pool = daemon.ballast_coordinator.pool_for_mount(&root).unwrap();
+        assert_eq!(pool.mount_point, root);
+        assert!(pool.ballast_dir.starts_with(&root));
+        assert_ne!(pool.ballast_dir, daemon.config.paths.ballast_dir);
+        assert!(daemon.initial_provision.contains(&root));
+        assert!(daemon.initial_provision.contains(&parent));
+        assert!(!pool.ballast_dir.exists(), "discovery remains read-only");
+        assert!(daemon.maybe_replenish_pool(&root, PressureLevel::Green, Instant::now()));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while daemon.ballast_replenisher.busy() {
+            daemon.poll_ballast_replenishment();
+            assert!(Instant::now() < deadline, "new reserve was not provisioned");
+            thread::yield_now();
+        }
+        assert_eq!(daemon.ballast_available_for_release(&root), 2);
+        assert_eq!(daemon.ballast_available_for_release(&parent), 0);
+
+        // Unmounting moves the configured root back to a monitor that already
+        // exists. That owner transition must refresh the plan too; otherwise
+        // the departed volume keeps a stale reserve route indefinitely.
+        daemon.platform = Arc::new(ballast_release_platform(&parent));
+        daemon.enable_background_filesystem_observations();
+        observe_owner(daemon, &parent);
+        assert_eq!(daemon.discovery.as_ref().unwrap().generation(), generation + 2);
+        finish_discovery(daemon);
+        assert!(!daemon.ballast_coordinator.has_pool(&root));
+        assert!(daemon.ballast_coordinator.has_pool(&parent));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn status_replies_require_new_successful_publication_and_keep_bounded_waiters() {
+        let (mut fixture, _) = ballast_release_fixture();
+        let daemon = &mut fixture.daemon;
+        assert!(!daemon.maybe_write_pressure_state(None).state_write_failed);
+        let old_sequence = daemon.self_monitor.published_sequence();
+        let (reply, received) = bounded(1);
+        daemon.pending_control.push(MainLoopCommand::WriteState(reply));
+        daemon.drain_control_commands();
+        daemon.flush_state_replies();
+        assert!(received.is_empty(), "an older readable file is not a fresh reply");
+        assert!(daemon.pending_state_replies[0].sequence > old_sequence);
+        assert!(!daemon.maybe_write_pressure_state(None).state_write_failed);
+        daemon.flush_state_replies();
+        assert!(received.try_recv().is_ok());
+
+        let obstruction = daemon.config.paths.state_file.with_file_name("blocked-state");
+        std::fs::write(&obstruction, b"not a directory").unwrap();
+        daemon.self_monitor = SelfMonitor::from_telemetry_config(
+            obstruction.join("state.json"),
+            Arc::clone(&daemon.platform),
+            &daemon.config.telemetry,
+        );
+        let mut receivers = Vec::new();
+        for _ in 0..=CONTROL_CHANNEL_CAP {
+            let (reply, received) = bounded(1);
+            receivers.push(received);
+            daemon.pending_control.push(MainLoopCommand::WriteState(reply));
+        }
+        daemon.drain_control_commands();
+        assert_eq!(daemon.pending_state_replies.len(), CONTROL_CHANNEL_CAP);
+        assert!(daemon.maybe_write_pressure_state(None).state_write_failed);
+        daemon.flush_state_replies();
+        assert!(receivers.iter().all(Receiver::is_empty));
+        for pending in &mut daemon.pending_state_replies {
+            pending.deadline = Instant::now();
+        }
+        daemon.flush_state_replies();
+        assert!(daemon.pending_state_replies.is_empty());
+        assert!(receivers.iter().all(|reply| matches!(
+            reply.try_recv(),
+            Err(crossbeam_channel::TryRecvError::Disconnected),
+        )));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn first_observation_of_an_unplanned_mount_requests_one_discovery() {
+        let (mut fixture, parent) = ballast_release_fixture();
+        let daemon = &mut fixture.daemon;
+        daemon.discovery = Some(RetainedDiscovery::default());
+        let at = Instant::now();
+        let parent_sample = native_pressure_sample(&parent, "parent", 1_000, 500, at);
+        daemon
+            .evaluate_pressure_samples(HashMap::from([(parent.clone(), parent_sample)]), at)
+            .unwrap();
+        assert_eq!(daemon.discovery.as_ref().unwrap().generation(), 0);
+        assert!(!daemon.discovery_pending());
+
+        // This root supplied no successful source observation before the
+        // volume appeared. There is no old path owner to compare against.
+        let mounted = parent.join("late-volume");
+        let sample = native_pressure_sample(&mounted, "mounted", 1_000, 500, at);
+        for _ in 0..3 {
+            daemon
+                .evaluate_pressure_samples(
+                    HashMap::from([(mounted.clone(), sample.clone())]),
+                    at,
+                )
+                .unwrap();
+            assert_eq!(daemon.discovery.as_ref().unwrap().generation(), 1);
+            assert!(daemon.discovery_pending());
+            assert!(!daemon.ballast_coordinator.has_pool(&mounted));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn first_good_observation_retries_a_failed_discovery_but_not_a_disabled_pool() {
+        use crate::core::config::BallastVolumeOverride;
+        use crate::platform::pal::{MountPoint, PlatformPaths};
+
+        let (mut fixture, mount) = ballast_release_fixture();
+        let daemon = &mut fixture.daemon;
+        let unavailable = MockPlatform::new(
+            vec![MountPoint {
+                path: mount.clone(),
+                device: "/dev/unavailable".into(),
+                fs_type: "ext4".into(),
+                is_ram_backed: false,
+            }],
+            HashMap::new(),
+            MockPlatform::healthy().memory_info().unwrap(),
+            PlatformPaths::default(),
+        );
+        for disabled in [false, true] {
+            let mut config = daemon.config.ballast.clone();
+            if disabled {
+                config.overrides.insert(
+                    mount.to_string_lossy().into_owned(),
+                    BallastVolumeOverride {
+                        enabled: false,
+                        ..BallastVolumeOverride::default()
+                    },
+                );
+            }
+            daemon.ballast_coordinator = BallastPoolCoordinator::discover(
+                &config,
+                std::slice::from_ref(&mount),
+                &unavailable,
+            )
+            .unwrap();
+            assert!(!daemon.ballast_coordinator.has_pool(&mount));
+            assert_eq!(daemon.ballast_coordinator.recognizes_mount(&mount), disabled);
+            daemon.discovery = Some(RetainedDiscovery::default());
+            daemon.mount_monitors.clear();
+            let at = Instant::now();
+            let sample = native_pressure_sample(&mount, "returned", 1_000, 500, at);
+            for _ in 0..2 {
+                daemon
+                    .evaluate_pressure_samples(
+                        HashMap::from([(mount.clone(), sample.clone())]),
+                        at,
+                    )
+                    .unwrap();
+                assert_eq!(
+                    daemon.discovery.as_ref().unwrap().generation(),
+                    u64::from(!disabled),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn root_owner_changes_require_new_native_evidence_and_coalesce_per_tick() {
+        let root = PathBuf::from("/configured/root");
+        let peer = PathBuf::from("/configured/peer");
+        let paths = [root.clone(), peer.clone()];
+        let at = Instant::now();
+        let parent = native_pressure_sample(Path::new("/"), "parent", 1_000, 500, at);
+        let mounted = native_pressure_sample(
+            Path::new("/configured"),
+            "mounted",
+            1_000,
+            500,
+            at + Duration::from_secs(1),
+        );
+        let mut observations = PressureObservationRecovery::default();
+        observations.begin_tick(&paths);
+        assert!(observations.observe_source(&root, &parent));
+        assert!(observations.observe_source(&peer, &parent));
+        assert!(!observations.topology_changed);
+
+        observations.begin_tick(&paths);
+        assert!(observations.observe_source(&root, &mounted));
+        assert!(observations.observe_source(&peer, &mounted));
+        assert!(std::mem::take(&mut observations.topology_changed));
+        assert!(!observations.observe_source(&root, &parent));
+        let mut equal_time_parent = parent.clone();
+        equal_time_parent.collected_at = mounted.collected_at;
+        assert!(!observations.observe_source(&root, &equal_time_parent));
+        assert!(!observations.topology_changed);
+        assert_eq!(observations.sources[&root].mount, mounted.stats.mount_point);
+
+        observations.begin_tick(&paths);
+        assert!(observations.observe_source(&root, &mounted));
+        assert!(observations.observe_source(&peer, &mounted));
+        assert!(!observations.topology_changed, "cache replay is not hot-plug");
+
+        let mut returned = parent;
+        returned.collected_at = at + Duration::from_secs(2);
+        observations.begin_tick(&paths);
+        assert!(observations.observe_source(&root, &returned));
+        assert!(observations.topology_changed);
+        assert_eq!(observations.sources[&root].mount, Path::new("/"));
+
+        // Every counter can remain unavailable after ownership changed. That
+        // outage must not erase the pending topology refresh on the next tick.
+        observations.begin_tick(&paths);
+        observations.fail_source(&root, "root: counters unavailable".into());
+        observations.fail_source(&peer, "peer: counters unavailable".into());
+        observations.finish_tick(returned.collected_at);
+        observations.begin_tick(&paths);
+        assert!(std::mem::take(&mut observations.topology_changed));
+        assert!(!observations.topology_changed);
     }
 
     #[cfg(unix)]
@@ -22419,14 +22838,7 @@ mod tests {
         daemon.maybe_write_self_monitor_state(&response);
         // A cached frame cannot grant the post-failure inode exception, and
         // this query cannot start a native probe on the control thread.
-        assert!(!daemon.state_write_has_inode_pressure(SelfMonitorTick {
-            rss_bytes: 0,
-            rss_warning_bytes: 0,
-            rss_hard_limit_bytes: 0,
-            rss_hard_limit_exceeded: false,
-            state_write_failed: true,
-            state_write_errno: Some(libc::ENOSPC),
-        }));
+        assert!(!daemon.state_write_has_inode_pressure(Some(libc::ENOSPC)));
         assert!(
             Instant::now() < deadline,
             "pressure response repeated a blocking probe"
@@ -23235,7 +23647,7 @@ mod tests {
             ..test_self_monitor_tick(0, u64::MAX)
         };
         assert!(
-            !daemon.state_write_has_inode_pressure(tick),
+            !daemon.state_write_has_inode_pressure(tick.state_write_errno),
             "cached evidence cannot grant the exception"
         );
         daemon.note_state_write_failure(tick);
@@ -23895,7 +24307,11 @@ mod tests {
         assert!(state.mount_controllers.is_empty());
         assert!(!state.pressure_observation_gaps.is_empty());
         let (reply, received) = bounded(1);
-        daemon.pending_state_replies.push(reply);
+        daemon.pending_state_replies.push(PendingStateReply {
+            sequence: daemon.self_monitor.published_sequence(),
+            deadline: Instant::now() + crate::daemon::control::STATUS_REPLY_BUDGET,
+            reply,
+        });
         daemon.flush_state_replies();
         assert!(received.try_recv().is_ok());
         assert!(!behavior_allows_scan(daemon.action_behavior_mode()));
@@ -24978,6 +25394,9 @@ mod tests {
         );
         assert_eq!(duplicate.try_recv().unwrap().error.unwrap().code, "busy");
         assert_eq!(daemon.pending_state_replies.len(), 1);
+        daemon.flush_state_replies();
+        assert!(state_result.try_recv().is_err(), "queued state is not published state");
+        daemon.maybe_write_pressure_state(None);
         daemon.flush_state_replies();
         assert!(state_result.try_recv().is_ok());
 

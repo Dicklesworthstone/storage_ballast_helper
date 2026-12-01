@@ -25,6 +25,7 @@ use crate::core::errors::{Result, SbhError};
 use crate::daemon::cpu_budget::CpuBudgetState;
 use crate::daemon::metrics;
 use crate::daemon::mount_controller::MountStateRecord;
+use crate::daemon::state_writer::LatestWriter;
 use crate::monitor::pid::PressureLevel;
 use crate::platform::pal::Platform;
 use crate::platform::types::SelfStats;
@@ -1235,7 +1236,8 @@ pub struct SelfMonitorTick {
     pub rss_warning_bytes: u64,
     pub rss_hard_limit_bytes: u64,
     pub rss_hard_limit_exceeded: bool,
-    /// This tick attempted a state-file write and it failed.
+    /// This tick observed a failed or stalled state publication. A background
+    /// completion may describe a write submitted on an earlier tick.
     pub state_write_failed: bool,
     /// OS error returned by the failed state-write operation. Serialization errors
     /// have no errno; the daemon must not treat those as exhausted capacity.
@@ -1300,11 +1302,37 @@ pub struct SelfMonitor {
     threads_snapshot: ThreadsState,
     /// Identifies this daemon run.
     run_id: String,
-    /// The last state written, so the final write on shutdown can stamp
+    /// The last state prepared, so the final write on shutdown can stamp
     /// `stopped_at` and `exit_reason` onto an otherwise complete record.
     last_state: Option<DaemonState>,
     /// Write `metrics.prom` beside the state file with every state write.
     metrics_enabled: bool,
+    /// Production publishes off the pressure-monitoring thread. Injected
+    /// synchronous callers retain immediate write/error semantics.
+    state_writer: Option<LatestWriter<StatePublication>>,
+    state_write_sequence: u64,
+    published_sequence: u64,
+}
+
+struct StatePublication {
+    state: DaemonState,
+    metrics_enabled: bool,
+}
+
+fn publish_state(path: &Path, publication: &StatePublication) -> std::io::Result<()> {
+    // Disabling export is serialized with previous publications, so an old
+    // occupied write cannot resurrect metrics after the disable is applied.
+    if !publication.metrics_enabled {
+        let _ = fs::remove_file(metrics::metrics_file_path(path));
+    }
+    write_state_atomic(path, &publication.state)?;
+    if publication.metrics_enabled {
+        let text = metrics::render(&publication.state, metrics::build_git_sha());
+        if let Err(error) = metrics::write_atomic(&metrics::metrics_file_path(path), &text) {
+            eprintln!("[SBH-SELFMON] failed to write metrics export: {error}");
+        }
+    }
+    Ok(())
 }
 
 impl SelfMonitor {
@@ -1386,7 +1414,9 @@ impl SelfMonitor {
     /// updating.
     pub fn set_metrics_enabled(&mut self, enabled: bool) {
         self.metrics_enabled = enabled;
-        if !enabled {
+        if self.state_writer.is_some() {
+            self.force_next_write();
+        } else if !enabled {
             let _ = fs::remove_file(metrics::metrics_file_path(&self.state_file_path));
         }
     }
@@ -1395,6 +1425,24 @@ impl SelfMonitor {
     /// interval (a control-socket `status` request wants a fresh file).
     pub fn force_next_write(&mut self) {
         self.last_write = None;
+    }
+
+    /// A status request is satisfied only by a successful publication prepared
+    /// after it arrived. Merely queueing a snapshot does not make it readable.
+    pub(crate) fn next_state_write_sequence(&self) -> u64 {
+        self.state_write_sequence.saturating_add(1)
+    }
+
+    pub(crate) fn published_sequence(&self) -> u64 {
+        self.state_writer
+            .as_ref()
+            .map_or(self.published_sequence, LatestWriter::published)
+    }
+
+    /// Also polled during long monitor sleeps, without probing RSS or making
+    /// any filesystem calls, so status replies and failure feedback stay live.
+    pub(crate) fn poll_state_writes(&mut self) -> Option<std::io::Error> {
+        self.state_writer.as_mut().and_then(LatestWriter::poll)
     }
 
     /// This run's identifier, as written to the state file.
@@ -1428,10 +1476,18 @@ impl SelfMonitor {
             chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         state.stopped_at = Some(state.last_updated.clone());
         state.exit_reason = Some(exit_reason.to_string());
-        if let Err(e) = write_state_atomic(&self.state_file_path, &state) {
+        if let Err(e) = self.submit_state(state.clone()) {
             eprintln!("[SBH-SELFMON] failed to write final state file: {e}");
         }
         self.last_state = Some(state);
+    }
+
+    /// Flush only within the shutdown budget. An occupied writer retains the
+    /// daemon lock until it exits, preventing a late write into another run.
+    pub(crate) fn finish_state_writes(&mut self, budget: Duration) -> bool {
+        self.state_writer
+            .as_mut()
+            .is_none_or(|writer| writer.finish(budget))
     }
 
     /// Create a new self-monitor using daemon RSS limits from config.
@@ -1448,6 +1504,32 @@ impl SelfMonitor {
         );
         monitor.set_metrics_enabled(telemetry.metrics_enabled);
         monitor
+    }
+
+    /// Production constructor: no state or metrics filesystem I/O takes place
+    /// on the caller. The worker owns a clone of the single-daemon lease for
+    /// its entire lifetime, including a native call that outlives shutdown.
+    pub(crate) fn with_background_state_writes(
+        state_file_path: PathBuf,
+        platform: Arc<dyn Platform>,
+        telemetry: &TelemetryConfig,
+        daemon_lock: Arc<DaemonLock>,
+    ) -> std::io::Result<Self> {
+        let mut monitor = Self::with_rss_limits(
+            state_file_path.clone(),
+            platform,
+            telemetry.daemon_rss_warning_bytes,
+            telemetry.daemon_rss_hard_limit_bytes,
+        );
+        monitor.state_writer = Some(LatestWriter::start(
+            move |publication| {
+                let _held = &daemon_lock;
+                publish_state(&state_file_path, &publication)
+            },
+            crate::daemon::control::STATUS_REPLY_BUDGET,
+        )?);
+        monitor.set_metrics_enabled(telemetry.metrics_enabled);
+        Ok(monitor)
     }
 
     /// Apply live RSS limits without resetting this run's identity, counters,
@@ -1499,6 +1581,9 @@ impl SelfMonitor {
             run_id: generate_run_id(),
             last_state: None,
             metrics_enabled: true,
+            state_writer: None,
+            state_write_sequence: 0,
+            published_sequence: 0,
 
             scan_count: 0,
             last_scan_at: None,
@@ -1576,6 +1661,14 @@ impl SelfMonitor {
             state_write_errno: None,
         };
 
+        // Poll even when a new snapshot is not due. Error feedback and status
+        // acknowledgements must not wait for the next 30-second write slot.
+        if let Some(error) = self.poll_state_writes() {
+            eprintln!("[SBH-SELFMON] failed to publish state file: {error}");
+            tick.state_write_failed = true;
+            tick.state_write_errno = error.raw_os_error();
+        }
+
         let write_due = self
             .last_write
             .is_none_or(|last| now.duration_since(last) >= self.write_interval);
@@ -1646,18 +1739,7 @@ impl SelfMonitor {
             exit_reason: None,
         };
 
-        let result = write_state_atomic(&self.state_file_path, &state);
-        if result.is_ok() && self.metrics_enabled {
-            // bd-rc-master-ajg1.7.3: the Prometheus export is a view of the
-            // document just written, so it can never disagree with it and it
-            // obeys the same write gate (no state write, no metrics write).
-            let text = metrics::render(&state, metrics::build_git_sha());
-            if let Err(e) =
-                metrics::write_atomic(&metrics::metrics_file_path(&self.state_file_path), &text)
-            {
-                eprintln!("[SBH-SELFMON] failed to write metrics export: {e}");
-            }
-        }
+        let result = self.submit_state(state.clone());
         self.last_state = Some(state);
         if let Err(e) = &result {
             eprintln!("[SBH-SELFMON] failed to write state file: {e}");
@@ -1669,6 +1751,22 @@ impl SelfMonitor {
         self.last_write = Some(now);
 
         tick
+    }
+
+    fn submit_state(&mut self, state: DaemonState) -> std::io::Result<()> {
+        self.state_write_sequence = self.next_state_write_sequence();
+        let publication = StatePublication {
+            state,
+            metrics_enabled: self.metrics_enabled,
+        };
+        if let Some(writer) = &mut self.state_writer {
+            writer.submit(self.state_write_sequence, publication);
+            Ok(())
+        } else {
+            publish_state(&self.state_file_path, &publication)?;
+            self.published_sequence = self.state_write_sequence;
+            Ok(())
+        }
     }
 
     fn pressure_snapshot(&self, pressure: Option<(PressureLevel, f64, &str)>) -> PressureState {
@@ -2590,6 +2688,120 @@ mod tests {
             path,
             Arc::new(MockPlatform::healthy().with_self_stats(test_self_stats(44_040_192))),
         )
+    }
+
+    #[test]
+    fn blocked_publication_keeps_ticks_live_and_publishes_only_latest_pending_state() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("state.json");
+        let worker_path = path.clone();
+        let (entered, observed) = std::sync::mpsc::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let mut monitor = test_monitor(path.clone());
+        monitor.state_writer = Some(
+            LatestWriter::start(
+                move |publication: StatePublication| {
+                    if publication.state.counters.scans == 0 {
+                        entered.send(()).unwrap();
+                        wait.recv().unwrap();
+                    }
+                    publish_state(&worker_path, &publication)
+                },
+                Duration::from_secs(30),
+            )
+            .unwrap(),
+        );
+        let first = monitor.next_state_write_sequence();
+        monitor.maybe_write_state(PressureLevel::Red, 5.0, "/", 2, 2, 0, "enforce");
+        observed.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(!path.exists());
+        for scans in 1..=50 {
+            monitor.scan_count = scans;
+            monitor.force_next_write();
+            let tick =
+                monitor.maybe_write_state(PressureLevel::Green, 50.0, "/", 2, 2, 0, "enforce");
+            assert!(!tick.state_write_failed);
+            assert_eq!(tick.rss_bytes, 44_040_192);
+        }
+        assert!(monitor.published_sequence() < first);
+        let latest = monitor.state_write_sequence;
+        release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while monitor.published_sequence() < latest {
+            // Polling completions must work inside the normal write interval.
+            let tick =
+                monitor.maybe_write_state(PressureLevel::Green, 50.0, "/", 2, 2, 0, "enforce");
+            assert!(!tick.state_write_failed);
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        let state = SelfMonitor::read_state(&path).unwrap();
+        assert_eq!(state.counters.scans, 50);
+        assert_eq!(state.pressure.overall, "green");
+        assert_eq!(monitor.state_write_sequence, latest);
+        assert!(monitor.finish_state_writes(Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn background_publication_preserves_failures_between_write_intervals() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut monitor = test_monitor(directory.path().join("state.json"));
+        monitor.state_writer = Some(
+            LatestWriter::start(
+                |_| Err(std::io::Error::from_raw_os_error(libc::ENOSPC)),
+                Duration::from_secs(30),
+            )
+            .unwrap(),
+        );
+        monitor.maybe_write_state(PressureLevel::Green, 50.0, "/", 0, 0, 0, "enforce");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let tick =
+                monitor.maybe_write_state(PressureLevel::Green, 50.0, "/", 0, 0, 0, "enforce");
+            if tick.state_write_failed {
+                assert_eq!(tick.state_write_errno, Some(libc::ENOSPC));
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        assert_eq!(monitor.published_sequence(), 0);
+        let next = monitor.maybe_write_state(PressureLevel::Green, 50.0, "/", 0, 0, 0, "enforce");
+        assert!(!next.state_write_failed, "one completion is counted once");
+        assert_eq!(monitor.state_write_sequence, 1);
+        assert!(monitor.finish_state_writes(Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn production_writer_orders_metrics_disable_and_flushes_final_state() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("state.json");
+        let lease = Arc::new(DaemonLock::acquire(&path).unwrap());
+        let mut monitor = SelfMonitor::with_background_state_writes(
+            path.clone(),
+            Arc::new(MockPlatform::healthy()),
+            &TelemetryConfig::default(),
+            lease,
+        )
+        .unwrap();
+        monitor.maybe_write_state(PressureLevel::Green, 50.0, "/", 2, 2, 0, "enforce");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while monitor.published_sequence() == 0 {
+            assert!(monitor.poll_state_writes().is_none());
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        assert!(metrics::metrics_file_path(&path).exists());
+        monitor.set_metrics_enabled(false);
+        monitor.maybe_write_state(PressureLevel::Green, 50.0, "/", 2, 2, 0, "enforce");
+        monitor.write_final_state("test shutdown");
+        assert!(monitor.finish_state_writes(Duration::from_secs(5)));
+        assert!(!metrics::metrics_file_path(&path).exists());
+        let state = SelfMonitor::read_state(&path).unwrap();
+        assert!(state.stopped_at.is_some());
+        assert_eq!(state.exit_reason.as_deref(), Some("test shutdown"));
+        assert_eq!(monitor.published_sequence(), monitor.state_write_sequence);
+        assert!(DaemonLock::acquire(&path).is_ok(), "successful flush released its worker lease");
     }
 
     #[test]
