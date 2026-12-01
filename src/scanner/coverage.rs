@@ -172,6 +172,9 @@ pub struct CleanupWalk {
     pub walker: DirectoryWalker,
     gaps: Option<Vec<PathBuf>>,
     roots: Vec<(PathBuf, Option<FsIdentity>)>,
+    // When links are followed, traversal can observe data outside the request.
+    // Retain its veto evidence, but never nominate it for cleanup.
+    link_destinations: Option<Vec<PathBuf>>,
     coverage: RootCoverage,
 }
 
@@ -189,6 +192,13 @@ impl CleanupWalk {
             .iter()
             .map(|path| (path.clone(), identity_for_path(path, true).ok()))
             .collect();
+        let link_destinations = config.follow_symlinks.then(|| {
+            config
+                .root_paths
+                .iter()
+                .filter_map(|root| root.canonicalize().ok())
+                .collect()
+        });
         let walker = DirectoryWalker::new(config, protection);
         let mut stream = walker.stream()?;
         let omissions = stream.omitted_scopes();
@@ -204,6 +214,7 @@ impl CleanupWalk {
             walker,
             gaps,
             roots,
+            link_destinations,
             coverage,
         })
     }
@@ -245,7 +256,13 @@ impl CleanupWalk {
             .map(|(score, vetoed)| {
                 if vetoed {
                     WalkRejection::Veto
-                } else if covered.as_ref().is_some_and(|check| check(score)) {
+                } else if covered.as_ref().is_some_and(|check| check(score))
+                    && self.link_destinations.as_ref().is_none_or(|roots| {
+                        score.path.canonicalize().is_ok_and(|resolved| {
+                            roots.iter().any(|root| resolved.starts_with(root))
+                        })
+                    })
+                {
                     WalkRejection::Admitted
                 } else {
                     WalkRejection::Uncovered

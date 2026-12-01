@@ -16572,10 +16572,16 @@ fn run_clean(cli: &Cli, args: &CleanArgs) -> Result<(), CliError> {
         println!();
     }
 
+    let platform = detect_platform().map_err(|e| CliError::Runtime(e.to_string()))?;
+    let collector = FsStatsCollector::new(platform, Duration::ZERO);
+    let check = |path: &Path| {
+        clean_mutation_skip(&bindings, &config.scanner, &collector, path, args.target_free)
+    };
+
     // Decide execution mode.
     if args.dry_run {
-        // Dry-run: show plan, execute in dry-run mode for the report.
-        let report = executor.execute(&plan, None);
+        // Apply the same live root and target checks to the preview.
+        let report = executor.execute(&plan, Some(&check));
         match output_mode(cli) {
             OutputMode::Human => {
                 let operation = match plan.mode {
@@ -16621,11 +16627,6 @@ fn run_clean(cli: &Cli, args: &CleanArgs) -> Result<(), CliError> {
         ));
     }
 
-    let platform = detect_platform().map_err(|e| CliError::Runtime(e.to_string()))?;
-    let collector = FsStatsCollector::new(platform, Duration::ZERO);
-    let check = |path: &Path| {
-        clean_mutation_skip(&bindings, &config.scanner, &collector, path, args.target_free)
-    };
     if args.yes {
         let report = executor.execute(&plan, Some(&check));
 
@@ -18835,14 +18836,17 @@ fn cleanup_root_skip(
     {
         return Some(SkipReason::IdentityMismatch);
     }
-    if follow_symlinks && resolved.as_path() != path
-        && let Some((destination, _)) = roots.iter()
+    if follow_symlinks && resolved.as_path() != path {
+        // A followed link may lead to another selected root. Both selected
+        // spellings must still be live; an unselected destination has no authority.
+        let destination = roots
+            .iter()
             .filter_map(|root| root.binding.as_ref().ok())
             .filter(|(root, _)| resolved.starts_with(root))
-            .max_by_key(|(root, _)| root.components().count())
-        && destination != owner && live_binding(destination).is_none()
-    {
-        return Some(SkipReason::IdentityMismatch);
+            .max_by_key(|(root, _)| root.components().count());
+        if !destination.is_some_and(|(root, _)| root == owner || live_binding(root).is_some()) {
+            return Some(SkipReason::IdentityMismatch);
+        }
     }
     // A recursive candidate can enclose another requested root. Verify that
     // boundary too. A previously missing root that appears during the walk
@@ -23783,6 +23787,88 @@ mod tests {
         fn service_manager(&self) -> Box<dyn ServiceManager> {
             self.inventory.service_manager()
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn manual_cleanup_keeps_followed_links_within_the_requested_roots() {
+        use std::os::unix::fs::symlink;
+        use storage_ballast_helper::scanner::coverage::{CleanupWalk, WalkRejection};
+
+        let fixture = tempfile::tempdir_in("/tmp").unwrap();
+        let base = fixture.path().canonicalize().unwrap();
+        let root = base.join("selected");
+        let outside = base.join("separate");
+        std::fs::create_dir_all(root.join("local")).unwrap();
+        std::fs::create_dir_all(outside.join("artifact")).unwrap();
+        symlink(&outside, root.join("shortcut")).unwrap();
+        let linked = root.join("shortcut/artifact");
+        for (paths, expected) in [
+            (vec![root.clone()], WalkRejection::Uncovered),
+            (vec![root.clone(), outside.clone()], WalkRejection::Admitted),
+        ] {
+            let roots = capture_cleanup_roots(&paths);
+            let walk = CleanupWalk::collect(
+                WalkerConfig {
+                    root_paths: paths,
+                    max_depth: 8,
+                    follow_symlinks: true,
+                    cross_devices: false,
+                    parallelism: 1,
+                    excluded_paths: HashSet::new(),
+                    opaque_pruning: false,
+                },
+                ProtectionRegistry::marker_only(),
+            )
+            .unwrap();
+            let scores = [
+                clean_receipt_candidate(&linked),
+                clean_receipt_candidate(&root.join("local")),
+            ];
+            assert_eq!(walk.rejections(&scores), [expected, WalkRejection::Admitted]);
+            assert_eq!(
+                cleanup_root_skip(&roots, &linked, true, false),
+                (expected == WalkRejection::Uncovered).then_some(SkipReason::IdentityMismatch),
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn confirmed_clean_refuses_an_unchanged_file_moved_outside_the_request() {
+        use std::os::unix::fs::symlink;
+
+        let fixture = tempfile::tempdir_in("/tmp").unwrap();
+        let base = fixture.path().canonicalize().unwrap();
+        let root = base.join("selected");
+        let parent = root.join("local");
+        let relocated = base.join("outside");
+        std::fs::create_dir_all(&parent).unwrap();
+        let file = parent.join("file.o");
+        std::fs::write(&file, b"retained").unwrap();
+        let roots = capture_cleanup_roots(std::slice::from_ref(&root));
+        let executor = DeletionExecutor::new(
+            DeletionConfig {
+                check_open_files: false,
+                ..DeletionConfig::default()
+            },
+            None,
+        );
+        let plan = executor.plan(vec![clean_receipt_candidate(&file)]);
+        assert_eq!(plan.candidates.len(), 1);
+        let report = executor
+            .execute_confirmed(
+                &plan,
+                Some(&|path| cleanup_root_skip(&roots, path, true, false)),
+                |_, _| {
+                    std::fs::rename(&parent, &relocated).unwrap();
+                    symlink(&relocated, &parent).unwrap();
+                    Ok::<_, ()>(DeletionConfirmation::Accept)
+                },
+            )
+            .unwrap();
+        assert_eq!(report.skipped_by_reason.get("identity_mismatch"), Some(&1));
+        assert_eq!(std::fs::read(relocated.join("file.o")).unwrap(), b"retained");
     }
 
     #[cfg(unix)]
