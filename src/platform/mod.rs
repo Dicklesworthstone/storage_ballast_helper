@@ -10,6 +10,7 @@ pub mod macos;
 pub mod pal;
 #[cfg(any(target_os = "macos", test))]
 pub(crate) mod process_arguments;
+pub mod quota;
 pub mod sacred_catalog;
 pub mod test_overlay;
 pub mod types;

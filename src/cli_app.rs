@@ -63,6 +63,7 @@ use storage_ballast_helper::monitor::pid::{PressureLevel, classify_level};
 use storage_ballast_helper::platform::pal::{
     BlockDeviceInfo, FsStats, InodeStats, MemoryInfo, Platform, ServiceManager, detect_platform,
 };
+use storage_ballast_helper::platform::quota::{TmpfsQuotaMount, TmpfsQuotaReport, quota_level};
 use storage_ballast_helper::platform::types::{
     Capacity, DELETED_OPEN_DEFAULT_TIMEOUT_SECS, DELETED_OPEN_MAX_TIMEOUT_SECS,
     DELETED_OPEN_MIN_TIMEOUT_SECS, FullDiskAccessState, FullDiskAccessStatus, MemoryPressure,
@@ -2429,12 +2430,18 @@ fn plan_cli_cleanup_with(
                 // capacity could not authorize any mutation. Check both names
                 // when the walker follows aliases.
                 let encloses_unverified = |path: &Path| {
-                    unverified_mounts.range(path.to_path_buf()..).next()
+                    unverified_mounts
+                        .range(path.to_path_buf()..)
+                        .next()
                         .is_some_and(|mount| mount.starts_with(path))
                 };
                 if encloses_unverified(&candidate.path)
-                    || (config.scanner.follow_symlinks && candidate.path.canonicalize()
-                        .map_or(true, |resolved| encloses_unverified(&resolved))) {
+                    || (config.scanner.follow_symlinks
+                        && candidate
+                            .path
+                            .canonicalize()
+                            .map_or(true, |resolved| encloses_unverified(&resolved)))
+                {
                     return false;
                 }
             }
@@ -2456,7 +2463,9 @@ fn plan_cli_cleanup_with(
         // Staging on the same filesystem keeps every payload inode and may
         // allocate more for quarantine metadata. Never escalate staging to unlink.
         if group.inode_issue.is_some()
-            || group.inode_goal.is_some_and(|goal| goal.quarantine_retains_inodes)
+            || group
+                .inode_goal
+                .is_some_and(|goal| goal.quarantine_retains_inodes)
         {
             request.max_items = 0;
         }
@@ -12734,6 +12743,9 @@ fn render_status(cli: &Cli) -> Result<(), CliError> {
         .count();
     let memory_info = platform.memory_info().ok();
     let memory_pressure = platform.memory_pressure().ok();
+    let tmpfs_quotas = platform
+        .tmpfs_user_quotas()
+        .map_err(|error| error.to_string());
     let process_visibility =
         process_attribution_visibility(platform.name(), &config.paths.state_file);
     // Inode limits also apply to tmpfs. Keep this separate from the disk-byte
@@ -12831,12 +12843,17 @@ fn render_status(cli: &Cli) -> Result<(), CliError> {
                 // Skip pseudo/virtual/read-only filesystems (squashfs snap
                 // mounts, proc, sysfs, etc.) — they can't fill up and don't
                 // represent actionable storage pressure.
-                if capacity.total_bytes == 0 || capacity.is_readonly || mount.is_ram_backed {
+                let quota = status_quota_mount(&tmpfs_quotas, &mount.path);
+                if capacity.total_bytes == 0
+                    || capacity.is_readonly
+                    || (mount.is_ram_backed && !quota.is_some_and(TmpfsQuotaMount::pressured))
+                {
                     continue;
                 }
 
                 let free_pct = capacity_free_pct(&capacity);
-                let level = pressure_level_str(free_pct, capacity.total_bytes, &config);
+                let byte_level = pressure_level_str(free_pct, capacity.total_bytes, &config);
+                let level = status_level_with_quota(byte_level, quota);
                 if pressure_severity(level) > pressure_severity(overall_level) {
                     overall_level = level;
                 }
@@ -12868,6 +12885,10 @@ fn render_status(cli: &Cli) -> Result<(), CliError> {
                 for (mount, inodes) in &inode_mounts {
                     println!("  {}: {}", mount.display(), inodes.summary());
                 }
+            }
+
+            for line in tmpfs_quota_status_lines(&tmpfs_quotas) {
+                println!("{line}");
             }
 
             if !snapshot_warnings.is_empty() {
@@ -13255,16 +13276,25 @@ fn render_status(cli: &Cli) -> Result<(), CliError> {
                     continue;
                 };
                 // Skip pseudo/virtual/read-only filesystems.
-                if capacity.total_bytes == 0 || capacity.is_readonly || mount.is_ram_backed {
+                let quota = status_quota_mount(&tmpfs_quotas, &mount.path);
+                if capacity.total_bytes == 0
+                    || capacity.is_readonly
+                    || (mount.is_ram_backed && !quota.is_some_and(TmpfsQuotaMount::pressured))
+                {
                     continue;
                 }
                 let free_pct = capacity_free_pct(&capacity);
-                let level = pressure_level_str(free_pct, capacity.total_bytes, &config);
+                let byte_level = pressure_level_str(free_pct, capacity.total_bytes, &config);
+                let level = status_level_with_quota(byte_level, quota);
                 if pressure_severity(level) > pressure_severity(overall_level) {
                     overall_level = level;
                 }
 
                 let mut mount_payload = status_mount_json(&capacity, level, free_pct);
+                if let Some(quota) = quota.filter(|quota| quota.pressured()) {
+                    mount_payload["quota_pressure"] = quota_mount_status_json(quota);
+                    mount_payload["filesystem_level"] = json!(byte_level);
+                }
                 if let Some((_, inodes)) = inode_mounts.iter().find(|(path, _)| path == &mount.path)
                 {
                     mount_payload["inodes"] = json!(inodes);
@@ -13348,6 +13378,7 @@ fn render_status(cli: &Cli) -> Result<(), CliError> {
             "pressure": {
                 "mounts": mounts_json,
                 "overall": overall_level,
+                "tmpfs_quotas": tmpfs_quota_status_json(&tmpfs_quotas),
                 "inode_mounts": inode_mounts.iter().map(|(path, inodes)| json!({
                     "path": path,
                     "inodes": inodes,
@@ -13881,6 +13912,134 @@ fn status_mount_json(capacity: &Capacity, level: &str, free_pct: f64) -> Value {
         );
     }
     mount
+}
+
+fn status_quota_mount<'a>(
+    report: &'a Result<TmpfsQuotaReport, String>,
+    path: &Path,
+) -> Option<&'a TmpfsQuotaMount> {
+    report
+        .as_ref()
+        .ok()?
+        .mounts
+        .iter()
+        .find(|mount| mount.mount_point == path)
+}
+
+fn status_level_with_quota(
+    byte_level: &'static str,
+    quota: Option<&TmpfsQuotaMount>,
+) -> &'static str {
+    let quota_level = quota.map_or("unknown", TmpfsQuotaMount::level);
+    if pressure_severity(quota_level) > pressure_severity(byte_level) {
+        quota_level
+    } else {
+        byte_level
+    }
+}
+
+fn quota_mount_status_json(mount: &TmpfsQuotaMount) -> Value {
+    let users: Vec<_> = mount
+        .users
+        .iter()
+        .map(|user| {
+            let mut row = json!(user);
+            row["block_limit_bytes"] = json!(user.block_limit_bytes());
+            row["inode_limit"] = json!(user.inode_limit());
+            row["block_used_pct"] = json!(user.block_used_pct());
+            row["inode_used_pct"] = json!(user.inode_used_pct());
+            row["level"] = json!(user.level());
+            row["pressured"] = json!(user.pressured());
+            row
+        })
+        .collect();
+    json!({
+        "path": mount.mount_point.to_string_lossy(),
+        "device_id": mount.device_id,
+        "level": mount.level(),
+        "pressured": mount.pressured(),
+        "users": users,
+        "issues": mount.issues,
+    })
+}
+
+fn tmpfs_quota_status_json(report: &Result<TmpfsQuotaReport, String>) -> Value {
+    match report {
+        Ok(report) => json!({
+            "status": if report.issues.is_empty() && report.mounts.iter().all(|mount| mount.issues.is_empty()) {
+                "known"
+            } else {
+                "partial"
+            },
+            "mounts": report.mounts.iter().map(quota_mount_status_json).collect::<Vec<_>>(),
+            "issues": report.issues,
+        }),
+        Err(error) => json!({
+            "status": "unavailable",
+            "mounts": [],
+            "issues": [error],
+        }),
+    }
+}
+
+fn tmpfs_quota_status_lines(report: &Result<TmpfsQuotaReport, String>) -> Vec<String> {
+    let report = match report {
+        Ok(report) => report,
+        Err(error) => return vec![format!("\nTmpfs user quotas: unavailable ({error})")],
+    };
+    if report.mounts.is_empty() && report.issues.is_empty() {
+        return Vec::new();
+    }
+    let mut lines = vec!["\nTmpfs User Quotas:".to_string()];
+    for issue in &report.issues {
+        lines.push(format!("  Observation incomplete: {issue}"));
+    }
+    for mount in &report.mounts {
+        for issue in &mount.issues {
+            lines.push(format!(
+                "  {}: quota observation incomplete ({issue})",
+                mount.mount_point.display()
+            ));
+        }
+        for user in mount.users.iter().filter(|user| user.pressured()) {
+            let mut counters = Vec::new();
+            if let Some(limit) = user.block_limit_bytes()
+                && matches!(quota_level(user.used_bytes, limit), "red" | "critical")
+            {
+                counters.push(format!(
+                    "bytes {} / {} ({:.1}% of quota)",
+                    format_bytes(user.used_bytes),
+                    format_bytes(limit),
+                    user.block_used_pct().unwrap_or_default(),
+                ));
+            }
+            if let Some(limit) = user.inode_limit()
+                && matches!(quota_level(user.used_inodes, limit), "red" | "critical")
+            {
+                counters.push(format!(
+                    "inodes {} / {} ({:.1}% of quota)",
+                    user.used_inodes,
+                    limit,
+                    user.inode_used_pct().unwrap_or_default(),
+                ));
+            }
+            lines.push(format!(
+                "  {}: {} user {} (uid {}): {}",
+                mount.mount_point.display(),
+                user.level().to_uppercase(),
+                user.user,
+                user.uid,
+                counters.join(", "),
+            ));
+        }
+        if !mount.pressured() && mount.issues.is_empty() {
+            lines.push(format!(
+                "  {}: no observed user quota at 97%",
+                mount.mount_point.display()
+            ));
+        }
+    }
+    lines
 }
 
 /// Whether a mount's capacity came from APFS container accounting, where
@@ -17111,7 +17270,10 @@ fn run_clean(cli: &Cli, args: &CleanArgs) -> Result<(), CliError> {
             );
         }
         if let Some(issue) = &filesystem.inode_issue {
-            eprintln!("[SBH-CLEAN] holding {:?} because its inode goal is unverified: {issue}", filesystem.mounts);
+            eprintln!(
+                "[SBH-CLEAN] holding {:?} because its inode goal is unverified: {issue}",
+                filesystem.mounts
+            );
         }
         record_cli_plan(cli, &config, &filesystem.plan);
     }
@@ -17306,7 +17468,10 @@ fn finish_clean_without_inventory(
     );
     let holds_inodes = args.target_free_inodes.is_some() && mode == DeletionMode::Quarantine;
     let verified = |goals: &[RecoveryGoal]| {
-        !goals.is_empty() && goals.iter().all(|goal| goal.targets_met && goal.issue.is_none())
+        !goals.is_empty()
+            && goals
+                .iter()
+                .all(|goal| goal.targets_met && goal.issue.is_none())
     };
     if !holds_inodes && !verified(&goals) {
         return Ok(false);
@@ -17373,7 +17538,13 @@ fn finish_clean_without_inventory(
         }
         OutputMode::Json => {
             let mut payload = clean_report_payload(
-                &plan, &report, 0, started.elapsed(), 0, "clean", Some(&batch.summary),
+                &plan,
+                &report,
+                0,
+                started.elapsed(),
+                0,
+                "clean",
+                Some(&batch.summary),
             );
             payload["plans_by_mount"] = json!(batch.filesystems);
             payload["recovery_goals"] = json!(goals);
@@ -20051,7 +20222,8 @@ fn run_emergency(cli: &Cli, args: &EmergencyArgs) -> Result<(), CliError> {
     }
 
     if root_paths.is_empty() {
-        if (args.require_target || args.target_free_inodes.is_some()) && !recovery_roots.is_empty() {
+        if (args.require_target || args.target_free_inodes.is_some()) && !recovery_roots.is_empty()
+        {
             return Err(CliError::Runtime(
                 "cannot verify any requested emergency recovery root".to_string(),
             ));

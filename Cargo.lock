@@ -1553,6 +1553,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "sbh_quota"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "rustix",
+ "tempfile",
+]
+
+[[package]]
 name = "scopeguard"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1734,6 +1743,7 @@ dependencies = [
  "rustix",
  "sbh_btrfs",
  "sbh_mach",
+ "sbh_quota",
  "serde",
  "serde_json",
  "sha2",

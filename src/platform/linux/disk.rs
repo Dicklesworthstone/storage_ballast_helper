@@ -127,7 +127,7 @@ fn unescape_mount_field(raw: &str) -> String {
 }
 
 /// Decode octal escape sequences (`\NNN`) used by the Linux kernel.
-fn unescape_mount_path(raw: impl AsRef<[u8]>) -> PathBuf {
+pub(super) fn unescape_mount_path(raw: impl AsRef<[u8]>) -> PathBuf {
     let raw_bytes = raw.as_ref();
     let mut bytes = Vec::with_capacity(raw_bytes.len());
     let mut i = 0;

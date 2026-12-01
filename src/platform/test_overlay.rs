@@ -30,6 +30,7 @@ use crate::platform::pal::{
     BlockDeviceInfo, FsStats, InodeStats, MemoryHeadroom, MemoryInfo, MountPoint, Platform,
     PlatformPaths, ServiceManager,
 };
+use crate::platform::quota::{TmpfsQuotaMount, TmpfsQuotaReport, UserQuotaUsage};
 use crate::platform::types::{
     Capacity, DeletedOpenFilesLimits, DeletedOpenFilesReport, ExecutablesResult,
     FullDiskAccessStatus, LocalSnapshotInfo, MappedRegion, MemoryPressure, MemoryPressureCallback,
@@ -76,6 +77,15 @@ pub struct InjectedMount {
     /// Whether the mount is read-only.
     #[serde(default)]
     pub readonly: bool,
+    /// Mount options relevant to reporting-only quota observations.
+    #[serde(default)]
+    pub options: Vec<String>,
+    /// Native-shaped user quota readings, used only on quota-enabled tmpfs.
+    #[serde(default)]
+    pub user_quotas: Vec<UserQuotaUsage>,
+    /// Explicit missing quota evidence, never translated into unlimited usage.
+    #[serde(default)]
+    pub quota_issues: Vec<String>,
     /// Free bytes over time, applied in order of `after_secs`.
     #[serde(default)]
     pub series: Vec<InjectedPoint>,
@@ -388,6 +398,42 @@ impl Platform for TestOverlayPlatform {
     fn mounts(&self) -> Result<Vec<MountInfo>> {
         self.mount_points()
             .map(|mounts| mounts.into_iter().map(Into::into).collect())
+    }
+
+    fn tmpfs_user_quotas(&self) -> Result<TmpfsQuotaReport> {
+        let mut report = if self.table.owner(Path::new("/")).is_some() {
+            TmpfsQuotaReport::default()
+        } else {
+            self.inner
+                .tmpfs_user_quotas()
+                .unwrap_or_else(|error| TmpfsQuotaReport {
+                    mounts: Vec::new(),
+                    issues: vec![error.to_string()],
+                })
+        };
+        report
+            .mounts
+            .retain(|mount| self.table.owner(&mount.mount_point).is_none());
+        report.mounts.extend(
+            self.table
+                .mounts
+                .iter()
+                .filter(|mount| {
+                    mount.fs_type == "tmpfs"
+                        && !mount.readonly
+                        && mount
+                            .options
+                            .iter()
+                            .any(|option| matches!(option.as_str(), "usrquota" | "quota"))
+                })
+                .map(|mount| TmpfsQuotaMount {
+                    mount_point: mount.path.clone(),
+                    device_id: None,
+                    users: mount.user_quotas.clone(),
+                    issues: mount.quota_issues.clone(),
+                }),
+        );
+        Ok(report)
     }
 
     fn local_time_machine_snapshots(&self, mount: &Path) -> Result<Vec<LocalSnapshotInfo>> {

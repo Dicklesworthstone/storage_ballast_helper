@@ -1,0 +1,505 @@
+//! Reporting-only tmpfs user quotas. No pathname contents, NSS lookup, process
+//! command lines, quota changes or deletion decisions are part of collection.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+
+use crate::core::errors::{Result, SbhError};
+use crate::platform::quota::{TmpfsQuotaMount, TmpfsQuotaReport, UserQuotaUsage};
+
+use super::disk;
+
+const MAX_INVENTORY_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_PROCESS_ENTRIES: usize = 65_536;
+const MAX_QUOTA_USERS: usize = 4_096;
+const MAX_QUOTA_MOUNTS: usize = 256;
+const MAX_QUOTA_QUERIES: usize = 16_384;
+const MAX_USER_NAME_BYTES: usize = 256;
+const CAP_SYS_ADMIN_BIT: u32 = 21;
+
+/// Read quota-enabled tmpfs mounts and relevant users visible in this namespace.
+///
+/// Calls may wait in the kernel. The daemon invokes this from its bounded
+/// observation worker, never its monitoring loop. Each native failure remains
+/// an explicit gap; it is not converted into zero usage or an unlimited quota.
+pub fn read_tmpfs_user_quotas() -> Result<TmpfsQuotaReport> {
+    let raw = read_bounded(Path::new("/proc/self/mounts")).map_err(|source| SbhError::Io {
+        path: PathBuf::from("/proc/self/mounts"),
+        source,
+    })?;
+    let mut mounts = quota_mounts(&raw)?;
+    // Avoid passwd/proc work and coverage warnings on hosts without usrquota.
+    if mounts.is_empty() {
+        return Ok(TmpfsQuotaReport::default());
+    }
+
+    let mut report = TmpfsQuotaReport::default();
+    if mounts.len() > MAX_QUOTA_MOUNTS {
+        report.issues.push(format!(
+            "quota mount inventory has {} mounts; only the first {MAX_QUOTA_MOUNTS} \
+             are observed and coverage is partial",
+            mounts.len()
+        ));
+        mounts.truncate(MAX_QUOTA_MOUNTS);
+    }
+    let users = quota_users(&mut report.issues);
+    let mount_count = mounts.len();
+    let mut query_budget = MAX_QUOTA_QUERIES;
+    let mut query_limited = false;
+
+    for (mount_index, mount_point) in mounts.into_iter().enumerate() {
+        let mut mount = TmpfsQuotaMount {
+            mount_point,
+            ..TmpfsQuotaMount::default()
+        };
+        match sbh_quota::TmpfsQuotaReader::open(&mount.mount_point) {
+            Ok(reader) => {
+                mount.device_id = Some(reader.device_id());
+                let (selected, omitted) =
+                    budgeted_users(&users, &mut query_budget, mount_count - mount_index);
+                if omitted != 0 {
+                    query_limited = true;
+                    mount.issues.push(format!(
+                        "quota query budget left {omitted} selected users unobserved; \
+                         coverage is partial"
+                    ));
+                }
+                for (uid, user) in selected {
+                    match reader.read_user_quota(*uid) {
+                        Ok(usage) => {
+                            // Successful unlimited rows neither warn nor prove
+                            // recovery of a previously finite quota boundary.
+                            if usage.bytes.effective_limit().is_some()
+                                || usage.inodes.effective_limit().is_some()
+                            {
+                                mount.users.push(UserQuotaUsage {
+                                    uid: *uid,
+                                    user: user.clone(),
+                                    used_bytes: usage.bytes.used,
+                                    block_soft_limit_bytes: usage.bytes.soft_limit.unwrap_or(0),
+                                    block_hard_limit_bytes: usage.bytes.hard_limit.unwrap_or(0),
+                                    used_inodes: usage.inodes.used,
+                                    inode_soft_limit: usage.inodes.soft_limit.unwrap_or(0),
+                                    inode_hard_limit: usage.inodes.hard_limit.unwrap_or(0),
+                                });
+                            }
+                        }
+                        Err(error) => mount
+                            .issues
+                            .push(format!("uid {uid} quota could not be read: {error}")),
+                    }
+                }
+            }
+            Err(error) => mount.issues.push(format!(
+                "quota mount could not be opened and verified: {error}"
+            )),
+        }
+        report.mounts.push(mount);
+    }
+    if query_limited {
+        report.issues.push(format!(
+            "quota observation has a {MAX_QUOTA_QUERIES}-query budget shared across mounts; \
+             user coverage is partial"
+        ));
+    }
+    Ok(report)
+}
+
+fn quota_users(issues: &mut Vec<String>) -> Vec<(u32, String)> {
+    let effective_uid = nix::unistd::geteuid().as_raw();
+    let can_query_others = match read_bounded(Path::new("/proc/self/status")) {
+        Ok(raw) => has_admin_capability(&raw).unwrap_or_else(|| {
+            issues.push("could not determine quota-query capabilities".to_string());
+            false
+        }),
+        Err(error) => {
+            issues.push(format!(
+                "could not determine quota-query capabilities: {error}"
+            ));
+            false
+        }
+    };
+    let local_users = match read_bounded(Path::new("/etc/passwd")) {
+        Ok(raw) => {
+            let (users, invalid) = local_users(&raw);
+            if invalid != 0 {
+                issues.push(format!(
+                    "local user inventory contains {invalid} unreadable account records"
+                ));
+            }
+            users
+        }
+        Err(error) => {
+            issues.push(format!("could not read local user inventory: {error}"));
+            BTreeMap::new()
+        }
+    };
+    let process_users = if can_query_others {
+        process_users(Path::new("/proc"), issues)
+    } else {
+        issues.push(format!(
+            "quota visibility is limited to effective uid {effective_uid}; \
+             inspecting other users requires CAP_SYS_ADMIN"
+        ));
+        BTreeSet::new()
+    };
+    let (users, truncated) = selected_users(
+        &local_users,
+        &process_users,
+        effective_uid,
+        can_query_others,
+    );
+    if truncated {
+        issues.push(format!(
+            "user quota inventory exceeded {MAX_QUOTA_USERS} users; coverage is partial"
+        ));
+    }
+    users
+}
+
+/// Share the global syscall/result budget across remaining mounts without
+/// changing the effective-user/active-user/local-user ordering on any mount.
+fn budgeted_users<'a>(
+    users: &'a [(u32, String)],
+    budget: &mut usize,
+    mounts_remaining: usize,
+) -> (&'a [(u32, String)], usize) {
+    let fair_share = budget.checked_div(mounts_remaining).unwrap_or(0);
+    let count = users.len().min(fair_share);
+    *budget -= count;
+    (&users[..count], users.len() - count)
+}
+
+fn read_bounded(path: &Path) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    File::open(path)?
+        .take(MAX_INVENTORY_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_INVENTORY_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "quota inventory exceeds its read bound",
+        ));
+    }
+    Ok(bytes)
+}
+
+fn quota_mounts(raw: &[u8]) -> Result<Vec<PathBuf>> {
+    // Reuse the byte-safe procfs grammar and its fail-closed validation before
+    // inspecting options. Never echo options: they may contain credentials.
+    disk::parse_proc_mounts(raw)?;
+    let mut mounts = BTreeSet::new();
+    for line in raw.split(|byte| *byte == b'\n') {
+        let fields: Vec<_> = line
+            .split(|byte| matches!(byte, b' ' | b'\t'))
+            .filter(|field| !field.is_empty())
+            .collect();
+        if fields.is_empty() || fields[2] != b"tmpfs" {
+            continue;
+        }
+        let options: Vec<_> = fields[3].split(|byte| *byte == b',').collect();
+        if options.contains(&b"ro".as_slice())
+            || !options
+                .iter()
+                .any(|option| matches!(*option, b"usrquota" | b"quota"))
+        {
+            continue;
+        }
+        mounts.insert(disk::unescape_mount_path(fields[1]));
+    }
+    Ok(mounts.into_iter().collect())
+}
+
+fn has_admin_capability(raw: &[u8]) -> Option<bool> {
+    let value = raw
+        .split(|byte| *byte == b'\n')
+        .find_map(|line| line.strip_prefix(b"CapEff:"))?;
+    let value = std::str::from_utf8(value).ok()?.trim();
+    let capabilities = u64::from_str_radix(value, 16).ok()?;
+    Some(capabilities & (1_u64 << CAP_SYS_ADMIN_BIT) != 0)
+}
+
+fn local_users(raw: &[u8]) -> (BTreeMap<u32, String>, usize) {
+    let mut users = BTreeMap::new();
+    let mut invalid = 0;
+    for line in raw.split(|byte| *byte == b'\n') {
+        if line.is_empty() || line.starts_with(b"#") {
+            continue;
+        }
+        let mut fields = line.split(|byte| *byte == b':');
+        let name = fields
+            .next()
+            .and_then(|name| std::str::from_utf8(name).ok());
+        let _password = fields.next();
+        let uid = fields
+            .next()
+            .and_then(|uid| std::str::from_utf8(uid).ok())
+            .and_then(|uid| uid.parse::<u32>().ok());
+        let Some(uid) = uid else {
+            invalid += 1;
+            continue;
+        };
+        let name = name
+            .filter(|name| {
+                !name.is_empty()
+                    && name.len() <= MAX_USER_NAME_BYTES
+                    && !name.chars().any(char::is_control)
+            })
+            .map_or_else(
+                || {
+                    // The numeric identity still names a quota even when a local
+                    // account label cannot be represented safely in the report.
+                    invalid += 1;
+                    uid.to_string()
+                },
+                str::to_string,
+            );
+        users.entry(uid).or_insert(name);
+    }
+    (users, invalid)
+}
+
+fn process_users(proc_root: &Path, issues: &mut Vec<String>) -> BTreeSet<u32> {
+    let mut users = BTreeSet::new();
+    let entries = match fs::read_dir(proc_root) {
+        Ok(entries) => entries,
+        Err(error) => {
+            issues.push(format!("could not inspect active process owners: {error}"));
+            return users;
+        }
+    };
+    let mut failures = 0;
+    for (count, entry) in entries.enumerate() {
+        if count >= MAX_PROCESS_ENTRIES {
+            issues.push("active process owner inventory exceeded its entry bound".to_string());
+            break;
+        }
+        let Ok(entry) = entry else {
+            failures += 1;
+            continue;
+        };
+        if !entry
+            .file_name()
+            .as_encoded_bytes()
+            .iter()
+            .all(u8::is_ascii_digit)
+        {
+            continue;
+        }
+        match fs::symlink_metadata(entry.path()) {
+            Ok(metadata) if metadata.is_dir() && metadata.uid() != 0 => {
+                users.insert(metadata.uid());
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => failures += 1,
+        }
+    }
+    if failures != 0 {
+        issues.push(format!(
+            "could not read ownership of {failures} process entries; coverage is partial"
+        ));
+    }
+    users
+}
+
+fn selected_users(
+    local: &BTreeMap<u32, String>,
+    active: &BTreeSet<u32>,
+    effective_uid: u32,
+    can_query_others: bool,
+) -> (Vec<(u32, String)>, bool) {
+    let mut ids = vec![effective_uid];
+    let mut seen = BTreeSet::from([effective_uid]);
+    if can_query_others {
+        // Keep the current and active users ahead of inactive local accounts
+        // when a pathological inventory exceeds the explicit coverage bound.
+        for uid in active.iter().chain(local.keys()).copied() {
+            if uid != 0 && seen.insert(uid) {
+                ids.push(uid);
+            }
+        }
+    }
+    let truncated = ids.len() > MAX_QUOTA_USERS;
+    ids.truncate(MAX_QUOTA_USERS);
+    let users = ids
+        .into_iter()
+        .map(|uid| {
+            let user = local.get(&uid).cloned().unwrap_or_else(|| uid.to_string());
+            (uid, user)
+        })
+        .collect();
+    (users, truncated)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_exact_writable_tmpfs_user_quota_options_are_selected() {
+        let mounts = quota_mounts(
+            b"tmpfs /tmp tmpfs rw,usrquota,uid=1000 0 0\n\
+              tmpfs /both tmpfs rw,quota 0 0\n\
+              tmpfs /group tmpfs rw,grpquota 0 0\n\
+              tmpfs /readonly tmpfs ro,usrquota 0 0\n\
+              tmpfs /value tmpfs rw,usrquota=1 0 0\n\
+              tmpfs /other tmpfs rw,nousrquota 0 0\n\
+              device /disk ext4 rw,usrquota 0 0\n\
+              tmpfs /tmp tmpfs rw,usrquota 0 0\n",
+        )
+        .unwrap();
+        assert_eq!(mounts, [PathBuf::from("/both"), PathBuf::from("/tmp")]);
+    }
+
+    #[test]
+    fn quota_mount_paths_keep_non_utf8_bytes_and_escaped_separators() {
+        let mounts = quota_mounts(b"tmpfs /a\\040b\\134\xff tmpfs rw,usrquota 0 0\n").unwrap();
+        assert_eq!(mounts[0].as_os_str().as_encoded_bytes(), b"/a b\\\xff");
+    }
+
+    #[test]
+    fn malformed_mount_inventory_is_unknown_without_echoing_options() {
+        let error = quota_mounts(b"tmpfs /tmp tmpfs secret=token,usrquota bad 0\n")
+            .unwrap_err()
+            .to_string();
+        assert!(!error.contains("secret"));
+        assert!(!error.contains("token"));
+        assert!(quota_mounts(b"").is_err());
+    }
+
+    #[test]
+    fn capability_detection_does_not_assume_root_or_other_capabilities() {
+        assert_eq!(
+            has_admin_capability(b"CapEff:\t0000000000200000\n"),
+            Some(true)
+        );
+        assert_eq!(
+            has_admin_capability(b"CapEff:\t0000000000000001\n"),
+            Some(false)
+        );
+        assert_eq!(has_admin_capability(b"Uid:\t0 0 0 0\n"), None);
+        assert_eq!(has_admin_capability(b"CapEff:\tinvalid\n"), None);
+    }
+
+    #[test]
+    fn relevant_users_include_active_unknown_accounts_and_deduplicate_ids() {
+        let (local, invalid) = local_users(
+            b"root:x:0:0::/:/bin/sh\n\
+              dev:x:1000:1000::/:/bin/sh\n\
+              duplicate:x:1000:1000::/:/bin/sh\n\
+              service:x:25:25::/:/bin/false\n\
+              broken:x:not-a-uid:1000::/:/bin/sh\n",
+        );
+        assert_eq!(invalid, 1);
+        let active = BTreeSet::from([0, 1000, 2345]);
+        let (selected, truncated) = selected_users(&local, &active, 1000, true);
+        assert_eq!(
+            selected,
+            [
+                (1000, "dev".into()),
+                (2345, "2345".into()),
+                (25, "service".into())
+            ]
+        );
+        assert!(!truncated);
+        assert_eq!(
+            selected_users(&local, &active, 1000, false).0,
+            [(1000, "dev".into())]
+        );
+        assert_eq!(
+            selected_users(&local, &active, 0, false).0,
+            [(0, "root".into())]
+        );
+    }
+
+    #[test]
+    fn bounded_user_inventory_keeps_effective_and_active_users_first() {
+        let local = (1..=5_000).map(|uid| (uid, uid.to_string())).collect();
+        let active = BTreeSet::from([90_000]);
+        let (selected, truncated) = selected_users(&local, &active, 80_000, true);
+        assert!(truncated);
+        assert_eq!(selected.len(), MAX_QUOTA_USERS);
+        assert_eq!(selected[0].0, 80_000);
+        assert_eq!(selected[1].0, 90_000);
+    }
+
+    #[test]
+    fn global_query_budget_preserves_active_prefixes_across_mounts() {
+        let local = (1..=5).map(|uid| (uid, uid.to_string())).collect();
+        let (users, _) = selected_users(&local, &BTreeSet::from([90_000]), 80_000, true);
+        let mut budget = 6;
+        for remaining_mounts in (1..=3).rev() {
+            let (selected, omitted) = budgeted_users(&users, &mut budget, remaining_mounts);
+            assert_eq!(selected, &users[..2]);
+            assert_eq!(selected[0].0, 80_000);
+            assert_eq!(selected[1].0, 90_000);
+            assert_eq!(omitted, users.len() - 2);
+        }
+        assert_eq!(budget, 0);
+        let (selected, omitted) = budgeted_users(&users, &mut budget, 1);
+        assert!(selected.is_empty());
+        assert_eq!(omitted, users.len());
+
+        let many_users: Vec<_> = (0..MAX_QUOTA_USERS)
+            .map(|uid| (u32::try_from(uid).unwrap(), uid.to_string()))
+            .collect();
+        let mut full_budget = MAX_QUOTA_QUERIES;
+        let mut queried = 0;
+        for remaining_mounts in (1..=MAX_QUOTA_MOUNTS).rev() {
+            let (selected, omitted) =
+                budgeted_users(&many_users, &mut full_budget, remaining_mounts);
+            assert!(!selected.is_empty());
+            assert!(omitted > 0);
+            queried += selected.len();
+        }
+        assert_eq!(queried, MAX_QUOTA_QUERIES);
+        assert_eq!(full_budget, 0);
+    }
+
+    #[test]
+    fn malformed_account_names_keep_numeric_quota_identity() {
+        let (local, invalid) = local_users(
+            b"\xff:x:1234:1234::/:/bin/sh\n\
+              bad\x1bname:x:1235:1235::/:/bin/sh\n\
+              bad-uid:x:no-uid:1236::/:/bin/sh\n",
+        );
+        assert_eq!(invalid, 3);
+        assert_eq!(local.get(&1234).map(String::as_str), Some("1234"));
+        assert_eq!(local.get(&1235).map(String::as_str), Some("1235"));
+        let (selected, _) = selected_users(&local, &BTreeSet::new(), 1000, true);
+        assert_eq!(selected.len(), 3);
+        let oversized = format!(
+            "{}:x:1236:1236::/:/bin/sh\n",
+            "a".repeat(MAX_USER_NAME_BYTES + 1)
+        );
+        let (local, invalid) = local_users(oversized.as_bytes());
+        assert_eq!(invalid, 1);
+        assert_eq!(local.get(&1236).map(String::as_str), Some("1236"));
+    }
+
+    #[test]
+    fn process_owner_inventory_does_not_follow_numeric_symlinks() {
+        let directory = tempfile::tempdir().unwrap();
+        fs::create_dir(directory.path().join("target")).unwrap();
+        fs::write(directory.path().join("456"), b"not a process directory").unwrap();
+        std::os::unix::fs::symlink("target", directory.path().join("789")).unwrap();
+        let mut issues = Vec::new();
+        assert!(process_users(directory.path(), &mut issues).is_empty());
+        fs::create_dir(directory.path().join("123")).unwrap();
+        let users = process_users(directory.path(), &mut issues);
+        let uid = directory.path().metadata().unwrap().uid();
+        assert_eq!(
+            users,
+            if uid == 0 {
+                BTreeSet::new()
+            } else {
+                BTreeSet::from([uid])
+            }
+        );
+        assert!(issues.is_empty());
+    }
+}

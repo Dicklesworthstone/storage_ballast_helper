@@ -41,6 +41,8 @@ pub(crate) mod no_symlinks;
 #[cfg(target_os = "linux")]
 pub mod process;
 #[cfg(target_os = "linux")]
+pub mod quota;
+#[cfg(target_os = "linux")]
 pub mod service;
 #[cfg(target_os = "linux")]
 pub mod writeback;
@@ -160,6 +162,10 @@ impl Platform for LinuxPal {
             stat.files_free(),
             stat.files_available(),
         ))
+    }
+
+    fn tmpfs_user_quotas(&self) -> Result<crate::platform::quota::TmpfsQuotaReport> {
+        quota::read_tmpfs_user_quotas()
     }
 
     fn is_ram_backed(&self, path: &Path) -> Result<bool> {

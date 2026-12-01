@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::core::config::PathsConfig;
 use crate::core::errors::{Result, SbhError};
+use crate::platform::quota::TmpfsQuotaReport;
 use crate::platform::types::{
     Capacity, DeletedOpenFilesLimits, DeletedOpenFilesReport, ExecutablesResult,
     FullDiskAccessStatus, LocalSnapshotInfo, MappedRegion, MemoryPressure, MemoryPressureCallback,
@@ -501,6 +502,13 @@ pub trait Platform: Send + Sync {
     fn mounts(&self) -> Result<Vec<MountInfo>> {
         self.mount_points()
             .map(|mounts| mounts.into_iter().map(Into::into).collect())
+    }
+
+    /// Report tmpfs per-user limits separately from filesystem capacity.
+    /// This evidence is for status/notifications and does not authorize cleanup.
+    /// Daemon callers must perform this inventory on a bounded worker.
+    fn tmpfs_user_quotas(&self) -> Result<TmpfsQuotaReport> {
+        Ok(TmpfsQuotaReport::default())
     }
 
     fn local_time_machine_snapshots(&self, _mount: &Path) -> Result<Vec<LocalSnapshotInfo>> {

@@ -89,6 +89,7 @@ rustix = { version = "=1.1.6", features = ["fs"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 inotify = { version = "0.11.1", default-features = false }
 sbh_btrfs = { path = "crates/sbh_btrfs" }
+sbh_quota = { path = "crates/sbh_quota" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-foundation = { version = "0.3.2", features = ["NSArray", "NSDictionary", "NSError", "NSString", "NSURL", "NSValue"] }
@@ -149,4 +150,4 @@ assert_is_empty = "allow"
 # keeps its own lane through `cargo test -p sbh_btrfs`. It must be a member:
 # excluded while the root depends on it by path, cargo refuses the workspace
 # ("multiple workspace roots").
-members = [".", "crates/sbh_mach", "crates/sbh_btrfs"]
+members = [".", "crates/sbh_mach", "crates/sbh_btrfs", "crates/sbh_quota"]
