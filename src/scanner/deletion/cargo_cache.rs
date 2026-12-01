@@ -744,6 +744,70 @@ mod tests {
     }
 
     #[test]
+    fn managed_cargo_ancestor_removal_cannot_consume_the_recovery_database() {
+        use super::super::{DEEP_CONTAINMENT_MAX_DIRS, DeepContainment, deep_containment};
+
+        let fixture = Fixture::new();
+        assert!(
+            fixture.accepted(),
+            "the checkout store has an independent backup"
+        );
+        assert_eq!(
+            deep_containment(&fixture.root, DEEP_CONTAINMENT_MAX_DIRS, &[]),
+            DeepContainment::Clear
+        );
+        let git_root = fixture.root.parent().unwrap();
+        let cargo_home = git_root.parent().unwrap();
+        for ancestor in [git_root, cargo_home] {
+            assert_eq!(
+                deep_containment(ancestor, DEEP_CONTAINMENT_MAX_DIRS, &[]),
+                DeepContainment::Repository,
+                "removing {} would also remove the checkout's recovery database",
+                ancestor.display()
+            );
+        }
+        assert!(git_root.join("db/dependency-0123456789abcdef/HEAD").is_file());
+        assert!(fixture.checkout.join("src/lib.rs").is_file());
+    }
+
+    #[test]
+    fn managed_cargo_ancestors_keep_local_changes_despite_a_completion_marker() {
+        use super::super::{DEEP_CONTAINMENT_MAX_DIRS, DeepContainment, deep_containment};
+
+        for change in ["tracked", "untracked", "ignored", "local-history"] {
+            let fixture = Fixture::new();
+            match change {
+                "tracked" => {
+                    fs::write(fixture.checkout.join("src/lib.rs"), b"local source\n").unwrap();
+                }
+                "untracked" => {
+                    fs::write(fixture.checkout.join("notes.txt"), b"local notes\n").unwrap();
+                }
+                "ignored" => {
+                    fs::write(fixture.checkout.join("ignored.bin"), b"local payload\n").unwrap();
+                }
+                "local-history" => fixture.commit_local(),
+                _ => unreachable!(),
+            }
+            assert!(
+                !fixture.accepted(),
+                "the narrow store correctly holds {change}"
+            );
+            assert_eq!(
+                deep_containment(
+                    fixture.root.parent().unwrap().parent().unwrap(),
+                    DEEP_CONTAINMENT_MAX_DIRS,
+                    &[]
+                ),
+                DeepContainment::Repository,
+                "selecting the Cargo home cannot bypass protection of {change}"
+            );
+            assert!(fixture.checkout.join(".cargo-ok").is_file());
+            assert!(fixture.checkout.join("src/lib.rs").is_file());
+        }
+    }
+
+    #[test]
     fn managed_cargo_checkout_keeps_local_tags_branches_reflogs_and_pseudo_refs() {
         for recovery in ["branch", "tag", "reflog", "orig-head", "fetch-head"] {
             let fixture = Fixture::new();

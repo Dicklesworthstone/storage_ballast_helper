@@ -2928,14 +2928,13 @@ enum DeepContainment {
 /// or configured path glob at any depth. The breadth-first walk is bounded
 /// by `max_dirs` opened directories.
 ///
-/// Within [`NESTED_GIT_ANY_DEPTH`] levels every `.git` entry counts. Below
-/// that only a real repository does: a `.git` directory or symlink, or a
-/// `.git` file that points at one (`gitdir:`, a linked worktree or a
-/// submodule). Two deep `.git` entries are not repositories with work in
-/// them: uv's empty `.git` bucket marker, and a cargo git checkout
-/// (`git/checkouts/<name>/<rev>/` with `.cargo-ok`), which rch and temporary
-/// `CARGO_HOME`s hold four levels down and which the force-remove carve-out
-/// exists for. An agent's clone deep inside a temp tree is what this finds.
+/// A Cargo checkout-store candidate may exempt its repositories only after
+/// renewing the clean-checkout proof against the independent sibling database.
+/// Removing an ancestor would consume that recovery database too, so neither
+/// the directory layout nor Cargo's completion marker grants an exemption.
+/// Otherwise every `.git` entry within [`NESTED_GIT_ANY_DEPTH`] levels counts.
+/// Below that, directories, symlinks and `gitdir:` files still veto removal;
+/// uv's empty `.git` bucket marker is distinguishable from a repository.
 fn deep_containment(path: &Path, max_dirs: usize, catalog: &[SacredPath]) -> DeepContainment {
     deep_containment_with(
         path,
@@ -3001,14 +3000,8 @@ where
                 let Ok(repository) = is_repository_link(&entry.path(), file_type) else {
                     return DeepContainment::Incomplete;
                 };
-                if repository && !is_cargo_git_checkout(&dir) {
+                if repository {
                     return DeepContainment::Repository;
-                }
-                // Cargo's repository exemption does not exempt its metadata
-                // from operator protection. Complete the same bounded walk
-                // when a relevant glob can match inside this directory.
-                if !globs.is_empty() && file_type.is_dir() {
-                    queue.push_back((entry.path(), child_depth));
                 }
                 continue;
             }
@@ -3043,15 +3036,6 @@ fn is_repository_link(path: &Path, file_type: fs::FileType) -> std::io::Result<b
         Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
         Err(error) => Err(error),
     }
-}
-
-/// `dir` is a cargo git checkout: `<CARGO_HOME>/git/checkouts/<name>/<rev>`,
-/// with the `.cargo-ok` cargo writes once the checkout is complete.
-fn is_cargo_git_checkout(dir: &Path) -> bool {
-    let checkouts = dir.parent().and_then(Path::parent);
-    checkouts.and_then(Path::file_name) == Some("checkouts".as_ref())
-        && checkouts.and_then(Path::parent).and_then(Path::file_name) == Some("git".as_ref())
-        && dir.join(".cargo-ok").exists()
 }
 
 /// Fixed search paths for the tracked-content query: the daemon's inherited
@@ -5679,6 +5663,66 @@ mod tests {
     }
 
     #[test]
+    fn cargo_completion_marker_cannot_authorize_ancestor_unlink_or_quarantine() {
+        for mode in [DeletionMode::Unlink, DeletionMode::Quarantine] {
+            for after_preflight in [false, true] {
+                let dir = scratch_dir();
+                let root = dir.path().join("scan-root");
+                let target = root.join("temporary-cargo-home");
+                let checkout = target.join("git/checkouts/dep-0123abcd/c48399f");
+                fs::create_dir_all(&checkout).unwrap();
+                let payload = checkout.join("notes.bin");
+                fs::write(&payload, b"irreplaceable local checkout work").unwrap();
+                fs::write(checkout.join(".cargo-ok"), b"").unwrap();
+                let install_repository = || {
+                    fs::create_dir_all(checkout.join(".git/objects")).unwrap();
+                    fs::write(checkout.join(".git/HEAD"), b"c48399f\n").unwrap();
+                };
+                if !after_preflight {
+                    install_repository();
+                }
+                let candidate = make_identity_candidate(&target, 32, 0.95);
+                let executor = DeletionExecutor::new(
+                    DeletionConfig {
+                        require_identity: true,
+                        mode,
+                        quarantine_roots: vec![root.clone()],
+                        ..offline_config()
+                    },
+                    None,
+                );
+                let plan = executor.plan(vec![candidate]);
+                assert_eq!(plan.candidates.len(), 1);
+                let called = std::cell::Cell::new(false);
+                let report = executor.execute_with_guard(
+                    &plan,
+                    None,
+                    Some(&|_| {
+                        if after_preflight && !called.replace(true) {
+                            install_repository();
+                        }
+                        Ok(())
+                    }),
+                );
+
+                assert_eq!(called.get(), after_preflight);
+                assert_eq!(report.items_deleted, 0, "{mode:?}: {report:?}");
+                assert_eq!(report.items_quarantined, 0, "{mode:?}: {report:?}");
+                assert_eq!(report.items_skipped, 1);
+                assert_eq!(report.skipped_by_reason.get("contains_git"), Some(&1));
+                assert_eq!(report.bytes_freed, 0);
+                assert_eq!(report.bytes_quarantined, 0);
+                assert_eq!(
+                    fs::read(&payload).unwrap(),
+                    b"irreplaceable local checkout work"
+                );
+                assert!(checkout.join(".git/HEAD").is_file());
+                assert!(!QuarantineStore::under(&root).root().exists());
+            }
+        }
+    }
+
+    #[test]
     fn skips_a_candidate_holding_a_protect_marker_below_depth_three() {
         let dir = scratch_dir();
         let candidate = dir.path().join("stale_target");
@@ -5706,8 +5750,8 @@ mod tests {
         assert!(kept.exists());
     }
 
-    /// The deep search must not turn regenerable caches into vetoes, nor
-    /// loosen the shallow rule.
+    /// Empty cache markers are distinct from repositories. A Cargo completion
+    /// marker alone cannot prove a nested checkout disposable.
     #[test]
     fn deep_containment_tells_repositories_from_cache_git_entries() {
         let dir = scratch_dir();
@@ -5717,7 +5761,8 @@ mod tests {
             root
         };
 
-        // A cargo git checkout in a temporary CARGO_HOME, `.git` at depth 5.
+        // A forged Cargo layout in a temporary CARGO_HOME, `.git` at depth 5.
+        // There is no clean-checkout or independent recovery proof here.
         let cargo_home = tree("tmp-cargo-home");
         let checkout = cargo_home.join("git/checkouts/dep-0123abcd/c48399f");
         fs::create_dir_all(checkout.join(".git/objects")).unwrap();
@@ -5725,7 +5770,7 @@ mod tests {
         fs::write(checkout.join(".cargo-ok"), "").unwrap();
         assert_eq!(
             deep_containment(&cargo_home, DEEP_CONTAINMENT_MAX_DIRS, &[]),
-            DeepContainment::Clear
+            DeepContainment::Repository
         );
         // The same layout before cargo marked the checkout complete is kept.
         fs::remove_file(checkout.join(".cargo-ok")).unwrap();
