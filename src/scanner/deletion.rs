@@ -960,8 +960,9 @@ pub type SkipCheck<'a> = &'a dyn Fn(&Path) -> Option<SkipReason>;
 
 type ActivityObserver = Arc<dyn Fn(&ActivityEvent) + Send + Sync>;
 
-/// Auditable boundaries of one irreversible removal attempt. Only `Completed`
-/// proves that the whole candidate was removed; a failed recursive unlink may
+/// Auditable boundaries of one irreversible removal attempt.
+///
+/// Only `Completed` proves that the whole candidate was removed; a failed unlink may
 /// already have removed children, and an unmatched `Attempt` is inconclusive.
 #[derive(Debug, Clone, Copy)]
 pub enum UnlinkReceiptOutcome<'a> {

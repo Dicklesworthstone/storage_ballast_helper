@@ -640,6 +640,86 @@ fn explain_emergency_receipt_accepts_legacy_quarantine_ids_without_configuration
 }
 
 #[test]
+fn log_receipt_directory_preserves_audit_phases_without_false_deletion_credit() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = scratch();
+    let directory = tmp.path().join("receipts");
+    fs::create_dir(&directory).unwrap();
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+    let config = tmp.path().join("broken.toml");
+    fs::write(&config, "[").unwrap();
+    let phases = [
+        ("emergency_deletion_attempt", "attempted", false),
+        ("emergency_quarantine_deletion_failed", "incomplete", false),
+        ("emergency_deletion_cancelled", "cancelled", false),
+        ("emergency_quarantine_deletion", "completed", true),
+    ];
+    let records: Vec<Value> = phases
+        .into_iter()
+        .enumerate()
+        .map(|(index, (event, outcome, completed))| {
+            let mut record = json!({
+                "event": event,
+                "decision_id": format!("audit-{index}"),
+                "attempt_id": format!("attempt-{index}"),
+                "timestamp": format!("2026-11-30T00:00:{index:02}Z"),
+                "path": "/tmp/removed-target",
+                "outcome": outcome,
+                "completed": completed,
+                "reclaimed_bytes": null,
+            });
+            if outcome != "attempted" {
+                record["ok"] = json!(completed);
+            }
+            record
+        })
+        .collect();
+    let path = directory.join("audit.jsonl");
+    // The chronological tail must not depend on append order.
+    let lines: String = records
+        .iter()
+        .rev()
+        .map(|record| format!("{record}\n"))
+        .collect();
+    fs::write(&path, lines).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    let query = |extra: &[&str]| -> Vec<Value> {
+        let output = Command::new(common::sbh_bin_path())
+            .args(["--json", "--config"])
+            .arg(&config)
+            .args(["log", "--emergency-receipt"])
+            .arg(&directory)
+            .args(extra)
+            .env("HOME", tmp.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    };
+    assert_eq!(query(&[]), records);
+    assert_eq!(query(&["--type", "deletion"]), vec![records[3].clone()]);
+    assert_eq!(
+        query(&["--type", "emergency_deletion_attempt"]),
+        vec![records[0].clone()]
+    );
+    assert_eq!(query(&["--tail", "2"]), records[2..].to_vec());
+    assert!(
+        !tmp.path()
+            .join(".local/share/sbh/activity.sqlite3")
+            .exists()
+    );
+}
+
+#[test]
 fn log_reads_a_private_receipt_directory_across_runs_without_configuration() {
     use std::os::unix::fs::{PermissionsExt, symlink};
 
@@ -796,7 +876,11 @@ fn explain_uses_the_latest_private_audit_record_across_runs() {
             .unwrap()
     };
     let result = query(&dir);
-    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
     assert_eq!(stdout_json(&result)["receipt"], attempted);
     let failed = json!({
         "event": "emergency_deletion_failed", "decision_id": id, "attempt_id": "next",
@@ -804,7 +888,11 @@ fn explain_uses_the_latest_private_audit_record_across_runs() {
     });
     write("b.jsonl", &failed, 0o600);
     let result = query(&dir);
-    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
     assert_eq!(stdout_json(&result)["receipt"], failed);
 
     let alias = tmp.path().join("alias");
@@ -1153,6 +1241,331 @@ enabled = false
     let path = dir.join("config.toml");
     fs::write(&path, config).unwrap();
     path
+}
+
+fn write_emergency_history(state: &Path, name: &str, rows: &[Value]) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = state.join("sbh/emergency");
+    fs::create_dir_all(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = dir.join(name);
+    let lines: String = rows.iter().map(|row| format!("{row}\n")).collect();
+    fs::write(&path, lines).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+fn history_command(config: &Path, state: &Path, home: &Path) -> Command {
+    let mut command = Command::new(common::sbh_bin_path());
+    command
+        .args(["--json", "--config"])
+        .arg(config)
+        .arg("explain")
+        .env("XDG_STATE_HOME", state)
+        .env("HOME", home);
+    command
+}
+
+fn history_response(output: &std::process::Output) -> Value {
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    // A history query emits one complete response, including when config is
+    // broken. A preceding error object would make this parse fail.
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+fn history_decision(
+    id: &str,
+    timestamp: &str,
+    path: &Path,
+) -> storage_ballast_helper::scanner::decision_record::DecisionRecord {
+    serde_json::from_value(json!({
+        "id": id, "decision_id": 1, "trace_id": "history-fixture",
+        "timestamp": timestamp, "policy_mode": "live", "path": path,
+        "age_secs": 100, "size_bytes": 4096,
+        "classification": {"pattern_name": "target", "category": "RustTarget", "combined_confidence": 1.0},
+        "factors": {"location": 1, "name": 1, "age": 1, "size": 1, "structure": 1, "pressure_multiplier": 1},
+        "factor_contributions": [], "total_score": 1, "posterior_abandoned": 1,
+        "expected_loss_keep": 1, "expected_loss_delete": 0, "calibration_score": 1,
+        "fallback_active": false, "vetoed": false, "action": "delete", "summary": "fixture",
+    })).unwrap()
+}
+
+#[test]
+fn explain_history_selects_receipts_without_config_sqlite_or_existing_artifacts() {
+    let tmp = scratch();
+    let state = tmp.path().join("state");
+    let project = tmp.path().join("project");
+    fs::create_dir(&project).unwrap();
+    let target = project.join("target");
+    let config = tmp.path().join("broken.toml");
+    fs::write(&config, "[").unwrap();
+    let now = chrono::Utc::now();
+    let newest = json!({
+        "event": "emergency_deletion_attempt", "decision_id": "interrupted",
+        "attempt_id": "unfinished", "timestamp": (now - chrono::Duration::minutes(5)).to_rfc3339(),
+        "path": target, "outcome": "attempted", "completed": false, "reclaimed_bytes": null,
+    });
+    let middle = json!({
+        "event": "emergency_quarantine_deletion_failed", "decision_id": "partial",
+        "attempt_id": "partial-attempt",
+        "timestamp": (now - chrono::Duration::minutes(30))
+            .with_timezone(&chrono::FixedOffset::west_opt(5 * 3600).unwrap()).to_rfc3339(),
+        "path": project.join("other"), "outcome": "incomplete", "completed": false,
+        "reclaimed_bytes": null, "error": "permission denied after unlink",
+    });
+    let oldest = json!({
+        "event": "emergency_deletion", "decision_id": "completed",
+        "timestamp": (now - chrono::Duration::hours(2)).to_rfc3339(), "path": target,
+    });
+    // The newest event is first in its file, and another generation contains
+    // an older local clock that is a newer instant than the final line.
+    write_emergency_history(&state, "one.jsonl", &[newest.clone(), oldest.clone()]);
+    write_emergency_history(&state, "two.jsonl", std::slice::from_ref(&middle));
+    let before = tree_fingerprint(tmp.path());
+
+    for args in [["--last", "2"], ["--since", "1h"]] {
+        let output = history_command(&config, &state, tmp.path())
+            .args(args)
+            .output()
+            .unwrap();
+        let response = history_response(&output);
+        assert_eq!(response["source"], "emergency_receipt");
+        assert_eq!(response["count"], 2);
+        assert_eq!(response["decisions"][0]["receipt"], newest);
+        assert_eq!(response["decisions"][1]["receipt"], middle);
+    }
+    let output = history_command(&config, &state, tmp.path())
+        .current_dir(&project)
+        .args(["--path", "target", "--limit", "1"])
+        .output()
+        .unwrap();
+    let response = history_response(&output);
+    assert_eq!(response["count"], 1);
+    assert_eq!(response["decisions"][0]["receipt"], newest);
+    assert_eq!(
+        response["decisions"][0]["receipt"]["reclaimed_bytes"],
+        Value::Null
+    );
+    assert!(!target.exists());
+    assert_eq!(tree_fingerprint(tmp.path()), before, "history is read-only");
+}
+
+#[test]
+fn explain_history_matches_authoritative_non_utf8_receipt_paths() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+    let tmp = scratch();
+    let state = tmp.path().join("state");
+    let config = tmp.path().join("broken.toml");
+    fs::write(&config, "[").unwrap();
+    let target = tmp.path().join(OsString::from_vec(b"target-\xff".to_vec()));
+    let display = target.to_string_lossy().to_string();
+    let timestamp = chrono::Utc::now().to_rfc3339();
+    let exact = json!({
+        "event": "emergency_deletion_attempt", "decision_id": "raw-path",
+        "attempt_id": "raw-attempt", "timestamp": timestamp,
+        "path": display, "path_bytes": target.as_os_str().as_bytes(),
+        "completed": false, "outcome": "attempted",
+    });
+    let mut malformed = exact.clone();
+    malformed["decision_id"] = json!("malformed-bytes");
+    malformed["path_bytes"] = json!([256]);
+    let utf8 = json!({
+        "event": "emergency_deletion", "decision_id": "display-only",
+        "timestamp": timestamp, "path": display,
+    });
+    write_emergency_history(
+        &state,
+        "paths.jsonl",
+        &[exact.clone(), malformed, utf8.clone()],
+    );
+    let raw = history_command(&config, &state, tmp.path())
+        .arg("--path")
+        .arg(&target)
+        .output()
+        .unwrap();
+    let raw = history_response(&raw);
+    assert_eq!(raw["count"], 1);
+    assert_eq!(raw["decisions"][0]["receipt"], exact);
+    let text = history_command(&config, &state, tmp.path())
+        .args(["--path", &display])
+        .output()
+        .unwrap();
+    let text = history_response(&text);
+    assert_eq!(text["count"], 1);
+    assert_eq!(text["decisions"][0]["receipt"], utf8);
+    assert!(!target.exists());
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn explain_history_merges_chronologically_and_preserves_ledger_evidence() {
+    use storage_ballast_helper::logger::dual::ActivityEvent;
+    use storage_ballast_helper::scanner::quarantine::RecoveryState;
+    use storage_ballast_helper::scanner::regret::{DecisionOutcome, Outcome};
+
+    for sqlite in [false, true] {
+        let tmp = scratch();
+        let state = tmp.path().join("state");
+        let config = explain_config(tmp.path(), "");
+        let data = tmp.path().join("data");
+        let target = tmp.path().join("target");
+        let newest = history_decision("aaaaaaaaaaaa", "2099-01-01T07:00:00Z", &target);
+        let middle = history_decision("cccccccccccc", "2099-01-01T05:00:00Z", &target);
+        let oldest = history_decision("eeeeeeeeeeee", "2000-01-01T00:00:00Z", &target);
+        if sqlite {
+            let db = SqliteLogger::open(&data.join("activity.sqlite3")).unwrap();
+            // A delayed old append must not evict the newest decision before
+            // it can be merged with the other source's newest audit records.
+            for record in [&newest, &middle, &oldest] {
+                db.log_decision(record).unwrap();
+            }
+            db.mark_decision_restored(&newest.id, RecoveryState::PurgeStarted)
+                .unwrap();
+            db.log_outcome(&DecisionOutcome {
+                decision_id: newest.id.clone(),
+                path: target.clone(),
+                category: "RustTarget".into(),
+                certainty: "definite".into(),
+                outcome: Outcome::Unknown,
+                observed_at: 1_800_000_000,
+                after_secs: 30,
+                detail: "fixture observation remained uncertain".into(),
+            })
+            .unwrap();
+            let plan = json!({
+                "level": "red", "target_bytes": 4096, "planned_bytes": 4096,
+                "risk_budget": 1, "risk_used": 0.1,
+                "chosen": [{"path": target, "decision_id": newest.id, "rank": 1,
+                    "bytes": 4096, "posterior": 0.99, "expected_loss": 0.1, "value": 40960}],
+                "skipped_for_budget": [], "top_n_risk": 0.1, "top_n_bytes": 4096, "target_met": true,
+            });
+            db.log_activity_event(&ActivityEvent::Info {
+                message: format!("planner fixture json={plan}"),
+            })
+            .unwrap();
+        } else {
+            let line = |record| json!({"event": "decision", "details": serde_json::to_string(record).unwrap()});
+            // Rotation filenames and append order are deliberately opposite
+            // to decision chronology, and malformed rows remain skippable.
+            fs::write(
+                data.join("activity.jsonl.5"),
+                format!("{}\n", line(&newest)),
+            )
+            .unwrap();
+            fs::write(
+                data.join("activity.jsonl"),
+                format!("{{broken}}\n{}\n{}\n", line(&middle), line(&oldest)),
+            )
+            .unwrap();
+        }
+        let attempt = json!({
+            "event": "emergency_deletion_attempt", "decision_id": "bbbbbbbbbbbb",
+            "attempt_id": "pending", "timestamp": "2099-01-01T01:00:00-05:00",
+            "path": target, "outcome": "attempted", "completed": false, "reclaimed_bytes": null,
+        });
+        let partial = json!({
+            "event": "emergency_quarantine_deletion_failed", "decision_id": "dddddddddddd",
+            "attempt_id": "partial", "timestamp": "2099-01-01T08:00:00+04:00",
+            "path": tmp.path().join("other"), "outcome": "incomplete", "completed": false,
+        });
+        write_emergency_history(&state, "run.jsonl", &[attempt.clone(), partial]);
+        let query = |args: &[&str]| {
+            let output = history_command(&config, &state, tmp.path())
+                .args(["--level", "3"])
+                .args(args)
+                .output()
+                .unwrap();
+            history_response(&output)
+        };
+        let last = query(&["--last", "2"]);
+        assert_eq!(last["source"], "mixed");
+        assert_eq!(
+            last["count"], 2,
+            "the limit applies after merging both sources"
+        );
+        assert_eq!(last["decisions"][0]["id"], newest.id);
+        assert_eq!(last["decisions"][1]["receipt"], attempt);
+        let decision = &last["decisions"][0];
+        assert_eq!(decision["source"], if sqlite { "sqlite" } else { "jsonl" });
+        assert_eq!(decision["trace_id"], "history-fixture");
+        assert_eq!(decision["calibration_score"], 1.0);
+        assert!(decision["factors"].is_object());
+        if sqlite {
+            assert_eq!(
+                decision["recovery"]["completeness"],
+                json!(RecoveryState::PurgeStarted)
+            );
+            assert_eq!(decision["outcomes"][0]["outcome"], "unknown");
+            assert_eq!(decision["plans"].as_array().unwrap().len(), 1);
+        }
+        let since = query(&["--since", "1h", "--limit", "10"]);
+        let ids: Vec<_> = since["decisions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                "aaaaaaaaaaaa",
+                "bbbbbbbbbbbb",
+                "cccccccccccc",
+                "dddddddddddd"
+            ]
+        );
+        let by_path = query(&["--path", target.to_str().unwrap(), "--limit", "3"]);
+        let ids: Vec<_> = by_path["decisions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["aaaaaaaaaaaa", "bbbbbbbbbbbb", "cccccccccccc"]);
+
+        if sqlite {
+            // The shared renderer must preserve the existing ID explanation
+            // and its scored/recovery evidence as well as mixed history.
+            let by_id = query(&["--id", &newest.id]);
+            assert_eq!(by_id["decisions"][0]["outcomes"], decision["outcomes"]);
+            assert_eq!(by_id["decisions"][0]["recovery"], decision["recovery"]);
+            let human = Command::new(common::sbh_bin_path())
+                .arg("--config")
+                .arg(&config)
+                .args(["explain", "--last", "2"])
+                .env("SBH_OUTPUT_FORMAT", "human")
+                .env("XDG_STATE_HOME", &state)
+                .env("HOME", tmp.path())
+                .output()
+                .unwrap();
+            assert!(human.status.success());
+            let text = String::from_utf8(human.stdout).unwrap();
+            assert!(text.contains("Recovery (latest for this decision ID)"));
+            assert!(text.contains("Outcome: unknown"));
+            assert!(text.contains("Plan:"));
+            assert!(text.contains("emergency_deletion_attempt"));
+        } else {
+            assert!(!data.join("activity.sqlite3").exists());
+            let mut appended = newest.clone();
+            appended.timestamp = "2001-01-01T00:00:00Z".into();
+            appended.summary = "latest appended revision".into();
+            let path = data.join("activity.jsonl");
+            let previous = fs::read_to_string(&path).unwrap();
+            let line =
+                json!({"event": "decision", "details": serde_json::to_string(&appended).unwrap()});
+            fs::write(path, format!("{previous}{line}\n")).unwrap();
+            let by_id = query(&["--id", &newest.id]);
+            assert_eq!(by_id["records_with_id"], 2);
+            assert_eq!(by_id["decisions"][0]["summary"], "latest appended revision");
+        }
+        assert!(!target.exists());
+    }
 }
 
 #[test]

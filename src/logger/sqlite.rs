@@ -926,6 +926,66 @@ impl SqliteLogger {
             .collect())
     }
 
+    /// Decision history ordered by the recorded instant, newest first.
+    ///
+    /// This is separate from append-order queries used by live consumers.
+    /// Delayed writes and RFC 3339 offsets must not displace newer evidence
+    /// before CLI history is merged with emergency receipts. Equal instants
+    /// use descending row ID, and `since` includes the boundary instant.
+    ///
+    /// Stream the matching rows and retain at most `limit` decoded records.
+    /// Parsing in Rust preserves submillisecond precision and avoids a SQLite
+    /// scratch sort on a full filesystem. Malformed evidence is skipped without
+    /// consuming a result slot; exact-path selection still uses its index.
+    pub fn decision_history(
+        &self,
+        path: Option<&str>,
+        since: Option<chrono::DateTime<chrono::Utc>>,
+        limit: u32,
+    ) -> Result<Vec<DecisionRecord>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+        let mut stmt = self.conn.prepare_cached(if path.is_some() {
+            "SELECT id, record FROM decision_log WHERE path = ?1 ORDER BY id ASC"
+        } else {
+            "SELECT id, record FROM decision_log ORDER BY id ASC"
+        })?;
+        let mut rows = if let Some(path) = path {
+            stmt.query([path])?
+        } else {
+            stmt.query([])?
+        };
+        let mut recent = std::collections::BTreeMap::new();
+        while let Some(row) = rows.next()? {
+            let (Ok(row_id), Ok(json)) = (row.get::<_, i64>(0), row.get::<_, String>(1)) else {
+                continue;
+            };
+            let Ok(record) = serde_json::from_str::<DecisionRecord>(&json) else {
+                continue;
+            };
+            let Ok(time) = record.timestamp.parse::<chrono::DateTime<chrono::Utc>>() else {
+                continue;
+            };
+            if since.is_some_and(|start| time < start) {
+                continue;
+            }
+            let key = (time, row_id);
+            if recent.len() == limit {
+                if recent
+                    .first_key_value()
+                    .is_some_and(|(oldest, _)| key <= *oldest)
+                {
+                    continue;
+                }
+                recent.pop_first();
+            }
+            recent.insert(key, record);
+        }
+        Ok(recent.into_values().rev().collect())
+    }
+
     /// Delete decision_log rows older than `retention_days`.
     pub fn prune_decision_log(&self, retention_days: u32) -> Result<usize> {
         let cutoff = chrono::Utc::now() - chrono::Duration::days(i64::from(retention_days));
@@ -1622,6 +1682,115 @@ mod tests {
                 .unwrap();
         }
         logger.conn.execute_batch("COMMIT").unwrap();
+    }
+
+    fn history_decision(sequence: u64, path: &str, timestamp: &str) -> DecisionRecord {
+        use crate::scanner::decision_record::{PolicyMode, sample_record_for_tests};
+
+        let mut record = sample_record_for_tests(PolicyMode::Live, None);
+        record.decision_id = sequence;
+        record.id = format!("{sequence:012x}");
+        record.path = PathBuf::from(path);
+        record.timestamp = timestamp.to_owned();
+        record
+    }
+
+    #[test]
+    fn decision_history_limits_after_chronological_order_and_skips_malformed_evidence() {
+        let (dir, logger) = temp_db();
+        let path = "/data/project/target";
+        for (sequence, record_path, timestamp) in [
+            (1, path, "2026-11-30T00:30:00Z"),
+            (2, path, "2026-11-29T19:20:00-05:00"),
+            (3, path, "2026-11-30T00:10:00Z"),
+            (4, path, "2026-11-29T19:10:00-05:00"),
+            // A late arrival describes an older decision.
+            (5, path, "2026-11-30T00:00:00Z"),
+            (6, "/data/other/target", "2026-11-30T00:40:00Z"),
+            (7, path, "not-a-timestamp"),
+            (8, path, "2999-01-01T00:00:00Z"),
+        ] {
+            logger
+                .log_decision(&history_decision(sequence, record_path, timestamp))
+                .unwrap();
+        }
+        logger
+            .conn
+            .execute(
+                "UPDATE decision_log SET record = '{' WHERE decision_id = ?1",
+                [format!("{:012x}", 8)],
+            )
+            .unwrap();
+        drop(logger);
+
+        let reader = SqliteLogger::open_read_only(&dir.path().join("test.db")).unwrap();
+        let ids = |records: Vec<DecisionRecord>| {
+            records
+                .into_iter()
+                .map(|record| record.decision_id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            ids(reader.decision_history(None, None, 3).unwrap()),
+            [6, 1, 2]
+        );
+        assert_eq!(
+            ids(reader.decision_history(Some(path), None, 3).unwrap()),
+            [1, 2, 4],
+        );
+        assert_eq!(
+            ids(reader.decision_history(None, None, 10).unwrap()),
+            [6, 1, 2, 4, 3, 5],
+            "equal instants retain descending persistence order",
+        );
+        assert!(
+            reader
+                .decision_history(Some("/missing"), None, 10)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn decision_history_since_is_inclusive_at_nanosecond_precision() {
+        let (_dir, logger) = temp_db();
+        let path = "/data/project/target";
+        for (sequence, timestamp) in [
+            (3, "2026-11-30T05:00:00.000000002+05:00"),
+            (2, "2026-11-29T19:00:00.000000001-05:00"),
+            (1, "2026-11-30T00:00:00Z"),
+        ] {
+            logger
+                .log_decision(&history_decision(sequence, path, timestamp))
+                .unwrap();
+        }
+        let cutoff = "2026-11-30T00:00:00.000000001Z".parse().unwrap();
+        let rows = logger.decision_history(None, Some(cutoff), 10).unwrap();
+        assert_eq!(
+            rows.iter()
+                .map(|record| record.decision_id)
+                .collect::<Vec<_>>(),
+            [3, 2]
+        );
+        assert_eq!(
+            logger
+                .decision_history(Some(path), Some(cutoff), 1)
+                .unwrap()[0]
+                .decision_id,
+            3,
+        );
+        assert!(
+            logger
+                .decision_history(None, Some(cutoff), 0)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            logger
+                .decision_history(None, Some(cutoff + chrono::Duration::nanoseconds(2)), 10)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

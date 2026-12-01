@@ -500,7 +500,7 @@ struct ServiceLogsArgs {
 #[derive(Debug, Clone, Args, Serialize, Default)]
 #[command(
     group = clap::ArgGroup::new("selector").required(true).multiple(false),
-    after_long_help = "Levels:\n  0  one-line verdict\n  1  weighted factor table\n  2  posterior, expected loss, calibration, guards (default)\n  3  full serialized trace\n\nSources: the daemon's SQLite decision_log (read-only), falling back to `decision` lines in the JSONL activity log.\nIds are stable per artifact version (path + inode + size) and appear in `scan --json`, `clean --json`, and artifact_delete events."
+    after_long_help = "Levels:\n  0  one-line verdict\n  1  weighted factor table\n  2  posterior, expected loss, calibration, guards (default)\n  3  full serialized trace\n\nSources: the daemon's SQLite decision_log (read-only), falling back to `decision` lines in the JSONL activity log.\nEmergency attempts and outcomes in your default receipt stores are also included in --last, --path, and --since, even when the configured ledger is unavailable. Limits apply to the combined history in timestamp order.\nIds are stable per artifact version (path + inode + size) and appear in `scan --json`, `clean --json`, and artifact_delete events."
 )]
 struct ExplainArgs {
     /// Look up an audit record in an emergency JSONL file or across a private receipt directory.
@@ -509,13 +509,13 @@ struct ExplainArgs {
     /// Decision id from scan/clean or an emergency action in a default receipt store.
     #[arg(long, value_name = "ID", group = "selector")]
     id: Option<String>,
-    /// Show the N most recent decisions.
+    /// Show the N most recent decisions and emergency audit records.
     #[arg(long, value_name = "N", group = "selector")]
     last: Option<usize>,
-    /// Decisions recorded for exactly this path, newest first.
+    /// Decisions and emergency audit records for exactly this path, newest first.
     #[arg(long, value_name = "PATH", group = "selector")]
     path: Option<PathBuf>,
-    /// Decisions newer than a window (e.g. 30m, 2h, 1d), newest first.
+    /// Decisions and emergency audit records newer than a window (e.g. 30m, 2h, 1d).
     #[arg(long, value_name = "WINDOW", group = "selector")]
     since: Option<String>,
     /// Score this path now, run the deletion preflight, and say what keeps
@@ -1194,7 +1194,7 @@ struct SetupArgs {
 
 #[derive(Debug, Clone, Args, Serialize, Default)]
 struct LogArgs {
-    /// Read an emergency receipt file or a private directory of completed runs without configuration.
+    /// Read an emergency receipt file or a private receipt directory without configuration.
     #[arg(long, value_name = "FILE_OR_DIR")]
     emergency_receipt: Option<PathBuf>,
     /// Number of recent log entries to display (default 50).
@@ -1316,7 +1316,14 @@ enum ExplainSelector {
     Id(String),
     Last(usize),
     Path(PathBuf),
-    Since(std::time::Duration),
+    Since(chrono::DateTime<chrono::Utc>),
+}
+
+fn explain_since(window: &str) -> Result<chrono::DateTime<chrono::Utc>, CliError> {
+    let duration = parse_window_duration(window)?;
+    Ok(chrono::Utc::now()
+        .checked_sub_signed(chrono::Duration::from_std(duration).unwrap_or(chrono::Duration::MAX))
+        .unwrap_or(chrono::DateTime::<chrono::Utc>::MIN_UTC))
 }
 
 /// Where `sbh explain` reads decisions from: the daemon's SQLite ledger
@@ -1378,21 +1385,24 @@ impl ExplainSource {
                         (vec![record], Some(count))
                     }),
                 ExplainSelector::Last(n) => (
-                    db.recent_decisions(u32::try_from(*n).unwrap_or(u32::MAX).max(1))
+                    db.decision_history(None, None, u32::try_from(*n).unwrap_or(u32::MAX).max(1))
                         .map_err(runtime)?,
                     None,
                 ),
                 ExplainSelector::Path(path) => (
-                    db.decisions_for_path(&path.to_string_lossy(), limit)
+                    match path.to_str() {
+                        Some(path) => db
+                            .decision_history(Some(path), None, limit)
+                            .map_err(runtime)?,
+                        None => Vec::new(),
+                    },
+                    None,
+                ),
+                ExplainSelector::Since(start) => (
+                    db.decision_history(None, Some(*start), limit)
                         .map_err(runtime)?,
                     None,
                 ),
-                ExplainSelector::Since(window) => {
-                    let since = (chrono::Utc::now()
-                        - chrono::Duration::from_std(*window).unwrap_or(chrono::Duration::MAX))
-                    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-                    (db.decisions_since(&since, limit).map_err(runtime)?, None)
-                }
             }),
             Self::Jsonl(readers) => select_jsonl_decisions(readers, selector, limit),
         }
@@ -1427,17 +1437,7 @@ fn select_jsonl_decisions(
         ExplainSelector::Last(n) => (*n).max(1),
         _ => usize::try_from(limit).unwrap_or(usize::MAX),
     };
-    let since = match selector {
-        ExplainSelector::Since(window) => Some(
-            chrono::Utc::now()
-                .checked_sub_signed(
-                    chrono::Duration::from_std(*window).unwrap_or(chrono::Duration::MAX),
-                )
-                .unwrap_or(chrono::DateTime::<chrono::Utc>::MIN_UTC),
-        ),
-        _ => None,
-    };
-    let mut recent = std::collections::VecDeque::new();
+    let mut recent = BTreeMap::new();
     let mut count = 0_usize;
     let mut readable = false;
     let mut last_error = None;
@@ -1455,24 +1455,36 @@ fn select_jsonl_decisions(
             else {
                 return;
             };
+            let timestamp = record
+                .timestamp
+                .parse::<chrono::DateTime<chrono::Utc>>()
+                .ok();
+            if timestamp.is_none() && !matches!(selector, ExplainSelector::Id(_)) {
+                return;
+            }
             let matches = match selector {
                 ExplainSelector::Id(id) => &record.id == id,
                 ExplainSelector::Path(path) => &record.path == path,
-                ExplainSelector::Since(_) => record
-                    .timestamp
-                    .parse::<chrono::DateTime<chrono::Utc>>()
-                    .ok()
-                    .zip(since)
-                    .is_some_and(|(time, start)| time >= start),
+                ExplainSelector::Since(start) => timestamp.is_some_and(|time| time >= *start),
                 ExplainSelector::Last(_) => true,
             };
             if matches {
                 count = count.saturating_add(1);
                 if keep > 0 {
-                    if recent.len() == keep {
-                        recent.pop_front();
+                    // Rotation order and row append order need not match the
+                    // time the decision was made. Select by instant before
+                    // applying either this source's bound or the merged bound.
+                    let chronological = if matches!(selector, ExplainSelector::Id(_)) {
+                        // ID lookup keeps its established latest-append rule,
+                        // including legacy records without a valid timestamp.
+                        None
+                    } else {
+                        timestamp
+                    };
+                    recent.insert((chronological, count), record);
+                    if recent.len() > keep {
+                        recent.pop_first();
                     }
-                    recent.push_back(record);
                 }
             }
         });
@@ -1496,7 +1508,7 @@ fn select_jsonl_decisions(
         )));
     }
     Ok((
-        recent.into_iter().rev().collect(),
+        recent.into_values().rev().collect(),
         matches!(selector, ExplainSelector::Id(_)).then_some(count),
     ))
 }
@@ -1595,11 +1607,278 @@ fn print_emergency_explanation(cli: &Cli, receipt: &Value) -> Result<(), CliErro
     }
 }
 
+enum ExplainHistoryEntry {
+    Decision(Box<storage_ballast_helper::scanner::decision_record::DecisionRecord>),
+    Emergency(chrono::DateTime<chrono::Utc>, Value),
+}
+
+impl ExplainHistoryEntry {
+    fn timestamp(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+        match self {
+            Self::Decision(record) => record.timestamp.parse().ok(),
+            Self::Emergency(timestamp, _) => Some(*timestamp),
+        }
+    }
+}
+
+fn receipt_matches_path(receipt: &Value, path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+
+    // A display path is lossy for non-UTF-8 names. Recorded bytes are
+    // authoritative when supplied; malformed bytes cannot fall back to a
+    // display string that may identify a different artifact.
+    if let Some(bytes) = receipt.get("path_bytes") {
+        return serde_json::from_value::<Vec<u8>>(bytes.clone())
+            .is_ok_and(|bytes| bytes == path.as_os_str().as_bytes());
+    }
+    receipt["path"]
+        .as_str()
+        .is_some_and(|recorded| Path::new(recorded) == path)
+}
+
+fn select_emergency_explanations(
+    selector: &ExplainSelector,
+    limit: usize,
+) -> Vec<ExplainHistoryEntry> {
+    use storage_ballast_helper::cli::emergency_receipt::visit_default_audit_receipts;
+
+    let mut recent = BTreeMap::new();
+    let mut sequence = 0_u64;
+    let result = visit_default_audit_receipts(|_, timestamp, receipt| {
+        let matches = match selector {
+            ExplainSelector::Last(_) => true,
+            ExplainSelector::Path(path) => receipt_matches_path(&receipt, path),
+            ExplainSelector::Since(start) => timestamp >= *start,
+            ExplainSelector::Id(id) => receipt["decision_id"].as_str() == Some(id.as_str()),
+        };
+        if !matches || limit == 0 {
+            return;
+        }
+        sequence = sequence.saturating_add(1);
+        recent.insert((timestamp, sequence), receipt);
+        if recent.len() > limit {
+            recent.pop_first();
+        }
+    });
+    if let Err(error) = result {
+        eprintln!("[SBH-EXPLAIN] emergency history may be incomplete: {error}");
+    }
+    recent
+        .into_iter()
+        .rev()
+        .map(|((timestamp, _), receipt)| ExplainHistoryEntry::Emergency(timestamp, receipt))
+        .collect()
+}
+
+/// Merge emergency audit evidence with the normal ledger before limiting the
+/// result. A broken config or unavailable ledger cannot hide emergency actions.
+/// If no receipts match, the existing ledger reader retains its diagnostics.
+#[allow(clippy::too_many_lines)]
+fn emit_emergency_explain_history(cli: &Cli, args: &ExplainArgs) -> Result<bool, CliError> {
+    use storage_ballast_helper::scanner::decision_record::ExplainLevel;
+
+    let (selector, limit) = if let Some(count) = args.last {
+        (ExplainSelector::Last(count), count.max(1))
+    } else if let Some(path) = &args.path {
+        (
+            ExplainSelector::Path(storage_ballast_helper::core::paths::resolve_absolute_path(
+                path,
+            )),
+            args.limit.max(1),
+        )
+    } else if let Some(window) = &args.since {
+        (
+            ExplainSelector::Since(explain_since(window)?),
+            args.limit.max(1),
+        )
+    } else {
+        return Ok(false);
+    };
+    let mut history = select_emergency_explanations(&selector, limit);
+    if history.is_empty() {
+        return Ok(false);
+    }
+    let mut source = match Config::load(cli.config.as_deref()) {
+        Ok(config) => available_explain_source(cli, &config),
+        Err(error) => {
+            eprintln!(
+                "[SBH-EXPLAIN] showing emergency receipts without the configured ledger: {error}"
+            );
+            None
+        }
+    };
+    if let Some(source) = &mut source {
+        match source.select(&selector, u32::try_from(limit).unwrap_or(u32::MAX)) {
+            Ok((records, _)) => {
+                history.extend(
+                    records
+                        .into_iter()
+                        .map(|record| ExplainHistoryEntry::Decision(Box::new(record))),
+                );
+            }
+            Err(error) => {
+                eprintln!(
+                    "[SBH-EXPLAIN] showing emergency receipts; decision history unavailable: {error}"
+                );
+            }
+        }
+    }
+    history.sort_by_key(|entry| std::cmp::Reverse(entry.timestamp()));
+    history.truncate(limit);
+
+    let has_decisions = history
+        .iter()
+        .any(|entry| matches!(entry, ExplainHistoryEntry::Decision(_)));
+    let has_receipts = history
+        .iter()
+        .any(|entry| matches!(entry, ExplainHistoryEntry::Emergency(..)));
+    let source_label = match (has_decisions, has_receipts) {
+        (true, true) => "mixed",
+        (true, false) => source.as_ref().map_or("unknown", ExplainSource::label),
+        _ => "emergency_receipt",
+    };
+    let level = ExplainLevel::from_int(args.level.min(3));
+    if cli.verbose {
+        for entry in &history {
+            match entry {
+                ExplainHistoryEntry::Decision(record) => {
+                    trace_explain_records(
+                        std::slice::from_ref(record.as_ref()),
+                        args.level.min(3),
+                        source.as_ref().map_or("unknown", ExplainSource::label),
+                    );
+                }
+                ExplainHistoryEntry::Emergency(_, receipt) => {
+                    eprintln!(
+                        "[SBH-EXPLAIN] decision_id={} source=emergency_receipt event={}",
+                        receipt["decision_id"].as_str().unwrap_or("?"),
+                        receipt["event"].as_str().unwrap_or("?")
+                    );
+                }
+            }
+        }
+    }
+    if output_mode(cli) == OutputMode::Json {
+        let decisions: Vec<Value> = history
+            .iter()
+            .map(|entry| match entry {
+                ExplainHistoryEntry::Decision(record) => {
+                    let mut value = decision_explanation_json(record, level, source.as_ref());
+                    value["source"] =
+                        json!(source.as_ref().map_or("unknown", ExplainSource::label));
+                    value
+                }
+                ExplainHistoryEntry::Emergency(_, receipt) => json!({
+                    "source": "emergency_receipt",
+                    "id": receipt["decision_id"],
+                    "path": receipt["path"],
+                    "timestamp": receipt["timestamp"],
+                    "receipt": receipt,
+                }),
+            })
+            .collect();
+        write_json_line(&json!({
+            "command": "explain", "source": source_label, "level": args.level.min(3),
+            "count": decisions.len(), "decisions": decisions,
+        }))?;
+    } else {
+        for (index, entry) in history.iter().enumerate() {
+            if index > 0 {
+                println!();
+            }
+            match entry {
+                ExplainHistoryEntry::Decision(record) => {
+                    if let Some(source) = &source {
+                        print_ledger_explanation(record, level, source, None, None)?;
+                    }
+                }
+                ExplainHistoryEntry::Emergency(_, receipt) => {
+                    print_emergency_explanation(cli, receipt)?;
+                }
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn decision_explanation_json(
+    record: &storage_ballast_helper::scanner::decision_record::DecisionRecord,
+    level: storage_ballast_helper::scanner::decision_record::ExplainLevel,
+    source: Option<&ExplainSource>,
+) -> Value {
+    let mut value = record.to_json_at_level(level);
+    if let Some(ExplainSource::Sqlite(db)) = source {
+        value["recovery"] = json!(recovery_explanation(db, &record.id));
+        value["outcomes"] = json!(db.outcomes_for_decision(&record.id).unwrap_or_default());
+        value["plans"] = json!(
+            db.planner_events_for_decision(&record.id)
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|line| planner_explanation(line, &record.id))
+                .collect::<Vec<_>>()
+        );
+    }
+    value
+}
+
+fn print_ledger_explanation(
+    record: &storage_ballast_helper::scanner::decision_record::DecisionRecord,
+    level: storage_ballast_helper::scanner::decision_record::ExplainLevel,
+    source: &ExplainSource,
+    shared_count: Option<usize>,
+    receipt: Option<&Value>,
+) -> Result<(), CliError> {
+    use storage_ballast_helper::scanner::decision_record::format_explain;
+
+    let shared = match shared_count {
+        Some(count) if count > 1 => format!(" ({count} records share this id; newest shown)"),
+        _ => String::new(),
+    };
+    println!(
+        "Decision {}  {}  mode={}  source={}{shared}",
+        record.id,
+        record.timestamp,
+        record.policy_mode,
+        source.label()
+    );
+    print!("{}", format_explain(record, level));
+    if let Some(receipt) = receipt {
+        println!(
+            "  Emergency audit record: {}",
+            serde_json::to_string(receipt)?
+        );
+    }
+    if let ExplainSource::Sqlite(db) = source {
+        if let Some(recovery) = recovery_explanation(db, &record.id) {
+            println!(
+                "  Recovery (latest for this decision ID): payload returned; {}",
+                recovery.description
+            );
+        }
+        for outcome in db.outcomes_for_decision(&record.id).unwrap_or_default() {
+            println!(
+                "  Outcome: {} at {} ({} after the decision): {}",
+                outcome.outcome,
+                outcome.observed_at,
+                format_duration(Duration::from_secs(outcome.after_secs)),
+                outcome.detail
+            );
+        }
+        for line in db
+            .planner_events_for_decision(&record.id)
+            .unwrap_or_default()
+        {
+            if let Some(text) = planner_explanation(&line, &record.id) {
+                println!("  Plan: {text}");
+            }
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_lines)]
 fn run_explain(cli: &Cli, args: &ExplainArgs) -> Result<(), CliError> {
-    use storage_ballast_helper::scanner::decision_record::{
-        ExplainLevel, format_explain, is_decision_id,
-    };
+    use storage_ballast_helper::scanner::decision_record::{ExplainLevel, is_decision_id};
 
     if let Some(path) = &args.emergency_receipt {
         // Older quarantine manifests preserve case and may use identifiers
@@ -1618,7 +1897,9 @@ fn run_explain(cli: &Cli, args: &ExplainArgs) -> Result<(), CliError> {
             let mut latest = None;
             reader.tail(usize::MAX, false, &mut |line| {
                 if let Ok(receipt) = serde_json::from_str::<Value>(line)
-                    && storage_ballast_helper::cli::emergency_receipt::is_emergency_receipt(&receipt)
+                    && storage_ballast_helper::cli::emergency_receipt::is_emergency_receipt(
+                        &receipt,
+                    )
                     && receipt["decision_id"].as_str() == Some(id)
                 {
                     latest = Some(receipt);
@@ -1634,6 +1915,9 @@ fn run_explain(cli: &Cli, args: &ExplainArgs) -> Result<(), CliError> {
             ))
         })?;
         return print_emergency_explanation(cli, &receipt);
+    }
+    if emit_emergency_explain_history(cli, args)? {
+        return Ok(());
     }
     let receipt = match args.id.as_deref() {
         Some(id) => audit_receipt_for_id(id, None)?,
@@ -1666,9 +1950,11 @@ fn run_explain(cli: &Cli, args: &ExplainArgs) -> Result<(), CliError> {
     } else if let Some(n) = args.last {
         ExplainSelector::Last(n)
     } else if let Some(path) = &args.path {
-        ExplainSelector::Path(path.canonicalize().unwrap_or_else(|_| path.clone()))
+        ExplainSelector::Path(storage_ballast_helper::core::paths::resolve_absolute_path(
+            path,
+        ))
     } else if let Some(window) = &args.since {
-        ExplainSelector::Since(parse_window_duration(window)?)
+        ExplainSelector::Since(explain_since(window)?)
     } else {
         return Err(CliError::User(
             "specify one of --id, --last, --path, or --since".to_string(),
@@ -1729,22 +2015,7 @@ fn run_explain(cli: &Cli, args: &ExplainArgs) -> Result<(), CliError> {
                 "count": records.len(),
                 "decisions": records
                     .iter()
-                    .map(|record| {
-                        let mut value = record.to_json_at_level(level);
-                        if let ExplainSource::Sqlite(db) = &source {
-                            value["recovery"] = json!(recovery_explanation(db, &record.id));
-                            value["outcomes"] =
-                                json!(db.outcomes_for_decision(&record.id).unwrap_or_default());
-                            value["plans"] = json!(
-                                db.planner_events_for_decision(&record.id)
-                                    .unwrap_or_default()
-                                    .iter()
-                                    .filter_map(|line| planner_explanation(line, &record.id))
-                                    .collect::<Vec<_>>()
-                            );
-                        }
-                        value
-                    })
+                    .map(|record| decision_explanation_json(record, level, Some(&source)))
                     .collect::<Vec<_>>(),
             });
             if let Some(count) = shared_count {
@@ -1760,51 +2031,7 @@ fn run_explain(cli: &Cli, args: &ExplainArgs) -> Result<(), CliError> {
                 if index > 0 {
                     println!();
                 }
-                let shared = match shared_count {
-                    Some(count) if count > 1 => {
-                        format!(" ({count} records share this id; newest shown)")
-                    }
-                    _ => String::new(),
-                };
-                println!(
-                    "Decision {}  {}  mode={}  source={}{shared}",
-                    record.id,
-                    record.timestamp,
-                    record.policy_mode,
-                    source.label()
-                );
-                print!("{}", format_explain(record, level));
-                if let Some(receipt) = &receipt {
-                    println!(
-                        "  Emergency audit record: {}",
-                        serde_json::to_string(receipt)?
-                    );
-                }
-                if let ExplainSource::Sqlite(db) = &source {
-                    if let Some(recovery) = recovery_explanation(db, &record.id) {
-                        println!(
-                            "  Recovery (latest for this decision ID): payload returned; {}",
-                            recovery.description
-                        );
-                    }
-                    for outcome in db.outcomes_for_decision(&record.id).unwrap_or_default() {
-                        println!(
-                            "  Outcome: {} at {} ({} after the decision): {}",
-                            outcome.outcome,
-                            outcome.observed_at,
-                            format_duration(Duration::from_secs(outcome.after_secs)),
-                            outcome.detail
-                        );
-                    }
-                    for line in db
-                        .planner_events_for_decision(&record.id)
-                        .unwrap_or_default()
-                    {
-                        if let Some(text) = planner_explanation(&line, &record.id) {
-                            println!("  Plan: {text}");
-                        }
-                    }
-                }
+                print_ledger_explanation(record, level, &source, shared_count, receipt.as_ref())?;
             }
         }
     }
@@ -13093,7 +13320,9 @@ fn run_log(cli: &Cli, args: &LogArgs) -> Result<(), CliError> {
 }
 
 fn emit_emergency_directory(cli: &Cli, args: &LogArgs, dir: &Path) -> Result<(), CliError> {
-    use storage_ballast_helper::cli::emergency_receipt::visit_receipt_directory;
+    use storage_ballast_helper::cli::emergency_receipt::{
+        is_emergency_completion, visit_audit_receipt_directory,
+    };
 
     if args.follow {
         return Err(CliError::User(
@@ -13103,13 +13332,15 @@ fn emit_emergency_directory(cli: &Cli, args: &LogArgs, dir: &Path) -> Result<(),
     }
     let filter = args.r#type.as_deref().map(str::to_ascii_lowercase);
     let mut recent = RecentDeletionEntries::new(args.tail);
-    let result = visit_receipt_directory(dir, |_, time, record| {
-        // The directory reader admits completed emergency deletions only.
+    let result = visit_audit_receipt_directory(dir, |_, time, record| {
         if filter.as_deref().is_none_or(|kind| {
-            kind == "deletion"
-                || record["event"]
+            if kind == "deletion" {
+                is_emergency_completion(&record)
+            } else {
+                record["event"]
                     .as_str()
                     .is_some_and(|event| event.to_ascii_lowercase().contains(kind))
+            }
         }) {
             recent.insert(Some(time), || record.to_string());
         }

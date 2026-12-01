@@ -1,6 +1,7 @@
-//! Append-only receipts for irreversible emergency actions. A checked attempt
-//! is synced before removal, then its outcome is appended. Recording failures
-//! remain advisory, so a full disk never prevents emergency recovery.
+//! Append-only receipts for irreversible emergency actions.
+//!
+//! A checked attempt is synced before removal, then its outcome is appended.
+//! Recording failures remain advisory, so a full disk never prevents recovery.
 
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
