@@ -12569,11 +12569,16 @@ impl MonitoringDaemon {
 
     fn replace_special_locations(&mut self, locations: SpecialLocationRegistry) {
         let retained: HashSet<_> = locations.all().iter().map(|loc| &loc.path).collect();
-        for old in std::mem::take(&mut self.special_locations).all() {
-            if !retained.contains(&old.path) {
-                self.last_special_scan.remove(&old.path);
-                self.reset_special_episode(&old.path);
-            }
+        // During reload the active scan set can be temporarily smaller than
+        // the last complete inventory. Retire observations only when fresh
+        // discovery settles which paths are actually gone.
+        let removed: Vec<_> = self
+            .last_special_scan
+            .extract_if(|path, _| !retained.contains(path))
+            .map(|(path, _)| path)
+            .collect();
+        for path in removed {
+            self.reset_special_episode(&path);
         }
         self.special_rates.retain(&locations);
         self.special_locations = locations;
@@ -13017,10 +13022,10 @@ impl MonitoringDaemon {
                         );
                         // Derived mount-table paths regain automatic special
                         // scope only from the replacement complete plan.
-                        self.replace_special_locations(SpecialLocationRegistry::from_mounts(
-                            Vec::new(),
-                            &[],
-                        ));
+                        // This provisional set withdraws scan authority. A
+                        // pending discovery is not evidence of unmount.
+                        self.special_locations =
+                            SpecialLocationRegistry::from_mounts(Vec::new(), &[]);
                     }
                     self.quarantine_sweeper.cancel();
                     self.compress_tier.update_config(&new_config);
@@ -33514,6 +33519,16 @@ mod tests {
             );
         }
 
+        // Reload temporarily withdraws derived scan roots until discovery
+        // completes. Rediscovering the same mount retains its accepted alert.
+        daemon.special_locations = SpecialLocationRegistry::default();
+        daemon.check_special_locations(None);
+        daemon.replace_special_locations(locations.clone());
+        daemon.check_special_locations(None);
+        assert!(daemon.notification_manager.drain(Duration::from_secs(2)));
+        assert_eq!(std::fs::read_to_string(&notifications).unwrap().lines().count(), 2);
+
+        daemon.special_locations = SpecialLocationRegistry::default();
         daemon.replace_special_locations(SpecialLocationRegistry::default());
         assert!(!daemon.last_special_notify.contains_key(&special));
         assert!(!daemon.last_special_scan.contains_key(&special));
