@@ -2147,6 +2147,8 @@ struct CliFilesystemPlan {
     free_pct: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     inode_goal: Option<CliInodeGoal>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    inode_issue: Option<String>,
     plan: BatchPlan,
 }
 
@@ -2175,6 +2177,7 @@ struct CliFilesystemCandidates {
     device_id: u64,
     stats: FsStats,
     inode_goal: Option<CliInodeGoal>,
+    inode_issue: Option<String>,
     mounts: BTreeSet<PathBuf>,
     candidates: Vec<CandidacyScore>,
 }
@@ -2339,6 +2342,7 @@ fn add_cli_filesystem(
             CliFilesystemCandidates {
                 device_id,
                 inode_goal: None,
+                inode_issue: None,
                 mounts: BTreeSet::from([stats.mount_point.clone()]),
                 stats,
                 candidates: Vec::new(),
@@ -2383,8 +2387,15 @@ fn plan_cli_cleanup_with(
         }
     }
     let mut groups: Vec<_> = groups.into_values().collect();
+    let mut unverified_mounts = BTreeSet::new();
     for group in &mut groups {
-        group.inode_goal = inode_goal(&group.stats, group.device_id)?;
+        match inode_goal(&group.stats, group.device_id) {
+            Ok(goal) => group.inode_goal = goal,
+            Err(error) => {
+                group.inode_issue = Some(error.to_string());
+                unverified_mounts.extend(group.mounts.iter().cloned());
+            }
+        }
     }
     // The command-wide item cap goes to pressured filesystems first, not to
     // whichever root happened to be first on the command line.
@@ -2403,7 +2414,7 @@ fn plan_cli_cleanup_with(
         let (level, _) = group.pressure(config);
         let (_, mut target) = cli_filesystem_target(config, &group.stats, target_free);
         let inode_relief = group.inode_goal.is_some_and(CliInodeGoal::unmet);
-        if inode_relief {
+        if inode_relief || group.inode_issue.is_some() {
             // Only the live inode counter can establish recovery.
             target = None;
         } else if group.inode_goal.is_some() && target.is_none() {
@@ -2413,6 +2424,20 @@ fn plan_cli_cleanup_with(
         // mount were both observed. Same-device aliases are handled together
         // by the ordinary planner's identity admission.
         group.candidates.retain(|candidate| {
+            if !unverified_mounts.is_empty() {
+                // Removing an enclosing directory might touch a mount whose
+                // capacity could not authorize any mutation. Check both names
+                // when the walker follows aliases.
+                let encloses_unverified = |path: &Path| {
+                    unverified_mounts.range(path.to_path_buf()..).next()
+                        .is_some_and(|mount| mount.starts_with(path))
+                };
+                if encloses_unverified(&candidate.path)
+                    || (config.scanner.follow_symlinks && candidate.path.canonicalize()
+                        .map_or(true, |resolved| encloses_unverified(&resolved))) {
+                    return false;
+                }
+            }
             !candidate
                 .path
                 .ancestors()
@@ -2430,13 +2455,12 @@ fn plan_cli_cleanup_with(
         );
         // Staging on the same filesystem keeps every payload inode and may
         // allocate more for quarantine metadata. Never escalate staging to unlink.
-        if group
-            .inode_goal
-            .is_some_and(|goal| goal.quarantine_retains_inodes)
+        if group.inode_issue.is_some()
+            || group.inode_goal.is_some_and(|goal| goal.quarantine_retains_inodes)
         {
             request.max_items = 0;
         }
-        if inode_relief {
+        if inode_relief || group.inode_issue.is_some() {
             request.objective = PlanObjective::ArtifactRemovals;
         }
         let (selected, plan) = plan_batch(group.candidates, &request);
@@ -2447,6 +2471,7 @@ fn plan_cli_cleanup_with(
             mounts: group.mounts,
             free_pct: group.stats.free_pct(),
             inode_goal: group.inode_goal,
+            inode_issue: group.inode_issue,
             plan,
         });
     }
@@ -2456,7 +2481,9 @@ fn plan_cli_cleanup_with(
     )
     .1;
     summary.risk_budget = Some(0.0);
-    let have_inode_goal = filesystems.iter().any(|fs| fs.inode_goal.is_some());
+    let have_inode_goal = filesystems
+        .iter()
+        .any(|fs| fs.inode_goal.is_some() || fs.inode_issue.is_some());
     summary.target_met = target_free.is_some() || have_inode_goal;
     if have_inode_goal {
         summary.target_bytes = Some(0);
@@ -17062,6 +17089,9 @@ fn run_clean(cli: &Cli, args: &CleanArgs) -> Result<(), CliError> {
                 "[SBH-CLEAN] quarantine retains filesystem inodes; use --no-quarantine to authorize permanent removal toward the recovery target"
             );
         }
+        if let Some(issue) = &filesystem.inode_issue {
+            eprintln!("[SBH-CLEAN] holding {:?} because its inode goal is unverified: {issue}", filesystem.mounts);
+        }
         record_cli_plan(cli, &config, &filesystem.plan);
     }
     let mut plan = executor.plan(chosen);
@@ -17130,8 +17160,18 @@ fn run_clean(cli: &Cli, args: &CleanArgs) -> Result<(), CliError> {
     // Their observations are for reporting only. The mutation guard always
     // uses just the roots the caller selected before the walk.
     let has_goal = args.target_free.is_some() || args.target_free_inodes.is_some();
-    let mount_goals = if has_goal && config.scanner.cross_devices {
-        clean_mount_goal_roots(&bindings, &batch_plan)
+    let unverified_mount = batch_plan
+        .filesystems
+        .iter()
+        .any(|fs| fs.inode_issue.is_some());
+    let mount_goals = if has_goal && (config.scanner.cross_devices || unverified_mount) {
+        clean_mount_goal_roots(
+            &bindings,
+            batch_plan
+                .filesystems
+                .iter()
+                .filter(|fs| config.scanner.cross_devices || fs.inode_issue.is_some()),
+        )
     } else {
         Vec::new()
     };
@@ -17677,9 +17717,12 @@ fn open_status_for_candidate(
 }
 
 /// Capture any mount spellings discovered below the command's original roots.
-fn clean_mount_goal_roots(roots: &[CleanupRoot], batch_plan: &CliCleanupPlan) -> Vec<CleanupRoot> {
+fn clean_mount_goal_roots<'a>(
+    roots: &[CleanupRoot],
+    filesystems: impl Iterator<Item = &'a CliFilesystemPlan>,
+) -> Vec<CleanupRoot> {
     let mut extra = Vec::new();
-    for filesystem in &batch_plan.filesystems {
+    for filesystem in filesystems {
         let paths: Vec<_> = filesystem
             .mounts
             .iter()
@@ -24404,6 +24447,62 @@ mod tests {
         assert_eq!(chosen.len(), 1);
         assert_eq!(chosen[0].path, Path::new("/roomy/large-target"));
         assert_eq!(remaining.summary.objective, PlanObjective::Bytes);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clean_holds_unobservable_inode_mount_and_its_parent_but_plans_independent_work() {
+        let config = Config::default();
+        let mounts = [
+            ("/outer", 1, 900),
+            ("/outer/target/nested", 2, 900),
+            ("/peer", 3, 900),
+        ];
+        let roots: Vec<_> = mounts
+            .iter()
+            .map(|(path, _, _)| PathBuf::from(*path))
+            .collect();
+        let candidates = vec![
+            cli_filesystem_candidate("/outer/target", 1, 5, 16_000),
+            cli_filesystem_candidate("/outer/target/nested/cache", 2, 6, 16_000),
+            cli_filesystem_candidate("/peer/build", 3, 7, 0),
+        ];
+        let (chosen, batch) = plan_cli_cleanup_with(
+            &config,
+            &roots,
+            candidates.clone(),
+            None,
+            1,
+            |_, device| {
+                if device == 2 {
+                    return Err(CliError::Runtime(
+                        "finite inode capacity unavailable".into(),
+                    ));
+                }
+                Ok(Some(CliInodeGoal {
+                    stats: InodeStats::new(1000, 5, 1).unwrap(),
+                    target_available: 100,
+                    quarantine_retains_inodes: false,
+                }))
+            },
+            |path| cli_filesystem_observation(path, &candidates, &mounts),
+        )
+        .unwrap();
+        assert_eq!(chosen.len(), 1);
+        assert_eq!(chosen[0].path, Path::new("/peer/build"));
+        assert!(!batch.summary.target_met);
+        let held = batch
+            .filesystems
+            .iter()
+            .find(|fs| fs.device_id == 2)
+            .unwrap();
+        assert!(held.plan.chosen.is_empty());
+        assert!(
+            held.inode_issue
+                .as_ref()
+                .unwrap()
+                .contains("finite inode capacity unavailable")
+        );
     }
 
     #[cfg(unix)]

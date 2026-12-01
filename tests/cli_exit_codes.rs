@@ -566,6 +566,11 @@ fn clean_reports_inode_recovery_and_fails_closed_without_inode_accounting() {
     }
     let unknown = run(serde_json::Value::Null, &[]);
     assert_eq!(unknown.status.code(), Some(2), "{unknown:?}");
+    let report: serde_json::Value = serde_json::from_slice(&unknown.stdout).unwrap();
+    assert_eq!(report["items_deleted"], 0);
+    assert_eq!(report["recovery_goals"][0]["targets_met"], false);
+    assert!(report["recovery_goals"][0]["issue"].is_string());
+    assert!(report["plans_by_mount"][0]["inode_issue"].is_string());
 }
 
 /// Healthy verified clean requests should have no scanning or ledger side effects.
