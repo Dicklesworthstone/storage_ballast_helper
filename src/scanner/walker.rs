@@ -939,6 +939,15 @@ pub(crate) fn replay_opaque_tree_probe(
             if !cross_devices && device_id(meta) != root_device {
                 return false;
             }
+            if meta.file_type().is_symlink() {
+                // A source marker vetoes by name. A link to a cache tag or
+                // other positive marker cannot establish regenerability.
+                signals.has_git |= entry
+                    .file_name()
+                    .as_encoded_bytes()
+                    .eq_ignore_ascii_case(b".git");
+                return false;
+            }
             note_opaque_signal(&mut signals, depth, entry, meta.is_dir());
             true
         },
@@ -983,7 +992,9 @@ fn sample_tree_activity(
                 complete = false;
                 continue;
             };
-            if meta.file_type().is_symlink() || !visit(depth, &entry, &meta) {
+            // A symlink named .git is still a source marker. Inspect the entry's
+            // name and own metadata without following it or sampling its target.
+            if !visit(depth, &entry, &meta) || meta.file_type().is_symlink() {
                 continue;
             }
             allocation.observe(&meta);

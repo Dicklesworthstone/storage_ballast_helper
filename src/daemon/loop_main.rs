@@ -14118,6 +14118,9 @@ enum ReplayDrop {
     /// The index's event generation advanced since the record was written;
     /// the walker re-discovers it instead of trusting the stale record.
     GenerationAdvanced,
+    /// The replay allowance could not establish a decision. Let the normal
+    /// walk evaluate this object without backing it off in the index.
+    NeedsWalk,
     /// Fresh evidence vetoed it (protection, `.git`, lease, open file,
     /// classification, scoring vetoes).
     Vetoed(String),
@@ -14142,6 +14145,7 @@ impl ReplayDrop {
             Self::Missing => "missing".to_string(),
             Self::IdentityChanged => "identity_changed".to_string(),
             Self::GenerationAdvanced => "generation_advanced".to_string(),
+            Self::NeedsWalk => "needs_walk".to_string(),
             Self::Vetoed(reason) => format!("vetoed:{reason}"),
             Self::NotDelete(action) => format!("not_delete:{action}"),
         }
@@ -14178,6 +14182,7 @@ fn replay_indexed_record(
     sacred_paths: &[crate::platform::types::SacredPath],
     open_files: &HashSet<PathBuf>,
     visibility_gap: Option<&str>,
+    collect_references: &mut dyn FnMut(FsIdentity) -> Option<ActiveReferenceSummary>,
     logger: &ActivityLoggerHandle,
 ) -> std::result::Result<CandidacyScore, ReplayDrop> {
     use crate::scanner::active_lease::path_is_actively_leased;
@@ -14187,8 +14192,8 @@ fn replay_indexed_record(
     };
     use crate::scanner::scoring::{CandidateInput, DecisionAction};
     use crate::scanner::walker::{
-        entry_metadata, identity_for_path, immediate_file_bytes, is_path_open_by_ancestor,
-        replay_opaque_tree_probe, structural_signals_for_path,
+        entry_metadata, identity_for_path, is_path_open_by_ancestor, replay_opaque_tree_probe,
+        structural_signals_for_path,
     };
 
     let path = &record.path;
@@ -14264,41 +14269,35 @@ fn replay_indexed_record(
     let cross_devices = scanner_config.cross_devices
         && request.filesystem_reclaim.is_none()
         && request.predictive_reclaim.is_none()
-        && !request.has_resource_reclaim();
-    // A checkpoint ranks nominations. External hard links or changes deep
-    // in a cache can invalidate its byte estimate without touching the root.
+        && !request.has_resource_reclaim()
+        && request.scan_now.is_none();
+    // A checkpoint ranks nominations. Neither the root timestamps nor a
+    // shallow listing capture writes and external hard links deep in a tree.
     let mut size_estimate = entry_metadata(&meta).content_size_bytes;
+    let mut reference_size = size_estimate;
     if meta.is_dir() {
-        let mut tree_modified = classified_tree_modified;
-        if renew_structure
-            || (tree_modified.is_none() && classification.category.is_regenerable_tree())
-        {
-            // Removing debug/deps can leave the root identity, timestamps
-            // and event generation intact. Renew structural permission in
-            // the same bounded pass that measures recent tree activity.
-            let probe = replay_opaque_tree_probe(path, &meta, cross_devices);
-            if probe.signals.has_git || probe.signals.has_cargo_toml {
-                return Err(ReplayDrop::Vetoed("source tree markers".to_string()));
-            }
-            if renew_structure {
-                // Only count blocks attributable to the observed entries. A
-                // bounded or unreadable probe can underestimate the remainder.
-                size_estimate = size_estimate.saturating_add(probe.allocated_bytes);
-                let root_venv = signals.has_pyvenv_cfg;
-                signals = probe.signals;
-                signals.has_pyvenv_cfg |= root_venv || record.structural_signals.has_pyvenv_cfg;
-            }
-            tree_modified = tree_modified.max(probe.newest_mtime);
+        let probe = replay_opaque_tree_probe(path, &meta, cross_devices);
+        if probe.signals.has_git || probe.signals.has_cargo_toml {
+            return Err(ReplayDrop::Vetoed("source tree markers".to_string()));
         }
-        if !renew_structure {
-            // Match the ordinary walk's immediate-file measurement and its
-            // directory-inode fallback when no file blocks can be credited.
-            let immediate = immediate_file_bytes(path);
-            if immediate > 0 {
-                size_estimate = immediate;
-            }
+        if !renew_structure && !probe.complete {
+            // A fresh nomination gives an ordinary directory a larger
+            // measurement allowance. Replay must not spend it a second time
+            // or treat a partial observation as an idle tree.
+            return Err(ReplayDrop::NeedsWalk);
         }
-        if let Some(modified) = tree_modified {
+        size_estimate = size_estimate.saturating_add(probe.allocated_bytes);
+        reference_size = if renew_structure && probe.complete {
+            size_estimate
+        } else {
+            u64::MAX
+        };
+        if renew_structure {
+            let root_venv = signals.has_pyvenv_cfg;
+            signals = probe.signals;
+            signals.has_pyvenv_cfg |= root_venv || record.structural_signals.has_pyvenv_cfg;
+        }
+        if let Some(modified) = classified_tree_modified.max(probe.newest_mtime) {
             newest = newest.max(modified);
         }
     }
@@ -14323,6 +14322,18 @@ fn replay_indexed_record(
     };
     mark_visibility_gap(&mut input, visibility_gap);
     let mut score = engine.score_candidate(&input, request.urgency);
+    let reference_scan = ActiveReferenceScanConfig::new(
+        Duration::from_secs(scanner_config.active_reference_cache_ttl_secs),
+        scanner_config.active_reference_min_size_bytes,
+    );
+    if !score.vetoed
+        && score.decision.action == DecisionAction::Delete
+        && reference_scan.should_probe_candidate(reference_size, input.classification.category)
+    {
+        input.active_references = collect_references(identity).ok_or(ReplayDrop::NeedsWalk)?;
+        input.is_open |= !input.active_references.is_empty();
+        score = engine.score_candidate(&input, request.urgency);
+    }
     if !score.vetoed && score.decision.action == DecisionAction::Delete {
         let overlaps = protection::find_sacred_overlaps(path, sacred_paths)
             .map_err(|e| ReplayDrop::Vetoed(format!("sacred overlap check failed: {e}")))?;
@@ -15525,6 +15536,14 @@ fn scanner_thread_main(
             .collect();
         let mut observed_candidates = HashMap::new();
 
+        let active_reference_scan = ActiveReferenceScanConfig::new(
+            Duration::from_secs(current_scanner_config.active_reference_cache_ttl_secs),
+            current_scanner_config.active_reference_min_size_bytes,
+        );
+        let active_reference_probe_budget = active_reference_scan_budget(platform.name());
+        let mut open_files_joined: Option<std::collections::HashSet<std::path::PathBuf>> = None;
+        let mut active_reference_joined: Option<ActiveReferenceIndex> = None;
+
         if scanner_index_enabled
             && request.pressure_level >= PressureLevel::Orange
             && request.max_delete_batch > 0
@@ -15545,11 +15564,32 @@ fn scanner_thread_main(
             let mut revetoed = 0usize;
             let mut replayed = 0usize;
             if !records.is_empty() {
-                let replay_open_files = collect_open_path_ancestors_cached(
-                    &active_scan_paths,
-                    Duration::from_secs(current_scanner_config.active_reference_cache_ttl_secs),
-                )
-                .0;
+                let replay_open_files = open_files_joined.get_or_insert_with(|| {
+                    collect_open_path_ancestors_cached(
+                        &active_scan_paths,
+                        active_reference_scan.cache_ttl,
+                    )
+                    .0
+                });
+                let mut replay_references = |identity| {
+                    if active_reference_joined.is_none()
+                        && !has_active_reference_scan_budget(
+                            scan_deadline,
+                            active_reference_probe_budget,
+                        )
+                    {
+                        return None;
+                    }
+                    let index = active_reference_joined.get_or_insert_with(|| {
+                        collect_active_references_for_scan(
+                            platform.as_ref(),
+                            &active_scan_paths,
+                            active_reference_scan,
+                            logger,
+                        )
+                    });
+                    Some(index.summary_for_identity(identity))
+                };
                 let mut replay_protection =
                     match ProtectionRegistry::new(Some(&current_scanner_config.protected_paths)) {
                         Ok(p) => p,
@@ -15595,8 +15635,9 @@ fn scanner_thread_main(
                         &request,
                         &mut replay_protection,
                         &replay_sacred,
-                        &replay_open_files,
+                        replay_open_files,
                         visibility_gap,
+                        &mut replay_references,
                         logger,
                     ) {
                         Ok(score) => {
@@ -15637,7 +15678,10 @@ fn scanner_thread_main(
                             );
                             if matches!(drop, ReplayDrop::Missing | ReplayDrop::IdentityChanged) {
                                 index.forget_observation(&record.path, record.identity);
-                            } else if drop != ReplayDrop::GenerationAdvanced {
+                            } else if !matches!(
+                                drop,
+                                ReplayDrop::GenerationAdvanced | ReplayDrop::NeedsWalk
+                            ) {
                                 let vetoed = matches!(drop, ReplayDrop::Vetoed(_));
                                 scan_safety.observe(
                                     &record.path,
@@ -15680,13 +15724,6 @@ fn scanner_thread_main(
             deferred_candidates.append(&mut indexed_candidates);
         }
 
-        let active_reference_scan = ActiveReferenceScanConfig::new(
-            Duration::from_secs(current_scanner_config.active_reference_cache_ttl_secs),
-            current_scanner_config.active_reference_min_size_bytes,
-        );
-        let active_reference_probe_budget = active_reference_scan_budget(platform.name());
-        let mut open_files_joined: Option<std::collections::HashSet<std::path::PathBuf>> = None;
-        let mut active_reference_joined: Option<ActiveReferenceIndex> = None;
         let mut sacred_paths = platform.sacred_paths();
         sacred_paths.extend(protection::sacred_paths_from_protected_patterns(
             &current_scanner_config.protected_paths,
@@ -35564,6 +35601,7 @@ mod tests {
                 &sacred,
                 &open_files,
                 None,
+                &mut |_| Some(ActiveReferenceSummary::default()),
                 &logger,
             )
         };
@@ -35600,6 +35638,7 @@ mod tests {
                 &sacred,
                 &open_files,
                 None,
+                &mut |_| Some(ActiveReferenceSummary::default()),
                 &logger,
             )
             .map(|s| {
@@ -35680,6 +35719,7 @@ mod tests {
                 &sacred,
                 &open_files,
                 None,
+                &mut |_| Some(ActiveReferenceSummary::default()),
                 &logger,
             );
             assert_eq!(
@@ -35711,6 +35751,7 @@ mod tests {
                 &sacred,
                 &open_files,
                 None,
+                &mut |_| Some(ActiveReferenceSummary::default()),
                 &logger,
             )
         };
@@ -35745,6 +35786,7 @@ mod tests {
             &sacred,
             &open_files,
             Some(gap),
+            &mut |_| Some(ActiveReferenceSummary::default()),
             &logger,
         );
         assert_eq!(blind.unwrap_err(), ReplayDrop::Vetoed(gap.to_string()));
@@ -35939,6 +35981,7 @@ mod tests {
                 &[],
                 &HashSet::new(),
                 None,
+                &mut |_| Some(ActiveReferenceSummary::default()),
                 &logger,
             )
         };
@@ -35979,6 +36022,126 @@ mod tests {
             replay(&record, &mut protection).unwrap_err(),
             ReplayDrop::GenerationAdvanced,
             "fresh classification cannot override an obsolete checkpoint generation"
+        );
+        logger.shutdown();
+        logger_join.join().unwrap();
+    }
+
+    #[test]
+    fn index_replay_renews_ordinary_directory_blocks_activity_and_process_use() {
+        use crate::scanner::index::{CandidateSafetyState, IndexedPruneDecision};
+        use crate::scanner::walker::{entry_metadata, identity_for_path};
+
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let cache = temp.path().join(".ruff_cache");
+        let deep = cache.join("objects/a/b/c/d");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(
+            cache.join("CACHEDIR.TAG"),
+            b"Signature: 8a477f597d28d172789f06886806bc55\n",
+        )
+        .unwrap();
+        let payload = deep.join("result");
+        std::fs::write(&payload, vec![7_u8; 256 * 1024]).unwrap();
+        let allocated = entry_metadata(&payload.symlink_metadata().unwrap()).size_bytes;
+        assert!(allocated > 0);
+        assert!(crate::scanner::patterns::classify_opaque_tree_at(&cache).is_none());
+
+        let (logger, logger_join) = spawn_logger(DualLoggerConfig {
+            sqlite_path: None,
+            jsonl_config: crate::logger::jsonl::JsonlConfig {
+                path: temp.path().join("activity.jsonl"),
+                fallback_path: None,
+                max_size_bytes: 1_048_576,
+                max_rotated_files: 0,
+                fsync_interval_secs: 0,
+            },
+            channel_capacity: 64,
+            run_id: None,
+        })
+        .unwrap();
+        let mut config = Config::default();
+        config.scanner.min_file_age_minutes = 0;
+        config.scanner.active_reference_min_size_bytes = u64::MAX;
+        let request = ScanRequest {
+            urgency: 1.0,
+            pressure_level: PressureLevel::Critical,
+            ..event_test_request_for_config(vec![temp.path().to_path_buf()], &config.scanner)
+        };
+        let identity = identity_for_path(&cache, false).unwrap();
+        let record = CandidateIndexRecord {
+            path: cache.clone(),
+            identity: identity.into(),
+            parent_identity: None,
+            parent_mtime_nanos: None,
+            candidate_mtime_nanos: 0,
+            candidate_ctime_nanos: None,
+            size_estimate_bytes: u64::MAX,
+            prune_decision: IndexedPruneDecision::None,
+            score: Some(0.99),
+            safety_state: CandidateSafetyState::Safe,
+            fail_count: 0,
+            cooldown_until_nanos: None,
+            event_generation: 3,
+            structural_signals: StructuralSignals::default(),
+        };
+        let engine = ScoringEngine::from_config(&config.scoring, 0);
+        let registry = ArtifactPatternRegistry::default();
+        let mut protection = ProtectionRegistry::new(None).unwrap();
+        let mut replay = |references: Option<ActiveReferenceSummary>| {
+            replay_indexed_record(
+                &record,
+                3,
+                &registry,
+                &engine,
+                &config.scanner,
+                &request,
+                &mut protection,
+                &[],
+                &HashSet::new(),
+                None,
+                &mut |observed| {
+                    assert_eq!(observed, identity);
+                    references.clone()
+                },
+                &logger,
+            )
+        };
+
+        let before = replay(Some(ActiveReferenceSummary::default())).unwrap();
+        assert!(before.size_bytes >= allocated && before.age > Duration::ZERO);
+        std::fs::hard_link(&payload, temp.path().join("external-link")).unwrap();
+        let future =
+            filetime::FileTime::from_system_time(SystemTime::now() + Duration::from_mins(1));
+        filetime::set_file_mtime(&payload, future).unwrap();
+        let after = replay(Some(ActiveReferenceSummary::default())).unwrap();
+        assert_eq!(
+            after.size_bytes.checked_add(allocated),
+            Some(before.size_bytes)
+        );
+        assert_eq!(after.age, Duration::ZERO);
+
+        let mut busy = ActiveReferenceSummary::default();
+        busy.add_working_directory(42, Some("ruff".to_string()));
+        assert!(
+            matches!(replay(Some(busy)), Err(ReplayDrop::Vetoed(reason)) if reason.contains("42"))
+        );
+        assert_eq!(replay(None).unwrap_err(), ReplayDrop::NeedsWalk);
+
+        std::os::unix::fs::symlink(temp.path().join("missing-repo"), deep.join(".git")).unwrap();
+        assert_eq!(
+            replay(None).unwrap_err(),
+            ReplayDrop::Vetoed("source tree markers".to_string())
+        );
+
+        std::fs::rename(deep.join(".git"), temp.path().join("old-git-marker")).unwrap();
+        for i in 0..=crate::scanner::walker::TREE_IDLE_PROBE_MAX_ENTRIES {
+            std::fs::hard_link(&payload, deep.join(i.to_string())).unwrap();
+        }
+        assert_eq!(
+            replay(Some(ActiveReferenceSummary::default())).unwrap_err(),
+            ReplayDrop::NeedsWalk,
+            "a bounded replay cannot certify a partially measured ordinary tree"
         );
         logger.shutdown();
         logger_join.join().unwrap();
