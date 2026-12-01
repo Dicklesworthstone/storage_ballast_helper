@@ -16,8 +16,9 @@ use serde::{Serialize, de::DeserializeOwned};
 
 use super::budget::PurgeBudget;
 use super::{
-    QuarantineAnchor, QuarantineCompletion, QuarantineRecord, QuarantineStore, QuarantineUnavailable,
-    RecoveryState, RestoreOutcome, TransferAuthorization, now_secs,
+    QuarantineAnchor, QuarantineCompletion, QuarantineReceiptObserver, QuarantineReceiptOutcome,
+    QuarantineRecord, QuarantineStore, QuarantineUnavailable, RecoveryState, RestoreOutcome,
+    TransferAuthorization, now_secs,
 };
 use crate::core::errors::{Result, SbhError};
 
@@ -589,22 +590,35 @@ pub(super) fn purge(store: &QuarantineStore, id: &str) -> Result<u64> {
 /// selection returns `WouldBlock`, which the batch layer defers without recording
 /// a stuck entry. The selected TTL, identity and decision must still match under
 /// the lock before pressure authority is renewed.
-pub(super) fn purge_with_budget_and_gate(
+pub(super) fn purge_with_budget_gate_and_receipts(
     store: &QuarantineStore,
     selected: &QuarantineRecord,
     budget: &mut PurgeBudget,
     gate: &mut impl FnMut(&QuarantineRecord) -> bool,
+    mut receipt: Option<&mut QuarantineReceiptObserver<'_>>,
 ) -> Result<Option<PurgeOutcome>> {
     if budget.exhausted() {
         return Ok(None);
     }
-    purge_with(
+    let mut attempted = None;
+    let mut payload_started = false;
+    let result = purge_with(
         store,
         &selected.decision_id,
         Some(selected),
         |lock, root, record| {
             if !gate(record) {
                 return Ok(None);
+            }
+            if let Some(observer) = receipt.as_deref_mut() {
+                let attempt_id = format!("{:032x}", rand::random::<u128>());
+                observer(record, &attempt_id, QuarantineReceiptOutcome::Attempt);
+                attempted = Some((record.clone(), attempt_id));
+                // A best-effort receipt can still block in the filesystem.
+                // It grants no mutation authority across that wait.
+                if !gate(record) {
+                    return Ok(None);
+                }
             }
             revoke_intact_witness(root, record)?;
             // Revocation includes durable I/O. Capacity and resource authority
@@ -626,9 +640,31 @@ pub(super) fn purge_with_budget_and_gate(
                 remaining_unlinks -= 1;
                 true
             };
+            payload_started = true;
             confined_purge::remove_payload_with_budget_and_gate(lock, record, budget, &mut renew)
         },
-    )
+    );
+    // The lock is gone before the outcome observer runs. In particular, an
+    // interrupted or failed recursive purge must not disappear merely because
+    // no whole root reached the successful-completion list.
+    if let Some((record, attempt_id)) = attempted
+        && let Some(observer) = receipt
+    {
+        let outcome = match &result {
+            Ok(Some(purged)) => purged.completed.as_ref().map_or(
+                // A missing root may follow children already removed before
+                // a concurrent unlink. Metadata repair alone cannot prove
+                // this attempt left every payload byte untouched.
+                QuarantineReceiptOutcome::Incomplete(None),
+                QuarantineReceiptOutcome::Completed,
+            ),
+            Ok(None) if !payload_started => QuarantineReceiptOutcome::Cancelled,
+            Ok(None) => QuarantineReceiptOutcome::Incomplete(None),
+            Err(error) => QuarantineReceiptOutcome::Incomplete(Some(error)),
+        };
+        observer(&record, &attempt_id, outcome);
+    }
+    result
 }
 
 fn purge_with(
@@ -1110,12 +1146,15 @@ mod tests {
         record.recovery_state = RecoveryState::PurgeStarted;
         assert_eq!(store.record("post-unlink").unwrap(), Some(record.clone()));
 
-        let resumed =
-            purge_with_budget_and_gate(&store, &record, &mut PurgeBudget::bounded(32), &mut |_| {
-                true
-            })
-            .unwrap()
-            .unwrap();
+        let resumed = purge_with_budget_gate_and_receipts(
+            &store,
+            &record,
+            &mut PurgeBudget::bounded(32),
+            &mut |_| true,
+            None,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(resumed.bytes, 0);
         assert!(resumed.completed.is_none());
         assert!(store.record("post-unlink").unwrap().is_none());
@@ -1716,11 +1755,12 @@ mod tests {
         // Changing only the publication state is not changing the selected
         // payload or policy. Admit it through the same locked snapshot check.
         assert_eq!(
-            purge_with_budget_and_gate(
+            purge_with_budget_gate_and_receipts(
                 &store,
                 &from_pending,
                 &mut PurgeBudget::bounded(32),
                 &mut |_| true,
+                None,
             )
             .unwrap()
             .map(|outcome| outcome.bytes),

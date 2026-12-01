@@ -1,5 +1,6 @@
-//! Append-only receipts for irreversible emergency actions. A run opens a
-//! private file only after its first removal; a recording error is advisory.
+//! Append-only receipts for irreversible emergency actions. A checked attempt
+//! is synced before removal, then its outcome is appended. Recording failures
+//! remain advisory, so a full disk never prevents emergency recovery.
 
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
@@ -18,10 +19,11 @@ use rustix::fs::{Dir, FileType, Mode, OFlags, openat};
 use serde_json::{Value, json};
 
 use crate::scanner::decision_record::stable_decision_id;
+use crate::scanner::deletion::UnlinkReceiptOutcome;
 use crate::scanner::protection::MARKER_FILENAME;
-use crate::scanner::quarantine::{QuarantineCompletion, open_beneath};
-use crate::scanner::walker::{FsEntryKind, FsIdentity};
+use crate::scanner::quarantine::{QuarantineReceiptOutcome, QuarantineRecord, open_beneath};
 use crate::scanner::scoring::CandidacyScore;
+use crate::scanner::walker::{FsEntryKind, FsIdentity};
 
 const MAX_RECEIPT_LINE: u64 = 1024 * 1024;
 const MAX_ARGV_BYTES: usize = 32 * 1024;
@@ -48,7 +50,15 @@ fn directories() -> Vec<PathBuf> {
 /// receipt stores. Neither config nor the daemon ledger is needed. Stores
 /// and records are visited in filesystem order, without allocating a list.
 pub fn visit_default_receipts(visit: impl FnMut(&Path, DateTime<Utc>, Value)) -> io::Result<()> {
-    visit_receipts_in(&directories(), visit)
+    visit_receipts_in(&directories(), is_emergency_completion, visit)
+}
+
+/// Stream attempts and outcomes as well as completions. An attempt without an
+/// outcome proves only that removal was about to begin, never that it completed.
+pub fn visit_default_audit_receipts(
+    visit: impl FnMut(&Path, DateTime<Utc>, Value),
+) -> io::Result<()> {
+    visit_receipts_in(&directories(), is_emergency_receipt, visit)
 }
 
 fn open_store(path: &Path) -> io::Result<File> {
@@ -73,12 +83,13 @@ pub fn visit_receipt_directory(
             "expected an owner-private receipt directory",
         ));
     }
-    visit_open_store(&parent, directory, visit)
+    visit_open_store(&parent, directory, is_emergency_completion, visit)
 }
 
 fn visit_open_store(
     parent: &File,
     directory: &Path,
+    accept: fn(&Value) -> bool,
     mut visit: impl FnMut(&Path, DateTime<Utc>, Value),
 ) -> io::Result<()> {
     let mut first_error = None;
@@ -91,7 +102,7 @@ fn visit_open_store(
             continue;
         }
         let path = directory.join(name);
-        if let Err(error) = visit_private_file(parent, name, |time, record| {
+        if let Err(error) = visit_private_file(parent, name, accept, |time, record| {
             visit(&path, time, record);
         }) {
             first_error.get_or_insert(error);
@@ -102,6 +113,7 @@ fn visit_open_store(
 
 fn visit_receipts_in(
     directories: &[PathBuf],
+    accept: fn(&Value) -> bool,
     mut visit: impl FnMut(&Path, DateTime<Utc>, Value),
 ) -> io::Result<()> {
     let mut seen = HashSet::new();
@@ -124,7 +136,7 @@ fn visit_receipts_in(
             if !is_owner_private(&meta) || !seen.insert((meta.dev(), meta.ino())) {
                 return Ok(());
             }
-            visit_open_store(&parent, dir, &mut visit)
+            visit_open_store(&parent, dir, accept, &mut visit)
         });
         if let Err(error) = result {
             first_error.get_or_insert(error);
@@ -140,6 +152,7 @@ fn is_owner_private(meta: &fs::Metadata) -> bool {
 fn visit_private_file(
     parent: &File,
     name: &OsStr,
+    accept: fn(&Value) -> bool,
     visit: impl FnMut(DateTime<Utc>, Value),
 ) -> io::Result<()> {
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
@@ -153,7 +166,7 @@ fn visit_private_file(
     if !meta.is_file() || !is_owner_private(&meta) || meta.nlink() != 1 {
         return Ok(());
     }
-    read_receipts(file.take(meta.len()), visit)
+    read_receipts(file.take(meta.len()), accept, visit)
 }
 
 /// Recognize a completed emergency action in both default and imported receipts.
@@ -161,17 +174,66 @@ pub fn is_emergency_completion(record: &Value) -> bool {
     record["event"].as_str().is_some_and(|event| {
         event.eq_ignore_ascii_case("emergency_deletion")
             || event.eq_ignore_ascii_case("emergency_quarantine_deletion")
-    }) && record["decision_id"].as_str().is_some_and(|id| !id.is_empty())
+    }) && record["decision_id"]
+        .as_str()
+        .is_some_and(|id| !id.is_empty())
         && record.get("ok").is_none_or(|ok| ok.as_bool() == Some(true))
         && record
             .get("quarantined")
             .is_none_or(|held| held.as_bool() == Some(false))
+        && record
+            .get("completed")
+            .is_none_or(|completed| completed.as_bool() == Some(true))
+        && record
+            .get("outcome")
+            .is_none_or(|outcome| outcome.as_str() == Some("completed"))
+}
+
+/// Recognize an audit record without promoting attempted or partial removal
+/// into successful reclamation. Older completion receipts remain readable.
+pub fn is_emergency_receipt(record: &Value) -> bool {
+    if is_emergency_completion(record) {
+        return true;
+    }
+    let Some(event) = record["event"].as_str() else {
+        return false;
+    };
+    let outcome = if event.eq_ignore_ascii_case("emergency_deletion_attempt")
+        || event.eq_ignore_ascii_case("emergency_quarantine_deletion_attempt")
+    {
+        "attempted"
+    } else if event.eq_ignore_ascii_case("emergency_deletion_failed")
+        || event.eq_ignore_ascii_case("emergency_quarantine_deletion_failed")
+    {
+        "incomplete"
+    } else if event.eq_ignore_ascii_case("emergency_deletion_cancelled")
+        || event.eq_ignore_ascii_case("emergency_quarantine_deletion_cancelled")
+    {
+        "cancelled"
+    } else {
+        return false;
+    };
+    record["decision_id"]
+        .as_str()
+        .is_some_and(|id| !id.is_empty())
+        && record["attempt_id"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty())
+        && record["completed"].as_bool() == Some(false)
+        && record["outcome"].as_str() == Some(outcome)
+        && record
+            .get("ok")
+            .is_none_or(|ok| ok.as_bool() == Some(false))
 }
 
 /// Read one file up to its observed EOF. A short write, an oversized line
 /// or malformed JSON is never completion evidence. Resume at the next
 /// newline so damage to one record cannot hide later intact receipts.
-fn read_receipts(input: impl Read, mut visit: impl FnMut(DateTime<Utc>, Value)) -> io::Result<()> {
+fn read_receipts(
+    input: impl Read,
+    accept: fn(&Value) -> bool,
+    mut visit: impl FnMut(DateTime<Utc>, Value),
+) -> io::Result<()> {
     let mut input = BufReader::new(input);
     let mut line = Vec::new();
     loop {
@@ -188,7 +250,7 @@ fn read_receipts(input: impl Read, mut visit: impl FnMut(DateTime<Utc>, Value)) 
             continue;
         }
         if let Ok(record) = serde_json::from_slice::<Value>(&line)
-            && is_emergency_completion(&record)
+            && accept(&record)
             && let Some(time) = record["timestamp"]
                 .as_str()
                 .and_then(|time| time.parse::<DateTime<Utc>>().ok())
@@ -284,11 +346,8 @@ fn open_target_run(target: &Path, expected: FsIdentity) -> io::Result<(File, Pat
     ) {
         Ok(_) => {}
         Err(rustix::io::Errno::EXIST) => {
-            let marker = rustix::fs::statat(
-                &dir,
-                MARKER_FILENAME,
-                rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
-            )?;
+            let marker =
+                rustix::fs::statat(&dir, MARKER_FILENAME, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)?;
             if FileType::from_raw_mode(marker.st_mode) != FileType::RegularFile {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -307,12 +366,81 @@ enum Destination {
 }
 
 impl Destination {
-    fn open(&self) -> io::Result<(File, PathBuf)> {
+    fn open(&self, blocked: &[&Path]) -> io::Result<(File, PathBuf)> {
+        let directory = match self {
+            Self::State(path) => path.clone(),
+            Self::Target(path, _) => {
+                path.join(format!(".sbh-emergency-{}", Uid::effective().as_raw()))
+            }
+        };
+        receipt_destination_outside(&directory, blocked)?;
         match self {
             Self::State(path) => open_run(path),
             Self::Target(path, identity) => open_target_run(path, *identity),
         }
     }
+}
+
+/// Resolve aliases in the existing prefix without creating a missing audit
+/// directory or recreating an artifact after its completed removal.
+fn resolved_with_missing_suffix(path: &Path) -> io::Result<PathBuf> {
+    let mut existing = std::path::absolute(path)?;
+    let mut missing = Vec::new();
+    loop {
+        match fs::canonicalize(&existing) {
+            Ok(mut resolved) => {
+                for name in missing.into_iter().rev() {
+                    resolved.push(name);
+                }
+                return Ok(resolved);
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let Some(name) = existing.file_name().map(OsStr::to_os_string) else {
+                    return Err(error);
+                };
+                missing.push(name);
+                if !existing.pop() {
+                    return Err(error);
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn receipt_destination_outside(destination: &Path, blocked: &[&Path]) -> io::Result<()> {
+    let lexical = std::path::absolute(destination)?;
+    let destination = resolved_with_missing_suffix(destination)?;
+    for path in blocked {
+        if lexical.starts_with(std::path::absolute(path)?)
+            || destination.starts_with(resolved_with_missing_suffix(path)?)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "receipt destination is inside the artifact being removed",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// An open writer must still be the private file at its recorded name. A
+/// moved or replaced store cannot keep accepting writes through a stale fd.
+fn validate_named_writer(file: &File, path: &Path) -> io::Result<()> {
+    let opened = file.metadata()?;
+    let named = fs::symlink_metadata(path)?;
+    if !opened.is_file()
+        || !named.is_file()
+        || !is_owner_private(&opened)
+        || opened.nlink() != 1
+        || (opened.dev(), opened.ino()) != (named.dev(), named.ino())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "receipt writer was removed, replaced or is no longer private",
+        ));
+    }
+    Ok(())
 }
 
 fn timestamp(time: SystemTime) -> String {
@@ -367,9 +495,44 @@ fn invocation() -> Value {
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReceiptState {
+    Attempted,
+    Completed,
+    Incomplete,
+    Cancelled,
+}
+
+fn annotate_audit_record(
+    record: &mut Value,
+    event: &str,
+    attempt_id: &str,
+    state: ReceiptState,
+    at: SystemTime,
+) {
+    let (suffix, outcome) = match state {
+        ReceiptState::Attempted => ("_attempt", "attempted"),
+        ReceiptState::Completed => ("", "completed"),
+        ReceiptState::Incomplete => ("_failed", "incomplete"),
+        ReceiptState::Cancelled => ("_cancelled", "cancelled"),
+    };
+    record["event"] = json!(format!("{event}{suffix}"));
+    record["timestamp"] = json!(timestamp(at));
+    record["attempt_id"] = json!(attempt_id);
+    record["outcome"] = json!(outcome);
+    record["completed"] = json!(state == ReceiptState::Completed);
+    // An unmatched attempt can precede any amount of removal. Estimated size
+    // cannot establish actual reclaimed space, even for a completed unlink.
+    record["may_have_removed_contents"] = json!(state != ReceiptState::Cancelled);
+    record["reclaimed_bytes"] = Value::Null;
+    if state != ReceiptState::Attempted {
+        record["ok"] = json!(state == ReceiptState::Completed);
+    }
+}
+
 #[derive(Default)]
 struct Output {
-    file: Option<(usize, File)>,
+    file: Option<(usize, File, PathBuf)>,
     warned: bool,
 }
 
@@ -410,14 +573,14 @@ impl EmergencyReceipts {
         }
     }
 
-    fn append(&self, mut record: Value, path: &Path) {
+    fn append(&self, mut record: Value, path: &Path, mutation_root: &Path) {
         record["path"] = json!(path.to_string_lossy());
         if path.to_str().is_none() {
             record["path_bytes"] = json!(path.as_os_str().as_bytes());
         }
         record["invocation"] = self.invocation.get_or_init(invocation).clone();
         let mut output = self.output.lock();
-        let result = self.write_record(&mut output, &record);
+        let result = self.write_record(&mut output, &record, &[mutation_root]);
         if let Err(error) = result {
             if !output.warned {
                 let _ = writeln!(
@@ -431,10 +594,17 @@ impl EmergencyReceipts {
         }
     }
 
-    fn write_record(&self, output: &mut Output, record: &Value) -> io::Result<()> {
+    fn write_record(
+        &self,
+        output: &mut Output,
+        record: &Value,
+        blocked: &[&Path],
+    ) -> io::Result<()> {
         let mut line = serde_json::to_vec(record)?;
         line.push(b'\n');
-        let write = |file: &mut File| -> io::Result<()> {
+        let write = |file: &mut File, path: &Path| -> io::Result<()> {
+            receipt_destination_outside(path, blocked)?;
+            validate_named_writer(file, path)?;
             file.write_all(&line)?;
             file.sync_all()
         };
@@ -443,10 +613,10 @@ impl EmergencyReceipts {
             "no emergency receipt directory available",
         );
         let mut failed = None;
-        if let Some((index, mut file)) = output.file.take() {
-            match write(&mut file) {
+        if let Some((index, mut file, path)) = output.file.take() {
+            match write(&mut file, &path) {
                 Ok(()) => {
-                    output.file = Some((index, file));
+                    output.file = Some((index, file, path));
                     return Ok(());
                 }
                 Err(e) => {
@@ -461,8 +631,8 @@ impl EmergencyReceipts {
             if failed == Some(index) {
                 continue;
             }
-            match dir.open().and_then(|(mut file, path)| {
-                write(&mut file)?;
+            match dir.open(blocked).and_then(|(mut file, path)| {
+                write(&mut file, &path)?;
                 Ok((file, path))
             }) {
                 Ok((file, path)) => {
@@ -471,7 +641,7 @@ impl EmergencyReceipts {
                         "[SBH-EMERGENCY] deletion receipts: {}",
                         path.display()
                     );
-                    output.file = Some((index, file));
+                    output.file = Some((index, file, path));
                     return Ok(());
                 }
                 Err(e) => error = e,
@@ -480,47 +650,110 @@ impl EmergencyReceipts {
         Err(error)
     }
 
-    /// Record the executor's checked unlink and its pre-mutation metadata.
-    pub fn unlink(&self, candidate: &CandidacyScore, metadata: &fs::Metadata) {
+    /// Persist a checked attempt before unlinking, then its actual outcome.
+    /// Failure can follow partial removal and never earns completion credit.
+    pub fn unlink(
+        &self,
+        candidate: &CandidacyScore,
+        metadata: &fs::Metadata,
+        attempt_id: &str,
+        outcome: UnlinkReceiptOutcome<'_>,
+    ) {
         let id = stable_decision_id(&candidate.path, candidate.identity, candidate.size_bytes);
-        self.append(
-            json!({
-                "event": "emergency_deletion",
-                "timestamp": timestamp(SystemTime::now()),
-                "decision_id": id,
-                "kind": format!("{:?}", candidate.classification.category),
-                "action": format!("{:?}", candidate.decision.action),
-                "reason": candidate.ledger.summary,
-                "score": candidate.total_score,
-                "estimated_bytes": candidate.size_bytes,
-                "mtime": metadata.modified().ok().map(timestamp),
-            }),
-            &candidate.path,
+        let mut record = json!({
+            "decision_id": id,
+            "kind": format!("{:?}", candidate.classification.category),
+            "action": format!("{:?}", candidate.decision.action),
+            "reason": candidate.ledger.summary,
+            "score": candidate.total_score,
+            "estimated_bytes": candidate.size_bytes,
+            "mtime": metadata.modified().ok().map(timestamp),
+            "device_id": metadata.dev(),
+            "inode": metadata.ino(),
+            "is_directory": metadata.is_dir(),
+        });
+        let state = match outcome {
+            UnlinkReceiptOutcome::Attempt => ReceiptState::Attempted,
+            UnlinkReceiptOutcome::Completed => ReceiptState::Completed,
+            UnlinkReceiptOutcome::Failed(error) => {
+                record["error"] = json!(error.to_string());
+                record["error_code"] = json!(error.code().to_string());
+                ReceiptState::Incomplete
+            }
+            UnlinkReceiptOutcome::Cancelled(reason) => {
+                record["skip_reason"] = json!(reason.as_str());
+                record["error"] = json!(reason.explanation());
+                ReceiptState::Cancelled
+            }
+        };
+        annotate_audit_record(
+            &mut record,
+            "emergency_deletion",
+            attempt_id,
+            state,
+            SystemTime::now(),
         );
+        self.append(record, &candidate.path, &candidate.path);
     }
 
-    /// Record only a physically completed quarantine purge.
-    pub fn purge(&self, completion: &QuarantineCompletion) {
-        let record = &completion.record;
+    /// Quarantine purges use the same attempt/outcome contract. Their original
+    /// path is provenance; the held decision directory is the removal scope.
+    pub fn purge(
+        &self,
+        record: &QuarantineRecord,
+        attempt_id: &str,
+        outcome: QuarantineReceiptOutcome<'_>,
+    ) {
         let score = record
             .decision
             .as_ref()
             .and_then(|d| d.get("score"))
             .and_then(Value::as_f64);
-        self.append(
-            json!({
-                "event": "emergency_quarantine_deletion",
-                "timestamp": timestamp(completion.completed_at),
-                "decision_id": record.decision_id,
-                "kind": completion.category().map(|c| format!("{c:?}")),
-                "reason": "emergency_quarantine_purge",
-                "score": score,
-                "estimated_bytes": record.size_bytes,
-                "mtime": null,
-                "quarantine_path": record.quarantine_path.to_string_lossy(),
-            }),
-            &record.original_path,
+        let mut receipt = json!({
+            "decision_id": record.decision_id,
+            "kind": record.category().map(|c| format!("{c:?}")),
+            "reason": "emergency_quarantine_purge",
+            "score": score,
+            "estimated_bytes": record.size_bytes,
+            "mtime": null,
+            "device_id": record.device_id,
+            "inode": record.inode,
+            "quarantine_path": record.quarantine_path.to_string_lossy(),
+        });
+        if record.quarantine_path.to_str().is_none() {
+            receipt["quarantine_path_bytes"] = json!(record.quarantine_path.as_os_str().as_bytes());
+        }
+        let (state, at) = match outcome {
+            QuarantineReceiptOutcome::Attempt => (ReceiptState::Attempted, SystemTime::now()),
+            QuarantineReceiptOutcome::Completed(completion) => {
+                (ReceiptState::Completed, completion.completed_at)
+            }
+            QuarantineReceiptOutcome::Incomplete(error) => {
+                if let Some(error) = error {
+                    receipt["error"] = json!(error.to_string());
+                    receipt["error_code"] = json!(error.code().to_string());
+                } else {
+                    receipt["error"] = json!("purge paused before completion");
+                }
+                (ReceiptState::Incomplete, SystemTime::now())
+            }
+            QuarantineReceiptOutcome::Cancelled => {
+                receipt["error"] = json!("purge authority changed before mutation");
+                (ReceiptState::Cancelled, SystemTime::now())
+            }
+        };
+        annotate_audit_record(
+            &mut receipt,
+            "emergency_quarantine_deletion",
+            attempt_id,
+            state,
+            at,
         );
+        let mutation_root = record
+            .quarantine_path
+            .parent()
+            .unwrap_or(&record.quarantine_path);
+        self.append(receipt, &record.original_path, mutation_root);
     }
 }
 
@@ -537,7 +770,6 @@ mod tests {
         assert_eq!(args[1].len(), MAX_ARGV_BYTES - 5);
     }
 
-
     #[test]
     fn discovery_skips_unsafe_files_and_preserves_intact_records_after_damage() {
         let tmp = tempfile::tempdir().unwrap();
@@ -546,7 +778,8 @@ mod tests {
         let line = br#"{"timestamp":"2026-11-30T00:00:00Z","event":"emergency_deletion","decision_id":"first"}"#;
         file.write_all(line).unwrap();
         file.write_all(b"\n{damaged}\n").unwrap();
-        file.write_all(&vec![b'x'; usize::try_from(MAX_RECEIPT_LINE + 10).unwrap()]).unwrap();
+        file.write_all(&vec![b'x'; usize::try_from(MAX_RECEIPT_LINE + 10).unwrap()])
+            .unwrap();
         file.write_all(b"\n").unwrap();
         file.write_all(line).unwrap();
         file.write_all(b"\n").unwrap();
@@ -559,27 +792,35 @@ mod tests {
         symlink(&path, dir.join("alias.jsonl")).unwrap();
         nix::unistd::mkfifo(&dir.join("fifo.jsonl"), nix::sys::stat::Mode::S_IRWXU).unwrap();
         let mut found = Vec::new();
-        visit_receipts_in(&[dir.clone(), dir], |source, _, record| {
-            found.push((source.to_owned(), record["decision_id"].clone()));
-        })
+        visit_receipts_in(
+            &[dir.clone(), dir],
+            is_emergency_completion,
+            |source, _, record| {
+                found.push((source.to_owned(), record["decision_id"].clone()));
+            },
+        )
         .unwrap();
-        assert_eq!(found, vec![(path.clone(), json!("first")), (path, json!("first"))]);
+        assert_eq!(
+            found,
+            vec![(path.clone(), json!("first")), (path, json!("first"))]
+        );
     }
 
     #[test]
     fn a_failed_active_writer_retries_the_same_completion_in_another_directory() {
-        use crate::scanner::quarantine::{QuarantineRecord, RecoveryState};
+        use crate::scanner::quarantine::{QuarantineCompletion, QuarantineRecord, RecoveryState};
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("fallback");
         let bad = tmp.path().join("read-only-descriptor");
         fs::write(&bad, b"sentinel").unwrap();
+        fs::set_permissions(&bad, fs::Permissions::from_mode(0o600)).unwrap();
         let receipts = EmergencyReceipts {
             directories: vec![
                 Destination::State(tmp.path().join("unavailable")),
                 Destination::State(dir.clone()),
             ],
             output: Mutex::new(Output {
-                file: Some((0, File::open(&bad).unwrap())),
+                file: Some((0, File::open(&bad).unwrap(), bad.clone())),
                 warned: false,
             }),
             invocation: OnceLock::new(),
@@ -588,7 +829,7 @@ mod tests {
             record: QuarantineRecord {
                 decision_id: "Legacy-Entry_1".into(),
                 original_path: tmp.path().join("target"),
-                quarantine_path: tmp.path().join("held"),
+                quarantine_path: tmp.path().join("held/Legacy-Entry_1/payload"),
                 device_id: 1,
                 identity_anchor: None,
                 inode: 2,
@@ -601,8 +842,16 @@ mod tests {
             completed_at: SystemTime::UNIX_EPOCH,
         };
         assert!(!dir.exists());
-        receipts.purge(&completion);
-        receipts.purge(&completion);
+        receipts.purge(
+            &completion.record,
+            "attempt-1",
+            QuarantineReceiptOutcome::Completed(&completion),
+        );
+        receipts.purge(
+            &completion.record,
+            "attempt-1",
+            QuarantineReceiptOutcome::Completed(&completion),
+        );
         let files = fs::read_dir(&dir)
             .unwrap()
             .collect::<io::Result<Vec<_>>>()
@@ -634,8 +883,12 @@ mod tests {
 
         let mut history = EmergencyReceipts::for_recovery(None, [(target.clone(), id)]);
         // Substitute a failing state path without using the host's real stores.
-        history.directories.retain(|d| matches!(d, Destination::Target(..)));
-        history.directories.insert(0, Destination::State(unavailable.clone()));
+        history
+            .directories
+            .retain(|d| matches!(d, Destination::Target(..)));
+        history
+            .directories
+            .insert(0, Destination::State(unavailable.clone()));
         let record = json!({
             "timestamp": "2026-11-29T00:00:00Z",
             "event": "emergency_deletion",
@@ -643,18 +896,30 @@ mod tests {
         });
         assert!(!fallback.exists());
         let explicit = EmergencyReceipts::for_recovery(Some(unavailable), [(target.clone(), id)]);
-        explicit.append(record.clone(), &target.join("declared"));
-        assert!(!fallback.exists(), "an explicit destination must be exclusive");
+        let declared = target.join("declared");
+        explicit.append(record.clone(), &declared, &declared);
+        assert!(
+            !fallback.exists(),
+            "an explicit destination must be exclusive"
+        );
 
         for artifact in ["one", "two"] {
-            history.append(record.clone(), &target.join(artifact));
+            let path = target.join(artifact);
+            history.append(record.clone(), &path, &path);
         }
         let mut paths = Vec::new();
-        visit_receipts_in(std::slice::from_ref(&fallback), |_, _, row| {
-            paths.push(row["path"].clone());
-        })
+        visit_receipts_in(
+            std::slice::from_ref(&fallback),
+            is_emergency_completion,
+            |_, _, row| {
+                paths.push(row["path"].clone());
+            },
+        )
         .unwrap();
-        assert_eq!(paths, [json!(target.join("one")), json!(target.join("two"))]);
+        assert_eq!(
+            paths,
+            [json!(target.join("one")), json!(target.join("two"))]
+        );
         assert!(fallback.join(MARKER_FILENAME).is_file());
         assert_eq!(fs::read_dir(&fallback).unwrap().count(), 2);
     }
@@ -680,6 +945,200 @@ mod tests {
         symlink(&other, &child).unwrap();
         assert!(open_target_run(&target, id).is_err());
         assert_eq!(fs::read_dir(&other).unwrap().count(), 0);
+    }
+
+    fn audit_quarantine_record(root: &Path) -> QuarantineRecord {
+        QuarantineRecord {
+            decision_id: "audit-entry".into(),
+            original_path: root.join("original/target"),
+            quarantine_path: root.join("held/audit-entry/payload"),
+            device_id: 1,
+            identity_anchor: None,
+            inode: 2,
+            size_bytes: 8192,
+            quarantined_at: 1,
+            expires_at: 2,
+            recovery_state: crate::scanner::quarantine::RecoveryState::Intact,
+            decision: None,
+        }
+    }
+
+    fn read_store(dir: &Path, accept: fn(&Value) -> bool) -> Vec<Value> {
+        let mut rows = Vec::new();
+        visit_receipts_in(&[dir.to_owned()], accept, |_, _, record| {
+            rows.push(record);
+        })
+        .unwrap();
+        rows
+    }
+
+    #[test]
+    fn audit_stream_keeps_durable_intents_and_partial_failures_out_of_completions() {
+        use crate::scanner::quarantine::QuarantineCompletion;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("receipts");
+        let history = EmergencyReceipts::new(Some(dir.clone()));
+        let record = audit_quarantine_record(tmp.path());
+        assert!(!dir.exists());
+
+        history.purge(
+            &record,
+            "partial-attempt",
+            QuarantineReceiptOutcome::Attempt,
+        );
+        let pending = read_store(&dir, is_emergency_receipt);
+        assert_eq!(pending.len(), 1, "intent is readable before any outcome");
+        assert_eq!(pending[0]["outcome"], "attempted");
+        assert_eq!(pending[0]["completed"], false);
+        assert_eq!(pending[0]["may_have_removed_contents"], true);
+        assert!(pending[0]["ok"].is_null(), "an intent has no result");
+        assert!(read_store(&dir, is_emergency_completion).is_empty());
+
+        let failure = crate::core::errors::SbhError::Runtime {
+            details: "one child removed before the traversal failed".into(),
+        };
+        history.purge(
+            &record,
+            "partial-attempt",
+            QuarantineReceiptOutcome::Incomplete(Some(&failure)),
+        );
+        history.purge(
+            &record,
+            "completed-attempt",
+            QuarantineReceiptOutcome::Attempt,
+        );
+        let completion = QuarantineCompletion {
+            record: record.clone(),
+            completed_at: SystemTime::now(),
+        };
+        history.purge(
+            &record,
+            "completed-attempt",
+            QuarantineReceiptOutcome::Completed(&completion),
+        );
+        history.purge(
+            &record,
+            "cancelled-attempt",
+            QuarantineReceiptOutcome::Attempt,
+        );
+        history.purge(
+            &record,
+            "cancelled-attempt",
+            QuarantineReceiptOutcome::Cancelled,
+        );
+
+        let all = read_store(&dir, is_emergency_receipt);
+        assert_eq!(all.len(), 6);
+        assert_eq!(all[1]["outcome"], "incomplete");
+        assert_eq!(all[1]["ok"], false);
+        assert_eq!(all[1]["completed"], false);
+        assert_eq!(all[1]["attempt_id"], all[0]["attempt_id"]);
+        assert!(all[1]["error"].as_str().unwrap().contains("one child"));
+        assert!(!all[1]["error_code"].as_str().unwrap().is_empty());
+        assert_eq!(all[5]["may_have_removed_contents"], false);
+        for row in &all {
+            assert_eq!(row["estimated_bytes"], 8192);
+            assert!(row["reclaimed_bytes"].is_null());
+            assert_eq!(row["path"], json!(record.original_path));
+            assert_eq!(row["quarantine_path"], json!(record.quarantine_path));
+        }
+        let completed = read_store(&dir, is_emergency_completion);
+        assert_eq!(completed.len(), 1);
+        assert_eq!(completed[0]["attempt_id"], "completed-attempt");
+        assert_eq!(completed[0]["outcome"], "completed");
+
+        let mut forged = all[1].clone();
+        forged["event"] = json!("emergency_quarantine_deletion");
+        assert!(!is_emergency_completion(&forged));
+        assert!(!is_emergency_receipt(&forged));
+    }
+
+    #[test]
+    fn receipt_destinations_inside_the_mutation_cannot_create_or_recreate_it() {
+        for through_alias in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let target = tmp.path().join("target");
+            fs::create_dir(&target).unwrap();
+            let alias = tmp.path().join("alias");
+            symlink(&target, &alias).unwrap();
+            let destination = if through_alias {
+                alias.join("receipts")
+            } else {
+                target.join("receipts")
+            };
+            let history = EmergencyReceipts::new(Some(destination));
+            let record = json!({
+                "timestamp": "2026-11-30T00:00:00Z",
+                "event": "emergency_deletion",
+                "decision_id": "excluded",
+            });
+            history.append(record.clone(), &target, &target);
+            assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
+            fs::remove_dir(&target).unwrap();
+            history.append(record, &target, &target);
+            assert!(
+                !target.exists(),
+                "a completion cannot recreate its removed artifact"
+            );
+        }
+    }
+
+    #[test]
+    fn quarantine_receipt_scope_excludes_the_held_decision_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let record = audit_quarantine_record(tmp.path());
+        fs::create_dir_all(&record.quarantine_path).unwrap();
+        let destination = record.quarantine_path.parent().unwrap().join("receipts");
+        let history = EmergencyReceipts::new(Some(destination.clone()));
+        history.purge(&record, "attempt", QuarantineReceiptOutcome::Attempt);
+        assert!(!destination.exists());
+        assert!(record.quarantine_path.is_dir());
+    }
+
+    #[test]
+    fn active_writer_is_rebound_when_a_later_mutation_encloses_or_moves_its_store() {
+        for moved in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let target = tmp.path().join("later-target");
+            fs::create_dir(&target).unwrap();
+            let primary = if moved {
+                tmp.path().join("active-receipts")
+            } else {
+                target.join("active-receipts")
+            };
+            let fallback = tmp.path().join("fallback");
+            let history = EmergencyReceipts {
+                directories: vec![
+                    Destination::State(primary.clone()),
+                    Destination::State(fallback.clone()),
+                ],
+                output: Mutex::default(),
+                invocation: OnceLock::new(),
+            };
+            let first = tmp.path().join("first-target");
+            let record = json!({
+                "timestamp": "2026-11-30T00:00:00Z",
+                "event": "emergency_deletion",
+                "decision_id": "first",
+            });
+            history.append(record.clone(), &first, &first);
+            let original_path = history.output.lock().file.as_ref().unwrap().2.clone();
+            let before = fs::read(&original_path).unwrap();
+            let preserved_path = if moved {
+                let relocated = target.join("relocated-receipts");
+                fs::rename(&primary, &relocated).unwrap();
+                relocated.join(original_path.file_name().unwrap())
+            } else {
+                original_path
+            };
+
+            history.append(record, &target, &target);
+            assert_eq!(fs::read(&preserved_path).unwrap(), before);
+            assert_eq!(history.output.lock().file.as_ref().unwrap().0, 1);
+            let fallback_rows = read_store(&fallback, is_emergency_completion);
+            assert_eq!(fallback_rows.len(), 1);
+            assert_eq!(fallback_rows[0]["path"], json!(target));
+        }
     }
 
     #[test]

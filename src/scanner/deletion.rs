@@ -959,7 +959,21 @@ type UnlinkObserver<'a> = &'a dyn Fn(&CandidacyScore, Instant);
 pub type SkipCheck<'a> = &'a dyn Fn(&Path) -> Option<SkipReason>;
 
 type ActivityObserver = Arc<dyn Fn(&ActivityEvent) + Send + Sync>;
-type UnlinkReceipt = Arc<dyn Fn(&CandidacyScore, &fs::Metadata) + Send + Sync>;
+
+/// Auditable boundaries of one irreversible removal attempt. Only `Completed`
+/// proves that the whole candidate was removed; a failed recursive unlink may
+/// already have removed children, and an unmatched `Attempt` is inconclusive.
+#[derive(Debug, Clone, Copy)]
+pub enum UnlinkReceiptOutcome<'a> {
+    Attempt,
+    Completed,
+    Failed(&'a SbhError),
+    /// Receipt I/O finished, but renewed safety or authority refused mutation.
+    Cancelled(SkipReason),
+}
+
+type UnlinkReceipt =
+    Arc<dyn Fn(&CandidacyScore, &fs::Metadata, &str, UnlinkReceiptOutcome<'_>) + Send + Sync>;
 
 /// The deletion executor: takes scored candidates and deletes them safely.
 pub struct DeletionExecutor {
@@ -1025,15 +1039,50 @@ impl DeletionExecutor {
         self
     }
 
-    /// Receive permanent removals made by `execute` and `execute_confirmed`,
-    /// with the metadata checked before mutation. Skips and previews produce no receipt.
+    /// Observe irreversible attempts and their outcomes with checked metadata.
+    /// `Attempt` is delivered before mutation, followed by a fresh safety and
+    /// authority check because a durable observer may block. The attempt ID
+    /// correlates its completion, failure or cancellation; a missing outcome
+    /// never proves success. Preflight refusals and previews produce no receipt.
+    /// Recording errors must be handled by the observer without blocking recovery.
     #[must_use]
     pub fn with_unlink_receipt(
         mut self,
-        observer: impl Fn(&CandidacyScore, &fs::Metadata) + Send + Sync + 'static,
+        observer: impl Fn(&CandidacyScore, &fs::Metadata, &str, UnlinkReceiptOutcome<'_>)
+        + Send
+        + Sync
+        + 'static,
     ) -> Self {
         self.unlink_receipt = Some(Arc::new(observer));
         self
+    }
+
+    fn begin_unlink_receipt(
+        &self,
+        candidate: &CandidacyScore,
+        metadata: &fs::Metadata,
+    ) -> Option<String> {
+        let observer = self.unlink_receipt.as_ref()?;
+        let attempt_id = format!("{:032x}", rand::random::<u128>());
+        observer(
+            candidate,
+            metadata,
+            &attempt_id,
+            UnlinkReceiptOutcome::Attempt,
+        );
+        Some(attempt_id)
+    }
+
+    fn finish_unlink_receipt(
+        &self,
+        candidate: &CandidacyScore,
+        metadata: &fs::Metadata,
+        attempt_id: Option<&str>,
+        outcome: UnlinkReceiptOutcome<'_>,
+    ) {
+        if let (Some(observer), Some(attempt_id)) = (&self.unlink_receipt, attempt_id) {
+            observer(candidate, metadata, attempt_id, outcome);
+        }
     }
 
     /// Attach a platform instance to query open files, processes, and sacred paths.
@@ -1481,7 +1530,7 @@ impl DeletionExecutor {
                 } else {
                     None
                 };
-            let (metadata, incremental_guard) =
+            let (mut metadata, mut incremental_guard) =
                 match self.check_before_mutation(candidate, &mut sacred, renewal) {
                     Ok(metadata) => metadata,
                     Err(reason) => {
@@ -1506,6 +1555,51 @@ impl DeletionExecutor {
                     report.bytes_would_free.saturating_add(candidate.size_bytes);
                 Self::log_dry_run(candidate);
                 continue;
+            }
+
+            // Preserve intent before any irreversible unlink. The observer is
+            // best-effort, but a successfully synced attempt survives process
+            // interruption and never masquerades as a completed deletion.
+            let attempt_id = (plan.mode == DeletionMode::Unlink)
+                .then(|| self.begin_unlink_receipt(candidate, &metadata))
+                .flatten();
+            if attempt_id.is_some() {
+                // Receipt I/O may outlive permission or the candidate's
+                // identity. Release incremental session locks before renewing
+                // them, then re-run every final rail without widening the
+                // object identified by the durable attempt.
+                drop(incremental_guard.take());
+                let renewed = self
+                    .check_before_mutation(candidate, &mut sacred, renewal)
+                    .and_then(|checked| {
+                        if walker::entry_metadata(&metadata).identity()
+                            == walker::entry_metadata(&checked.0).identity()
+                        {
+                            Ok(checked)
+                        } else {
+                            Err(SkipReason::IdentityMismatch)
+                        }
+                    });
+                match renewed {
+                    Ok((current, guard)) => {
+                        metadata = current;
+                        incremental_guard = guard;
+                    }
+                    Err(reason) => {
+                        self.finish_unlink_receipt(
+                            candidate,
+                            &metadata,
+                            attempt_id.as_deref(),
+                            UnlinkReceiptOutcome::Cancelled(reason),
+                        );
+                        report.record_skip(reason);
+                        consecutive_failures = 0;
+                        if should_backoff_skip(reason) {
+                            report.backoff_candidates.push(candidate.clone());
+                        }
+                        continue;
+                    }
+                }
             }
 
             // Actual deletion, or quarantine (Layer 7). Quarantine has no
@@ -1536,8 +1630,13 @@ impl DeletionExecutor {
                     // slow free-space query. Restart backoff must not wait for
                     // the later regret outcome to know this deletion happened.
                     self.log_deletion_success(candidate, duration_ms, quarantined);
-                    if !quarantined && let Some(record) = &self.unlink_receipt {
-                        record(candidate, &metadata);
+                    if !quarantined {
+                        self.finish_unlink_receipt(
+                            candidate,
+                            &metadata,
+                            attempt_id.as_deref(),
+                            UnlinkReceiptOutcome::Completed,
+                        );
                     }
                     if !quarantined && let Some(on_unlinked) = on_unlinked {
                         on_unlinked(candidate, completed_at);
@@ -1572,6 +1671,12 @@ impl DeletionExecutor {
                     consecutive_failures = 0;
                 }
                 Err(e) => {
+                    self.finish_unlink_receipt(
+                        candidate,
+                        &metadata,
+                        attempt_id.as_deref(),
+                        UnlinkReceiptOutcome::Failed(&e),
+                    );
                     report.items_failed += 1;
                     if plan.mode == DeletionMode::Quarantine {
                         report.quarantine_unavailable += 1;
@@ -2043,8 +2148,47 @@ impl DeletionExecutor {
     }
 
     fn delete_path(&self, candidate: &CandidacyScore) -> Result<()> {
-        let (meta, incremental_guard) = self.recheck_before_mutation(candidate)?;
-        Self::delete_after_check(candidate, &meta, incremental_guard.as_ref())
+        let (mut meta, mut incremental_guard) = self.recheck_before_mutation(candidate)?;
+        let attempt_id = self.begin_unlink_receipt(candidate, &meta);
+        if attempt_id.is_some() {
+            drop(incremental_guard.take());
+            let renewed = self
+                .check_before_mutation(candidate, &mut SacredScanStats::default(), None)
+                .and_then(|checked| {
+                    if walker::entry_metadata(&meta).identity()
+                        == walker::entry_metadata(&checked.0).identity()
+                    {
+                        Ok(checked)
+                    } else {
+                        Err(SkipReason::IdentityMismatch)
+                    }
+                });
+            match renewed {
+                Ok((current, guard)) => {
+                    meta = current;
+                    incremental_guard = guard;
+                }
+                Err(reason) => {
+                    self.finish_unlink_receipt(
+                        candidate,
+                        &meta,
+                        attempt_id.as_deref(),
+                        UnlinkReceiptOutcome::Cancelled(reason),
+                    );
+                    return Err(SbhError::SafetyVeto {
+                        path: candidate.path.clone(),
+                        reason: reason.explanation().to_string(),
+                    });
+                }
+            }
+        }
+        let result = Self::delete_after_check(candidate, &meta, incremental_guard.as_ref());
+        let outcome = match &result {
+            Ok(()) => UnlinkReceiptOutcome::Completed,
+            Err(error) => UnlinkReceiptOutcome::Failed(error),
+        };
+        self.finish_unlink_receipt(candidate, &meta, attempt_id.as_deref(), outcome);
+        result
     }
 
     fn delete_after_check(
@@ -4218,6 +4362,217 @@ mod tests {
         assert_eq!(report.items_failed, 0);
         assert!(!file_path.exists());
         assert!(!dir_path.exists());
+    }
+
+    #[test]
+    fn unlink_audit_orders_attempt_and_completion_for_each_execution_route() {
+        for route in ["batch", "confirmed", "checked"] {
+            let dir = scratch_dir();
+            let target = dir.path().join("target");
+            fs::create_dir_all(target.join("deps")).unwrap();
+            fs::write(target.join("deps/a.o"), "obj").unwrap();
+            let candidate = make_identity_candidate(&target, 3, 0.9);
+            let expected_identity = candidate.identity.unwrap();
+            let events = Arc::new(parking_lot::Mutex::new(Vec::new()));
+            let captured = Arc::clone(&events);
+            let observed = target.clone();
+            let executor = DeletionExecutor::new(offline_config(), None).with_unlink_receipt(
+                move |_, metadata, id, outcome| {
+                    assert_eq!(
+                        walker::entry_metadata(metadata).identity(),
+                        expected_identity
+                    );
+                    let phase = match outcome {
+                        UnlinkReceiptOutcome::Attempt => {
+                            assert!(observed.exists(), "attempt must precede mutation");
+                            "attempted"
+                        }
+                        UnlinkReceiptOutcome::Completed => {
+                            assert!(!observed.exists(), "completion must follow mutation");
+                            "completed"
+                        }
+                        other => panic!("unexpected unlink outcome: {other:?}"),
+                    };
+                    captured.lock().push((id.to_owned(), phase));
+                },
+            );
+            match route {
+                "checked" => assert_eq!(
+                    executor.delete_candidate_checked(&candidate, None).unwrap(),
+                    CheckedDeletion::Deleted,
+                ),
+                _ => {
+                    let plan = executor.plan(vec![candidate]);
+                    let report = if route == "confirmed" {
+                        executor
+                            .execute_confirmed(&plan, None, |_, _| {
+                                Ok::<_, ()>(DeletionConfirmation::Accept)
+                            })
+                            .unwrap()
+                    } else {
+                        executor.execute(&plan, None)
+                    };
+                    assert_eq!(report.items_deleted, 1);
+                    assert_eq!(report.items_failed, 0);
+                }
+            }
+            let events = events.lock();
+            assert_eq!(events.len(), 2);
+            assert_eq!(events[0].1, "attempted");
+            assert_eq!(events[1].1, "completed");
+            assert_eq!(events[0].0, events[1].0);
+            assert_eq!(events[0].0.len(), 32);
+        }
+    }
+
+    #[test]
+    fn unlink_audit_renews_protection_identity_and_authority_after_intent() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        for change in ["marker", "identity", "policy"] {
+            let dir = scratch_dir();
+            let target = dir.path().join("target");
+            let saved = dir.path().join("original");
+            fs::create_dir(&target).unwrap();
+            fs::write(target.join("a.o"), "obj").unwrap();
+            let mut candidate = make_identity_candidate(&target, 3, 0.9);
+            if change == "identity" {
+                // Even callers without a scan identity cannot swap the object
+                // after its checked identity has been captured for the intent.
+                candidate.identity = None;
+            }
+            let revoked = Arc::new(AtomicBool::new(false));
+            let revoke = Arc::clone(&revoked);
+            let events = Arc::new(parking_lot::Mutex::new(Vec::new()));
+            let captured = Arc::clone(&events);
+            let mutated = target.clone();
+            let preserved = saved.clone();
+            let executor = DeletionExecutor::new(offline_config(), None).with_unlink_receipt(
+                move |_, _, id, outcome| {
+                    let phase = match outcome {
+                        UnlinkReceiptOutcome::Attempt => {
+                            match change {
+                                "marker" => {
+                                    fs::write(mutated.join(protection::MARKER_FILENAME), "")
+                                        .unwrap();
+                                }
+                                "identity" => {
+                                    fs::rename(&mutated, &preserved).unwrap();
+                                    fs::create_dir(&mutated).unwrap();
+                                    fs::write(mutated.join("a.o"), "replacement").unwrap();
+                                }
+                                _ => revoke.store(true, Ordering::SeqCst),
+                            }
+                            "attempted"
+                        }
+                        UnlinkReceiptOutcome::Cancelled(reason) => {
+                            if change == "identity" {
+                                assert_eq!(reason, SkipReason::IdentityMismatch);
+                            } else if change == "policy" {
+                                assert_eq!(reason, SkipReason::PolicyChanged);
+                            }
+                            "cancelled"
+                        }
+                        other => panic!("renewed refusal must not remove contents: {other:?}"),
+                    };
+                    captured.lock().push((id.to_owned(), phase));
+                },
+            );
+            let policy = |_: &Path| {
+                revoked
+                    .load(Ordering::SeqCst)
+                    .then_some(SkipReason::PolicyChanged)
+            };
+            let report = executor.execute(&executor.plan(vec![candidate]), Some(&policy));
+            assert_eq!(report.items_skipped, 1);
+            assert_eq!(report.items_failed, 0);
+            assert_eq!(report.items_deleted, 0);
+            assert_eq!(report.bytes_freed, 0);
+            assert!(target.join("a.o").exists());
+            if change == "identity" {
+                assert_eq!(fs::read(saved.join("a.o")).unwrap(), b"obj");
+                assert_eq!(fs::read(target.join("a.o")).unwrap(), b"replacement");
+            }
+            let events = events.lock();
+            assert_eq!(events.len(), 2);
+            assert_eq!(events[0].1, "attempted");
+            assert_eq!(events[1].1, "cancelled");
+            assert_eq!(events[0].0, events[1].0);
+        }
+    }
+
+    #[test]
+    fn unlink_audit_records_partial_removal_without_success_credit() {
+        use std::os::unix::fs::PermissionsExt;
+        if nix::unistd::Uid::effective().is_root() {
+            // Root bypasses the parent permission that causes the final rmdir
+            // to fail after the writable candidate's children are removed.
+            return;
+        }
+        let dir = scratch_dir();
+        let parent = dir.path().join("parent");
+        let target = parent.join("target");
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("a.o"), "obj").unwrap();
+        let candidate = make_identity_candidate(&target, 3, 0.9);
+        let events = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let captured = Arc::clone(&events);
+        let protected_parent = parent.clone();
+        let executor = DeletionExecutor::new(offline_config(), None).with_unlink_receipt(
+            move |_, _, id, outcome| {
+                let phase = match outcome {
+                    UnlinkReceiptOutcome::Attempt => {
+                        fs::set_permissions(&protected_parent, fs::Permissions::from_mode(0o555))
+                            .unwrap();
+                        "attempted"
+                    }
+                    UnlinkReceiptOutcome::Failed(_) => "incomplete",
+                    other => panic!("expected a partial unlink failure: {other:?}"),
+                };
+                captured.lock().push((id.to_owned(), phase));
+            },
+        );
+        let report = executor.execute(&executor.plan(vec![candidate]), None);
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(target.is_dir());
+        assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
+        assert_eq!(report.items_failed, 1);
+        assert_eq!(report.items_deleted, 0);
+        assert_eq!(report.bytes_freed, 0);
+        assert!(report.deleted_paths.is_empty());
+        let events = events.lock();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].1, "attempted");
+        assert_eq!(events[1].1, "incomplete");
+        assert_eq!(events[0].0, events[1].0);
+    }
+
+    #[test]
+    fn unlink_audit_does_not_record_previews_or_preflight_refusals() {
+        for dry_run in [false, true] {
+            let dir = scratch_dir();
+            let target = dir.path().join("target");
+            fs::create_dir(&target).unwrap();
+            fs::write(target.join("a.o"), "obj").unwrap();
+            let candidate = make_identity_candidate(&target, 3, 0.9);
+            if !dry_run {
+                fs::write(target.join(protection::MARKER_FILENAME), "").unwrap();
+            }
+            let executor = DeletionExecutor::new(
+                DeletionConfig {
+                    dry_run,
+                    ..offline_config()
+                },
+                None,
+            )
+            .with_unlink_receipt(|_, _, _, outcome| {
+                panic!("no authorized mutation attempt occurred: {outcome:?}");
+            });
+            let report = executor.execute(&executor.plan(vec![candidate]), None);
+            assert_eq!(report.items_deleted, 0);
+            assert_eq!(report.items_failed, 0);
+            assert_eq!(report.bytes_freed, 0);
+            assert_eq!(fs::read(target.join("a.o")).unwrap(), b"obj");
+        }
     }
 
     #[test]

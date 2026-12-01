@@ -72,11 +72,11 @@ use storage_ballast_helper::platform::types::{
 use storage_ballast_helper::scanner::active_lease::{
     self, ACTIVE_LEASE_TARGET_ENV, ACTIVE_LEASE_TOKEN_ENV, ActiveLease, LeasePolicy,
 };
+use storage_ballast_helper::scanner::coverage::{CleanupWalk, WalkRejection};
 use storage_ballast_helper::scanner::deletion::{
     DeletionConfig, DeletionConfirmation, DeletionConfirmationError, DeletionError,
     DeletionExecutor, DeletionMode, DeletionPlan, DeletionReport, SkipCheck, SkipReason,
 };
-use storage_ballast_helper::scanner::coverage::{CleanupWalk, WalkRejection};
 use storage_ballast_helper::scanner::engine::{ScannerEngine, SelectedScannerEngine};
 use storage_ballast_helper::scanner::patterns::{
     ArtifactCategory, ArtifactPatternRegistry, OpaqueTreeDisposition,
@@ -86,8 +86,8 @@ use storage_ballast_helper::scanner::planner::{
 };
 use storage_ballast_helper::scanner::protection::{self, ProtectionRegistry};
 use storage_ballast_helper::scanner::quarantine::{
-    QuarantineCompletion, QuarantineRecord, QuarantineStore, RecoveryState, RestoreOutcome,
-    StuckEntry,
+    QuarantineCompletion, QuarantineReceiptOutcome, QuarantineRecord, QuarantineStore,
+    RecoveryState, RestoreOutcome, StuckEntry,
 };
 use storage_ballast_helper::scanner::scoring::{
     ActiveReferenceSummary, CandidacyScore, CandidateInput, ScoringEngine,
@@ -506,7 +506,7 @@ struct ExplainArgs {
     /// Look up an id in an emergency JSONL receipt file.
     #[arg(long, value_name = "FILE", requires = "id")]
     emergency_receipt: Option<PathBuf>,
-    /// Decision id from scan/clean or a completed emergency receipt in a default store.
+    /// Decision id from scan/clean or an emergency action in a default receipt store.
     #[arg(long, value_name = "ID", group = "selector")]
     id: Option<String>,
     /// Show the N most recent decisions.
@@ -1322,7 +1322,8 @@ enum ExplainSelector {
 /// Where `sbh explain` reads decisions from: the daemon's SQLite ledger
 /// (read-only) or, when that is absent or unreadable, the `decision` lines of
 /// the JSONL activity log.
-enum ExplainSource {    Sqlite(SqliteLogger),
+enum ExplainSource {
+    Sqlite(SqliteLogger),
     Jsonl(Vec<storage_ballast_helper::cli::logs::ActivityLogReader>),
 }
 
@@ -1549,16 +1550,20 @@ fn open_explain_source(cli: &Cli, config: &Config) -> Result<ExplainSource, CliE
 }
 
 fn default_receipt_for_id(id: &str) -> Option<Value> {
-    use storage_ballast_helper::cli::emergency_receipt::visit_default_receipts;
+    use storage_ballast_helper::cli::emergency_receipt::visit_default_audit_receipts;
     use storage_ballast_helper::scanner::decision_record::is_decision_id;
 
     let id = id.trim();
     let modern = is_decision_id(&id.to_ascii_lowercase());
     let mut latest = None;
-    let result = visit_default_receipts(|_, time, record| {
-        if record["decision_id"].as_str().is_some_and(|found| {
-            found == id || (modern && found.eq_ignore_ascii_case(id))
-        }) && latest.as_ref().is_none_or(|(previous, _)| time >= *previous) {
+    let result = visit_default_audit_receipts(|_, time, record| {
+        if record["decision_id"]
+            .as_str()
+            .is_some_and(|found| found == id || (modern && found.eq_ignore_ascii_case(id)))
+            && latest
+                .as_ref()
+                .is_none_or(|(previous, _)| time >= *previous)
+        {
             latest = Some((time, record));
         }
     });
@@ -1592,12 +1597,15 @@ fn run_explain(cli: &Cli, args: &ExplainArgs) -> Result<(), CliError> {
         let id = args.id.as_deref().unwrap_or_default().trim();
         let mut reader = storage_ballast_helper::cli::logs::ActivityLogReader::open(path, None)
             .map_err(|error| {
-                CliError::Runtime(format!("cannot open emergency receipt {}: {error}", path.display()))
+                CliError::Runtime(format!(
+                    "cannot open emergency receipt {}: {error}",
+                    path.display()
+                ))
             })?;
         let mut latest = None;
         reader.tail(usize::MAX, false, &mut |line| {
             if let Ok(receipt) = serde_json::from_str::<Value>(line)
-                && storage_ballast_helper::cli::emergency_receipt::is_emergency_completion(&receipt)
+                && storage_ballast_helper::cli::emergency_receipt::is_emergency_receipt(&receipt)
                 && receipt["decision_id"].as_str() == Some(id)
             {
                 latest = Some(receipt);
@@ -1605,7 +1613,10 @@ fn run_explain(cli: &Cli, args: &ExplainArgs) -> Result<(), CliError> {
             Ok(())
         })?;
         let receipt = latest.ok_or_else(|| {
-            CliError::User(format!("no completed deletion with id {id} in {}", path.display()))
+            CliError::User(format!(
+                "no emergency action with id {id} in {}",
+                path.display()
+            ))
         })?;
         return print_emergency_explanation(cli, &receipt);
     }
@@ -1746,7 +1757,10 @@ fn run_explain(cli: &Cli, args: &ExplainArgs) -> Result<(), CliError> {
                 );
                 print!("{}", format_explain(record, level));
                 if let Some(receipt) = &receipt {
-                    println!("  Emergency completion: {}", serde_json::to_string(receipt)?);
+                    println!(
+                        "  Emergency audit record: {}",
+                        serde_json::to_string(receipt)?
+                    );
                 }
                 if let ExplainSource::Sqlite(db) = &source {
                     if let Some(recovery) = recovery_explanation(db, &record.id) {
@@ -8605,7 +8619,10 @@ impl<'a> ScopedBallast<'a> {
     ) -> Result<(), CliError> {
         let mount = self.mount;
         let refused = || {
-            let message = response.error.as_ref().map_or("unknown error", |e| &e.message);
+            let message = response
+                .error
+                .as_ref()
+                .map_or("unknown error", |e| &e.message);
             CliError::Runtime(format!("daemon refused ballast on {mount}: {message}"))
         };
         let malformed = || {
@@ -8638,22 +8655,33 @@ impl<'a> ScopedBallast<'a> {
             if released > requested as u64 {
                 return Err(malformed());
             }
-            (released, (released < requested as u64).then(|| {
-                format!("released {released} of {requested} requested files")
-            }))
+            (
+                released,
+                (released < requested as u64)
+                    .then(|| format!("released {released} of {requested} requested files")),
+            )
         } else {
             let created = number("created")?;
             let skipped = number("skipped_for_floor")?;
             let _existing = number("skipped")?;
             let _bytes = number("bytes")?;
-            (created, (skipped > 0).then(|| {
-                format!("created {created} files; headroom floor prevented {skipped}")
-            }))
+            (
+                created,
+                (skipped > 0).then(|| {
+                    format!("created {created} files; headroom floor prevented {skipped}")
+                }),
+            )
         };
         let reason = if !response.ok {
             Some(refused().to_string())
         } else if !errors.is_empty() {
-            Some(errors.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", "))
+            Some(
+                errors
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            )
         } else {
             incomplete
         };
@@ -8676,7 +8704,9 @@ impl<'a> ScopedBallast<'a> {
         } else {
             "ballast replenish"
         };
-        let exchange = self.request().and_then(|args| control_request(cli, "ballast", &args));
+        let exchange = self
+            .request()
+            .and_then(|args| control_request(cli, "ballast", &args));
         let (socket, response, outcome) = match exchange {
             Ok((socket, response)) => {
                 let outcome = self.check_receipt(&response);
@@ -8695,7 +8725,10 @@ impl<'a> ScopedBallast<'a> {
             OutputMode::Human => {
                 if let Some(pools) = result.and_then(|v| v["pools"].as_array()) {
                     for row in pools {
-                        println!("{command} receipt for {}", row["mount"].as_str().unwrap_or("?"));
+                        println!(
+                            "{command} receipt for {}",
+                            row["mount"].as_str().unwrap_or("?")
+                        );
                         if let Some(fields) = row.as_object() {
                             for (key, value) in fields.iter().filter(|(key, _)| *key != "mount") {
                                 println!("  {key}: {value}");
@@ -11862,12 +11895,18 @@ fn read_live_daemon_state(
         .duration_since(modified)
         .map_err(|_| DaemonStateUnavailable::InvalidPublication)?;
     if age >= Duration::from_secs(DAEMON_STATE_STALE_THRESHOLD_SECS) {
-        return Err(DaemonStateUnavailable::Stale { age_secs: age.as_secs() });
+        return Err(DaemonStateUnavailable::Stale {
+            age_secs: age.as_secs(),
+        });
     }
     let state: Value = serde_json::from_reader(io::BufReader::new(file))
         .map_err(|_| DaemonStateUnavailable::InvalidPublication)?;
     let liveness = detect_daemon_liveness(state_path, service_active);
-    if !liveness.running || state.get("stopped_at").is_some_and(|value| !value.is_null()) {
+    if !liveness.running
+        || state
+            .get("stopped_at")
+            .is_some_and(|value| !value.is_null())
+    {
         return Err(DaemonStateUnavailable::Stopped);
     }
     daemon_reserve_state_is_current(&state, now, liveness.lock.as_ref().map(|lock| lock.pid))
@@ -12932,7 +12971,8 @@ fn run_log(cli: &Cli, args: &LogArgs) -> Result<(), CliError> {
     let log_path = if let Some(path) = &args.emergency_receipt {
         path.as_path()
     } else {
-        config = Config::load(cli.config.as_deref()).map_err(|e| CliError::Runtime(e.to_string()))?;
+        config =
+            Config::load(cli.config.as_deref()).map_err(|e| CliError::Runtime(e.to_string()))?;
         &config.paths.jsonl_log
     };
 
@@ -13039,7 +13079,8 @@ fn emit_emergency_directory(cli: &Cli, args: &LogArgs, dir: &Path) -> Result<(),
 
     if args.follow {
         return Err(CliError::User(
-            "--follow needs an individual receipt file; a receipt directory provides a snapshot".into(),
+            "--follow needs an individual receipt file; a receipt directory provides a snapshot"
+                .into(),
         ));
     }
     let filter = args.r#type.as_deref().map(str::to_ascii_lowercase);
@@ -13083,12 +13124,13 @@ fn emit_deletion_snapshot(cli: &Cli, limit: usize) -> Result<bool, CliError> {
     match Config::load(cli.config.as_deref()) {
         Ok(config) => {
             let path = &config.paths.jsonl_log;
-            let readers = ActivityLogReader::open_retained(path, Some("deletion"), |name, error| {
-                eprintln!(
-                    "Warning: could not open activity log {}: {error}",
-                    name.display()
-                );
-            });
+            let readers =
+                ActivityLogReader::open_retained(path, Some("deletion"), |name, error| {
+                    eprintln!(
+                        "Warning: could not open activity log {}: {error}",
+                        name.display()
+                    );
+                });
             if readers.is_empty() && !found {
                 return Ok(false);
             }
@@ -14786,7 +14828,6 @@ fn scan_report_rows(
     top: usize,
     explain: bool,
 ) -> ScanReportRows {
-
     let mut rows = ScanReportRows {
         candidates: Vec::new(),
         report_only: Vec::new(),
@@ -16376,13 +16417,15 @@ fn run_clean(cli: &Cli, args: &CleanArgs) -> Result<(), CliError> {
             Ok((path, _)) => Some(path.clone()),
             Err(error) => {
                 if output_mode(cli) == OutputMode::Human {
-                    eprintln!("Warning: skipping invalid path {}: {error}", root.requested.display());
+                    eprintln!(
+                        "Warning: skipping invalid path {}: {error}",
+                        root.requested.display()
+                    );
                 }
                 None
             }
         })
         .collect();
-
 
     if root_paths.is_empty() {
         return Err(CliError::User("no valid scan paths found".to_string()));
@@ -16412,8 +16455,9 @@ fn run_clean(cli: &Cli, args: &CleanArgs) -> Result<(), CliError> {
             .collect::<HashSet<_>>(),
         opaque_pruning: matches!(config.scanner.engine, ScannerEngineMode::V2),
     };
-    let walk = storage_ballast_helper::scanner::coverage::CleanupWalk::collect(walker_config, protection)
-        .map_err(|e| CliError::Runtime(e.to_string()))?;
+    let walk =
+        storage_ballast_helper::scanner::coverage::CleanupWalk::collect(walker_config, protection)
+            .map_err(|e| CliError::Runtime(e.to_string()))?;
     let entries = &walk.entries;
     let dir_count = entries.len();
 
@@ -16436,48 +16480,49 @@ fn run_clean(cli: &Cli, args: &CleanArgs) -> Result<(), CliError> {
     let mut open_paths = None;
     let mut active_reference_index = None;
 
-    let scored: Vec<CandidacyScore> = walk.admit(
-        entries
-            .iter()
-            .filter_map(|entry| {
-                // As `sbh scan` and the daemon walk classify (bd-10yj).
-                let (mut candidate, cheap_score, reference_size) =
-                    nominate_cli_entry(entry, &registry, &engine, now, 0.0, args.min_score)?;
-                if !cheap_score.vetoed && cheap_score.total_score >= args.min_score {
-                    candidate.is_open = open_status_for_candidate(
-                        &mut open_paths,
-                        &root_paths,
-                        active_reference_scan,
-                        &entry.path,
-                        reference_size,
-                        candidate.classification.category,
+    let scored: Vec<CandidacyScore> = walk
+        .admit(
+            entries
+                .iter()
+                .filter_map(|entry| {
+                    // As `sbh scan` and the daemon walk classify (bd-10yj).
+                    let (mut candidate, cheap_score, reference_size) =
+                        nominate_cli_entry(entry, &registry, &engine, now, 0.0, args.min_score)?;
+                    if !cheap_score.vetoed && cheap_score.total_score >= args.min_score {
+                        candidate.is_open = open_status_for_candidate(
+                            &mut open_paths,
+                            &root_paths,
+                            active_reference_scan,
+                            &entry.path,
+                            reference_size,
+                            candidate.classification.category,
+                        );
+                        let (active_references, _) = active_references_for_candidate(
+                            &mut active_reference_index,
+                            &root_paths,
+                            active_reference_scan,
+                            &entry.path,
+                            Some(entry.metadata.identity()),
+                            reference_size,
+                            candidate.classification.category,
+                        );
+                        candidate.active_references = active_references;
+                    }
+                    let (mut score, _) = score_candidate_with_deferred_sacred_check(
+                        &engine,
+                        &candidate,
+                        0.0,
+                        &sacred_paths,
+                        |base_score| !base_score.vetoed && base_score.total_score >= args.min_score,
                     );
-                    let (active_references, _) = active_references_for_candidate(
-                        &mut active_reference_index,
-                        &root_paths,
-                        active_reference_scan,
-                        &entry.path,
-                        Some(entry.metadata.identity()),
-                        reference_size,
-                        candidate.classification.category,
-                    );
-                    candidate.active_references = active_references;
-                }
-                let (mut score, _) = score_candidate_with_deferred_sacred_check(
-                    &engine,
-                    &candidate,
-                    0.0,
-                    &sacred_paths,
-                    |base_score| !base_score.vetoed && base_score.total_score >= args.min_score,
-                );
-                score.identity = Some(entry.metadata.identity());
-                Some(score)
-            })
-            .collect(),
-    )
-    .into_iter()
-    .filter(|score| !score.vetoed && score.total_score >= args.min_score)
-    .collect();
+                    score.identity = Some(entry.metadata.identity());
+                    Some(score)
+                })
+                .collect(),
+        )
+        .into_iter()
+        .filter(|score| !score.vetoed && score.total_score >= args.min_score)
+        .collect();
 
     let scan_elapsed = start.elapsed();
 
@@ -16595,7 +16640,13 @@ fn run_clean(cli: &Cli, args: &CleanArgs) -> Result<(), CliError> {
         Vec::new()
     };
     let check = |path: &Path| {
-        clean_mutation_skip(&bindings, &config.scanner, &collector, path, args.target_free)
+        clean_mutation_skip(
+            &bindings,
+            &config.scanner,
+            &collector,
+            path,
+            args.target_free,
+        )
     };
     let (report, confirmation_error) = if args.yes || args.dry_run || plan.candidates.is_empty() {
         (executor.execute(&plan, Some(&check)), None)
@@ -17048,7 +17099,11 @@ fn clean_mount_goal_roots(roots: &[CleanupRoot], batch_plan: &CliCleanupPlan) ->
             .cloned()
             .collect();
         for mut root in capture_cleanup_roots(&paths) {
-            if root.binding.as_ref().is_ok_and(|(_, id)| id.device_id != filesystem.device_id) {
+            if root
+                .binding
+                .as_ref()
+                .is_ok_and(|(_, id)| id.device_id != filesystem.device_id)
+            {
                 root.binding = Err("filesystem changed after cleanup planning".into());
             }
             extra.push(root);
@@ -17444,14 +17499,11 @@ fn run_check(cli: &Cli, args: &CheckArgs) -> Result<(), CliError> {
     // failure of its own once the plain threshold passes (Check 2.7).
     let observed_at = chrono::Utc::now();
     let daemon_state = read_live_daemon_state(&config.paths.state_file, observed_at, None);
-    let unprotected = daemon_state
-        .as_ref()
-        .ok()
-        .and_then(|state| {
-            let incident = unprotected_pressure_at(state, &capacity.mount_point, observed_at)?;
-            check_mount_rate(state, &check_path, &capacity, observed_at).ok()?;
-            Some(incident)
-        });
+    let unprotected = daemon_state.as_ref().ok().and_then(|state| {
+        let incident = unprotected_pressure_at(state, &capacity.mount_point, observed_at)?;
+        check_mount_rate(state, &check_path, &capacity, observed_at).ok()?;
+        Some(incident)
+    });
     let unprotected_json = unprotected.as_ref().map_or(Value::Null, |u| {
         json!({
             "reason": UNPROTECTED_PRESSURE,
@@ -17677,13 +17729,17 @@ fn run_check(cli: &Cli, args: &CheckArgs) -> Result<(), CliError> {
     if let Some(predict_minutes) = args.predict {
         let window_secs = predict_minutes as f64 * 60.0;
         let min_confidence = config.pressure.prediction.min_confidence;
-        let forecast = daemon_state.as_ref().map_err(ToString::to_string).and_then(|state| {
-            let (rate, age) = check_mount_rate(state, &check_path, &capacity, chrono::Utc::now())
-                .map_err(str::to_owned)?;
-            MountForecast::from_rate(rate)
-                .map(|forecast| (forecast.remaining_after(age), age))
-                .ok_or_else(|| "daemon rate is malformed".to_string())
-        });
+        let forecast = daemon_state
+            .as_ref()
+            .map_err(ToString::to_string)
+            .and_then(|state| {
+                let (rate, age) =
+                    check_mount_rate(state, &check_path, &capacity, chrono::Utc::now())
+                        .map_err(str::to_owned)?;
+                MountForecast::from_rate(rate)
+                    .map(|forecast| (forecast.remaining_after(age), age))
+                    .ok_or_else(|| "daemon rate is malformed".to_string())
+            });
         match forecast {
             Ok((forecast, age)) => {
                 forecast_json = forecast.to_json(min_confidence);
@@ -17696,7 +17752,8 @@ fn run_check(cli: &Cli, args: &CheckArgs) -> Result<(), CliError> {
                     window_secs,
                 ) {
                     let runway_unknown = forecast.runway_unknown();
-                    let reported_seconds = forecast.acting_seconds_to_red().filter(|_| !runway_unknown);
+                    let reported_seconds =
+                        forecast.acting_seconds_to_red().filter(|_| !runway_unknown);
                     let minutes_left = reported_seconds.map(|seconds| seconds / 60.0);
                     let (boundary, seconds_left, target_seconds, reason) = match failure {
                         CheckRunwayFailure::Target(seconds) => (
@@ -17709,7 +17766,11 @@ fn run_check(cli: &Cli, args: &CheckArgs) -> Result<(), CliError> {
                             "red".to_string(),
                             seconds,
                             None,
-                            if runway_unknown { "forecast_runway_unknown" } else { "predicted_red_within_window" },
+                            if runway_unknown {
+                                "forecast_runway_unknown"
+                            } else {
+                                "predicted_red_within_window"
+                            },
                         ),
                     };
                     match output_mode(cli) {
@@ -17777,8 +17838,12 @@ fn run_check(cli: &Cli, args: &CheckArgs) -> Result<(), CliError> {
                     }
                     return Err(CliError::User(
                         match failure {
-                            CheckRunwayFailure::Target(_) => "predicted free space below target within window",
-                            CheckRunwayFailure::Red(_) if runway_unknown => "forecast cannot establish the requested headroom window",
+                            CheckRunwayFailure::Target(_) => {
+                                "predicted free space below target within window"
+                            }
+                            CheckRunwayFailure::Red(_) if runway_unknown => {
+                                "forecast cannot establish the requested headroom window"
+                            }
                             CheckRunwayFailure::Red(_) => "predicted red within window",
                         }
                         .to_string(),
@@ -17920,7 +17985,10 @@ fn unprotected_pressure_at(
     now: chrono::DateTime<chrono::Utc>,
 ) -> Option<UnprotectedMount> {
     let wanted = mount.to_str()?;
-    let mut matches = state.get("mount_controllers")?.as_array()?.iter()
+    let mut matches = state
+        .get("mount_controllers")?
+        .as_array()?
+        .iter()
         .filter(|record| record.get("mount").and_then(Value::as_str) == Some(wanted));
     let controller = matches.next()?;
     if matches.next().is_some() {
@@ -18303,8 +18371,12 @@ fn check_mount_rate<'a>(
         .and_then(|mount| state.get("rates")?.get(mount))
         .ok_or("daemon has no rate for this mount")?;
     let binding: storage_ballast_helper::daemon::self_monitor::MountRateObservation =
-        serde_json::from_value(rate.get("observation").ok_or("daemon rate lacks mount evidence")?.clone())
-            .map_err(|_| "daemon rate has invalid mount evidence")?;
+        serde_json::from_value(
+            rate.get("observation")
+                .ok_or("daemon rate lacks mount evidence")?
+                .clone(),
+        )
+        .map_err(|_| "daemon rate has invalid mount evidence")?;
     let age = binding
         .age_for_target(target, capacity, now)
         .ok_or("filesystem observation expired or target mount changed")?;
@@ -18785,18 +18857,24 @@ fn cleanup_root_skip(
     else {
         return Some(SkipReason::IdentityMismatch);
     };
-    let (Ok(resolved), Ok(identity)) = (path.canonicalize(), identity_for_path(path, follow_symlinks)) else {
+    let (Ok(resolved), Ok(identity)) = (
+        path.canonicalize(),
+        identity_for_path(path, follow_symlinks),
+    ) else {
         return Some(SkipReason::IdentityUnavailable);
     };
     let live_binding = |scope: &Path| {
         let actual = identity_for_path(scope, false).ok()?;
-        roots.iter().any(|root| {
-            root.binding.as_ref().is_ok_and(|(original, expected)| {
-                original == scope
-                    && *expected == actual
-                    && root.requested.canonicalize().ok().as_deref() == Some(scope)
+        roots
+            .iter()
+            .any(|root| {
+                root.binding.as_ref().is_ok_and(|(original, expected)| {
+                    original == scope
+                        && *expected == actual
+                        && root.requested.canonicalize().ok().as_deref() == Some(scope)
+                })
             })
-        }).then_some(actual)
+            .then_some(actual)
     };
     let Some(owner_identity) = live_binding(owner) else {
         return Some(SkipReason::IdentityMismatch);
@@ -18830,21 +18908,27 @@ fn cleanup_root_skip(
     // broader root. Another still-live binding to its exact path suffices.
     for root in roots {
         match &root.binding {
-            Ok((nested, _)) if nested != owner
-                && (nested.starts_with(path) || nested.starts_with(&resolved))
-                && live_binding(nested).is_none() => {
-                    return Some(SkipReason::IdentityMismatch);
-                }
-            Err(_) if root.requested.canonicalize().is_ok_and(|appeared| {
-                // A new boundary on either side of a followed link also
-                // protects the candidate's descendants and ancestors.
-                let overlaps = |candidate: &Path, scope: &Path| {
-                    appeared.starts_with(scope)
-                        && (candidate.starts_with(&appeared) || appeared.starts_with(candidate))
-                };
-                (overlaps(path, owner) || overlaps(&resolved, destination_owner))
-                    && live_binding(&appeared).is_none()
-            }) => return Some(SkipReason::IdentityUnavailable),
+            Ok((nested, _))
+                if nested != owner
+                    && (nested.starts_with(path) || nested.starts_with(&resolved))
+                    && live_binding(nested).is_none() =>
+            {
+                return Some(SkipReason::IdentityMismatch);
+            }
+            Err(_)
+                if root.requested.canonicalize().is_ok_and(|appeared| {
+                    // A new boundary on either side of a followed link also
+                    // protects the candidate's descendants and ancestors.
+                    let overlaps = |candidate: &Path, scope: &Path| {
+                        appeared.starts_with(scope)
+                            && (candidate.starts_with(&appeared) || appeared.starts_with(candidate))
+                    };
+                    (overlaps(path, owner) || overlaps(&resolved, destination_owner))
+                        && live_binding(&appeared).is_none()
+                }) =>
+            {
+                return Some(SkipReason::IdentityUnavailable);
+            }
             _ => {}
         }
     }
@@ -18916,8 +19000,8 @@ fn observe_recovery_goals<'a>(
                     goal.available_bytes = Some(stats.available_bytes);
                     goal.total_bytes = Some(stats.total_bytes);
                     goal.free_pct = Some(stats.free_pct());
-                    goal.targets_met =
-                        stats.available_bytes >= recovery_target_count(stats.total_bytes, target_free);
+                    goal.targets_met = stats.available_bytes
+                        >= recovery_target_count(stats.total_bytes, target_free);
                     if let (Some(inodes), Some(percentage)) = (inodes, target_inodes) {
                         let target = recovery_target_count(inodes.total, percentage);
                         goal.total_inodes = Some(inodes.total);
@@ -18978,7 +19062,7 @@ fn confirmed_quarantine_record(reviewed: &QuarantineRecord, fresh: &QuarantineRe
 fn drain_emergency_quarantine(
     roots: &[PathBuf],
     args: &EmergencyArgs,
-    mut receipt: impl FnMut(&QuarantineCompletion),
+    mut receipt: impl FnMut(&QuarantineRecord, &str, QuarantineReceiptOutcome<'_>),
     mut record: impl FnMut(Vec<QuarantineCompletion>),
     pressure_check: SkipCheck<'_>,
     mut confirm: impl FnMut(&Path, &[QuarantineRecord]) -> Result<bool, CliError>,
@@ -19210,7 +19294,9 @@ fn recovery_target_result(goals: &[RecoveryGoal], report: &DeletionReport) -> Re
         .iter()
         .any(|goal| goal.required && goal.issue.is_some())
     {
-        let message = "recovery targets could not be verified; inspect the per-filesystem recovery report".to_string();
+        let message =
+            "recovery targets could not be verified; inspect the per-filesystem recovery report"
+                .to_string();
         return Err(if report.items_deleted > 0 {
             CliError::Partial(message)
         } else {
@@ -19235,8 +19321,8 @@ fn run_emergency(cli: &Cli, args: &EmergencyArgs) -> Result<(), CliError> {
     require_emergency_recovery_target(args)?;
     let start = std::time::Instant::now();
 
-    // Use defaults only — no config file or pre-cleanup ledger writes.
-    // Completed quarantine removals persist best-effort receipts after reclaim.
+    // Use defaults only — no config file or pre-cleanup activity ledger writes.
+    // The independent emergency receipts record attempts and their outcomes.
     let config = Config::default();
 
     // Determine scan roots: CLI paths, then fall back to defaults.
@@ -19298,7 +19384,14 @@ fn run_emergency(cli: &Cli, args: &EmergencyArgs) -> Result<(), CliError> {
         }
         let (plan, report) = empty_emergency_batch();
         finish_emergency_report(
-            cli, &plan, report, quarantine, 0, start.elapsed(), &goals, None,
+            cli,
+            &plan,
+            report,
+            quarantine,
+            0,
+            start.elapsed(),
+            &goals,
+            None,
         )?;
         Ok(true)
     };
@@ -19315,7 +19408,7 @@ fn run_emergency(cli: &Cli, args: &EmergencyArgs) -> Result<(), CliError> {
     let quarantine = drain_emergency_quarantine(
         &root_paths,
         args,
-        |completion| receipts.purge(completion),
+        |record, attempt_id, outcome| receipts.purge(record, attempt_id, outcome),
         |completed| record_quarantine_completions(&config.paths.sqlite_db, completed),
         &pressure_check,
         |root, records| {
@@ -19349,8 +19442,9 @@ fn run_emergency(cli: &Cli, args: &EmergencyArgs) -> Result<(), CliError> {
             .collect::<HashSet<_>>(),
         opaque_pruning: matches!(config.scanner.engine, ScannerEngineMode::V2),
     };
-    let walk = storage_ballast_helper::scanner::coverage::CleanupWalk::collect(walker_config, protection)
-        .map_err(|e| CliError::Runtime(e.to_string()))?;
+    let walk =
+        storage_ballast_helper::scanner::coverage::CleanupWalk::collect(walker_config, protection)
+            .map_err(|e| CliError::Runtime(e.to_string()))?;
     let entries = &walk.entries;
     let dir_count = entries.len();
 
@@ -19435,8 +19529,11 @@ fn run_emergency(cli: &Cli, args: &EmergencyArgs) -> Result<(), CliError> {
         excluded_paths: config.scanner.excluded_paths,
         ..Default::default()
     };
-    let executor = DeletionExecutor::new(deletion_config, None)
-        .with_unlink_receipt(move |candidate, metadata| receipts.unlink(candidate, metadata));
+    let executor = DeletionExecutor::new(deletion_config, None).with_unlink_receipt(
+        move |candidate, metadata, attempt_id, outcome| {
+            receipts.unlink(candidate, metadata, attempt_id, outcome);
+        },
+    );
     // A child or alias can carry the veto that protects a whole deletion scope.
     // Admit the complete walk before applying emergency Review eligibility.
     let plan = executor.plan(walk.admit(scored));
@@ -21322,12 +21419,26 @@ mod tests {
     fn clean_requires_an_executable_byte_target_for_verification() {
         for args in [
             vec!["sbh", "clean", "--require-target"],
-            vec!["sbh", "clean", "--require-target", "--target-free=10", "--dry-run"],
-            vec!["sbh", "clean", "--require-target", "--target-free=10", "--thin-local-snapshots"],
+            vec![
+                "sbh",
+                "clean",
+                "--require-target",
+                "--target-free=10",
+                "--dry-run",
+            ],
+            vec![
+                "sbh",
+                "clean",
+                "--require-target",
+                "--target-free=10",
+                "--thin-local-snapshots",
+            ],
         ] {
             assert!(Cli::try_parse_from(args).is_err());
         }
-        assert!(Cli::try_parse_from(["sbh", "clean", "--require-target", "--target-free=10"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["sbh", "clean", "--require-target", "--target-free=10"]).is_ok()
+        );
     }
 
     #[test]
@@ -21353,18 +21464,31 @@ mod tests {
     fn scoped_ballast_sends_only_the_named_mount() {
         let args_for = |argv: &[&str]| {
             let cli = Cli::try_parse_from(argv).unwrap();
-            let Command::Ballast(args) = cli.command else { panic!("expected ballast"); };
-            args.command.as_ref().and_then(ScopedBallast::from_command).map(|s| s.request())
+            let Command::Ballast(args) = cli.command else {
+                panic!("expected ballast");
+            };
+            args.command
+                .as_ref()
+                .and_then(ScopedBallast::from_command)
+                .map(|s| s.request())
         };
         assert_eq!(
-            args_for(&["sbh", "ballast", "release", "3", "--mount", "/data set"]).unwrap().unwrap(),
+            args_for(&["sbh", "ballast", "release", "3", "--mount", "/data set"])
+                .unwrap()
+                .unwrap(),
             json!({"release": 3, "mount": "/data set"})
         );
         assert_eq!(
-            args_for(&["sbh", "ballast", "replenish", "--mount", "/"]).unwrap().unwrap(),
+            args_for(&["sbh", "ballast", "replenish", "--mount", "/"])
+                .unwrap()
+                .unwrap(),
             json!({"replenish": true, "mount": "/"})
         );
-        assert!(args_for(&["sbh", "ballast", "release", "0", "--mount", "/"]).unwrap().is_err());
+        assert!(
+            args_for(&["sbh", "ballast", "release", "0", "--mount", "/"])
+                .unwrap()
+                .is_err()
+        );
         assert!(args_for(&["sbh", "ballast", "release", "1"]).is_none());
         assert!(args_for(&["sbh", "ballast", "replenish"]).is_none());
         for path in ["", "data", "/data/../other", "/data/./child", "/a\0b"] {
@@ -21375,18 +21499,35 @@ mod tests {
     #[test]
     fn scoped_ballast_release_validates_target_and_preserves_partial_receipts() {
         use storage_ballast_helper::daemon::control::ControlResponse;
-        let release = ScopedBallast { mount: "/data", release: Some(2) };
-        let row = |mount, released| json!({
-            "mount": mount, "released": released, "bytes_freed": 123, "warnings": [], "errors": []
-        });
+        let release = ScopedBallast {
+            mount: "/data",
+            release: Some(2),
+        };
+        let row = |mount, released| {
+            json!({
+                "mount": mount, "released": released, "bytes_freed": 123, "warnings": [], "errors": []
+            })
+        };
         let receipt = |pools: Value| ControlResponse::success(json!({"pools": pools}));
-        assert!(release.check_receipt(&receipt(json!([row("/data", 2)]))).is_ok());
+        assert!(
+            release
+                .check_receipt(&receipt(json!([row("/data", 2)])))
+                .is_ok()
+        );
         for pools in [
-            json!([]), json!([row("/other", 2)]), json!([row("/data", 3)]),
+            json!([]),
+            json!([row("/other", 2)]),
+            json!([row("/data", 3)]),
             json!([row("/data", 2), row("/other", 1)]),
             json!([{"mount": "/data", "released": 2}]),
         ] {
-            assert_eq!(release.check_receipt(&receipt(pools)).unwrap_err().exit_code(), 2);
+            assert_eq!(
+                release
+                    .check_receipt(&receipt(pools))
+                    .unwrap_err()
+                    .exit_code(),
+                2
+            );
         }
         let mut partial = receipt(json!([row("/data", 1)]));
         assert_eq!(release.check_receipt(&partial).unwrap_err().exit_code(), 4);
@@ -21394,24 +21535,50 @@ mod tests {
         partial.error = ControlResponse::failure("failed", "deadline expired").error;
         assert_eq!(release.check_receipt(&partial).unwrap_err().exit_code(), 4);
         assert_eq!(partial.result["pools"][0]["bytes_freed"], 123);
-        assert_eq!(release.check_receipt(&receipt(json!([row("/data", 0)]))).unwrap_err().exit_code(), 1);
+        assert_eq!(
+            release
+                .check_receipt(&receipt(json!([row("/data", 0)])))
+                .unwrap_err()
+                .exit_code(),
+            1
+        );
     }
 
     #[test]
     fn scoped_ballast_replenish_distinguishes_full_pool_floor_and_missing_pool() {
         use storage_ballast_helper::daemon::control::ControlResponse;
-        let replenish = ScopedBallast { mount: "/data", release: None };
-        let receipt = |created, skipped, floor| ControlResponse::success(json!({
-            "pools": [{"mount": "/data", "created": created, "skipped": skipped,
-                       "skipped_for_floor": floor, "bytes": 0, "errors": []}]
-        }));
+        let replenish = ScopedBallast {
+            mount: "/data",
+            release: None,
+        };
+        let receipt = |created, skipped, floor| {
+            ControlResponse::success(json!({
+                "pools": [{"mount": "/data", "created": created, "skipped": skipped,
+                           "skipped_for_floor": floor, "bytes": 0, "errors": []}]
+            }))
+        };
         assert!(replenish.check_receipt(&receipt(0, 3, 0)).is_ok());
-        assert_eq!(replenish.check_receipt(&receipt(0, 0, 1)).unwrap_err().exit_code(), 1);
-        assert_eq!(replenish.check_receipt(&receipt(1, 0, 1)).unwrap_err().exit_code(), 4);
+        assert_eq!(
+            replenish
+                .check_receipt(&receipt(0, 0, 1))
+                .unwrap_err()
+                .exit_code(),
+            1
+        );
+        assert_eq!(
+            replenish
+                .check_receipt(&receipt(1, 0, 1))
+                .unwrap_err()
+                .exit_code(),
+            4
+        );
         let missing = ControlResponse::success(json!({
             "pools": [{"mount": "/data", "created": 0, "note": "no pool on this mount"}]
         }));
-        assert_eq!(replenish.check_receipt(&missing).unwrap_err().exit_code(), 1);
+        assert_eq!(
+            replenish.check_receipt(&missing).unwrap_err().exit_code(),
+            1
+        );
     }
 
     #[test]
@@ -23127,10 +23294,13 @@ mod tests {
             .unwrap();
             let outer = root.join("outer");
             let paths = [&parent, &outer, &safe];
-            let scores: Vec<_> = paths.into_iter().map(|path| {
-                assert!(walk.entries.iter().any(|entry| entry.path == *path));
-                clean_receipt_candidate(path)
-            }).collect();
+            let scores: Vec<_> = paths
+                .into_iter()
+                .map(|path| {
+                    assert!(walk.entries.iter().any(|entry| entry.path == *path));
+                    clean_receipt_candidate(path)
+                })
+                .collect();
             let parent_verdict = if max_depth == 1 {
                 WalkRejection::Uncovered
             } else {
@@ -23138,7 +23308,11 @@ mod tests {
             };
             assert_eq!(
                 walk.rejections(&scores),
-                [parent_verdict, WalkRejection::Uncovered, WalkRejection::Admitted]
+                [
+                    parent_verdict,
+                    WalkRejection::Uncovered,
+                    WalkRejection::Admitted
+                ]
             );
             let allowed = walk.admit(scores);
             assert!(allowed.iter().any(|row| row.path == safe));
@@ -23209,9 +23383,18 @@ mod tests {
             is_readonly: false,
         };
         let config = Config::default();
-        assert_eq!(cli_filesystem_target(&config, &stats, Some(50.0)).1, Some(1));
-        let recovered = FsStats { available_bytes: 51, ..stats };
-        assert_eq!(cli_filesystem_target(&config, &recovered, Some(50.0)).1, Some(0));
+        assert_eq!(
+            cli_filesystem_target(&config, &stats, Some(50.0)).1,
+            Some(1)
+        );
+        let recovered = FsStats {
+            available_bytes: 51,
+            ..stats
+        };
+        assert_eq!(
+            cli_filesystem_target(&config, &recovered, Some(50.0)).1,
+            Some(0)
+        );
     }
 
     #[cfg(unix)]
@@ -23549,26 +23732,45 @@ mod tests {
                 },
                 None,
             )
-            .with_unlink_receipt(move |score, metadata| receipts.unlink(score, metadata));
+            .with_unlink_receipt(move |score, metadata, attempt_id, outcome| {
+                receipts.unlink(score, metadata, attempt_id, outcome);
+            });
             let plan = executor.plan(vec![candidate]);
             assert!(!receipt_dir.exists());
             if interactive {
-                let declined = executor.execute_confirmed(&plan, None, |_, _| {
-                    Ok::<_, ()>(DeletionConfirmation::Decline)
-                }).unwrap();
+                let declined = executor
+                    .execute_confirmed(&plan, None, |_, _| {
+                        Ok::<_, ()>(DeletionConfirmation::Decline)
+                    })
+                    .unwrap();
                 assert_eq!(declined.items_deleted, 0);
                 assert!(!receipt_dir.exists());
-                let accepted = executor.execute_confirmed(&plan, None, |_, _| {
-                    Ok::<_, ()>(DeletionConfirmation::Accept)
-                }).unwrap();
+                let accepted = executor
+                    .execute_confirmed(&plan, None, |_, _| {
+                        Ok::<_, ()>(DeletionConfirmation::Accept)
+                    })
+                    .unwrap();
                 assert_eq!(accepted.items_deleted, 1);
             } else {
                 assert_eq!(executor.execute(&plan, None).items_deleted, 1);
             }
             assert!(!target.exists());
-            let file = std::fs::read_dir(&receipt_dir).unwrap().next().unwrap().unwrap().path();
+            let file = std::fs::read_dir(&receipt_dir)
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
             let data = std::fs::read_to_string(file).unwrap();
-            let event: Value = serde_json::from_str(&data).unwrap();
+            let events: Vec<Value> = data
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(events.len(), 2);
+            assert_eq!(events[0]["event"], "emergency_deletion_attempt");
+            let event = &events[1];
+            assert_eq!(event["event"], "emergency_deletion");
+            assert_eq!(events[0]["attempt_id"], event["attempt_id"]);
             assert_eq!(event["decision_id"], id);
             assert_eq!(event["path"].as_str(), target.to_str());
             assert_eq!(event["kind"], "RustTarget");
@@ -23852,7 +24054,10 @@ mod tests {
                 clean_receipt_candidate(&linked),
                 clean_receipt_candidate(&root.join("local")),
             ];
-            assert_eq!(walk.rejections(&scores), [expected, WalkRejection::Admitted]);
+            assert_eq!(
+                walk.rejections(&scores),
+                [expected, WalkRejection::Admitted]
+            );
             assert_eq!(
                 cleanup_root_skip(&roots, &linked, true, false),
                 (expected == WalkRejection::Uncovered).then_some(SkipReason::IdentityMismatch),
@@ -23895,7 +24100,10 @@ mod tests {
             )
             .unwrap();
         assert_eq!(report.skipped_by_reason.get("identity_mismatch"), Some(&1));
-        assert_eq!(std::fs::read(relocated.join("file.o")).unwrap(), b"retained");
+        assert_eq!(
+            std::fs::read(relocated.join("file.o")).unwrap(),
+            b"retained"
+        );
     }
 
     #[cfg(unix)]
@@ -23922,7 +24130,10 @@ mod tests {
         std::fs::rename(&nested, root.join("moved-aside")).unwrap();
         std::fs::create_dir(&nested).unwrap();
         assert_eq!(check(&nested), Some(SkipReason::IdentityMismatch));
-        assert_eq!(cleanup_root_skip(&roots, &shortcut, true, false), Some(SkipReason::IdentityMismatch));
+        assert_eq!(
+            cleanup_root_skip(&roots, &shortcut, true, false),
+            Some(SkipReason::IdentityMismatch)
+        );
         assert_eq!(check(&artifact), Some(SkipReason::IdentityMismatch));
         assert_eq!(check(&peer), None);
     }
@@ -23976,7 +24187,8 @@ mod tests {
         let roots = capture_cleanup_roots(&[parent.clone(), alias.clone(), peer.clone()]);
         let config = Config::default();
         let collector = emergency_test_collector(&[(&parent, 50)]);
-        let check = |path: &Path| clean_mutation_skip(&roots, &config.scanner, &collector, path, None);
+        let check =
+            |path: &Path| clean_mutation_skip(&roots, &config.scanner, &collector, path, None);
         let executor = DeletionExecutor::new(
             DeletionConfig {
                 check_open_files: false,
@@ -24002,7 +24214,10 @@ mod tests {
         let records = QuarantineStore::under(&peer).records().unwrap();
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].original_path, selected);
-        assert_eq!(std::fs::read(&records[0].quarantine_path).unwrap(), b"clear");
+        assert_eq!(
+            std::fs::read(&records[0].quarantine_path).unwrap(),
+            b"clear"
+        );
     }
 
     #[cfg(unix)]
@@ -24112,10 +24327,8 @@ mod tests {
             assert!(require_emergency_recovery_target(&args).is_err());
         }
 
-        let cli = Cli::try_parse_from([
-            "sbh", "emergency", "--target-free", "25", "--force",
-        ])
-        .unwrap();
+        let cli =
+            Cli::try_parse_from(["sbh", "emergency", "--target-free", "25", "--force"]).unwrap();
         let Command::Emergency(forced) = cli.command else {
             panic!("expected emergency");
         };
@@ -24450,7 +24663,7 @@ mod tests {
         let drain = drain_emergency_quarantine(
             std::slice::from_ref(&old),
             &args,
-            |_| {},
+            |_, _, _| {},
             |completed| record_quarantine_completions(&ledger, completed),
             &check,
             |_, _| {
@@ -24687,7 +24900,7 @@ mod tests {
         let report = drain_emergency_quarantine(
             std::slice::from_ref(&root),
             &args,
-            |_| {},
+            |_, _, _| {},
             |completed| record_quarantine_completions(&ledger, completed),
             &check,
             |_, records| {
@@ -24945,7 +25158,7 @@ mod tests {
             let report = drain_emergency_quarantine(
                 std::slice::from_ref(&root),
                 &EmergencyArgs::default(),
-                |_| {},
+                |_, _, _| {},
                 |completed| record_quarantine_completions(&ledger, completed),
                 &|path| target_free_skip(&collector, path, 10.0),
                 |root, records| {
@@ -24986,7 +25199,7 @@ mod tests {
         let quarantine = drain_emergency_quarantine(
             std::slice::from_ref(&root),
             &args,
-            |_| {},
+            |_, _, _| {},
             |completed| record_quarantine_completions(&ledger, completed),
             &|path| target_free_skip(&collector, path, args.target_free),
             |_, _| panic!("unavailable pressure must be held before prompting"),
@@ -25040,7 +25253,7 @@ mod tests {
                 yes: true,
                 ..EmergencyArgs::default()
             },
-            |completion| receipts.purge(completion),
+            |record, attempt_id, outcome| receipts.purge(record, attempt_id, outcome),
             |batch| assert_eq!(batch.len(), 1),
             &|_| {
                 if store.root().join("first.json").exists() {
@@ -25054,7 +25267,12 @@ mod tests {
                     .unwrap()
                     .unwrap()
                     .path();
-                let receipt: Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+                let data = std::fs::read_to_string(file).unwrap();
+                let events: Vec<Value> = data
+                    .lines()
+                    .map(|line| serde_json::from_str(line).unwrap())
+                    .collect();
+                let receipt = events.last().unwrap();
                 assert_eq!(receipt["decision_id"], "first");
                 assert_eq!(receipt["event"], "emergency_quarantine_deletion");
                 checked.set(true);
@@ -25078,7 +25296,7 @@ mod tests {
         let report = drain_emergency_quarantine(
             std::slice::from_ref(&root),
             &EmergencyArgs::default(),
-            |_| {},
+            |_, _, _| {},
             |completed| record_quarantine_completions(&root.join("activity.sqlite3"), completed),
             &|path| target_free_skip(&collector, path, 10.0),
             |root, records| {
@@ -25128,7 +25346,7 @@ mod tests {
                 yes: true,
                 ..EmergencyArgs::default()
             },
-            |_| {},
+            |_, _, _| {},
             |completed| record_quarantine_completions(&root.join("activity.sqlite3"), completed),
             &|path| target_free_skip(&collector, path, 10.0),
             |_, _| panic!("--yes must not prompt"),
@@ -25166,7 +25384,7 @@ mod tests {
                 yes: true,
                 ..EmergencyArgs::default()
             },
-            |_| {},
+            |_, _, _| {},
             |completed| record_quarantine_completions(&root.join("activity.sqlite3"), completed),
             &|path| target_free_skip(&collector, path, 10.0),
             |_, _| panic!("--yes must not prompt"),
@@ -25545,8 +25763,7 @@ mod tests {
         let scores = vec![large, small];
         for top in [0, 1, 2] {
             let entries = scores.iter().cloned().map(observed_scan_entry).collect();
-            let rows =
-                scan_report_rows(entries, vec![WalkRejection::Admitted; 2], 0.5, top, false);
+            let rows = scan_report_rows(entries, vec![WalkRejection::Admitted; 2], 0.5, top, false);
             let displayed = rows.displayed_candidates(top);
             assert_eq!(displayed.len(), top);
             let displayed_bytes: u64 = displayed.iter().map(|entry| entry.score.size_bytes).sum();
@@ -25819,7 +26036,7 @@ mod tests {
         let table = [
             ("/", Some(("orange", "none"))),
             ("/data", None),
-            ("/srv", None), // Yellow is not a check failure.
+            ("/srv", None),  // Yellow is not a check failure.
             ("/pool", None), // no authoritative pool observation
             ("/nope", None),
         ];
@@ -25896,15 +26113,21 @@ mod tests {
             read_live_daemon_state(&path, chrono::Utc::now(), None),
             Err(DaemonStateUnavailable::Missing)
         );
-        let _lock = storage_ballast_helper::daemon::self_monitor::DaemonLock::acquire(&path).unwrap();
+        let _lock =
+            storage_ballast_helper::daemon::self_monitor::DaemonLock::acquire(&path).unwrap();
         let now = chrono::Utc::now();
-        std::fs::write(&path, json!({
-            "pid": std::process::id(),
-            "schema_version": 2,
-            "last_updated": now.to_rfc3339(),
-            "rates": {"/data": {"bytes_per_sec": 2048.5, "accel": 1.5, "confidence": 0.8,
-                                "seconds_to_red": 1200.0, "seconds_to_full": 4000.0}}
-        }).to_string()).unwrap();
+        std::fs::write(
+            &path,
+            json!({
+                "pid": std::process::id(),
+                "schema_version": 2,
+                "last_updated": now.to_rfc3339(),
+                "rates": {"/data": {"bytes_per_sec": 2048.5, "accel": 1.5, "confidence": 0.8,
+                                    "seconds_to_red": 1200.0, "seconds_to_full": 4000.0}}
+            })
+            .to_string(),
+        )
+        .unwrap();
         let fresh = read_live_daemon_state(&path, chrono::Utc::now(), None).unwrap();
         assert_eq!(
             MountForecast::from_rate(&fresh["rates"]["/data"]),
@@ -25924,7 +26147,9 @@ mod tests {
         filetime::set_file_mtime(&path, filetime::FileTime::from_system_time(old)).unwrap();
         assert_eq!(
             read_live_daemon_state(&path, now, None),
-            Err(DaemonStateUnavailable::Stale { age_secs: DAEMON_STATE_STALE_THRESHOLD_SECS })
+            Err(DaemonStateUnavailable::Stale {
+                age_secs: DAEMON_STATE_STALE_THRESHOLD_SECS
+            })
         );
     }
 
@@ -25951,7 +26176,12 @@ mod tests {
         let mut capacity = detect_platform().unwrap().capacity(Path::new(".")).unwrap();
         capacity.mount_point = PathBuf::from("/data");
         assert_eq!(
-            check_mount_rate(&legacy_state, Path::new("/data"), &capacity, chrono::Utc::now()),
+            check_mount_rate(
+                &legacy_state,
+                Path::new("/data"),
+                &capacity,
+                chrono::Utc::now()
+            ),
             Err("daemon rate lacks mount evidence")
         );
     }

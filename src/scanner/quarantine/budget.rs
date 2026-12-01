@@ -56,8 +56,9 @@ impl PurgeBudget {
 mod tests {
     use super::*;
     use crate::scanner::quarantine::{
-        DrainOutcome, QuarantineRecord, QuarantineStore, RecoveryState,
+        DrainOutcome, QuarantineReceiptOutcome, QuarantineRecord, QuarantineStore, RecoveryState,
     };
+    use std::cell::Cell;
     use std::fs;
     use std::path::Path;
     use std::time::Duration;
@@ -121,6 +122,245 @@ mod tests {
         assert_eq!(remaining_files(&record), 8);
         assert_eq!(store.record("zero").unwrap(), Some(record));
         assert!(!store.root().join("zero.stuck").exists());
+    }
+
+    #[test]
+    fn emergency_receipt_precedes_mutation_and_completion_releases_the_store_lock() {
+        let temp = tempfile::tempdir().unwrap();
+        let (store, record) = held_tree(temp.path(), "audited", 8);
+        let mut events = Vec::new();
+        let outcome = store
+            .drain_emergency_with_receipts(
+                1_000,
+                |_| true,
+                |_| true,
+                |fresh, attempt, outcome| {
+                    assert_eq!(fresh, &record);
+                    let phase = match outcome {
+                        QuarantineReceiptOutcome::Attempt => {
+                            assert_eq!(remaining_files(fresh), 8);
+                            assert!(store.root().join("audited.intact").exists());
+                            "attempt"
+                        }
+                        QuarantineReceiptOutcome::Completed(completed) => {
+                            assert_eq!(completed.record.inode, record.inode);
+                            assert!(!record.quarantine_path.exists());
+                            // Even a missing-id purge takes the store lock again.
+                            // The outcome observer must not hold the purge's lock.
+                            assert_eq!(store.purge("audited").unwrap(), 0);
+                            "completed"
+                        }
+                        other => panic!("unexpected audit outcome: {other:?}"),
+                    };
+                    events.push((attempt.to_owned(), phase));
+                },
+            )
+            .unwrap();
+        assert_eq!(outcome.counts(), (1, record.size_bytes));
+        assert_eq!(outcome.completed.len(), 1);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].0, events[1].0);
+        assert!(!events[0].0.is_empty());
+        assert_eq!((events[0].1, events[1].1), ("attempt", "completed"));
+    }
+
+    #[test]
+    fn emergency_receipt_wait_cannot_preserve_withdrawn_pressure_authority() {
+        let temp = tempfile::tempdir().unwrap();
+        let (store, record) = held_tree(temp.path(), "withdrawn", 8);
+        let allowed = Cell::new(true);
+        let mut events = Vec::new();
+        let outcome = store
+            .drain_emergency_with_receipts(
+                1_000,
+                |_| true,
+                |_| allowed.get(),
+                |fresh, attempt, outcome| {
+                    assert_eq!(fresh, &record);
+                    let phase = match outcome {
+                        QuarantineReceiptOutcome::Attempt => {
+                            allowed.set(false);
+                            "attempt"
+                        }
+                        QuarantineReceiptOutcome::Cancelled => {
+                            assert_eq!(store.record("withdrawn").unwrap(), Some(record.clone()));
+                            "cancelled"
+                        }
+                        other => panic!("unexpected audit outcome: {other:?}"),
+                    };
+                    events.push((attempt.to_owned(), phase));
+                },
+            )
+            .unwrap();
+        assert_eq!(outcome.counts(), (0, 0));
+        assert_eq!(outcome.deferred_entries, 1);
+        assert!(!outcome.budget_exhausted);
+        assert!(outcome.failures.is_empty());
+        assert_eq!(remaining_files(&record), 8);
+        assert!(store.root().join("withdrawn.intact").exists());
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].0, events[1].0);
+        assert_eq!((events[0].1, events[1].1), ("attempt", "cancelled"));
+    }
+
+    #[test]
+    fn emergency_partial_purge_is_audited_and_resume_gets_a_distinct_attempt() {
+        let temp = tempfile::tempdir().unwrap();
+        let (store, record) = held_tree(temp.path(), "partial-audit", 96);
+        let mut first = DrainOutcome::default();
+        let mut events = Vec::new();
+        let mut observe =
+            |fresh: &QuarantineRecord, attempt: &str, outcome: QuarantineReceiptOutcome<'_>| {
+                assert_eq!(fresh.inode, record.inode);
+                let phase = match outcome {
+                    QuarantineReceiptOutcome::Attempt => "attempt",
+                    QuarantineReceiptOutcome::Incomplete(None) => {
+                        assert!(store.record("partial-audit").unwrap().is_some());
+                        "incomplete"
+                    }
+                    QuarantineReceiptOutcome::Completed(_) => "completed",
+                    other => panic!("unexpected audit outcome: {other:?}"),
+                };
+                events.push((attempt.to_owned(), phase));
+            };
+        assert!(!store.try_purge_with_receipts(
+            &record,
+            1_000,
+            &mut first,
+            &mut PurgeBudget::bounded(32),
+            &mut |_| true,
+            &mut |_| true,
+            Some(&mut observe),
+        ));
+        assert_eq!(first.counts(), (0, 0));
+        assert!(first.completed.is_empty());
+        assert!(first.failures.is_empty());
+        assert!(first.budget_exhausted);
+        assert!((1..96).contains(&remaining_files(&record)));
+        let resumed = store
+            .drain_emergency_with_receipts(1_001, |_| true, |_| true, &mut observe)
+            .unwrap();
+        assert_eq!(resumed.counts(), (1, record.size_bytes));
+        assert_eq!(events.len(), 4);
+        assert_eq!(events[0].0, events[1].0);
+        assert_eq!(events[2].0, events[3].0);
+        assert_ne!(events[0].0, events[2].0);
+        assert_eq!(
+            events.iter().map(|event| event.1).collect::<Vec<_>>(),
+            ["attempt", "incomplete", "attempt", "completed"]
+        );
+    }
+
+    #[test]
+    fn emergency_receipt_wait_cannot_authorize_a_replacement_payload() {
+        let temp = tempfile::tempdir().unwrap();
+        let (store, record) = held_tree(temp.path(), "replaced-audit", 8);
+        let preserved = temp.path().join("preserved-payload");
+        let mut events = Vec::new();
+        let outcome = store
+            .drain_emergency_with_receipts(
+                1_000,
+                |_| true,
+                |_| true,
+                |fresh, attempt, outcome| {
+                    assert_eq!(fresh, &record);
+                    let phase = match outcome {
+                        QuarantineReceiptOutcome::Attempt => {
+                            fs::rename(&record.quarantine_path, &preserved).unwrap();
+                            fs::create_dir(&record.quarantine_path).unwrap();
+                            fs::write(record.quarantine_path.join("keep"), b"replacement").unwrap();
+                            "attempt"
+                        }
+                        QuarantineReceiptOutcome::Incomplete(Some(_)) => "failed",
+                        other => panic!("unexpected audit outcome: {other:?}"),
+                    };
+                    events.push((attempt.to_owned(), phase));
+                },
+            )
+            .unwrap();
+        assert_eq!(outcome.counts(), (0, 0));
+        assert!(outcome.completed.is_empty());
+        assert_eq!(outcome.failures.len(), 1);
+        assert_eq!(
+            fs::read(record.quarantine_path.join("keep")).unwrap(),
+            b"replacement"
+        );
+        assert_eq!(fs::read_dir(preserved.join("children")).unwrap().count(), 8);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].0, events[1].0);
+        assert_eq!((events[0].1, events[1].1), ("attempt", "failed"));
+    }
+
+    #[test]
+    fn emergency_root_disappearance_after_child_unlinks_is_not_a_cancellation() {
+        let temp = tempfile::tempdir().unwrap();
+        let (store, record) = held_tree(temp.path(), "disappeared-audit", PRESSURE_RECHECK_UNLINKS);
+        let disappeared = Cell::new(false);
+        let mut events = Vec::new();
+        let outcome = store
+            .drain_emergency_with_receipts(
+                1_000,
+                |_| true,
+                |_| {
+                    let children = record.quarantine_path.join("children");
+                    if children.is_dir() && remaining_files(&record) == 0 {
+                        // The purge removed every child. Model a concurrent
+                        // actor removing the now-empty root before the purge
+                        // reaches its own final root unlink.
+                        fs::remove_dir(&children).unwrap();
+                        fs::remove_dir(&record.quarantine_path).unwrap();
+                        disappeared.set(true);
+                    }
+                    true
+                },
+                |fresh, attempt, outcome| {
+                    assert_eq!(fresh.inode, record.inode);
+                    let phase = match outcome {
+                        QuarantineReceiptOutcome::Attempt => "attempt",
+                        QuarantineReceiptOutcome::Incomplete(_) => "incomplete",
+                        other => panic!("unexpected audit outcome: {other:?}"),
+                    };
+                    events.push((attempt.to_owned(), phase));
+                },
+            )
+            .unwrap();
+        assert!(
+            disappeared.get(),
+            "fixture must remove the root during traversal"
+        );
+        assert!(!record.quarantine_path.exists());
+        assert_eq!(outcome.bytes, 0);
+        assert!(outcome.completed.is_empty());
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].0, events[1].0);
+        assert_eq!((events[0].1, events[1].1), ("attempt", "incomplete"));
+    }
+
+    #[test]
+    fn rejected_selection_and_zero_work_do_not_emit_attempt_receipts() {
+        let temp = tempfile::tempdir().unwrap();
+        let (store, record) = held_tree(temp.path(), "unattempted", 8);
+        let mut receipts = 0;
+        let mut observe = |_: &QuarantineRecord, _: &str, _: QuarantineReceiptOutcome<'_>| {
+            receipts += 1;
+        };
+        let selected = store
+            .drain_emergency_with_receipts(1_000, |_| false, |_| true, &mut observe)
+            .unwrap();
+        assert_eq!(selected.counts(), (0, 0));
+        let mut no_work = DrainOutcome::default();
+        assert!(!store.try_purge_with_receipts(
+            &record,
+            1_000,
+            &mut no_work,
+            &mut PurgeBudget::bounded(0),
+            &mut |_| true,
+            &mut |_| true,
+            Some(&mut observe),
+        ));
+        assert_eq!(receipts, 0);
+        assert_eq!(remaining_files(&record), 8);
+        assert_eq!(store.record("unattempted").unwrap(), Some(record));
     }
 
     #[test]

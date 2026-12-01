@@ -273,7 +273,9 @@ impl BallastRefillBlocker {
     pub const fn explanation(self) -> &'static str {
         match self {
             Self::NotEvaluated => "automatic refill eligibility has not been evaluated",
-            Self::AutoProvisionDisabled => "ballast.auto_provision is disabled; provision explicitly",
+            Self::AutoProvisionDisabled => {
+                "ballast.auto_provision is disabled; provision explicitly"
+            }
             Self::PressurePolicy => "the current pressure policy suppresses refill",
             Self::Forecast => "the pressure forecast indicates imminent danger",
             Self::RamPressure => "RAM-backed pressure is being relieved",
@@ -2115,8 +2117,8 @@ impl BallastPoolCoordinator {
         self.pools.get(self.pool_key(mount_path))
     }
 
-    /// Capture post-actuation inventory under its current directory identity.
-    /// This performs native metadata I/O and is only for native action paths.
+    /// Capture post-actuation inventory for native-action test fixtures.
+    #[cfg(test)]
     pub(crate) fn observe_pool_inventory(
         &self,
         mount_path: &Path,
@@ -4000,9 +4002,17 @@ mod tests {
             }));
             assert_eq!(fs::read(damaged).unwrap(), b"existing damaged reserve");
             assert!(!directory.join(".lock").exists());
-            assert_eq!(coordinator.pool_for_mount(&mount).unwrap().available_count(), 0);
+            assert_eq!(
+                coordinator
+                    .pool_for_mount(&mount)
+                    .unwrap()
+                    .available_count(),
+                0
+            );
             assert_eq!(report.total_files_created(), 3);
-            let peer = coordinator.pool_for_mount(&temp.path().join("second")).unwrap();
+            let peer = coordinator
+                .pool_for_mount(&temp.path().join("second"))
+                .unwrap();
             assert_eq!(peer.available_count(), 3);
         }
 

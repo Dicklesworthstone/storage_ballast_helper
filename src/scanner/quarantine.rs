@@ -120,6 +120,29 @@ impl QuarantineCompletion {
     }
 }
 
+/// Audit boundary for one bounded attempt to permanently remove a held entry.
+///
+/// Only `Completed` proves a payload removal and durable finalization. An
+/// unmatched `Attempt`, or `Incomplete`, can describe a partially removed tree;
+/// neither carries evidence of a particular reclaimed-byte count.
+#[derive(Debug, Clone, Copy)]
+pub enum QuarantineReceiptOutcome<'a> {
+    /// The fresh selected manifest is locked and live authority was checked.
+    /// The observer runs before any payload mutation, and authority is renewed
+    /// after it returns because writing a receipt can block.
+    Attempt,
+    /// Physical removal and manifest finalization both completed.
+    Completed(&'a QuarantineCompletion),
+    /// A failure, work-budget pause or later pressure hold ended the attempt.
+    /// Some children may already be removed; no successful root is implied.
+    Incomplete(Option<&'a SbhError>),
+    /// Live authority was withdrawn before payload removal was attempted.
+    Cancelled,
+}
+
+pub(crate) type QuarantineReceiptObserver<'a> =
+    dyn FnMut(&QuarantineRecord, &str, QuarantineReceiptOutcome<'_>) + 'a;
+
 /// What a drain actually managed to do.
 ///
 /// Drains are best-effort per entry: a single unremovable entry must never
@@ -582,6 +605,20 @@ impl QuarantineStore {
         select: &mut impl FnMut(&QuarantineRecord) -> bool,
         gate: &mut impl FnMut(&QuarantineRecord) -> bool,
     ) -> bool {
+        self.try_purge_with_receipts(record, now_unix, out, budget, select, gate, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_purge_with_receipts(
+        &self,
+        record: &QuarantineRecord,
+        now_unix: u64,
+        out: &mut DrainOutcome,
+        budget: &mut PurgeBudget,
+        select: &mut impl FnMut(&QuarantineRecord) -> bool,
+        gate: &mut impl FnMut(&QuarantineRecord) -> bool,
+        receipt: Option<&mut QuarantineReceiptObserver<'_>>,
+    ) -> bool {
         // Selection runs on the fresh locked manifest, including subsequent
         // checkpoints within a partial payload. An ineligible oldest record
         // must not prevent later eligible records from relieving pressure.
@@ -597,7 +634,7 @@ impl QuarantineStore {
         // Charge attempted records as well as tree traversal, so a long run
         // of manifest/permission errors cannot receive a fresh budget per item.
         let result = if budget.take() {
-            safety::purge_with_budget_and_gate(self, record, budget, &mut admit)
+            safety::purge_with_budget_gate_and_receipts(self, record, budget, &mut admit, receipt)
         } else {
             Ok(None)
         };
@@ -895,16 +932,20 @@ impl QuarantineStore {
         self.sweep_with_gates(now_unix, mode, select, gate, |_| true)
     }
 
-    /// Purge operator-approved entries under fresh pressure checks. After each
-    /// confirmed payload removal and durable manifest finalization, release the
-    /// store lock and deliver its receipt before attempting another entry.
-    /// Metadata-only repairs, partial work and failures produce no receipt.
+    /// Purge operator-approved entries under fresh pressure checks, observing
+    /// each attempt before mutation and its outcome before the next entry.
+    ///
+    /// Attempt receipts run under the store lock on the fresh admitted manifest;
+    /// the callback must not reenter or modify the quarantine store. Pressure
+    /// and selection are renewed after it returns. Outcome receipts run after
+    /// releasing the lock. Observers are advisory and must handle their own I/O
+    /// errors so emergency recovery never depends on a writable audit sink.
     pub fn drain_emergency_with_receipts(
         &self,
         now_unix: u64,
         mut select: impl FnMut(&QuarantineRecord) -> bool,
         mut gate: impl FnMut(&QuarantineRecord) -> bool,
-        mut completed: impl FnMut(&QuarantineCompletion),
+        mut receipt: impl FnMut(&QuarantineRecord, &str, QuarantineReceiptOutcome<'_>),
     ) -> Result<DrainOutcome> {
         Ok(self.drain_pressure_records(
             &self.records()?,
@@ -912,7 +953,7 @@ impl QuarantineStore {
             SweepMode::OperatorEmergency,
             &mut select,
             &mut gate,
-            &mut completed,
+            Some(&mut receipt),
         ))
     }
 
@@ -923,7 +964,7 @@ impl QuarantineStore {
         mode: SweepMode,
         select: &mut impl FnMut(&QuarantineRecord) -> bool,
         gate: &mut impl FnMut(&QuarantineRecord) -> bool,
-        completed: &mut impl FnMut(&QuarantineCompletion),
+        mut receipt: Option<&mut QuarantineReceiptObserver<'_>>,
     ) -> DrainOutcome {
         let mut drained = DrainOutcome::default();
         let mut budget = PurgeBudget::bounded(DEFAULT_DRAIN_WORK);
@@ -934,12 +975,15 @@ impl QuarantineStore {
                 drained.skipped_stuck += 1;
                 continue;
             }
-            let previous = drained.completed.len();
-            let keep_going =
-                self.try_purge_with_filter(entry, now_unix, &mut drained, &mut budget, select, gate);
-            for completion in &drained.completed[previous..] {
-                completed(completion);
-            }
+            let keep_going = self.try_purge_with_receipts(
+                entry,
+                now_unix,
+                &mut drained,
+                &mut budget,
+                select,
+                gate,
+                receipt.as_deref_mut(),
+            );
             if !keep_going {
                 break;
             }
@@ -1009,7 +1053,7 @@ impl QuarantineStore {
                     mode,
                     &mut select,
                     &mut pressure_gate,
-                    &mut |_| {},
+                    None,
                 );
             }
             SweepMode::Maintenance { cap_bytes } => {
@@ -1617,7 +1661,10 @@ mod tests {
 
         // The force-drain API remains available for explicit recovery.
         let forced = store.drain_all().unwrap();
-        assert_eq!(forced.skipped_stuck, 0, "the force-drain API bypasses the hold");
+        assert_eq!(
+            forced.skipped_stuck, 0,
+            "the force-drain API bypasses the hold"
+        );
         assert_eq!(forced.failures.len(), 1);
         assert_eq!(forced.failures[0].decision_id, "d0");
     }
@@ -1649,7 +1696,10 @@ mod tests {
         let held = store.sweep(u64::MAX, SweepMode::Pressure).unwrap();
         assert_eq!(held.drained.skipped_stuck, 1);
         let explicit = store.sweep(now, SweepMode::OperatorEmergency).unwrap();
-        assert_eq!(explicit.drained.failures[0].failures, MAX_PURGE_FAILURES + 1);
+        assert_eq!(
+            explicit.drained.failures[0].failures,
+            MAX_PURGE_FAILURES + 1
+        );
     }
 
     #[test]

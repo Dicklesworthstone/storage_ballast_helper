@@ -614,15 +614,29 @@ fn tree_fingerprint(dir: &Path) -> Vec<(PathBuf, u64, SystemTime)> {
 fn explain_emergency_receipt_accepts_legacy_quarantine_ids_without_configuration() {
     let tmp = scratch();
     let receipt = tmp.path().join("emergency.jsonl");
-    fs::write(&receipt, b"{\"event\":\"emergency_quarantine_deletion\",\"decision_id\":\"Legacy-Entry_1\"}\n").unwrap();
+    fs::write(
+        &receipt,
+        b"{\"event\":\"emergency_quarantine_deletion\",\"decision_id\":\"Legacy-Entry_1\"}\n",
+    )
+    .unwrap();
     let bad_config = tmp.path().join("bad.toml");
     fs::write(&bad_config, "[").unwrap();
     let output = Command::new(common::sbh_bin_path())
-        .args(["--json", "--config"]).arg(bad_config)
-        .args(["explain", "--id", "Legacy-Entry_1", "--emergency-receipt"]).arg(receipt)
-        .output().unwrap();
-    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-    assert_eq!(stdout_json(&output)["receipt"]["decision_id"], "Legacy-Entry_1");
+        .args(["--json", "--config"])
+        .arg(bad_config)
+        .args(["explain", "--id", "Legacy-Entry_1", "--emergency-receipt"])
+        .arg(receipt)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        stdout_json(&output)["receipt"]["decision_id"],
+        "Legacy-Entry_1"
+    );
 }
 
 #[test]
@@ -655,18 +669,34 @@ fn log_reads_a_private_receipt_directory_across_runs_without_configuration() {
     symlink(dir.join("a.jsonl"), dir.join("extra.jsonl")).unwrap();
     let run = |path: &Path, args: &[&str]| {
         Command::new(common::sbh_bin_path())
-            .args(["--json", "--config"]).arg(&bad_config)
-            .args(["log", "--emergency-receipt"]).arg(path)
-            .args(args).output().unwrap()
+            .args(["--json", "--config"])
+            .arg(&bad_config)
+            .args(["log", "--emergency-receipt"])
+            .arg(path)
+            .args(args)
+            .output()
+            .unwrap()
     };
     let ids = |output: std::process::Output| {
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-        String::from_utf8(output.stdout).unwrap().lines()
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
             .map(|line| serde_json::from_str::<Value>(line).unwrap()["decision_id"].clone())
             .collect::<Vec<_>>()
     };
-    assert_eq!(ids(run(&dir, &["--tail", "2"])), [json!("mid"), json!("new")]);
-    assert_eq!(ids(run(&dir, &["--type", "quarantine", "--tail", "1"])), [json!("mid")]);
+    assert_eq!(
+        ids(run(&dir, &["--tail", "2"])),
+        [json!("mid"), json!("new")]
+    );
+    assert_eq!(
+        ids(run(&dir, &["--type", "quarantine", "--tail", "1"])),
+        [json!("mid")]
+    );
     assert!(ids(run(&dir, &["--tail", "0"])).is_empty());
     assert!(!run(&dir, &["--follow"]).status.success());
 
@@ -712,11 +742,115 @@ fn explain_discovers_default_receipts_without_config_or_a_ledger() {
             .unwrap()
     };
     let result = explain(id);
-    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
     let response: Value = serde_json::from_slice(&result.stdout).unwrap();
     assert_eq!(response["source"], "emergency_receipt");
-    assert_eq!(response["receipt"]["timestamp"], "2026-11-29T21:30:00-05:00");
+    assert_eq!(
+        response["receipt"]["timestamp"],
+        "2026-11-29T21:30:00-05:00"
+    );
     assert!(!explain("legacy-case_1").status.success());
+}
+
+#[test]
+fn explain_retains_incomplete_emergency_evidence_without_counting_a_deletion() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = scratch();
+    let state = tmp.path().join("state");
+    let dir = state.join("sbh/emergency");
+    fs::create_dir_all(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = dir.join("interrupted.jsonl");
+    let timestamp = chrono::Utc::now().to_rfc3339();
+    let attempted = json!({
+        "event": "emergency_deletion_attempt",
+        "decision_id": "interrupted-operation",
+        "attempt_id": "attempt-without-terminal-record",
+        "timestamp": timestamp,
+        "path": "/tmp/interrupted-target",
+        "outcome": "attempted",
+        "completed": false,
+        "reclaimed_bytes": null,
+    });
+    let failed = json!({
+        "event": "emergency_quarantine_deletion_failed",
+        "decision_id": "partially-removed-operation",
+        "attempt_id": "partial-attempt",
+        "timestamp": timestamp,
+        "path": "/tmp/partial-target",
+        "outcome": "incomplete",
+        "completed": false,
+        "reclaimed_bytes": null,
+        "error": "fixture: permission denied after a child unlink",
+    });
+    fs::write(&path, format!("{attempted}\n{failed}\n")).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    let config = tmp.path().join("broken.toml");
+    fs::write(&config, "[").unwrap();
+
+    for expected in [&attempted, &failed] {
+        let id = expected["decision_id"].as_str().unwrap();
+        for imported in [false, true] {
+            let mut command = Command::new(common::sbh_bin_path());
+            command
+                .args(["--json", "--config"])
+                .arg(&config)
+                .args(["explain", "--id", id])
+                .env("XDG_STATE_HOME", &state)
+                .env("HOME", tmp.path());
+            if imported {
+                command.arg("--emergency-receipt").arg(&path);
+            }
+            let output = command.output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(&stdout_json(&output)["receipt"], expected);
+        }
+    }
+
+    let deletions = Command::new(common::sbh_bin_path())
+        .args(["--json", "--config"])
+        .arg(&config)
+        .args(["log", "--type", "deletion", "--emergency-receipt"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(
+        deletions.status.success(),
+        "{}",
+        String::from_utf8_lossy(&deletions.stderr)
+    );
+    assert!(
+        deletions.stdout.is_empty(),
+        "incomplete work is not a completed deletion"
+    );
+    let audit = Command::new(common::sbh_bin_path())
+        .args(["--json", "--config"])
+        .arg(&config)
+        .args(["log", "--emergency-receipt"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(audit.status.success());
+    let records: Vec<Value> = String::from_utf8(audit.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(records, vec![attempted, failed]);
+    assert!(
+        !tmp.path()
+            .join(".local/share/sbh/activity.sqlite3")
+            .exists()
+    );
 }
 
 #[test]
@@ -750,7 +884,15 @@ fn emergency_prints_decision_ids_and_writes_no_ledger() {
     command
         .args(["--json", "emergency"])
         .arg(&root_json)
-        .args(["--yes", "--force", "--target-free", "100", "--min-age", "0", "--receipt-dir"])
+        .args([
+            "--yes",
+            "--force",
+            "--target-free",
+            "100",
+            "--min-age",
+            "0",
+            "--receipt-dir",
+        ])
         .arg(&receipts)
         .env("HOME", &home)
         .env_remove("XDG_DATA_HOME")
@@ -800,18 +942,45 @@ fn emergency_prints_decision_ids_and_writes_no_ledger() {
     );
     assert!(!target.exists(), "emergency deleted the target");
 
-    let receipt = fs::read_dir(&receipts).unwrap().next().unwrap().unwrap().path();
+    let receipt = fs::read_dir(&receipts)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
     let log = Command::new(common::sbh_bin_path())
         .args(["--json", "--config"])
         .arg(data.join("activity.sqlite3")) // intentionally malformed as TOML
         .args(["log", "--emergency-receipt"])
         .arg(&receipt)
-        .output().unwrap();
-    assert!(log.status.success(), "{}", String::from_utf8_lossy(&log.stderr));
-    let events: Vec<Value> = String::from_utf8(log.stdout).unwrap().lines()
-        .map(|line| serde_json::from_str(line).unwrap()).collect();
-    assert_eq!(events.len(), candidates.len());
-    let event = events.iter().find(|e| e["path"].as_str() == canonical_target.to_str()).unwrap();
+        .output()
+        .unwrap();
+    assert!(
+        log.status.success(),
+        "{}",
+        String::from_utf8_lossy(&log.stderr)
+    );
+    let events: Vec<Value> = String::from_utf8(log.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(events.len(), 2 * candidates.len());
+    for pair in events.chunks_exact(2) {
+        assert_eq!(pair[0]["event"], "emergency_deletion_attempt");
+        assert_eq!(pair[0]["outcome"], "attempted");
+        assert_eq!(pair[0]["completed"], false);
+        assert_eq!(pair[0]["attempt_id"], pair[1]["attempt_id"]);
+        assert_eq!(pair[0]["decision_id"], pair[1]["decision_id"]);
+        assert_eq!(pair[1]["event"], "emergency_deletion");
+        assert_eq!(pair[1]["completed"], true);
+    }
+    let event = events
+        .iter()
+        .find(|e| {
+            e["path"].as_str() == canonical_target.to_str() && e["event"] == "emergency_deletion"
+        })
+        .unwrap();
     assert_eq!(event["event"], "emergency_deletion");
     assert!(event["mtime"].is_string() && event["score"].is_number());
     assert!(event["invocation"]["pid"].is_number());
@@ -821,8 +990,13 @@ fn emergency_prints_decision_ids_and_writes_no_ledger() {
         .args(["explain", "--emergency-receipt"])
         .arg(&receipt)
         .args(["--id", event["decision_id"].as_str().unwrap()])
-        .output().unwrap();
-    assert!(explain.status.success(), "{}", String::from_utf8_lossy(&explain.stderr));
+        .output()
+        .unwrap();
+    assert!(
+        explain.status.success(),
+        "{}",
+        String::from_utf8_lossy(&explain.stderr)
+    );
     assert_eq!(&stdout_json(&explain)["receipt"], event);
 
     let discovered = Command::new(common::sbh_bin_path())
@@ -833,8 +1007,15 @@ fn emergency_prints_decision_ids_and_writes_no_ledger() {
         .env("HOME", &home)
         .output()
         .unwrap();
-    assert!(discovered.status.success(), "{}", String::from_utf8_lossy(&discovered.stderr));
-    assert_eq!(&serde_json::from_slice::<Value>(&discovered.stdout).unwrap()["receipt"], event);
+    assert!(
+        discovered.status.success(),
+        "{}",
+        String::from_utf8_lossy(&discovered.stderr)
+    );
+    assert_eq!(
+        &serde_json::from_slice::<Value>(&discovered.stdout).unwrap()["receipt"],
+        event
+    );
 
     // Human: the plan names each candidate's id.
     let root_human = dir.path().join("root-human");
@@ -847,7 +1028,15 @@ fn emergency_prints_decision_ids_and_writes_no_ledger() {
     command
         .arg("emergency")
         .arg(&root_human)
-        .args(["--yes", "--force", "--target-free", "100", "--min-age", "0", "--receipt-dir"])
+        .args([
+            "--yes",
+            "--force",
+            "--target-free",
+            "100",
+            "--min-age",
+            "0",
+            "--receipt-dir",
+        ])
         .arg(&receipts)
         .env("SBH_OUTPUT_FORMAT", "human")
         .env("HOME", &home)
