@@ -503,8 +503,8 @@ struct ServiceLogsArgs {
     after_long_help = "Levels:\n  0  one-line verdict\n  1  weighted factor table\n  2  posterior, expected loss, calibration, guards (default)\n  3  full serialized trace\n\nSources: the daemon's SQLite decision_log (read-only), falling back to `decision` lines in the JSONL activity log.\nIds are stable per artifact version (path + inode + size) and appear in `scan --json`, `clean --json`, and artifact_delete events."
 )]
 struct ExplainArgs {
-    /// Look up an id in an emergency JSONL receipt file.
-    #[arg(long, value_name = "FILE", requires = "id")]
+    /// Look up an audit record in an emergency JSONL file or across a private receipt directory.
+    #[arg(long, value_name = "FILE_OR_DIR", requires = "id")]
     emergency_receipt: Option<PathBuf>,
     /// Decision id from scan/clean or an emergency action in a default receipt store.
     #[arg(long, value_name = "ID", group = "selector")]
@@ -1549,14 +1549,16 @@ fn open_explain_source(cli: &Cli, config: &Config) -> Result<ExplainSource, CliE
     )
 }
 
-fn default_receipt_for_id(id: &str) -> Option<Value> {
-    use storage_ballast_helper::cli::emergency_receipt::visit_default_audit_receipts;
+fn audit_receipt_for_id(id: &str, directory: Option<&Path>) -> Result<Option<Value>, CliError> {
+    use storage_ballast_helper::cli::emergency_receipt::{
+        visit_audit_receipt_directory, visit_default_audit_receipts,
+    };
     use storage_ballast_helper::scanner::decision_record::is_decision_id;
 
     let id = id.trim();
     let modern = is_decision_id(&id.to_ascii_lowercase());
     let mut latest = None;
-    let result = visit_default_audit_receipts(|_, time, record| {
+    let select = |_: &Path, time: chrono::DateTime<chrono::Utc>, record: Value| {
         if record["decision_id"]
             .as_str()
             .is_some_and(|found| found == id || (modern && found.eq_ignore_ascii_case(id)))
@@ -1566,11 +1568,19 @@ fn default_receipt_for_id(id: &str) -> Option<Value> {
         {
             latest = Some((time, record));
         }
-    });
-    if let Err(error) = result {
+    };
+
+    if let Some(dir) = directory {
+        visit_audit_receipt_directory(dir, select).map_err(|error| {
+            CliError::Runtime(format!(
+                "could not read emergency audit receipts in {}: {error}",
+                dir.display()
+            ))
+        })?;
+    } else if let Err(error) = visit_default_audit_receipts(select) {
         eprintln!("[SBH-EXPLAIN] could not read all emergency receipts: {error}");
     }
-    latest.map(|(_, record)| record)
+    Ok(latest.map(|(_, record)| record))
 }
 
 fn print_emergency_explanation(cli: &Cli, receipt: &Value) -> Result<(), CliError> {
@@ -1595,23 +1605,28 @@ fn run_explain(cli: &Cli, args: &ExplainArgs) -> Result<(), CliError> {
         // Older quarantine manifests preserve case and may use identifiers
         // outside the decision ledger's newer 12-hex format.
         let id = args.id.as_deref().unwrap_or_default().trim();
-        let mut reader = storage_ballast_helper::cli::logs::ActivityLogReader::open(path, None)
-            .map_err(|error| {
-                CliError::Runtime(format!(
-                    "cannot open emergency receipt {}: {error}",
-                    path.display()
-                ))
+        let latest = if path.is_dir() {
+            audit_receipt_for_id(id, Some(path))?
+        } else {
+            let mut reader = storage_ballast_helper::cli::logs::ActivityLogReader::open(path, None)
+                .map_err(|error| {
+                    CliError::Runtime(format!(
+                        "cannot open emergency receipt {}: {error}",
+                        path.display()
+                    ))
+                })?;
+            let mut latest = None;
+            reader.tail(usize::MAX, false, &mut |line| {
+                if let Ok(receipt) = serde_json::from_str::<Value>(line)
+                    && storage_ballast_helper::cli::emergency_receipt::is_emergency_receipt(&receipt)
+                    && receipt["decision_id"].as_str() == Some(id)
+                {
+                    latest = Some(receipt);
+                }
+                Ok(())
             })?;
-        let mut latest = None;
-        reader.tail(usize::MAX, false, &mut |line| {
-            if let Ok(receipt) = serde_json::from_str::<Value>(line)
-                && storage_ballast_helper::cli::emergency_receipt::is_emergency_receipt(&receipt)
-                && receipt["decision_id"].as_str() == Some(id)
-            {
-                latest = Some(receipt);
-            }
-            Ok(())
-        })?;
+            latest
+        };
         let receipt = latest.ok_or_else(|| {
             CliError::User(format!(
                 "no emergency action with id {id} in {}",
@@ -1620,7 +1635,10 @@ fn run_explain(cli: &Cli, args: &ExplainArgs) -> Result<(), CliError> {
         })?;
         return print_emergency_explanation(cli, &receipt);
     }
-    let receipt = args.id.as_deref().and_then(default_receipt_for_id);
+    let receipt = match args.id.as_deref() {
+        Some(id) => audit_receipt_for_id(id, None)?,
+        None => None,
+    };
     let config = match (Config::load(cli.config.as_deref()), &receipt) {
         (Ok(config), _) => config,
         (Err(_), Some(receipt)) => return print_emergency_explanation(cli, receipt),

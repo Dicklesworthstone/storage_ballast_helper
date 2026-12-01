@@ -757,6 +757,64 @@ fn explain_discovers_default_receipts_without_config_or_a_ledger() {
 }
 
 #[test]
+fn explain_uses_the_latest_private_audit_record_across_runs() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let tmp = scratch();
+    let dir = tmp.path().join("target-local-store");
+    fs::create_dir(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let broken = tmp.path().join("bad.toml");
+    fs::write(&broken, "[").unwrap();
+    let id = "012345abcdef";
+    let write = |name: &str, record: &Value, mode: u32| {
+        let path = dir.join(name);
+        fs::write(&path, format!("{record}\n")).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let earlier = json!({
+        "event": "emergency_deletion", "decision_id": id,
+        "timestamp": "2026-11-29T23:59:59Z",
+    });
+    write("z.jsonl", &earlier, 0o600);
+    let attempted = json!({
+        "event": "emergency_deletion_attempt", "decision_id": id, "attempt_id": "next",
+        "outcome": "attempted", "completed": false, "timestamp": "2026-11-29T20:00:00-05:00",
+    });
+    write("a.jsonl", &attempted, 0o600);
+    let mut newer_public = earlier;
+    newer_public["timestamp"] = json!("2026-12-01T12:00:00Z");
+    write("public.jsonl", &newer_public, 0o644);
+
+    let query = |store: &Path| {
+        Command::new(common::sbh_bin_path())
+            .args(["--json", "--config"])
+            .arg(&broken)
+            .args(["explain", "--id", "012345ABCDEF", "--emergency-receipt"])
+            .arg(store)
+            .output()
+            .unwrap()
+    };
+    let result = query(&dir);
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    assert_eq!(stdout_json(&result)["receipt"], attempted);
+    let failed = json!({
+        "event": "emergency_deletion_failed", "decision_id": id, "attempt_id": "next",
+        "outcome": "incomplete", "completed": false, "timestamp": "2026-11-30T01:00:01Z",
+    });
+    write("b.jsonl", &failed, 0o600);
+    let result = query(&dir);
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    assert_eq!(stdout_json(&result)["receipt"], failed);
+
+    let alias = tmp.path().join("alias");
+    symlink(&dir, &alias).unwrap();
+    assert!(!query(&alias).status.success());
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(!query(&dir).status.success());
+}
+
+#[test]
 fn explain_retains_incomplete_emergency_evidence_without_counting_a_deletion() {
     use std::os::unix::fs::PermissionsExt;
 

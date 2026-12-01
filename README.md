@@ -1401,9 +1401,9 @@ filesystem's final reading can differ, particularly when cleanup moves an
 artifact into quarantine on the same disk.
 
 For scripts, `sbh clean /path --target-free 15 --require-target --yes --json`
-requires a fresh observation that every target was reached. Exit 1 means a
-target remained unmet with no completed cleanup. Exit 2 means a target could
-not be verified before any cleanup completed. Exit 4 reports partial completion
+requires a fresh observation that every target was reached. Exit `1` means a
+target remained unmet with no completed cleanup. Exit `2` means a target could
+not be verified before any cleanup completed. Exit `4` reports partial completion
 when work completed and a target is unmet or unverified. The ordinary
 quarantine setting still applies. Use `--no-quarantine` only when permanent
 removal is intended. Omitting `--require-target` keeps a best-effort cleanup's
@@ -2434,7 +2434,7 @@ Receipt destinations are `/var/lib/sbh/emergency` for root, then `$XDG_STATE_HOM
 
 Use `sbh explain --id ID` to inspect the latest emergency audit record in the default private receipt directories, even if the configuration or activity ledger is unreadable. `sbh log --type deletion` remains a view of completed removals across the daemon activity log and your default receipt locations; attempts and incomplete work are excluded. The combined snapshot applies `--tail` across both sources. `--follow` watches the selected file. For a target-local receipt, a custom receipt directory, or a copied file, inspect all audit events with `sbh log --emergency-receipt FILE`, or resolve an operation with `sbh explain --emergency-receipt FILE --id ID`.
 
-For target-local receipts across runs, use `sbh log --emergency-receipt DIR --tail 50` on the private directory to see completed removals in chronological order. For example, after a root-run emergency targeting `/data/tmp`, use `sudo sbh log --emergency-receipt /data/tmp/.sbh-emergency-0`.
+For target-local receipts across runs, use `sbh log --emergency-receipt DIR --tail 50` on the private directory to see completed removals in chronological order. For example, after a root-run emergency targeting `/data/tmp`, use `sudo sbh log --emergency-receipt /data/tmp/.sbh-emergency-0`. To investigate a decision ID across all runs there, use `sudo sbh explain --emergency-receipt /data/tmp/.sbh-emergency-0 --id ID`. It returns the latest audit record for that ID, including an attempt without an outcome or an incomplete removal.
 
 The emergency command scans the specified paths, scores candidates using the standard multi-factor engine, and presents them for immediate deletion. With `--yes`, it executes deletions immediately without interactive confirmation, prioritizing the highest-scoring candidates until the target free space is reached or all candidates are exhausted. Because no config is read, `--min-age <MINUTES>` (default 5) is the only age floor: artifacts modified more recently are left alone, and `--min-age 0` reclaims fresh builds too. Every candidate is printed with its decision id (`id <hex>` in the plan, `candidates[].decision_id` in `--json`), the same id `sbh scan` and `sbh clean` would record, so a later `sbh explain --id` can be matched against what emergency acted on.
 

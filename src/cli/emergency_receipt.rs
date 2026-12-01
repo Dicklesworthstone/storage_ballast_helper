@@ -76,6 +76,23 @@ pub fn visit_receipt_directory(
     directory: &Path,
     visit: impl FnMut(&Path, DateTime<Utc>, Value),
 ) -> io::Result<()> {
+    visit_private_directory(directory, is_emergency_completion, visit)
+}
+
+/// Visit attempts and outcomes for retrospective lookup across runs, using the
+/// same directory and file checks as the completed-deletion history.
+pub fn visit_audit_receipt_directory(
+    directory: &Path,
+    visit: impl FnMut(&Path, DateTime<Utc>, Value),
+) -> io::Result<()> {
+    visit_private_directory(directory, is_emergency_receipt, visit)
+}
+
+fn visit_private_directory(
+    directory: &Path,
+    accept: fn(&Value) -> bool,
+    visit: impl FnMut(&Path, DateTime<Utc>, Value),
+) -> io::Result<()> {
     let parent = open_store(directory)?;
     if !is_owner_private(&parent.metadata()?) {
         return Err(io::Error::new(
@@ -83,7 +100,7 @@ pub fn visit_receipt_directory(
             "expected an owner-private receipt directory",
         ));
     }
-    visit_open_store(&parent, directory, is_emergency_completion, visit)
+    visit_open_store(&parent, directory, accept, visit)
 }
 
 fn visit_open_store(
