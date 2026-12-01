@@ -1194,8 +1194,8 @@ struct SetupArgs {
 
 #[derive(Debug, Clone, Args, Serialize, Default)]
 struct LogArgs {
-    /// Read a standalone emergency receipt file, even without a working configuration.
-    #[arg(long, value_name = "FILE")]
+    /// Read an emergency receipt file or a private directory of completed runs without configuration.
+    #[arg(long, value_name = "FILE_OR_DIR")]
     emergency_receipt: Option<PathBuf>,
     /// Number of recent log entries to display (default 50).
     #[arg(long, short = 'n', default_value_t = 50, value_name = "N")]
@@ -12933,6 +12933,10 @@ fn render_status(cli: &Cli) -> Result<(), CliError> {
 fn run_log(cli: &Cli, args: &LogArgs) -> Result<(), CliError> {
     use storage_ballast_helper::cli::logs::{ActivityLogReader, write_json_entry};
 
+    if let Some(dir) = args.emergency_receipt.as_deref().filter(|p| p.is_dir()) {
+        return emit_emergency_directory(cli, args, dir);
+    }
+
     if !args.follow
         && args.emergency_receipt.is_none()
         && args
@@ -13050,11 +13054,41 @@ fn run_log(cli: &Cli, args: &LogArgs) -> Result<(), CliError> {
     Ok(())
 }
 
+fn emit_emergency_directory(cli: &Cli, args: &LogArgs, dir: &Path) -> Result<(), CliError> {
+    use storage_ballast_helper::cli::emergency_receipt::visit_receipt_directory;
+
+    if args.follow {
+        return Err(CliError::User(
+            "--follow needs an individual receipt file; a receipt directory provides a snapshot".into(),
+        ));
+    }
+    let filter = args.r#type.as_deref().map(str::to_ascii_lowercase);
+    let mut recent = RecentDeletionEntries::new(args.tail);
+    let result = visit_receipt_directory(dir, |_, time, record| {
+        // The directory reader admits completed emergency deletions only.
+        if filter.as_deref().is_none_or(|kind| {
+            kind == "deletion"
+                || record["event"]
+                    .as_str()
+                    .is_some_and(|event| event.to_ascii_lowercase().contains(kind))
+        }) {
+            recent.insert(Some(time), || record.to_string());
+        }
+    });
+    recent.emit(cli)?;
+    result.map_err(|error| {
+        CliError::Runtime(format!(
+            "could not read emergency receipts in {}: {error}",
+            dir.display()
+        ))
+    })
+}
+
 /// Return false when neither source can be read so the ordinary activity
 /// reader can report its config, path and permission diagnostics.
 fn emit_deletion_snapshot(cli: &Cli, limit: usize) -> Result<bool, CliError> {
     use storage_ballast_helper::cli::emergency_receipt::visit_default_receipts;
-    use storage_ballast_helper::cli::logs::{ActivityLogReader, write_json_entry};
+    use storage_ballast_helper::cli::logs::ActivityLogReader;
 
     let mut recent = RecentDeletionEntries::new(limit);
     let mut found = false;
@@ -13104,15 +13138,7 @@ fn emit_deletion_snapshot(cli: &Cli, limit: usize) -> Result<bool, CliError> {
         Err(_) if !found => return Ok(false),
         Err(error) => eprintln!("Warning: showing emergency receipts only: {error}"),
     }
-    let mode = output_mode(cli);
-    let mut output = io::stdout().lock();
-    for line in recent.entries.into_values() {
-        match mode {
-            OutputMode::Human => writeln!(output, "{}", format_log_line(&line))?,
-            OutputMode::Json => write_json_entry(&mut output, &line)?,
-        }
-    }
-    output.flush()?;
+    recent.emit(cli)?;
     Ok(true)
 }
 
@@ -13123,6 +13149,21 @@ struct RecentDeletionEntries {
 }
 
 impl RecentDeletionEntries {
+    fn emit(self, cli: &Cli) -> Result<(), CliError> {
+        use storage_ballast_helper::cli::logs::write_json_entry;
+
+        let mode = output_mode(cli);
+        let mut output = io::stdout().lock();
+        for line in self.entries.into_values() {
+            match mode {
+                OutputMode::Human => writeln!(output, "{}", format_log_line(&line))?,
+                OutputMode::Json => write_json_entry(&mut output, &line)?,
+            }
+        }
+        output.flush()?;
+        Ok(())
+    }
+
     const fn new(limit: usize) -> Self {
         Self {
             limit,

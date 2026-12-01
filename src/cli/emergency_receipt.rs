@@ -51,6 +51,55 @@ pub fn visit_default_receipts(visit: impl FnMut(&Path, DateTime<Utc>, Value)) ->
     visit_receipts_in(&directories(), visit)
 }
 
+fn open_store(path: &Path) -> io::Result<File> {
+    // Drop a trailing slash or "." so O_NOFOLLOW always applies to the leaf.
+    let path: PathBuf = path.components().collect();
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+}
+
+/// Visit a private receipt directory explicitly named by the operator. Like
+/// default discovery, this reads regular, single-link, owner-private files.
+pub fn visit_receipt_directory(
+    directory: &Path,
+    visit: impl FnMut(&Path, DateTime<Utc>, Value),
+) -> io::Result<()> {
+    let parent = open_store(directory)?;
+    if !is_owner_private(&parent.metadata()?) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "expected an owner-private receipt directory",
+        ));
+    }
+    visit_open_store(&parent, directory, visit)
+}
+
+fn visit_open_store(
+    parent: &File,
+    directory: &Path,
+    mut visit: impl FnMut(&Path, DateTime<Utc>, Value),
+) -> io::Result<()> {
+    let mut first_error = None;
+    for entry in Dir::read_from(parent)? {
+        let entry = entry?;
+        let name = OsStr::from_bytes(entry.file_name().to_bytes());
+        if Path::new(name).extension() != Some(OsStr::new("jsonl"))
+            || !matches!(entry.file_type(), FileType::RegularFile | FileType::Unknown)
+        {
+            continue;
+        }
+        let path = directory.join(name);
+        if let Err(error) = visit_private_file(parent, name, |time, record| {
+            visit(&path, time, record);
+        }) {
+            first_error.get_or_insert(error);
+        }
+    }
+    first_error.map_or(Ok(()), Err)
+}
+
 fn visit_receipts_in(
     directories: &[PathBuf],
     mut visit: impl FnMut(&Path, DateTime<Utc>, Value),
@@ -58,11 +107,7 @@ fn visit_receipts_in(
     let mut seen = HashSet::new();
     let mut first_error = None;
     for dir in directories {
-        let parent = match fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(dir)
-        {
+        let parent = match open_store(dir) {
             Ok(parent) => parent,
             Err(error) => {
                 if !matches!(
@@ -74,29 +119,13 @@ fn visit_receipts_in(
                 continue;
             }
         };
-        let result = (|| -> io::Result<()> {
-            let meta = parent.metadata()?;
+        let result = parent.metadata().and_then(|meta| {
             // XDG_STATE_HOME and HOME can name the same directory.
             if !is_owner_private(&meta) || !seen.insert((meta.dev(), meta.ino())) {
                 return Ok(());
             }
-            for entry in Dir::read_from(&parent)? {
-                let entry = entry?;
-                let name = OsStr::from_bytes(entry.file_name().to_bytes());
-                if Path::new(name).extension() != Some(OsStr::new("jsonl"))
-                    || !matches!(entry.file_type(), FileType::RegularFile | FileType::Unknown)
-                {
-                    continue;
-                }
-                let path = dir.join(name);
-                if let Err(error) = visit_private_file(&parent, name, |time, record| {
-                    visit(&path, time, record);
-                }) {
-                    first_error.get_or_insert(error);
-                }
-            }
-            Ok(())
-        })();
+            visit_open_store(&parent, dir, &mut visit)
+        });
         if let Err(error) = result {
             first_error.get_or_insert(error);
         }

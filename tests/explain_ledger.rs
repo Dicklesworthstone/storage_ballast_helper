@@ -626,6 +626,58 @@ fn explain_emergency_receipt_accepts_legacy_quarantine_ids_without_configuration
 }
 
 #[test]
+fn log_reads_a_private_receipt_directory_across_runs_without_configuration() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let tmp = scratch();
+    let dir = tmp.path().join("receipts");
+    fs::create_dir(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let bad_config = tmp.path().join("broken.toml");
+    fs::write(&bad_config, "[").unwrap();
+
+    // The latest two completions are in separate files, out of filename order.
+    for (name, id, second, event) in [
+        ("z.jsonl", "old", 1, "emergency_quarantine_deletion"),
+        ("c.jsonl", "mid", 2, "emergency_quarantine_deletion"),
+        ("a.jsonl", "new", 3, "emergency_deletion"),
+        ("public.jsonl", "ignore", 4, "emergency_deletion"),
+    ] {
+        let path = dir.join(name);
+        let record = json!({
+            "event": event, "decision_id": id,
+            "timestamp": format!("2026-11-29T00:00:0{second}Z"),
+        });
+        fs::write(&path, format!("{record}\n")).unwrap();
+        let mode = if id == "ignore" { 0o644 } else { 0o600 };
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+    symlink(dir.join("a.jsonl"), dir.join("extra.jsonl")).unwrap();
+    let run = |path: &Path, args: &[&str]| {
+        Command::new(common::sbh_bin_path())
+            .args(["--json", "--config"]).arg(&bad_config)
+            .args(["log", "--emergency-receipt"]).arg(path)
+            .args(args).output().unwrap()
+    };
+    let ids = |output: std::process::Output| {
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        String::from_utf8(output.stdout).unwrap().lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap()["decision_id"].clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids(run(&dir, &["--tail", "2"])), [json!("mid"), json!("new")]);
+    assert_eq!(ids(run(&dir, &["--type", "quarantine", "--tail", "1"])), [json!("mid")]);
+    assert!(ids(run(&dir, &["--tail", "0"])).is_empty());
+    assert!(!run(&dir, &["--follow"]).status.success());
+
+    let alias = tmp.path().join("alias");
+    symlink(&dir, &alias).unwrap();
+    assert!(!run(&alias.join("."), &[]).status.success());
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(!run(&dir, &[]).status.success());
+}
+
+#[test]
 fn explain_discovers_default_receipts_without_config_or_a_ledger() {
     use std::os::unix::fs::PermissionsExt;
 
