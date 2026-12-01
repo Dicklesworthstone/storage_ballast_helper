@@ -2641,15 +2641,24 @@ impl PressureObservationRecovery {
         {
             return false;
         }
+        let key = PressureObservationKey::of(sample);
+        let current = self
+            .known
+            .get(&key)
+            .is_none_or(|known| sample.collected_at >= known.observed_at);
+        // A different query can still be serving older counters from the
+        // same filesystem. Retain its owner so a newly discovered alias keeps
+        // that filesystem watched, but never let its earlier reading replace
+        // newer pressure after the original query changes owners.
         self.sources.insert(
             path.to_path_buf(),
             PressureObservationSource {
-                key: PressureObservationKey::of(sample),
+                key,
                 mount: sample.stats.mount_point.clone(),
                 observed_at: sample.collected_at,
             },
         );
-        true
+        current
     }
 
     fn fail_source(&mut self, path: &Path, reason: String) {
@@ -9101,7 +9110,7 @@ impl MonitoringDaemon {
                         .observe_source(path, &sample)
                     {
                         let reason = format!(
-                            "{}: native observation predates its previous owner evidence",
+                            "{}: native observation predates newer query or filesystem evidence",
                             path.display()
                         );
                         self.pressure_observation_recovery
@@ -23777,6 +23786,125 @@ mod tests {
                 Ok(ArtifactCertainty::Definite),
                 "fresh explicitly scoped RAM relief retains its existing exception"
             );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pressure_observation_rebinding_rejects_stale_physical_aliases() {
+        use crate::platform::pal::{FsStats, MountPoint, PlatformPaths};
+
+        let directory = crate::tempdir_outside_git();
+        let original = directory.path().join("original");
+        let alias = directory.path().join("alias");
+        std::fs::create_dir(&original).unwrap();
+        std::fs::create_dir(&alias).unwrap();
+        let platform = Arc::new(MockPlatform::new(
+            [&original, &alias]
+                .into_iter()
+                .map(|path| MountPoint {
+                    path: path.clone(),
+                    device: "original-device".into(),
+                    fs_type: "ext4".into(),
+                    is_ram_backed: false,
+                })
+                .collect(),
+            [(&original, 1), (&alias, 900)]
+                .into_iter()
+                .map(|(path, free)| {
+                    (
+                        path.clone(),
+                        FsStats {
+                            total_bytes: 1_000,
+                            free_bytes: free,
+                            available_bytes: free,
+                            fs_type: "ext4".into(),
+                            mount_point: path.clone(),
+                            is_readonly: false,
+                        },
+                    )
+                })
+                .collect(),
+            MockPlatform::healthy().memory_info().unwrap(),
+            PlatformPaths::default(),
+        ));
+        let collector = FsStatsCollector::new(platform, Duration::ZERO);
+        // Different native mount spellings carry the same physical device,
+        // as a bind mount does. Their collectors can finish independently.
+        let mut critical = collector.collect_admission_sample(&original).unwrap();
+        let mut older_alias = collector.collect_admission_sample(&alias).unwrap();
+        let start = Instant::now();
+        older_alias.collected_at = start;
+        critical.collected_at = start + Duration::from_secs(1);
+        let original_key = PressureObservationKey::of(&critical);
+        assert_eq!(original_key, PressureObservationKey::of(&older_alias));
+        assert!(matches!(original_key, PressureObservationKey::Device { .. }));
+        let replacement = native_pressure_sample(
+            Path::new("/replacement"),
+            "replacement-device",
+            1_000,
+            900,
+            start + Duration::from_secs(2),
+        );
+        assert_ne!(original_key, PressureObservationKey::of(&replacement));
+
+        for alias_was_watched in [false, true] {
+            let mut observations = PressureObservationRecovery::default();
+            let initial_paths = if alias_was_watched {
+                vec![original.clone(), alias.clone()]
+            } else {
+                vec![original.clone()]
+            };
+            observations.begin_tick(&initial_paths);
+            assert!(observations.observe_source(&original, &critical));
+            if alias_was_watched {
+                assert!(observations.observe_source(&alias, &older_alias));
+                observations.observe_level(&older_alias, PressureLevel::Green);
+            }
+            observations.observe_level(&critical, PressureLevel::Critical);
+            observations.finish_tick(critical.collected_at);
+
+            // The original path now names a healthy replacement. Its old
+            // filesystem remains reachable through the alias, whose cached
+            // healthy counters predate the last confirmed Critical reading.
+            observations.begin_tick(&[original.clone(), alias.clone()]);
+            assert!(observations.observe_source(&original, &replacement));
+            observations.observe_level(&replacement, PressureLevel::Green);
+            assert!(
+                !observations.observe_source(&alias, &older_alias),
+                "older alias must not erase the old filesystem's pressure"
+            );
+            observations.fail_source(&alias, "alias: older filesystem observation".into());
+            observations.finish_tick(replacement.collected_at);
+            assert!(observations.holds_recovery());
+            assert_eq!(observations.observed_level, Some(PressureLevel::Green));
+            assert!(!observations.current.contains_key(&original_key));
+            assert_eq!(observations.known[&original_key].level, PressureLevel::Critical);
+            assert_eq!(
+                observations.known[&original_key].observed_at,
+                critical.collected_at
+            );
+            assert_eq!(observations.gaps.len(), 1);
+            assert_eq!(observations.gaps[0].mount, alias.display().to_string());
+            assert_eq!(
+                observations.disk_for_behavior(PressureLevel::Green, PressureLevel::Critical),
+                PressureLevel::Critical
+            );
+
+            // Actual new counters from the surviving filesystem clear the
+            // hold. Duplicate current samples remain usable by the controller.
+            let mut recovered = older_alias.clone();
+            recovered.collected_at = start + Duration::from_secs(3);
+            observations.begin_tick(&[original.clone(), alias.clone()]);
+            assert!(observations.observe_source(&original, &replacement));
+            observations.observe_level(&replacement, PressureLevel::Green);
+            assert!(observations.observe_source(&alias, &recovered));
+            observations.observe_level(&recovered, PressureLevel::Green);
+            observations.finish_tick(recovered.collected_at);
+            assert!(!observations.holds_recovery());
+            assert!(observations.gaps.is_empty());
+            assert!(observations.observe_source(&alias, &recovered));
+            assert!(!observations.observe_source(&alias, &older_alias));
         }
     }
 
