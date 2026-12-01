@@ -219,12 +219,19 @@ impl ScanNowScope {
             .any(|path| candidate.starts_with(&path.path))
     }
 
+    pub(super) fn matches_path_device(
+        &self,
+        candidate: &Path,
+        matches_device: impl Fn(u64) -> bool,
+    ) -> bool {
+        self.paths.iter().any(|path| {
+            candidate.starts_with(&path.path) && matches_device(path.path_identity.device_id)
+        })
+    }
+
     pub(crate) fn accepts_candidate(&self, candidate: &CandidacyScore) -> bool {
         candidate.identity.is_some_and(|identity| {
-            self.paths.iter().any(|path| {
-                candidate.path.starts_with(&path.path)
-                    && identity.device_id == path.path_identity.device_id
-            })
+            self.matches_path_device(&candidate.path, |device| device == identity.device_id)
         })
     }
 

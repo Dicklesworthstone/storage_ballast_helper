@@ -1372,6 +1372,38 @@ impl ScanRequest {
         self.ram_reclaim.is_some() || self.inode_reclaim.is_some()
     }
 
+    /// Exclude hints for a different known device before competing for the
+    /// bounded shortlist. Matching device numbers cannot establish mount,
+    /// path or object identity; replay still renews each winning record.
+    fn ranked_index_records(
+        &self,
+        index: &ScannerCandidateIndex,
+        now: SystemTime,
+        limit: usize,
+    ) -> Vec<CandidateIndexRecord> {
+        index.ranked_matching(now, limit, |record| {
+            let device = record.identity.device_id;
+            let may_match = |admitted| device == 0 || admitted == 0 || device == admitted;
+            self.paths.iter().any(|root| record.path.starts_with(root))
+                && self
+                    .filesystem_reclaim
+                    .as_ref()
+                    .is_none_or(|scope| may_match(scope.device_id()))
+                && self
+                    .ram_reclaim
+                    .as_ref()
+                    .is_none_or(|scope| may_match(scope.device_id()))
+                && self
+                    .inode_reclaim
+                    .as_ref()
+                    .is_none_or(|scope| may_match(scope.device_id()))
+                && self
+                    .scan_now
+                    .as_ref()
+                    .is_none_or(|scope| scope.matches_path_device(&record.path, may_match))
+        })
+    }
+
     fn permits_reclaim_path(&self, path: &Path) -> bool {
         self.filesystem_reclaim
             .as_ref()
@@ -15559,8 +15591,8 @@ fn scanner_thread_main(
             // classification and age) before it may be dispatched. Anything
             // the fresh evidence rejects is backed off in the index.
             let replay_now = SystemTime::now();
-            let records = index.ranked_records_within(
-                &request.paths,
+            let records = request.ranked_index_records(
+                index,
                 replay_now,
                 scanner_replay_limit(&request, executor_config),
             );
@@ -48291,6 +48323,105 @@ mod tests {
 
         let result = tx.try_send(make_request());
         assert!(matches!(result, Err(TrySendError::Full(_))));
+    }
+
+    #[test]
+    fn scoped_index_replay_skips_foreign_devices_before_spending_shortlist_slots() {
+        use crate::scanner::index::{CandidateSafetyState, IndexedPruneDecision};
+        use crate::scanner::walker::{FsEntryKind, identity_for_path};
+
+        let temp = tempfile::tempdir().unwrap();
+        let selected = temp.path().join("selected");
+        std::fs::create_dir(&selected).unwrap();
+        let paths = vec![selected.clone()];
+        let scanner = ScannerConfig {
+            root_paths: paths.clone(),
+            ..ScannerConfig::default()
+        };
+        let device = identity_for_path(&selected, false).unwrap().device_id;
+        assert_ne!(device, 0);
+        let foreign = device.wrapping_add(1).max(1);
+        let mut index = ScannerCandidateIndex::new(ScannerIndexContext::from_roots_and_config(
+            &paths, &scanner,
+        ));
+        let mut add = |path: PathBuf, device_id, inode, score| {
+            index.upsert(CandidateIndexRecord {
+                path,
+                identity: FsIdentity {
+                    device_id,
+                    inode,
+                    kind: FsEntryKind::Directory,
+                }
+                .into(),
+                parent_identity: None,
+                parent_mtime_nanos: None,
+                candidate_mtime_nanos: 0,
+                candidate_ctime_nanos: None,
+                size_estimate_bytes: 8192,
+                prune_decision: IndexedPruneDecision::None,
+                score: Some(score),
+                safety_state: CandidateSafetyState::Safe,
+                fail_count: 0,
+                cooldown_until_nanos: None,
+                event_generation: 0,
+                structural_signals: StructuralSignals::default(),
+            });
+        };
+        for i in 1..=4 {
+            add(
+                selected.join(format!("nested/foreign-{i}")),
+                foreign,
+                i,
+                0.99,
+            );
+        }
+        let eligible = selected.join("local-artifact");
+        add(eligible.clone(), device, 5, 0.80);
+        let unknown = selected.join("unknown-device");
+        add(unknown.clone(), 0, 6, 0.60);
+        add(temp.path().join("outside-selection"), device, 7, 1.0);
+
+        let request = event_test_request_for_config(paths.clone(), &scanner);
+        let now = SystemTime::now();
+        assert!(
+            request
+                .ranked_index_records(&index, now, 2)
+                .iter()
+                .all(|record| record.identity.device_id == foreign)
+        );
+        let ram = ScanRequest {
+            ram_reclaim: Some(RamReclaimRequest::new(
+                selected.clone(),
+                device,
+                8192,
+                &paths,
+            )),
+            ..request.clone()
+        };
+        let inode = ScanRequest {
+            inode_reclaim: Some(InodeReclaimRequest::new(
+                selected.clone(),
+                device,
+                100,
+                20,
+                4,
+                &InodePressureConfig::default(),
+                &paths,
+            )),
+            ..request.clone()
+        };
+        let manual = ScanRequest {
+            scan_now: Some(Arc::new(
+                ScanNowScope::capture(&paths, false, &scanner).unwrap(),
+            )),
+            ..request
+        };
+        for scoped in [ram, inode, manual] {
+            let ranked = scoped.ranked_index_records(&index, now, 2);
+            let paths: Vec<_> = ranked.iter().map(|record| &record.path).collect();
+            assert_eq!(paths, [&eligible, &unknown]);
+            assert!(scoped.ranked_index_records(&index, now, 0).is_empty());
+        }
     }
 
     #[test]

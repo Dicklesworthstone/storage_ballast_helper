@@ -114,6 +114,10 @@ impl FilesystemReclaimScope {
         })
     }
 
+    pub(super) fn device_id(&self) -> u64 {
+        self.mount_directory.identity.device_id
+    }
+
     /// The native mount whose observation admitted this cleanup.
     #[must_use]
     pub fn mount(&self) -> &Path {

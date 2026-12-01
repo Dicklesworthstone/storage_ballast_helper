@@ -83,6 +83,10 @@ impl RamReclaimRequest {
         }
     }
 
+    pub(super) fn device_id(&self) -> u64 {
+        self.device_id
+    }
+
     /// The original pass's byte allowance that successful unlinks have not used.
     #[must_use]
     pub fn remaining_bytes(&self) -> u64 {

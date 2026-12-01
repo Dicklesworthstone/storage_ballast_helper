@@ -94,6 +94,10 @@ impl InodeReclaimRequest {
         }
     }
 
+    pub(super) fn device_id(&self) -> u64 {
+        self.device_id
+    }
+
     /// Successful artifact removals still permitted by the original pass.
     #[must_use]
     pub fn remaining_artifacts(&self) -> usize {

@@ -515,8 +515,8 @@ impl ScannerCandidateIndex {
         now: SystemTime,
         limit: usize,
     ) -> Vec<CandidateIndexRecord> {
-        self.ranked_matching(now, limit, |path| {
-            roots.iter().any(|root| path.starts_with(root))
+        self.ranked_matching(now, limit, |record| {
+            roots.iter().any(|root| record.path.starts_with(root))
         })
     }
 
@@ -529,11 +529,13 @@ impl ScannerCandidateIndex {
             .map(CandidateIndexRecord::safety_observation)
     }
 
-    fn ranked_matching(
+    /// Apply an in-memory admission predicate before spending shortlist slots.
+    /// Safety evidence from every spelling remains visible across scopes.
+    pub(crate) fn ranked_matching(
         &self,
         now: SystemTime,
         limit: usize,
-        within_scope: impl Fn(&Path) -> bool,
+        within_scope: impl Fn(&CandidateIndexRecord) -> bool,
     ) -> Vec<CandidateIndexRecord> {
         if limit == 0 {
             return Vec::new();
@@ -548,7 +550,7 @@ impl ScannerCandidateIndex {
         let now_nanos = system_time_nanos(now);
         let admitted = |i: usize, row: &CandidateIndexRecord| {
             denied.as_ref().is_none_or(|flags| !flags[i])
-                && within_scope(&row.path)
+                && within_scope(row)
                 && replay::eligible(row, self.event_generation, now_nanos)
         };
         // A scoped pass may see only an alternate spelling. Keep one usable
