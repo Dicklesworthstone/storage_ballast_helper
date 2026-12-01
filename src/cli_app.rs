@@ -646,6 +646,9 @@ struct CleanArgs {
     /// Target free percentage to recover.
     #[arg(long, value_name = "PERCENT", value_parser = parse_free_percentage)]
     target_free: Option<f64>,
+    /// Verify the free-space goal after cleanup and exit nonzero if it is unmet or unobservable.
+    #[arg(long, requires = "target_free", conflicts_with_all = ["dry_run", "thin_local_snapshots"])]
+    require_target: bool,
     /// Minimum score to include in deletion candidates.
     #[arg(long, default_value_t = 0.7, value_name = "SCORE")]
     min_score: f64,
@@ -671,6 +674,7 @@ impl Default for CleanArgs {
             thin_local_snapshots: false,
             local_snapshot_mount: None,
             target_free: None,
+            require_target: false,
             min_score: 0.7,
             max_items: None,
             dry_run: false,
@@ -1894,11 +1898,6 @@ struct CliFilesystemCandidates {
 }
 
 /// Preserve a zero byte target: a satisfied filesystem plans no new removals.
-#[allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    clippy::cast_precision_loss
-)]
 fn cli_filesystem_target(
     config: &Config,
     stats: &FsStats,
@@ -1907,7 +1906,7 @@ fn cli_filesystem_target(
     let [green, yellow, orange, red] = config.pressure.free_pct_thresholds_for(stats.total_bytes);
     let level = classify_level(stats.free_pct(), green, yellow, orange, red);
     let target = target_free.map(|pct| {
-        ((stats.total_bytes as f64 * pct / 100.0) as u64).saturating_sub(stats.available_bytes)
+        recovery_target_count(stats.total_bytes, pct).saturating_sub(stats.available_bytes)
     });
     (level, target)
 }
@@ -16330,6 +16329,16 @@ fn run_clean(cli: &Cli, args: &CleanArgs) -> Result<(), CliError> {
     };
 
     let bindings = capture_cleanup_roots(&raw_roots);
+    if args.require_target {
+        for root in &bindings {
+            if let Err(error) = &root.binding {
+                return Err(CliError::Runtime(format!(
+                    "cannot verify cleanup root {}: {error}",
+                    root.requested.display()
+                )));
+            }
+        }
+    }
     let root_paths: Vec<PathBuf> = bindings
         .iter()
         .filter_map(|root| match &root.binding {
@@ -16510,49 +16519,18 @@ fn run_clean(cli: &Cli, args: &CleanArgs) -> Result<(), CliError> {
         );
     }
 
-    if plan.candidates.is_empty() {
-        match output_mode(cli) {
-            OutputMode::Human => {
-                println!(
-                    "Scanned {dir_count} directories in {:.1}s — no cleanup candidates found above threshold {:.2}.",
-                    scan_elapsed.as_secs_f64(),
-                    args.min_score
-                );
-                if protected_count > 0 {
-                    println!(
-                        "  {protected_count} directories protected (use 'sbh protect --list' to see)."
-                    );
-                }
-            }
-            OutputMode::Json => {
-                // Same key set as every other clean/emergency completion report
-                // so a parser never has to treat these as optional.
-                let payload = json!({
-                    "command": "clean",
-                    "scanned_directories": dir_count,
-                    "elapsed_seconds": scan_elapsed.as_secs_f64(),
-                    "candidates_count": 0,
-                    "items_deleted": 0,
-                    "items_would_delete": 0,
-                    "items_skipped": 0,
-                    "items_failed": 0,
-                    "bytes_freed": 0,
-                    "bytes_would_free": 0,
-                    "plan": batch_plan.summary,
-                    "plans_by_mount": batch_plan.filesystems,
-                    "dry_run": args.dry_run,
-                    "protected_count": protected_count,
-                    "skipped_by_reason": json!({}),
-                    "stalled": false,
-                });
-                write_json_line(&payload)?;
-            }
+    if plan.candidates.is_empty() && output_mode(cli) == OutputMode::Human {
+        println!(
+            "Scanned {dir_count} directories in {:.1}s. No cleanup candidates were selected.",
+            scan_elapsed.as_secs_f64()
+        );
+        if protected_count > 0 {
+            println!("  {protected_count} directories protected.");
         }
-        return Ok(());
     }
 
     // Display the plan.
-    if output_mode(cli) == OutputMode::Human {
+    if !plan.candidates.is_empty() && output_mode(cli) == OutputMode::Human {
         let operation = match plan.mode {
             DeletionMode::Unlink => "deletion",
             DeletionMode::Quarantine => "quarantine (no space freed until purge)",
@@ -16572,42 +16550,7 @@ fn run_clean(cli: &Cli, args: &CleanArgs) -> Result<(), CliError> {
         println!();
     }
 
-    let platform = detect_platform().map_err(|e| CliError::Runtime(e.to_string()))?;
-    let collector = FsStatsCollector::new(platform, Duration::ZERO);
-    let check = |path: &Path| {
-        clean_mutation_skip(&bindings, &config.scanner, &collector, path, args.target_free)
-    };
-
-    // Decide execution mode.
-    if args.dry_run {
-        // Apply the same live root and target checks to the preview.
-        let report = executor.execute(&plan, Some(&check));
-        match output_mode(cli) {
-            OutputMode::Human => {
-                let operation = match plan.mode {
-                    DeletionMode::Unlink => "freed",
-                    DeletionMode::Quarantine => "quarantined (no space freed until purge)",
-                };
-                println!(
-                    "Dry run complete: {} items ({}) would be {operation}.",
-                    report.items_would_delete,
-                    format_bytes(report.bytes_would_free),
-                );
-            }
-            OutputMode::Json => {
-                emit_filesystem_clean_report_json(
-                    &plan,
-                    &report,
-                    dir_count,
-                    scan_elapsed,
-                    protected_count,
-                    &batch_plan,
-                )?;
-            }
-        }
-        return Ok(());
-    }
-    if !io::stdout().is_terminal() && !args.yes {
+    if !plan.candidates.is_empty() && !args.dry_run && !args.yes && !io::stdout().is_terminal() {
         // Non-TTY without --yes: refuse to delete silently.
         match output_mode(cli) {
             OutputMode::Human => {
@@ -16627,40 +16570,89 @@ fn run_clean(cli: &Cli, args: &CleanArgs) -> Result<(), CliError> {
         ));
     }
 
-    if args.yes {
-        let report = executor.execute(&plan, Some(&check));
-
-        match output_mode(cli) {
-            OutputMode::Human => {
-                print_clean_summary(&report);
-            }
-            OutputMode::Json => {
-                emit_filesystem_clean_report_json(
-                    &plan,
-                    &report,
-                    dir_count,
-                    scan_elapsed,
-                    protected_count,
-                    &batch_plan,
-                )?;
-            }
-        }
-        clean_completion_result(&report)?;
+    let platform = detect_platform().map_err(|error| CliError::Runtime(error.to_string()))?;
+    let collector = FsStatsCollector::new(std::sync::Arc::clone(&platform), Duration::ZERO);
+    // Cross-device plans can contain filesystems below a requested root.
+    // Their observations are for reporting only. The mutation guard always
+    // uses just the roots the caller selected before the walk.
+    let mount_goals = if args.target_free.is_some() && config.scanner.cross_devices {
+        clean_mount_goal_roots(&bindings, &batch_plan)
     } else {
-        // Interactive mode.
-        run_interactive_clean(
-            cli,
+        Vec::new()
+    };
+    let check = |path: &Path| {
+        clean_mutation_skip(&bindings, &config.scanner, &collector, path, args.target_free)
+    };
+    let (report, confirmation_error) = if args.yes || args.dry_run || plan.candidates.is_empty() {
+        (executor.execute(&plan, Some(&check)), None)
+    } else {
+        match run_confirmed_cleanup_with_check(
             &executor,
             &plan,
             &check,
-            &batch_plan,
-            dir_count,
-            scan_elapsed,
-            protected_count,
-        )?;
+            &mut io::stdin().lock(),
+            &mut io::stderr().lock(),
+        ) {
+            Ok(report) => (report, None),
+            Err(failure) => (*failure.report, Some(failure.error)),
+        }
+    };
+    let goals = args.target_free.map_or_else(Vec::new, |target| {
+        observe_recovery_goals(
+            bindings.iter().chain(&mount_goals),
+            target,
+            None,
+            args.require_target,
+            &collector,
+            platform.as_ref(),
+        )
+    });
+    let result = confirmation_error.map_or_else(
+        || clean_completion_result(&report).and_then(|()| recovery_target_result(&goals, &report)),
+        |error| {
+            Err(cleanup_confirmation_error(
+                error,
+                report.items_deleted,
+                report.items_failed,
+            ))
+        },
+    );
+    match output_mode(cli) {
+        OutputMode::Human => {
+            if report.dry_run {
+                let operation = match plan.mode {
+                    DeletionMode::Unlink => "freed",
+                    DeletionMode::Quarantine => "quarantined (no space freed until purge)",
+                };
+                println!(
+                    "Dry run complete: {} items ({}) would be {operation}.",
+                    report.items_would_delete,
+                    format_bytes(report.bytes_would_free),
+                );
+            } else if !plan.candidates.is_empty() || report.items_skipped > 0 {
+                print_clean_summary(&report);
+            }
+            print_recovery_goals(&goals);
+        }
+        OutputMode::Json => {
+            let mut payload = clean_report_payload(
+                &plan,
+                &report,
+                dir_count,
+                scan_elapsed,
+                protected_count,
+                "clean",
+                Some(&batch_plan.summary),
+            );
+            payload["plans_by_mount"] = json!(&batch_plan.filesystems);
+            if !goals.is_empty() {
+                payload["recovery_goals"] = serde_json::to_value(&goals)?;
+            }
+            payload["exit_code"] = json!(result.as_ref().err().map_or(0, CliError::exit_code));
+            write_json_line(&payload)?;
+        }
     }
-
-    Ok(())
+    result
 }
 
 #[derive(Debug, Clone)]
@@ -16923,8 +16915,14 @@ fn target_free_skip(collector: &FsStatsCollector, path: &Path, target: f64) -> O
     // cache TTL, and a lost mount must not inherit its last low-space sample.
     collector.invalidate_observations();
     match collector.collect(path) {
-        Ok(stats) if stats.total_bytes > 0 => {
-            (stats.free_pct() >= target).then_some(SkipReason::TargetFreeReached)
+        Ok(stats)
+            if !stats.is_readonly
+                && stats.total_bytes > 0
+                && stats.available_bytes <= stats.free_bytes
+                && stats.free_bytes <= stats.total_bytes =>
+        {
+            (stats.available_bytes >= recovery_target_count(stats.total_bytes, target))
+                .then_some(SkipReason::TargetFreeReached)
         }
         Ok(_) | Err(_) => Some(SkipReason::PressureUnavailable),
     }
@@ -17019,49 +17017,30 @@ fn open_status_for_candidate(
     is_path_open_by_ancestor(path, open_paths)
 }
 
-/// Interactive clean: prompt user for each candidate.
-#[allow(clippy::too_many_arguments)]
-fn run_interactive_clean(
-    cli: &Cli,
-    executor: &DeletionExecutor,
-    plan: &DeletionPlan,
-    check: SkipCheck<'_>,
-    batch_plan: &CliCleanupPlan,
-    dir_count: usize,
-    scan_elapsed: std::time::Duration,
-    protected_count: usize,
-) -> Result<(), CliError> {
-    let result = run_confirmed_cleanup_with_check(
-        executor,
-        plan,
-        check,
-        &mut io::stdin().lock(),
-        &mut io::stderr().lock(),
-    );
-    let (report, confirmation_error) = match result {
-        Ok(report) => (report, None),
-        Err(failure) => (*failure.report, Some(failure.error)),
-    };
-
-    match output_mode(cli) {
-        OutputMode::Human => print_clean_summary(&report),
-        OutputMode::Json => emit_filesystem_clean_report_json(
-            plan,
-            &report,
-            dir_count,
-            scan_elapsed,
-            protected_count,
-            batch_plan,
-        )?,
+/// Capture any mount spellings discovered below the command's original roots.
+fn clean_mount_goal_roots(roots: &[CleanupRoot], batch_plan: &CliCleanupPlan) -> Vec<CleanupRoot> {
+    let mut extra = Vec::new();
+    for filesystem in &batch_plan.filesystems {
+        let paths: Vec<_> = filesystem
+            .mounts
+            .iter()
+            .filter(|mount| {
+                !roots.iter().any(|root| {
+                    root.binding.as_ref().is_ok_and(|(path, id)| {
+                        path == *mount && id.device_id == filesystem.device_id
+                    })
+                })
+            })
+            .cloned()
+            .collect();
+        for mut root in capture_cleanup_roots(&paths) {
+            if root.binding.as_ref().is_ok_and(|(_, id)| id.device_id != filesystem.device_id) {
+                root.binding = Err("filesystem changed after cleanup planning".into());
+            }
+            extra.push(root);
+        }
     }
-    if let Some(error) = confirmation_error {
-        return Err(cleanup_confirmation_error(
-            error,
-            report.items_deleted,
-            report.items_failed,
-        ));
-    }
-    clean_completion_result(&report)
+    extra
 }
 
 /// C-EXIT applies equally to --yes and per-item confirmation. Emit the full
@@ -17279,28 +17258,6 @@ fn print_clean_summary(report: &storage_ballast_helper::scanner::deletion::Delet
             println!("  Warning: circuit breaker was tripped due to consecutive failures.");
         }
     }
-}
-
-/// Emit the clean report in JSON format.
-fn emit_filesystem_clean_report_json(
-    plan: &DeletionPlan,
-    report: &storage_ballast_helper::scanner::deletion::DeletionReport,
-    dir_count: usize,
-    scan_elapsed: std::time::Duration,
-    protected_count: usize,
-    batch_plan: &CliCleanupPlan,
-) -> Result<(), CliError> {
-    let mut payload = clean_report_payload(
-        plan,
-        report,
-        dir_count,
-        scan_elapsed,
-        protected_count,
-        "clean",
-        Some(&batch_plan.summary),
-    );
-    payload["plans_by_mount"] = json!(&batch_plan.filesystems);
-    write_json_line(&payload)
 }
 
 fn clean_report_payload(
@@ -18635,28 +18592,27 @@ fn emergency_pressure_skip(
         return Some(SkipReason::PressureUnavailable);
     }
     let Ok((stats, inodes)) =
-        emergency_capacity_snapshot(collector, platform, path, target_inodes.is_some(), None)
+        recovery_capacity_snapshot(collector, platform, path, target_inodes.is_some(), None)
     else {
         return Some(SkipReason::PressureUnavailable);
     };
-    (stats.free_pct() >= args.target_free
+    (stats.available_bytes >= recovery_target_count(stats.total_bytes, args.target_free)
         && target_inodes.is_none_or(|percentage| {
             inodes.is_some_and(|counts| {
-                counts.available >= emergency_inode_target(counts.total, percentage)
+                counts.available >= recovery_target_count(counts.total, percentage)
             })
         }))
     .then_some(SkipReason::TargetFreeReached)
 }
 
-/// Round the finite counter goal upward: one available inode cannot satisfy
-/// a target requiring a fraction more than one. Exact endpoints avoid losing
-/// a last inode to float rounding on an unusually large finite filesystem.
+/// Round required available bytes or inodes upward to a whole unit. Preserve
+/// the exact total at 100%, including totals beyond f64's integer precision.
 #[allow(
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss
 )]
-fn emergency_inode_target(total: u64, percentage: f64) -> u64 {
+fn recovery_target_count(total: u64, percentage: f64) -> u64 {
     if percentage >= 100.0 {
         total
     } else {
@@ -18666,7 +18622,7 @@ fn emergency_inode_target(total: u64, percentage: f64) -> u64 {
 
 /// Bind the requested capacity readings to the same live filesystem. A
 /// byte-only goal needs no inode probe, including on dynamic-inode filesystems.
-fn emergency_capacity_snapshot(
+fn recovery_capacity_snapshot(
     collector: &FsStatsCollector,
     platform: &dyn Platform,
     path: &Path,
@@ -18681,7 +18637,7 @@ fn emergency_capacity_snapshot(
     let identity = identity_for_path(&resolved, false)
         .map_err(|error| format!("cannot identify recovery path: {error}"))?;
     if expected.is_some_and(|(original, object)| original != &resolved || object != &identity) {
-        return Err("requested path changed since emergency recovery began".into());
+        return Err("requested path changed since recovery began".into());
     }
     collector.invalidate_observations();
     let before = collector
@@ -18770,7 +18726,7 @@ fn capture_cleanup_roots(paths: &[PathBuf]) -> Vec<CleanupRoot> {
 }
 
 #[derive(Debug, Serialize)]
-struct EmergencyRecoveryGoal {
+struct RecoveryGoal {
     path: PathBuf,
     target_free_pct: f64,
     target_free_inodes_pct: Option<f64>,
@@ -18886,16 +18842,32 @@ fn emergency_recovery_goals(
     args: &EmergencyArgs,
     collector: &FsStatsCollector,
     platform: &dyn Platform,
-) -> Vec<EmergencyRecoveryGoal> {
-    let target_inodes = args.target_free_inodes;
+) -> Vec<RecoveryGoal> {
+    observe_recovery_goals(
+        roots.iter(),
+        args.target_free,
+        args.target_free_inodes,
+        args.require_target || args.target_free_inodes.is_some(),
+        collector,
+        platform,
+    )
+}
+
+fn observe_recovery_goals<'a>(
+    roots: impl Iterator<Item = &'a CleanupRoot>,
+    target_free: f64,
+    target_inodes: Option<f64>,
+    required: bool,
+    collector: &FsStatsCollector,
+    platform: &dyn Platform,
+) -> Vec<RecoveryGoal> {
     roots
-        .iter()
         .map(|root| {
-            let mut goal = EmergencyRecoveryGoal {
+            let mut goal = RecoveryGoal {
                 path: root.requested.clone(),
-                target_free_pct: args.target_free,
+                target_free_pct: target_free,
                 target_free_inodes_pct: target_inodes,
-                required: args.require_target || target_inodes.is_some(),
+                required,
                 available_bytes: None,
                 total_bytes: None,
                 free_pct: None,
@@ -18905,7 +18877,7 @@ fn emergency_recovery_goals(
                 targets_met: false,
                 issue: None,
             };
-            if !(0.0..=100.0).contains(&args.target_free)
+            if !(0.0..=100.0).contains(&target_free)
                 || target_inodes.is_some_and(|target| !(0.0..=100.0).contains(&target))
             {
                 goal.issue = Some("recovery percentages must be finite and within 0..=100".into());
@@ -18918,7 +18890,7 @@ fn emergency_recovery_goals(
                     return goal;
                 }
             };
-            let observed = emergency_capacity_snapshot(
+            let observed = recovery_capacity_snapshot(
                 collector,
                 platform,
                 &root.requested,
@@ -18930,9 +18902,10 @@ fn emergency_recovery_goals(
                     goal.available_bytes = Some(stats.available_bytes);
                     goal.total_bytes = Some(stats.total_bytes);
                     goal.free_pct = Some(stats.free_pct());
-                    goal.targets_met = stats.free_pct() >= args.target_free;
+                    goal.targets_met =
+                        stats.available_bytes >= recovery_target_count(stats.total_bytes, target_free);
                     if let (Some(inodes), Some(percentage)) = (inodes, target_inodes) {
-                        let target = emergency_inode_target(inodes.total, percentage);
+                        let target = recovery_target_count(inodes.total, percentage);
                         goal.total_inodes = Some(inodes.total);
                         goal.available_inodes = Some(inodes.available);
                         goal.target_available_inodes = Some(target);
@@ -19125,7 +19098,7 @@ fn finish_emergency_report(
     quarantine: &EmergencyQuarantineReport,
     dir_count: usize,
     scan_elapsed: Duration,
-    goals: &[EmergencyRecoveryGoal],
+    goals: &[RecoveryGoal],
     confirmation_error: Option<CliError>,
 ) -> Result<(), CliError> {
     quarantine.merge_into(&mut report);
@@ -19148,33 +19121,7 @@ fn finish_emergency_report(
                     "  Quarantine work remains; rerun emergency recovery to continue the bounded drain."
                 );
             }
-            for goal in goals {
-                if let Some(issue) = &goal.issue {
-                    println!(
-                        "  Recovery on {}: unverified ({issue}).",
-                        goal.path.display()
-                    );
-                } else if goal.target_free_inodes_pct.is_some() {
-                    println!(
-                        "  Recovery on {}: {:.2}% bytes free (target {:.2}%), {} / {} inodes available (target {}); targets {}.",
-                        goal.path.display(),
-                        goal.free_pct.unwrap_or_default(),
-                        goal.target_free_pct,
-                        goal.available_inodes.unwrap_or_default(),
-                        goal.total_inodes.unwrap_or_default(),
-                        goal.target_available_inodes.unwrap_or_default(),
-                        if goal.targets_met { "met" } else { "unmet" },
-                    );
-                } else {
-                    println!(
-                        "  Recovery on {}: {:.2}% bytes free (target {:.2}%, {}).",
-                        goal.path.display(),
-                        goal.free_pct.unwrap_or_default(),
-                        goal.target_free_pct,
-                        if goal.targets_met { "met" } else { "unmet" },
-                    );
-                }
-            }
+            print_recovery_goals(goals);
         }
         OutputMode::Json => {
             let mut payload =
@@ -19190,10 +19137,40 @@ fn finish_emergency_report(
     result
 }
 
+fn print_recovery_goals(goals: &[RecoveryGoal]) {
+    for goal in goals {
+        if let Some(issue) = &goal.issue {
+            println!(
+                "  Recovery on {}: unverified ({issue}).",
+                goal.path.display()
+            );
+        } else if goal.target_free_inodes_pct.is_some() {
+            println!(
+                "  Recovery on {}: {:.2}% bytes free (target {:.2}%), {} / {} inodes available (target {}); targets {}.",
+                goal.path.display(),
+                goal.free_pct.unwrap_or_default(),
+                goal.target_free_pct,
+                goal.available_inodes.unwrap_or_default(),
+                goal.total_inodes.unwrap_or_default(),
+                goal.target_available_inodes.unwrap_or_default(),
+                if goal.targets_met { "met" } else { "unmet" },
+            );
+        } else {
+            println!(
+                "  Recovery on {}: {:.2}% bytes free (target {:.2}%, {}).",
+                goal.path.display(),
+                goal.free_pct.unwrap_or_default(),
+                goal.target_free_pct,
+                if goal.targets_met { "met" } else { "unmet" },
+            );
+        }
+    }
+}
+
 fn emergency_completion_result(
     report: &DeletionReport,
     quarantine: &EmergencyQuarantineReport,
-    goals: &[EmergencyRecoveryGoal],
+    goals: &[RecoveryGoal],
 ) -> Result<(), CliError> {
     if report.items_failed > 0 {
         return Err(CliError::Partial(format!(
@@ -19211,11 +19188,15 @@ fn emergency_completion_result(
             "user cancelled — no items deleted".to_string(),
         ));
     }
+    recovery_target_result(goals, report)
+}
+
+fn recovery_target_result(goals: &[RecoveryGoal], report: &DeletionReport) -> Result<(), CliError> {
     if goals
         .iter()
         .any(|goal| goal.required && goal.issue.is_some())
     {
-        let message = "emergency recovery targets could not be verified; inspect the per-filesystem recovery report".to_string();
+        let message = "recovery targets could not be verified; inspect the per-filesystem recovery report".to_string();
         return Err(if report.items_deleted > 0 {
             CliError::Partial(message)
         } else {
@@ -19223,9 +19204,7 @@ fn emergency_completion_result(
         });
     }
     if goals.iter().any(|goal| goal.required && !goal.targets_met) {
-        let message =
-            "emergency recovery targets remain unmet; no more eligible artifacts were reclaimed"
-                .to_string();
+        let message = "recovery targets remain unmet after cleanup".to_string();
         return Err(if report.items_deleted > 0 {
             CliError::Partial(message)
         } else {
@@ -21337,6 +21316,18 @@ mod tests {
     }
 
     #[test]
+    fn clean_requires_an_executable_byte_target_for_verification() {
+        for args in [
+            vec!["sbh", "clean", "--require-target"],
+            vec!["sbh", "clean", "--require-target", "--target-free=10", "--dry-run"],
+            vec!["sbh", "clean", "--require-target", "--target-free=10", "--thin-local-snapshots"],
+        ] {
+            assert!(Cli::try_parse_from(args).is_err());
+        }
+        assert!(Cli::try_parse_from(["sbh", "clean", "--require-target", "--target-free=10"]).is_ok());
+    }
+
+    #[test]
     fn target_free_rejects_nonfinite_and_out_of_range_cli_values() {
         for command in ["clean", "emergency", "check"] {
             for invalid in ["NaN", "nan", "inf", "-inf", "1e400", "100.1", "-0.1"] {
@@ -23205,6 +23196,23 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn byte_plan_requires_the_same_whole_byte_as_target_verification() {
+        let stats = FsStats {
+            total_bytes: 101,
+            free_bytes: 80,
+            available_bytes: 50,
+            fs_type: "ext4".into(),
+            mount_point: PathBuf::from("/"),
+            is_readonly: false,
+        };
+        let config = Config::default();
+        assert_eq!(cli_filesystem_target(&config, &stats, Some(50.0)).1, Some(1));
+        let recovered = FsStats { available_bytes: 51, ..stats };
+        assert_eq!(cli_filesystem_target(&config, &recovered, Some(50.0)).1, Some(0));
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn cli_filesystem_plan_keeps_targets_on_the_filesystem_that_needs_space() {
         let config = Config::default();
         let roots = vec![PathBuf::from("/healthy"), PathBuf::from("/full")];
@@ -24181,10 +24189,10 @@ mod tests {
             );
         }
         assert!(Cli::try_parse_from(["sbh", "clean", "--target-free-inodes", "10"]).is_err());
-        assert_eq!(emergency_inode_target(3, 34.0), 2);
-        assert_eq!(emergency_inode_target(3, 0.1), 1);
-        assert_eq!(emergency_inode_target(3, 0.0), 0);
-        assert_eq!(emergency_inode_target(u64::MAX - 1, 100.0), u64::MAX - 1);
+        assert_eq!(recovery_target_count(3, 34.0), 2);
+        assert_eq!(recovery_target_count(3, 0.1), 1);
+        assert_eq!(recovery_target_count(3, 0.0), 0);
+        assert_eq!(recovery_target_count(u64::MAX - 1, 100.0), u64::MAX - 1);
     }
 
     #[test]
@@ -24352,7 +24360,7 @@ mod tests {
         };
         let quarantine = EmergencyQuarantineReport::default();
         let mut report = empty_emergency_report();
-        let exit = |report: &DeletionReport, goals: &[EmergencyRecoveryGoal]| {
+        let exit = |report: &DeletionReport, goals: &[RecoveryGoal]| {
             emergency_completion_result(report, &quarantine, goals)
                 .err()
                 .map_or(0, |error| error.exit_code())
@@ -24381,6 +24389,19 @@ mod tests {
             Some(SkipReason::PressureUnavailable)
         );
         assert!(goals(std::slice::from_ref(&root))[0].issue.is_some());
+        assert_eq!(
+            target_free_skip(&collector, &root, 100.0),
+            Some(SkipReason::PressureUnavailable),
+        );
+        {
+            let mut stats = platform.stats.lock();
+            stats.available_bytes = 50;
+            stats.is_readonly = true;
+        }
+        assert_eq!(
+            target_free_skip(&collector, &root, 100.0),
+            Some(SkipReason::PressureUnavailable),
+        );
     }
 
     #[cfg(unix)]

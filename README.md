@@ -1394,6 +1394,21 @@ if capacity becomes unavailable during target-driven execution, the affected
 candidate is held with `pressure_unavailable` until a later invocation can
 confirm its headroom.
 
+After `sbh clean --target-free N`, the human report and JSON `recovery_goals`
+show measured available space at each requested root. A cross-device plan also
+checks the mount points it included. The planner's byte estimate and the
+filesystem's final reading can differ, particularly when cleanup moves an
+artifact into quarantine on the same disk.
+
+For scripts, `sbh clean /path --target-free 15 --require-target --yes --json`
+requires a fresh observation that every target was reached. Exit 1 means a
+target remained unmet with no completed cleanup. Exit 2 means a target could
+not be verified before any cleanup completed. Exit 4 reports partial completion
+when work completed and a target is unmet or unverified. The ordinary
+quarantine setting still applies. Use `--no-quarantine` only when permanent
+removal is intended. Omitting `--require-target` keeps a best-effort cleanup's
+usual exit status and still reports the measurements.
+
 #### macOS Xcode DerivedData
 
 On macOS, `sbh` recognizes immediate children of `~/Library/Developer/Xcode/DerivedData/` as `xcode-derived-data` cleanup candidates. The DerivedData root itself is not deleted as one broad target; per-project subdirectories are ranked independently and still pass through age, active-file, parent, and sacred-overlap checks.

@@ -3945,6 +3945,8 @@ enabled = false
             "clean",
             &root_arg,
             "--yes",
+            "--target-free",
+            "100",
             "--min-score",
             "0",
             "--json",
@@ -3952,6 +3954,11 @@ enabled = false
     );
     assert_cli_success(&clean, "clean --yes --json");
     let report = report_line(&clean.stdout, "items_quarantined");
+    let goal = &report["recovery_goals"][0];
+    assert_eq!(goal["required"], false);
+    assert_eq!(goal["targets_met"], false);
+    assert_eq!(goal["issue"], Value::Null);
+    assert_eq!(report["exit_code"], 0);
     assert_eq!(report["items_deleted"], 1, "{report}");
     assert_eq!(report["items_quarantined"], 1, "{report}");
     assert_eq!(
