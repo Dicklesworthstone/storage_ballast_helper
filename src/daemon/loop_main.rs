@@ -3653,18 +3653,16 @@ fn measure_nominated_directory(
     scanner: &ScannerConfig,
     cancel: &AtomicBool,
 ) -> bool {
-    let probe = crate::scanner::walker::opaque_tree_probe(
-        &input.path,
+    let probe = crate::scanner::walker::measure_directory_nomination(
+        input,
+        metadata,
         scanner.cross_devices
             && request.filesystem_reclaim.is_none()
             && request.predictive_reclaim.is_none()
             && !request.has_resource_reclaim()
             && request.scan_now.is_none(),
-        metadata.device_id,
-        crate::scanner::walker::OPAQUE_SIZE_PROBE_BUDGET,
         cancel,
     );
-    input.size_bytes = metadata.size_bytes.saturating_add(probe.allocated_bytes);
     // A complete classification or earlier shallow sample may have seen a
     // newer member than this bounded probe. Keep the youngest observed age.
     if let Some(newest) = probe.newest_mtime {
@@ -3676,9 +3674,6 @@ fn measure_nominated_directory(
             &input.classification,
         ));
     }
-    input.signals.has_git |= probe.signals.has_git;
-    input.signals.has_cargo_toml |= probe.signals.has_cargo_toml;
-    input.signals.has_pyvenv_cfg |= probe.signals.has_pyvenv_cfg;
     probe.complete
 }
 

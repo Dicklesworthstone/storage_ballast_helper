@@ -879,6 +879,28 @@ pub(crate) fn opaque_tree_probe(
     }
 }
 
+/// Renew a directory nomination with observed reclaimable blocks and source
+/// markers. Callers apply the returned newest mtime using their age policy.
+pub fn measure_directory_nomination(
+    input: &mut crate::scanner::scoring::CandidateInput,
+    metadata: &EntryMetadata,
+    cross_devices: bool,
+    cancel: &AtomicBool,
+) -> OpaqueTreeProbe {
+    let probe = opaque_tree_probe(
+        &input.path,
+        cross_devices,
+        metadata.device_id,
+        OPAQUE_SIZE_PROBE_BUDGET,
+        cancel,
+    );
+    input.size_bytes = metadata.size_bytes.saturating_add(probe.allocated_bytes);
+    input.signals.has_git |= probe.signals.has_git;
+    input.signals.has_cargo_toml |= probe.signals.has_cargo_toml;
+    input.signals.has_pyvenv_cfg |= probe.signals.has_pyvenv_cfg;
+    probe
+}
+
 /// Entry budget for [`tree_newest_mtime`]: enough to see the freshest files of
 /// a real build tree without turning every scored directory into a full walk.
 pub const TREE_IDLE_PROBE_MAX_ENTRIES: usize = 4096;

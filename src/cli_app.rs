@@ -2287,40 +2287,23 @@ fn why_not_report(
     };
 
     let registry = ArtifactPatternRegistry::default();
-    let (classification, classified_tree_modified) = if let Some(opaque_tree) = &entry.opaque_tree {
-        match opaque_tree.disposition {
-            OpaqueTreeDisposition::CandidateOpaque => (
-                opaque_tree.classification.clone(),
-                opaque_tree.tree_last_modified,
-            ),
-            OpaqueTreeDisposition::SignalOnly | OpaqueTreeDisposition::ProtectedOpaque => {
-                report.scanner_note = Some(format!(
-                    "part of an opaque tree ({:?}): the scanner scores the tree as a whole, not this directory",
-                    opaque_tree.disposition
-                ));
-                report.verdict = report.scanner_note.clone().unwrap_or_default();
-                return Ok(report);
-            }
-        }
-    } else {
-        registry.classify_with_freshness(&entry.path, entry.structural_signals)
-    };
-    let now = SystemTime::now();
-    let age = now
-        .duration_since(entry.effective_age_timestamp(
-            classification.category.is_regenerable_tree(),
-            classified_tree_modified,
-        ))
-        .unwrap_or_default();
-    let mut candidate = CandidateInput {
-        path: entry.path.clone(),
-        size_bytes: entry.metadata.content_size_bytes,
-        age,
-        classification,
-        signals: entry.structural_signals,
-        active_references: ActiveReferenceSummary::default(),
-        is_open: false,
-        excluded: false,
+    let mut engine =
+        ScoringEngine::from_config(&config.scoring, config.scanner.min_file_age_minutes);
+    apply_ledger_scoring_history(config, &mut engine);
+    let Some((mut candidate, _, reference_size)) = nominate_cli_entry(
+        &entry,
+        &registry,
+        &engine,
+        SystemTime::now(),
+        0.0,
+        min_score,
+    ) else {
+        report.scanner_note = entry.opaque_tree.as_ref().map(|opaque| format!(
+            "part of an opaque tree ({:?}): the scanner scores the tree as a whole, not this directory",
+            opaque.disposition
+        ));
+        report.verdict = report.scanner_note.clone().unwrap_or_default();
+        return Ok(report);
     };
 
     // Open files and active references, always (a scan only checks them for
@@ -2340,7 +2323,7 @@ fn why_not_report(
         &scan_roots,
         active_reference_scan,
         &entry.path,
-        entry.metadata.content_size_bytes,
+        reference_size,
         candidate.classification.category,
     );
     let (active_references, active_reference_checked) = active_references_for_candidate(
@@ -2349,14 +2332,11 @@ fn why_not_report(
         active_reference_scan,
         &entry.path,
         Some(entry.metadata.identity()),
-        entry.metadata.content_size_bytes,
+        reference_size,
         candidate.classification.category,
     );
     candidate.active_references = active_references;
 
-    let mut engine =
-        ScoringEngine::from_config(&config.scoring, config.scanner.min_file_age_minutes);
-    apply_ledger_scoring_history(config, &mut engine);
     let sacred_paths = active_sacred_paths(config)?;
     let (mut score, sacred_overlaps) =
         score_candidate_with_deferred_sacred_check(&engine, &candidate, 0.0, &sacred_paths, |_| {
@@ -14643,6 +14623,69 @@ fn sacred_overlap_check_trace(
     )
 }
 
+/// Classify the same walk evidence for manual previews, cleanup and emergency
+/// review. Only a possible cleanup pays for a recursive measurement; the walk
+/// already measured opaque trees. An incomplete measurement may understate
+/// size, so it must not exempt a nomination from process-reference checks.
+fn nominate_cli_entry(
+    entry: &storage_ballast_helper::scanner::walker::WalkEntry,
+    registry: &ArtifactPatternRegistry,
+    engine: &ScoringEngine,
+    now: SystemTime,
+    urgency: f64,
+    min_score: f64,
+) -> Option<(CandidateInput, CandidacyScore, u64)> {
+    use storage_ballast_helper::scanner::scoring::DecisionAction;
+    use storage_ballast_helper::scanner::walker::measure_directory_nomination;
+
+    let (classification, classified_tree_modified) = entry.walk_classification(registry)?;
+    let age = now
+        .duration_since(entry.effective_age_timestamp(
+            classification.category.is_regenerable_tree(),
+            classified_tree_modified,
+        ))
+        .unwrap_or_default();
+    let mut input = CandidateInput {
+        path: entry.path.clone(),
+        size_bytes: entry.metadata.content_size_bytes,
+        age,
+        classification,
+        signals: entry.structural_signals,
+        active_references: ActiveReferenceSummary::default(),
+        is_open: false,
+        excluded: false,
+    };
+    let mut score = engine.score_candidate(&input, urgency);
+    let mut reference_size = input.size_bytes;
+    if entry.metadata.is_dir
+        && entry.opaque_tree.is_none()
+        && !score.vetoed
+        && score.total_score >= min_score
+        && score.decision.action != DecisionAction::Keep
+    {
+        // A CLI byte target belongs to a single filesystem. Even a walk
+        // permitted to discover other mounts cannot spend their space here.
+        let probe = measure_directory_nomination(
+            &mut input,
+            &entry.metadata,
+            false,
+            &std::sync::atomic::AtomicBool::new(false),
+        );
+        if let Some(newest) = probe.newest_mtime {
+            input.age = input
+                .age
+                .min(now.duration_since(newest).unwrap_or_default());
+        }
+        reference_size = if probe.complete {
+            reference_size.max(input.size_bytes)
+        } else {
+            u64::MAX
+        };
+        score = engine.score_candidate(&input, urgency);
+    }
+    Some((input, score, reference_size))
+}
+
 fn score_candidate_with_deferred_sacred_check<F>(
     engine: &ScoringEngine,
     input: &CandidateInput,
@@ -15072,26 +15115,8 @@ fn run_scan(cli: &Cli, args: &ScanArgs) -> Result<(), CliError> {
     let scored_entries = entries
         .iter()
         .filter_map(|entry| {
-            let (classification, classified_tree_modified) =
-                entry.walk_classification(&registry)?;
-            let age = now
-                .duration_since(entry.effective_age_timestamp(
-                    classification.category.is_regenerable_tree(),
-                    classified_tree_modified,
-                ))
-                .unwrap_or_default();
-            let mut candidate = CandidateInput {
-                path: entry.path.clone(),
-                size_bytes: entry.metadata.content_size_bytes,
-                age,
-                classification,
-                signals: entry.structural_signals,
-                active_references: ActiveReferenceSummary::default(),
-                is_open: false,
-                excluded: false,
-            };
-
-            let cheap_score = engine.score_candidate(&candidate, 0.0);
+            let (mut candidate, cheap_score, reference_size) =
+                nominate_cli_entry(entry, &registry, &engine, now, 0.0, args.min_score)?;
             // A low-scoring child can still veto a higher-scoring parent or alias.
             let should_collect_active_references = args.explain && !cheap_score.vetoed;
             let active_reference_checked = if should_collect_active_references {
@@ -15100,7 +15125,7 @@ fn run_scan(cli: &Cli, args: &ScanArgs) -> Result<(), CliError> {
                     &scan_roots,
                     active_reference_scan,
                     &entry.path,
-                    entry.metadata.content_size_bytes,
+                    reference_size,
                     candidate.classification.category,
                 );
                 let (active_references, checked) = active_references_for_candidate(
@@ -15109,7 +15134,7 @@ fn run_scan(cli: &Cli, args: &ScanArgs) -> Result<(), CliError> {
                     active_reference_scan,
                     &entry.path,
                     Some(entry.metadata.identity()),
-                    entry.metadata.content_size_bytes,
+                    reference_size,
                     candidate.classification.category,
                 );
                 candidate.active_references = active_references;
@@ -15439,7 +15464,6 @@ fn scan_ab_pass(
     let mut engine =
         ScoringEngine::from_config(&config.scoring, config.scanner.min_file_age_minutes);
     apply_ledger_scoring_history(config, &mut engine);
-    let sacred_paths = active_sacred_paths(config)?;
     let now = SystemTime::now();
     let mut opaque_pruned_dirs = 0usize;
     let mut candidates: Vec<ScanAbCandidate> = Vec::new();
@@ -15447,46 +15471,12 @@ fn scan_ab_pass(
 
     let mut scores = Vec::new();
     for entry in &walk.entries {
-        let (classification, classified_tree_modified) =
-            if let Some(opaque_tree) = &entry.opaque_tree {
-                match opaque_tree.disposition {
-                    OpaqueTreeDisposition::CandidateOpaque => {
-                        opaque_pruned_dirs += 1;
-                        (
-                            opaque_tree.classification.clone(),
-                            opaque_tree.tree_last_modified,
-                        )
-                    }
-                    OpaqueTreeDisposition::SignalOnly | OpaqueTreeDisposition::ProtectedOpaque => {
-                        continue;
-                    }
-                }
-            } else {
-                registry.classify_with_freshness(&entry.path, entry.structural_signals)
-            };
-        let age = now
-            .duration_since(entry.effective_age_timestamp(
-                classification.category.is_regenerable_tree(),
-                classified_tree_modified,
-            ))
-            .unwrap_or_default();
-        let candidate = CandidateInput {
-            path: entry.path.clone(),
-            size_bytes: entry.metadata.content_size_bytes,
-            age,
-            classification,
-            signals: entry.structural_signals,
-            active_references: ActiveReferenceSummary::default(),
-            is_open: false,
-            excluded: false,
+        let Some((_, mut score, _)) =
+            nominate_cli_entry(entry, &registry, &engine, now, 0.0, min_score)
+        else {
+            continue;
         };
-        let (mut score, _) = score_candidate_with_deferred_sacred_check(
-            &engine,
-            &candidate,
-            0.0,
-            &sacred_paths,
-            |_| false,
-        );
+        opaque_pruned_dirs += usize::from(entry.opaque_tree.is_some());
         score.identity = Some(entry.metadata.identity());
         scores.push(score);
     }
@@ -16451,32 +16441,15 @@ fn run_clean(cli: &Cli, args: &CleanArgs) -> Result<(), CliError> {
             .iter()
             .filter_map(|entry| {
                 // As `sbh scan` and the daemon walk classify (bd-10yj).
-                let (classification, classified_tree_modified) =
-                    entry.walk_classification(&registry)?;
-                let age = now
-                    .duration_since(entry.effective_age_timestamp(
-                        classification.category.is_regenerable_tree(),
-                        classified_tree_modified,
-                    ))
-                    .unwrap_or_default();
-                let mut candidate = CandidateInput {
-                    path: entry.path.clone(),
-                    size_bytes: entry.metadata.content_size_bytes,
-                    age,
-                    classification,
-                    signals: entry.structural_signals,
-                    active_references: ActiveReferenceSummary::default(),
-                    is_open: false,
-                    excluded: false,
-                };
-                let cheap_score = engine.score_candidate(&candidate, 0.0);
+                let (mut candidate, cheap_score, reference_size) =
+                    nominate_cli_entry(entry, &registry, &engine, now, 0.0, args.min_score)?;
                 if !cheap_score.vetoed && cheap_score.total_score >= args.min_score {
                     candidate.is_open = open_status_for_candidate(
                         &mut open_paths,
                         &root_paths,
                         active_reference_scan,
                         &entry.path,
-                        entry.metadata.content_size_bytes,
+                        reference_size,
                         candidate.classification.category,
                     );
                     let (active_references, _) = active_references_for_candidate(
@@ -16485,7 +16458,7 @@ fn run_clean(cli: &Cli, args: &CleanArgs) -> Result<(), CliError> {
                         active_reference_scan,
                         &entry.path,
                         Some(entry.metadata.identity()),
-                        entry.metadata.content_size_bytes,
+                        reference_size,
                         candidate.classification.category,
                     );
                     candidate.active_references = active_references;
@@ -19399,32 +19372,21 @@ fn run_emergency(cli: &Cli, args: &EmergencyArgs) -> Result<(), CliError> {
         .iter()
         .filter_map(|entry| {
             // As `sbh scan` and the daemon walk classify (bd-10yj).
-            let (classification, classified_tree_modified) =
-                entry.walk_classification(&registry)?;
-            let age = now
-                .duration_since(entry.effective_age_timestamp(
-                    classification.category.is_regenerable_tree(),
-                    classified_tree_modified,
-                ))
-                .unwrap_or_default();
-            let mut candidate = CandidateInput {
-                path: entry.path.clone(),
-                size_bytes: entry.metadata.content_size_bytes,
-                age,
-                classification,
-                signals: entry.structural_signals,
-                active_references: ActiveReferenceSummary::default(),
-                is_open: false,
-                excluded: false,
-            };
-            let cheap_score = engine.score_candidate(&candidate, 0.8);
+            let (mut candidate, cheap_score, reference_size) = nominate_cli_entry(
+                entry,
+                &registry,
+                &engine,
+                now,
+                0.8,
+                config.scoring.min_score,
+            )?;
             if !cheap_score.vetoed && cheap_score.total_score >= config.scoring.min_score {
                 candidate.is_open = open_status_for_candidate(
                     &mut open_paths,
                     &root_paths,
                     active_reference_scan,
                     &entry.path,
-                    entry.metadata.content_size_bytes,
+                    reference_size,
                     candidate.classification.category,
                 );
                 let (active_references, _) = active_references_for_candidate(
@@ -19433,7 +19395,7 @@ fn run_emergency(cli: &Cli, args: &EmergencyArgs) -> Result<(), CliError> {
                     active_reference_scan,
                     &entry.path,
                     Some(entry.metadata.identity()),
-                    entry.metadata.content_size_bytes,
+                    reference_size,
                     candidate.classification.category,
                 );
                 candidate.active_references = active_references;
@@ -25610,6 +25572,57 @@ mod tests {
             assert_eq!(chosen.len(), 1);
             assert_eq!(chosen[0].path, Path::new("/full/small"));
             assert_eq!(plan.summary.planned_bytes, 150);
+        }
+    }
+
+    /// A written file beneath a non-opaque artifact can change without
+    /// touching any directory sampled by the initial three-level idle probe.
+    #[cfg(unix)]
+    #[test]
+    fn manual_nomination_renews_deep_activity_and_reclaimable_blocks() {
+        let fixture = tempfile::tempdir_in("/tmp").unwrap();
+        let cache = fixture.path().join("node_modules");
+        let deep = cache.join("pkg/dist/objects/deep");
+        std::fs::create_dir_all(&deep).unwrap();
+        let payload = deep.join("bundle");
+        std::fs::write(&payload, vec![42u8; 256 * 1024]).unwrap();
+        let config = Config::default();
+        let entry = DirectoryWalker::new(
+            WalkerConfig {
+                root_paths: vec![fixture.path().to_path_buf()],
+                max_depth: 8,
+                follow_symlinks: false,
+                cross_devices: false,
+                parallelism: 1,
+                excluded_paths: HashSet::new(),
+                opaque_pruning: false,
+            },
+            ProtectionRegistry::marker_only(),
+        )
+        .walk()
+        .unwrap()
+        .into_iter()
+        .find(|entry| entry.path == cache)
+        .unwrap();
+        assert!(entry.opaque_tree.is_none());
+        let now = SystemTime::now() + Duration::from_hours(72);
+        let registry = ArtifactPatternRegistry::default();
+        let engine = ScoringEngine::from_config(&config.scoring, 60);
+        // With a stable walk receipt both CLI urgencies see the deep file's
+        // allocated blocks. Only the existing file's mtime changes afterwards.
+        for urgency in [0.0, 0.8] {
+            let (input, score, reference_size) =
+                nominate_cli_entry(&entry, &registry, &engine, now, urgency, 0.0).unwrap();
+            assert!(!score.vetoed && input.size_bytes >= 256 * 1024);
+            assert!(reference_size >= input.size_bytes);
+            assert!(input.age >= Duration::from_hours(70));
+        }
+        filetime::set_file_mtime(&payload, filetime::FileTime::from_system_time(now)).unwrap();
+        for urgency in [0.0, 0.8] {
+            let (input, score, _) =
+                nominate_cli_entry(&entry, &registry, &engine, now, urgency, 0.0).unwrap();
+            assert_eq!(input.age, Duration::ZERO);
+            assert!(score.vetoed, "{:?}", score.decision);
         }
     }
 
