@@ -3770,6 +3770,30 @@ fn prescan_age(path: &Path, classified_tree_modified: Option<SystemTime>) -> Dur
     newest.elapsed().unwrap_or(Duration::ZERO)
 }
 
+/// Poll the phase's wall, CPU and authority limits during candidate I/O
+/// without taking the policy lock or sampling process CPU for every entry.
+fn with_scan_permission<T>(
+    mut permitted: impl FnMut() -> bool,
+    operation: impl FnOnce(&mut dyn FnMut() -> bool) -> T,
+) -> Option<T> {
+    const CHECK_INTERVAL: Duration = Duration::from_millis(10);
+    if !permitted() {
+        return None;
+    }
+    let mut next_check = Instant::now() + CHECK_INTERVAL;
+    let mut interrupted = false;
+    let value = operation(&mut || {
+        let now = Instant::now();
+        if !interrupted && now >= next_check {
+            interrupted = !permitted();
+            next_check = now + CHECK_INTERVAL;
+        }
+        !interrupted
+    });
+    // The last filesystem call can outlive the allowance, even at EOF.
+    (!interrupted && permitted()).then_some(value)
+}
+
 /// Renew a provisional deletion score with the bytes and activity observed by
 /// its recursive probe. Both priority nominations and ordinary non-opaque
 /// directories reach this point with only a shallow view of the tree.
@@ -3778,39 +3802,20 @@ fn measure_nominated_directory(
     metadata: &crate::scanner::walker::EntryMetadata,
     request: &ScanRequest,
     scanner: &ScannerConfig,
-    mut permitted: impl FnMut() -> bool,
+    permitted: impl FnMut() -> bool,
 ) -> Option<bool> {
-    // A cold tree can spend the entire scan allowance inside this one
-    // nomination. Poll the same wall, CPU and authority limits as its phase
-    // without taking the policy lock or sampling process CPU on every stat.
-    const CHECK_INTERVAL: Duration = Duration::from_millis(10);
-    if !permitted() {
-        return None;
-    }
-    let mut next_check = Instant::now() + CHECK_INTERVAL;
-    let mut interrupted = false;
-    let probe = crate::scanner::walker::measure_directory_nomination_while(
-        input,
-        metadata,
-        scanner.cross_devices
-            && request.filesystem_reclaim.is_none()
-            && request.predictive_reclaim.is_none()
-            && !request.has_resource_reclaim()
-            && request.scan_now.is_none(),
-        || {
-            let now = Instant::now();
-            if now >= next_check {
-                interrupted = !permitted();
-                next_check = now + CHECK_INTERVAL;
-            }
-            !interrupted
-        },
-    );
-    // Also renew permission after the final filesystem call. A partial
-    // measurement due to a pass stop may not be scored or checkpointed.
-    if interrupted || !permitted() {
-        return None;
-    }
+    let probe = with_scan_permission(permitted, |poll| {
+        crate::scanner::walker::measure_directory_nomination_while(
+            input,
+            metadata,
+            scanner.cross_devices
+                && request.filesystem_reclaim.is_none()
+                && request.predictive_reclaim.is_none()
+                && !request.has_resource_reclaim()
+                && request.scan_now.is_none(),
+            poll,
+        )
+    })?;
     // A complete classification or earlier shallow sample may have seen a
     // newer member than this bounded probe. Keep the youngest observed age.
     if let Some(newest) = probe.newest_mtime {
@@ -16468,10 +16473,31 @@ fn scanner_thread_main(
                             // instead of being held as `unclear` (which, at
                             // Orange and above, held everything the pre-scan
                             // nominated and left the dispatch to the walk).
+                            let mut prescan_permitted = || {
+                                heartbeat.beat();
+                                scanner_should_exit = shutdown.load(Ordering::Relaxed);
+                                prescan_stop = limits.prescan_stop();
+                                !scanner_should_exit && prescan_stop.is_none()
+                            };
                             let candidate_signals =
-                                crate::scanner::walker::structural_signals_for_path(
-                                    &candidate_path,
-                                );
+                                match with_scan_permission(&mut prescan_permitted, |poll| {
+                                    crate::scanner::walker::read_structural_signals_while(
+                                        &candidate_path,
+                                        poll,
+                                    )
+                                }) {
+                                    Some(Ok(signals)) => signals,
+                                    // A read error cannot earn this branch an EOF receipt.
+                                    // Retain its nominee and give other roots their turn.
+                                    Some(Err(_)) => {
+                                        cursor.complete_root(&active_scan_paths, root);
+                                        continue 'priority_roots;
+                                    }
+                                    None => {
+                                        cursor.complete_root(&active_scan_paths, root);
+                                        break 'priority_roots;
+                                    }
+                                };
                             // As the walk would classify it (bd-10yj): the
                             // walker's opaque verdict first, so a tree it only
                             // descends into or protects is not nominated here on
@@ -16524,12 +16550,7 @@ fn scanner_thread_main(
                                     &metadata,
                                     &request,
                                     &current_scanner_config,
-                                    || {
-                                        heartbeat.beat();
-                                        scanner_should_exit = shutdown.load(Ordering::Relaxed);
-                                        prescan_stop = limits.prescan_stop();
-                                        !scanner_should_exit && prescan_stop.is_none()
-                                    },
+                                    prescan_permitted,
                                 ) else {
                                     // Keep the unacknowledged nominee in its shallow
                                     // cursor. An unrelated root gets its turn first.

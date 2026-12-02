@@ -2558,6 +2558,24 @@ pub fn structural_signals_for_path(path: &Path) -> StructuralSignals {
     signals_from_children(entries.flatten().map(|entry| entry.file_name()), path)
 }
 
+/// A priority nomination needs a complete listing: a source marker can be
+/// the last entry in a wide cache. Discard the prefix on read error or yield.
+pub(crate) fn read_structural_signals_while(
+    path: &Path,
+    mut permitted: impl FnMut() -> bool,
+) -> std::io::Result<StructuralSignals> {
+    let entries = fs::read_dir(path)?;
+    try_signals_from_children(
+        entries.map(|entry| {
+            if !permitted() {
+                return Err(ErrorKind::Interrupted.into());
+            }
+            entry.map(|entry| entry.file_name())
+        }),
+        path,
+    )
+}
+
 /// Positive build-layout evidence uses the spelling observed by the live walk.
 fn note_build_marker(signals: &mut StructuralSignals, name: &str) {
     match name {
@@ -2584,11 +2602,25 @@ pub(crate) fn signals_from_children(
     child_names: impl IntoIterator<Item = impl AsRef<std::ffi::OsStr>>,
     path: &Path,
 ) -> StructuralSignals {
+    let Ok(signals) = try_signals_from_children(
+        child_names
+            .into_iter()
+            .map(Ok::<_, std::convert::Infallible>),
+        path,
+    );
+    signals
+}
+
+fn try_signals_from_children<E>(
+    child_names: impl IntoIterator<Item = std::result::Result<impl AsRef<std::ffi::OsStr>, E>>,
+    path: &Path,
+) -> std::result::Result<StructuralSignals, E> {
     let mut signals = StructuralSignals::default();
     let mut object_count = 0u64;
     let mut total_count = 0u64;
 
     for name in child_names {
+        let name = name?;
         total_count += 1;
         let name = name.as_ref();
         let spelling = name.to_string_lossy();
@@ -2615,7 +2647,7 @@ pub(crate) fn signals_from_children(
         signals.mostly_object_files = object_count * 2 >= total_count;
     }
 
-    signals
+    Ok(signals)
 }
 
 /// The mandatory signature line that opens a `CACHEDIR.TAG` file, per the Cache
@@ -7666,6 +7698,31 @@ mod tests {
             structural_signals_for_path(&temp.path().join("absent")),
             StructuralSignals::default(),
             "an unreadable path yields no signals"
+        );
+    }
+
+    #[test]
+    fn priority_marker_read_requires_a_complete_listing() {
+        let temp = TempDir::new().unwrap();
+        for name in ["deps", "build", "one.o", "two.o", ".git"] {
+            fs::write(temp.path().join(name), b"").unwrap();
+        }
+        let observed = read_structural_signals_while(temp.path(), || true).unwrap();
+        assert!(observed.has_git && observed.has_deps && observed.has_build);
+        assert_eq!(observed, structural_signals_for_path(temp.path()));
+
+        let mut checked = 0;
+        let result = read_structural_signals_while(temp.path(), || {
+            checked += 1;
+            checked < 3
+        });
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::Interrupted);
+        assert_eq!(checked, 3);
+        // A readdir error after affirmative markers also invalidates the prefix.
+        let names = [Ok("deps"), Ok("build"), Err(ErrorKind::PermissionDenied)];
+        assert_eq!(
+            try_signals_from_children(names, temp.path()),
+            Err(ErrorKind::PermissionDenied)
         );
     }
 
