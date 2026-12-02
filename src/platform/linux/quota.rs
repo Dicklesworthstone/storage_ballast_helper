@@ -56,7 +56,6 @@ pub fn read_tmpfs_user_quotas() -> Result<TmpfsQuotaReport> {
         };
         match sbh_quota::TmpfsQuotaReader::open(&mount.mount_point) {
             Ok(reader) => {
-                mount.device_id = Some(reader.device_id());
                 let (selected, omitted) =
                     budgeted_users(&users, &mut query_budget, mount_count - mount_index);
                 if omitted != 0 {
@@ -66,22 +65,13 @@ pub fn read_tmpfs_user_quotas() -> Result<TmpfsQuotaReport> {
                          coverage is partial"
                     ));
                 }
-                for (uid, user) in selected {
-                    match reader.read_user_quota(*uid) {
-                        Ok(usage) => {
-                            // Successful unlimited rows neither warn nor prove
-                            // recovery of a previously finite quota boundary.
-                            if usage.bytes.effective_limit().is_some()
-                                || usage.inodes.effective_limit().is_some()
-                            {
-                                mount.users.push(user_usage(usage, user.clone()));
-                            }
-                        }
-                        Err(error) => mount
-                            .issues
-                            .push(format!("uid {uid} quota could not be read: {error}")),
-                    }
-                }
+                collect_mount_users(
+                    &mut mount,
+                    reader.device_id(),
+                    selected,
+                    |uid| reader.read_user_quota(uid),
+                    |path| fs::metadata(path).map(|metadata| metadata.dev()),
+                );
             }
             Err(error) => mount.issues.push(format!(
                 "quota mount could not be opened and verified: {error}"
@@ -96,6 +86,48 @@ pub fn read_tmpfs_user_quotas() -> Result<TmpfsQuotaReport> {
         ));
     }
     Ok(report)
+}
+
+/// Sample one pinned filesystem, then verify that its public name still points
+/// to it. The caller retains the native reader throughout this function so the
+/// sampled device cannot be retired and reused before the identity check.
+fn collect_mount_users(
+    mount: &mut TmpfsQuotaMount,
+    device_id: u64,
+    users: &[(u32, String)],
+    mut read_user: impl FnMut(u32) -> io::Result<sbh_quota::UserQuota>,
+    current_device: impl FnOnce(&Path) -> io::Result<u64>,
+) {
+    mount.device_id = Some(device_id);
+    for (uid, user) in users {
+        match read_user(*uid) {
+            Ok(usage) => {
+                // Successful unlimited rows neither warn nor prove recovery
+                // of a previously finite quota boundary.
+                if usage.bytes.effective_limit().is_some()
+                    || usage.inodes.effective_limit().is_some()
+                {
+                    mount.users.push(user_usage(usage, user.clone()));
+                }
+            }
+            Err(error) => mount
+                .issues
+                .push(format!("uid {uid} quota could not be read: {error}")),
+        }
+    }
+
+    let issue = match current_device(&mount.mount_point) {
+        Ok(current) if current == device_id => return,
+        Ok(_) => "quota mount filesystem changed during user enumeration".to_owned(),
+        Err(error) => {
+            format!("quota mount identity could not be verified after user enumeration: {error}")
+        }
+    };
+    // Neither a pressured nor a healthy row from the retired filesystem says
+    // anything about the replacement. Keep the gap explicit, not zero-filled:
+    // the notification tracker must not infer recovery from missing counters.
+    mount.users.clear();
+    mount.issues.push(issue);
 }
 
 fn mounted_tmpfs_quota_states() -> Result<BTreeMap<PathBuf, bool>> {
@@ -395,6 +427,150 @@ fn selected_users(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn finite_quota(uid: u32, device_id: u64, bytes: u64, inodes: u64) -> sbh_quota::UserQuota {
+        sbh_quota::UserQuota {
+            uid,
+            device_id,
+            bytes: sbh_quota::QuotaUsage {
+                used: bytes,
+                soft_limit: None,
+                hard_limit: Some(1000),
+            },
+            inodes: sbh_quota::QuotaUsage {
+                used: inodes,
+                soft_limit: None,
+                hard_limit: Some(100),
+            },
+        }
+    }
+
+    #[test]
+    fn quota_enumeration_verifies_identity_after_all_users_and_preserves_finite_evidence() {
+        let mut mount = TmpfsQuotaMount {
+            mount_point: "/tmp".into(),
+            issues: vec!["selected user coverage is partial".into()],
+            ..TmpfsQuotaMount::default()
+        };
+        let users = [
+            (1000, "byte-user".into()),
+            (1001, "inode-user".into()),
+            (1002, "unlimited".into()),
+            (1003, "unreadable".into()),
+        ];
+        let reads = std::cell::Cell::new(0);
+        collect_mount_users(
+            &mut mount,
+            7,
+            &users,
+            |uid| {
+                reads.set(reads.get() + 1);
+                match uid {
+                    1000 => Ok(finite_quota(uid, 7, 970, 1)),
+                    1001 => Ok(finite_quota(uid, 7, 100, 100)),
+                    1002 => {
+                        let mut usage = finite_quota(uid, 7, 1000, 100);
+                        usage.bytes.hard_limit = None;
+                        usage.inodes.hard_limit = None;
+                        Ok(usage)
+                    }
+                    _ => Err(io::Error::new(io::ErrorKind::PermissionDenied, "denied")),
+                }
+            },
+            |path| {
+                assert_eq!(path, Path::new("/tmp"));
+                assert_eq!(reads.get(), users.len());
+                Ok(7)
+            },
+        );
+        assert_eq!(mount.device_id, Some(7));
+        assert_eq!(mount.users.len(), 2);
+        assert_eq!(mount.users[0].user, "byte-user");
+        assert_eq!(mount.users[0].used_bytes, 970);
+        assert_eq!(mount.users[0].block_limit_bytes(), Some(1000));
+        assert_eq!(mount.users[0].level(), "red");
+        assert_eq!(mount.users[1].user, "inode-user");
+        assert_eq!(mount.users[1].used_inodes, 100);
+        assert_eq!(mount.users[1].inode_limit(), Some(100));
+        assert_eq!(mount.users[1].level(), "critical");
+        assert_eq!(mount.issues.len(), 2);
+        assert!(mount.issues[0].contains("coverage is partial"));
+        assert!(mount.issues[1].contains("uid 1003"));
+    }
+
+    #[test]
+    fn replaced_quota_mount_withholds_pressure_and_recovery_counters() {
+        for (bytes, inodes) in [(970, 100), (10, 1)] {
+            let mut mount = TmpfsQuotaMount {
+                mount_point: "/dev/shm".into(),
+                ..TmpfsQuotaMount::default()
+            };
+            let users = [(1000, "first".into()), (1001, "second".into())];
+            let live_device = std::cell::Cell::new(7);
+            let reads = std::cell::Cell::new(0);
+            collect_mount_users(
+                &mut mount,
+                7,
+                &users,
+                |uid| {
+                    reads.set(reads.get() + 1);
+                    if uid == 1001 {
+                        // The descriptor still reads device 7 while its old
+                        // pathname is covered by a new filesystem.
+                        live_device.set(9);
+                    }
+                    Ok(finite_quota(uid, 7, bytes, inodes))
+                },
+                |path| {
+                    assert_eq!(path, Path::new("/dev/shm"));
+                    assert_eq!(reads.get(), 2);
+                    Ok(live_device.get())
+                },
+            );
+            assert_eq!(mount.device_id, Some(7));
+            assert!(mount.users.is_empty());
+            assert_eq!(mount.level(), "unknown", "missing evidence is not Green");
+            assert!(!mount.pressured());
+            assert_eq!(mount.issues.len(), 1);
+            assert!(mount.issues[0].contains("filesystem changed"));
+        }
+    }
+
+    #[test]
+    fn unverifiable_quota_mount_withholds_all_sampled_user_counters() {
+        for kind in [io::ErrorKind::NotFound, io::ErrorKind::PermissionDenied] {
+            let mut mount = TmpfsQuotaMount {
+                mount_point: "/tmp".into(),
+                issues: vec!["selected user coverage is partial".into()],
+                ..TmpfsQuotaMount::default()
+            };
+            let users = [(1000, "healthy".into()), (1001, "pressured".into())];
+            let reads = std::cell::Cell::new(0);
+            collect_mount_users(
+                &mut mount,
+                7,
+                &users,
+                |uid| {
+                    reads.set(reads.get() + 1);
+                    Ok(if uid == 1000 {
+                        finite_quota(uid, 7, 10, 1)
+                    } else {
+                        finite_quota(uid, 7, 970, 100)
+                    })
+                },
+                |path| {
+                    assert_eq!(path, Path::new("/tmp"));
+                    assert_eq!(reads.get(), 2);
+                    Err(io::Error::new(kind, "mount is unavailable"))
+                },
+            );
+            assert!(mount.users.is_empty());
+            assert_eq!(mount.level(), "unknown");
+            assert_eq!(mount.issues.len(), 2);
+            assert!(mount.issues[0].contains("coverage is partial"));
+            assert!(mount.issues[1].contains("identity could not be verified"));
+        }
+    }
 
     #[test]
     fn writable_tmpfs_quota_states_distinguish_disabled_from_absent() {
