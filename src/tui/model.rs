@@ -15,6 +15,7 @@ use ftui::{KeyEvent, MouseEvent};
 
 use crate::ballast::coordinator::{BallastRefillBlocker, BallastReserveState};
 use crate::daemon::self_monitor::DaemonState;
+use crate::platform::quota::TmpfsQuotaState;
 use crate::tui::layout::OverviewPane;
 use crate::tui::preferences::{DensityMode, HintVerbosity, StartScreen};
 use crate::tui::telemetry::{
@@ -669,6 +670,9 @@ pub struct DashboardModel {
     pub overview_hover_pane: Option<OverviewPane>,
     /// Most recent daemon state snapshot (None when daemon is not running).
     pub daemon_state: Option<DaemonState>,
+    /// Independent quota evidence when the enclosing physical state is stale.
+    /// Fresh documents keep their quota inside `daemon_state` without a clone.
+    pub tmpfs_quotas: Option<TmpfsQuotaState>,
     /// Per-mount rate histories for sparkline rendering.
     pub rate_histories: HashMap<String, RateHistory>,
     /// Terminal dimensions (columns, rows).
@@ -814,6 +818,7 @@ impl DashboardModel {
             overview_focus_pane: OverviewPane::PressureSummary,
             overview_hover_pane: None,
             daemon_state: None,
+            tmpfs_quotas: None,
             rate_histories: HashMap::new(),
             terminal_size,
             degraded: true,
@@ -1329,6 +1334,8 @@ pub enum DashboardMsg {
     Resize { cols: u16, rows: u16 },
     /// Fresh daemon state arrived (None = daemon unreachable).
     DataUpdate(Option<Box<DaemonState>>),
+    /// Independent quota observation; never changes physical daemon health.
+    QuotaDataUpdate(Option<TmpfsQuotaState>),
     /// Navigate directly to a screen.
     Navigate(Screen),
     /// Go back to the previous screen (pop history stack).

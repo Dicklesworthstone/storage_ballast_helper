@@ -27,6 +27,7 @@ use super::widgets::{
 };
 use crate::daemon::mount_controller::unprotected_pressure;
 use crate::daemon::self_monitor::DaemonState;
+use crate::platform::quota::{TmpfsQuotaMount, TmpfsQuotaStatus, UserQuotaUsage};
 use crate::tui::telemetry::{DataSource, DecisionEvidence, TimelineEvent};
 
 use ftui::core::geometry::{Rect, Sides};
@@ -564,18 +565,38 @@ fn styled_pressure_summary<'a>(
     theme: &'a Theme,
     pane_width: u16,
 ) -> Vec<Line<'a>> {
+    styled_pressure_summary_at(model, theme, pane_width, chrono::Utc::now())
+}
+
+#[allow(clippy::option_if_let_else)]
+fn styled_pressure_summary_at<'a>(
+    model: &'a DashboardModel,
+    theme: &'a Theme,
+    pane_width: u16,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Vec<Line<'a>> {
     if let Some(ref state) = model.daemon_state {
         let mut lines = Vec::new();
         let level_color = theme.palette.pressure_color(&state.pressure.overall);
+        let quota = quota_presentation(model, now);
 
-        // Header line with styled badge.
-        let mut header = vec![
+        // Keep independent quota pressure first: compact panes may have only
+        // one visible row, even when physical filesystem pressure is green.
+        let mut header = Vec::new();
+        if let Some(ref quota) = quota {
+            header.push(styled_badge(
+                &quota.label,
+                theme.palette.pressure_color(quota.level),
+            ));
+            header.push(Span::raw(" "));
+        }
+        header.extend([
             Span::styled(
                 "pressure ",
                 Style::default().fg(theme.palette.text_secondary()),
             ),
             styled_badge(&state.pressure.overall.to_ascii_uppercase(), level_color),
-        ];
+        ]);
         if !state.policy_mode.is_empty() {
             let policy_color = policy_mode_color(&state.policy_mode, &theme.palette);
             header.push(Span::raw(" "));
@@ -589,6 +610,12 @@ fn styled_pressure_summary<'a>(
             header.push(progress_indicator(model.tick, level_color));
         }
         lines.push(Line::from_spans(header));
+        if let Some(quota) = quota {
+            let color = theme.palette.pressure_color(quota.level);
+            lines.extend(quota.details.into_iter().map(|detail| {
+                Line::from_spans([Span::styled(detail, Style::default().fg(color))])
+            }));
+        }
 
         // Mount rows with segmented gauges.
         let gauge_w = gauge_width_for(pane_width).max(8);
@@ -627,9 +654,176 @@ fn styled_pressure_summary<'a>(
         }
         lines
     } else {
-        let plain = render_pressure_summary(model, theme, pane_width);
+        let plain = render_pressure_summary_at(model, theme, pane_width, now);
         plain.lines().map(|l| Line::from(l.to_string())).collect()
     }
+}
+
+struct QuotaPresentation {
+    label: String,
+    level: &'static str,
+    details: Vec<String>,
+}
+
+/// Quota evidence has its own clock. In particular, degraded physical state
+/// does not hide a fresh quota result delivered during a long monitor sleep.
+fn quota_presentation(
+    model: &DashboardModel,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<QuotaPresentation> {
+    let quota = model
+        .tmpfs_quotas
+        .as_ref()
+        .or_else(|| model.daemon_state.as_ref().map(|state| &state.tmpfs_quotas))?;
+    let now = if model.replay.is_some() {
+        model
+            .daemon_state
+            .as_ref()
+            .and_then(|state| chrono::DateTime::parse_from_rfc3339(&state.last_updated).ok())
+            .map_or(chrono::DateTime::<chrono::Utc>::MAX_UTC, |time| {
+                time.with_timezone(&chrono::Utc)
+            })
+    } else {
+        now
+    };
+    // An older daemon has no quota observation at all. Avoid inventing a
+    // healthy quota badge or an alarm for an unsupported reporting surface.
+    if quota.sampled_at.is_none()
+        && quota.observation_issue.is_none()
+        && quota.report.mounts.is_empty()
+        && quota.report.issues.is_empty()
+    {
+        return None;
+    }
+    let stopped = model.tmpfs_quotas.is_none()
+        && model
+            .daemon_state
+            .as_ref()
+            .is_some_and(|state| state.stopped_at.is_some());
+    let status = if stopped {
+        TmpfsQuotaStatus::Stale
+    } else {
+        quota.effective_status_at(now)
+    };
+    let report = if stopped {
+        None
+    } else {
+        quota.fresh_report_at(now)
+    };
+    let mut level = "green";
+    let mut pressured = 0_usize;
+    let mut has_finite_limit = false;
+    if let Some(report) = report {
+        for user in report.mounts.iter().flat_map(|mount| &mount.users) {
+            has_finite_limit |= user.block_limit_bytes().is_some() || user.inode_limit().is_some();
+            match user.level() {
+                "critical" => {
+                    level = "critical";
+                    pressured += 1;
+                }
+                "red" => {
+                    if level != "critical" {
+                        level = "red";
+                    }
+                    pressured += 1;
+                }
+                _ => {}
+            }
+        }
+    }
+    if status == TmpfsQuotaStatus::Known && !has_finite_limit {
+        return None;
+    }
+    let label = match status {
+        TmpfsQuotaStatus::Known => format!("QUOTA {}", level.to_ascii_uppercase()),
+        TmpfsQuotaStatus::Partial if pressured > 0 => {
+            format!("QUOTA {} PARTIAL", level.to_ascii_uppercase())
+        }
+        TmpfsQuotaStatus::Partial => "QUOTA PARTIAL".into(),
+        TmpfsQuotaStatus::Pending => "QUOTA PENDING".into(),
+        TmpfsQuotaStatus::Unavailable => "QUOTA UNKNOWN".into(),
+        TmpfsQuotaStatus::Stale => "QUOTA STALE".into(),
+    };
+    if status != TmpfsQuotaStatus::Known && pressured == 0 {
+        level = "yellow";
+    }
+    let mut details = Vec::new();
+    if let Some(report) = report {
+        // Show the worst users first without sorting or cloning the potentially
+        // large report. Bound the rendered rows, not the underlying evidence.
+        for severity in ["critical", "red"] {
+            for mount in &report.mounts {
+                for user in &mount.users {
+                    if details.len() < 3 && user.level() == severity {
+                        details.push(quota_usage_line(mount, user));
+                    }
+                }
+            }
+        }
+    }
+    let omitted = pressured.saturating_sub(details.len());
+    if omitted > 0 {
+        details.push(format!(
+            "  quota: {omitted} more pressured users; inspect sbh status --json"
+        ));
+    }
+    if status != TmpfsQuotaStatus::Known {
+        let issue = quota
+            .observation_issue
+            .as_deref()
+            .or_else(|| quota.report.issues.first().map(String::as_str))
+            .or_else(|| {
+                quota
+                    .report
+                    .mounts
+                    .iter()
+                    .find_map(|mount| mount.issues.first().map(String::as_str))
+            })
+            .unwrap_or(match status {
+                TmpfsQuotaStatus::Pending => "waiting for quota observation",
+                TmpfsQuotaStatus::Stale => {
+                    "quota counters are historical; current pressure unknown"
+                }
+                TmpfsQuotaStatus::Partial => "some mounts or users could not be observed",
+                _ => "quota observation unavailable",
+            });
+        let escaped = issue.escape_debug().to_string();
+        details.push(format!("  quota: {}", truncate_path(&escaped, 96)));
+    }
+    Some(QuotaPresentation {
+        label,
+        level,
+        details,
+    })
+}
+
+fn quota_usage_line(mount: &TmpfsQuotaMount, user: &UserQuotaUsage) -> String {
+    use std::fmt::Write as _;
+
+    let mount_name = mount
+        .mount_point
+        .to_string_lossy()
+        .escape_debug()
+        .to_string();
+    let user_name = user.user.escape_debug().to_string();
+    let mut row = format!(
+        "  quota {} uid={} ({})",
+        truncate_path(&mount_name, 20),
+        user.uid,
+        truncate_path(&user_name, 12),
+    );
+    if let Some(limit) = user.block_limit_bytes() {
+        let _ = write!(
+            row,
+            " bytes={}/{}",
+            human_bytes(user.used_bytes),
+            human_bytes(limit)
+        );
+    }
+    if let Some(limit) = user.inode_limit() {
+        let _ = write!(row, " inodes={}/{limit}", user.used_inodes);
+    }
+    row
 }
 
 /// Whether the daemon reports `mount` as pressured with nothing to reclaim.
@@ -4164,8 +4358,42 @@ fn pane_priority_label(priority: PanePriority) -> &'static str {
     }
 }
 
-#[allow(clippy::option_if_let_else)]
 fn render_pressure_summary(model: &DashboardModel, theme: &Theme, pane_width: u16) -> String {
+    render_pressure_summary_at(model, theme, pane_width, chrono::Utc::now())
+}
+
+fn render_pressure_summary_at(
+    model: &DashboardModel,
+    theme: &Theme,
+    pane_width: u16,
+    now: chrono::DateTime<chrono::Utc>,
+) -> String {
+    use std::fmt::Write as _;
+
+    let physical = render_physical_pressure_summary(model, theme, pane_width);
+    let Some(quota) = quota_presentation(model, now) else {
+        return physical;
+    };
+    // The label already names severity. A redundant palette prefix would
+    // clip CRITICAL in the compact pane and the degraded-state native path.
+    let badge = format!("[{}]", quota.label);
+    let (header, mounts) = physical.split_once('\n').unwrap_or((&physical, ""));
+    let mut out = format!("{badge} {header}");
+    for detail in quota.details {
+        let _ = write!(out, "\n{detail}");
+    }
+    if !mounts.is_empty() {
+        let _ = write!(out, "\n{mounts}");
+    }
+    out
+}
+
+#[allow(clippy::option_if_let_else)]
+fn render_physical_pressure_summary(
+    model: &DashboardModel,
+    theme: &Theme,
+    pane_width: u16,
+) -> String {
     use std::fmt::Write as _;
 
     if let Some(ref state) = model.daemon_state {
@@ -6077,6 +6305,207 @@ mod tests {
         // Per-mount gauge present.
         assert!(frame.contains("22.5% free"));
         assert!(frame.contains("8.3% free"));
+    }
+
+    fn quota_model(now: chrono::DateTime<chrono::Utc>) -> DashboardModel {
+        use crate::platform::quota::{TmpfsQuotaReport, TmpfsQuotaState};
+
+        let mut model = DashboardModel::new(
+            PathBuf::from("/tmp/state.json"),
+            vec![PathBuf::from("/")],
+            Duration::from_secs(1),
+            (80, 24),
+        );
+        model.degraded = false;
+        let mut state = sample_state("green", 96.0);
+        state.last_updated = now.to_rfc3339();
+        state.tmpfs_quotas = TmpfsQuotaState {
+            status: TmpfsQuotaStatus::Known,
+            sampled_at: Some(now),
+            report: TmpfsQuotaReport {
+                mounts: vec![TmpfsQuotaMount {
+                    mount_point: PathBuf::from("/dev/shm"),
+                    device_id: Some(7),
+                    users: vec![UserQuotaUsage {
+                        uid: 1000,
+                        user: "builder".into(),
+                        used_bytes: 970,
+                        block_hard_limit_bytes: 1000,
+                        used_inodes: 1,
+                        inode_hard_limit: 100,
+                        ..UserQuotaUsage::default()
+                    }],
+                    issues: Vec::new(),
+                }],
+                issues: Vec::new(),
+            },
+            observation_issue: None,
+        };
+        model.daemon_state = Some(state);
+        model
+    }
+
+    fn quota_time() -> chrono::DateTime<chrono::Utc> {
+        chrono::DateTime::parse_from_rfc3339("2026-12-02T12:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc)
+    }
+
+    #[test]
+    fn quota_pressure_leads_compact_header_without_changing_physical_pressure() {
+        let now = quota_time();
+        let mut model = quota_model(now);
+        let theme = Theme::for_terminal(80, AccessibilityProfile::default());
+        for (used_bytes, used_inodes, expected) in [(970, 1, "RED"), (0, 100, "CRITICAL")] {
+            let state = model.daemon_state.as_mut().unwrap();
+            let user = &mut state.tmpfs_quotas.report.mounts[0].users[0];
+            user.used_bytes = used_bytes;
+            user.used_inodes = used_inodes;
+            let physical = serde_json::to_value(&state.pressure).unwrap();
+            let plain = render_pressure_summary_at(&model, &theme, 30, now);
+            let styled = Text::from_lines(styled_pressure_summary_at(&model, &theme, 30, now))
+                .to_plain_text();
+            for text in [&plain, &styled] {
+                let first_row = text.lines().next().unwrap();
+                assert!(
+                    first_row
+                        .chars()
+                        .take(20)
+                        .collect::<String>()
+                        .contains(&format!("QUOTA {expected}")),
+                    "{text}"
+                );
+                assert!(first_row.contains("GREEN"), "{text}");
+                assert!(text.contains("uid=1000"), "{text}");
+                assert!(
+                    text.contains(&format!("inodes={used_inodes}/100")),
+                    "{text}"
+                );
+            }
+            assert!(plain.contains("96.0%"));
+            assert_eq!(
+                serde_json::to_value(&model.daemon_state.as_ref().unwrap().pressure).unwrap(),
+                physical
+            );
+        }
+    }
+
+    #[test]
+    fn quota_clock_survives_stale_physical_state_but_expires_original_counters() {
+        let now = quota_time();
+        let mut model = quota_model(now);
+        let theme = Theme::for_terminal(80, AccessibilityProfile::default());
+        model.tmpfs_quotas = Some(model.daemon_state.take().unwrap().tmpfs_quotas);
+        model.degraded = true;
+        let live = render_pressure_summary_at(&model, &theme, 80, now);
+        assert!(live.contains("QUOTA RED"), "{live}");
+        assert!(live.contains("DEGRADED"), "{live}");
+        for at in [
+            now + chrono::Duration::seconds(30),
+            now - chrono::Duration::seconds(1),
+        ] {
+            let stale = render_pressure_summary_at(&model, &theme, 80, at);
+            assert!(stale.contains("QUOTA STALE"), "{stale}");
+            assert!(!stale.contains("uid=1000"), "{stale}");
+            assert!(!stale.contains("QUOTA RED"), "{stale}");
+        }
+        model = quota_model(now);
+        model.daemon_state.as_mut().unwrap().stopped_at = Some(now.to_rfc3339());
+        let stopped = render_pressure_summary_at(&model, &theme, 80, now);
+        assert!(stopped.contains("QUOTA STALE"), "{stopped}");
+        assert!(!stopped.contains("uid=1000"), "{stopped}");
+    }
+
+    #[test]
+    fn quota_partial_coverage_stays_explicit_and_details_are_bounded() {
+        let now = quota_time();
+        let mut model = quota_model(now);
+        let quota = &mut model.daemon_state.as_mut().unwrap().tmpfs_quotas;
+        quota
+            .report
+            .issues
+            .push("user inventory incomplete\nretry needed".into());
+        quota.report.mounts[0].users[0].used_bytes = 0;
+        let partial = quota_presentation(&model, now).unwrap();
+        assert_eq!(partial.label, "QUOTA PARTIAL");
+        assert_eq!(partial.level, "yellow");
+        assert!(partial.details[0].contains("inventory incomplete\\nretry"));
+
+        let mount = &mut model
+            .daemon_state
+            .as_mut()
+            .unwrap()
+            .tmpfs_quotas
+            .report
+            .mounts[0];
+        mount.mount_point = PathBuf::from("/tmp/build\nroot");
+        mount.users = (0..6)
+            .map(|uid| UserQuotaUsage {
+                uid,
+                user: "dev\nname".into(),
+                used_bytes: if uid == 5 { 1000 } else { 970 },
+                block_hard_limit_bytes: 1000,
+                ..UserQuotaUsage::default()
+            })
+            .collect();
+        let partial = quota_presentation(&model, now).unwrap();
+        assert_eq!(partial.label, "QUOTA CRITICAL PARTIAL");
+        assert!(partial.details[0].contains("uid=5"));
+        assert_eq!(
+            partial
+                .details
+                .iter()
+                .filter(|line| line.contains("uid="))
+                .count(),
+            3
+        );
+        assert!(
+            partial
+                .details
+                .iter()
+                .any(|line| line.contains("3 more pressured users"))
+        );
+        assert!(partial.details.iter().all(|line| !line.contains('\n')));
+    }
+
+    #[test]
+    fn quota_replay_uses_recorded_clock_and_legacy_states_have_no_invented_badge() {
+        use crate::tui::replay::{ReplaySpeed, ReplayStatus};
+
+        let now = quota_time();
+        let mut model = quota_model(now);
+        model.replay = Some(ReplayStatus {
+            file: "activity.jsonl".into(),
+            cursor_ts: Some(now.to_rfc3339()),
+            applied: 1,
+            total: 1,
+            paused: true,
+            speed: ReplaySpeed::Max,
+            skipped_lines: 0,
+        });
+        assert_eq!(
+            quota_presentation(&model, now + chrono::Duration::days(1))
+                .unwrap()
+                .label,
+            "QUOTA RED"
+        );
+        model.daemon_state.as_mut().unwrap().last_updated = "invalid".into();
+        assert_eq!(
+            quota_presentation(&model, now).unwrap().label,
+            "QUOTA STALE"
+        );
+        model.replay = None;
+        model
+            .daemon_state
+            .as_mut()
+            .unwrap()
+            .tmpfs_quotas
+            .report
+            .mounts
+            .clear();
+        assert!(quota_presentation(&model, now).is_none());
+        model.daemon_state.as_mut().unwrap().tmpfs_quotas = Default::default();
+        assert!(quota_presentation(&model, now).is_none());
     }
 
     #[test]

@@ -37,7 +37,9 @@ use crate::cli::dashboard::{self, DashboardConfig as LegacyDashboardConfig};
 use crate::core::config::Config;
 use crate::core::hex_lower;
 use crate::daemon::control;
-use crate::daemon::self_monitor::{DaemonLockProbe, DaemonState, probe_daemon_lock};
+#[cfg(test)]
+use crate::daemon::self_monitor::DaemonState;
+use crate::daemon::self_monitor::{DaemonLockProbe, probe_daemon_lock};
 use crate::platform::pal::Platform;
 
 /// Which runtime path to execute.
@@ -445,8 +447,7 @@ fn run_new_cockpit(config: &DashboardRuntimeConfig) -> io::Result<()> {
         );
         notification_timers.push((id, Instant::now() + Duration::from_secs(12)));
     } else {
-        let initial = read_state_file(&config.state_file, SystemTime::now());
-        update::update(&mut model, DashboardMsg::DataUpdate(initial));
+        let _ = fetch_state(&mut model, &config.state_file);
     }
 
     let mut pool = GraphemePool::new();
@@ -790,8 +791,14 @@ fn fetch_state(model: &mut DashboardModel, state_file: &Path) -> DashboardCmd {
     if model.replay.is_some() {
         return DashboardCmd::None;
     }
-    let state = read_state_file(state_file, SystemTime::now());
-    update::update(model, DashboardMsg::DataUpdate(state))
+    fetch_state_at(model, state_file, SystemTime::now())
+}
+
+fn fetch_state_at(model: &mut DashboardModel, state_file: &Path, now: SystemTime) -> DashboardCmd {
+    let (state, quotas) = DashboardStateAdapter::read_live_observations_at(state_file, now);
+    let command = update::update(model, DashboardMsg::DataUpdate(state.map(Box::new)));
+    let _ = update::update(model, DashboardMsg::QuotaDataUpdate(quotas));
+    command
 }
 
 /// Surface a release outcome as a notification: successes fade after 8 s,
@@ -997,9 +1004,9 @@ fn replenish_ballast_at(
     let response = control::request(&endpoint.socket, &endpoint.token, "ballast", &args)
         .map_err(|err| format!("ballast replenish failed: {err}"))?;
     let (pool, failure) = control_ballast_receipt(&response, mount, "replenish")?;
-    let created = pool["created"]
-        .as_u64()
-        .ok_or_else(|| format!("ballast replenish on {mount}: daemon did not report a file count"))?;
+    let created = pool["created"].as_u64().ok_or_else(|| {
+        format!("ballast replenish on {mount}: daemon did not report a file count")
+    })?;
     let bytes = pool["bytes"].as_u64().unwrap_or(0);
     if let Some(failure) = failure {
         return Err(format!(
@@ -1126,6 +1133,7 @@ fn release_ballast_at(
 
 /// Live state must pass the adapter's document and file freshness checks.
 /// Replay bypasses this reader and preserves its historical observations.
+#[cfg(test)]
 fn read_state_file(path: &Path, now: SystemTime) -> Option<Box<DaemonState>> {
     DashboardStateAdapter::read_live_state_at(path, now).map(Box::new)
 }
@@ -1302,6 +1310,92 @@ mod tests {
             set_file_mtime(&path, FileTime::from_system_time(now)).unwrap();
             assert!(read_state_file(&path, now).is_none());
         }
+    }
+
+    #[test]
+    fn stale_physical_state_keeps_independent_quota_evidence_without_restoring_health() {
+        use crate::platform::quota::{
+            TmpfsQuotaMount, TmpfsQuotaReport, TmpfsQuotaState, TmpfsQuotaStatus, UserQuotaUsage,
+        };
+        use filetime::{FileTime, set_file_mtime};
+
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("state.json");
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let sampled_at = chrono::DateTime::<chrono::Utc>::from(now);
+        let quotas = TmpfsQuotaState {
+            status: TmpfsQuotaStatus::Known,
+            sampled_at: Some(sampled_at),
+            report: TmpfsQuotaReport {
+                mounts: vec![TmpfsQuotaMount {
+                    mount_point: "/dev/shm".into(),
+                    device_id: Some(7),
+                    users: vec![UserQuotaUsage {
+                        uid: 1000,
+                        user: "dev".into(),
+                        used_bytes: 970,
+                        block_hard_limit_bytes: 1000,
+                        ..UserQuotaUsage::default()
+                    }],
+                    issues: Vec::new(),
+                }],
+                issues: Vec::new(),
+            },
+            observation_issue: None,
+        };
+        let mut state = DaemonState {
+            last_updated: (sampled_at - chrono::Duration::seconds(120)).to_rfc3339(),
+            tmpfs_quotas: quotas.clone(),
+            ..DaemonState::default()
+        };
+        std::fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
+        set_file_mtime(&path, FileTime::from_system_time(now)).unwrap();
+        let mut model = test_model();
+        assert!(matches!(
+            fetch_state_at(&mut model, &path, now),
+            DashboardCmd::None
+        ));
+        assert!(model.degraded);
+        assert!(model.daemon_state.is_none());
+        assert!(model.ballast_volumes.is_empty());
+        assert!(model.rate_histories.is_empty());
+        let detached = model.tmpfs_quotas.as_ref().unwrap();
+        assert_eq!(detached, &quotas);
+        assert_eq!(
+            detached.fresh_report_at(sampled_at).unwrap().mounts[0].users[0].level(),
+            "red"
+        );
+
+        // Rereading or touching a document cannot renew the quota timestamp.
+        let expired = now + Duration::from_secs(30);
+        set_file_mtime(&path, FileTime::from_system_time(expired)).unwrap();
+        let _ = fetch_state_at(&mut model, &path, expired);
+        let detached = model.tmpfs_quotas.as_ref().unwrap();
+        assert_eq!(detached.sampled_at, Some(sampled_at));
+        assert_eq!(
+            detached.effective_status_at(expired.into()),
+            TmpfsQuotaStatus::Stale
+        );
+        assert!(detached.fresh_report_at(expired.into()).is_none());
+        assert!(model.degraded);
+
+        // A fresh physical document carries the quota once, in daemon_state.
+        state.last_updated = sampled_at.to_rfc3339();
+        std::fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
+        set_file_mtime(&path, FileTime::from_system_time(now)).unwrap();
+        let _ = fetch_state_at(&mut model, &path, now);
+        assert!(!model.degraded);
+        assert_eq!(model.daemon_state.as_ref(), Some(&state));
+        assert!(model.tmpfs_quotas.is_none());
+
+        // Even a newly sampled quota cannot make a stopped daemon current.
+        state.stopped_at = Some(sampled_at.to_rfc3339());
+        std::fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
+        set_file_mtime(&path, FileTime::from_system_time(now)).unwrap();
+        let _ = fetch_state_at(&mut model, &path, now);
+        assert!(model.degraded);
+        assert!(model.daemon_state.is_none());
+        assert!(model.tmpfs_quotas.is_none());
     }
 
     /// bd-rc-master-ajg1.4.13: in replay `FetchData` leaves the reconstructed
@@ -1578,11 +1672,17 @@ mod tests {
         assert!(ok.contains("2.0 GB freed"), "{ok}");
 
         let partial = release_ballast_at(&endpoint, "/partial", 2).unwrap_err();
-        assert!(partial.contains("released 1 ballast file(s), 1.0 MB freed"), "{partial}");
+        assert!(
+            partial.contains("released 1 ballast file(s), 1.0 MB freed"),
+            "{partial}"
+        );
         assert!(partial.contains("release interrupted"), "{partial}");
         assert!(partial.contains("pool lock lost"), "{partial}");
         let partial = replenish_ballast_at(&endpoint, "/partial").unwrap_err();
-        assert!(partial.contains("recreated 1 ballast file(s), 1.0 MB"), "{partial}");
+        assert!(
+            partial.contains("recreated 1 ballast file(s), 1.0 MB"),
+            "{partial}"
+        );
         assert!(partial.contains("refill interrupted"), "{partial}");
         assert!(partial.contains("allocation failed"), "{partial}");
 

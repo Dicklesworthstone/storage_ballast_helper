@@ -100,6 +100,10 @@ pub fn update(model: &mut DashboardModel, msg: DashboardMsg) -> DashboardCmd {
 
         DashboardMsg::DataUpdate(state) => {
             model.last_fetch = Some(Instant::now());
+            // A runtime fetch follows this with its independent quota result.
+            // Clearing first also keeps replay or a missing document from
+            // inheriting a detached observation from an earlier live fetch.
+            model.tmpfs_quotas = None;
 
             if let Some(ref s) = state {
                 model.degraded = false;
@@ -178,6 +182,11 @@ pub fn update(model: &mut DashboardModel, msg: DashboardMsg) -> DashboardCmd {
                 model.set_ballast_volumes(Vec::new());
             }
 
+            DashboardCmd::None
+        }
+
+        DashboardMsg::QuotaDataUpdate(quotas) => {
+            model.tmpfs_quotas = quotas;
             DashboardCmd::None
         }
 
@@ -2120,6 +2129,48 @@ mod tests {
         );
         assert!(model.rate_histories.contains_key("/"));
         assert_eq!(model.rate_histories["/"].latest(), Some(1024.0));
+    }
+
+    #[test]
+    fn quota_updates_do_not_change_physical_health_or_controller_inputs() {
+        use crate::platform::quota::{TmpfsQuotaState, TmpfsQuotaStatus};
+
+        let mut model = test_model();
+        let quotas = TmpfsQuotaState {
+            status: TmpfsQuotaStatus::Pending,
+            ..TmpfsQuotaState::default()
+        };
+        let command = update(
+            &mut model,
+            DashboardMsg::QuotaDataUpdate(Some(quotas.clone())),
+        );
+        assert!(matches!(command, DashboardCmd::None));
+        assert_eq!(model.tmpfs_quotas, Some(quotas));
+        assert!(model.degraded);
+        assert!(model.daemon_state.is_none());
+        assert!(model.rate_histories.is_empty());
+        assert!(model.ballast_volumes.is_empty());
+        assert_eq!(model.adapter_reads, 0);
+        assert_eq!(model.adapter_errors, 0);
+
+        let _ = update(&mut model, DashboardMsg::DataUpdate(None));
+        assert!(model.tmpfs_quotas.is_none());
+        let state = sample_daemon_state();
+        let _ = update(
+            &mut model,
+            DashboardMsg::DataUpdate(Some(Box::new(state.clone()))),
+        );
+        let reads = model.adapter_reads;
+        let errors = model.adapter_errors;
+        let _ = update(
+            &mut model,
+            DashboardMsg::QuotaDataUpdate(Some(TmpfsQuotaState::default())),
+        );
+        assert!(!model.degraded);
+        assert_eq!(model.daemon_state, Some(state));
+        assert_eq!(model.rate_histories["/"].latest(), Some(1024.0));
+        assert_eq!(model.adapter_reads, reads);
+        assert_eq!(model.adapter_errors, errors);
     }
 
     #[test]

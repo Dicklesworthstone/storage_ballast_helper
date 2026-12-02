@@ -12,6 +12,7 @@ use crate::daemon::self_monitor::DAEMON_STATE_STALE_THRESHOLD_SECS;
 use crate::daemon::self_monitor::DaemonState;
 use crate::monitor::fs_stats::FsStatsCollector;
 use crate::platform::pal::{Platform, detect_platform};
+use crate::platform::quota::TmpfsQuotaState;
 
 /// Health summary for runtime data sources.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -240,6 +241,28 @@ impl DashboardStateAdapter {
         .into_live_state()
     }
 
+    /// Read physical state and independent quota evidence in one file read.
+    /// Fresh documents retain their quota inside the state. When physical
+    /// state is stale, move only its quota observation to the separate channel;
+    /// renderers must still apply that observation's own freshness clock.
+    pub(super) fn read_live_observations_at(
+        state_file: &Path,
+        now: SystemTime,
+    ) -> (Option<DaemonState>, Option<TmpfsQuotaState>) {
+        match Self::read_state_outcome_at(
+            state_file,
+            Duration::from_secs(DAEMON_STATE_STALE_THRESHOLD_SECS),
+            now,
+        ) {
+            StateReadOutcome::Fresh { state, .. } => (Some(state), None),
+            StateReadOutcome::Stale { state, .. } => (None, Some(state.tmpfs_quotas)),
+            StateReadOutcome::Stopped { .. }
+            | StateReadOutcome::Missing
+            | StateReadOutcome::Malformed { .. }
+            | StateReadOutcome::ReadError(_) => (None, None),
+        }
+    }
+
     fn read_state_outcome_at(
         state_file: &Path,
         stale_threshold: Duration,
@@ -341,8 +364,12 @@ impl DashboardStateAdapter {
 
 impl StateAdapter for DashboardStateAdapter {
     fn read_state(&self, state_file: &Path) -> Option<DaemonState> {
-        Self::read_state_outcome_at(state_file, self.stale_threshold, SystemTime::now())
-            .into_live_state()
+        let now = SystemTime::now();
+        if self.stale_threshold == Duration::from_secs(DAEMON_STATE_STALE_THRESHOLD_SECS) {
+            Self::read_live_state_at(state_file, now)
+        } else {
+            Self::read_state_outcome_at(state_file, self.stale_threshold, now).into_live_state()
+        }
     }
 
     fn health(&self) -> AdapterHealth {

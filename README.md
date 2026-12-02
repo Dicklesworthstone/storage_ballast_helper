@@ -1810,6 +1810,22 @@ when their user quota is healthy; healthy RAM-backed mounts stay omitted.
 The JSON `filesystem_level` preserves the byte-only level when inode or
 quota pressure is present, and `free` / `free_pct` remain byte measurements.
 
+The daemon also publishes independent `tmpfs_quotas` evidence in `state.json`.
+Its `sampled_at` records when the native probe began; publishing a result does
+not renew that timestamp. The dashboard places a separate quota badge first
+in the pressure pane, including when a fresh quota result arrives during a long
+filesystem-monitor sleep. Quota pressure never changes physical free-space
+measurements or authorizes cleanup. Incomplete coverage stays explicit as
+`partial`, and observations at least 30 seconds old are `stale`.
+
+Prometheus exports `sbh_tmpfs_quota_observation_status`, observation availability
+and completeness, and `sbh_tmpfs_quota_observed_timestamp_seconds`. Fresh finite
+user limits have separate byte and inode usage, limits, and pressure series,
+with mount, device, and UID labels. Unavailable or expired observations omit
+their usage series; missing users and unlimited resources are never reported
+as zero usage. Alert rules should check the observation timestamp as well as
+availability, because a stopped textfile writer cannot refresh its export.
+
 Inode relief uses existing definite artifact candidates on the sampled device
 and within configured scanner roots. Every pass has a shared limit on
 successful artifact removals, and every mutation rechecks current inode
