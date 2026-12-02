@@ -3778,9 +3778,18 @@ fn measure_nominated_directory(
     metadata: &crate::scanner::walker::EntryMetadata,
     request: &ScanRequest,
     scanner: &ScannerConfig,
-    cancel: &AtomicBool,
-) -> bool {
-    let probe = crate::scanner::walker::measure_directory_nomination(
+    mut permitted: impl FnMut() -> bool,
+) -> Option<bool> {
+    // A cold tree can spend the entire scan allowance inside this one
+    // nomination. Poll the same wall, CPU and authority limits as its phase
+    // without taking the policy lock or sampling process CPU on every stat.
+    const CHECK_INTERVAL: Duration = Duration::from_millis(10);
+    if !permitted() {
+        return None;
+    }
+    let mut next_check = Instant::now() + CHECK_INTERVAL;
+    let mut interrupted = false;
+    let probe = crate::scanner::walker::measure_directory_nomination_while(
         input,
         metadata,
         scanner.cross_devices
@@ -3788,8 +3797,20 @@ fn measure_nominated_directory(
             && request.predictive_reclaim.is_none()
             && !request.has_resource_reclaim()
             && request.scan_now.is_none(),
-        cancel,
+        || {
+            let now = Instant::now();
+            if now >= next_check {
+                interrupted = !permitted();
+                next_check = now + CHECK_INTERVAL;
+            }
+            !interrupted
+        },
     );
+    // Also renew permission after the final filesystem call. A partial
+    // measurement due to a pass stop may not be scored or checkpointed.
+    if interrupted || !permitted() {
+        return None;
+    }
     // A complete classification or earlier shallow sample may have seen a
     // newer member than this bounded probe. Keep the youngest observed age.
     if let Some(newest) = probe.newest_mtime {
@@ -3801,7 +3822,7 @@ fn measure_nominated_directory(
             &input.classification,
         ));
     }
-    probe.complete
+    Some(probe.complete)
 }
 
 /// Leave Recovery only after a private allocation/writeback probe succeeds on
@@ -16498,13 +16519,23 @@ fn scanner_thread_main(
                                 == crate::scanner::scoring::DecisionAction::Delete
                                 && !score.vetoed
                             {
-                                let complete = measure_nominated_directory(
+                                let Some(complete) = measure_nominated_directory(
                                     &mut input,
                                     &metadata,
                                     &request,
                                     &current_scanner_config,
-                                    shutdown,
-                                );
+                                    || {
+                                        heartbeat.beat();
+                                        scanner_should_exit = shutdown.load(Ordering::Relaxed);
+                                        prescan_stop = limits.prescan_stop();
+                                        !scanner_should_exit && prescan_stop.is_none()
+                                    },
+                                ) else {
+                                    // Keep the unacknowledged nominee in its shallow
+                                    // cursor. An unrelated root gets its turn first.
+                                    cursor.complete_root(&active_scan_paths, root);
+                                    break 'priority_roots;
+                                };
                                 probe_size = if complete {
                                     size.max(input.size_bytes)
                                 } else {
@@ -17264,13 +17295,32 @@ fn scanner_thread_main(
                 && entry.metadata.is_dir
                 && entry.opaque_tree.is_none()
             {
-                measure_nominated_directory(
+                if measure_nominated_directory(
                     &mut input,
                     &entry.metadata,
                     &request,
                     &current_scanner_config,
-                    shutdown,
-                );
+                    || {
+                        heartbeat.beat();
+                        scanner_should_exit = shutdown.load(Ordering::Relaxed);
+                        walk_stop = if executor_config.holds_recursive_scan(&request) {
+                            Some(PassStop::ScanPosture)
+                        } else {
+                            limits.walk_stop()
+                        };
+                        !scanner_should_exit && walk_stop.is_none()
+                    },
+                )
+                .is_none()
+                {
+                    // This entry has already left the stream. Retain the
+                    // coverage gap; no partial score may reach the index
+                    // or authorize dispatch for it or an enclosing tree.
+                    unprocessed_entry = Some(entry.path.clone());
+                    cancel_token.store(true, Ordering::Relaxed);
+                    scan_timed_out = true;
+                    break;
+                }
                 score = engine.score_candidate(&input, request.urgency);
             }
             // A maintenance pass's point is to reclaim what is definitely
@@ -37749,14 +37799,16 @@ mod tests {
             excluded: false,
         };
         let request = event_test_request(vec![cache]);
-        let cancel = AtomicBool::new(false);
-        assert!(measure_nominated_directory(
-            &mut input,
-            &metadata,
-            &request,
-            &request.admitted_scanner,
-            &cancel
-        ));
+        assert_eq!(
+            measure_nominated_directory(
+                &mut input,
+                &metadata,
+                &request,
+                &request.admitted_scanner,
+                || true
+            ),
+            Some(true)
+        );
         assert!(input.size_bytes >= 2 * 1_048_576);
         assert!(input.size_bytes < crate::scanner::walker::OPAQUE_CANDIDATE_SIZE_FLOOR);
         assert_eq!(input.age, Duration::ZERO);
@@ -37765,17 +37817,23 @@ mod tests {
             ScoringEngine::from_config(&Config::default().scoring, 0).score_candidate(&input, 1.0);
         assert_eq!(score.veto_reason.as_deref(), Some("path contains .git"));
 
-        // Even if only the root could be measured, the size remains an
-        // allocation on disk; the 100 MiB hint must never reach a budget.
-        cancel.store(true, Ordering::Relaxed);
-        assert!(!measure_nominated_directory(
-            &mut input,
-            &metadata,
-            &request,
-            &request.admitted_scanner,
-            &cancel
-        ));
-        assert_eq!(input.size_bytes, metadata.size_bytes);
+        // Withdrawing permission during the probe, including during its
+        // final syscall, cannot produce a scoreable nomination.
+        let mut checks = 0;
+        assert_eq!(
+            measure_nominated_directory(
+                &mut input,
+                &metadata,
+                &request,
+                &request.admitted_scanner,
+                || {
+                    checks += 1;
+                    checks == 1
+                }
+            ),
+            None
+        );
+        assert_eq!(checks, 2);
     }
 
     /// css 2026-09-25: busy agent temp dirs holding a live `.db` were re-walked

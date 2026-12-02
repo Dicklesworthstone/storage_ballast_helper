@@ -793,6 +793,18 @@ pub(crate) fn opaque_tree_probe(
     budget: usize,
     cancel: &AtomicBool,
 ) -> OpaqueTreeProbe {
+    opaque_tree_probe_while(root, cross_devices, root_dev, budget, || {
+        !cancel.load(Ordering::Relaxed)
+    })
+}
+
+fn opaque_tree_probe_while(
+    root: &Path,
+    cross_devices: bool,
+    root_dev: u64,
+    budget: usize,
+    mut permitted: impl FnMut() -> bool,
+) -> OpaqueTreeProbe {
     let mut allocation = ReclaimableAllocation::default();
     let mut newest: Option<SystemTime> = None;
     let managed_git_deadline = crate::scanner::deletion::managed_checkout_deadline();
@@ -802,7 +814,7 @@ pub(crate) fn opaque_tree_probe(
     let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
 
     while let Some((dir, depth)) = stack.pop() {
-        if cancel.load(Ordering::Relaxed) {
+        if !permitted() {
             return OpaqueTreeProbe {
                 allocated_bytes: allocation.bytes(),
                 complete: false,
@@ -820,7 +832,7 @@ pub(crate) fn opaque_tree_probe(
             continue;
         };
         for entry in entries {
-            if cancel.load(Ordering::Relaxed) {
+            if !permitted() {
                 return OpaqueTreeProbe {
                     allocated_bytes: allocation.bytes(),
                     complete: false,
@@ -900,12 +912,25 @@ pub fn measure_directory_nomination(
     cross_devices: bool,
     cancel: &AtomicBool,
 ) -> OpaqueTreeProbe {
-    let probe = opaque_tree_probe(
+    measure_directory_nomination_while(input, metadata, cross_devices, || {
+        !cancel.load(Ordering::Relaxed)
+    })
+}
+
+/// Apply the scanner's live work allowance during the recursive measurement.
+/// An interrupted probe returns the same lower bound as a cancelled CLI probe.
+pub(crate) fn measure_directory_nomination_while(
+    input: &mut crate::scanner::scoring::CandidateInput,
+    metadata: &EntryMetadata,
+    cross_devices: bool,
+    permitted: impl FnMut() -> bool,
+) -> OpaqueTreeProbe {
+    let probe = opaque_tree_probe_while(
         &input.path,
         cross_devices,
         metadata.device_id,
         OPAQUE_SIZE_PROBE_BUDGET,
-        cancel,
+        permitted,
     );
     input.size_bytes = metadata.size_bytes.saturating_add(probe.allocated_bytes);
     input.signals.has_git |= probe.signals.has_git;
@@ -5706,6 +5731,28 @@ mod tests {
         assert_eq!(bytes, 0);
         let probe = opaque_tree_probe(&tree, false, root_dev, OPAQUE_SIZE_PROBE_BUDGET, &cancel);
         assert!(probe.truncated, "a cancel is a truncation");
+    }
+
+    #[test]
+    fn opaque_probe_checks_live_permission_inside_a_wide_directory() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        for i in 0..16 {
+            fs::write(root.join(format!("item-{i}")), b"x").unwrap();
+        }
+        let device = device_id(&fs::metadata(root).unwrap());
+        let mut checks = 0;
+        let probe = opaque_tree_probe_while(root, false, device, OPAQUE_SIZE_PROBE_BUDGET, || {
+            checks += 1;
+            checks < 5
+        });
+        assert_eq!(checks, 5);
+        assert!(
+            probe.newest_mtime.is_some(),
+            "visited a prefix of the directory"
+        );
+        assert!(probe.truncated);
+        assert!(!probe.complete);
     }
 
     fn walk_fixture(root: &Path, opaque_pruning: bool) -> Vec<WalkEntry> {
