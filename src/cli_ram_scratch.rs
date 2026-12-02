@@ -1097,6 +1097,36 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn nested_tmpfs_target_rejects_a_stale_quota_disabled_parent() {
+        use storage_ballast_helper::platform::pal::MockPlatform;
+        use storage_ballast_helper::platform::test_overlay::{
+            InjectedFsTable, TestOverlayPlatform,
+        };
+
+        let table = serde_json::json!({"mounts": [
+            {"path": "/scratch", "fs_type": "tmpfs", "total": 1000, "free": 900},
+            {"path": "/scratch/jobs", "fs_type": "tmpfs", "options": ["rw", "usrquota"],
+             "total": 1000, "free": 900}
+        ]});
+        let platform: std::sync::Arc<dyn Platform> = std::sync::Arc::new(TestOverlayPlatform::new(
+            std::sync::Arc::new(MockPlatform::healthy()),
+            InjectedFsTable::parse(&table.to_string()).unwrap(),
+        ));
+        let path = Path::new("/scratch/jobs/build");
+        for stale in ["/scratch", "/", "/scratch/jobs/subdir"] {
+            let stale = Path::new(stale);
+            let report = write_admission(&platform, "tmpfs", path, stale, Some(1)).unwrap();
+            assert!(!report.complete);
+            assert!(report.observed_headroom_bytes.is_none());
+            assert_eq!(
+                preflight_failure(None, Some(&report)),
+                Some((4, "ram_write_admission_incomplete"))
+            );
+        }
+    }
+
     #[test]
     fn missing_or_inconsistent_memory_evidence_is_unknown_not_unlimited() {
         for host in [

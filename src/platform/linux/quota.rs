@@ -26,7 +26,10 @@ const CAP_SYS_ADMIN_BIT: u32 = 21;
 /// observation worker, never its monitoring loop. Each native failure remains
 /// an explicit gap; it is not converted into zero usage or an unlimited quota.
 pub fn read_tmpfs_user_quotas() -> Result<TmpfsQuotaReport> {
-    let mut mounts = mounted_user_quota_filesystems()?;
+    let mut mounts: Vec<_> = mounted_tmpfs_quota_states()?
+        .into_iter()
+        .filter_map(|(path, enabled)| enabled.then_some(path))
+        .collect();
     // Avoid passwd/proc work and coverage warnings on hosts without usrquota.
     if mounts.is_empty() {
         return Ok(TmpfsQuotaReport::default());
@@ -95,13 +98,13 @@ pub fn read_tmpfs_user_quotas() -> Result<TmpfsQuotaReport> {
     Ok(report)
 }
 
-fn mounted_user_quota_filesystems() -> Result<Vec<PathBuf>> {
+fn mounted_tmpfs_quota_states() -> Result<BTreeMap<PathBuf, bool>> {
     let path = Path::new("/proc/self/mounts");
     let raw = read_bounded(path).map_err(|source| SbhError::Io {
         path: path.to_path_buf(),
         source,
     })?;
-    quota_mounts(&raw)
+    tmpfs_quota_states(&raw)
 }
 
 fn user_usage(usage: sbh_quota::UserQuota, user: String) -> UserQuotaUsage {
@@ -123,24 +126,41 @@ pub fn read_tmpfs_quota_for_user(
     mount: &Path,
     uid: u32,
 ) -> Result<Option<UserQuotaUsage>> {
-    if !mounted_user_quota_filesystems()?.iter().any(|m| m == mount) {
-        return Ok(None);
-    }
-    let usage = sbh_quota::read_user_quota(mount, uid).map_err(|source| SbhError::Io {
+    // Pin the superblock before sampling mount options. A replacement at the
+    // same pathname must not inherit the previous mount's quota-disabled state.
+    let reader = sbh_quota::TmpfsQuotaReader::open(mount).map_err(|source| SbhError::Io {
         path: mount.to_path_buf(),
         source,
     })?;
-    let target = fs::metadata(path).map_err(|source| SbhError::Io {
-        path: path.to_path_buf(),
-        source,
+    let states = mounted_tmpfs_quota_states()?;
+    let enabled = states.get(mount).ok_or_else(|| SbhError::FsStats {
+        path: mount.to_path_buf(),
+        details: "expected writable tmpfs mount is absent during user quota check".to_owned(),
     })?;
-    if target.dev() != usage.device_id {
-        return Err(SbhError::FsStats {
-            path: path.to_path_buf(),
-            details: "target filesystem changed during user quota check".to_owned(),
-        });
+    let usage = if *enabled {
+        let usage = reader.read_user_quota(uid).map_err(|source| SbhError::Io {
+            path: mount.to_path_buf(),
+            source,
+        })?;
+        Some(user_usage(usage, uid.to_string()))
+    } else {
+        None
+    };
+    // Check both names even when quotas are disabled. A new child mount can
+    // cover the target while the previously selected mount still exists.
+    for current in [mount, path] {
+        let metadata = fs::metadata(current).map_err(|source| SbhError::Io {
+            path: current.to_path_buf(),
+            source,
+        })?;
+        if metadata.dev() != reader.device_id() {
+            return Err(SbhError::FsStats {
+                path: current.to_path_buf(),
+                details: "target filesystem changed during user quota check".to_owned(),
+            });
+        }
     }
-    Ok(Some(user_usage(usage, uid.to_string())))
+    Ok(usage)
 }
 
 fn quota_users(issues: &mut Vec<String>) -> Vec<(u32, String)> {
@@ -222,11 +242,11 @@ fn read_bounded(path: &Path) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn quota_mounts(raw: &[u8]) -> Result<Vec<PathBuf>> {
+fn tmpfs_quota_states(raw: &[u8]) -> Result<BTreeMap<PathBuf, bool>> {
     // Reuse the byte-safe procfs grammar and its fail-closed validation before
     // inspecting options. Never echo options: they may contain credentials.
     disk::parse_proc_mounts(raw)?;
-    let mut mounts = BTreeSet::new();
+    let mut mounts = BTreeMap::new();
     for line in raw.split(|byte| *byte == b'\n') {
         let fields: Vec<_> = line
             .split(|byte| matches!(byte, b' ' | b'\t'))
@@ -236,16 +256,18 @@ fn quota_mounts(raw: &[u8]) -> Result<Vec<PathBuf>> {
             continue;
         }
         let options: Vec<_> = fields[3].split(|byte| *byte == b',').collect();
-        if options.contains(&b"ro".as_slice())
-            || !options
-                .iter()
-                .any(|option| matches!(*option, b"usrquota" | b"quota"))
-        {
+        if options.contains(&b"ro".as_slice()) {
             continue;
         }
-        mounts.insert(disk::unescape_mount_path(fields[1]));
+        let enabled = options
+            .iter()
+            .any(|option| matches!(*option, b"usrquota" | b"quota"));
+        // Stacked mounts can share a pathname. If any row shows quotas,
+        // probe the pinned live filesystem before admitting the write.
+        let path = disk::unescape_mount_path(fields[1]);
+        *mounts.entry(path).or_insert(false) |= enabled;
     }
-    Ok(mounts.into_iter().collect())
+    Ok(mounts)
 }
 
 fn has_admin_capability(raw: &[u8]) -> Option<bool> {
@@ -375,8 +397,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_exact_writable_tmpfs_user_quota_options_are_selected() {
-        let mounts = quota_mounts(
+    fn writable_tmpfs_quota_states_distinguish_disabled_from_absent() {
+        let mounts = tmpfs_quota_states(
             b"tmpfs /tmp tmpfs rw,usrquota,uid=1000 0 0\n\
               tmpfs /both tmpfs rw,quota 0 0\n\
               tmpfs /group tmpfs rw,grpquota 0 0\n\
@@ -384,26 +406,71 @@ mod tests {
               tmpfs /value tmpfs rw,usrquota=1 0 0\n\
               tmpfs /other tmpfs rw,nousrquota 0 0\n\
               device /disk ext4 rw,usrquota 0 0\n\
-              tmpfs /tmp tmpfs rw,usrquota 0 0\n",
+              tmpfs /tmp tmpfs rw 0 0\n",
         )
         .unwrap();
-        assert_eq!(mounts, [PathBuf::from("/both"), PathBuf::from("/tmp")]);
+        for path in ["/both", "/tmp"] {
+            assert_eq!(mounts.get(Path::new(path)), Some(&true));
+        }
+        for path in ["/group", "/value", "/other"] {
+            assert_eq!(mounts.get(Path::new(path)), Some(&false));
+        }
+        for path in ["/readonly", "/disk", "/absent"] {
+            assert!(!mounts.contains_key(Path::new(path)));
+        }
+    }
+
+    #[test]
+    fn quota_disabled_parent_cannot_cover_a_different_device() {
+        let mount = Path::new("/dev/shm");
+        if mounted_tmpfs_quota_states().unwrap().get(mount) != Some(&false) {
+            return;
+        }
+        let Ok(directory) = tempfile::tempdir_in(mount) else {
+            return;
+        };
+        assert!(
+            read_tmpfs_quota_for_user(directory.path(), mount, 0)
+                .unwrap()
+                .is_none()
+        );
+
+        // The target is lexically on this mount but now resolves to procfs.
+        let target = directory.path().join("job");
+        std::os::unix::fs::symlink("/proc/self", &target).unwrap();
+        let error = read_tmpfs_quota_for_user(&target, mount, 0).unwrap_err();
+        assert!(matches!(error, SbhError::FsStats { .. }));
+    }
+
+    #[test]
+    fn a_directory_on_tmpfs_is_not_evidence_that_mount_quotas_are_disabled() {
+        let mount = Path::new("/dev/shm");
+        if sbh_quota::TmpfsQuotaReader::open(mount).is_err() {
+            return;
+        }
+        let Ok(directory) = tempfile::tempdir_in(mount) else {
+            return;
+        };
+        let error = read_tmpfs_quota_for_user(directory.path(), directory.path(), 0).unwrap_err();
+        assert!(matches!(error, SbhError::FsStats { .. }));
     }
 
     #[test]
     fn quota_mount_paths_keep_non_utf8_bytes_and_escaped_separators() {
-        let mounts = quota_mounts(b"tmpfs /a\\040b\\134\xff tmpfs rw,usrquota 0 0\n").unwrap();
-        assert_eq!(mounts[0].as_os_str().as_encoded_bytes(), b"/a b\\\xff");
+        let raw = b"tmpfs /a\\040b\\134\xff tmpfs rw,usrquota 0 0\n";
+        let mounts = tmpfs_quota_states(raw).unwrap();
+        let path = mounts.keys().next().unwrap();
+        assert_eq!(path.as_os_str().as_encoded_bytes(), b"/a b\\\xff");
     }
 
     #[test]
     fn malformed_mount_inventory_is_unknown_without_echoing_options() {
-        let error = quota_mounts(b"tmpfs /tmp tmpfs secret=token,usrquota bad 0\n")
+        let error = tmpfs_quota_states(b"tmpfs /tmp tmpfs secret=token,usrquota bad 0\n")
             .unwrap_err()
             .to_string();
         assert!(!error.contains("secret"));
         assert!(!error.contains("token"));
-        assert!(quota_mounts(b"").is_err());
+        assert!(tmpfs_quota_states(b"").is_err());
     }
 
     #[test]

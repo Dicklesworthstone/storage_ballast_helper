@@ -444,8 +444,22 @@ impl Platform for TestOverlayPlatform {
         mount: &Path,
         uid: u32,
     ) -> Result<Option<UserQuotaUsage>> {
-        let Some(row) = self.table.owner(mount) else {
-            return self.inner.tmpfs_quota_for_user(path, mount, uid);
+        let row = match (self.table.owner(mount), self.table.owner(path)) {
+            (None, None) => return self.inner.tmpfs_quota_for_user(path, mount, uid),
+            (Some(row), Some(target))
+                if row.path == mount
+                    && target.path == row.path
+                    && row.fs_type == "tmpfs"
+                    && !row.readonly =>
+            {
+                row
+            }
+            _ => {
+                return Err(SbhError::FsStats {
+                    path: path.to_owned(),
+                    details: "target no longer belongs to the selected writable tmpfs".to_owned(),
+                });
+            }
         };
         if !row.has_user_quotas() {
             return Ok(None);
