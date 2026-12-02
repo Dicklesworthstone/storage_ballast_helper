@@ -28,6 +28,7 @@ use crate::daemon::mount_controller::MountStateRecord;
 use crate::daemon::state_writer::LatestWriter;
 use crate::monitor::pid::PressureLevel;
 use crate::platform::pal::Platform;
+use crate::platform::quota::TmpfsQuotaState;
 use crate::platform::types::SelfStats;
 use crate::scanner::deletion::FreedBasis;
 
@@ -543,6 +544,10 @@ pub struct DaemonState {
     pub uptime_seconds: u64,
     pub last_updated: String,
     pub pressure: PressureState,
+    /// Independent reporting-only user quota evidence. Its own probe timestamp
+    /// controls freshness even when the enclosing daemon state is current.
+    #[serde(default)]
+    pub tmpfs_quotas: TmpfsQuotaState,
     /// Missing filesystem observations that retain a previous pressure level.
     /// These records explain a hold; they never provide cleanup authority.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -927,7 +932,8 @@ impl MountRateObservation {
         clock: (Instant, chrono::DateTime<chrono::Utc>),
     ) -> Option<Self> {
         let (device_id, mount_inode) = sample.mount_directory_identity()?;
-        let age = chrono::Duration::from_std(clock.0.checked_duration_since(sample.collected_at)?).ok()?;
+        let age = chrono::Duration::from_std(clock.0.checked_duration_since(sample.collected_at)?)
+            .ok()?;
         Some(Self {
             device_id,
             mount_inode,
@@ -1285,6 +1291,8 @@ pub struct SelfMonitor {
     mount_snapshot: Vec<MountPressure>,
     /// Missing pressure evidence retained separately from current readings.
     pressure_observation_gaps_snapshot: Vec<PressureObservationGap>,
+    /// Updated only when the asynchronous quota worker changes lifecycle state.
+    tmpfs_quota_snapshot: TmpfsQuotaState,
     /// Latest per-mount controller records, set by the main loop each tick.
     controller_snapshot: Vec<MountStateRecord>,
     /// Latest per-mount rate estimates, set by the main loop each tick.
@@ -1362,6 +1370,30 @@ impl SelfMonitor {
     /// turning a retained pressure level into a current mount observation.
     pub fn set_pressure_observation_gaps(&mut self, gaps: Vec<PressureObservationGap>) {
         self.pressure_observation_gaps_snapshot = gaps;
+    }
+
+    /// Retain independent quota evidence promptly without changing controller
+    /// samples. The caller supplies only lifecycle changes, never per-tick clones.
+    pub fn update_tmpfs_quotas(&mut self, state: TmpfsQuotaState) {
+        self.tmpfs_quota_snapshot = state;
+        // Both probe and state cadences are 30 seconds. Waiting for the next
+        // periodic publication can otherwise expose only expired observations.
+        self.force_next_write();
+    }
+
+    /// Publish a quota lifecycle change while the physical monitor sleeps.
+    /// Keep the previous physical timestamp and write cadence: these counters
+    /// neither refresh old mount readings nor delay the next complete snapshot.
+    /// The normal tick publishes quota changes with its complete snapshot so a
+    /// control-socket status request still waits for that tick's publication.
+    pub(crate) fn publish_tmpfs_quotas(&mut self) -> std::io::Result<()> {
+        let Some(mut state) = self.last_state.take() else {
+            return Ok(());
+        };
+        state.tmpfs_quotas = self.tmpfs_quota_snapshot.clone();
+        let result = self.submit_state(state.clone());
+        self.last_state = Some(state);
+        result
     }
 
     /// Record the per-mount rate estimates and thread health the next state
@@ -1474,6 +1506,7 @@ impl SelfMonitor {
         state.uptime_seconds = self.start_time.elapsed().as_secs();
         state.last_updated =
             chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        state.tmpfs_quotas = self.tmpfs_quota_snapshot.clone();
         state.stopped_at = Some(state.last_updated.clone());
         state.exit_reason = Some(exit_reason.to_string());
         if let Err(e) = self.submit_state(state.clone()) {
@@ -1568,6 +1601,7 @@ impl SelfMonitor {
             rss_warned: None,
             mount_snapshot: Vec::new(),
             pressure_observation_gaps_snapshot: Vec::new(),
+            tmpfs_quota_snapshot: TmpfsQuotaState::default(),
             controller_snapshot: Vec::new(),
             rate_snapshot: std::collections::BTreeMap::new(),
             threads_snapshot: ThreadsState::default(),
@@ -1692,6 +1726,9 @@ impl SelfMonitor {
             uptime_seconds: self.start_time.elapsed().as_secs(),
             last_updated: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
             pressure: self.pressure_snapshot(pressure),
+            // Failed filesystem samples must not suppress a separately
+            // completed quota observation. Copy only when a write is due.
+            tmpfs_quotas: self.tmpfs_quota_snapshot.clone(),
             pressure_observation_gaps: self.pressure_observation_gaps_snapshot.clone(),
             ballast: BallastState {
                 available: ballast_available,
@@ -2082,7 +2119,10 @@ mod state_schema_tests {
         std::fs::create_dir(&mount).unwrap();
         let directory = ObservedDirectory::collect(&mount).unwrap();
         let platform = detect_platform().unwrap();
-        let mut capacity = platform.capacity(&mount).unwrap().with_volume_available_limit();
+        let mut capacity = platform
+            .capacity(&mount)
+            .unwrap()
+            .with_volume_available_limit();
         capacity.mount_point.clone_from(&mount);
         let time = chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap();
         let observation = super::MountRateObservation {
@@ -2092,12 +2132,26 @@ mod state_schema_tests {
             observed_at_unix_ms: time.timestamp_millis(),
         };
         let now = time + chrono::Duration::seconds(30);
-        assert_eq!(observation.age_for_target(&mount, &capacity, now), Some(Duration::from_secs(30)));
-        assert!(observation.age_for_target(&mount, &capacity, time - chrono::Duration::seconds(1)).is_none());
-        assert!(observation.age_for_target(&mount, &capacity, time + chrono::Duration::seconds(90)).is_none());
+        assert_eq!(
+            observation.age_for_target(&mount, &capacity, now),
+            Some(Duration::from_secs(30))
+        );
+        assert!(
+            observation
+                .age_for_target(&mount, &capacity, time - chrono::Duration::seconds(1))
+                .is_none()
+        );
+        assert!(
+            observation
+                .age_for_target(&mount, &capacity, time + chrono::Duration::seconds(90))
+                .is_none()
+        );
         let mut resized = capacity.clone();
         resized.is_readonly = !resized.is_readonly;
-        assert_eq!(observation.age_for_target(&mount, &resized, now), Some(Duration::from_secs(30)));
+        assert_eq!(
+            observation.age_for_target(&mount, &resized, now),
+            Some(Duration::from_secs(30))
+        );
         resized.total_bytes = resized.total_bytes.saturating_add(1);
         assert!(observation.age_for_target(&mount, &resized, now).is_none());
 
@@ -2801,7 +2855,10 @@ mod tests {
         assert!(state.stopped_at.is_some());
         assert_eq!(state.exit_reason.as_deref(), Some("test shutdown"));
         assert_eq!(monitor.published_sequence(), monitor.state_write_sequence);
-        assert!(DaemonLock::acquire(&path).is_ok(), "successful flush released its worker lease");
+        assert!(
+            DaemonLock::acquire(&path).is_ok(),
+            "successful flush released its worker lease"
+        );
     }
 
     #[test]
@@ -2827,8 +2884,14 @@ mod tests {
         };
         let value = serde_json::to_value(&state).unwrap();
         assert_eq!(value["pressure"]["overall"], "yellow");
-        assert_eq!(value["pressure_observation_gaps"][0]["last_known_level"], "critical");
-        assert_eq!(value["pressure_observation_gaps"][0]["observation_age_secs"], 61);
+        assert_eq!(
+            value["pressure_observation_gaps"][0]["last_known_level"],
+            "critical"
+        );
+        assert_eq!(
+            value["pressure_observation_gaps"][0]["observation_age_secs"],
+            61
+        );
         let parsed: DaemonState = serde_json::from_value(value).unwrap();
         assert_eq!(parsed.pressure_observation_gaps, vec![gap]);
         assert_eq!(parsed, state);
@@ -2858,8 +2921,15 @@ mod tests {
             monitor.set_mount_snapshot(mounts, Vec::new());
             monitor.set_pressure_observation_gaps(vec![gap.clone()]);
             monitor.force_next_write();
-            let tick =
-                monitor.maybe_write_state(PressureLevel::Critical, 1.0, "/offline", 0, 0, 0, "enforce");
+            let tick = monitor.maybe_write_state(
+                PressureLevel::Critical,
+                1.0,
+                "/offline",
+                0,
+                0,
+                0,
+                "enforce",
+            );
             assert!(!tick.state_write_failed);
             let state = SelfMonitor::read_state(&path).unwrap();
             assert_eq!(state.pressure_observation_gaps, vec![gap.clone()]);
@@ -2962,6 +3032,157 @@ mod tests {
         assert!(state.pressure_observation_gaps.is_empty());
         assert!(state.rates.is_empty());
         assert!(state.mount_controllers.is_empty());
+    }
+
+    #[test]
+    fn quota_publication_during_sleep_preserves_physical_age_and_next_full_write() {
+        use crate::platform::quota::TmpfsQuotaStatus;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let mut monitor = test_monitor(path.clone());
+        monitor.maybe_write_state(PressureLevel::Green, 80.0, "/", 1, 2, 3, "enforce");
+        monitor.write_interval = Duration::MAX;
+        let sampled_at = chrono::Utc::now();
+        // Simulate a long Green sleep without waiting or collecting new
+        // physical evidence. Quota evidence has its own, newer clock.
+        let previous = monitor.last_state.as_mut().unwrap();
+        previous.last_updated = (sampled_at - chrono::Duration::seconds(60))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let physical_snapshot = previous.clone();
+        let worker_path = path.clone();
+        monitor.state_writer = Some(
+            LatestWriter::start(
+                move |publication: StatePublication| publish_state(&worker_path, &publication),
+                Duration::from_secs(30),
+            )
+            .unwrap(),
+        );
+        let snapshot = TmpfsQuotaState {
+            status: TmpfsQuotaStatus::Partial,
+            sampled_at: Some(sampled_at),
+            observation_issue: Some("another mount could not be read".into()),
+            ..TmpfsQuotaState::default()
+        };
+        monitor.update_tmpfs_quotas(snapshot.clone());
+        let sequence = monitor.next_state_write_sequence();
+        monitor.publish_tmpfs_quotas().unwrap();
+        assert_eq!(monitor.state_write_sequence, sequence);
+        assert!(
+            monitor.last_write.is_none(),
+            "quota publication must not postpone the full write"
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while monitor.published_sequence() < sequence {
+            assert!(monitor.poll_state_writes().is_none());
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        // The result is readable before another maybe_write_state call.
+        let mut state = SelfMonitor::read_state(&path).unwrap();
+        assert_eq!(state.tmpfs_quotas, snapshot);
+        assert!(state.tmpfs_quotas.fresh_report_at(sampled_at).is_some());
+        assert_eq!(state.last_updated, physical_snapshot.last_updated);
+        state.tmpfs_quotas = physical_snapshot.tmpfs_quotas.clone();
+        assert_eq!(
+            state, physical_snapshot,
+            "only the independent quota evidence may change"
+        );
+        assert!(monitor.finish_state_writes(Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn quota_snapshot_forces_publication_and_survives_missing_filesystem_pressure() {
+        use crate::platform::quota::{
+            TmpfsQuotaMount, TmpfsQuotaReport, TmpfsQuotaStatus, UserQuotaUsage,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let mut monitor = test_monitor(path.clone());
+        let first = monitor.maybe_write_state(PressureLevel::Green, 80.0, "/", 0, 0, 0, "enforce");
+        assert!(!first.state_write_failed);
+        monitor.write_interval = Duration::MAX;
+        assert!(monitor.last_write.is_some());
+        let sampled_at = chrono::Utc::now();
+        let snapshot = TmpfsQuotaState {
+            status: TmpfsQuotaStatus::Partial,
+            sampled_at: Some(sampled_at),
+            report: TmpfsQuotaReport {
+                mounts: vec![TmpfsQuotaMount {
+                    mount_point: "/dev/shm".into(),
+                    device_id: Some(7),
+                    users: vec![UserQuotaUsage {
+                        uid: 1000,
+                        user: "dev".into(),
+                        used_bytes: 970,
+                        block_hard_limit_bytes: 1000,
+                        used_inodes: 100,
+                        inode_hard_limit: 100,
+                        ..UserQuotaUsage::default()
+                    }],
+                    issues: vec!["uid 1001 could not be read".into()],
+                }],
+                issues: Vec::new(),
+            },
+            observation_issue: None,
+        };
+        monitor.update_tmpfs_quotas(snapshot.clone());
+        assert!(
+            monitor.last_write.is_none(),
+            "quota lifecycle changes must bypass the 30-second phase"
+        );
+        let tick = monitor.maybe_write_state_unknown(0, 0, 0, "enforce");
+        assert!(!tick.state_write_failed);
+        let state = SelfMonitor::read_state(&path).unwrap();
+        assert_eq!(state.pressure.overall, "unknown");
+        assert!(state.pressure.mounts.is_empty());
+        assert!(state.mount_controllers.is_empty());
+        assert_eq!(state.tmpfs_quotas, snapshot);
+        assert_eq!(
+            state
+                .tmpfs_quotas
+                .fresh_report_at(sampled_at)
+                .unwrap()
+                .mounts[0]
+                .users[0]
+                .level(),
+            "critical"
+        );
+        assert_eq!(
+            state
+                .tmpfs_quotas
+                .effective_status_at(sampled_at + chrono::Duration::seconds(30)),
+            TmpfsQuotaStatus::Stale
+        );
+        assert_eq!(state.tmpfs_quotas.sampled_at, Some(sampled_at));
+
+        // A pending refresh is also a lifecycle change, not healthy evidence.
+        let pending = TmpfsQuotaState {
+            status: TmpfsQuotaStatus::Pending,
+            sampled_at: Some(sampled_at + chrono::Duration::seconds(31)),
+            ..TmpfsQuotaState::default()
+        };
+        monitor.update_tmpfs_quotas(pending.clone());
+        let tick = monitor.maybe_write_state_unknown(0, 0, 0, "enforce");
+        assert!(!tick.state_write_failed);
+        assert_eq!(
+            SelfMonitor::read_state(&path).unwrap().tmpfs_quotas,
+            pending
+        );
+    }
+
+    #[test]
+    fn legacy_state_has_unknown_quota_availability_instead_of_healthy_counters() {
+        use crate::platform::quota::TmpfsQuotaStatus;
+        let state: DaemonState =
+            serde_json::from_str(r#"{"pressure":{"overall":"green","mounts":[]}}"#).unwrap();
+        assert_eq!(state.tmpfs_quotas.status, TmpfsQuotaStatus::Unavailable);
+        assert!(state.tmpfs_quotas.sampled_at.is_none());
+        assert!(
+            state
+                .tmpfs_quotas
+                .fresh_report_at(chrono::Utc::now())
+                .is_none()
+        );
     }
 
     #[test]

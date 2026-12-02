@@ -6,8 +6,8 @@
 //! written atomically (temp + rename) and world-readable; `sbh metrics`
 //! prints it for hosts without a collector.
 //!
-//! The renderer is a pure function of the state document plus the build's
-//! git sha, and [`validate_exposition`] checks the text against the
+//! The renderer consumes the state document, build git sha and a freshness
+//! clock without doing I/O. [`validate_exposition`] checks the text against the
 //! exposition-format rules the tests hold it to: metric names, one `HELP`
 //! and one `TYPE` line per family, samples grouped under their family,
 //! label values escaped.
@@ -118,10 +118,14 @@ fn finite(value: f64) -> f64 {
     if value.is_finite() { value } else { 0.0 }
 }
 
-/// Render the whole family set from a state document.
+/// Render the whole family set, checking quota freshness against the current clock.
 #[must_use]
-#[allow(clippy::too_many_lines)]
 pub fn render(state: &DaemonState, git_sha: &str) -> String {
+    render_at(state, git_sha, chrono::Utc::now())
+}
+
+#[allow(clippy::too_many_lines)]
+fn render_at(state: &DaemonState, git_sha: &str, now: chrono::DateTime<chrono::Utc>) -> String {
     let mut families = Vec::new();
 
     let mut up = Family::new(
@@ -225,6 +229,7 @@ pub fn render(state: &DaemonState, git_sha: &str) -> String {
     families.push(level);
     families.push(fill_rate);
     families.push(tte);
+    families.extend(quota_families(state, now));
 
     let mut capability = Family::new(
         "sbh_mount_reclaim_capability",
@@ -448,6 +453,172 @@ pub fn render(state: &DaemonState, git_sha: &str) -> String {
         family.render(&mut out);
     }
     out
+}
+
+/// Quota observations are independent of physical free space and reclamation.
+/// Only fresh finite counters become samples. A textfile can outlive the
+/// daemon, so scrapers must also bound the original probe timestamp's age;
+/// rewriting state or metrics never refreshes that timestamp.
+#[allow(clippy::too_many_lines)]
+fn quota_families(state: &DaemonState, now: chrono::DateTime<chrono::Utc>) -> Vec<Family> {
+    use crate::platform::quota::{TmpfsQuotaStatus, quota_level};
+
+    let quota = &state.tmpfs_quotas;
+    let status = if state.stopped_at.is_none() {
+        quota.effective_status_at(now)
+    } else {
+        TmpfsQuotaStatus::Unavailable
+    };
+    let report = state
+        .stopped_at
+        .is_none()
+        .then(|| quota.fresh_report_at(now))
+        .flatten();
+    let mut observation_status = Family::new(
+        "sbh_tmpfs_quota_observation_status",
+        "1 for the quota observation's current status, 0 for the others; independent of filesystem pressure.",
+        "gauge",
+    );
+    for value in [
+        TmpfsQuotaStatus::Known,
+        TmpfsQuotaStatus::Partial,
+        TmpfsQuotaStatus::Pending,
+        TmpfsQuotaStatus::Unavailable,
+        TmpfsQuotaStatus::Stale,
+    ] {
+        observation_status.sample(&[("status", value.as_str())], u8::from(status == value));
+    }
+    let mut available = Family::new(
+        "sbh_tmpfs_quota_observation_available",
+        "1 when a fresh quota report is available, including partial coverage; 0 otherwise.",
+        "gauge",
+    );
+    available.sample(&[], u8::from(report.is_some()));
+    let mut complete = Family::new(
+        "sbh_tmpfs_quota_observation_complete",
+        "1 for a fresh quota report without recorded visibility gaps; 0 for partial or unavailable evidence.",
+        "gauge",
+    );
+    complete.sample(&[], u8::from(status == TmpfsQuotaStatus::Known));
+    let mut observed = Family::new(
+        "sbh_tmpfs_quota_observed_timestamp_seconds",
+        "Unix time the quota probe began; absent without a nonfuture timestamp. Bound its age when evaluating textfile gauges.",
+        "gauge",
+    );
+    if let Some(sampled_at) = quota.sampled_at.filter(|sampled_at| *sampled_at <= now) {
+        observed.sample(&[], sampled_at.timestamp());
+    }
+    let mut mount_complete = Family::new(
+        "sbh_tmpfs_quota_mount_observation_complete",
+        "1 when a fresh quota mount observation and its user inventory have no recorded visibility gaps, 0 otherwise; absent without fresh evidence.",
+        "gauge",
+    );
+    let mut used_bytes = Family::new(
+        "sbh_tmpfs_quota_used_bytes",
+        "Bytes charged to a user with a finite tmpfs byte quota; absent without fresh finite evidence.",
+        "gauge",
+    );
+    let mut limit_bytes = Family::new(
+        "sbh_tmpfs_quota_limit_bytes",
+        "Smallest finite tmpfs byte quota boundary for a user; a soft boundary can have unexpired grace.",
+        "gauge",
+    );
+    let mut used_inodes = Family::new(
+        "sbh_tmpfs_quota_used_inodes",
+        "Inodes charged to a user with a finite tmpfs inode quota; absent without fresh finite evidence.",
+        "gauge",
+    );
+    let mut limit_inodes = Family::new(
+        "sbh_tmpfs_quota_limit_inodes",
+        "Smallest finite tmpfs inode quota boundary for a user; a soft boundary can have unexpired grace.",
+        "gauge",
+    );
+    let mut pressure = Family::new(
+        "sbh_tmpfs_quota_pressure_level",
+        "1 for the user's measured quota pressure per resource, 0 for the others; absent without fresh finite evidence and never cleanup authority.",
+        "gauge",
+    );
+    if let Some(report) = report {
+        for mount in &report.mounts {
+            let label_values = quota_mount_labels(mount);
+            let mount_labels: Vec<_> = label_values
+                .iter()
+                .map(|(name, value)| (*name, value.as_str()))
+                .collect();
+            mount_complete.sample(
+                &mount_labels,
+                u8::from(
+                    report.issues.is_empty()
+                        && quota.observation_issue.is_none()
+                        && mount.issues.is_empty(),
+                ),
+            );
+            for user in &mount.users {
+                let uid = user.uid.to_string();
+                let mut labels = mount_labels.clone();
+                labels.extend([("uid", uid.as_str()), ("user", user.user.as_str())]);
+                for (resource, used, limit, used_family, limit_family) in [
+                    (
+                        "bytes",
+                        user.used_bytes,
+                        user.block_limit_bytes(),
+                        &mut used_bytes,
+                        &mut limit_bytes,
+                    ),
+                    (
+                        "inodes",
+                        user.used_inodes,
+                        user.inode_limit(),
+                        &mut used_inodes,
+                        &mut limit_inodes,
+                    ),
+                ] {
+                    let Some(limit) = limit else {
+                        continue;
+                    };
+                    used_family.sample(&labels, used);
+                    limit_family.sample(&labels, limit);
+                    labels.push(("resource", resource));
+                    let level = quota_level(used, limit);
+                    for value in ["green", "red", "critical"] {
+                        labels.push(("level", value));
+                        pressure.sample(&labels, u8::from(level == value));
+                        labels.pop();
+                    }
+                    labels.pop();
+                }
+            }
+        }
+    }
+    vec![
+        observation_status,
+        available,
+        complete,
+        observed,
+        mount_complete,
+        used_bytes,
+        limit_bytes,
+        used_inodes,
+        limit_inodes,
+        pressure,
+    ]
+}
+
+fn quota_mount_labels(
+    mount: &crate::platform::quota::TmpfsQuotaMount,
+) -> Vec<(&'static str, String)> {
+    let mut labels = vec![("mount", mount.mount_point.to_string_lossy().into_owned())];
+    if let Some(device) = mount.device_id {
+        labels.push(("device_id", device.to_string()));
+    }
+    if mount.mount_point.to_str().is_none() {
+        let mut hex = String::new();
+        for byte in mount.mount_point.as_os_str().as_encoded_bytes() {
+            let _ = write!(hex, "{byte:02x}");
+        }
+        labels.push(("mount_native_hex", hex));
+    }
+    labels
 }
 
 /// Reserve gauges are observations, not the allocator's cached bookkeeping.
@@ -1011,6 +1182,264 @@ mod tests {
             exit_reason: None,
             ..Default::default()
         }
+    }
+
+    fn quota_fixture(now: chrono::DateTime<chrono::Utc>) -> DaemonState {
+        use crate::platform::quota::{
+            TmpfsQuotaMount, TmpfsQuotaReport, TmpfsQuotaState, TmpfsQuotaStatus, UserQuotaUsage,
+        };
+
+        let mut state = sample_state();
+        state.pressure.mounts[0].free_pct = 80.0;
+        state.pressure.mounts[0].level = "green".into();
+        state.tmpfs_quotas = TmpfsQuotaState {
+            status: TmpfsQuotaStatus::Known,
+            sampled_at: Some(now),
+            report: TmpfsQuotaReport {
+                mounts: vec![TmpfsQuotaMount {
+                    mount_point: PathBuf::from("/data"),
+                    device_id: Some(7),
+                    users: vec![
+                        UserQuotaUsage {
+                            uid: 1000,
+                            user: "dev".into(),
+                            used_bytes: 970,
+                            block_soft_limit_bytes: 2000,
+                            block_hard_limit_bytes: 1000,
+                            used_inodes: 50,
+                            inode_hard_limit: 100,
+                            ..Default::default()
+                        },
+                        UserQuotaUsage {
+                            uid: 1001,
+                            user: "unlimited".into(),
+                            used_bytes: u64::MAX,
+                            used_inodes: u64::MAX,
+                            ..Default::default()
+                        },
+                        UserQuotaUsage {
+                            uid: 1002,
+                            user: "inode-only".into(),
+                            used_bytes: 5000,
+                            used_inodes: 100,
+                            inode_soft_limit: 100,
+                            inode_hard_limit: 200,
+                            ..Default::default()
+                        },
+                    ],
+                    issues: Vec::new(),
+                }],
+                issues: Vec::new(),
+            },
+            observation_issue: None,
+        };
+        state
+    }
+
+    #[test]
+    fn quota_metrics_export_fresh_finite_resources_without_rewriting_physical_pressure() {
+        let now = "2026-09-02T00:01:31Z".parse().unwrap();
+        let state = quota_fixture(now);
+        let text = render_at(&state, "fixture", now);
+        validate_exposition(&text).unwrap();
+        for expected in [
+            "sbh_tmpfs_quota_observation_status{status=\"known\"} 1\n",
+            "sbh_tmpfs_quota_observation_available 1\n",
+            "sbh_tmpfs_quota_observation_complete 1\n",
+            "sbh_tmpfs_quota_mount_observation_complete{mount=\"/data\",device_id=\"7\"} 1\n",
+            "sbh_tmpfs_quota_used_bytes{mount=\"/data\",device_id=\"7\",uid=\"1000\",user=\"dev\"} 970\n",
+            "sbh_tmpfs_quota_limit_bytes{mount=\"/data\",device_id=\"7\",uid=\"1000\",user=\"dev\"} 1000\n",
+            "sbh_tmpfs_quota_used_inodes{mount=\"/data\",device_id=\"7\",uid=\"1000\",user=\"dev\"} 50\n",
+            "sbh_tmpfs_quota_limit_inodes{mount=\"/data\",device_id=\"7\",uid=\"1002\",user=\"inode-only\"} 100\n",
+            "sbh_tmpfs_quota_pressure_level{mount=\"/data\",device_id=\"7\",uid=\"1000\",user=\"dev\",resource=\"bytes\",level=\"red\"} 1\n",
+            "sbh_tmpfs_quota_pressure_level{mount=\"/data\",device_id=\"7\",uid=\"1000\",user=\"dev\",resource=\"inodes\",level=\"green\"} 1\n",
+            "sbh_tmpfs_quota_pressure_level{mount=\"/data\",device_id=\"7\",uid=\"1002\",user=\"inode-only\",resource=\"inodes\",level=\"critical\"} 1\n",
+            "sbh_mount_free_ratio{mount=\"/data\"} 0.8\n",
+            "sbh_mount_pressure_level{mount=\"/data\",level=\"green\"} 1\n",
+        ] {
+            assert!(text.contains(expected), "missing {expected:?}");
+        }
+        assert!(!text.contains("user=\"unlimited\""));
+        assert!(
+            !text.contains(
+                "sbh_tmpfs_quota_used_bytes{mount=\"/data\",device_id=\"7\",uid=\"1002\""
+            )
+        );
+        assert!(text.contains(&format!(
+            "sbh_tmpfs_quota_observed_timestamp_seconds {}\n",
+            now.timestamp()
+        )));
+        assert_eq!(text, render_at(&state, "fixture", now));
+        let mut baseline = quota_fixture(now);
+        baseline.tmpfs_quotas = Default::default();
+        let nonquota = |text: &str| {
+            text.lines()
+                .filter(|line| !line.contains("sbh_tmpfs_quota_"))
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            nonquota(&text),
+            nonquota(&render_at(&baseline, "fixture", now))
+        );
+    }
+
+    #[test]
+    fn quota_metrics_withhold_expired_future_missing_failed_and_stopped_counters() {
+        use crate::platform::quota::TmpfsQuotaStatus;
+
+        let now = "2026-09-02T00:01:31Z"
+            .parse::<chrono::DateTime<chrono::Utc>>()
+            .unwrap();
+        for (status, sampled_at, stopped, expected) in [
+            (
+                TmpfsQuotaStatus::Known,
+                Some(now - chrono::Duration::seconds(30)),
+                false,
+                "stale",
+            ),
+            (
+                TmpfsQuotaStatus::Known,
+                Some(now + chrono::Duration::milliseconds(1)),
+                false,
+                "stale",
+            ),
+            (TmpfsQuotaStatus::Known, None, false, "stale"),
+            (
+                TmpfsQuotaStatus::Partial,
+                Some(now - chrono::Duration::hours(1)),
+                false,
+                "stale",
+            ),
+            (TmpfsQuotaStatus::Pending, Some(now), false, "pending"),
+            (
+                TmpfsQuotaStatus::Unavailable,
+                Some(now),
+                false,
+                "unavailable",
+            ),
+            (TmpfsQuotaStatus::Stale, Some(now), false, "stale"),
+            (TmpfsQuotaStatus::Known, Some(now), true, "unavailable"),
+        ] {
+            let mut state = quota_fixture(now);
+            state.tmpfs_quotas.status = status;
+            state.tmpfs_quotas.sampled_at = sampled_at;
+            state.stopped_at = stopped.then(|| now.to_rfc3339());
+            let text = render_at(&state, "fixture", now);
+            validate_exposition(&text).unwrap();
+            assert!(text.contains(&format!(
+                "sbh_tmpfs_quota_observation_status{{status=\"{expected}\"}} 1\n"
+            )));
+            assert!(text.contains("sbh_tmpfs_quota_observation_available 0\n"));
+            assert!(text.contains("sbh_tmpfs_quota_observation_complete 0\n"));
+            for family in [
+                "used_bytes",
+                "limit_bytes",
+                "used_inodes",
+                "limit_inodes",
+                "pressure_level",
+                "mount_observation_complete",
+            ] {
+                assert!(
+                    !text.contains(&format!("sbh_tmpfs_quota_{family}")),
+                    "{expected}: {family}"
+                );
+            }
+            assert_eq!(
+                text.contains("sbh_tmpfs_quota_observed_timestamp_seconds"),
+                sampled_at.is_some_and(|at| at <= now),
+            );
+        }
+        let state = quota_fixture(now);
+        let fresh = render_at(
+            &state,
+            "fixture",
+            now + chrono::Duration::milliseconds(29_999),
+        );
+        assert!(fresh.contains("sbh_tmpfs_quota_observation_available 1\n"));
+    }
+
+    #[test]
+    fn quota_metrics_keep_partial_alarms_and_distinguish_unlimited_from_observed_zero() {
+        let now = "2026-09-02T00:01:31Z".parse().unwrap();
+        let mut state = quota_fixture(now);
+        state
+            .tmpfs_quotas
+            .report
+            .issues
+            .push("another mount is unreadable".into());
+        let global_gap = render_at(&state, "fixture", now);
+        assert!(global_gap.contains(
+            "sbh_tmpfs_quota_mount_observation_complete{mount=\"/data\",device_id=\"7\"} 0\n"
+        ));
+        state.tmpfs_quotas.report.mounts[0]
+            .issues
+            .push("another user is unreadable".into());
+        let partial = render_at(&state, "fixture", now);
+        validate_exposition(&partial).unwrap();
+        assert!(partial.contains("sbh_tmpfs_quota_observation_status{status=\"partial\"} 1\n"));
+        assert!(partial.contains("sbh_tmpfs_quota_observation_available 1\n"));
+        assert!(partial.contains("sbh_tmpfs_quota_observation_complete 0\n"));
+        assert!(partial.contains(
+            "sbh_tmpfs_quota_mount_observation_complete{mount=\"/data\",device_id=\"7\"} 0\n"
+        ));
+        assert!(partial.contains("sbh_tmpfs_quota_pressure_level{mount=\"/data\",device_id=\"7\",uid=\"1000\",user=\"dev\",resource=\"bytes\",level=\"red\"} 1\n"));
+
+        let mut state = quota_fixture(now);
+        for user in &mut state.tmpfs_quotas.report.mounts[0].users {
+            user.block_soft_limit_bytes = 0;
+            user.block_hard_limit_bytes = 0;
+            user.inode_soft_limit = 0;
+            user.inode_hard_limit = 0;
+        }
+        let unlimited = render_at(&state, "fixture", now);
+        assert!(unlimited.contains("sbh_tmpfs_quota_observation_complete 1\n"));
+        assert!(!unlimited.contains("sbh_tmpfs_quota_used_bytes"));
+        assert!(!unlimited.contains("sbh_tmpfs_quota_used_inodes"));
+        assert!(!unlimited.contains("sbh_tmpfs_quota_pressure_level"));
+        let user = &mut state.tmpfs_quotas.report.mounts[0].users[0];
+        user.block_hard_limit_bytes = 1000;
+        user.used_bytes = 0;
+        let zero = render_at(&state, "fixture", now);
+        assert!(zero.contains("sbh_tmpfs_quota_used_bytes{mount=\"/data\",device_id=\"7\",uid=\"1000\",user=\"dev\"} 0\n"));
+    }
+
+    #[test]
+    fn quota_metrics_escape_mount_and_user_labels() {
+        let now = "2026-09-02T00:01:31Z".parse().unwrap();
+        let mut state = quota_fixture(now);
+        state.tmpfs_quotas.report.mounts[0].mount_point = PathBuf::from("/tmp/quo\"ta\\\n");
+        state.tmpfs_quotas.report.mounts[0].users[0].user = "dev\"\\\n".into();
+        let text = render_at(&state, "fixture", now);
+        validate_exposition(&text).unwrap();
+        assert!(text.contains("mount=\"/tmp/quo\\\"ta\\\\\\n\""));
+        assert!(text.contains("user=\"dev\\\"\\\\\\n\""));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn quota_metrics_preserve_distinct_non_utf8_mount_identities() {
+        use std::os::unix::ffi::OsStringExt as _;
+
+        let now = "2026-09-02T00:01:31Z".parse().unwrap();
+        let mut state = quota_fixture(now);
+        let mut first = state.tmpfs_quotas.report.mounts[0].clone();
+        let mut second = first.clone();
+        first.mount_point =
+            PathBuf::from(std::ffi::OsString::from_vec(b"/tmp/quota-\xfe".to_vec()));
+        second.mount_point =
+            PathBuf::from(std::ffi::OsString::from_vec(b"/tmp/quota-\xff".to_vec()));
+        state.tmpfs_quotas.report.mounts = vec![first, second];
+        let text = render_at(&state, "fixture", now);
+        validate_exposition(&text).unwrap();
+        let samples: Vec<_> = text
+            .lines()
+            .filter(|line| line.starts_with("sbh_tmpfs_quota_used_bytes{"))
+            .collect();
+        assert_eq!(samples.len(), 2);
+        assert_ne!(samples[0], samples[1]);
+        assert!(samples[0].contains("mount_native_hex=\"2f746d702f71756f74612dfe\""));
+        assert!(samples[1].contains("mount_native_hex=\"2f746d702f71756f74612dff\""));
     }
 
     #[test]

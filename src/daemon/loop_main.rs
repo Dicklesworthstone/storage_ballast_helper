@@ -7609,7 +7609,12 @@ impl MonitoringDaemon {
                     // tick or spawning another worker over the occupied slot.
                     self.poll_scan_admissions();
                     self.poll_ballast_control();
-                    self.poll_quota_notifications();
+                    if self.poll_quota_notifications()
+                        && let Err(error) = self.self_monitor.publish_tmpfs_quotas()
+                    {
+                        eprintln!("[SBH-SELFMON] failed to publish quota state: {error}");
+                        self.note_failed_state_write(error.raw_os_error());
+                    }
                     // Consume uncovered-volume probes before their evidence
                     // expires, without running a faster pressure-control tick.
                     self.poll_uncovered_during_sleep();
@@ -10169,10 +10174,13 @@ impl MonitoringDaemon {
         self.report_pressure_observations(&observations, now);
     }
 
-    fn poll_quota_notifications(&mut self) {
+    /// Retain lifecycle changes for the next complete state snapshot. During
+    /// sleep the caller also publishes them without renewing physical evidence.
+    fn poll_quota_notifications(&mut self) -> bool {
         let platform = Arc::clone(&self.platform);
-        self.quota_notifications.poll(
+        let state = self.quota_notifications.poll(
             Instant::now(),
+            chrono::Utc::now(),
             move || {
                 platform
                     .tmpfs_user_quotas()
@@ -10181,6 +10189,12 @@ impl MonitoringDaemon {
             |event| self.logger_handle.send(event),
             |event, device| self.notification_manager.notify_on_device(event, device),
         );
+        if let Some(state) = state {
+            self.self_monitor.update_tmpfs_quotas(state);
+            true
+        } else {
+            false
+        }
     }
 
     fn report_pressure_observations(&mut self, observations: &[PressureObservation], now: Instant) {

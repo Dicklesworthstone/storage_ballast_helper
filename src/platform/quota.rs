@@ -7,6 +7,98 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+/// Maximum age of quota evidence, measured from the start of native collection.
+pub const TMPFS_QUOTA_FRESHNESS_SECS: u64 = 30;
+
+/// Availability of the independent quota observation, not a controller mode.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TmpfsQuotaStatus {
+    /// Collection completed without a recorded visibility gap.
+    Known,
+    /// Collection completed but some mounts or users could not be observed.
+    Partial,
+    /// A bounded worker has not completed its current observation.
+    Pending,
+    /// No usable observation is available, including a blocked or failed read.
+    #[default]
+    Unavailable,
+    /// The original observation is too old to establish current quota pressure.
+    Stale,
+}
+
+impl TmpfsQuotaStatus {
+    /// Stable text used by status and metrics renderers.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Known => "known",
+            Self::Partial => "partial",
+            Self::Pending => "pending",
+            Self::Unavailable => "unavailable",
+            Self::Stale => "stale",
+        }
+    }
+}
+
+/// Reporting-only quota evidence carried independently of filesystem pressure.
+///
+/// Publishing state or completing a slow worker never renews sampled_at.
+/// Readers must use fresh_report_at instead of treating report as current.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TmpfsQuotaState {
+    /// Producer lifecycle status; readers additionally apply the freshness cap.
+    pub status: TmpfsQuotaStatus,
+    /// UTC time when the native probe began, not when state.json was written.
+    pub sampled_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// Completed counters and their coverage issues. Stale rows are historical.
+    pub report: TmpfsQuotaReport,
+    /// Worker-level failure, distinct from per-mount or per-user coverage gaps.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observation_issue: Option<String>,
+}
+
+impl TmpfsQuotaState {
+    /// Evaluate availability at a caller-supplied clock without renewing data.
+    #[must_use]
+    pub fn effective_status_at(&self, now: chrono::DateTime<chrono::Utc>) -> TmpfsQuotaStatus {
+        let fresh = self
+            .sampled_at
+            .and_then(|sampled| now.signed_duration_since(sampled).to_std().ok())
+            .is_some_and(|age| age < std::time::Duration::from_secs(TMPFS_QUOTA_FRESHNESS_SECS));
+        match self.status {
+            TmpfsQuotaStatus::Known | TmpfsQuotaStatus::Partial if !fresh => {
+                TmpfsQuotaStatus::Stale
+            }
+            TmpfsQuotaStatus::Known
+                if self.observation_issue.is_some()
+                    || !self.report.issues.is_empty()
+                    || self
+                        .report
+                        .mounts
+                        .iter()
+                        .any(|mount| !mount.issues.is_empty()) =>
+            {
+                TmpfsQuotaStatus::Partial
+            }
+            TmpfsQuotaStatus::Pending if !fresh => TmpfsQuotaStatus::Unavailable,
+            status => status,
+        }
+    }
+
+    /// Borrow only current measured evidence. Partial coverage can still contain
+    /// real alarms; missing users never imply recovery or unlimited capacity.
+    #[must_use]
+    pub fn fresh_report_at(&self, now: chrono::DateTime<chrono::Utc>) -> Option<&TmpfsQuotaReport> {
+        matches!(
+            self.effective_status_at(now),
+            TmpfsQuotaStatus::Known | TmpfsQuotaStatus::Partial
+        )
+        .then_some(&self.report)
+    }
+}
+
 /// Native user quota counters. Block limits have already been converted to bytes.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserQuotaUsage {
@@ -84,6 +176,8 @@ impl UserQuotaUsage {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TmpfsQuotaMount {
     /// Mount spelling used for the native observation.
+    /// JSON uses display-safe text; the in-memory collector retains native bytes.
+    #[serde(serialize_with = "serialize_mount_point")]
     pub mount_point: PathBuf,
     /// Device identity captured from the opened mount, when available.
     pub device_id: Option<u64>,
@@ -118,6 +212,13 @@ pub struct TmpfsQuotaReport {
     pub mounts: Vec<TmpfsQuotaMount>,
     /// Inventory/visibility gaps that are not specific to a single mount.
     pub issues: Vec<String>,
+}
+
+fn serialize_mount_point<S: serde::Serializer>(
+    path: &std::path::Path,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(&path.to_string_lossy())
 }
 
 /// Classify the boundary with exact arithmetic, including very large counters.
@@ -160,6 +261,109 @@ fn level_rank(level: &str) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quota_state_freshness_uses_probe_start_and_preserves_partial_coverage() {
+        let sampled = chrono::DateTime::parse_from_rfc3339("2026-12-02T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let mut state = TmpfsQuotaState {
+            status: TmpfsQuotaStatus::Known,
+            sampled_at: Some(sampled),
+            ..TmpfsQuotaState::default()
+        };
+        assert!(state.fresh_report_at(sampled).is_some());
+        assert!(
+            state
+                .fresh_report_at(sampled + chrono::Duration::milliseconds(29_999))
+                .is_some()
+        );
+        for now in [
+            sampled + chrono::Duration::seconds(30),
+            sampled + chrono::Duration::hours(1),
+            sampled - chrono::Duration::milliseconds(1),
+        ] {
+            assert!(state.fresh_report_at(now).is_none());
+            assert_eq!(state.effective_status_at(now), TmpfsQuotaStatus::Stale);
+        }
+        state
+            .report
+            .issues
+            .push("another user's quota is unreadable".into());
+        assert_eq!(
+            state.effective_status_at(sampled),
+            TmpfsQuotaStatus::Partial
+        );
+        assert_eq!(state.fresh_report_at(sampled).unwrap().issues.len(), 1);
+        state.sampled_at = None;
+        assert!(state.fresh_report_at(sampled).is_none());
+        assert_eq!(state.effective_status_at(sampled), TmpfsQuotaStatus::Stale);
+    }
+
+    #[test]
+    fn pending_failed_and_expired_quota_states_never_supply_live_counters() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-02T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        for status in [
+            TmpfsQuotaStatus::Pending,
+            TmpfsQuotaStatus::Unavailable,
+            TmpfsQuotaStatus::Stale,
+        ] {
+            let state = TmpfsQuotaState {
+                status,
+                sampled_at: Some(now),
+                ..TmpfsQuotaState::default()
+            };
+            assert!(state.fresh_report_at(now).is_none());
+            assert_eq!(state.effective_status_at(now), status);
+            if status == TmpfsQuotaStatus::Pending {
+                assert_eq!(
+                    state.effective_status_at(now + chrono::Duration::seconds(30)),
+                    TmpfsQuotaStatus::Unavailable
+                );
+            }
+        }
+        let old: TmpfsQuotaState = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.status, TmpfsQuotaStatus::Unavailable);
+        assert!(old.fresh_report_at(now).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn quota_state_serializes_non_utf8_mounts_without_losing_counters() {
+        use std::os::unix::ffi::OsStringExt as _;
+        let mount = PathBuf::from(std::ffi::OsString::from_vec(b"/tmp/quota-\xff".to_vec()));
+        let state = TmpfsQuotaState {
+            status: TmpfsQuotaStatus::Partial,
+            report: TmpfsQuotaReport {
+                mounts: vec![TmpfsQuotaMount {
+                    mount_point: mount.clone(),
+                    device_id: Some(7),
+                    users: vec![UserQuotaUsage {
+                        uid: 1000,
+                        user: "dev".into(),
+                        used_bytes: 1000,
+                        block_hard_limit_bytes: 1000,
+                        ..UserQuotaUsage::default()
+                    }],
+                    issues: vec!["another user is unavailable".into()],
+                }],
+                issues: Vec::new(),
+            },
+            ..TmpfsQuotaState::default()
+        };
+        let json = serde_json::to_value(&state).unwrap();
+        assert_eq!(
+            json["report"]["mounts"][0]["mount_point"],
+            "/tmp/quota-\u{fffd}"
+        );
+        assert_eq!(json["report"]["mounts"][0]["users"][0]["used_bytes"], 1000);
+        assert_eq!(state.report.mounts[0].mount_point, mount);
+        let read: TmpfsQuotaState = serde_json::from_value(json).unwrap();
+        assert_eq!(read.report.mounts[0].users[0].level(), "critical");
+        assert_eq!(read.report.mounts[0].issues.len(), 1);
+    }
 
     #[test]
     fn quota_boundaries_do_not_round_up_or_overflow() {
