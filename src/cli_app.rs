@@ -1661,6 +1661,7 @@ fn select_emergency_explanations(
     use storage_ballast_helper::cli::emergency_receipt::visit_default_audit_receipts;
 
     let mut recent = BTreeMap::new();
+    let mut receipt_keys = ReceiptHistoryKeys::default();
     let mut sequence = 0_u64;
     let result = visit_default_audit_receipts(|_, timestamp, receipt| {
         let matches = match selector {
@@ -1672,10 +1673,19 @@ fn select_emergency_explanations(
         if !matches || limit == 0 {
             return;
         }
+        let fingerprint = ReceiptHistoryKeys::fingerprint(&receipt, &receipt.to_string());
+        if fingerprint.is_some_and(|key| receipt_keys.contains(&key)) {
+            return;
+        }
         sequence = sequence.saturating_add(1);
         recent.insert((timestamp, sequence), receipt);
-        if recent.len() > limit {
-            recent.pop_first();
+        if let Some(key) = fingerprint {
+            receipt_keys.insert(sequence, key);
+        }
+        if recent.len() > limit
+            && let Some(((_, retired), _)) = recent.pop_first()
+        {
+            receipt_keys.remove(retired);
         }
     });
     if let Err(error) = result {
@@ -13764,7 +13774,7 @@ fn emit_emergency_snapshot(cli: &Cli, args: &LogArgs, path: &Path) -> Result<(),
                     .is_some_and(|event| event.to_ascii_lowercase().contains(kind))
             }
         }) {
-            recent.insert(time, || record.to_string());
+            recent.insert_receipt(time, &record);
         }
     };
     let result = if path.is_dir() {
@@ -13793,7 +13803,7 @@ fn emit_deletion_snapshot(cli: &Cli, limit: usize) -> Result<bool, CliError> {
     let mut found = false;
     let discovery = visit_default_receipts(|_, completed_at, receipt| {
         found = true;
-        recent.insert(Some(completed_at), || receipt.to_string());
+        recent.insert_receipt(Some(completed_at), &receipt);
     });
     if let Err(error) = discovery {
         eprintln!("Warning: emergency receipt history may be incomplete: {error}");
@@ -13842,10 +13852,49 @@ fn emit_deletion_snapshot(cli: &Cli, limit: usize) -> Result<bool, CliError> {
     Ok(true)
 }
 
+/// A failed fsync can leave a complete record in one store before the writer
+/// retries it in another. Keep one copy of an identified attempt's record in
+/// the requested history window. Full-record keys preserve distinct outcomes
+/// and conflicting evidence; legacy receipts without an attempt id stay intact.
+/// Retiring an entry retires its key too, bounding memory by the history size.
+#[derive(Default)]
+struct ReceiptHistoryKeys {
+    by_sequence: HashMap<u64, [u8; 32]>,
+    retained: HashSet<[u8; 32]>,
+}
+
+impl ReceiptHistoryKeys {
+    fn fingerprint(record: &Value, line: &str) -> Option<[u8; 32]> {
+        use sha2::Digest;
+
+        record["attempt_id"].as_str().filter(|id| !id.is_empty())?;
+        let digest = sha2::Sha256::digest(line.as_bytes());
+        let mut fingerprint = [0_u8; 32];
+        fingerprint.copy_from_slice(&digest);
+        Some(fingerprint)
+    }
+
+    fn contains(&self, fingerprint: &[u8; 32]) -> bool {
+        self.retained.contains(fingerprint)
+    }
+
+    fn insert(&mut self, sequence: u64, fingerprint: [u8; 32]) {
+        self.by_sequence.insert(sequence, fingerprint);
+        self.retained.insert(fingerprint);
+    }
+
+    fn remove(&mut self, sequence: u64) {
+        if let Some(fingerprint) = self.by_sequence.remove(&sequence) {
+            self.retained.remove(&fingerprint);
+        }
+    }
+}
+
 struct RecentDeletionEntries {
     limit: usize,
     sequence: u64,
     entries: std::collections::BTreeMap<(Option<chrono::DateTime<chrono::Utc>>, u64), String>,
+    receipt_keys: ReceiptHistoryKeys,
 }
 
 impl RecentDeletionEntries {
@@ -13864,36 +13913,54 @@ impl RecentDeletionEntries {
         Ok(())
     }
 
-    const fn new(limit: usize) -> Self {
+    fn new(limit: usize) -> Self {
         Self {
             limit,
             sequence: 0,
             entries: std::collections::BTreeMap::new(),
+            receipt_keys: ReceiptHistoryKeys::default(),
         }
     }
 
     // Receipt files can be visited out of time order. Keep only the requested
     // tail across all sources. Sequence preserves activity order within a tick.
-    fn insert(
+    fn insert_entry(
         &mut self,
         timestamp: Option<chrono::DateTime<chrono::Utc>>,
+        receipt_key: Option<[u8; 32]>,
         line: impl FnOnce() -> String,
     ) {
+        if self.limit == 0 || receipt_key.is_some_and(|key| self.receipt_keys.contains(&key)) {
+            return;
+        }
         self.sequence += 1;
         let key = (timestamp, self.sequence);
-        if self.limit == 0
-            || (self.entries.len() == self.limit
-                && self
-                    .entries
-                    .first_key_value()
-                    .is_some_and(|(oldest, _)| *oldest > key))
+        if self.entries.len() == self.limit
+            && self
+                .entries
+                .first_key_value()
+                .is_some_and(|(oldest, _)| *oldest > key)
         {
             return;
         }
-        if self.entries.len() == self.limit {
-            self.entries.pop_first();
+        if self.entries.len() == self.limit
+            && let Some(((_, retired), _)) = self.entries.pop_first()
+        {
+            self.receipt_keys.remove(retired);
+        }
+        if let Some(fingerprint) = receipt_key {
+            self.receipt_keys.insert(self.sequence, fingerprint);
         }
         self.entries.insert(key, line());
+    }
+
+    fn insert_receipt(&mut self, timestamp: Option<chrono::DateTime<chrono::Utc>>, record: &Value) {
+        if self.limit == 0 {
+            return;
+        }
+        let line = record.to_string();
+        let fingerprint = ReceiptHistoryKeys::fingerprint(record, &line);
+        self.insert_entry(timestamp, fingerprint, || line);
     }
 
     fn insert_activity(&mut self, line: &str) {
@@ -13905,7 +13972,7 @@ impl RecentDeletionEntries {
                 .parse()
                 .ok()
         });
-        self.insert(timestamp, || line.to_owned());
+        self.insert_entry(timestamp, None, || line.to_owned());
     }
 }
 
@@ -21737,6 +21804,98 @@ mod tests {
         OpenFilesResult, ProcessInfo, ProcessIo, ProcessIoSnapshot, SnapshotThinningEstimate,
     };
     use tempfile::TempDir;
+
+    #[test]
+    fn receipt_history_preserves_distinct_attempts_outcomes_and_legacy_records() {
+        let at = "2099-01-01T00:00:00Z".parse().unwrap();
+        let completion = json!({
+            "event": "emergency_deletion", "decision_id": "same-artifact",
+            "attempt_id": "first-attempt", "timestamp": "2099-01-01T00:00:00Z",
+            "path": "/tmp/artifact", "completed": true, "outcome": "completed",
+        });
+        let mut attempt = completion.clone();
+        attempt["event"] = json!("emergency_deletion_attempt");
+        attempt["completed"] = json!(false);
+        attempt["outcome"] = json!("attempted");
+        let mut next = completion.clone();
+        next["attempt_id"] = json!("second-attempt");
+        let mut conflicting = completion.clone();
+        conflicting["estimated_bytes"] = json!(123);
+        let legacy = json!({
+            "event": "emergency_deletion", "decision_id": "same-artifact",
+            "timestamp": "2099-01-01T00:00:00Z", "path": "/tmp/artifact",
+        });
+        let mut recent = RecentDeletionEntries::new(10);
+        for record in [
+            &attempt,
+            &completion,
+            &completion,
+            &next,
+            &conflicting,
+            &legacy,
+            &legacy,
+        ] {
+            recent.insert_receipt(Some(at), record);
+        }
+        let entries: Vec<Value> = recent
+            .entries
+            .values()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(
+            entries,
+            [attempt, completion, next, conflicting, legacy.clone(), legacy],
+        );
+        assert_eq!(recent.receipt_keys.retained.len(), 4);
+    }
+
+    #[test]
+    fn receipt_history_deduplication_retires_keys_with_the_requested_window() {
+        let at = "2099-01-01T00:00:00Z"
+            .parse::<chrono::DateTime<chrono::Utc>>()
+            .unwrap();
+        let mut recent = RecentDeletionEntries::new(3);
+        for index in 0..100_u32 {
+            let record = json!({
+                "event": "emergency_deletion", "attempt_id": format!("attempt-{index}"),
+                "decision_id": format!("artifact-{index}"),
+            });
+            let time = at + chrono::Duration::seconds(i64::from(index));
+            recent.insert_receipt(Some(time), &record);
+            recent.insert_receipt(Some(time), &record);
+            assert_eq!(
+                recent.entries.len(),
+                (usize::try_from(index).unwrap() + 1).min(3)
+            );
+            assert_eq!(recent.receipt_keys.retained.len(), recent.entries.len());
+            assert_eq!(recent.receipt_keys.by_sequence.len(), recent.entries.len());
+        }
+        let before: Vec<_> = recent.entries.values().cloned().collect();
+        recent.insert_receipt(
+            Some(at),
+            &json!({
+                "event": "emergency_deletion", "attempt_id": "attempt-0",
+                "decision_id": "artifact-0",
+            }),
+        );
+        assert_eq!(recent.entries.values().cloned().collect::<Vec<_>>(), before);
+        assert_eq!(recent.receipt_keys.retained.len(), 3);
+
+        // Repeated daemon records have no receipt retry identity and must
+        // retain their original activity order and multiplicity.
+        let activity = r#"{"event":"artifact_delete","ts":"2099-01-01T00:10:00Z"}"#;
+        for _ in 0..3 {
+            recent.insert_activity(activity);
+        }
+        assert!(recent.entries.values().all(|line| line == activity));
+        assert!(recent.receipt_keys.retained.is_empty());
+        assert!(recent.receipt_keys.by_sequence.is_empty());
+
+        let mut empty = RecentDeletionEntries::new(0);
+        empty.insert_receipt(Some(at), &json!({"attempt_id": "ignored"}));
+        assert!(empty.entries.is_empty());
+        assert!(empty.receipt_keys.retained.is_empty());
+    }
 
     #[test]
     fn status_quota_refresh_keeps_one_worker_and_withholds_stale_pressure() {

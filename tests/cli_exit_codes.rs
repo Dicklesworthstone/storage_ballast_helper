@@ -1922,3 +1922,102 @@ fn deletion_log_merges_default_receipts_and_operates_without_daemon_history() {
     fs::write(&config, "[invalid-toml").unwrap();
     assert_eq!(query("1"), [receipt]);
 }
+
+#[test]
+fn emergency_history_counts_retried_records_once_before_applying_limits() {
+    use std::io::Write;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+
+    let dir = tempfile::tempdir().unwrap();
+    let target = fs::canonicalize(dir.path()).unwrap().join("removed-target");
+    let config = dir.path().join("broken.toml");
+    fs::write(&config, "[invalid-toml").unwrap();
+    let primary = dir.path().join("sbh/emergency");
+    let fallback = dir.path().join(".local/state/sbh/emergency");
+    let older = serde_json::json!({
+        "event": "emergency_deletion", "decision_id": "older-artifact",
+        "attempt_id": "older-attempt", "timestamp": "2099-01-01T00:00:01Z",
+        "path": target, "completed": true, "outcome": "completed",
+    });
+    let attempt = serde_json::json!({
+        "event": "emergency_deletion_attempt", "decision_id": "ab1234567890",
+        "attempt_id": "retried-attempt", "timestamp": "2099-01-01T00:00:03Z",
+        "path": target, "completed": false, "outcome": "attempted",
+    });
+    let mut completed = attempt.clone();
+    completed["event"] = serde_json::json!("emergency_deletion");
+    completed["completed"] = serde_json::json!(true);
+    completed["outcome"] = serde_json::json!("completed");
+    for store in [&primary, &fallback] {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(store)
+            .unwrap();
+        let mut file = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(store.join("retry.jsonl"))
+            .unwrap();
+        if store == &primary {
+            writeln!(file, "{older}").unwrap();
+        }
+        for record in [&attempt, &completed, &completed] {
+            writeln!(file, "{record}").unwrap();
+        }
+    }
+    let invoke = |arguments: &[&str]| {
+        let output = Command::new(common::sbh_bin_path())
+            .arg("--config")
+            .arg(&config)
+            .arg("--json")
+            .args(arguments)
+            .env("XDG_STATE_HOME", dir.path())
+            .env("HOME", dir.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        output
+    };
+    let log = invoke(&["log", "--type", "deletion", "--tail", "2"]);
+    let records: Vec<serde_json::Value> = stdout(&log)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(records, [older.clone(), completed.clone()]);
+
+    for arguments in [
+        vec!["explain", "--last", "3"],
+        vec!["explain", "--path", target.to_str().unwrap(), "--limit", "3"],
+        vec!["explain", "--since", "1d", "--limit", "3"],
+    ] {
+        let output = invoke(&arguments);
+        let history: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+        assert_eq!(history["count"], 3);
+        let records: Vec<_> = history["decisions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["receipt"].clone())
+            .collect();
+        assert_eq!(records, [completed.clone(), attempt.clone(), older.clone()]);
+    }
+
+    // A selected private directory and a copied/imported file use the same
+    // bounded selection while the imported file retains append order.
+    for path in [primary.clone(), primary.join("retry.jsonl")] {
+        let output = invoke(&[
+            "log",
+            "--emergency-receipt",
+            path.to_str().unwrap(),
+            "--tail",
+            "3",
+        ]);
+        let records: Vec<serde_json::Value> = stdout(&output)
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(records, [older.clone(), attempt.clone(), completed.clone()]);
+    }
+}
