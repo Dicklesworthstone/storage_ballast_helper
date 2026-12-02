@@ -1841,14 +1841,22 @@ finite `memory.high` or `memory.max` boundary in the caller's visible cgroup-v2
 ancestry. Each boundary uses its own scope's current charge. A large tmpfs size
 limit or healthy host cannot hide a smaller process allowance.
 
-On a quota-enabled tmpfs mount, a positive `--need` also checks the effective
-user's remaining byte budget on that mount. The check uses the smaller finite
-soft or hard limit. A soft limit is an early warning and the kernel may still
-allow writes during its grace period. A request above the remaining budget
-exits `1` with `tmpfs_user_quota_headroom` when that budget is the limiting
-factor. An unreadable quota or a quota probe that takes more than 500 ms
-leaves the admission incomplete (exit `4`). JSON records the user's counters
-under `ram_write_admission.user_quota`.
+On a quota-enabled tmpfs mount, every ordinary `sbh check /tmp` also checks
+the effective user's byte and inode quotas. At 97% or more of either finite
+limit, a check without a positive `--need` exits `1`, even when the filesystem
+has plenty of free blocks and inodes. JSON names the affected resource as
+`tmpfs_user_block_quota_pressure` or `tmpfs_user_inode_quota_pressure` and
+includes the user's counters under `tmpfs_user_quota`.
+
+A positive `--need` compares the requested bytes with the remaining user byte
+budget exactly: a small write can pass near the byte limit if it still fits.
+An insufficient byte budget exits `1` with `tmpfs_user_quota_headroom` when
+that budget is the limiting factor. Inode quota pressure independently blocks
+the request. Both checks reuse one observation, use the smaller finite soft
+or hard limit, and treat a soft limit as an early warning even while the kernel
+may allow writes during its grace period. An unreadable quota or a probe that
+takes more than 500 ms leaves the check incomplete (exit `4`). Explicit byte
+requests also retain the counters under `ram_write_admission.user_quota`.
 
 The byte comparison adds no percentage reserve and does not count swap as RAM.
 It distinguishes throttling boundaries from hard limits. A known shortfall

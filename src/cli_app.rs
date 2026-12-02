@@ -13003,13 +13003,9 @@ fn render_status(
                     .iter()
                     .find(|(path, _)| path == &mount.path)
                     .map(|(_, inodes)| inodes);
-                let Some((_, level)) = status_mount_pressure(
-                    &capacity,
-                    mount.is_ram_backed,
-                    inodes,
-                    quota,
-                    &config,
-                ) else {
+                let Some((_, level)) =
+                    status_mount_pressure(&capacity, mount.is_ram_backed, inodes, quota, &config)
+                else {
                     continue;
                 };
 
@@ -13443,13 +13439,9 @@ fn render_status(
                     .iter()
                     .find(|(path, _)| path == &mount.path)
                     .map(|(_, inodes)| inodes);
-                let Some((byte_level, level)) = status_mount_pressure(
-                    &capacity,
-                    mount.is_ram_backed,
-                    inodes,
-                    quota,
-                    &config,
-                ) else {
+                let Some((byte_level, level)) =
+                    status_mount_pressure(&capacity, mount.is_ram_backed, inodes, quota, &config)
+                else {
                     continue;
                 };
                 let free_pct = capacity_free_pct(&capacity);
@@ -14183,8 +14175,7 @@ fn status_mount_pressure<'a>(
     if capacity.total_bytes == 0 || capacity.is_readonly {
         return None;
     }
-    let byte_level =
-        pressure_level_str(capacity_free_pct(capacity), capacity.total_bytes, config);
+    let byte_level = pressure_level_str(capacity_free_pct(capacity), capacity.total_bytes, config);
     let inode_level = inodes
         .and_then(|inodes| inodes.pressure.as_ref())
         .map_or("unknown", |evidence| evidence.level.as_str());
@@ -18748,32 +18739,49 @@ fn run_check(cli: &Cli, args: &CheckArgs) -> Result<(), CliError> {
         &capacity.fs_type,
         &capacity.mount_point,
     );
-    let ram_write_admission = crate::cli_ram_scratch::write_admission(
+    let caller_quota = crate::cli_ram_scratch::caller_quota_preflight(
         &platform,
         &capacity.fs_type,
         &check_path,
         &capacity.mount_point,
         args.need,
     );
+    let ram_write_admission = crate::cli_ram_scratch::write_admission(
+        &platform,
+        &capacity.fs_type,
+        args.need,
+        caller_quota.as_ref(),
+    );
     if let Some((exit_code, reason)) = crate::cli_ram_scratch::preflight_failure(
         ram_scratch.as_ref(),
         ram_write_admission.as_ref(),
+        caller_quota.as_ref(),
     ) {
         let incomplete = exit_code == 4;
         match output_mode(cli) {
             OutputMode::Human => {
                 println!(
-                    "sbh: {} is RAM-backed; {}. Inspect: sbh check --ram-scratch",
+                    "sbh: {} is RAM-backed; {}. Inspect: {}",
                     capacity.mount_point.display(),
                     match reason {
-                        "ram_write_admission_incomplete" =>
-                            "write-headroom evidence is incomplete",
+                        "ram_write_admission_incomplete" => "write-headroom evidence is incomplete",
                         "tmpfs_user_quota_headroom" =>
                             "the requested write exceeds the caller's remaining tmpfs user quota",
+                        "tmpfs_user_block_quota_pressure" =>
+                            "the caller's tmpfs byte quota is near or at its limit",
+                        "tmpfs_user_inode_quota_pressure" =>
+                            "the caller's tmpfs inode quota is near or at its limit",
+                        "tmpfs_user_quota_unavailable" =>
+                            "the caller's tmpfs quota could not be verified",
                         "ram_write_headroom" =>
                             "the requested write exceeds observed memory headroom",
                         "ram_scratch_incomplete" => "host RAM-scratch evidence is incomplete",
                         _ => "host RAM-scratch pressure prevents a successful preflight",
+                    },
+                    if reason.starts_with("tmpfs_user_") {
+                        "sbh status"
+                    } else {
+                        "sbh check --ram-scratch"
                     },
                 );
                 if let Some(assessment) = ram_scratch
@@ -18791,6 +18799,9 @@ fn run_check(cli: &Cli, args: &CheckArgs) -> Result<(), CliError> {
                 }
                 for issue in ram_scratch.iter().flat_map(|report| &report.issues).take(5) {
                     println!("  {issue}");
+                }
+                if let Some(quota) = &caller_quota {
+                    println!("  {}", quota.summary());
                 }
                 if let Some(admission) = &ram_write_admission {
                     println!("  {}", admission.summary());
@@ -18813,6 +18824,7 @@ fn run_check(cli: &Cli, args: &CheckArgs) -> Result<(), CliError> {
                     "platform": capacity_platform_json(&capacity),
                     "ram_scratch": ram_scratch,
                     "ram_write_admission": ram_write_admission,
+                    "tmpfs_user_quota": caller_quota,
                     "inodes": inodes,
                     "exit_code": exit_code,
                 }))?;
@@ -18946,6 +18958,7 @@ fn run_check(cli: &Cli, args: &CheckArgs) -> Result<(), CliError> {
                                 "platform": capacity_platform_json(&capacity),
                                 "ram_scratch": ram_scratch,
                                 "ram_write_admission": ram_write_admission,
+                                "tmpfs_user_quota": caller_quota,
                                 "exit_code": 1,
                             });
                             write_json_line(&payload)?;
@@ -18999,6 +19012,7 @@ fn run_check(cli: &Cli, args: &CheckArgs) -> Result<(), CliError> {
             // Fresh host evidence only for Linux RAM-backed check targets.
             "ram_scratch": ram_scratch,
             "ram_write_admission": ram_write_admission,
+            "tmpfs_user_quota": caller_quota,
             // The daemon's forecast when `--predict` asked for one: the rate
             // object, or a string saying why none was usable.
             "forecast": forecast_json,
@@ -21844,7 +21858,14 @@ mod tests {
             .collect();
         assert_eq!(
             entries,
-            [attempt, completion, next, conflicting, legacy.clone(), legacy],
+            [
+                attempt,
+                completion,
+                next,
+                conflicting,
+                legacy.clone(),
+                legacy
+            ],
         );
         assert_eq!(recent.receipt_keys.retained.len(), 4);
     }
@@ -22705,14 +22726,9 @@ mod tests {
         });
         for (is_ram_backed, fs_type) in [(false, "ext4"), (true, "tmpfs")] {
             capacity.fs_type = fs_type.to_owned();
-            let (filesystem_level, level) = status_mount_pressure(
-                &capacity,
-                is_ram_backed,
-                Some(&inodes),
-                None,
-                &config,
-            )
-            .expect("inode pressure must make the mount visible");
+            let (filesystem_level, level) =
+                status_mount_pressure(&capacity, is_ram_backed, Some(&inodes), None, &config)
+                    .expect("inode pressure must make the mount visible");
             assert_eq!(filesystem_level, "green");
             assert_eq!(level, "critical");
             let row = status_mount_json(&capacity, level, capacity_free_pct(&capacity));

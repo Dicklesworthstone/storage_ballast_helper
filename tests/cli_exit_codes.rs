@@ -258,6 +258,85 @@ fn ram_backed_need_checks_native_memory_after_filesystem_capacity_passes() {
     );
 }
 
+/// The ordinary command must inspect the current caller's quotas even without
+/// --need. Native RAM evidence may be incomplete on a restricted host, but it
+/// cannot erase a known caller quota failure or turn the command green.
+#[cfg(target_os = "linux")]
+#[test]
+fn check_tmpfs_caller_quotas_apply_without_need_and_include_inode_exhaustion() {
+    let dir = disk_tempdir();
+    let config = config_in(dir.path());
+    let uid = nix::unistd::geteuid().as_raw();
+    for (need, used_bytes, used_inodes, reason) in [
+        (None, 970, 0, "tmpfs_user_block_quota_pressure"),
+        (Some("0"), 0, 97, "tmpfs_user_inode_quota_pressure"),
+        (Some("1"), 0, 100, "tmpfs_user_inode_quota_pressure"),
+    ] {
+        let table = serde_json::json!({
+            "mounts": [{
+                "path": dir.path(),
+                "fs_type": "tmpfs",
+                "ram_backed": true,
+                "options": ["rw", "usrquota"],
+                "total": 1_000_000,
+                "free": 900_000,
+                "inodes": {"total": 100_000, "free": 90_000, "available": 90_000},
+                "user_quotas": [{
+                    "uid": uid,
+                    "user": "caller",
+                    "used_bytes": used_bytes,
+                    "block_hard_limit_bytes": 1000,
+                    "used_inodes": used_inodes,
+                    "inode_hard_limit": 100,
+                }],
+            }],
+        });
+        let mut command = Command::new(common::sbh_bin_path());
+        command
+            .arg("--config")
+            .arg(&config)
+            .args(["--json", "check", "--target-free", "0"])
+            .arg(dir.path())
+            .env("SBH_TEST_MODE", "1")
+            .env("SBH_TEST_FS_STATS", table.to_string());
+        if let Some(need) = need {
+            command.args(["--need", need]);
+        }
+        let output = command.output().expect("run caller quota preflight");
+        assert!(matches!(output.status.code(), Some(1 | 4)), "{output:?}");
+        let payload: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let quota = &payload["tmpfs_user_quota"];
+        assert_eq!(quota["schema"], "sbh.tmpfs_user_quota_preflight.v1");
+        assert_eq!(quota["status"], "known");
+        assert_eq!(quota["uid"], uid);
+        assert_eq!(quota["read_only"], true);
+        assert_eq!(quota["reason"], reason);
+        assert_eq!(quota["exit_code"], 1);
+        assert_eq!(quota["quota"]["used_bytes"], used_bytes);
+        assert_eq!(quota["quota"]["used_inodes"], used_inodes);
+        assert_eq!(payload["free_bytes"], 900_000);
+        assert_eq!(payload["inodes"]["stats"]["available"], 90_000);
+        if output.status.code() == Some(1) {
+            if payload["ram_write_admission"]["exit_code"] == 1 {
+                assert_eq!(payload["reason"], "ram_write_headroom");
+                assert_eq!(payload["ram_write_admission"]["observed_headroom_bytes"], 0);
+            } else {
+                assert_eq!(payload["reason"], reason);
+            }
+        } else {
+            assert_eq!(payload["status"], "incomplete");
+            assert_eq!(payload["exit_code"], 4);
+            assert!(
+                matches!(
+                    payload["reason"].as_str(),
+                    Some("ram_scratch_incomplete" | "ram_write_admission_incomplete")
+                ),
+                "{payload}"
+            );
+        }
+    }
+}
+
 /// `check` on a volume above its threshold is exit 0 and prints nothing.
 #[test]
 fn check_above_threshold_is_exit_zero() {
@@ -587,8 +666,7 @@ fn verified_cleanup_recovers_live_roots_and_reports_missing_peers() {
 
             let recovered = run();
             assert_eq!(recovered.status.code(), Some(4), "{recovered:?}");
-            let report: serde_json::Value =
-                serde_json::from_slice(&recovered.stdout).unwrap();
+            let report: serde_json::Value = serde_json::from_slice(&recovered.stdout).unwrap();
             assert_eq!(report["items_deleted"], 1, "{report}");
             assert_eq!(report["exit_code"], 4, "{report}");
             let goals = report["recovery_goals"].as_array().unwrap();
@@ -610,8 +688,7 @@ fn verified_cleanup_recovers_live_roots_and_reports_missing_peers() {
             // rather than claiming another partial recovery or success.
             let repeated = run();
             assert_eq!(repeated.status.code(), Some(2), "{repeated:?}");
-            let report: serde_json::Value =
-                serde_json::from_slice(&repeated.stdout).unwrap();
+            let report: serde_json::Value = serde_json::from_slice(&repeated.stdout).unwrap();
             assert_eq!(report["items_deleted"], 0, "{report}");
             assert_eq!(report["exit_code"], 2, "{report}");
         }
@@ -630,11 +707,15 @@ fn clean_reports_inode_recovery_and_fails_closed_without_inode_accounting() {
             "inodes": inodes
         }]});
         Command::new(common::sbh_bin_path())
-            .arg("--config").arg(&config)
+            .arg("--config")
+            .arg(&config)
             .args(["--json", "clean", "--target-free-inodes", "10", "--yes"])
-            .args(args).arg(&root)
-            .env("SBH_TEST_MODE", "1").env("SBH_TEST_FS_STATS", table.to_string())
-            .output().unwrap()
+            .args(args)
+            .arg(&root)
+            .env("SBH_TEST_MODE", "1")
+            .env("SBH_TEST_FS_STATS", table.to_string())
+            .output()
+            .unwrap()
     };
     for (available, other_args, exit) in [
         (99, vec![], 1),
@@ -642,7 +723,10 @@ fn clean_reports_inode_recovery_and_fails_closed_without_inode_accounting() {
         (100, vec!["--target-free", "95"], 1),
         (100, vec!["--target-free", "90"], 0),
     ] {
-        let out = run(serde_json::json!({"total": 1000, "free": 200, "available": available}), &other_args);
+        let out = run(
+            serde_json::json!({"total": 1000, "free": 200, "available": available}),
+            &other_args,
+        );
         assert_eq!(out.status.code(), Some(exit), "{out:?}");
         let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
         let goal = &report["recovery_goals"][0];
@@ -650,9 +734,16 @@ fn clean_reports_inode_recovery_and_fails_closed_without_inode_accounting() {
         assert_eq!(goal["target_available_inodes"], 100);
         assert_eq!(goal["targets_met"], exit == 0);
         assert_eq!(goal["required"], true);
-        assert_eq!(goal["target_free_pct"].is_null(), !other_args.contains(&"--target-free"));
+        assert_eq!(
+            goal["target_free_pct"].is_null(),
+            !other_args.contains(&"--target-free")
+        );
         assert_eq!(report["scanned_directories"], 0);
-        let reason = if exit == 0 { "targets_already_met" } else { "quarantine_retains_inodes" };
+        let reason = if exit == 0 {
+            "targets_already_met"
+        } else {
+            "quarantine_retains_inodes"
+        };
         assert_eq!(report["scan_skipped_reason"], reason);
         assert!(!dir.path().join("data/activity.sqlite3").exists());
     }
@@ -675,17 +766,26 @@ fn verified_clean_skips_inventory_and_ledger_but_preserves_nested_mount_discover
     let root = dir.path().join("root").canonicalize().unwrap();
     let nested = root.join("nested");
     fs::create_dir_all(nested.join("debug/deps")).unwrap();
-    let mount = |path: &Path, free: u64| serde_json::json!({
-        "path": path, "fs_type": "ext4", "total": 1000, "free": free,
-        "inodes": {"total": 1000, "free": 120, "available": 100},
-    });
+    let mount = |path: &Path, free: u64| {
+        serde_json::json!({
+            "path": path, "fs_type": "ext4", "total": 1000, "free": free,
+            "inodes": {"total": 1000, "free": 120, "available": 100},
+        })
+    };
     let run = |mounts: Vec<serde_json::Value>, args: &[&str]| {
         let output = Command::new(common::sbh_bin_path())
-            .arg("--config").arg(&config).args(["--json", "clean"])
-            .args(args).arg(&root)
+            .arg("--config")
+            .arg(&config)
+            .args(["--json", "clean"])
+            .args(args)
+            .arg(&root)
             .env("SBH_TEST_MODE", "1")
-            .env("SBH_TEST_FS_STATS", serde_json::json!({"mounts":mounts}).to_string())
-            .output().unwrap();
+            .env(
+                "SBH_TEST_FS_STATS",
+                serde_json::json!({"mounts":mounts}).to_string(),
+            )
+            .output()
+            .unwrap();
         assert!(output.status.success(), "{output:?}");
         serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
     };
@@ -694,7 +794,10 @@ fn verified_clean_skips_inventory_and_ledger_but_preserves_nested_mount_discover
         vec!["--target-free-inodes", "10"],
     ] {
         let report = run(vec![mount(&root, 900)], &args);
-        assert_eq!(report["scan_skipped_reason"], "targets_already_met", "{report}");
+        assert_eq!(
+            report["scan_skipped_reason"], "targets_already_met",
+            "{report}"
+        );
         assert_eq!(report["scanned_directories"], 0);
         assert_eq!(report["items_deleted"], 0);
         assert_eq!(report["recovery_goals"][0]["targets_met"], true);
@@ -1989,7 +2092,13 @@ fn emergency_history_counts_retried_records_once_before_applying_limits() {
 
     for arguments in [
         vec!["explain", "--last", "3"],
-        vec!["explain", "--path", target.to_str().unwrap(), "--limit", "3"],
+        vec![
+            "explain",
+            "--path",
+            target.to_str().unwrap(),
+            "--limit",
+            "3",
+        ],
         vec!["explain", "--since", "1d", "--limit", "3"],
     ] {
         let output = invoke(&arguments);

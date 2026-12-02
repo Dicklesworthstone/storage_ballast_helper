@@ -15,6 +15,8 @@ use storage_ballast_helper::platform::pal::MemoryInfo;
 use storage_ballast_helper::platform::pal::{MemoryBoundaryKind, MemoryHeadroom, Platform};
 
 use storage_ballast_helper::platform::quota::UserQuotaUsage;
+#[cfg(any(target_os = "linux", test))]
+use storage_ballast_helper::platform::quota::quota_level;
 
 /// Extend the existing check command with explicit scratch inventory modes.
 pub fn augment(command: Command) -> Command {
@@ -70,6 +72,142 @@ enum HeadroomSource {
     HostAvailable,
     ProcessBoundary,
     UserQuota,
+}
+
+/// One bounded observation of the caller's tmpfs quotas, shared by ordinary
+/// pressure checks and explicit byte admission. This never authorizes cleanup.
+#[derive(Debug, Serialize)]
+pub struct TmpfsQuotaPreflight {
+    schema: &'static str,
+    read_only: bool,
+    uid: u32,
+    status: &'static str,
+    quota: Option<UserQuotaUsage>,
+    reason: Option<&'static str>,
+    issue: Option<String>,
+    exit_code: i32,
+}
+
+impl TmpfsQuotaPreflight {
+    #[cfg(any(target_os = "linux", test))]
+    fn from_observation(
+        uid: u32,
+        requested: Option<u64>,
+        observation: Result<Option<UserQuotaUsage>, String>,
+    ) -> Self {
+        let (status, quota, reason, issue, exit_code) = match observation {
+            Ok(Some(quota)) => {
+                // --need is an exact byte request, so its byte boundary is
+                // checked by RamWriteAdmission without adding a percentage.
+                // Inode quota pressure remains independent of byte headroom.
+                let inode_pressure = matches!(
+                    quota_level(quota.used_inodes, quota.inode_limit().unwrap_or(0)),
+                    "red" | "critical"
+                );
+                let block_pressure = requested.is_none_or(|bytes| bytes == 0)
+                    && matches!(
+                        quota_level(quota.used_bytes, quota.block_limit_bytes().unwrap_or(0)),
+                        "red" | "critical"
+                    );
+                let reason = if inode_pressure {
+                    Some("tmpfs_user_inode_quota_pressure")
+                } else if block_pressure {
+                    Some("tmpfs_user_block_quota_pressure")
+                } else {
+                    None
+                };
+                (
+                    "known",
+                    Some(quota),
+                    reason,
+                    None,
+                    i32::from(reason.is_some()),
+                )
+            }
+            Ok(None) => ("not_enabled", None, None, None, 0),
+            Err(error) => (
+                "unavailable",
+                None,
+                Some("tmpfs_user_quota_unavailable"),
+                Some(error),
+                4,
+            ),
+        };
+        Self {
+            schema: "sbh.tmpfs_user_quota_preflight.v1",
+            read_only: true,
+            uid,
+            status,
+            quota,
+            reason,
+            issue,
+            exit_code,
+        }
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn observation(&self) -> Result<Option<UserQuotaUsage>, String> {
+        self.issue
+            .as_ref()
+            .map_or_else(|| Ok(self.quota.clone()), |issue| Err(issue.clone()))
+    }
+
+    /// Describe the caller's independent byte and inode boundaries.
+    pub fn summary(&self) -> String {
+        if let Some(issue) = &self.issue {
+            return format!("tmpfs quota for uid {} is unavailable: {issue}", self.uid);
+        }
+        let Some(quota) = &self.quota else {
+            return format!("tmpfs user quotas are not enabled for uid {}", self.uid);
+        };
+        let mut counters = Vec::new();
+        if let Some(limit) = quota.block_limit_bytes() {
+            counters.push(format!("bytes {} / {limit}", quota.used_bytes));
+        }
+        if let Some(limit) = quota.inode_limit() {
+            counters.push(format!("inodes {} / {limit}", quota.used_inodes));
+        }
+        if counters.is_empty() {
+            counters.push("no finite byte or inode limit".to_owned());
+        }
+        format!("tmpfs quota for uid {}: {}", self.uid, counters.join(", "))
+    }
+}
+
+/// Observe the checked tmpfs and effective UID once, including when --need was
+/// omitted. Other filesystem types do not issue a quota query.
+pub fn caller_quota_preflight(
+    platform: &std::sync::Arc<dyn Platform>,
+    fs_type: &str,
+    path: &Path,
+    mount: &Path,
+    requested: Option<u64>,
+) -> Option<TmpfsQuotaPreflight> {
+    #[cfg(target_os = "linux")]
+    {
+        if !fs_type.eq_ignore_ascii_case("tmpfs") {
+            return None;
+        }
+        let platform = std::sync::Arc::clone(platform);
+        let mount = mount.to_owned();
+        let path = path.to_owned();
+        let uid = nix::unistd::geteuid().as_raw();
+        let observation = bounded_write_quota(Duration::from_millis(500), move || {
+            platform
+                .tmpfs_quota_for_user(&path, &mount, uid)
+                .map_err(|error| error.to_string())
+        });
+        Some(TmpfsQuotaPreflight::from_observation(
+            uid,
+            requested,
+            observation,
+        ))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (platform, fs_type, path, mount, requested);
+        None
+    }
 }
 
 /// Read-only byte admission for an explicitly requested RAM-backed write.
@@ -173,12 +311,12 @@ impl RamWriteAdmission {
 
 /// Check a positive explicit byte request without adding a reserve percentage.
 /// Disk paths, omitted requests, and zero requests issue no memory-limit I/O.
+/// Reuse the caller-quota preflight instead of performing another native query.
 pub fn write_admission(
     platform: &std::sync::Arc<dyn Platform>,
     fs_type: &str,
-    path: &Path,
-    mount: &Path,
     requested: Option<u64>,
+    quota: Option<&TmpfsQuotaPreflight>,
 ) -> Option<RamWriteAdmission> {
     #[cfg(target_os = "linux")]
     {
@@ -193,21 +331,16 @@ pub fn write_admission(
             },
         )?;
         if fs_type.eq_ignore_ascii_case("tmpfs") {
-            let platform = std::sync::Arc::clone(platform);
-            let mount = mount.to_owned();
-            let path = path.to_owned();
-            let uid = nix::unistd::geteuid().as_raw();
-            report.apply_user_quota(bounded_write_quota(Duration::from_millis(500), move || {
-                platform
-                    .tmpfs_quota_for_user(&path, &mount, uid)
-                    .map_err(|e| e.to_string())
-            }));
+            report.apply_user_quota(quota.map_or_else(
+                || Err("caller quota observation is unavailable".to_owned()),
+                TmpfsQuotaPreflight::observation,
+            ));
         }
         Some(report)
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (platform, fs_type, path, mount, requested);
+        let _ = (platform, fs_type, requested, quota);
         None
     }
 }
@@ -301,11 +434,12 @@ fn write_admission_with(
     })
 }
 
-/// Combine host-scratch and explicit-byte observations without letting a
-/// partial observation claim a successful or fully assessed admission.
+/// Combine host-scratch, caller-quota and explicit-byte observations without
+/// letting a partial observation claim a fully assessed admission.
 pub fn preflight_failure(
     scratch: Option<&ScratchReport>,
     admission: Option<&RamWriteAdmission>,
+    quota: Option<&TmpfsQuotaPreflight>,
 ) -> Option<(i32, &'static str)> {
     for exit_code in [4, 1] {
         if admission.is_some_and(|report| report.exit_code == exit_code) {
@@ -321,6 +455,11 @@ pub fn preflight_failure(
                     "ram_write_headroom"
                 },
             ));
+        }
+        if let Some(quota) = quota.filter(|report| report.exit_code == exit_code)
+            && let Some(reason) = quota.reason
+        {
+            return Some((exit_code, reason));
         }
         if scratch.is_some_and(|report| report.exit_code == exit_code) {
             return Some((
@@ -1023,6 +1162,136 @@ mod tests {
     }
 
     #[test]
+    fn caller_quota_preflight_detects_byte_and_inode_pressure_without_a_write_size() {
+        for requested in [None, Some(0)] {
+            for (used_bytes, used_inodes, expected) in [
+                (969, 96, None),
+                (970, 96, Some("tmpfs_user_block_quota_pressure")),
+                (969, 97, Some("tmpfs_user_inode_quota_pressure")),
+                (1000, 100, Some("tmpfs_user_inode_quota_pressure")),
+            ] {
+                let quota = TmpfsQuotaPreflight::from_observation(
+                    1234,
+                    requested,
+                    Ok(Some(UserQuotaUsage {
+                        uid: 1234,
+                        user: "dev".to_owned(),
+                        used_bytes,
+                        block_hard_limit_bytes: 1000,
+                        used_inodes,
+                        inode_hard_limit: 100,
+                        ..UserQuotaUsage::default()
+                    })),
+                );
+                assert_eq!(quota.status, "known");
+                assert_eq!(quota.exit_code, i32::from(expected.is_some()));
+                assert_eq!(
+                    preflight_failure(None, None, Some(&quota)),
+                    expected.map(|reason| (1, reason)),
+                );
+                let json = serde_json::to_value(&quota).unwrap();
+                assert_eq!(json["uid"], 1234);
+                assert_eq!(json["read_only"], true);
+                assert_eq!(json["quota"]["used_bytes"], used_bytes);
+                assert_eq!(json["quota"]["used_inodes"], used_inodes);
+                assert!(quota.summary().contains("uid 1234"));
+                assert!(quota.summary().contains("inodes"));
+            }
+        }
+    }
+
+    #[test]
+    fn caller_quota_preflight_keeps_exact_byte_admission_and_independent_inode_limits() {
+        for (requested, used_inodes, expected) in [
+            (20, 0, None),
+            (21, 0, Some("tmpfs_user_quota_headroom")),
+            (1, 97, Some("tmpfs_user_inode_quota_pressure")),
+        ] {
+            let quota = TmpfsQuotaPreflight::from_observation(
+                1234,
+                Some(requested),
+                Ok(Some(UserQuotaUsage {
+                    uid: 1234,
+                    used_bytes: 980,
+                    block_hard_limit_bytes: 1000,
+                    used_inodes,
+                    inode_hard_limit: 100,
+                    ..UserQuotaUsage::default()
+                })),
+            );
+            let mut admission = byte_admission(requested, 1000, None);
+            admission.apply_user_quota(quota.observation());
+            assert_eq!(admission.observed_headroom_bytes, Some(20));
+            assert_eq!(
+                preflight_failure(None, Some(&admission), Some(&quota)),
+                expected.map(|reason| (1, reason)),
+            );
+        }
+    }
+
+    #[test]
+    fn caller_quota_preflight_preserves_unlimited_disabled_and_unknown_observations() {
+        for observation in [
+            Ok(None),
+            Ok(Some(UserQuotaUsage {
+                uid: 1234,
+                used_bytes: u64::MAX,
+                used_inodes: u64::MAX,
+                ..UserQuotaUsage::default()
+            })),
+        ] {
+            let quota = TmpfsQuotaPreflight::from_observation(1234, None, observation);
+            assert_eq!(preflight_failure(None, None, Some(&quota)), None);
+            assert!(quota.issue.is_none());
+        }
+        let unknown = TmpfsQuotaPreflight::from_observation(
+            1234,
+            None,
+            Err("quota support could not be verified".to_owned()),
+        );
+        assert_eq!(
+            preflight_failure(None, None, Some(&unknown)),
+            Some((4, "tmpfs_user_quota_unavailable")),
+        );
+        assert_eq!(unknown.status, "unavailable");
+        assert!(unknown.quota.is_none());
+        assert!(unknown.observation().is_err());
+        assert!(unknown.summary().contains("could not be verified"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn caller_quota_preflight_is_reused_without_requerying_the_platform() {
+        use storage_ballast_helper::platform::pal::MockPlatform;
+        use storage_ballast_helper::platform::test_overlay::{
+            InjectedFsTable, TestOverlayPlatform,
+        };
+
+        let uid = nix::unistd::geteuid().as_raw();
+        let mount = Path::new("/scratch");
+        let path = mount.join("build");
+        let table = serde_json::json!({"mounts": [{
+            "path": mount, "fs_type": "tmpfs", "options": ["rw", "usrquota"],
+            "total": 1000000, "free": 900000, "user_quotas": [
+                {"uid": uid, "user": "self", "used_bytes": 980, "block_hard_limit_bytes": 1000}
+            ]
+        }]});
+        let observed: std::sync::Arc<dyn Platform> = std::sync::Arc::new(TestOverlayPlatform::new(
+            std::sync::Arc::new(MockPlatform::healthy()),
+            InjectedFsTable::parse(&table.to_string()).unwrap(),
+        ));
+        let quota = caller_quota_preflight(&observed, "tmpfs", &path, mount, Some(21)).unwrap();
+        // The memory provider has no quota fixture. Admission must retain the
+        // bounded observation rather than querying another version of it.
+        let memory: std::sync::Arc<dyn Platform> = std::sync::Arc::new(MockPlatform::healthy());
+        let admission = write_admission(&memory, "tmpfs", Some(21), Some(&quota)).unwrap();
+        assert_eq!(admission.exit_code, 1);
+        assert_eq!(admission.observed_headroom_bytes, Some(20));
+        assert_eq!(admission.user_quota.as_ref().unwrap().uid, uid);
+        assert!(caller_quota_preflight(&observed, "ext4", &path, mount, None).is_none());
+    }
+
+    #[test]
     fn tmpfs_user_budget_checks_the_exact_remaining_bytes() {
         for (used, soft, hard, need, expected, remaining) in [
             (90, 0, 100, 10, 0, 10),
@@ -1044,7 +1313,7 @@ mod tests {
             assert_eq!(report.observed_headroom_bytes, Some(remaining));
             if expected != 0 {
                 assert_eq!(
-                    preflight_failure(None, Some(&report)),
+                    preflight_failure(None, Some(&report), None),
                     Some((1, "tmpfs_user_quota_headroom"))
                 );
                 assert!(report.summary().contains("uid 1234"));
@@ -1091,7 +1360,8 @@ mod tests {
             InjectedFsTable::parse(&table.to_string()).unwrap(),
         ));
         for (need, expected) in [(10, 0), (11, 1)] {
-            let report = write_admission(&platform, "tmpfs", &path, mount, Some(need)).unwrap();
+            let quota = caller_quota_preflight(&platform, "tmpfs", &path, mount, Some(need));
+            let report = write_admission(&platform, "tmpfs", Some(need), quota.as_ref()).unwrap();
             assert_eq!(report.exit_code, expected);
             assert_eq!(report.user_quota.unwrap().uid, uid);
         }
@@ -1117,11 +1387,12 @@ mod tests {
         let path = Path::new("/scratch/jobs/build");
         for stale in ["/scratch", "/", "/scratch/jobs/subdir"] {
             let stale = Path::new(stale);
-            let report = write_admission(&platform, "tmpfs", path, stale, Some(1)).unwrap();
+            let quota = caller_quota_preflight(&platform, "tmpfs", path, stale, Some(1));
+            let report = write_admission(&platform, "tmpfs", Some(1), quota.as_ref()).unwrap();
             assert!(!report.complete);
             assert!(report.observed_headroom_bytes.is_none());
             assert_eq!(
-                preflight_failure(None, Some(&report)),
+                preflight_failure(None, Some(&report), None),
                 Some((4, "ram_write_admission_incomplete"))
             );
         }
@@ -1177,30 +1448,30 @@ mod tests {
         let warning = preflight_fixture(0);
         let fit = byte_admission(1, 100, None);
         let short = byte_admission(101, 100, None);
-        assert_eq!(preflight_failure(Some(&healthy), Some(&fit)), None);
+        assert_eq!(preflight_failure(Some(&healthy), Some(&fit), None), None);
         assert_eq!(
-            preflight_failure(Some(&warning), None),
+            preflight_failure(Some(&warning), None, None),
             Some((1, "ram_scratch_pressure"))
         );
         assert_eq!(
-            preflight_failure(Some(&warning), Some(&fit)),
+            preflight_failure(Some(&warning), Some(&fit), None),
             Some((1, "ram_scratch_pressure"))
         );
         assert_eq!(
-            preflight_failure(Some(&healthy), Some(&short)),
+            preflight_failure(Some(&healthy), Some(&short), None),
             Some((1, "ram_write_headroom"))
         );
 
         let mut partial_admission = byte_admission(1, 100, None);
         partial_admission.exit_code = 4;
         assert_eq!(
-            preflight_failure(Some(&warning), Some(&partial_admission)),
+            preflight_failure(Some(&warning), Some(&partial_admission), None),
             Some((4, "ram_write_admission_incomplete"))
         );
         let mut partial_scratch = preflight_fixture(64 << 30);
         partial_scratch.exit_code = 4;
         assert_eq!(
-            preflight_failure(Some(&partial_scratch), Some(&short)),
+            preflight_failure(Some(&partial_scratch), Some(&short), None),
             Some((4, "ram_scratch_incomplete"))
         );
     }
