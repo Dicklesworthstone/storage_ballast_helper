@@ -31,6 +31,7 @@ const DEFAULT_NOTIFY_INTERVAL_SECS: u64 = 60;
 const DEFAULT_URGENT_NOTIFY_INTERVAL_SECS: u64 = 300;
 /// Pace unchanged reserve retries when every accepting channel is backlogged.
 const RESERVE_RETRY_INTERVAL: Duration = Duration::from_secs(5);
+const HISTORY_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 /// Pending notifications per channel; an occupied worker is never replaced.
 const CHANNEL_QUEUE_CAPACITY: usize = 64;
 /// Desktop/webhook children get one bounded attempt on their channel's worker.
@@ -1274,6 +1275,8 @@ pub struct NotificationManager {
     /// Each destination has its own successful cooldown history. Acceptance
     /// by a log channel cannot suppress an unseen alert for the operator.
     last_send_by_scope: HashMap<NotificationScope, ChannelCooldowns>,
+    /// Full-table garbage collection is shared by bursts of distinct alerts.
+    last_history_sweep: Option<Instant>,
     /// Partial state-alert enqueues. Successful destinations are skipped on
     /// retries, even with zero cooldown. Inactive entries expire; at most one
     /// queue's worth of scopes is retained. Expiry/eviction may resend an
@@ -1349,8 +1352,16 @@ impl NotificationManager {
             }
         }
         self.enabled = config.enabled;
-        self.min_interval = Duration::from_secs(config.min_notify_interval_secs);
-        self.urgent_min_interval = Duration::from_secs(config.urgent_notify_interval_secs);
+        let min_interval = Duration::from_secs(config.min_notify_interval_secs);
+        let urgent_min_interval = Duration::from_secs(config.urgent_notify_interval_secs);
+        if self.min_interval != min_interval || self.urgent_min_interval != urgent_min_interval {
+            // An interval increase must not resurrect already expired entries
+            // that the periodic sweep hasn't removed yet.
+            self.sweep_history(Instant::now());
+            self.min_interval = min_interval;
+            self.urgent_min_interval = urgent_min_interval;
+            self.last_history_sweep = None;
+        }
         destinations_changed
     }
 
@@ -1362,6 +1373,7 @@ impl NotificationManager {
             enabled: false,
             dropped: AtomicU64::new(0),
             last_send_by_scope: HashMap::new(),
+            last_history_sweep: None,
             pending_notifications: HashMap::new(),
             reserve_notifications: HashMap::new(),
             min_interval: Duration::ZERO,
@@ -1523,19 +1535,15 @@ impl NotificationManager {
             return NotificationDispatchOutcome::Unavailable;
         }
 
-        let retention = self.min_interval.max(self.urgent_min_interval);
-        self.last_send_by_scope.retain(|_, channels| {
-            channels.retain(|_, levels| {
-                levels.retain(|_, sent| now.saturating_duration_since(*sent) < retention);
-                !levels.is_empty()
-            });
-            !channels.is_empty()
-        });
-        let retry_retention =
-            retention.max(Duration::from_secs(DEFAULT_URGENT_NOTIFY_INTERVAL_SECS));
-        self.pending_notifications.retain(|_, pending| {
-            now.saturating_duration_since(pending.last_attempt) < retry_retention
-        });
+        // A single quota snapshot can name thousands of users. Scanning all
+        // previous scopes on each dispatch would block the monitoring loop.
+        // Cooldown and partial-receipt lookups enforce exact expiry below.
+        if self
+            .last_history_sweep
+            .is_none_or(|at| now.saturating_duration_since(at) >= HISTORY_SWEEP_INTERVAL)
+        {
+            self.sweep_history(now);
+        }
 
         if let NotificationEvent::BallastReserveChanged { mount, reserve, .. } = event {
             return self.notify_reserve_at(
@@ -1546,6 +1554,28 @@ impl NotificationManager {
             );
         }
         self.notify_ordinary_at(event, key, now, retain_partial)
+    }
+
+    fn retry_retention(&self) -> Duration {
+        self.min_interval
+            .max(self.urgent_min_interval)
+            .max(Duration::from_secs(DEFAULT_URGENT_NOTIFY_INTERVAL_SECS))
+    }
+
+    fn sweep_history(&mut self, now: Instant) {
+        let retention = self.min_interval.max(self.urgent_min_interval);
+        self.last_send_by_scope.retain(|_, channels| {
+            channels.retain(|_, levels| {
+                levels.retain(|_, sent| now.saturating_duration_since(*sent) < retention);
+                !levels.is_empty()
+            });
+            !channels.is_empty()
+        });
+        let retry_retention = self.retry_retention();
+        self.pending_notifications.retain(|_, pending| {
+            now.saturating_duration_since(pending.last_attempt) < retry_retention
+        });
+        self.last_history_sweep = Some(now);
     }
 
     fn notify_ordinary_at(
@@ -1561,10 +1591,15 @@ impl NotificationManager {
         } else {
             self.min_interval
         };
+        let retry_retention = self.retry_retention();
         let mut pending = self
             .pending_notifications
             .remove(&key)
-            .filter(|pending| retain_partial && pending.level == level)
+            .filter(|pending| {
+                retain_partial
+                    && pending.level == level
+                    && now.saturating_duration_since(pending.last_attempt) < retry_retention
+            })
             .unwrap_or_else(|| PendingNotification {
                 level,
                 accepted_channels: HashSet::new(),
@@ -1603,23 +1638,33 @@ impl NotificationManager {
                 // of this condition. Keep the caller eligible to retry later.
                 continue;
             }
-            if worker
-                .send
-                .try_send(Dispatch::Event(Delivery {
-                    event: Arc::clone(&event),
-                    channel: Arc::clone(&target.channel),
-                    revoked: Arc::clone(&target.revoked),
-                }))
-                .is_ok()
+            // Quota reports arrive before ordinary filesystem pressure in the
+            // monitor tick. Leave a slot for an independent pressure event
+            // even when one report contains thousands of distinct users.
+            let reserve_slot = matches!(
+                event.as_ref(),
+                NotificationEvent::UserQuotaPressureChanged { .. }
+            ) && worker.send.len() >= CHANNEL_QUEUE_CAPACITY - 1;
+            if !reserve_slot
+                && worker
+                    .send
+                    .try_send(Dispatch::Event(Delivery {
+                        event: Arc::clone(&event),
+                        channel: Arc::clone(&target.channel),
+                        revoked: Arc::clone(&target.revoked),
+                    }))
+                    .is_ok()
             {
                 accepted += 1;
                 pending.accepted_channels.insert(worker.name);
-                self.last_send_by_scope
-                    .entry(key.clone())
-                    .or_default()
-                    .entry(worker.name)
-                    .or_default()
-                    .insert(level, now);
+                if !self.min_interval.is_zero() || !self.urgent_min_interval.is_zero() {
+                    self.last_send_by_scope
+                        .entry(key.clone())
+                        .or_default()
+                        .entry(worker.name)
+                        .or_default()
+                        .insert(level, now);
+                }
             } else {
                 rejected = true;
                 self.dropped.fetch_add(1, Ordering::Relaxed);
@@ -3947,6 +3992,164 @@ mod tests {
             limit: 1000,
             used_pct: 97.0,
         }
+    }
+
+    #[test]
+    fn quota_burst_shares_one_sweep_and_honors_cooldowns_between_sweeps() {
+        let mut config = partial_notification_config();
+        config.urgent_notify_interval_secs = 2;
+        let (mut manager, queues) = queued_notification_manager(&config);
+        let start = Instant::now();
+        for uid in 0..1024 {
+            let event = quota_event("/dev/shm", uid, UserQuotaResource::Bytes);
+            let at = start + Duration::from_micros(u64::from(uid));
+            assert_eq!(
+                manager.notify_at(&event, at),
+                NotificationDispatchOutcome::Accepted
+            );
+            for queue in &queues {
+                take_notification(queue);
+            }
+        }
+        assert_eq!(manager.last_send_by_scope.len(), 1024);
+        assert_eq!(manager.last_history_sweep, Some(start));
+
+        let first = quota_event("/dev/shm", 0, UserQuotaResource::Bytes);
+        assert_eq!(
+            manager.notify_at(&first, start + Duration::from_secs(1)),
+            NotificationDispatchOutcome::Throttled
+        );
+        assert_eq!(
+            manager.notify_at(&first, start + Duration::from_secs(2)),
+            NotificationDispatchOutcome::Accepted
+        );
+        for queue in &queues {
+            take_notification(queue);
+        }
+        assert_eq!(
+            manager.notify_at(&first, start + HISTORY_SWEEP_INTERVAL),
+            NotificationDispatchOutcome::Accepted
+        );
+        assert_eq!(manager.last_send_by_scope.len(), 1);
+    }
+
+    #[test]
+    fn longer_reloaded_cooldown_keeps_live_history_without_reviving_expired_alerts() {
+        let mut config = partial_notification_config();
+        config.urgent_notify_interval_secs = 5;
+        let (mut manager, queues) = queued_notification_manager(&config);
+        let now = Instant::now();
+        let expired = quota_event("/tmp", 1000, UserQuotaResource::Bytes);
+        let live = quota_event("/tmp", 1001, UserQuotaResource::Bytes);
+        for (event, at) in [(&expired, now - Duration::from_secs(6)), (&live, now)] {
+            assert_eq!(
+                manager.notify_at(event, at),
+                NotificationDispatchOutcome::Accepted
+            );
+            for queue in &queues {
+                take_notification(queue);
+            }
+        }
+        assert_eq!(manager.last_send_by_scope.len(), 2);
+        config.urgent_notify_interval_secs = 300;
+        assert!(!manager.update_config(&config));
+        assert_eq!(
+            manager.notify_at(&expired, now),
+            NotificationDispatchOutcome::Accepted
+        );
+        assert_eq!(
+            manager.notify_at(&live, now),
+            NotificationDispatchOutcome::Throttled
+        );
+    }
+
+    #[test]
+    fn expired_partial_receipt_requires_all_destinations_between_sweeps() {
+        let (mut manager, queues) = queued_notification_manager(&partial_notification_config());
+        let start = Instant::now();
+        let event = quota_event("/tmp", 1000, UserQuotaResource::Bytes);
+        occupy_notification_queue(&manager, 1);
+        assert_eq!(
+            manager.notify_at(&event, start),
+            NotificationDispatchOutcome::Unavailable
+        );
+        take_notification(&queues[0]);
+        assert!(matches!(queues[1].try_recv().unwrap(), Dispatch::Drain(_)));
+
+        let expiry = start + Duration::from_secs(DEFAULT_URGENT_NOTIFY_INTERVAL_SECS);
+        let other = quota_event("/tmp", 1001, UserQuotaResource::Bytes);
+        let before_expiry = expiry - Duration::from_nanos(1);
+        assert_eq!(
+            manager.notify_at(&other, before_expiry),
+            NotificationDispatchOutcome::Accepted
+        );
+        for queue in &queues {
+            take_notification(queue);
+        }
+        assert_eq!(manager.pending_notifications.len(), 1);
+        assert_eq!(
+            manager.notify_at(&event, expiry),
+            NotificationDispatchOutcome::Accepted
+        );
+        assert_eq!(manager.last_history_sweep, Some(before_expiry));
+        for queue in &queues {
+            take_notification(queue);
+        }
+    }
+
+    #[test]
+    fn quota_burst_leaves_a_slot_for_filesystem_pressure_and_retries() {
+        let (mut manager, mut queues) = queued_notification_manager(&partial_notification_config());
+        for (worker, queue) in manager.channels.iter_mut().zip(&mut queues) {
+            let (send, receive) = bounded(CHANNEL_QUEUE_CAPACITY);
+            worker.send = send;
+            *queue = receive;
+        }
+        let now = Instant::now();
+        let quota = |uid| quota_event("/tmp", uid, UserQuotaResource::Bytes);
+        for uid in 0..u32::try_from(CHANNEL_QUEUE_CAPACITY - 1).unwrap() {
+            assert_eq!(
+                manager.notify_at(&quota(uid), now),
+                NotificationDispatchOutcome::Accepted
+            );
+        }
+        // Only the slow destination is full up to its reserved slot.
+        take_notification(&queues[0]);
+        let delayed = quota(1000);
+        assert_eq!(
+            manager.notify_at(&delayed, now),
+            NotificationDispatchOutcome::Unavailable
+        );
+        let disk = pressure_event("/tmp", NotificationLevel::Critical);
+        assert_eq!(
+            manager.notify_at(&disk, now),
+            NotificationDispatchOutcome::Accepted
+        );
+        for queue in &queues {
+            for _ in 1..queue.len() {
+                assert!(matches!(
+                    take_notification(queue).as_ref(),
+                    NotificationEvent::UserQuotaPressureChanged { .. }
+                ));
+            }
+            assert!(matches!(
+                take_notification(queue).as_ref(),
+                NotificationEvent::PressureChanged { .. }
+            ));
+            assert!(queue.is_empty());
+        }
+        assert_eq!(
+            manager.notify_at(&delayed, now),
+            NotificationDispatchOutcome::Accepted
+        );
+        assert!(
+            queues[0].is_empty(),
+            "quota retry duplicated an accepted alert"
+        );
+        assert!(matches!(
+            take_notification(&queues[1]).as_ref(),
+            NotificationEvent::UserQuotaPressureChanged { uid: 1000, .. }
+        ));
     }
 
     #[test]
