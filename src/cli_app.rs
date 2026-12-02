@@ -9660,14 +9660,15 @@ fn run_live_status_loop(
     let mode = output_mode(cli);
     validate_live_mode_output(mode, command, allow_json_live)?;
     let refresh_ms = normalize_refresh_ms(refresh_ms);
+    let mut quotas = StatusQuotaProbe::default();
 
     loop {
-        if mode == OutputMode::Json {
-            render_status(cli)?;
-        } else {
+        if mode == OutputMode::Human {
             print!("\x1B[2J\x1B[H");
             io::stdout().flush()?;
-            render_status(cli)?;
+        }
+        render_status(cli, &mut quotas, Duration::ZERO)?;
+        if mode == OutputMode::Human {
             println!("\nRefreshing every {refresh_ms}ms (Ctrl-C to exit)");
         }
         io::stdout().flush()?;
@@ -12092,7 +12093,11 @@ fn run_status(cli: &Cli, args: &StatusArgs) -> Result<(), CliError> {
     } else if args.watch {
         run_live_status_loop(cli, STATUS_WATCH_REFRESH_MS, "status --watch", true)
     } else {
-        render_status(cli)
+        render_status(
+            cli,
+            &mut StatusQuotaProbe::default(),
+            Duration::from_millis(500),
+        )
     }
 }
 
@@ -12643,11 +12648,160 @@ fn observe_reserve_status(config: &Config, platform: &dyn Platform) -> BallastRe
     }
 }
 
+#[derive(Debug, Error)]
+enum StatusQuotaIssue {
+    #[error("quota observation pending")]
+    Pending,
+    #[error("previous quota observation expired; refresh pending")]
+    RefreshPending,
+    #[error("quota observation expired before it could be displayed")]
+    Expired,
+    #[error("{0}")]
+    Unavailable(String),
+}
+
+impl StatusQuotaIssue {
+    const fn status(&self) -> &'static str {
+        match self {
+            Self::RefreshPending | Self::Expired => "stale",
+            Self::Pending | Self::Unavailable(_) => "unavailable",
+        }
+    }
+}
+
+type StatusQuotaSample = (std::time::Instant, Result<TmpfsQuotaReport, String>);
+
+/// A status session owns one reader, including while a native quota call is
+/// blocked. Other status sections can be assembled while this reader runs.
+#[derive(Default)]
+struct StatusQuotaProbe {
+    pending: Option<std::sync::mpsc::Receiver<StatusQuotaSample>>,
+    cached: Option<StatusQuotaSample>,
+}
+
+/// A mount path may be reused during the cache interval. Keep each row only
+/// while the current mount table still identifies tmpfs there and, when the
+/// probe supplied a device identity, that identity can still be verified.
+fn retain_current_quota_mounts(
+    report: &mut TmpfsQuotaReport,
+    mounts: &[storage_ballast_helper::platform::pal::MountPoint],
+    device_at: impl Fn(&Path) -> Option<u64>,
+) {
+    if report.mounts.is_empty() {
+        return;
+    }
+    let tmpfs: HashSet<_> = mounts
+        .iter()
+        .filter(|mount| mount.fs_type == "tmpfs")
+        .map(|mount| mount.path.as_path())
+        .collect();
+    report.mounts.retain(|row| {
+        let valid = tmpfs.contains(row.mount_point.as_path())
+            && row
+                .device_id
+                .is_none_or(|id| device_at(&row.mount_point) == Some(id));
+        if !valid {
+            report.issues.push(format!(
+                "{}: quota observation discarded; tmpfs mount identity changed or is unavailable",
+                row.mount_point.display()
+            ));
+        }
+        valid
+    });
+}
+
+impl StatusQuotaProbe {
+    const INTERVAL: Duration = Duration::from_secs(30);
+
+    fn start(&mut self, read: impl FnOnce() -> Result<TmpfsQuotaReport, String> + Send + 'static) {
+        if self.pending.is_some()
+            || self
+                .cached
+                .as_ref()
+                .is_some_and(|(at, _)| at.elapsed() < Self::INTERVAL)
+        {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let started = std::time::Instant::now();
+        match std::thread::Builder::new()
+            .name("sbh-status-quota".into())
+            .spawn(move || {
+                let _ = tx.send((started, read()));
+            }) {
+            Ok(_) => self.pending = Some(rx),
+            Err(error) => {
+                self.cached = Some((
+                    started,
+                    Err(format!("could not start quota reader: {error}")),
+                ));
+            }
+        }
+    }
+
+    fn observation(
+        &mut self,
+        wait: Duration,
+        mounts: &[storage_ballast_helper::platform::pal::MountPoint],
+    ) -> Result<&TmpfsQuotaReport, StatusQuotaIssue> {
+        use std::os::unix::fs::MetadataExt as _;
+        use std::sync::mpsc::RecvTimeoutError;
+
+        if let Some(rx) = &self.pending {
+            let sample = match rx.recv_timeout(wait) {
+                Ok(sample) => sample,
+                Err(RecvTimeoutError::Disconnected) => (
+                    std::time::Instant::now(),
+                    Err("quota reader exited without an observation".into()),
+                ),
+                Err(RecvTimeoutError::Timeout) => {
+                    return Err(
+                        if self
+                            .cached
+                            .as_ref()
+                            .is_some_and(|(_, result)| result.is_ok())
+                        {
+                            StatusQuotaIssue::RefreshPending
+                        } else {
+                            StatusQuotaIssue::Pending
+                        },
+                    );
+                }
+            };
+            self.cached = Some(sample);
+            self.pending = None;
+        }
+        let (started, result) = self.cached.as_mut().ok_or(StatusQuotaIssue::Pending)?;
+        // Age the report from the start of enumeration. A reader that spent
+        // minutes between UIDs cannot establish current pressure on a mount.
+        let report = result
+            .as_mut()
+            .map_err(|error| StatusQuotaIssue::Unavailable(error.clone()))?;
+        if started.elapsed() >= Self::INTERVAL {
+            return Err(StatusQuotaIssue::Expired);
+        }
+        retain_current_quota_mounts(report, mounts, |path| {
+            std::fs::metadata(path).ok().map(|meta| meta.dev())
+        });
+        Ok(report)
+    }
+}
+
 #[allow(clippy::too_many_lines)]
-fn render_status(cli: &Cli) -> Result<(), CliError> {
+fn render_status(
+    cli: &Cli,
+    quotas: &mut StatusQuotaProbe,
+    quota_wait: Duration,
+) -> Result<(), CliError> {
     let config =
         Config::load(cli.config.as_deref()).map_err(|e| CliError::Runtime(e.to_string()))?;
     let platform = detect_platform().map_err(|e| CliError::Runtime(e.to_string()))?;
+    let quota_platform = std::sync::Arc::clone(&platform);
+    quotas.start(move || {
+        quota_platform
+            .tmpfs_user_quotas()
+            .map_err(|error| error.to_string())
+    });
     let version = env!("CARGO_PKG_VERSION");
     let service_scope = installed_service_scope_check(platform.as_ref(), &config, None);
 
@@ -12730,9 +12884,7 @@ fn render_status(cli: &Cli) -> Result<(), CliError> {
         .count();
     let memory_info = platform.memory_info().ok();
     let memory_pressure = platform.memory_pressure().ok();
-    let tmpfs_quotas = platform
-        .tmpfs_user_quotas()
-        .map_err(|error| error.to_string());
+    let tmpfs_quotas = quotas.observation(quota_wait, &mounts);
     let process_visibility =
         process_attribution_visibility(platform.name(), &config.paths.state_file);
     // Inode limits also apply to tmpfs. Keep this separate from the disk-byte
@@ -12830,7 +12982,8 @@ fn render_status(cli: &Cli) -> Result<(), CliError> {
                 // Skip pseudo/virtual/read-only filesystems (squashfs snap
                 // mounts, proc, sysfs, etc.) — they can't fill up and don't
                 // represent actionable storage pressure.
-                let quota = status_quota_mount(&tmpfs_quotas, &mount.path);
+                let quota =
+                    status_quota_mount(&tmpfs_quotas, &capacity.mount_point, &capacity.fs_type);
                 if capacity.total_bytes == 0
                     || capacity.is_readonly
                     || (mount.is_ram_backed && !quota.is_some_and(TmpfsQuotaMount::pressured))
@@ -13263,7 +13416,8 @@ fn render_status(cli: &Cli) -> Result<(), CliError> {
                     continue;
                 };
                 // Skip pseudo/virtual/read-only filesystems.
-                let quota = status_quota_mount(&tmpfs_quotas, &mount.path);
+                let quota =
+                    status_quota_mount(&tmpfs_quotas, &capacity.mount_point, &capacity.fs_type);
                 if capacity.total_bytes == 0
                     || capacity.is_readonly
                     || (mount.is_ram_backed && !quota.is_some_and(TmpfsQuotaMount::pressured))
@@ -13911,9 +14065,13 @@ fn status_mount_json(capacity: &Capacity, level: &str, free_pct: f64) -> Value {
 }
 
 fn status_quota_mount<'a>(
-    report: &'a Result<TmpfsQuotaReport, String>,
+    report: &'a Result<&TmpfsQuotaReport, StatusQuotaIssue>,
     path: &Path,
+    fs_type: &str,
 ) -> Option<&'a TmpfsQuotaMount> {
+    if fs_type != "tmpfs" {
+        return None;
+    }
     report
         .as_ref()
         .ok()?
@@ -13959,7 +14117,7 @@ fn quota_mount_status_json(mount: &TmpfsQuotaMount) -> Value {
     })
 }
 
-fn tmpfs_quota_status_json(report: &Result<TmpfsQuotaReport, String>) -> Value {
+fn tmpfs_quota_status_json(report: &Result<&TmpfsQuotaReport, StatusQuotaIssue>) -> Value {
     match report {
         Ok(report) => json!({
             "status": if report.issues.is_empty() && report.mounts.iter().all(|mount| mount.issues.is_empty()) {
@@ -13971,17 +14129,17 @@ fn tmpfs_quota_status_json(report: &Result<TmpfsQuotaReport, String>) -> Value {
             "issues": report.issues,
         }),
         Err(error) => json!({
-            "status": "unavailable",
+            "status": error.status(),
             "mounts": [],
-            "issues": [error],
+            "issues": [error.to_string()],
         }),
     }
 }
 
-fn tmpfs_quota_status_lines(report: &Result<TmpfsQuotaReport, String>) -> Vec<String> {
+fn tmpfs_quota_status_lines(report: &Result<&TmpfsQuotaReport, StatusQuotaIssue>) -> Vec<String> {
     let report = match report {
         Ok(report) => report,
-        Err(error) => return vec![format!("\nTmpfs user quotas: unavailable ({error})")],
+        Err(error) => return vec![format!("\nTmpfs user quotas: {} ({error})", error.status())],
     };
     if report.mounts.is_empty() && report.issues.is_empty() {
         return Vec::new();
@@ -21485,6 +21643,138 @@ mod tests {
         OpenFilesResult, ProcessInfo, ProcessIo, ProcessIoSnapshot, SnapshotThinningEstimate,
     };
     use tempfile::TempDir;
+
+    #[test]
+    fn status_quota_refresh_keeps_one_worker_and_withholds_stale_pressure() {
+        use std::sync::mpsc;
+        use std::time::Instant;
+
+        let mut probe = StatusQuotaProbe::default();
+        let wait = Duration::from_secs(5);
+        let mounts = [MountPoint {
+            path: "/dev/shm".into(),
+            device: "tmpfs".into(),
+            fs_type: "tmpfs".into(),
+            is_ram_backed: true,
+        }];
+        let mut first = TmpfsQuotaReport::default();
+        first.mounts.push(TmpfsQuotaMount {
+            mount_point: "/dev/shm".into(),
+            users: vec![storage_ballast_helper::platform::quota::UserQuotaUsage {
+                used_bytes: 1_000,
+                block_hard_limit_bytes: 1_000,
+                ..Default::default()
+            }],
+            ..TmpfsQuotaMount::default()
+        });
+        probe.start(move || Ok(first));
+        assert!(
+            status_quota_mount(
+                &probe.observation(wait, &mounts),
+                Path::new("/dev/shm"),
+                "tmpfs"
+            )
+            .unwrap()
+            .pressured()
+        );
+        probe.start(|| Err("unused during cache lifetime".into()));
+        assert!(probe.pending.is_none());
+        assert_eq!(
+            probe
+                .observation(Duration::ZERO, &mounts)
+                .unwrap()
+                .mounts
+                .len(),
+            1
+        );
+
+        probe.cached.as_mut().unwrap().0 = Instant::now() - StatusQuotaProbe::INTERVAL;
+        let (release, blocked) = mpsc::channel();
+        probe.start(move || {
+            blocked.recv().unwrap();
+            Ok(TmpfsQuotaReport::default())
+        });
+        for _ in 0..3 {
+            probe.start(|| Err("duplicate reader".into()));
+            let view = probe.observation(Duration::ZERO, &mounts);
+            assert!(matches!(&view, Err(StatusQuotaIssue::RefreshPending)));
+            assert!(status_quota_mount(&view, Path::new("/dev/shm"), "tmpfs").is_none());
+            assert_eq!(view.unwrap_err().status(), "stale");
+        }
+        release.send(()).unwrap();
+        assert!(probe.observation(wait, &mounts).unwrap().mounts.is_empty());
+    }
+
+    #[test]
+    fn status_quota_rejects_reused_paths_without_hiding_other_mounts() {
+        let table: Vec<_> = [
+            ("/changed", "tmpfs"),
+            ("/disk", "ext4"),
+            ("/ok", "tmpfs"),
+            ("/unreadable", "tmpfs"),
+        ]
+        .into_iter()
+        .map(|(path, fs_type)| MountPoint {
+            path: path.into(),
+            device: fs_type.into(),
+            fs_type: fs_type.into(),
+            is_ram_backed: fs_type == "tmpfs",
+        })
+        .collect();
+        let mut report = TmpfsQuotaReport::default();
+        for path in ["/changed", "/disk", "/ok", "/unreadable"] {
+            report.mounts.push(TmpfsQuotaMount {
+                mount_point: path.into(),
+                device_id: Some(7),
+                ..TmpfsQuotaMount::default()
+            });
+        }
+        retain_current_quota_mounts(&mut report, &table, |path| match path.to_str() {
+            Some("/changed") => Some(8),
+            Some("/ok") => Some(7),
+            Some("/unreadable") => None,
+            _ => panic!("disk replacements must not be probed"),
+        });
+        assert_eq!(report.mounts.len(), 1);
+        assert_eq!(report.issues.len(), 3);
+        let view = Ok(&report);
+        assert!(status_quota_mount(&view, Path::new("/ok"), "tmpfs").is_some());
+        assert!(status_quota_mount(&view, Path::new("/ok"), "ext4").is_none());
+    }
+
+    #[test]
+    fn status_quota_never_promotes_a_late_observation_to_fresh() {
+        use std::sync::mpsc;
+        use std::time::Instant;
+
+        let (tx, rx) = mpsc::channel();
+        let mut probe = StatusQuotaProbe {
+            pending: Some(rx),
+            cached: None,
+        };
+        assert!(matches!(
+            probe.observation(Duration::ZERO, &[]),
+            Err(StatusQuotaIssue::Pending)
+        ));
+        tx.send((
+            Instant::now() - StatusQuotaProbe::INTERVAL,
+            Ok(TmpfsQuotaReport::default()),
+        ))
+        .unwrap();
+        assert!(matches!(
+            probe.observation(Duration::ZERO, &[]),
+            Err(StatusQuotaIssue::Expired)
+        ));
+        probe.start(|| Err("permission denied".into()));
+        assert!(
+            matches!(probe.observation(Duration::from_secs(5), &[]), Err(StatusQuotaIssue::Unavailable(message)) if message == "permission denied")
+        );
+        probe.start(|| Ok(TmpfsQuotaReport::default()));
+        assert!(
+            probe.pending.is_none(),
+            "failed reads also respect the interval"
+        );
+    }
 
     #[cfg(unix)]
     fn undo_fixture(root: &Path, id: &str, state: RecoveryState) -> (QuarantineStore, PathBuf) {
