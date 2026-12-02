@@ -168,6 +168,15 @@ impl Platform for LinuxPal {
         quota::read_tmpfs_user_quotas()
     }
 
+    fn tmpfs_quota_for_user(
+        &self,
+        path: &Path,
+        mount: &Path,
+        uid: u32,
+    ) -> Result<Option<crate::platform::quota::UserQuotaUsage>> {
+        quota::read_tmpfs_quota_for_user(path, mount, uid)
+    }
+
     fn is_ram_backed(&self, path: &Path) -> Result<bool> {
         let resolved = resolve_mount_path(path)?;
         let mounts = self.mount_points()?;

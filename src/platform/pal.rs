@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::core::config::PathsConfig;
 use crate::core::errors::{Result, SbhError};
-use crate::platform::quota::TmpfsQuotaReport;
+use crate::platform::quota::{TmpfsQuotaReport, UserQuotaUsage};
 use crate::platform::types::{
     Capacity, DeletedOpenFilesLimits, DeletedOpenFilesReport, ExecutablesResult,
     FullDiskAccessStatus, LocalSnapshotInfo, MappedRegion, MemoryPressure, MemoryPressureCallback,
@@ -509,6 +509,17 @@ pub trait Platform: Send + Sync {
     /// Daemon callers must perform this inventory on a bounded worker.
     fn tmpfs_user_quotas(&self) -> Result<TmpfsQuotaReport> {
         Ok(TmpfsQuotaReport::default())
+    }
+
+    /// Read one user's limits for the filesystem backing a write preflight.
+    /// Platforms without tmpfs user quota accounting have no such boundary.
+    fn tmpfs_quota_for_user(
+        &self,
+        _path: &Path,
+        _mount: &Path,
+        _uid: u32,
+    ) -> Result<Option<UserQuotaUsage>> {
+        Ok(None)
     }
 
     fn local_time_machine_snapshots(&self, _mount: &Path) -> Result<Vec<LocalSnapshotInfo>> {

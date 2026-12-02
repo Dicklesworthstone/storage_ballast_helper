@@ -162,6 +162,15 @@ impl InjectedFsTable {
 }
 
 impl InjectedMount {
+    fn has_user_quotas(&self) -> bool {
+        self.fs_type == "tmpfs"
+            && !self.readonly
+            && self
+                .options
+                .iter()
+                .any(|option| matches!(option.as_str(), "usrquota" | "quota"))
+    }
+
     /// Free bytes `elapsed_secs` after overlay creation.
     #[must_use]
     pub fn free_at(&self, elapsed_secs: u64) -> u64 {
@@ -418,14 +427,7 @@ impl Platform for TestOverlayPlatform {
             self.table
                 .mounts
                 .iter()
-                .filter(|mount| {
-                    mount.fs_type == "tmpfs"
-                        && !mount.readonly
-                        && mount
-                            .options
-                            .iter()
-                            .any(|option| matches!(option.as_str(), "usrquota" | "quota"))
-                })
+                .filter(|mount| mount.has_user_quotas())
                 .map(|mount| TmpfsQuotaMount {
                     mount_point: mount.path.clone(),
                     device_id: None,
@@ -434,6 +436,30 @@ impl Platform for TestOverlayPlatform {
                 }),
         );
         Ok(report)
+    }
+
+    fn tmpfs_quota_for_user(
+        &self,
+        path: &Path,
+        mount: &Path,
+        uid: u32,
+    ) -> Result<Option<UserQuotaUsage>> {
+        let Some(row) = self.table.owner(mount) else {
+            return self.inner.tmpfs_quota_for_user(path, mount, uid);
+        };
+        if !row.has_user_quotas() {
+            return Ok(None);
+        }
+        if let Some(usage) = row.user_quotas.iter().find(|usage| usage.uid == uid) {
+            return Ok(Some(usage.clone()));
+        }
+        if !row.quota_issues.is_empty() {
+            return Err(SbhError::FsStats {
+                path: mount.to_owned(),
+                details: row.quota_issues.join("; "),
+            });
+        }
+        Ok(None)
     }
 
     fn local_time_machine_snapshots(&self, mount: &Path) -> Result<Vec<LocalSnapshotInfo>> {

@@ -26,11 +26,7 @@ const CAP_SYS_ADMIN_BIT: u32 = 21;
 /// observation worker, never its monitoring loop. Each native failure remains
 /// an explicit gap; it is not converted into zero usage or an unlimited quota.
 pub fn read_tmpfs_user_quotas() -> Result<TmpfsQuotaReport> {
-    let raw = read_bounded(Path::new("/proc/self/mounts")).map_err(|source| SbhError::Io {
-        path: PathBuf::from("/proc/self/mounts"),
-        source,
-    })?;
-    let mut mounts = quota_mounts(&raw)?;
+    let mut mounts = mounted_user_quota_filesystems()?;
     // Avoid passwd/proc work and coverage warnings on hosts without usrquota.
     if mounts.is_empty() {
         return Ok(TmpfsQuotaReport::default());
@@ -75,16 +71,7 @@ pub fn read_tmpfs_user_quotas() -> Result<TmpfsQuotaReport> {
                             if usage.bytes.effective_limit().is_some()
                                 || usage.inodes.effective_limit().is_some()
                             {
-                                mount.users.push(UserQuotaUsage {
-                                    uid: *uid,
-                                    user: user.clone(),
-                                    used_bytes: usage.bytes.used,
-                                    block_soft_limit_bytes: usage.bytes.soft_limit.unwrap_or(0),
-                                    block_hard_limit_bytes: usage.bytes.hard_limit.unwrap_or(0),
-                                    used_inodes: usage.inodes.used,
-                                    inode_soft_limit: usage.inodes.soft_limit.unwrap_or(0),
-                                    inode_hard_limit: usage.inodes.hard_limit.unwrap_or(0),
-                                });
+                                mount.users.push(user_usage(usage, user.clone()));
                             }
                         }
                         Err(error) => mount
@@ -106,6 +93,54 @@ pub fn read_tmpfs_user_quotas() -> Result<TmpfsQuotaReport> {
         ));
     }
     Ok(report)
+}
+
+fn mounted_user_quota_filesystems() -> Result<Vec<PathBuf>> {
+    let path = Path::new("/proc/self/mounts");
+    let raw = read_bounded(path).map_err(|source| SbhError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    quota_mounts(&raw)
+}
+
+fn user_usage(usage: sbh_quota::UserQuota, user: String) -> UserQuotaUsage {
+    UserQuotaUsage {
+        uid: usage.uid,
+        user,
+        used_bytes: usage.bytes.used,
+        block_soft_limit_bytes: usage.bytes.soft_limit.unwrap_or(0),
+        block_hard_limit_bytes: usage.bytes.hard_limit.unwrap_or(0),
+        used_inodes: usage.inodes.used,
+        inode_soft_limit: usage.inodes.soft_limit.unwrap_or(0),
+        inode_hard_limit: usage.inodes.hard_limit.unwrap_or(0),
+    }
+}
+
+/// Probe only the requested UID and mount; no process or account inventory.
+pub fn read_tmpfs_quota_for_user(
+    path: &Path,
+    mount: &Path,
+    uid: u32,
+) -> Result<Option<UserQuotaUsage>> {
+    if !mounted_user_quota_filesystems()?.iter().any(|m| m == mount) {
+        return Ok(None);
+    }
+    let usage = sbh_quota::read_user_quota(mount, uid).map_err(|source| SbhError::Io {
+        path: mount.to_path_buf(),
+        source,
+    })?;
+    let target = fs::metadata(path).map_err(|source| SbhError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if target.dev() != usage.device_id {
+        return Err(SbhError::FsStats {
+            path: path.to_path_buf(),
+            details: "target filesystem changed during user quota check".to_owned(),
+        });
+    }
+    Ok(Some(user_usage(usage, uid.to_string())))
 }
 
 fn quota_users(issues: &mut Vec<String>) -> Vec<(u32, String)> {

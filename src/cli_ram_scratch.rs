@@ -14,6 +14,8 @@ use storage_ballast_helper::monitor::ram_scratch::{self, ScratchLimits, ScratchR
 use storage_ballast_helper::platform::pal::MemoryInfo;
 use storage_ballast_helper::platform::pal::{MemoryBoundaryKind, MemoryHeadroom, Platform};
 
+use storage_ballast_helper::platform::quota::UserQuotaUsage;
+
 /// Extend the existing check command with explicit scratch inventory modes.
 pub fn augment(command: Command) -> Command {
     command
@@ -67,6 +69,7 @@ enum HeadroomSource {
     #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
     HostAvailable,
     ProcessBoundary,
+    UserQuota,
 }
 
 /// Read-only byte admission for an explicitly requested RAM-backed write.
@@ -79,6 +82,8 @@ pub struct RamWriteAdmission {
     requested_bytes: u64,
     host_available_bytes: Option<u64>,
     process_boundary: Option<MemoryHeadroom>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    user_quota: Option<UserQuotaUsage>,
     observed_headroom_bytes: Option<u64>,
     limiting_factor: Option<HeadroomSource>,
     complete: bool,
@@ -93,11 +98,24 @@ impl RamWriteAdmission {
     pub fn summary(&self) -> String {
         let Some(available) = self.observed_headroom_bytes else {
             return format!(
-                "RAM-backed --need {} bytes: memory headroom evidence is incomplete",
+                "RAM-backed --need {} bytes: write headroom evidence is incomplete",
                 self.requested_bytes
             );
         };
-        let boundary = if self.limiting_factor == Some(HeadroomSource::ProcessBoundary) {
+        let boundary = if self.limiting_factor == Some(HeadroomSource::UserQuota) {
+            self.user_quota.as_ref().map_or_else(
+                || "user quota".into(),
+                |quota| {
+                    format!(
+                        "tmpfs user quota for uid {} (used={} bytes, soft={} bytes, hard={} bytes)",
+                        quota.uid,
+                        quota.used_bytes,
+                        quota.block_soft_limit_bytes,
+                        quota.block_hard_limit_bytes
+                    )
+                },
+            )
+        } else if self.limiting_factor == Some(HeadroomSource::ProcessBoundary) {
             self.process_boundary.as_ref().map_or_else(
                 || "process memory boundary".into(),
                 |limit| {
@@ -122,18 +140,49 @@ impl RamWriteAdmission {
             self.requested_bytes,
         )
     }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn apply_user_quota(&mut self, result: Result<Option<UserQuotaUsage>, String>) {
+        match result {
+            Ok(Some(quota)) => {
+                if let Some(limit) = quota.block_limit_bytes() {
+                    let remaining = limit.saturating_sub(quota.used_bytes);
+                    if self
+                        .observed_headroom_bytes
+                        .is_some_and(|bytes| remaining <= bytes)
+                    {
+                        self.observed_headroom_bytes = Some(remaining);
+                        self.limiting_factor = Some(HeadroomSource::UserQuota);
+                        self.exit_code = i32::from(self.requested_bytes > remaining);
+                    }
+                }
+                self.user_quota = Some(quota);
+            }
+            Ok(None) => {}
+            Err(error) => {
+                self.complete = false;
+                self.observed_headroom_bytes = None;
+                self.limiting_factor = None;
+                self.exit_code = 4;
+                self.issues
+                    .push(format!("tmpfs user quota is unknown: {error}"));
+            }
+        }
+    }
 }
 
 /// Check a positive explicit byte request without adding a reserve percentage.
 /// Disk paths, omitted requests, and zero requests issue no memory-limit I/O.
 pub fn write_admission(
-    platform: &dyn Platform,
+    platform: &std::sync::Arc<dyn Platform>,
     fs_type: &str,
+    path: &Path,
+    mount: &Path,
     requested: Option<u64>,
 ) -> Option<RamWriteAdmission> {
     #[cfg(target_os = "linux")]
     {
-        write_admission_with(
+        let mut report = write_admission_with(
             fs_type,
             requested,
             || platform.memory_info().map_err(|error| error.to_string()),
@@ -142,13 +191,40 @@ pub fn write_admission(
                     .ram_write_headroom()
                     .map_err(|error| error.to_string())
             },
-        )
+        )?;
+        if fs_type.eq_ignore_ascii_case("tmpfs") {
+            let platform = std::sync::Arc::clone(platform);
+            let mount = mount.to_owned();
+            let path = path.to_owned();
+            let uid = nix::unistd::geteuid().as_raw();
+            report.apply_user_quota(bounded_write_quota(Duration::from_millis(500), move || {
+                platform
+                    .tmpfs_quota_for_user(&path, &mount, uid)
+                    .map_err(|e| e.to_string())
+            }));
+        }
+        Some(report)
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (platform, fs_type, requested);
+        let _ = (platform, fs_type, path, mount, requested);
         None
     }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn bounded_write_quota(
+    wait: Duration,
+    read: impl FnOnce() -> Result<Option<UserQuotaUsage>, String> + Send + 'static,
+) -> Result<Option<UserQuotaUsage>, String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("sbh-check-quota".into())
+        .spawn(move || {
+            let _ = tx.send(read());
+        })
+        .map_err(|e| e.to_string())?;
+    rx.recv_timeout(wait).map_err(|e| e.to_string())?
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -212,10 +288,11 @@ fn write_admission_with(
     Some(RamWriteAdmission {
         schema: "sbh.ram_write_admission.v1",
         read_only: true,
-        scope: "host MemAvailable and visible process memory boundaries; swap excluded; observation, not a reservation",
+        scope: "host MemAvailable, visible process memory boundaries, and applicable tmpfs user byte quotas; swap excluded; observation, not a reservation",
         requested_bytes,
         host_available_bytes,
         process_boundary,
+        user_quota: None,
         observed_headroom_bytes,
         limiting_factor,
         complete,
@@ -236,6 +313,10 @@ pub fn preflight_failure(
                 exit_code,
                 if exit_code == 4 {
                     "ram_write_admission_incomplete"
+                } else if admission
+                    .is_some_and(|report| report.limiting_factor == Some(HeadroomSource::UserQuota))
+                {
+                    "tmpfs_user_quota_headroom"
                 } else {
                     "ram_write_headroom"
                 },
@@ -939,6 +1020,81 @@ mod tests {
             "retain separately scoped evidence"
         );
         assert!(admission.summary().contains("host MemAvailable"));
+    }
+
+    #[test]
+    fn tmpfs_user_budget_checks_the_exact_remaining_bytes() {
+        for (used, soft, hard, need, expected, remaining) in [
+            (90, 0, 100, 10, 0, 10),
+            (90, 0, 100, 11, 1, 10),
+            (90, 96, 100, 7, 1, 6),
+            (110, 0, 100, 1, 1, 0),
+            (0, 0, 0, 7, 0, 1000),
+            (1, 0, u64::MAX, 7, 0, 1000),
+        ] {
+            let mut report = byte_admission(need, 1000, None);
+            report.apply_user_quota(Ok(Some(UserQuotaUsage {
+                uid: 1234,
+                used_bytes: used,
+                block_soft_limit_bytes: soft,
+                block_hard_limit_bytes: hard,
+                ..UserQuotaUsage::default()
+            })));
+            assert_eq!(report.exit_code, expected);
+            assert_eq!(report.observed_headroom_bytes, Some(remaining));
+            if expected != 0 {
+                assert_eq!(
+                    preflight_failure(None, Some(&report)),
+                    Some((1, "tmpfs_user_quota_headroom"))
+                );
+                assert!(report.summary().contains("uid 1234"));
+            }
+        }
+    }
+
+    #[test]
+    fn stalled_quota_reads_leave_the_write_budget_unverified() {
+        let (release, blocked) = std::sync::mpsc::channel();
+        let result = bounded_write_quota(Duration::ZERO, move || {
+            blocked.recv().unwrap();
+            Ok(None)
+        });
+        release.send(()).unwrap();
+        let mut report = byte_admission(1, 1000, None);
+        report.apply_user_quota(result);
+        assert_eq!(report.exit_code, 4);
+        assert!(!report.complete);
+        assert!(report.observed_headroom_bytes.is_none());
+        assert!(report.issues[0].contains("tmpfs user quota"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tmpfs_write_checks_only_the_callers_own_quota_on_the_target_mount() {
+        use storage_ballast_helper::platform::pal::MockPlatform;
+        use storage_ballast_helper::platform::test_overlay::{
+            InjectedFsTable, TestOverlayPlatform,
+        };
+
+        let uid = nix::unistd::geteuid().as_raw();
+        let mount = Path::new("/scratch");
+        let path = mount.join("build");
+        let table = serde_json::json!({"mounts": [{
+            "path": mount, "fs_type": "tmpfs", "options": ["rw", "usrquota"],
+            "total": 1000000, "free": 900000, "user_quotas": [
+                {"uid": uid.wrapping_add(1), "user": "other", "used_bytes": 100, "block_hard_limit_bytes": 100},
+                {"uid": uid, "user": "self", "used_bytes": 90, "block_hard_limit_bytes": 100}
+            ]
+        }]});
+        let platform: std::sync::Arc<dyn Platform> = std::sync::Arc::new(TestOverlayPlatform::new(
+            std::sync::Arc::new(MockPlatform::healthy()),
+            InjectedFsTable::parse(&table.to_string()).unwrap(),
+        ));
+        for (need, expected) in [(10, 0), (11, 1)] {
+            let report = write_admission(&platform, "tmpfs", &path, mount, Some(need)).unwrap();
+            assert_eq!(report.exit_code, expected);
+            assert_eq!(report.user_quota.unwrap().uid, uid);
+        }
     }
 
     #[test]

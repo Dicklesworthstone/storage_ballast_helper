@@ -18645,8 +18645,13 @@ fn run_check(cli: &Cli, args: &CheckArgs) -> Result<(), CliError> {
         &capacity.fs_type,
         &capacity.mount_point,
     );
-    let ram_write_admission =
-        crate::cli_ram_scratch::write_admission(platform.as_ref(), &capacity.fs_type, args.need);
+    let ram_write_admission = crate::cli_ram_scratch::write_admission(
+        &platform,
+        &capacity.fs_type,
+        &check_path,
+        &capacity.mount_point,
+        args.need,
+    );
     if let Some((exit_code, reason)) = crate::cli_ram_scratch::preflight_failure(
         ram_scratch.as_ref(),
         ram_write_admission.as_ref(),
@@ -18659,7 +18664,9 @@ fn run_check(cli: &Cli, args: &CheckArgs) -> Result<(), CliError> {
                     capacity.mount_point.display(),
                     match reason {
                         "ram_write_admission_incomplete" =>
-                            "memory-headroom evidence is incomplete",
+                            "write-headroom evidence is incomplete",
+                        "tmpfs_user_quota_headroom" =>
+                            "the requested write exceeds the caller's remaining tmpfs user quota",
                         "ram_write_headroom" =>
                             "the requested write exceeds observed memory headroom",
                         "ram_scratch_incomplete" => "host RAM-scratch evidence is incomplete",
