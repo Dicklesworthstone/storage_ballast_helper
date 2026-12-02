@@ -8,7 +8,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::SystemTime;
@@ -309,15 +309,62 @@ fn read_framed_receipts(
 }
 
 fn open_run(dir: &Path) -> io::Result<(File, PathBuf)> {
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)?;
-    let parent = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(dir)?;
+    let absolute = std::path::absolute(dir)?;
+    let parent = open_durable_directory(&absolute, false, &mut File::sync_all)?;
     open_run_at(&parent, dir)
+}
+
+/// Persist each new directory link before extending the store beneath it.
+/// Sync the parent even when the directory exists: it may remain from an
+/// earlier attempt whose parent sync failed. No receipt can claim durability
+/// until that interrupted creation has been repaired.
+fn open_durable_directory(
+    path: &Path,
+    follow_leaf: bool,
+    sync: &mut impl FnMut(&File) -> io::Result<()>,
+) -> io::Result<File> {
+    let flags = libc::O_DIRECTORY
+        | libc::O_NONBLOCK
+        | if follow_leaf { 0 } else { libc::O_NOFOLLOW };
+    match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(flags)
+        .open(path)
+    {
+        Ok(directory) => {
+            if let Some(parent) = path.parent() {
+                let parent = fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_DIRECTORY | libc::O_NONBLOCK)
+                    .open(parent)?;
+                sync(&parent)?;
+            }
+            Ok(directory)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let Some((parent_path, name)) = path.parent().zip(path.file_name()) else {
+                return Err(error);
+            };
+            // Existing ancestor aliases (such as macOS /var) retain their
+            // ordinary meaning. A newly created child, including the final
+            // store, must open without following a replacement symlink.
+            let parent = open_durable_directory(parent_path, true, sync)?;
+            match rustix::fs::mkdirat(&parent, name, Mode::RUSR | Mode::WUSR | Mode::XUSR) {
+                Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+                Err(error) => return Err(error.into()),
+            }
+            sync(&parent)?;
+            let flags = OFlags::RDONLY
+                | OFlags::DIRECTORY
+                | OFlags::NOFOLLOW
+                | OFlags::NONBLOCK
+                | OFlags::CLOEXEC;
+            openat(&parent, name, flags, Mode::empty())
+                .map(File::from)
+                .map_err(Into::into)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 fn open_run_at(parent: &File, dir: &Path) -> io::Result<(File, PathBuf)> {
@@ -371,10 +418,11 @@ fn open_target_run(target: &Path, expected: FsIdentity) -> io::Result<(File, Pat
     }
     let name = format!(".sbh-emergency-{uid}");
     match rustix::fs::mkdirat(&root, name.as_str(), Mode::RUSR | Mode::WUSR | Mode::XUSR) {
-        Ok(()) => root.sync_all()?,
-        Err(rustix::io::Errno::EXIST) => {}
+        Ok(()) | Err(rustix::io::Errno::EXIST) => {}
         Err(error) => return Err(error.into()),
     }
+    // EEXIST can be an interrupted creation whose parent sync failed.
+    root.sync_all()?;
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let dir = File::from(open_beneath(&root, OsStr::new(&name), flags)?);
     let private = dir.metadata()?;
@@ -876,6 +924,94 @@ impl EmergencyReceipts {
 mod tests {
     use super::*;
     use std::os::unix::fs::{PermissionsExt, symlink};
+
+    #[test]
+    fn new_receipt_stores_sync_each_created_directory_link_in_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let dir = root.join("state/sbh/emergency");
+        let mut synced = Vec::new();
+        let directory = open_durable_directory(&dir, false, &mut |parent| {
+            let meta = parent.metadata()?;
+            synced.push((meta.dev(), meta.ino()));
+            parent.sync_all()
+        })
+        .unwrap();
+        let expected: Vec<_> = [&root, &root.join("state"), &root.join("state/sbh")]
+            .into_iter()
+            .map(|path| {
+                let meta = fs::metadata(path).unwrap();
+                (meta.dev(), meta.ino())
+            })
+            .collect();
+        assert!(synced.ends_with(&expected));
+        let opened = directory.metadata().unwrap();
+        let named = fs::metadata(&dir).unwrap();
+        assert_eq!((opened.dev(), opened.ino()), (named.dev(), named.ino()));
+        assert_eq!(opened.permissions().mode() & 0o777, 0o700);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn failed_directory_sync_cannot_create_a_receipt_or_be_bypassed_on_retry() {
+        for failed_parent in ["", "state", "state/sbh"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = fs::canonicalize(tmp.path()).unwrap();
+            let dir = root.join("state/sbh/emergency");
+            let blocked = root.join(failed_parent);
+            let created = blocked.join(match failed_parent {
+                "" => "state",
+                "state" => "sbh",
+                _ => "emergency",
+            });
+            for _ in 0..2 {
+                let mut refused = false;
+                let error = open_durable_directory(&dir, false, &mut |parent| {
+                    let meta = parent.metadata()?;
+                    if fs::metadata(&blocked).is_ok_and(|blocked| {
+                        (meta.dev(), meta.ino()) == (blocked.dev(), blocked.ino())
+                    }) {
+                        refused = true;
+                        Err(io::Error::from_raw_os_error(libc::EIO))
+                    } else {
+                        parent.sync_all()
+                    }
+                })
+                .unwrap_err();
+                assert!(refused);
+                assert_eq!(error.raw_os_error(), Some(libc::EIO));
+                assert!(created.is_dir());
+                assert_eq!(fs::read_dir(&created).unwrap().count(), 0);
+            }
+            let artifact = root.join("artifact");
+            let history = EmergencyReceipts::new(Some(dir.clone()));
+            history.append(json!({}), &artifact, &artifact);
+            let coverage = history.coverage();
+            assert_eq!(coverage.records_synced, 1);
+            assert_eq!(coverage.records_unconfirmed, 0);
+            assert_eq!(coverage.directories, [dir.clone()]);
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        }
+    }
+
+    #[test]
+    fn durable_store_creation_preserves_existing_ancestor_aliases() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real");
+        fs::create_dir(&real).unwrap();
+        let alias = tmp.path().join("alias");
+        symlink(&real, &alias).unwrap();
+        let dir = alias.join("state/emergency");
+        let (file, path) = open_run(&dir).unwrap();
+        let actual = real.join("state/emergency").join(path.file_name().unwrap());
+        let opened = file.metadata().unwrap();
+        let named = fs::metadata(actual).unwrap();
+        assert_eq!((opened.dev(), opened.ino()), (named.dev(), named.ino()));
+        assert!(
+            open_run(&alias).is_err(),
+            "the final store cannot be a symlink"
+        );
+    }
 
     #[test]
     fn oversized_invocations_keep_a_bounded_explicit_prefix() {
