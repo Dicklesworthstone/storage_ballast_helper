@@ -12893,8 +12893,8 @@ fn render_status(
     let tmpfs_quotas = quotas.observation(quota_wait, &mounts);
     let process_visibility =
         process_attribution_visibility(platform.name(), &config.paths.state_file);
-    // Inode limits also apply to tmpfs. Keep this separate from the disk-byte
-    // table, which intentionally omits RAM-backed mounts.
+    // Inode limits also apply to tmpfs. Keep their counters explicit and
+    // combine their pressure with byte and quota evidence in the main table.
     let inode_mounts: Vec<_> = mounts
         .iter()
         .filter(|mount| {
@@ -12985,21 +12985,25 @@ fn render_status(
                     continue;
                 };
 
-                // Skip pseudo/virtual/read-only filesystems (squashfs snap
-                // mounts, proc, sysfs, etc.) — they can't fill up and don't
-                // represent actionable storage pressure.
+                // Exclude non-finite and read-only capacity. RAM-backed
+                // mounts stay quiet only while every observed resource is healthy.
                 let quota =
                     status_quota_mount(&tmpfs_quotas, &capacity.mount_point, &capacity.fs_type);
-                if capacity.total_bytes == 0
-                    || capacity.is_readonly
-                    || (mount.is_ram_backed && !quota.is_some_and(TmpfsQuotaMount::pressured))
-                {
+                let inodes = inode_mounts
+                    .iter()
+                    .find(|(path, _)| path == &mount.path)
+                    .map(|(_, inodes)| inodes);
+                let Some((_, level)) = status_mount_pressure(
+                    &capacity,
+                    mount.is_ram_backed,
+                    inodes,
+                    quota,
+                    &config,
+                ) else {
                     continue;
-                }
+                };
 
                 let free_pct = capacity_free_pct(&capacity);
-                let byte_level = pressure_level_str(free_pct, capacity.total_bytes, &config);
-                let level = status_level_with_quota(byte_level, quota);
                 if pressure_severity(level) > pressure_severity(overall_level) {
                     overall_level = level;
                 }
@@ -13421,18 +13425,24 @@ fn render_status(
                 let Ok(capacity) = platform.capacity(&mount.path) else {
                     continue;
                 };
-                // Skip pseudo/virtual/read-only filesystems.
+                // Apply the same resource visibility and severity as the
+                // human table, including pressured RAM-backed filesystems.
                 let quota =
                     status_quota_mount(&tmpfs_quotas, &capacity.mount_point, &capacity.fs_type);
-                if capacity.total_bytes == 0
-                    || capacity.is_readonly
-                    || (mount.is_ram_backed && !quota.is_some_and(TmpfsQuotaMount::pressured))
-                {
+                let inodes = inode_mounts
+                    .iter()
+                    .find(|(path, _)| path == &mount.path)
+                    .map(|(_, inodes)| inodes);
+                let Some((byte_level, level)) = status_mount_pressure(
+                    &capacity,
+                    mount.is_ram_backed,
+                    inodes,
+                    quota,
+                    &config,
+                ) else {
                     continue;
-                }
+                };
                 let free_pct = capacity_free_pct(&capacity);
-                let byte_level = pressure_level_str(free_pct, capacity.total_bytes, &config);
-                let level = status_level_with_quota(byte_level, quota);
                 if pressure_severity(level) > pressure_severity(overall_level) {
                     overall_level = level;
                 }
@@ -13442,9 +13452,15 @@ fn render_status(
                     mount_payload["quota_pressure"] = quota_mount_status_json(quota);
                     mount_payload["filesystem_level"] = json!(byte_level);
                 }
-                if let Some((_, inodes)) = inode_mounts.iter().find(|(path, _)| path == &mount.path)
-                {
+                if let Some(inodes) = inodes {
                     mount_payload["inodes"] = json!(inodes);
+                    if inodes
+                        .pressure
+                        .as_ref()
+                        .is_some_and(|pressure| pressure.pressure_level() > PressureLevel::Green)
+                    {
+                        mount_payload["filesystem_level"] = json!(byte_level);
+                    }
                 }
                 mounts_json.push(mount_payload);
             }
@@ -14086,16 +14102,36 @@ fn status_quota_mount<'a>(
         .find(|mount| mount.mount_point == path)
 }
 
-fn status_level_with_quota(
-    byte_level: &'static str,
+/// Reporting combines independent byte, inode and per-user quota pressure.
+/// This only controls status visibility; it grants no reclamation permission.
+/// Healthy RAM-backed mounts stay quiet, while exhaustion of any resource is
+/// visible in the same table and overall level as disk-backed mounts.
+fn status_mount_pressure<'a>(
+    capacity: &Capacity,
+    is_ram_backed: bool,
+    inodes: Option<&'a LiveInodeStatus>,
     quota: Option<&TmpfsQuotaMount>,
-) -> &'static str {
-    let quota_level = quota.map_or("unknown", TmpfsQuotaMount::level);
-    if pressure_severity(quota_level) > pressure_severity(byte_level) {
-        quota_level
-    } else {
-        byte_level
+    config: &Config,
+) -> Option<(&'static str, &'a str)> {
+    if capacity.total_bytes == 0 || capacity.is_readonly {
+        return None;
     }
+    let byte_level =
+        pressure_level_str(capacity_free_pct(capacity), capacity.total_bytes, config);
+    let inode_level = inodes
+        .and_then(|inodes| inodes.pressure.as_ref())
+        .map_or("unknown", |evidence| evidence.level.as_str());
+    let quota_level = quota.map_or("unknown", TmpfsQuotaMount::level);
+    let mut level: &'a str = byte_level;
+    for observed in [inode_level, quota_level] {
+        if pressure_severity(observed) > pressure_severity(level) {
+            level = observed;
+        }
+    }
+    if is_ram_backed && pressure_severity(level) == 0 {
+        return None;
+    }
+    Some((byte_level, level))
 }
 
 fn quota_mount_status_json(mount: &TmpfsQuotaMount) -> Value {
@@ -22489,6 +22525,132 @@ mod tests {
         assert!(!disabled.prevents_check());
         assert!(disabled.pressure.is_none());
         assert_eq!(disabled.stats, critical.stats);
+    }
+
+    #[test]
+    fn status_mount_pressure_reports_inode_exhaustion_with_healthy_bytes() {
+        let config = Config::default();
+        let path = Path::new("/tmp");
+        let platform = MockPlatform::healthy().with_inode_stats(HashMap::from([(
+            PathBuf::from("/"),
+            InodeStats::new(1000, 800, 0).unwrap(),
+        )]));
+        let inodes = live_inode_status(&platform, path, &config);
+        let mut capacity = Capacity::from(FsStats {
+            mount_point: path.to_path_buf(),
+            fs_type: "ext4".to_owned(),
+            total_bytes: 1000,
+            free_bytes: 500,
+            available_bytes: 500,
+            is_readonly: false,
+        });
+        for (is_ram_backed, fs_type) in [(false, "ext4"), (true, "tmpfs")] {
+            capacity.fs_type = fs_type.to_owned();
+            let (filesystem_level, level) = status_mount_pressure(
+                &capacity,
+                is_ram_backed,
+                Some(&inodes),
+                None,
+                &config,
+            )
+            .expect("inode pressure must make the mount visible");
+            assert_eq!(filesystem_level, "green");
+            assert_eq!(level, "critical");
+            let row = status_mount_json(&capacity, level, capacity_free_pct(&capacity));
+            assert_eq!(row["level"], "critical");
+            assert_eq!(row["free_pct"], 50.0);
+            assert_eq!(row["free"], 500);
+        }
+    }
+
+    #[test]
+    fn status_mount_pressure_keeps_pressured_tmpfs_visible_and_respects_exclusions() {
+        let config = Config::default();
+        let mut capacity = Capacity::from(FsStats {
+            mount_point: PathBuf::from("/dev/shm"),
+            fs_type: "tmpfs".to_owned(),
+            total_bytes: 1000,
+            free_bytes: 500,
+            available_bytes: 500,
+            is_readonly: false,
+        });
+        for (available, expected) in [
+            (500, None),
+            (199, Some(("yellow", "yellow"))),
+            (100, Some(("orange", "orange"))),
+            (60, Some(("red", "red"))),
+            (0, Some(("critical", "critical"))),
+        ] {
+            capacity.free_bytes = available;
+            capacity.available_bytes = available;
+            assert_eq!(
+                status_mount_pressure(&capacity, true, None, None, &config),
+                expected,
+                "tmpfs with {available} bytes available",
+            );
+        }
+        capacity.is_readonly = true;
+        assert!(status_mount_pressure(&capacity, true, None, None, &config).is_none());
+        capacity.is_readonly = false;
+        capacity.total_bytes = 0;
+        assert!(status_mount_pressure(&capacity, false, None, None, &config).is_none());
+    }
+
+    #[test]
+    fn status_mount_pressure_combines_resources_without_inventing_inode_evidence() {
+        let mut config = Config::default();
+        let path = Path::new("/data");
+        let platform = MockPlatform::healthy().with_inode_stats(HashMap::from([(
+            PathBuf::from("/"),
+            InodeStats::new(1000, 20, 20).unwrap(),
+        )]));
+        let orange_inodes = live_inode_status(&platform, path, &config);
+        let unknown_inodes = live_inode_status(&MockPlatform::healthy(), path, &config);
+        config.pressure.inodes.enabled = false;
+        let disabled_inodes = live_inode_status(&platform, path, &config);
+        config.pressure.inodes.enabled = true;
+        let mut capacity = Capacity::from(FsStats {
+            mount_point: path.to_path_buf(),
+            fs_type: "ext4".to_owned(),
+            total_bytes: 1000,
+            free_bytes: 500,
+            available_bytes: 500,
+            is_readonly: false,
+        });
+        let quota = TmpfsQuotaMount {
+            mount_point: path.to_path_buf(),
+            users: vec![storage_ballast_helper::platform::quota::UserQuotaUsage {
+                used_bytes: 970,
+                block_hard_limit_bytes: 1000,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        for inodes in [&unknown_inodes, &disabled_inodes] {
+            assert_eq!(
+                status_mount_pressure(&capacity, false, Some(inodes), None, &config),
+                Some(("green", "green")),
+            );
+            assert_eq!(
+                status_mount_pressure(&capacity, true, Some(inodes), None, &config),
+                None,
+                "missing or disabled inode evidence cannot invent pressure",
+            );
+        }
+        assert_eq!(
+            status_mount_pressure(&capacity, false, Some(&orange_inodes), None, &config),
+            Some(("green", "orange")),
+        );
+        assert_eq!(
+            status_mount_pressure(&capacity, true, Some(&orange_inodes), Some(&quota), &config),
+            Some(("green", "red")),
+        );
+        capacity.free_bytes = 0;
+        capacity.available_bytes = 0;
+        assert_eq!(
+            status_mount_pressure(&capacity, true, Some(&orange_inodes), Some(&quota), &config),
+            Some(("critical", "critical")),
+        );
     }
 
     struct FakeServiceManager {

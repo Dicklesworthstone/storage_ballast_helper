@@ -1803,7 +1803,12 @@ gains do not change these thresholds.
 the byte capacity. Unavailable accounting is explicit, with no inferred
 healthy pressure; disabling the inode monitor preserves valid raw counters.
 `sbh status` shows inode availability separately, and its JSON includes
-`pressure.inode_mounts` for writable disk and RAM-backed mounts.
+`pressure.inode_mounts` for writable disk and RAM-backed mounts. Each mount's
+main `level` and `pressure.overall` use the strongest observed byte, inode,
+or user-quota pressure. Pressured tmpfs mounts appear in the main table even
+when their user quota is healthy; healthy RAM-backed mounts stay omitted.
+The JSON `filesystem_level` preserves the byte-only level when inode or
+quota pressure is present, and `free` / `free_pct` remain byte measurements.
 
 Inode relief uses existing definite artifact candidates on the sampled device
 and within configured scanner roots. Every pass has a shared limit on
