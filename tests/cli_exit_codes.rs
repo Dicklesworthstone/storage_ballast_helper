@@ -762,6 +762,15 @@ fn verified_emergency_skips_quarantine_and_walk_on_an_already_recovered_filesyst
 
 #[cfg(unix)]
 fn emergency_fixture_command(directory: &Path, root: &Path, yes: bool) -> Output {
+    let mut command = emergency_fixture_process(directory, root);
+    if yes {
+        command.arg("--yes");
+    }
+    command.output().expect("run fixture emergency recovery")
+}
+
+#[cfg(unix)]
+fn emergency_fixture_process(directory: &Path, root: &Path) -> Command {
     let mut command = Command::new(common::sbh_bin_path());
     command
         .args([
@@ -781,10 +790,7 @@ fn emergency_fixture_command(directory: &Path, root: &Path, yes: bool) -> Output
         .env("SBH_USE_XDG_PATHS", "1")
         .env_remove("SBH_TEST_MODE")
         .env_remove("SBH_TEST_FS_STATS");
-    if yes {
-        command.arg("--yes");
-    }
-    command.output().expect("run fixture emergency recovery")
+    command
 }
 
 #[cfg(unix)]
@@ -1202,6 +1208,62 @@ fn emergency_quarantine_store_failure_reports_partial_instead_of_empty_success()
     assert_eq!(payload["errors"][0]["path"], refused.display().to_string());
     assert_eq!(fs::read(refused).unwrap(), b"not a directory");
     assert!(!directory.path().join("data").exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn emergency_confirmation_failure_reports_prior_purges_and_preserves_unapproved_roots() {
+    use std::io::Read;
+    use std::process::Stdio;
+
+    for (answers, purged, expected_code) in [
+        (b"\xff\n".as_slice(), false, 2),
+        (b"yes\n\xff\n".as_slice(), true, 4),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (first, one) = quarantined_emergency_fixture(&dir.path().join("first"), 3);
+        let (second, two) = quarantined_emergency_fixture(&dir.path().join("second"), 3);
+        // The command requires a terminal for interactive consent. An invalid
+        // input line forces a real confirmation I/O error at the chosen root.
+        let tty = nix::pty::openpty(None, None).unwrap();
+        let input = dir.path().join("answers");
+        fs::write(&input, answers).unwrap();
+        let child = emergency_fixture_process(dir.path(), &first)
+            .arg(&second)
+            .stdin(fs::File::open(input).unwrap())
+            .stdout(Stdio::from(tty.slave))
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut output = Vec::new();
+        if let Err(error) = fs::File::from(tty.master).read_to_end(&mut output) {
+            // Linux closes a PTY master with EIO after the last slave exits.
+            assert_eq!(error.raw_os_error(), Some(libc::EIO), "{error}");
+        }
+        let result = child.wait_with_output().unwrap();
+        assert_eq!(result.status.code(), Some(expected_code), "{result:?}");
+        let report: serde_json::Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(report["exit_code"], expected_code);
+        assert_eq!(report["interruption"]["stage"], "quarantine confirmation");
+        assert!(report["interruption"]["error"].is_string());
+        assert_eq!(report["quarantine_drain"]["unfinished"], true);
+        assert_eq!(report["items_deleted"], u64::from(purged));
+        assert_eq!(report["items_failed"], 0);
+        assert_eq!(report["bytes_freed"], if purged { 3 } else { 0 });
+        assert_eq!(report["scanned_directories"], 0);
+        assert_eq!(
+            report["receipt_coverage"]["records_synced"],
+            if purged { 2 } else { 0 }
+        );
+        assert_eq!(one.quarantine_path.exists(), !purged);
+        assert!(two.quarantine_path.exists());
+        if purged {
+            assert_eq!(
+                report["quarantine_drain"]["removals"][0]["path"],
+                serde_json::json!(one.original_path)
+            );
+        }
+    }
 }
 
 /// Bad arguments are user errors: exit 1 (clap's own usage errors keep

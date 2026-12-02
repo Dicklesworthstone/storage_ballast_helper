@@ -12201,13 +12201,19 @@ fn canonical_scan_roots(config: &Config) -> Vec<PathBuf> {
 fn active_sacred_paths(
     config: &Config,
 ) -> Result<Vec<storage_ballast_helper::platform::types::SacredPath>, CliError> {
-    let mut sacred_paths = detect_platform()
-        .map_err(|e| CliError::Runtime(e.to_string()))?
-        .sacred_paths();
+    let platform = detect_platform().map_err(|e| CliError::Runtime(e.to_string()))?;
+    Ok(configured_sacred_paths(config, platform.as_ref()))
+}
+
+fn configured_sacred_paths(
+    config: &Config,
+    platform: &dyn Platform,
+) -> Vec<storage_ballast_helper::platform::types::SacredPath> {
+    let mut sacred_paths = platform.sacred_paths();
     sacred_paths.extend(protection::sacred_paths_from_protected_patterns(
         &config.scanner.protected_paths,
     ));
-    Ok(sacred_paths)
+    sacred_paths
 }
 
 fn protection_entry_view(entry: &protection::ProtectionEntry) -> SacredProtectionView {
@@ -18200,7 +18206,7 @@ fn run_confirmed_cleanup_with_check(
 ///
 /// Quarantine recovery confirms groups of already-held entries outside the
 /// candidate executor. Keep its count and histogram incremented together.
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct InteractiveSkips {
     total: usize,
     by_reason: std::collections::BTreeMap<&'static str, usize>,
@@ -19573,7 +19579,7 @@ fn parse_decimal_byte_count(number: &str, multiplier: u64) -> std::result::Resul
     u64::try_from(total).map_err(|_| "byte count is too large".to_string())
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct EmergencyQuarantineReport {
     candidates_count: usize,
     removals: Vec<Value>,
@@ -20081,7 +20087,7 @@ fn drain_emergency_quarantine(
     mut record: impl FnMut(Vec<QuarantineCompletion>),
     pressure_check: SkipCheck<'_>,
     mut confirm: impl FnMut(&Path, &[QuarantineRecord]) -> Result<bool, CliError>,
-) -> Result<EmergencyQuarantineReport, CliError> {
+) -> Result<EmergencyQuarantineReport, (Box<EmergencyQuarantineReport>, CliError)> {
     let started = std::time::Instant::now();
     let mut report = EmergencyQuarantineReport::default();
     let mut seen = HashSet::new();
@@ -20110,11 +20116,21 @@ fn drain_emergency_quarantine(
             report.unfinished |= reason != SkipReason::TargetFreeReached;
             continue;
         }
-        if !args.yes && !confirm(root, &records)? {
-            for _ in &records {
-                report.skips.record(SkipReason::UserDeclined);
+        if !args.yes {
+            match confirm(root, &records) {
+                Ok(true) => {}
+                Ok(false) => {
+                    for _ in &records {
+                        report.skips.record(SkipReason::UserDeclined);
+                    }
+                    continue;
+                }
+                Err(error) => {
+                    report.duration = started.elapsed();
+                    report.unfinished = true;
+                    return Err((Box::new(report), error));
+                }
             }
-            continue;
         }
         let approved: std::collections::HashMap<_, _> = records
             .into_iter()
@@ -20214,17 +20230,33 @@ fn finish_emergency_report(
     dir_count: usize,
     scan_elapsed: Duration,
     goals: &[RecoveryGoal],
-    confirmation_error: Option<CliError>,
+    interruption: Option<(&'static str, CliError)>,
 ) -> Result<(), CliError> {
     quarantine.merge_into(&mut report);
     let coverage = receipts.coverage();
-    let result = confirmation_error.map_or_else(
-        || emergency_completion_result(&report, quarantine, goals),
-        Err,
-    );
+    let interrupted = interruption
+        .as_ref()
+        .map(|(stage, error)| (*stage, error.to_string()));
+    let result = match interruption {
+        Some((stage, error))
+            if report.items_deleted > 0
+                || report.items_failed > 0
+                || quarantine.metadata_only_entries > 0 =>
+        {
+            Err(CliError::Partial(format!(
+                "emergency recovery stopped during {stage} after {} completed and {} failed removal(s): {error}",
+                report.items_deleted, report.items_failed
+            )))
+        }
+        Some((_, error)) => Err(error),
+        None => emergency_completion_result(&report, quarantine, goals),
+    };
     match output_mode(cli) {
         OutputMode::Human => {
             print_clean_summary(&report);
+            if let Some((stage, error)) = &interrupted {
+                println!("  Recovery interrupted during {stage}: {error}");
+            }
             println!(
                 "  Emergency audit records synced: {}; unconfirmed: {}.",
                 coverage.records_synced, coverage.records_unconfirmed
@@ -20254,6 +20286,9 @@ fn finish_emergency_report(
                 clean_report_payload(plan, &report, dir_count, scan_elapsed, 0, "emergency", None);
             payload["quarantine_drain"] = quarantine.payload();
             payload["receipt_coverage"] = coverage.payload();
+            if let Some((stage, error)) = &interrupted {
+                payload["interruption"] = json!({ "stage": stage, "error": error });
+            }
             if !goals.is_empty() {
                 payload["recovery_goals"] = serde_json::to_value(goals)?;
             }
@@ -20412,6 +20447,23 @@ fn run_emergency(cli: &Cli, args: &EmergencyArgs) -> Result<(), CliError> {
             Some((root.requested.clone(), *identity))
         }),
     ));
+    let recovery_goals =
+        || emergency_recovery_goals(&recovery_roots, args, &collector, platform.as_ref());
+    let finish_before_plan =
+        |quarantine: &EmergencyQuarantineReport, goals: &[RecoveryGoal], interruption| {
+            let (plan, report) = empty_cleanup_batch(DeletionMode::Unlink);
+            finish_emergency_report(
+                cli,
+                &plan,
+                report,
+                quarantine,
+                &receipts,
+                0,
+                start.elapsed(),
+                goals,
+                interruption,
+            )
+        };
     // Scripts requesting a verified recovery can stop as soon as every
     // original root has fresh evidence for every requested resource. Ordinary
     // best-effort runs keep their candidate inventory even on healthy disks.
@@ -20419,7 +20471,7 @@ fn run_emergency(cli: &Cli, args: &EmergencyArgs) -> Result<(), CliError> {
         if !args.require_target && args.target_free_inodes.is_none() {
             return Ok(false);
         }
-        let goals = emergency_recovery_goals(&recovery_roots, args, &collector, platform.as_ref());
+        let goals = recovery_goals();
         if goals.is_empty()
             || goals
                 .iter()
@@ -20427,24 +20479,13 @@ fn run_emergency(cli: &Cli, args: &EmergencyArgs) -> Result<(), CliError> {
         {
             return Ok(false);
         }
-        let (plan, report) = empty_cleanup_batch(DeletionMode::Unlink);
-        finish_emergency_report(
-            cli,
-            &plan,
-            report,
-            quarantine,
-            &receipts,
-            0,
-            start.elapsed(),
-            &goals,
-            None,
-        )?;
+        finish_before_plan(quarantine, &goals, None)?;
         Ok(true)
     };
     if finish_if_recovered(&EmergencyQuarantineReport::default())? {
         return Ok(());
     }
-    let quarantine = drain_emergency_quarantine(
+    let quarantine = match drain_emergency_quarantine(
         &root_paths,
         args,
         |record, attempt_id, outcome| receipts.purge(record, attempt_id, outcome),
@@ -20458,7 +20499,16 @@ fn run_emergency(cli: &Cli, args: &EmergencyArgs) -> Result<(), CliError> {
                 &mut io::stderr().lock(),
             )
         },
-    )?;
+    ) {
+        Ok(report) => report,
+        Err((partial, error)) => {
+            return finish_before_plan(
+                &partial,
+                &recovery_goals(),
+                Some(("quarantine confirmation", error)),
+            );
+        }
+    };
 
     if !quarantine.removals.is_empty() && finish_if_recovered(&quarantine)? {
         return Ok(());
@@ -20481,9 +20531,19 @@ fn run_emergency(cli: &Cli, args: &EmergencyArgs) -> Result<(), CliError> {
             .collect::<HashSet<_>>(),
         opaque_pruning: matches!(config.scanner.engine, ScannerEngineMode::V2),
     };
-    let walk =
-        storage_ballast_helper::scanner::coverage::CleanupWalk::collect(walker_config, protection)
-            .map_err(|e| CliError::Runtime(e.to_string()))?;
+    let walk = match storage_ballast_helper::scanner::coverage::CleanupWalk::collect(
+        walker_config,
+        protection,
+    ) {
+        Ok(walk) => walk,
+        Err(error) => {
+            return finish_before_plan(
+                &quarantine,
+                &recovery_goals(),
+                Some(("scan", CliError::Runtime(error.to_string()))),
+            );
+        }
+    };
     let entries = &walk.entries;
     let dir_count = entries.len();
 
@@ -20498,7 +20558,7 @@ fn run_emergency(cli: &Cli, args: &EmergencyArgs) -> Result<(), CliError> {
     let registry = ArtifactPatternRegistry::default();
     warn_visibility_gap("emergency");
     let engine = ScoringEngine::from_config(&config.scoring, args.min_age);
-    let sacred_paths = active_sacred_paths(&config)?;
+    let sacred_paths = configured_sacred_paths(&config, platform.as_ref());
     let now = SystemTime::now();
 
     let scored: Vec<WalkScore> = entries
@@ -20590,7 +20650,7 @@ fn run_emergency(cli: &Cli, args: &EmergencyArgs) -> Result<(), CliError> {
                 "Config-level protections are not active in emergency mode. Only .sbh-protect marker files are honored."
             );
         }
-        let goals = emergency_recovery_goals(&recovery_roots, args, &collector, platform.as_ref());
+        let goals = recovery_goals();
         return finish_emergency_report(
             cli,
             &plan,
@@ -20645,16 +20705,7 @@ fn run_emergency(cli: &Cli, args: &EmergencyArgs) -> Result<(), CliError> {
             ongoing_protection_install_hint()
         );
     }
-    let confirmation_error = confirmation_error.map(|error| {
-        cleanup_confirmation_error(
-            error,
-            report
-                .items_deleted
-                .saturating_add(quarantine.removals.len()),
-            report.items_failed.saturating_add(quarantine.errors.len()),
-        )
-    });
-    let goals = emergency_recovery_goals(&recovery_roots, args, &collector, platform.as_ref());
+    let goals = recovery_goals();
     finish_emergency_report(
         cli,
         &plan,
@@ -20664,7 +20715,7 @@ fn run_emergency(cli: &Cli, args: &EmergencyArgs) -> Result<(), CliError> {
         dir_count,
         scan_elapsed,
         &goals,
-        confirmation_error,
+        confirmation_error.map(|error| ("deletion confirmation", error)),
     )
 }
 
