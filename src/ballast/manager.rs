@@ -942,6 +942,75 @@ impl BallastManager {
         emergency::release(self, count, &|| true)
     }
 
+    /// Release verified ballast from an explicitly selected directory without
+    /// loading configuration or creating a pool or lock file.
+    ///
+    /// No slot receives configured-pool authority: every file must prove its
+    /// header, index, original size and full allocation. The existing release
+    /// path also refuses symlinks, shared inodes and a missing or busy lock.
+    /// The requested directory spelling and physical identity are renewed
+    /// immediately before each unlink, including when the spelling is an alias.
+    pub fn release_verified_directory(directory: &Path, count: usize) -> Result<ReleaseReport> {
+        Self::release_verified_directory_guarded(directory, count, &|| true)
+    }
+
+    fn release_verified_directory_guarded(
+        directory: &Path,
+        count: usize,
+        still_allowed: &dyn Fn() -> bool,
+    ) -> Result<ReleaseReport> {
+        use super::release::BallastInventoryObservation;
+
+        let refuse = |reason: &str| SbhError::SafetyVeto {
+            path: directory.to_path_buf(),
+            reason: reason.to_string(),
+        };
+        if count == 0 {
+            return Err(refuse(
+                "verified ballast release requires a positive file count",
+            ));
+        }
+        let requested =
+            std::path::absolute(directory).map_err(|error| SbhError::io(directory, error))?;
+        let resolved = requested
+            .canonicalize()
+            .map_err(|error| SbhError::io(directory, error))?;
+        let binding = BallastInventoryObservation::capture(&resolved, 0)
+            .ok_or_else(|| refuse("cannot verify the selected ballast directory"))?;
+        // A familiar filename cannot inherit the default configuration's
+        // managed-slot permission. Zero configured slots makes every entry
+        // take the existing, fully verified surplus-ballast path.
+        let config = BallastConfig {
+            file_count: 0,
+            auto_provision: false,
+            ..BallastConfig::default()
+        };
+        let mut manager = Self::new(resolved.clone(), config)?;
+        let revoked = std::cell::Cell::new(false);
+        let resolves_to_original = || requested.canonicalize().is_ok_and(|path| path == resolved);
+        let allowed = || {
+            // A caller's permission check and native metadata reads may block.
+            // Reobserve the alias after those reads as well as before them.
+            let current = still_allowed()
+                && resolves_to_original()
+                && BallastInventoryObservation::capture(&resolved, 0)
+                    .is_some_and(|observed| binding.same_pool(observed))
+                && resolves_to_original();
+            if !current {
+                revoked.set(true);
+            }
+            current
+        };
+        let mut report = manager.release_guarded(count, &allowed)?;
+        if revoked.get() {
+            report.errors.push(
+                "selected ballast directory or release authority changed; remaining reserve retained"
+                    .to_string(),
+            );
+        }
+        Ok(report)
+    }
+
     /// Renew live daemon authority immediately before each verified unlink.
     /// Revocation retains the remaining reserve without claiming a failure or
     /// speculative freed bytes. Explicit CLI release uses its own consent.
@@ -1570,6 +1639,151 @@ mod tests {
             replenish_cooldown_minutes: 0,
             auto_provision: true,
             overrides: std::collections::BTreeMap::new(),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verified_directory_release_retains_unproven_named_files() {
+        use std::os::unix::fs::{MetadataExt, symlink};
+
+        let root = tempfile::tempdir().unwrap();
+        let pool = root.path().join("pool");
+        let mut manager = BallastManager::new_unfloored(pool.clone(), small_config()).unwrap();
+        assert_eq!(manager.provision(None).unwrap().files_created, 3);
+        let slot = |index| pool.join(ballast_file_name(index));
+        fs::write(slot(2), b"not a ballast header").unwrap();
+        let linked = root.path().join("shared-reserve");
+        fs::hard_link(slot(3), &linked).unwrap();
+        let linked_bytes = fs::read(&linked).unwrap();
+        fs::copy(slot(1), slot(4)).unwrap(); // The header belongs to index 1.
+        let sparse_size = 8 * 1024 * 1024;
+        let mut sparse = File::create(slot(5)).unwrap();
+        sparse
+            .write_all(&ballast_header_buffer(5, sparse_size).unwrap())
+            .unwrap();
+        sparse.set_len(sparse_size).unwrap();
+        sparse.sync_all().unwrap();
+        assert!(sparse.metadata().unwrap().blocks().saturating_mul(512) < sparse_size);
+        let outside = root.path().join("ordinary-data");
+        fs::write(&outside, b"keep me").unwrap();
+        symlink(&outside, slot(6)).unwrap();
+        fs::write(pool.join("notes.txt"), b"ordinary pool neighbor").unwrap();
+        let lock_inode = fs::metadata(pool.join(".lock")).unwrap().ino();
+
+        let report = BallastManager::release_verified_directory(&pool, usize::MAX).unwrap();
+        assert_eq!(report.files_released, 1);
+        assert_eq!(report.bytes_freed, small_config().file_size_bytes);
+        assert_eq!(
+            report.released,
+            vec![(slot(1), small_config().file_size_bytes)]
+        );
+        assert!(!report.errors.is_empty());
+        assert!(!slot(1).exists());
+        assert_eq!(fs::read(slot(2)).unwrap(), b"not a ballast header");
+        assert_eq!(fs::read(&linked).unwrap(), linked_bytes);
+        assert_eq!(fs::metadata(slot(3)).unwrap().nlink(), 2);
+        assert!(slot(4).exists());
+        assert_eq!(fs::metadata(slot(5)).unwrap().len(), sparse_size);
+        assert!(
+            fs::symlink_metadata(slot(6))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read(&outside).unwrap(), b"keep me");
+        assert_eq!(
+            fs::read(pool.join("notes.txt")).unwrap(),
+            b"ordinary pool neighbor"
+        );
+        assert_eq!(fs::metadata(pool.join(".lock")).unwrap().ino(), lock_inode);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verified_directory_release_stops_after_alias_or_pool_replacement() {
+        use std::os::unix::fs::symlink;
+
+        for replace_alias in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let pool = root.path().join("pool");
+            let peer = root.path().join("peer");
+            for path in [&pool, &peer] {
+                let mut manager =
+                    BallastManager::new_unfloored(path.clone(), small_config()).unwrap();
+                assert_eq!(manager.provision(None).unwrap().files_created, 3);
+            }
+            let alias = root.path().join("alias");
+            symlink(&pool, &alias).unwrap();
+            let requested = if replace_alias { &alias } else { &pool };
+            let retained = root.path().join("retained-pool");
+            let changed = std::cell::Cell::new(false);
+            let report = BallastManager::release_verified_directory_guarded(requested, 3, &|| {
+                if !changed.get() && !pool.join(ballast_file_name(3)).exists() {
+                    changed.set(true);
+                    if replace_alias {
+                        let replacement = root.path().join("new-alias");
+                        symlink(&peer, &replacement).unwrap();
+                        fs::rename(replacement, &alias).unwrap();
+                    } else {
+                        fs::rename(&pool, &retained).unwrap();
+                        fs::rename(&peer, &pool).unwrap();
+                    }
+                }
+                true
+            })
+            .unwrap();
+            assert!(changed.get());
+            assert_eq!(report.files_released, 1);
+            assert_eq!(report.bytes_freed, small_config().file_size_bytes);
+            assert_eq!(report.released.len(), 1);
+            assert!(report.errors.iter().any(|error| error.contains("changed")));
+            let original = if replace_alias { &pool } else { &retained };
+            let replacement = if replace_alias { &peer } else { &pool };
+            for index in 1..=2 {
+                assert!(original.join(ballast_file_name(index)).exists());
+            }
+            assert!(!original.join(ballast_file_name(3)).exists());
+            for index in 1..=3 {
+                assert!(replacement.join(ballast_file_name(index)).exists());
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verified_directory_release_never_creates_a_pool_or_lock_and_never_waits_for_one() {
+        use rustix::fs::{FlockOperation, flock};
+
+        let root = tempfile::tempdir().unwrap();
+        let missing = root.path().join("missing");
+        assert!(BallastManager::release_verified_directory(&missing, 0).is_err());
+        assert!(BallastManager::release_verified_directory(&missing, 1).is_err());
+        assert!(!missing.exists());
+        let empty = root.path().join("empty");
+        fs::create_dir(&empty).unwrap();
+        assert_eq!(
+            BallastManager::release_verified_directory(&empty, 1)
+                .unwrap()
+                .files_released,
+            0
+        );
+        assert!(fs::read_dir(&empty).unwrap().next().is_none());
+
+        let pool = root.path().join("pool");
+        let mut manager = BallastManager::new_unfloored(pool.clone(), small_config()).unwrap();
+        assert_eq!(manager.provision(None).unwrap().files_created, 3);
+        let lock = File::open(pool.join(".lock")).unwrap();
+        flock(&lock, FlockOperation::NonBlockingLockExclusive).unwrap();
+        let busy = BallastManager::release_verified_directory(&pool, 1).unwrap_err();
+        assert!(busy.to_string().contains("busy"));
+        flock(&lock, FlockOperation::Unlock).unwrap();
+        fs::rename(pool.join(".lock"), pool.join("saved-lock")).unwrap();
+        let missing_lock = BallastManager::release_verified_directory(&pool, 1).unwrap_err();
+        assert!(missing_lock.to_string().contains("lock is missing"));
+        assert!(!pool.join(".lock").exists());
+        for index in 1..=3 {
+            assert!(pool.join(ballast_file_name(index)).exists());
         }
     }
 

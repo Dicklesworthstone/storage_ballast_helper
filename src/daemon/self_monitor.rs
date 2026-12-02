@@ -963,8 +963,7 @@ impl MountRateObservation {
         // IDs and read-only flags. Physical directory identity and capacity
         // remain comparable to a foreground caller in the host namespace.
         let mount = identity_for_path(&capacity.mount_point, true).ok()?;
-        (self.device_id == mount.device_id
-            && self.mount_inode == mount.inode
+        ((self.device_id, self.mount_inode) == (mount.device_id, mount.inode)
             && self.device_id == identity_for_path(target, true).ok()?.device_id)
             .then_some(age)
     }

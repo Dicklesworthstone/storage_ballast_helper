@@ -22,7 +22,7 @@ use storage_ballast_helper::ballast::coordinator::{
     resolve_configured_pool_alias,
 };
 use storage_ballast_helper::ballast::manager::{
-    BallastAvailability, BallastHealth, BallastManager,
+    BallastAvailability, BallastHealth, BallastManager, ReleaseReport,
 };
 use storage_ballast_helper::cli::RELEASE_REPOSITORY;
 use storage_ballast_helper::cli::emergency_receipt::EmergencyReceipts;
@@ -752,6 +752,10 @@ struct ReleaseBallastArgs {
     /// Number of ballast files to release.
     #[arg(value_name = "COUNT")]
     count: usize,
+    /// Release only verified ballast from this directory without loading config.
+    /// Uses its existing lock; damaged, sparse, shared and unknown files are kept.
+    #[arg(long, value_name = "DIR", conflicts_with = "mount")]
+    directory: Option<PathBuf>,
     #[command(flatten)]
     scope: BallastMountArgs,
 }
@@ -9219,8 +9223,97 @@ impl<'a> ScopedBallast<'a> {
     }
 }
 
+fn verified_ballast_release_result(
+    report: &ReleaseReport,
+    requested: usize,
+) -> Result<(), CliError> {
+    if report.errors.is_empty() && report.files_released == requested {
+        return Ok(());
+    }
+    let detail = if report.errors.is_empty() {
+        "not enough verified ballast files are available".to_string()
+    } else {
+        report.errors.join("; ")
+    };
+    let message = format!(
+        "released {} of {requested} requested verified ballast file(s): {detail}",
+        report.files_released,
+    );
+    Err(if report.files_released > 0 {
+        CliError::Partial(message)
+    } else if report.errors.is_empty() {
+        CliError::User(message)
+    } else {
+        CliError::Runtime(message)
+    })
+}
+
+fn run_verified_ballast_release(cli: &Cli, directory: &Path, count: usize) -> Result<(), CliError> {
+    let execution = if count == 0 {
+        Err(CliError::User("release count must be > 0".to_string()))
+    } else {
+        BallastManager::release_verified_directory(directory, count)
+            .map_err(|error| CliError::Runtime(error.to_string()))
+    };
+    let (report, result) = match execution {
+        Ok(report) => {
+            let result = verified_ballast_release_result(&report, count);
+            (Some(report), result)
+        }
+        Err(error) => (None, Err(error)),
+    };
+    match output_mode(cli) {
+        OutputMode::Human => {
+            if let Some(report) = &report {
+                println!("Verified ballast release from {}:", directory.display());
+                println!(
+                    "  Files released: {} of {count} requested",
+                    report.files_released
+                );
+                println!(
+                    "  Allocated bytes released (estimate): {}",
+                    format_bytes(report.bytes_freed)
+                );
+                for warning in &report.warnings {
+                    eprintln!("  Warning: {warning}");
+                }
+                for error in &report.errors {
+                    eprintln!("  Error: {error}");
+                }
+            }
+        }
+        OutputMode::Json => {
+            let released: Vec<_> = report
+                .iter()
+                .flat_map(|report| &report.released)
+                .map(|(path, bytes)| json!({"path": path.to_string_lossy(), "size_bytes": bytes}))
+                .collect();
+            write_json_line(&json!({
+                "command": "ballast release",
+                "mode": "verified_directory",
+                "directory": directory.to_string_lossy(),
+                "requested": count,
+                "files_released": report.as_ref().map_or(0, |report| report.files_released),
+                "bytes_freed": report.as_ref().map_or(0, |report| report.bytes_freed),
+                "bytes_basis": "allocated_estimate",
+                "released": released,
+                "warnings": report.as_ref().map_or(&[][..], |report| report.warnings.as_slice()),
+                "errors": report.as_ref().map_or(&[][..], |report| report.errors.as_slice()),
+                "error": result.as_ref().err().map(ToString::to_string),
+                "exit_code": result.as_ref().err().map_or(0, CliError::exit_code),
+            }))?;
+        }
+    }
+    result
+}
+
 #[allow(clippy::too_many_lines)]
 fn run_ballast(cli: &Cli, args: &BallastArgs) -> Result<(), CliError> {
+    if let Some(BallastCommand::Release(release)) = &args.command
+        && let Some(directory) = &release.directory
+    {
+        return run_verified_ballast_release(cli, directory, release.count);
+    }
     if let Some(scoped) = args.command.as_ref().and_then(ScopedBallast::from_command) {
         return scoped.run(cli);
     }
@@ -20248,7 +20341,9 @@ fn emergency_quarantine_origin_selected(roots: &[CleanupRoot], record: &Quaranti
             .filter_map(Path::parent)
             .any(|parent| {
                 parent.starts_with(scope)
-                    || requested.as_deref().is_some_and(|path| parent.starts_with(path))
+                    || requested
+                        .as_deref()
+                        .is_some_and(|path| parent.starts_with(path))
             })
     })
 }
@@ -20353,7 +20448,8 @@ fn drain_emergency_quarantine(
                 continue;
             }
             report.candidates_count = report.candidates_count.saturating_add(1);
-            let Some((parent, parent_identity)) = emergency_quarantine_parent(&scopes, &record) else {
+            let Some((parent, parent_identity)) = emergency_quarantine_parent(&scopes, &record)
+            else {
                 report.skips.record(SkipReason::IdentityUnavailable);
                 report.deferred_entries = report.deferred_entries.saturating_add(1);
                 report.unfinished = true;
@@ -20377,7 +20473,10 @@ fn drain_emergency_quarantine(
             continue;
         }
         if !args.yes {
-            let mut reviewed: Vec<_> = approved.values().map(|entry| entry.record.clone()).collect();
+            let mut reviewed: Vec<_> = approved
+                .values()
+                .map(|entry| entry.record.clone())
+                .collect();
             reviewed.sort_by(|left, right| left.decision_id.cmp(&right.decision_id));
             let base = store
                 .root()
@@ -20421,7 +20520,10 @@ fn drain_emergency_quarantine(
                 continue;
             }
         };
-        if emergency_quarantine_store_binding(&store).ok().flatten().as_ref()
+        if emergency_quarantine_store_binding(&store)
+            .ok()
+            .flatten()
+            .as_ref()
             != Some(&store_binding)
         {
             for _ in &approved {
@@ -20452,7 +20554,10 @@ fn drain_emergency_quarantine(
                 // Capacity reads can block. Renew both the selected origin and
                 // the outer store afterwards, before any payload mutation.
                 if !reviewed.still_current(&scopes, fresh)
-                    || emergency_quarantine_store_binding(&store).ok().flatten().as_ref()
+                    || emergency_quarantine_store_binding(&store)
+                        .ok()
+                        .flatten()
+                        .as_ref()
                         != Some(&store_binding)
                 {
                     pressure_hold = Some(SkipReason::IdentityMismatch);
@@ -23245,6 +23350,49 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn explicit_ballast_directory_is_release_only_and_excludes_mount_scope() {
+        let cli = Cli::try_parse_from([
+            "sbh",
+            "ballast",
+            "release",
+            "2",
+            "--directory",
+            "/data/reserve pool",
+        ])
+        .unwrap();
+        let Command::Ballast(args) = cli.command else {
+            panic!("expected ballast command");
+        };
+        let Some(BallastCommand::Release(release)) = args.command else {
+            panic!("expected ballast release");
+        };
+        assert_eq!(release.count, 2);
+        assert_eq!(
+            release.directory.as_deref(),
+            Some(Path::new("/data/reserve pool"))
+        );
+        assert!(release.scope.mount.is_none());
+        for command in ["status", "provision", "replenish", "verify"] {
+            assert!(
+                Cli::try_parse_from(["sbh", "ballast", command, "--directory", "/pool"]).is_err()
+            );
+        }
+        assert!(
+            Cli::try_parse_from([
+                "sbh",
+                "ballast",
+                "release",
+                "1",
+                "--directory",
+                "/pool",
+                "--mount",
+                "/",
+            ])
+            .is_err()
+        );
     }
 
     #[test]
@@ -27100,20 +27248,36 @@ mod tests {
                 emergency_mutation_skip(&roots, &collector, platform.as_ref(), path, &args)
             },
             |_, _| panic!("--yes must not prompt"),
-        ).unwrap();
+        )
+        .unwrap();
         assert_eq!(report.candidates_count, 1);
         assert_eq!(report.removals.len(), 1);
-        assert_eq!(report.deferred_entries, 0, "unrelated entries are outside this drain");
+        assert_eq!(
+            report.deferred_entries, 0,
+            "unrelated entries are outside this drain"
+        );
         assert!(!report.unfinished);
         assert!(report.errors.is_empty());
         assert!(store.record(&selected.decision_id).unwrap().is_none());
-        assert_eq!(store.record(&unrelated.decision_id).unwrap().unwrap(), unrelated);
-        assert_eq!(std::fs::read(unrelated.quarantine_path.join("a.o")).unwrap(), b"obj");
-        assert_eq!(std::fs::read(selected.original_path.join("new.o")).unwrap(), b"new build");
+        assert_eq!(
+            store.record(&unrelated.decision_id).unwrap().unwrap(),
+            unrelated
+        );
+        assert_eq!(
+            std::fs::read(unrelated.quarantine_path.join("a.o")).unwrap(),
+            b"obj"
+        );
+        assert_eq!(
+            std::fs::read(selected.original_path.join("new.o")).unwrap(),
+            b"new build"
+        );
     }
 
     #[cfg(unix)]
-    fn ancestor_quarantine_fixture(base: &Path, origin: &Path) -> (QuarantineStore, QuarantineRecord) {
+    fn ancestor_quarantine_fixture(
+        base: &Path,
+        origin: &Path,
+    ) -> (QuarantineStore, QuarantineRecord) {
         use storage_ballast_helper::scanner::deletion::CheckedDeletion;
 
         let target = origin.join("target");
@@ -27130,7 +27294,10 @@ mod tests {
             },
             None,
         );
-        assert_eq!(executor.delete_candidate_checked(&candidate, None).unwrap(), CheckedDeletion::Quarantined);
+        assert_eq!(
+            executor.delete_candidate_checked(&candidate, None).unwrap(),
+            CheckedDeletion::Quarantined
+        );
         let store = QuarantineStore::under(base);
         let record = store.record_for_path(&target).unwrap().unwrap();
         (store, record)
@@ -27156,7 +27323,8 @@ mod tests {
                 assert_eq!(records, std::slice::from_ref(&selected));
                 Ok(true)
             },
-        ).unwrap();
+        )
+        .unwrap();
         assert_eq!(prompts, 1);
         assert_eq!(report.candidates_count, 1);
         assert_eq!(report.removals.len(), 1);
@@ -27198,12 +27366,19 @@ mod tests {
                     }
                     Ok(true)
                 },
-            ).unwrap();
+            )
+            .unwrap();
             assert!(report.removals.is_empty(), "{replacement}");
             assert!(report.unfinished, "{replacement}");
             assert_eq!(report.deferred_entries, 1, "{replacement}");
-            assert_eq!(store.record(&selected.decision_id).unwrap().unwrap(), selected);
-            assert_eq!(std::fs::read(selected.quarantine_path.join("a.o")).unwrap(), b"obj");
+            assert_eq!(
+                store.record(&selected.decision_id).unwrap().unwrap(),
+                selected
+            );
+            assert_eq!(
+                std::fs::read(selected.quarantine_path.join("a.o")).unwrap(),
+                b"obj"
+            );
         }
     }
 
@@ -27227,13 +27402,20 @@ mod tests {
                 ancestor_quarantine_fixture(&base, &base.join("sibling"));
                 Ok(true)
             },
-        ).unwrap();
+        )
+        .unwrap();
         assert_eq!(report.removals.len(), 1);
-        assert_eq!(report.deferred_entries, 1, "only the in-scope arrival is deferred");
+        assert_eq!(
+            report.deferred_entries, 1,
+            "only the in-scope arrival is deferred"
+        );
         assert!(report.unfinished);
         assert!(store.record(&selected.decision_id).unwrap().is_none());
         let arriving = arriving.unwrap();
-        assert_eq!(store.record(&arriving.decision_id).unwrap().unwrap(), arriving);
+        assert_eq!(
+            store.record(&arriving.decision_id).unwrap().unwrap(),
+            arriving
+        );
         assert_eq!(store.records().unwrap().len(), 2);
     }
 
@@ -27276,7 +27458,11 @@ mod tests {
             std::fs::read(retained.join(&selected.decision_id).join("target/a.o")).unwrap(),
             b"obj"
         );
-        assert!(retained.join(format!("{}.intact", selected.decision_id)).exists());
+        assert!(
+            retained
+                .join(format!("{}.intact", selected.decision_id))
+                .exists()
+        );
     }
 
     #[cfg(unix)]
@@ -27317,8 +27503,18 @@ mod tests {
         assert_eq!(report.deferred_entries, 0);
         assert!(!report.unfinished);
         assert!(report.errors.is_empty());
-        assert!(aliased_store.record(&aliased.decision_id).unwrap().is_none());
-        assert!(canonical_store.record(&canonical.decision_id).unwrap().is_none());
+        assert!(
+            aliased_store
+                .record(&aliased.decision_id)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            canonical_store
+                .record(&canonical.decision_id)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[cfg(unix)]
@@ -27393,7 +27589,10 @@ mod tests {
             assert!(report.removals.is_empty());
             assert!(report.unfinished);
             assert_eq!(report.deferred_entries, 1);
-            assert_eq!(store.record(&selected.decision_id).unwrap().unwrap(), selected);
+            assert_eq!(
+                store.record(&selected.decision_id).unwrap().unwrap(),
+                selected
+            );
         }
     }
 

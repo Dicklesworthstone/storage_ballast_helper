@@ -450,6 +450,7 @@ including `--auto --dry-run --json`.
 | `sbh ballast status` | Show per-volume ballast inventory |
 | `sbh ballast provision` | Create ballast pools/files idempotently |
 | `sbh ballast release N [--mount MOUNT]` | Release N files from the configured pool, or ask the running daemon to release them on one mount |
+| `sbh ballast release N --directory DIR` | Release verified reserve from an explicit pool even when configuration is unreadable |
 | `sbh ballast replenish [--mount MOUNT]` | Rebuild the configured pool, or ask the running daemon to run a replenishment step on one mount |
 | `sbh ballast verify` | Verify ballast integrity |
 | `sbh protect <path>` | Add `.sbh-protect` marker |
@@ -624,6 +625,27 @@ The tables are generated from the dashboard's keymap (`sbh docs --section dashbo
 <!-- sbh-docs:end -->
 
 To operate on a specific volume from the CLI, copy its exact absolute mount point from `sbh ballast status`. With the daemon running, `sbh ballast release 2 --mount /data` and `sbh ballast replenish --mount /data` use its control socket. With the daemon stopped, scoped release discovers the selected pool from the current configuration and releases its verified reserve directly, including when `ballast.auto_provision` is disabled. It checks the requested mount and daemon lock throughout the release. The JSON receipt for a direct release carries `result.offline: true`. Both routes report the number of files released and bytes freed, and a partially fulfilled request exits nonzero. Without `--mount`, these commands operate directly on the configured local pool.
+
+If configuration is broken or unavailable, select the reserve directory explicitly:
+
+```bash
+sbh ballast release 2 --directory /data/.sbh/ballast
+```
+
+On Linux and macOS, this release-only route does not load configuration or
+create a directory, lock, or ballast file. It uses the pool's existing
+nonblocking lock and verifies every file's ballast header, index, original
+size, full allocation, and identity. Damaged, sparse, hardlinked, symlinked,
+and unrecognized files are retained; a ballast-looking filename alone grants
+no permission. Directory aliases are supported and rechecked before each
+removal. `--directory` cannot be combined with `--mount` or used to replenish.
+
+Add `--json` for `mode: "verified_directory"`, the actual released paths,
+counts, errors, and an allocated-byte estimate. A partially completed request
+exits `4`; an empty verified reserve exits `1`, and a refused or failed release
+with no removals exits `2`. A missing or busy pool lock never causes the
+command to initialize or wait for another writer. Reported bytes remain an
+estimate because filesystem snapshots can retain blocks after unlink.
 
 When you confirm a ballast action (`x`, `Shift-X`, or `p` followed by `Enter`), the dashboard sends it to the running daemon for the selected mount. With the daemon stopped, the dashboard rereads the configuration and checks which reserve directory currently serves that mount. If it still matches the displayed directory, the dashboard applies the volume's configured reserve size and free-space floor. The dashboard shows the outcome in a notification.
 

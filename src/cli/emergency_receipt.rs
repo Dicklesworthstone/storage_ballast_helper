@@ -323,9 +323,8 @@ fn open_durable_directory(
     follow_leaf: bool,
     sync: &mut impl FnMut(&File) -> io::Result<()>,
 ) -> io::Result<File> {
-    let flags = libc::O_DIRECTORY
-        | libc::O_NONBLOCK
-        | if follow_leaf { 0 } else { libc::O_NOFOLLOW };
+    let flags =
+        libc::O_DIRECTORY | libc::O_NONBLOCK | if follow_leaf { 0 } else { libc::O_NOFOLLOW };
     match fs::OpenOptions::new()
         .read(true)
         .custom_flags(flags)
@@ -559,18 +558,18 @@ fn timestamp(time: SystemTime) -> String {
 // entries, and mark it explicitly when the original command line is larger.
 fn argv_prefix(args: impl Iterator<Item = OsString>) -> (Vec<String>, usize) {
     let mut left = MAX_ARGV_BYTES;
-    let mut argv = Vec::new();
+    let mut prefix = Vec::new();
     let mut original_bytes = 0;
     for arg in args {
         let bytes = arg.as_os_str().as_bytes();
         original_bytes += bytes.len() + 1;
         if left > 0 {
             let end = bytes.len().min(left - 1);
-            argv.push(String::from_utf8_lossy(&bytes[..end]).into_owned());
+            prefix.push(String::from_utf8_lossy(&bytes[..end]).into_owned());
             left -= end + 1;
         }
     }
-    (argv, original_bytes)
+    (prefix, original_bytes)
 }
 
 fn invocation() -> Value {

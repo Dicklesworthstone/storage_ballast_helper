@@ -57,6 +57,190 @@ fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
+#[cfg(unix)]
+fn verified_ballast_fixture(root: &Path, count: usize) -> PathBuf {
+    use storage_ballast_helper::ballast::manager::BallastManager;
+    use storage_ballast_helper::core::config::BallastConfig;
+
+    let pool = root.join("verified-reserve");
+    let config = BallastConfig {
+        file_count: count,
+        file_size_bytes: 12_288,
+        ..BallastConfig::default()
+    };
+    let mut manager = BallastManager::new(pool.clone(), config).unwrap();
+    manager.set_provision_floor(0.0);
+    assert_eq!(manager.provision(None).unwrap().files_created, count);
+    pool
+}
+
+#[cfg(unix)]
+#[test]
+fn explicit_ballast_directory_release_works_with_broken_or_missing_config() {
+    use std::os::unix::fs::{MetadataExt, symlink};
+
+    let dir = disk_tempdir();
+    let pool = verified_ballast_fixture(dir.path(), 2);
+    let alias = dir.path().join("reserve-alias");
+    symlink(&pool, &alias).unwrap();
+    let config = dir.path().join("broken.toml");
+    let invalid = b"[paths\nthis is not valid TOML";
+    fs::write(&config, invalid).unwrap();
+    let lock_inode = fs::metadata(pool.join(".lock")).unwrap().ino();
+    let output = sbh(
+        &config,
+        &[
+            "--json",
+            "ballast",
+            "release",
+            "1",
+            "--directory",
+            alias.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let payload: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(payload["mode"], "verified_directory");
+    assert_eq!(payload["directory"], alias.to_str().unwrap());
+    assert_eq!(payload["files_released"], 1);
+    assert_eq!(payload["bytes_freed"], 12_288);
+    assert_eq!(payload["bytes_basis"], "allocated_estimate");
+    assert_eq!(payload["released"].as_array().unwrap().len(), 1);
+    assert_eq!(payload["exit_code"], 0);
+    assert!(!pool.join("SBH_BALLAST_FILE_00002.dat").exists());
+    assert!(pool.join("SBH_BALLAST_FILE_00001.dat").exists());
+    assert_eq!(fs::read(&config).unwrap(), invalid);
+    // The explicit directory opt-in alone bypasses configuration. Ordinary
+    // release still refuses the malformed configured environment.
+    assert_eq!(
+        sbh(&config, &["ballast", "release", "1"]).status.code(),
+        Some(2)
+    );
+    assert!(pool.join("SBH_BALLAST_FILE_00001.dat").exists());
+    let missing_config = dir.path().join("missing-config.toml");
+    let output = sbh(
+        &missing_config,
+        &[
+            "ballast",
+            "release",
+            "1",
+            "--directory",
+            pool.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(stdout(&output).contains("Verified ballast release"));
+    assert!(stdout(&output).contains("Allocated bytes released (estimate)"));
+    assert!(!missing_config.exists());
+    assert!(!pool.join("SBH_BALLAST_FILE_00001.dat").exists());
+    assert_eq!(fs::metadata(pool.join(".lock")).unwrap().ino(), lock_inode);
+}
+
+#[cfg(unix)]
+#[test]
+fn explicit_ballast_directory_release_preserves_partial_and_refused_results() {
+    for corrupt in [false, true] {
+        let dir = disk_tempdir();
+        let pool = verified_ballast_fixture(dir.path(), if corrupt { 2 } else { 1 });
+        let invalid_file = pool.join("SBH_BALLAST_FILE_00002.dat");
+        if corrupt {
+            fs::write(&invalid_file, b"unrelated data with a familiar filename").unwrap();
+        }
+        let config = dir.path().join("broken.toml");
+        fs::write(&config, "[broken").unwrap();
+        let release = |count| {
+            sbh(
+                &config,
+                &[
+                    "--json",
+                    "ballast",
+                    "release",
+                    count,
+                    "--directory",
+                    pool.to_str().unwrap(),
+                ],
+            )
+        };
+        let partial = release("2");
+        assert_eq!(partial.status.code(), Some(4), "{partial:?}");
+        let payload: serde_json::Value = serde_json::from_slice(&partial.stdout).unwrap();
+        assert_eq!(payload["requested"], 2);
+        assert_eq!(payload["files_released"], 1);
+        assert_eq!(payload["bytes_freed"], 12_288);
+        assert_eq!(payload["released"].as_array().unwrap().len(), 1);
+        assert_eq!(payload["exit_code"], 4);
+        assert!(!pool.join("SBH_BALLAST_FILE_00001.dat").exists());
+        let refused = release("1");
+        let expected = if corrupt { 2 } else { 1 };
+        assert_eq!(refused.status.code(), Some(expected), "{refused:?}");
+        let payload: serde_json::Value = serde_json::from_slice(&refused.stdout).unwrap();
+        assert_eq!(payload["files_released"], 0);
+        assert_eq!(payload["bytes_freed"], 0);
+        assert_eq!(payload["exit_code"], expected);
+        if corrupt {
+            assert_eq!(
+                fs::read(&invalid_file).unwrap(),
+                b"unrelated data with a familiar filename"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn explicit_ballast_directory_release_never_initializes_missing_reserve_state() {
+    let dir = disk_tempdir();
+    let config = dir.path().join("broken.toml");
+    fs::write(&config, "[broken").unwrap();
+    let missing = dir.path().join("absent-pool");
+    let empty = dir.path().join("ordinary-directory");
+    fs::create_dir(&empty).unwrap();
+    fs::write(empty.join("notes.txt"), b"keep this directory unchanged").unwrap();
+    for (count, directory, expected) in [("0", &missing, 1), ("1", &missing, 2), ("1", &empty, 1)] {
+        let output = sbh(
+            &config,
+            &[
+                "--json",
+                "ballast",
+                "release",
+                count,
+                "--directory",
+                directory.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(output.status.code(), Some(expected), "{output:?}");
+        let payload: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(payload["exit_code"], expected);
+        assert_eq!(payload["files_released"], 0);
+        assert_eq!(payload["bytes_freed"], 0);
+    }
+    assert!(!missing.exists());
+    assert!(!empty.join(".lock").exists());
+    assert_eq!(
+        fs::read(empty.join("notes.txt")).unwrap(),
+        b"keep this directory unchanged"
+    );
+    let pool = verified_ballast_fixture(dir.path(), 1);
+    fs::rename(pool.join(".lock"), pool.join("saved-lock")).unwrap();
+    let output = sbh(
+        &config,
+        &[
+            "--json",
+            "ballast",
+            "release",
+            "1",
+            "--directory",
+            pool.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let payload: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(payload["files_released"], 0);
+    assert_eq!(payload["exit_code"], 2);
+    assert!(!pool.join(".lock").exists());
+    assert!(pool.join("SBH_BALLAST_FILE_00001.dat").exists());
+}
+
 /// `check --need` above what the volume has is a pressure condition: exit 1
 /// (not the I/O class), and the report is on stdout.
 #[test]
