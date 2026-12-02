@@ -517,7 +517,11 @@ impl QuarantineStore {
         // Best-effort: if the marker cannot be written the drain still
         // continues, it just retries this entry next sweep instead of
         // cooling down. Never fail a drain over bookkeeping.
-        let _ = safety::write_json(&self.stuck_path(&record.decision_id), &marker);
+        // Selected-inventory callers may supply an invalid decision ID.
+        // A refused purge must not turn its error bookkeeping into a path escape.
+        if safety::validate_id(&record.decision_id).is_ok() {
+            let _ = safety::write_json(&self.stuck_path(&record.decision_id), &marker);
+        }
         marker
     }
 
@@ -943,18 +947,42 @@ impl QuarantineStore {
     pub fn drain_emergency_with_receipts(
         &self,
         now_unix: u64,
+        select: impl FnMut(&QuarantineRecord) -> bool,
+        gate: impl FnMut(&QuarantineRecord) -> bool,
+        receipt: impl FnMut(&QuarantineRecord, &str, QuarantineReceiptOutcome<'_>),
+    ) -> Result<DrainOutcome> {
+        Ok(self.drain_emergency_records_with_receipts(
+            &self.records()?,
+            now_unix,
+            select,
+            gate,
+            receipt,
+        ))
+    }
+
+    /// Drain only the caller's selected inventory, with the same locked manifest,
+    /// payload identity, receipt and live-authority checks as an emergency sweep.
+    ///
+    /// An ancestor store can contain unrelated scan roots' payloads. Omitting
+    /// those records avoids spending this drain's budget or reporting them as
+    /// deferred work. Supplied records are discovery evidence only: each is
+    /// reopened and must still match the store's fresh manifest before mutation.
+    pub fn drain_emergency_records_with_receipts(
+        &self,
+        records: &[QuarantineRecord],
+        now_unix: u64,
         mut select: impl FnMut(&QuarantineRecord) -> bool,
         mut gate: impl FnMut(&QuarantineRecord) -> bool,
         mut receipt: impl FnMut(&QuarantineRecord, &str, QuarantineReceiptOutcome<'_>),
-    ) -> Result<DrainOutcome> {
-        Ok(self.drain_pressure_records(
-            &self.records()?,
+    ) -> DrainOutcome {
+        self.drain_pressure_records(
+            records,
             now_unix,
             SweepMode::OperatorEmergency,
             &mut select,
             &mut gate,
             Some(&mut receipt),
-        ))
+        )
     }
 
     fn drain_pressure_records(
@@ -1210,6 +1238,36 @@ mod tests {
             fs::write(root.join("deep").join(format!("f{i}")), vec![b'x'; 100 + i]).unwrap();
         }
         root
+    }
+
+    #[test]
+    fn selected_emergency_inventory_rejects_ids_without_writing_outside_store() {
+        let directory = tempfile::tempdir().unwrap();
+        let base = directory.path().canonicalize().unwrap();
+        let store = QuarantineStore::at(base.join("quarantine"));
+        let payload = tree(&base, "target", 1);
+        let selected = store
+            .quarantine(&payload, "held", 100, Duration::ZERO, None)
+            .unwrap();
+        for id in [
+            "../outside".to_string(),
+            base.join("outside").to_string_lossy().into_owned(),
+        ] {
+            let mut forged = selected.clone();
+            forged.decision_id = id;
+            let drained = store.drain_emergency_records_with_receipts(
+                &[forged],
+                0,
+                |_| true,
+                |_| true,
+                |_, _, _| panic!("invalid record must not begin a removal"),
+            );
+            assert_eq!(drained.failures.len(), 1);
+            assert_eq!(drained.entries, 0);
+            assert!(!base.join("outside.stuck").exists());
+            assert_eq!(store.record("held").unwrap().unwrap(), selected);
+            assert!(selected.quarantine_path.join("deep/f0").exists());
+        }
     }
 
     fn tree_digest(root: &Path) -> BTreeSet<(PathBuf, Vec<u8>)> {

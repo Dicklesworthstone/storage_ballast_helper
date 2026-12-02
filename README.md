@@ -1675,7 +1675,7 @@ Quarantined space is reclaimable on demand:
 | --- | --- |
 | Green or Yellow | Background sweeps are due once a minute. They remove entries older than `scanner.quarantine_ttl_hours` and cap the store at `scanner.quarantine_max_bytes_pct` of the volume (oldest first). |
 | Orange, Red, Critical | A bounded background sweep gives existing quarantine the first opportunity to reclaim space on its filesystem. Fresh cleanup resumes when that opportunity ends; new candidates are removed for good (`Unlink`). |
-| `sbh emergency` | Drains every quarantine under the scan roots before it scans anything. |
+| `sbh emergency` | Drains selected quarantined artifacts before scanning, including matching entries in same-filesystem ancestor stores. |
 
 Daemon quarantine sweeps respect the live policy and dry-run setting. Canary,
 Observe, FallbackSafe, and dry-run retain quarantined payloads while still
@@ -2518,7 +2518,14 @@ the flag keeps the usual byte-only stopping rule.
 **Emergency escalation:** unlike `sbh clean`, emergency mode also acts on candidates whose decision-theoretic outcome is `Review` (score cleared the threshold and nothing vetoed them, but the keep-vs-delete loss margin was too ambiguous for unattended deletion). `Review` means "a human should look" — in emergency mode the human *is* looking, via the interactive confirmation or an explicit `--yes`. Without this escalation, a candidate corpus that is 100% `Review` would make the last line of defence a silent no-op on a critically full disk. Unambiguous `Delete` decisions are still executed first; every hard safety rail (vetoes, sacred paths, `.sbh-protect` markers, and the `.git`/Cargo-manifest/source-tree/open-file/active-lease pre-flight checks) applies unchanged.
 
 Emergency confirmation also covers permanent removal of quarantined undo
-copies. Noninteractive use requires `--yes` before any drain; interactive use
+copies. When a requested directory is below an earlier cleanup root, emergency
+also searches that filesystem's ancestor stores for entries originally beneath
+the requested directory. A shared store's unrelated entries remain available to
+undo. The command renews the selected scope, original parent and store identity
+before removing each reviewed payload; a missing or changed parent cannot
+authorize removal.
+
+Noninteractive use requires `--yes` before any drain; interactive use
 asks separately before removing the reviewed quarantine entries. Refusing
 that prompt preserves them. Draining honors the target on each filesystem and
 stops on missing capacity evidence. Completed removals contribute to the

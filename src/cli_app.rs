@@ -20203,6 +20203,103 @@ fn confirmed_quarantine_record(reviewed: &QuarantineRecord, fresh: &QuarantineRe
         && reviewed.decision == fresh.decision
 }
 
+/// Quarantine may live under a former scan root above the requested path.
+/// Discover only known store locations on the selected filesystem; their
+/// location never grants authority over other original paths held there.
+fn emergency_quarantine_stores(roots: &[CleanupRoot]) -> BTreeSet<PathBuf> {
+    use storage_ballast_helper::scanner::walker::{FsEntryKind, identity_for_path};
+
+    let mut stores = BTreeSet::new();
+    for root in roots {
+        let Ok((path, identity)) = &root.binding else {
+            continue;
+        };
+        // Manifests preserve the configured spelling. A /tmp alias or a
+        // symlinked scan root can therefore require its original store path.
+        let lexical = std::path::absolute(&root.requested).unwrap_or_else(|_| path.clone());
+        for spelling in [&lexical, path] {
+            for ancestor in spelling.ancestors() {
+                if !identity_for_path(ancestor, true).is_ok_and(|observed| {
+                    observed.kind == FsEntryKind::Directory
+                        && observed.device_id == identity.device_id
+                }) {
+                    break;
+                }
+                stores.insert(QuarantineStore::under(ancestor).root().to_path_buf());
+            }
+        }
+    }
+    stores
+}
+
+/// Recognize relevant records even when their original parent cannot currently
+/// be verified. This is reporting scope only; it never authorizes a purge.
+fn emergency_quarantine_origin_selected(roots: &[CleanupRoot], record: &QuarantineRecord) -> bool {
+    let lexical = std::path::absolute(&record.original_path).ok();
+    let resolved = resolve_undo_origin(&record.original_path).ok();
+    roots.iter().any(|root| {
+        let Ok((scope, _)) = &root.binding else {
+            return false;
+        };
+        let requested = std::path::absolute(&root.requested).ok();
+        [lexical.as_deref(), resolved.as_deref()]
+            .into_iter()
+            .flatten()
+            .filter_map(Path::parent)
+            .any(|parent| {
+                parent.starts_with(scope)
+                    || requested.as_deref().is_some_and(|path| parent.starts_with(path))
+            })
+    })
+}
+
+/// A held payload's origin, not its outer store, selects recovery authority.
+/// Its parent must still exist inside a live requested root on the payload's
+/// filesystem. Never follow a rebuilt leaf at the original artifact path.
+fn emergency_quarantine_parent(
+    roots: &[CleanupRoot],
+    record: &QuarantineRecord,
+) -> Option<(PathBuf, FsIdentity)> {
+    use storage_ballast_helper::scanner::walker::{FsEntryKind, identity_for_path};
+
+    let original = resolve_undo_origin(&record.original_path).ok()?;
+    let parent = original.parent()?.to_path_buf();
+    if cleanup_root_skip(roots, &parent, false, false).is_some() {
+        return None;
+    }
+    let identity = identity_for_path(&parent, false).ok()?;
+    (identity.kind == FsEntryKind::Directory && identity.device_id == record.device_id)
+        .then_some((parent, identity))
+}
+
+fn emergency_quarantine_store_binding(
+    store: &QuarantineStore,
+) -> io::Result<Option<(PathBuf, FsIdentity)>> {
+    use storage_ballast_helper::scanner::walker::identity_for_path;
+
+    if !accessible_undo_store(store.root())? {
+        return Ok(None);
+    }
+    let resolved = store.root().canonicalize()?;
+    let identity = identity_for_path(store.root(), false)?;
+    Ok(Some((resolved, identity)))
+}
+
+struct EmergencyQuarantineApproval {
+    record: QuarantineRecord,
+    parent: PathBuf,
+    parent_identity: FsIdentity,
+}
+
+impl EmergencyQuarantineApproval {
+    fn still_current(&self, roots: &[CleanupRoot], fresh: &QuarantineRecord) -> bool {
+        confirmed_quarantine_record(&self.record, fresh)
+            && emergency_quarantine_parent(roots, fresh).is_some_and(|(parent, identity)| {
+                parent == self.parent && identity == self.parent_identity
+            })
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 fn drain_emergency_quarantine(
     roots: &[PathBuf],
@@ -20214,9 +20311,24 @@ fn drain_emergency_quarantine(
 ) -> Result<EmergencyQuarantineReport, (Box<EmergencyQuarantineReport>, CliError)> {
     let started = std::time::Instant::now();
     let mut report = EmergencyQuarantineReport::default();
+    let scopes = capture_cleanup_roots(roots);
     let mut seen = HashSet::new();
-    for root in roots.iter().filter(|root| seen.insert((*root).clone())) {
-        let store = QuarantineStore::under(root);
+    for path in emergency_quarantine_stores(&scopes) {
+        let store = QuarantineStore::at(path);
+        let store_binding = match emergency_quarantine_store_binding(&store) {
+            Ok(Some(identity)) => identity,
+            Ok(None) => continue,
+            Err(error) => {
+                let error = storage_ballast_helper::core::errors::SbhError::io(store.root(), error);
+                report.errors.push(DeletionError {
+                    path: store.root().to_path_buf(),
+                    error: error.to_string(),
+                    error_code: error.code().to_string(),
+                    recoverable: error.is_retryable(),
+                });
+                continue;
+            }
+        };
         let records = match store.records() {
             Ok(records) => records,
             Err(error) => {
@@ -20229,22 +20341,53 @@ fn drain_emergency_quarantine(
                 continue;
             }
         };
-        report.candidates_count = report.candidates_count.saturating_add(records.len());
-        if records.is_empty() {
-            continue;
-        }
-        if let Some(reason) = pressure_check(store.root()) {
-            for _ in &records {
-                report.skips.record(reason);
+        let initial_ids: HashSet<_> = records
+            .iter()
+            .map(|record| record.decision_id.clone())
+            .collect();
+        let mut approved = std::collections::HashMap::new();
+        for record in records {
+            if !emergency_quarantine_origin_selected(&scopes, &record)
+                || !seen.insert((store_binding.1, record.decision_id.clone()))
+            {
+                continue;
             }
-            report.unfinished |= reason != SkipReason::TargetFreeReached;
+            report.candidates_count = report.candidates_count.saturating_add(1);
+            let Some((parent, parent_identity)) = emergency_quarantine_parent(&scopes, &record) else {
+                report.skips.record(SkipReason::IdentityUnavailable);
+                report.deferred_entries = report.deferred_entries.saturating_add(1);
+                report.unfinished = true;
+                continue;
+            };
+            if let Some(reason) = pressure_check(&parent) {
+                report.skips.record(reason);
+                report.unfinished |= reason != SkipReason::TargetFreeReached;
+                continue;
+            }
+            approved.insert(
+                record.decision_id.clone(),
+                EmergencyQuarantineApproval {
+                    record,
+                    parent,
+                    parent_identity,
+                },
+            );
+        }
+        if approved.is_empty() {
             continue;
         }
         if !args.yes {
-            match confirm(root, &records) {
+            let mut reviewed: Vec<_> = approved.values().map(|entry| entry.record.clone()).collect();
+            reviewed.sort_by(|left, right| left.decision_id.cmp(&right.decision_id));
+            let base = store
+                .root()
+                .parent()
+                .and_then(Path::parent)
+                .unwrap_or(store.root());
+            match confirm(base, &reviewed) {
                 Ok(true) => {}
                 Ok(false) => {
-                    for _ in &records {
+                    for _ in &reviewed {
                         report.skips.record(SkipReason::UserDeclined);
                     }
                     continue;
@@ -20256,69 +20399,99 @@ fn drain_emergency_quarantine(
                 }
             }
         }
-        let approved: std::collections::HashMap<_, _> = records
-            .into_iter()
-            .map(|record| (record.decision_id.clone(), record))
-            .collect();
+        // Preserve reviewed entries even if their origin changed during the
+        // prompt: the live gate must explicitly defer them. New entries inside
+        // the selected scopes remain unapproved; unrelated siblings are omitted.
+        let records = match store.records() {
+            Ok(records) => records
+                .into_iter()
+                .filter(|record| {
+                    approved.contains_key(&record.decision_id)
+                        || (!initial_ids.contains(&record.decision_id)
+                            && emergency_quarantine_origin_selected(&scopes, record))
+                })
+                .collect::<Vec<_>>(),
+            Err(error) => {
+                report.errors.push(DeletionError {
+                    path: store.root().to_path_buf(),
+                    error: error.to_string(),
+                    error_code: error.code().to_string(),
+                    recoverable: error.is_retryable(),
+                });
+                continue;
+            }
+        };
+        if emergency_quarantine_store_binding(&store).ok().flatten().as_ref()
+            != Some(&store_binding)
+        {
+            for _ in &approved {
+                report.skips.record(SkipReason::IdentityMismatch);
+            }
+            report.deferred_entries = report.deferred_entries.saturating_add(approved.len());
+            report.unfinished = true;
+            continue;
+        }
         let now = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
         let mut pressure_hold = None;
-        let outcome = store.drain_emergency_with_receipts(
+        let drained = store.drain_emergency_records_with_receipts(
+            &records,
             now,
             |fresh| {
                 approved
                     .get(&fresh.decision_id)
-                    .is_some_and(|reviewed| confirmed_quarantine_record(reviewed, fresh))
+                    .is_some_and(|reviewed| confirmed_quarantine_record(&reviewed.record, fresh))
             },
-            |_| {
-                pressure_hold = pressure_check(store.root());
+            |fresh| {
+                let Some(reviewed) = approved.get(&fresh.decision_id) else {
+                    return false;
+                };
+                pressure_hold = pressure_check(&reviewed.parent);
+                // Capacity reads can block. Renew both the selected origin and
+                // the outer store afterwards, before any payload mutation.
+                if !reviewed.still_current(&scopes, fresh)
+                    || emergency_quarantine_store_binding(&store).ok().flatten().as_ref()
+                        != Some(&store_binding)
+                {
+                    pressure_hold = Some(SkipReason::IdentityMismatch);
+                }
                 pressure_hold.is_none()
             },
             &mut receipt,
         );
-        match outcome {
-            Ok(drained) => {
-                report.metadata_only_entries = report
-                    .metadata_only_entries
-                    .saturating_add(drained.entries.saturating_sub(drained.completed.len()));
-                for completion in &drained.completed {
-                    report.bytes_freed = report
-                        .bytes_freed
-                        .saturating_add(completion.record.size_bytes);
-                    report.removals.push(json!({
-                        "decision_id": completion.record.decision_id,
-                        "path": completion.record.original_path.to_string_lossy(),
-                        "size_bytes": completion.record.size_bytes,
-                    }));
-                }
-                report.deferred_entries = report
-                    .deferred_entries
-                    .saturating_add(drained.deferred_entries);
-                report.budget_exhausted |= drained.budget_exhausted;
-                report.unfinished |= drained.budget_exhausted
-                    || (drained.deferred_entries > 0
-                        && pressure_hold != Some(SkipReason::TargetFreeReached));
-                report
-                    .errors
-                    .extend(drained.failures.into_iter().map(|failure| DeletionError {
-                        path: failure.path,
-                        error: failure.error,
-                        error_code: failure.code,
-                        recoverable: true,
-                    }));
-                // Preserve the emergency contract: no ledger is opened until
-                // a payload was actually removed, and receipt failure is advisory.
-                record(drained.completed);
-            }
-            Err(error) => report.errors.push(DeletionError {
-                path: store.root().to_path_buf(),
-                error: error.to_string(),
-                error_code: error.code().to_string(),
-                recoverable: error.is_retryable(),
-            }),
+        report.metadata_only_entries = report
+            .metadata_only_entries
+            .saturating_add(drained.entries.saturating_sub(drained.completed.len()));
+        for completion in &drained.completed {
+            report.bytes_freed = report
+                .bytes_freed
+                .saturating_add(completion.record.size_bytes);
+            report.removals.push(json!({
+                "decision_id": completion.record.decision_id,
+                "path": completion.record.original_path.to_string_lossy(),
+                "size_bytes": completion.record.size_bytes,
+            }));
         }
+        report.deferred_entries = report
+            .deferred_entries
+            .saturating_add(drained.deferred_entries);
+        report.budget_exhausted |= drained.budget_exhausted;
+        report.unfinished |= drained.budget_exhausted
+            || (drained.deferred_entries > 0
+                && pressure_hold != Some(SkipReason::TargetFreeReached));
+        report
+            .errors
+            .extend(drained.failures.into_iter().map(|failure| DeletionError {
+                path: failure.path,
+                error: failure.error,
+                error_code: failure.code,
+                recoverable: true,
+            }));
+        // Preserve the emergency contract: no ledger is opened until
+        // a payload was actually removed, and receipt failure is advisory.
+        record(drained.completed);
     }
     report.duration = started.elapsed();
     Ok(report)
@@ -20610,7 +20783,7 @@ fn run_emergency(cli: &Cli, args: &EmergencyArgs) -> Result<(), CliError> {
         return Ok(());
     }
     let quarantine = match drain_emergency_quarantine(
-        &root_paths,
+        &raw_roots,
         args,
         |record, attempt_id, outcome| receipts.purge(record, attempt_id, outcome),
         |completed| record_quarantine_completions(&config.paths.sqlite_db, completed),
@@ -26891,6 +27064,366 @@ mod tests {
         assert!(error.to_string().contains("input disconnected"));
         let error = cleanup_confirmation_error(CliError::Io(io::Error::other("input")), 0, 0);
         assert_eq!(error.exit_code(), 2, "no work completed is an I/O failure");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn emergency_recovers_ancestor_quarantine_without_touching_sibling_origins() {
+        let directory = tempfile::tempdir().unwrap();
+        let base = directory.path().canonicalize().unwrap();
+        let requested = base.join("project");
+        let sibling = base.join("sibling");
+        let (store, selected) = ancestor_quarantine_fixture(&base, &requested);
+        let (_, unrelated) = ancestor_quarantine_fixture(&base, &sibling);
+        // A rebuilt artifact at the original leaf is a different object and
+        // must survive disposal of its older quarantined copy.
+        std::fs::create_dir(&selected.original_path).unwrap();
+        std::fs::write(selected.original_path.join("new.o"), b"new build").unwrap();
+        let roots = capture_cleanup_roots(std::slice::from_ref(&requested));
+        let platform = std::sync::Arc::new(EmergencyInodePlatform::new(&requested));
+        platform.stats.lock().available_bytes = 20;
+        let collector = FsStatsCollector::new(platform.clone(), Duration::ZERO);
+        let args = EmergencyArgs {
+            yes: true,
+            ..EmergencyArgs::default()
+        };
+        let report = drain_emergency_quarantine(
+            std::slice::from_ref(&requested),
+            &args,
+            |_, _, _| {},
+            |_| {},
+            &|path| {
+                assert!(
+                    path.starts_with(&requested),
+                    "outer store cannot grant recovery authority"
+                );
+                emergency_mutation_skip(&roots, &collector, platform.as_ref(), path, &args)
+            },
+            |_, _| panic!("--yes must not prompt"),
+        ).unwrap();
+        assert_eq!(report.candidates_count, 1);
+        assert_eq!(report.removals.len(), 1);
+        assert_eq!(report.deferred_entries, 0, "unrelated entries are outside this drain");
+        assert!(!report.unfinished);
+        assert!(report.errors.is_empty());
+        assert!(store.record(&selected.decision_id).unwrap().is_none());
+        assert_eq!(store.record(&unrelated.decision_id).unwrap().unwrap(), unrelated);
+        assert_eq!(std::fs::read(unrelated.quarantine_path.join("a.o")).unwrap(), b"obj");
+        assert_eq!(std::fs::read(selected.original_path.join("new.o")).unwrap(), b"new build");
+    }
+
+    #[cfg(unix)]
+    fn ancestor_quarantine_fixture(base: &Path, origin: &Path) -> (QuarantineStore, QuarantineRecord) {
+        use storage_ballast_helper::scanner::deletion::CheckedDeletion;
+
+        let target = origin.join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("a.o"), b"obj").unwrap();
+        let candidate = clean_receipt_candidate(&target);
+        let executor = DeletionExecutor::new(
+            DeletionConfig {
+                check_open_files: false,
+                require_identity: true,
+                mode: DeletionMode::Quarantine,
+                quarantine_roots: vec![base.to_path_buf()],
+                ..DeletionConfig::default()
+            },
+            None,
+        );
+        assert_eq!(executor.delete_candidate_checked(&candidate, None).unwrap(), CheckedDeletion::Quarantined);
+        let store = QuarantineStore::under(base);
+        let record = store.record_for_path(&target).unwrap().unwrap();
+        (store, record)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn emergency_ancestor_store_is_drained_once_for_overlapping_requested_roots() {
+        let directory = tempfile::tempdir().unwrap();
+        let base = directory.path().canonicalize().unwrap();
+        let requested = base.join("project");
+        let (store, selected) = ancestor_quarantine_fixture(&base, &requested);
+        let mut prompts = 0;
+        let report = drain_emergency_quarantine(
+            &[requested.clone(), base.clone(), requested],
+            &EmergencyArgs::default(),
+            |_, _, _| {},
+            |_| {},
+            &|_| None,
+            |root, records| {
+                prompts += 1;
+                assert_eq!(root, base);
+                assert_eq!(records, std::slice::from_ref(&selected));
+                Ok(true)
+            },
+        ).unwrap();
+        assert_eq!(prompts, 1);
+        assert_eq!(report.candidates_count, 1);
+        assert_eq!(report.removals.len(), 1);
+        assert!(!report.unfinished);
+        assert!(store.records().unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn emergency_ancestor_quarantine_renews_origin_scope_after_confirmation() {
+        for replacement in ["root", "parent", "escaped_parent"] {
+            let directory = tempfile::tempdir().unwrap();
+            let base = directory.path().canonicalize().unwrap();
+            let requested = base.join("project");
+            let origin = requested.join("build");
+            let (store, selected) = ancestor_quarantine_fixture(&base, &origin);
+            let report = drain_emergency_quarantine(
+                std::slice::from_ref(&requested),
+                &EmergencyArgs::default(),
+                |_, _, _| panic!("changed origin must not begin an unlink attempt"),
+                |_| {},
+                &|_| None,
+                |_, _| {
+                    match replacement {
+                        "root" => {
+                            std::fs::rename(&requested, base.join("old-project")).unwrap();
+                            std::fs::create_dir_all(&origin).unwrap();
+                        }
+                        "parent" => {
+                            std::fs::rename(&origin, requested.join("old-build")).unwrap();
+                            std::fs::create_dir(&origin).unwrap();
+                        }
+                        "escaped_parent" => {
+                            let outside = base.join("outside");
+                            std::fs::rename(&origin, &outside).unwrap();
+                            std::os::unix::fs::symlink(&outside, &origin).unwrap();
+                        }
+                        _ => unreachable!(),
+                    }
+                    Ok(true)
+                },
+            ).unwrap();
+            assert!(report.removals.is_empty(), "{replacement}");
+            assert!(report.unfinished, "{replacement}");
+            assert_eq!(report.deferred_entries, 1, "{replacement}");
+            assert_eq!(store.record(&selected.decision_id).unwrap().unwrap(), selected);
+            assert_eq!(std::fs::read(selected.quarantine_path.join("a.o")).unwrap(), b"obj");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn emergency_ancestor_quarantine_retains_unreviewed_arrivals_only_in_requested_scope() {
+        let directory = tempfile::tempdir().unwrap();
+        let base = directory.path().canonicalize().unwrap();
+        let requested = base.join("project");
+        let (store, selected) = ancestor_quarantine_fixture(&base, &requested);
+        let mut arriving = None;
+        let report = drain_emergency_quarantine(
+            std::slice::from_ref(&requested),
+            &EmergencyArgs::default(),
+            |_, _, _| {},
+            |_| {},
+            &|_| None,
+            |_, records| {
+                assert_eq!(records, std::slice::from_ref(&selected));
+                arriving = Some(ancestor_quarantine_fixture(&base, &requested.join("later")).1);
+                ancestor_quarantine_fixture(&base, &base.join("sibling"));
+                Ok(true)
+            },
+        ).unwrap();
+        assert_eq!(report.removals.len(), 1);
+        assert_eq!(report.deferred_entries, 1, "only the in-scope arrival is deferred");
+        assert!(report.unfinished);
+        assert!(store.record(&selected.decision_id).unwrap().is_none());
+        let arriving = arriving.unwrap();
+        assert_eq!(store.record(&arriving.decision_id).unwrap().unwrap(), arriving);
+        assert_eq!(store.records().unwrap().len(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn emergency_ancestor_quarantine_rechecks_store_after_attempt_receipt() {
+        let directory = tempfile::tempdir().unwrap();
+        let base = directory.path().canonicalize().unwrap();
+        let requested = base.join("project");
+        let (store, selected) = ancestor_quarantine_fixture(&base, &requested);
+        let retained = base.join("retained-quarantine");
+        let mut attempted = 0;
+        let mut cancelled = 0;
+        let report = drain_emergency_quarantine(
+            std::slice::from_ref(&requested),
+            &EmergencyArgs {
+                yes: true,
+                ..EmergencyArgs::default()
+            },
+            |_, _, outcome| match outcome {
+                QuarantineReceiptOutcome::Attempt => {
+                    attempted += 1;
+                    std::fs::rename(store.root(), &retained).unwrap();
+                    std::fs::create_dir(store.root()).unwrap();
+                }
+                QuarantineReceiptOutcome::Cancelled => cancelled += 1,
+                _ => panic!("replaced store must not permit payload mutation"),
+            },
+            |_| {},
+            &|_| None,
+            |_, _| panic!("--yes must not prompt"),
+        )
+        .unwrap();
+        assert_eq!(attempted, 1);
+        assert_eq!(cancelled, 1);
+        assert!(report.removals.is_empty());
+        assert!(report.unfinished);
+        assert_eq!(report.deferred_entries, 1);
+        assert_eq!(
+            std::fs::read(retained.join(&selected.decision_id).join("target/a.o")).unwrap(),
+            b"obj"
+        );
+        assert!(retained.join(format!("{}.intact", selected.decision_id)).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn emergency_ancestor_quarantine_supports_alias_and_canonical_manifests() {
+        let directory = tempfile::tempdir().unwrap();
+        let base = directory.path().canonicalize().unwrap();
+        let real = base.join("real");
+        let alias = base.join("alias");
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let requested = alias.join("project");
+        let (aliased_store, aliased) = ancestor_quarantine_fixture(&alias, &requested);
+        let (canonical_store, canonical) =
+            ancestor_quarantine_fixture(&real, &real.join("project/canonical"));
+        assert_eq!(aliased_store.records().unwrap().len(), 1);
+        assert_eq!(canonical_store.records().unwrap().len(), 1);
+        let roots = capture_cleanup_roots(std::slice::from_ref(&requested));
+        let scope = requested.canonicalize().unwrap();
+        let platform = std::sync::Arc::new(EmergencyInodePlatform::new(&scope));
+        platform.stats.lock().available_bytes = 20;
+        let collector = FsStatsCollector::new(platform.clone(), Duration::ZERO);
+        let args = EmergencyArgs {
+            yes: true,
+            ..EmergencyArgs::default()
+        };
+        let report = drain_emergency_quarantine(
+            std::slice::from_ref(&requested),
+            &args,
+            |_, _, _| {},
+            |_| {},
+            &|path| emergency_mutation_skip(&roots, &collector, platform.as_ref(), path, &args),
+            |_, _| panic!("--yes must not prompt"),
+        )
+        .unwrap();
+        assert_eq!(report.candidates_count, 2);
+        assert_eq!(report.removals.len(), 2);
+        assert_eq!(report.deferred_entries, 0);
+        assert!(!report.unfinished);
+        assert!(report.errors.is_empty());
+        assert!(aliased_store.record(&aliased.decision_id).unwrap().is_none());
+        assert!(canonical_store.record(&canonical.decision_id).unwrap().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn emergency_ancestor_quarantine_rejects_store_alias_redirection_after_prompt() {
+        let directory = tempfile::tempdir().unwrap();
+        let base = directory.path().canonicalize().unwrap();
+        let real = base.join("real");
+        let peer = base.join("peer");
+        let alias = base.join("alias");
+        std::fs::create_dir(&real).unwrap();
+        std::fs::create_dir_all(peer.join("project")).unwrap();
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let requested = alias.join("project");
+        let (_, selected) = ancestor_quarantine_fixture(&alias, &requested);
+        let report = drain_emergency_quarantine(
+            std::slice::from_ref(&requested),
+            &EmergencyArgs::default(),
+            |_, _, _| panic!("repointed store must not begin a removal"),
+            |_| {},
+            &|_| None,
+            |_, _| {
+                let replacement = base.join("new-alias");
+                std::os::unix::fs::symlink(&peer, &replacement).unwrap();
+                std::fs::rename(&replacement, &alias).unwrap();
+                Ok(true)
+            },
+        )
+        .unwrap();
+        assert_eq!(report.candidates_count, 1);
+        assert!(report.removals.is_empty());
+        assert!(report.unfinished);
+        assert_eq!(report.deferred_entries, 1);
+        assert_eq!(
+            std::fs::read(
+                real.join(".sbh/quarantine")
+                    .join(&selected.decision_id)
+                    .join("target/a.o")
+            )
+            .unwrap(),
+            b"obj"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn emergency_ancestor_quarantine_reports_unverifiable_origins_as_deferred() {
+        for escaped in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let base = directory.path().canonicalize().unwrap();
+            let requested = base.join("project");
+            let origin = requested.join("build");
+            let (store, selected) = ancestor_quarantine_fixture(&base, &origin);
+            let retained = base.join("retained-origin");
+            std::fs::rename(&origin, &retained).unwrap();
+            if escaped {
+                std::os::unix::fs::symlink(&retained, &origin).unwrap();
+            }
+            let report = drain_emergency_quarantine(
+                std::slice::from_ref(&requested),
+                &EmergencyArgs {
+                    yes: true,
+                    ..EmergencyArgs::default()
+                },
+                |_, _, _| panic!("unverifiable origin must not authorize a removal"),
+                |_| {},
+                &|_| None,
+                |_, _| panic!("unverifiable origin must not reach confirmation"),
+            )
+            .unwrap();
+            assert_eq!(report.candidates_count, 1);
+            assert!(report.removals.is_empty());
+            assert!(report.unfinished);
+            assert_eq!(report.deferred_entries, 1);
+            assert_eq!(store.record(&selected.decision_id).unwrap().unwrap(), selected);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn emergency_ancestor_store_discovery_follows_aliases_across_filesystems() {
+        use storage_ballast_helper::scanner::walker::identity_for_path;
+
+        let directory = tempfile::tempdir_in("/tmp").unwrap();
+        let Ok(other) = tempfile::tempdir_in("/dev/shm") else {
+            eprintln!("cross-filesystem alias fixture unavailable: /dev/shm is not writable");
+            return;
+        };
+        let base = directory.path().canonicalize().unwrap();
+        let target = other.path().canonicalize().unwrap();
+        if identity_for_path(&base, false).unwrap().device_id
+            == identity_for_path(&target, false).unwrap().device_id
+        {
+            eprintln!("cross-filesystem alias fixture unavailable: temporary paths share a device");
+            return;
+        }
+        let alias = base.join("on-another-filesystem");
+        std::os::unix::fs::symlink(&target, &alias).unwrap();
+        let requested = alias.join("project");
+        std::fs::create_dir(&requested).unwrap();
+        let roots = capture_cleanup_roots(std::slice::from_ref(&requested));
+        let stores = emergency_quarantine_stores(&roots);
+        assert!(stores.contains(QuarantineStore::under(&alias).root()));
+        assert!(stores.contains(QuarantineStore::under(&target).root()));
+        assert!(!stores.contains(QuarantineStore::under(&base).root()));
     }
 
     #[cfg(unix)]
