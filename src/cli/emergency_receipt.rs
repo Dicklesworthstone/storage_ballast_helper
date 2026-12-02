@@ -252,6 +252,39 @@ fn read_receipts(
     accept: fn(&Value) -> bool,
     mut visit: impl FnMut(DateTime<Utc>, Value),
 ) -> io::Result<()> {
+    read_framed_receipts(input, accept, |record| {
+        if let Some(time) = record["timestamp"]
+            .as_str()
+            .and_then(|time| time.parse::<DateTime<Utc>>().ok())
+        {
+            visit(time, record);
+        }
+    })
+}
+
+/// Read an operator-selected copy of a receipt file. Unlike discovery, an
+/// import can be outside a private store and legacy records can lack a clock.
+/// Only complete, bounded JSONL records provide evidence, just as in a store.
+pub fn visit_imported_audit_receipts(path: &Path, visit: impl FnMut(Value)) -> io::Result<()> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected a regular emergency receipt file",
+        ));
+    }
+    read_framed_receipts(file.take(meta.len()), is_emergency_receipt, visit)
+}
+
+fn read_framed_receipts(
+    input: impl Read,
+    accept: fn(&Value) -> bool,
+    mut visit: impl FnMut(Value),
+) -> io::Result<()> {
     let mut input = BufReader::new(input);
     let mut line = Vec::new();
     loop {
@@ -269,11 +302,8 @@ fn read_receipts(
         }
         if let Ok(record) = serde_json::from_slice::<Value>(&line)
             && accept(&record)
-            && let Some(time) = record["timestamp"]
-                .as_str()
-                .and_then(|time| time.parse::<DateTime<Utc>>().ok())
         {
-            visit(time, record);
+            visit(record);
         }
     }
 }

@@ -1569,16 +1569,16 @@ fn open_explain_source(cli: &Cli, config: &Config) -> Result<ExplainSource, CliE
     )
 }
 
-fn audit_receipt_for_id(id: &str, directory: Option<&Path>) -> Result<Option<Value>, CliError> {
+fn audit_receipt_for_id(id: &str, location: Option<&Path>) -> Result<Option<Value>, CliError> {
     use storage_ballast_helper::cli::emergency_receipt::{
-        visit_audit_receipt_directory, visit_default_audit_receipts,
+        visit_audit_receipt_directory, visit_default_audit_receipts, visit_imported_audit_receipts,
     };
     use storage_ballast_helper::scanner::decision_record::is_decision_id;
 
     let id = id.trim();
     let modern = is_decision_id(&id.to_ascii_lowercase());
     let mut latest = None;
-    let select = |_: &Path, time: chrono::DateTime<chrono::Utc>, record: Value| {
+    let mut select = |time: Option<chrono::DateTime<chrono::Utc>>, record: Value| {
         if record["decision_id"]
             .as_str()
             .is_some_and(|found| found == id || (modern && found.eq_ignore_ascii_case(id)))
@@ -1590,14 +1590,24 @@ fn audit_receipt_for_id(id: &str, directory: Option<&Path>) -> Result<Option<Val
         }
     };
 
-    if let Some(dir) = directory {
-        visit_audit_receipt_directory(dir, select).map_err(|error| {
+    if let Some(path) = location {
+        let result = if path.is_dir() {
+            visit_audit_receipt_directory(path, |_, time, record| select(Some(time), record))
+        } else {
+            visit_imported_audit_receipts(path, |record| {
+                let time = record["timestamp"].as_str().and_then(|s| s.parse().ok());
+                select(time, record);
+            })
+        };
+        result.map_err(|error| {
             CliError::Runtime(format!(
                 "could not read emergency audit receipts in {}: {error}",
-                dir.display()
+                path.display()
             ))
         })?;
-    } else if let Err(error) = visit_default_audit_receipts(select) {
+    } else if let Err(error) = visit_default_audit_receipts(|_, time, record| {
+        select(Some(time), record);
+    }) {
         eprintln!("[SBH-EXPLAIN] could not read all emergency receipts: {error}");
     }
     Ok(latest.map(|(_, record)| record))
@@ -1892,30 +1902,7 @@ fn run_explain(cli: &Cli, args: &ExplainArgs) -> Result<(), CliError> {
         // Older quarantine manifests preserve case and may use identifiers
         // outside the decision ledger's newer 12-hex format.
         let id = args.id.as_deref().unwrap_or_default().trim();
-        let latest = if path.is_dir() {
-            audit_receipt_for_id(id, Some(path))?
-        } else {
-            let mut reader = storage_ballast_helper::cli::logs::ActivityLogReader::open(path, None)
-                .map_err(|error| {
-                    CliError::Runtime(format!(
-                        "cannot open emergency receipt {}: {error}",
-                        path.display()
-                    ))
-                })?;
-            let mut latest = None;
-            reader.tail(usize::MAX, false, &mut |line| {
-                if let Ok(receipt) = serde_json::from_str::<Value>(line)
-                    && storage_ballast_helper::cli::emergency_receipt::is_emergency_receipt(
-                        &receipt,
-                    )
-                    && receipt["decision_id"].as_str() == Some(id)
-                {
-                    latest = Some(receipt);
-                }
-                Ok(())
-            })?;
-            latest
-        };
+        let latest = audit_receipt_for_id(id, Some(path))?;
         let receipt = latest.ok_or_else(|| {
             CliError::User(format!(
                 "no emergency action with id {id} in {}",
@@ -13454,8 +13441,10 @@ fn render_status(cli: &Cli) -> Result<(), CliError> {
 fn run_log(cli: &Cli, args: &LogArgs) -> Result<(), CliError> {
     use storage_ballast_helper::cli::logs::{ActivityLogReader, write_json_entry};
 
-    if let Some(dir) = args.emergency_receipt.as_deref().filter(|p| p.is_dir()) {
-        return emit_emergency_directory(cli, args, dir);
+    if let Some(path) = args.emergency_receipt.as_deref()
+        && (!args.follow || path.is_dir())
+    {
+        return emit_emergency_snapshot(cli, args, path);
     }
 
     if !args.follow
@@ -13576,9 +13565,9 @@ fn run_log(cli: &Cli, args: &LogArgs) -> Result<(), CliError> {
     Ok(())
 }
 
-fn emit_emergency_directory(cli: &Cli, args: &LogArgs, dir: &Path) -> Result<(), CliError> {
+fn emit_emergency_snapshot(cli: &Cli, args: &LogArgs, path: &Path) -> Result<(), CliError> {
     use storage_ballast_helper::cli::emergency_receipt::{
-        is_emergency_completion, visit_audit_receipt_directory,
+        is_emergency_completion, visit_audit_receipt_directory, visit_imported_audit_receipts,
     };
 
     if args.follow {
@@ -13589,7 +13578,7 @@ fn emit_emergency_directory(cli: &Cli, args: &LogArgs, dir: &Path) -> Result<(),
     }
     let filter = args.r#type.as_deref().map(str::to_ascii_lowercase);
     let mut recent = RecentDeletionEntries::new(args.tail);
-    let result = visit_audit_receipt_directory(dir, |_, time, record| {
+    let mut insert = |time, record: Value| {
         if filter.as_deref().is_none_or(|kind| {
             if kind == "deletion" {
                 is_emergency_completion(&record)
@@ -13599,14 +13588,21 @@ fn emit_emergency_directory(cli: &Cli, args: &LogArgs, dir: &Path) -> Result<(),
                     .is_some_and(|event| event.to_ascii_lowercase().contains(kind))
             }
         }) {
-            recent.insert(Some(time), || record.to_string());
+            recent.insert(time, || record.to_string());
         }
-    });
+    };
+    let result = if path.is_dir() {
+        visit_audit_receipt_directory(path, |_, time, record| insert(Some(time), record))
+    } else {
+        // A single log file is tailed in append order, including legacy
+        // receipts that predate timestamps.
+        visit_imported_audit_receipts(path, |record| insert(None, record))
+    };
     recent.emit(cli)?;
     result.map_err(|error| {
         CliError::Runtime(format!(
             "could not read emergency receipts in {}: {error}",
-            dir.display()
+            path.display()
         ))
     })
 }

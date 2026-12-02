@@ -640,6 +640,53 @@ fn explain_emergency_receipt_accepts_legacy_quarantine_ids_without_configuration
 }
 
 #[test]
+fn imported_receipt_queries_recover_after_damage_and_ignore_unterminated_outcomes() {
+    let tmp = scratch();
+    let receipt = tmp.path().join("copied.jsonl");
+    let id = "012345abcdef";
+    let attempt = json!({
+        "event": "emergency_deletion_attempt", "attempt_id": "a", "decision_id": id,
+        "completed": false, "outcome": "attempted", "timestamp": "2026-11-30T03:00:00Z",
+    });
+    let completion = json!({
+        "event": "emergency_deletion", "decision_id": id, "timestamp": "2026-11-30T02:00:00Z",
+    });
+    let torn = json!({
+        "event": "emergency_deletion", "decision_id": id, "timestamp": "2026-11-30T04:00:00Z",
+    });
+    // A transferred or disk-full receipt may have damage between intact
+    // frames and a syntactically valid final JSON value with no terminating newline.
+    let damaged = "x".repeat(1024 * 1024 + 8);
+    fs::write(
+        &receipt,
+        format!("{damaged}\n{attempt}\n{completion}\n{torn}"),
+    )
+    .unwrap();
+    let run = |args: &[&str]| {
+        let result = Command::new(common::sbh_bin_path())
+            .arg("--json")
+            .args(args)
+            .arg("--emergency-receipt")
+            .arg(&receipt)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        result
+    };
+    let log = run(&["log", "--type", "deletion"]);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&log.stdout).unwrap(),
+        completion
+    );
+    let explanation = run(&["explain", "--id", "012345ABCDEF"]);
+    assert_eq!(stdout_json(&explanation)["receipt"], attempt);
+}
+
+#[test]
 fn log_receipt_directory_preserves_audit_phases_without_false_deletion_credit() {
     use std::os::unix::fs::PermissionsExt;
 
