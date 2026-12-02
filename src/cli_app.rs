@@ -20052,12 +20052,14 @@ fn finish_emergency_report(
     plan: &DeletionPlan,
     mut report: DeletionReport,
     quarantine: &EmergencyQuarantineReport,
+    receipts: &EmergencyReceipts,
     dir_count: usize,
     scan_elapsed: Duration,
     goals: &[RecoveryGoal],
     confirmation_error: Option<CliError>,
 ) -> Result<(), CliError> {
     quarantine.merge_into(&mut report);
+    let coverage = receipts.coverage();
     let result = confirmation_error.map_or_else(
         || emergency_completion_result(&report, quarantine, goals),
         Err,
@@ -20065,6 +20067,16 @@ fn finish_emergency_report(
     match output_mode(cli) {
         OutputMode::Human => {
             print_clean_summary(&report);
+            println!(
+                "  Emergency audit records synced: {}; unconfirmed: {}.",
+                coverage.records_synced, coverage.records_unconfirmed
+            );
+            for directory in &coverage.directories {
+                println!("    Receipt directory: {}", directory.display());
+            }
+            if let Some(error) = &coverage.first_error {
+                println!("    First unconfirmed receipt: {error}");
+            }
             if !quarantine.removals.is_empty() {
                 println!(
                     "  Includes {} permanently removed quarantine item(s), estimated {}.",
@@ -20083,6 +20095,7 @@ fn finish_emergency_report(
             let mut payload =
                 clean_report_payload(plan, &report, dir_count, scan_elapsed, 0, "emergency", None);
             payload["quarantine_drain"] = quarantine.payload();
+            payload["receipt_coverage"] = coverage.payload();
             if !goals.is_empty() {
                 payload["recovery_goals"] = serde_json::to_value(goals)?;
             }
@@ -20234,6 +20247,13 @@ fn run_emergency(cli: &Cli, args: &EmergencyArgs) -> Result<(), CliError> {
     let pressure_check = |path: &Path| {
         emergency_mutation_skip(&recovery_roots, &collector, platform.as_ref(), path, args)
     };
+    let receipts = std::sync::Arc::new(EmergencyReceipts::for_recovery(
+        args.receipt_dir.clone(),
+        recovery_roots.iter().filter_map(|root| {
+            let (_, identity) = root.binding.as_ref().ok()?;
+            Some((root.requested.clone(), *identity))
+        }),
+    ));
     // Scripts requesting a verified recovery can stop as soon as every
     // original root has fresh evidence for every requested resource. Ordinary
     // best-effort runs keep their candidate inventory even on healthy disks.
@@ -20255,6 +20275,7 @@ fn run_emergency(cli: &Cli, args: &EmergencyArgs) -> Result<(), CliError> {
             &plan,
             report,
             quarantine,
+            &receipts,
             0,
             start.elapsed(),
             &goals,
@@ -20265,13 +20286,6 @@ fn run_emergency(cli: &Cli, args: &EmergencyArgs) -> Result<(), CliError> {
     if finish_if_recovered(&EmergencyQuarantineReport::default())? {
         return Ok(());
     }
-    let receipts = std::sync::Arc::new(EmergencyReceipts::for_recovery(
-        args.receipt_dir.clone(),
-        recovery_roots.iter().filter_map(|root| {
-            let (_, identity) = root.binding.as_ref().ok()?;
-            Some((root.requested.clone(), *identity))
-        }),
-    ));
     let quarantine = drain_emergency_quarantine(
         &root_paths,
         args,
@@ -20398,9 +20412,10 @@ fn run_emergency(cli: &Cli, args: &EmergencyArgs) -> Result<(), CliError> {
         excluded_paths: config.scanner.excluded_paths,
         ..Default::default()
     };
+    let unlink_receipts = std::sync::Arc::clone(&receipts);
     let executor = DeletionExecutor::new(deletion_config, None).with_unlink_receipt(
         move |candidate, metadata, attempt_id, outcome| {
-            receipts.unlink(candidate, metadata, attempt_id, outcome);
+            unlink_receipts.unlink(candidate, metadata, attempt_id, outcome);
         },
     );
     // A child or alias can carry the veto that protects a whole deletion scope.
@@ -20423,6 +20438,7 @@ fn run_emergency(cli: &Cli, args: &EmergencyArgs) -> Result<(), CliError> {
             &plan,
             executor.execute(&plan, None),
             &quarantine,
+            &receipts,
             dir_count,
             scan_elapsed,
             &goals,
@@ -20486,6 +20502,7 @@ fn run_emergency(cli: &Cli, args: &EmergencyArgs) -> Result<(), CliError> {
         &plan,
         report,
         &quarantine,
+        &receipts,
         dir_count,
         scan_elapsed,
         &goals,

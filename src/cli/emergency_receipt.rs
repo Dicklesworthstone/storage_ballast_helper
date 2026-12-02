@@ -589,10 +589,48 @@ fn annotate_audit_record(
     }
 }
 
+/// Durability observed for the logical audit records of one emergency run.
+#[derive(Clone, Default)]
+pub struct EmergencyReceiptCoverage {
+    /// Records for which at least one destination confirmed the sync.
+    pub records_synced: u64,
+    /// Records for which all permitted destinations failed.
+    pub records_unconfirmed: u64,
+    /// Private directories in which this run successfully synced records.
+    pub directories: Vec<PathBuf>,
+    /// First exhausted write, retained even if recording subsequently resumes.
+    pub first_error: Option<String>,
+}
+
+impl EmergencyReceiptCoverage {
+    /// Preserve the exact filesystem spelling even when it is not Unicode.
+    #[must_use]
+    pub fn payload(&self) -> Value {
+        let directories: Vec<_> = self
+            .directories
+            .iter()
+            .map(|path| {
+                let mut entry = json!({"path": path.to_string_lossy()});
+                if path.to_str().is_none() {
+                    entry["path_bytes"] = json!(path.as_os_str().as_bytes());
+                }
+                entry
+            })
+            .collect();
+        json!({
+            "records_synced": self.records_synced,
+            "records_unconfirmed": self.records_unconfirmed,
+            "directories": directories,
+            "first_error": self.first_error,
+        })
+    }
+}
+
 #[derive(Default)]
 struct Output {
     file: Option<(usize, File, PathBuf)>,
     warned: bool,
+    coverage: EmergencyReceiptCoverage,
 }
 
 /// One run's receipt stream, shared by the quarantine and unlink paths.
@@ -632,6 +670,12 @@ impl EmergencyReceipts {
         }
     }
 
+    /// Report per-record results without opening or revalidating any stores.
+    #[must_use]
+    pub fn coverage(&self) -> EmergencyReceiptCoverage {
+        self.output.lock().coverage.clone()
+    }
+
     fn append(&self, mut record: Value, path: &Path, mutation_root: &Path) {
         record["path"] = json!(path.to_string_lossy());
         if path.to_str().is_none() {
@@ -641,6 +685,12 @@ impl EmergencyReceipts {
         let mut output = self.output.lock();
         let result = self.write_record(&mut output, &record, &[mutation_root]);
         if let Err(error) = result {
+            output.coverage.records_unconfirmed =
+                output.coverage.records_unconfirmed.saturating_add(1);
+            output
+                .coverage
+                .first_error
+                .get_or_insert_with(|| error.to_string());
             if !output.warned {
                 let _ = writeln!(
                     io::stderr().lock(),
@@ -649,6 +699,7 @@ impl EmergencyReceipts {
                 output.warned = true;
             }
         } else {
+            output.coverage.records_synced = output.coverage.records_synced.saturating_add(1);
             output.warned = false;
         }
     }
@@ -695,6 +746,11 @@ impl EmergencyReceipts {
                 Ok((file, path))
             }) {
                 Ok((file, path)) => {
+                    if let Some(dir) = path.parent()
+                        && !output.coverage.directories.iter().any(|known| known == dir)
+                    {
+                        output.coverage.directories.push(dir.to_owned());
+                    }
                     let _ = writeln!(
                         io::stderr().lock(),
                         "[SBH-EMERGENCY] deletion receipts: {}",
@@ -866,6 +922,37 @@ mod tests {
     }
 
     #[test]
+    fn coverage_preserves_an_unconfirmed_record_when_a_private_store_recovers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join(OsStr::from_bytes(b"receipts-\xff"));
+        let receipts = EmergencyReceipts::new(Some(dir.clone()));
+        let target = tmp.path().join("target");
+        assert_eq!(
+            receipts.coverage().payload(),
+            json!({
+                "records_synced": 0, "records_unconfirmed": 0,
+                "directories": [], "first_error": null
+            })
+        );
+        assert!(!dir.exists());
+        fs::write(&dir, b"not a directory").unwrap();
+        receipts.append(json!({}), &target, &target);
+        let first_error = receipts.coverage().first_error.unwrap();
+        assert!(!first_error.is_empty());
+        assert!(receipts.coverage().directories.is_empty());
+        fs::rename(&dir, tmp.path().join("previous")).unwrap();
+        receipts.append(json!({}), &target, &target);
+        assert_eq!(
+            receipts.coverage().payload(),
+            json!({
+                "records_synced": 1, "records_unconfirmed": 1,
+                "directories": [{"path": dir.to_string_lossy(), "path_bytes": dir.as_os_str().as_bytes()}],
+                "first_error": first_error
+            })
+        );
+    }
+
+    #[test]
     fn a_failed_active_writer_retries_the_same_completion_in_another_directory() {
         use crate::scanner::quarantine::{QuarantineCompletion, QuarantineRecord, RecoveryState};
         let tmp = tempfile::tempdir().unwrap();
@@ -880,7 +967,7 @@ mod tests {
             ],
             output: Mutex::new(Output {
                 file: Some((0, File::open(&bad).unwrap(), bad.clone())),
-                warned: false,
+                ..Output::default()
             }),
             invocation: OnceLock::new(),
         };
@@ -923,6 +1010,13 @@ mod tests {
             .collect::<Result<Vec<_>, _>>()
             .unwrap();
         assert_eq!(records.len(), 2);
+        assert_eq!(
+            receipts.coverage().payload(),
+            json!({
+                "records_synced": 2, "records_unconfirmed": 0,
+                "directories": [{"path": dir}], "first_error": null
+            })
+        );
         assert_eq!(records[0]["decision_id"], "Legacy-Entry_1");
         assert_eq!(records[0]["estimated_bytes"], 8192);
         assert!(records[0]["kind"].is_null());
@@ -1238,6 +1332,11 @@ mod tests {
             let fallback_rows = read_store(&fallback, is_emergency_completion);
             assert_eq!(fallback_rows.len(), 1);
             assert_eq!(fallback_rows[0]["path"], json!(target));
+            let coverage = history.coverage();
+            assert_eq!(coverage.records_synced, 2);
+            assert_eq!(coverage.records_unconfirmed, 0);
+            assert_eq!(coverage.directories, [primary, fallback]);
+            assert!(coverage.first_error.is_none());
         }
     }
 

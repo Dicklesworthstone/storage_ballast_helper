@@ -129,6 +129,7 @@ fn descendant_lease(root: &Path) -> ActiveLease {
     .unwrap()
 }
 
+#[cfg(feature = "cli")]
 #[test]
 fn emergency_receipts_survive_later_cleanup_of_the_file_or_its_ancestors() {
     use storage_ballast_helper::cli::emergency_receipt::EmergencyReceipts;

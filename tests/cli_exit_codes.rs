@@ -718,6 +718,7 @@ fn verified_emergency_skips_quarantine_and_walk_on_an_already_recovered_filesyst
 
     let directory = disk_tempdir();
     let config = config_in(directory.path());
+    let receipts = directory.path().join("receipts");
     let (root, record) = quarantined_emergency_fixture(directory.path(), 3);
     fs::create_dir_all(root.join("build/debug/deps")).unwrap();
     let result = sbh(
@@ -729,6 +730,8 @@ fn verified_emergency_skips_quarantine_and_walk_on_an_already_recovered_filesyst
             "--require-target",
             "--target-free",
             "0",
+            "--receipt-dir",
+            receipts.to_str().unwrap(),
             root.to_str().unwrap(),
         ],
     );
@@ -740,6 +743,14 @@ fn verified_emergency_skips_quarantine_and_walk_on_an_already_recovered_filesyst
         "{report}"
     );
     assert_eq!(report["items_deleted"], 0);
+    assert_eq!(
+        report["receipt_coverage"],
+        serde_json::json!({
+            "records_synced": 0, "records_unconfirmed": 0,
+            "directories": [], "first_error": null
+        })
+    );
+    assert!(!receipts.exists());
     assert_eq!(report["recovery_goals"][0]["targets_met"], true);
     assert_eq!(
         QuarantineStore::under(&root)
@@ -753,7 +764,10 @@ fn verified_emergency_skips_quarantine_and_walk_on_an_already_recovered_filesyst
 fn emergency_fixture_command(directory: &Path, root: &Path, yes: bool) -> Output {
     let mut command = Command::new(common::sbh_bin_path());
     command
-        .args(["--json", "emergency", "--target-free", "100", "--force"])
+        .args([
+            "--json", "emergency", "--target-free", "100", "--force", "--receipt-dir",
+        ])
+        .arg(directory.join("receipts"))
         .arg(root)
         .env("HOME", directory.join("home"))
         .env("XDG_CONFIG_HOME", directory.join("config"))
@@ -1121,8 +1135,12 @@ fn emergency_quarantine_without_yes_is_untouched_and_writes_no_ledger() {
 #[cfg(unix)]
 #[test]
 fn emergency_quarantine_only_recovery_reports_completed_items_and_estimates() {
-    for size in [0, 3] {
+    for (size, blocked_store) in [(0, false), (3, false), (3, true)] {
         let directory = tempfile::tempdir().unwrap();
+        let receipts = directory.path().join("receipts");
+        if blocked_store {
+            fs::write(&receipts, b"not a directory").unwrap();
+        }
         let (root, record) = quarantined_emergency_fixture(directory.path(), size);
         let output = emergency_fixture_command(directory.path(), &root, true);
         assert_eq!(output.status.code(), Some(0), "{output:?}");
@@ -1133,6 +1151,21 @@ fn emergency_quarantine_only_recovery_reports_completed_items_and_estimates() {
         assert_eq!(payload["bytes_freed"], size);
         assert_eq!(payload["quarantine_drain"]["items_deleted"], 1);
         assert_eq!(payload["quarantine_drain"]["bytes_freed"], size);
+        let coverage = &payload["receipt_coverage"];
+        if blocked_store {
+            assert_eq!(coverage["records_synced"], 0);
+            assert_eq!(coverage["records_unconfirmed"], 2);
+            assert_eq!(coverage["directories"], serde_json::json!([]));
+            assert!(coverage["first_error"].is_string());
+        } else {
+            assert_eq!(
+                coverage,
+                &serde_json::json!({
+                    "records_synced": 2, "records_unconfirmed": 0,
+                    "directories": [{"path": receipts}], "first_error": null
+                })
+            );
+        }
         assert_eq!(
             payload["quarantine_drain"]["bytes_basis"],
             "decision_estimate"
