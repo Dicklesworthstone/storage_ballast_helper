@@ -765,7 +765,12 @@ fn emergency_fixture_command(directory: &Path, root: &Path, yes: bool) -> Output
     let mut command = Command::new(common::sbh_bin_path());
     command
         .args([
-            "--json", "emergency", "--target-free", "100", "--force", "--receipt-dir",
+            "--json",
+            "emergency",
+            "--target-free",
+            "100",
+            "--force",
+            "--receipt-dir",
         ])
         .arg(directory.join("receipts"))
         .arg(root)

@@ -13,11 +13,12 @@ use crate::logger::dual::ActivityEvent;
 use crate::platform::quota::TmpfsQuotaReport;
 
 const PROBE_INTERVAL: Duration = Duration::from_secs(30);
-type QuotaResult = Result<(TmpfsQuotaReport, Instant), String>;
+const STALE_QUOTA: &str = "quota observation exceeded its 30-second freshness window";
+type QuotaResult = Result<TmpfsQuotaReport, String>;
 
 #[derive(Default)]
 pub(super) struct QuotaNotifications {
-    worker: Option<JoinHandle<QuotaResult>>,
+    worker: Option<(Instant, JoinHandle<QuotaResult>)>,
     next_probe: Option<Instant>,
     pressure: PressureNotifications,
     last_issue: Option<String>,
@@ -38,18 +39,29 @@ impl QuotaNotifications {
         mut log: impl FnMut(ActivityEvent),
         mut notify: impl FnMut(&NotificationEvent, Option<u64>) -> NotificationDispatchOutcome,
     ) {
-        if self.worker.as_ref().is_some_and(JoinHandle::is_finished) {
-            let Some(worker) = self.worker.take() else {
-                return;
-            };
+        if let Some((started_at, worker)) = &self.worker
+            && !worker.is_finished()
+        {
+            if now.saturating_duration_since(*started_at) >= PROBE_INTERVAL
+                && self.last_issue.as_deref() != Some(STALE_QUOTA)
+            {
+                self.record_issue(Some(STALE_QUOTA.to_owned()), &mut log);
+            }
+            return;
+        }
+        if let Some((started_at, worker)) = self.worker.take() {
             let result = worker.join();
-            // Completion can occur after the caller sampled its clock. The
-            // pressure tracker rejects future evidence, so refresh processing
-            // time after joining rather than discarding that completed read.
+            // Quota enumeration samples different users at different times.
+            // Joining a slow read cannot renew its earliest counters.
             let observed_now = Instant::now().max(now);
             self.next_probe = Some(observed_now + PROBE_INTERVAL);
             match result {
-                Ok(Ok((report, collected_at))) => {
+                Ok(Ok(_))
+                    if observed_now.saturating_duration_since(started_at) >= PROBE_INTERVAL =>
+                {
+                    self.record_issue(Some(STALE_QUOTA.to_owned()), &mut log);
+                }
+                Ok(Ok(report)) => {
                     let observations: Vec<_> = report
                         .mounts
                         .iter()
@@ -62,7 +74,7 @@ impl QuotaNotifications {
                                             &mount.mount_point,
                                             user,
                                             resource,
-                                            collected_at,
+                                            started_at,
                                             mount.device_id,
                                         )
                                     })
@@ -92,14 +104,14 @@ impl QuotaNotifications {
             }
         }
 
-        if self.worker.is_some() || self.next_probe.is_some_and(|next| now < next) {
+        if self.next_probe.is_some_and(|next| now < next) {
             return;
         }
         match thread::Builder::new()
             .name("sbh-quota-report".to_owned())
-            .spawn(move || read().map(|report| (report, Instant::now())))
+            .spawn(read)
         {
-            Ok(worker) => self.worker = Some(worker),
+            Ok(worker) => self.worker = Some((now, worker)),
             Err(error) => {
                 self.next_probe = Some(now + PROBE_INTERVAL);
                 self.record_issue(
@@ -183,7 +195,7 @@ mod tests {
         while quota
             .worker
             .as_ref()
-            .is_some_and(|worker| !worker.is_finished())
+            .is_some_and(|(_, worker)| !worker.is_finished())
         {
             assert!(
                 Instant::now() < deadline,
@@ -229,7 +241,7 @@ mod tests {
             &mut notices,
         );
         entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        let retained = quota.worker.as_ref().unwrap().thread().id();
+        let retained = quota.worker.as_ref().unwrap().1.thread().id();
         for _ in 0..50 {
             poll(
                 &mut quota,
@@ -238,16 +250,38 @@ mod tests {
                 &mut log,
                 &mut notices,
             );
-            assert_eq!(quota.worker.as_ref().unwrap().thread().id(), retained);
+            assert_eq!(quota.worker.as_ref().unwrap().1.thread().id(), retained);
         }
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert!(notices.is_empty());
 
-        // This is deliberately earlier than the worker's completion timestamp:
-        // completion after poll entry must not be discarded as future evidence.
-        let poll_entry = Instant::now();
+        let poll_entry = now + Duration::from_secs(300);
         release_tx.send(()).unwrap();
         finish(&mut quota, poll_entry, &mut log, &mut notices);
+        assert!(
+            notices.is_empty(),
+            "an expired read must not raise a new alarm"
+        );
+        assert_eq!(
+            log.iter()
+                .filter(|event| matches!(event,
+                    ActivityEvent::Warning { message, .. } if message.contains(STALE_QUOTA)
+                ))
+                .count(),
+            1,
+            "report a blocked observation once, including when it finally completes"
+        );
+
+        let retry = quota.next_probe.unwrap();
+        poll(
+            &mut quota,
+            retry,
+            || Ok(report(970)),
+            &mut log,
+            &mut notices,
+        );
+        finish(&mut quota, retry, &mut log, &mut notices);
+        assert!(quota.last_issue.is_none());
         assert_eq!(notices.len(), 1);
         assert!(matches!(
             &notices[0],
@@ -281,6 +315,26 @@ mod tests {
         );
         finish(&mut quota, Instant::now(), &mut log, &mut notices);
         assert_eq!(notices.len(), 1);
+
+        // An old healthy report must not clear the existing Red episode,
+        // even when the final user in the enumeration was queried recently.
+        let started = Instant::now();
+        quota.next_probe = None;
+        poll(
+            &mut quota,
+            started,
+            || Ok(report(10)),
+            &mut log,
+            &mut notices,
+        );
+        finish(&mut quota, started + PROBE_INTERVAL, &mut log, &mut notices);
+        assert_eq!(
+            log.iter()
+                .filter(|event| matches!(event, ActivityEvent::Info { .. }))
+                .count(),
+            1,
+            "the only measured transition is the initial quota alarm"
+        );
 
         for _ in 0..2 {
             quota.next_probe = None;
