@@ -17,6 +17,12 @@ reason = "Beads SQLite databases contain agent/project memory."
 source = "Builtin"
 
 [[paths]]
+pattern = "*.sbh-emergency.jsonl"
+kind = "StowawayMarker"
+reason = "Emergency removal receipts preserve the audit history of irreversible recovery actions."
+source = "Builtin"
+
+[[paths]]
 pattern = "beads.db-wal"
 kind = "StowawayMarker"
 reason = "Beads SQLite WAL files are part of the live issue database."

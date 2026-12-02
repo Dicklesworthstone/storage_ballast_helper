@@ -130,6 +130,60 @@ fn descendant_lease(root: &Path) -> ActiveLease {
 }
 
 #[test]
+fn emergency_receipts_survive_later_cleanup_of_the_file_or_its_ancestors() {
+    use storage_ballast_helper::cli::emergency_receipt::EmergencyReceipts;
+
+    for mode in [DeletionMode::Unlink, DeletionMode::Quarantine] {
+        let dir = scratch();
+        let parent = dir.path().join("target");
+        let receipts_dir = parent.join("a/b/c/d/e/receipts");
+        let first = artifact(dir.path(), "first.o");
+        let receipts = EmergencyReceipts::new(Some(receipts_dir.clone()));
+        let writer = DeletionExecutor::new(config(dir.path(), DeletionMode::Unlink), None)
+            .with_unlink_receipt(move |item, meta, attempt, outcome| {
+                receipts.unlink(item, meta, attempt, outcome);
+            });
+        assert_eq!(
+            writer.delete_candidate_checked(&first, None).unwrap(),
+            CheckedDeletion::Deleted
+        );
+        drop(writer);
+        let receipt = fs::read_dir(&receipts_dir)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let evidence = fs::read_to_string(&receipt).unwrap();
+        assert_eq!(evidence.lines().count(), 2);
+        let legacy_parent = dir.path().join("legacy-target");
+        let legacy_dir = legacy_parent.join("a/b/c/d/e/receipts");
+        fs::create_dir_all(&legacy_dir).unwrap();
+        let legacy = legacy_dir.join("20261129T012345.123456789Z-1040-0.jsonl");
+        fs::write(&legacy, &evidence).unwrap();
+
+        let executor = DeletionExecutor::new(config(dir.path(), mode), None);
+        let sibling = artifact(&receipts_dir, "20261129T012345.123456789Z-1040-build.jsonl");
+        let plan = raw_plan(
+            vec![
+                candidate(&parent),
+                candidate(&legacy_parent),
+                candidate(&receipt),
+                candidate(&legacy),
+                sibling.clone(),
+            ],
+            mode,
+        );
+        let result = executor.execute(&plan, None);
+        assert_eq!(result.items_deleted, 1, "{mode:?}: {result:?}");
+        assert_eq!(result.skipped_by_reason.get("sacred_stowaway"), Some(&4));
+        assert!(!sibling.path.exists());
+        assert_eq!(fs::read_to_string(&receipt).unwrap(), evidence);
+        assert_eq!(fs::read_to_string(&legacy).unwrap(), evidence);
+    }
+}
+
+#[test]
 fn descendant_active_lease_preserves_parent_in_public_mutation_paths() {
     for mode in [DeletionMode::Unlink, DeletionMode::Quarantine] {
         let dir = scratch();

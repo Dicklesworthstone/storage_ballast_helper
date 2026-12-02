@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 
 use crate::scanner::decision_record::stable_decision_id;
 use crate::scanner::deletion::UnlinkReceiptOutcome;
-use crate::scanner::protection::MARKER_FILENAME;
+use crate::scanner::protection::{EMERGENCY_RECEIPT_SUFFIX, MARKER_FILENAME};
 use crate::scanner::quarantine::{QuarantineReceiptOutcome, QuarantineRecord, open_beneath};
 use crate::scanner::scoring::CandidacyScore;
 use crate::scanner::walker::{FsEntryKind, FsIdentity};
@@ -330,7 +330,7 @@ fn open_run_at(parent: &File, dir: &Path) -> io::Result<(File, PathBuf)> {
         ));
     }
     let name = format!(
-        "{}-{}-{}.jsonl",
+        "{}-{}-{}{EMERGENCY_RECEIPT_SUFFIX}",
         Utc::now().format("%Y%m%dT%H%M%S%.9fZ"),
         std::process::id(),
         NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
@@ -459,6 +459,17 @@ fn resolved_with_missing_suffix(path: &Path) -> io::Result<PathBuf> {
 fn receipt_destination_outside(destination: &Path, blocked: &[&Path]) -> io::Result<()> {
     let lexical = std::path::absolute(destination)?;
     let destination = resolved_with_missing_suffix(destination)?;
+    // A later quarantine drain can purge an entirely different held payload
+    // without performing a scanner sacred-path check on its contents.
+    if destination
+        .ancestors()
+        .any(|ancestor| ancestor.ends_with(".sbh/quarantine"))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "receipt destination is inside a managed quarantine",
+        ));
+    }
     for path in blocked {
         if lexical.starts_with(std::path::absolute(path)?)
             || destination.starts_with(resolved_with_missing_suffix(path)?)
@@ -1129,6 +1140,47 @@ mod tests {
                 "a completion cannot recreate its removed artifact"
             );
         }
+    }
+
+    #[test]
+    fn a_synced_receipt_protects_its_enclosing_artifact_without_pinning_siblings() {
+        use crate::platform::sacred_catalog::cross_platform_sacred_paths;
+        use crate::scanner::protection::find_sacred_overlaps;
+
+        let tmp = tempfile::tempdir_in("/tmp").unwrap();
+        let target = fs::canonicalize(tmp.path()).unwrap().join("target");
+        let directory = target.join("receipts");
+        let other = tmp.path().join("another-target");
+        let history = EmergencyReceipts::new(Some(directory.clone()));
+        history.append(json!({}), &other, &other);
+        drop(history);
+
+        let overlaps = find_sacred_overlaps(&target, cross_platform_sacred_paths()).unwrap();
+        assert!(overlaps.iter().any(|witness| {
+            witness.pattern == "*.sbh-emergency.jsonl"
+                && witness.matched_path.parent() == Some(directory.as_path())
+        }));
+        let sibling = target.join("unrelated");
+        fs::create_dir(&sibling).unwrap();
+        fs::write(sibling.join("build.jsonl"), b"ordinary build output").unwrap();
+        assert!(
+            find_sacred_overlaps(&sibling, cross_platform_sacred_paths())
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn receipt_storage_cannot_enter_another_quarantined_payload_through_an_alias() {
+        let tmp = tempfile::tempdir().unwrap();
+        let held = tmp.path().join(".sbh/quarantine/other-id/payload");
+        fs::create_dir_all(&held).unwrap();
+        let alias = tmp.path().join("alias");
+        symlink(&held, &alias).unwrap();
+        let history = EmergencyReceipts::new(Some(alias.join("receipts")));
+        let artifact = tmp.path().join("target");
+        history.append(json!({}), &artifact, &artifact);
+        assert_eq!(fs::read_dir(held).unwrap().count(), 0);
     }
 
     #[test]

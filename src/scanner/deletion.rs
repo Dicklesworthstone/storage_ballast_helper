@@ -1969,6 +1969,12 @@ impl DeletionExecutor {
         sacred: &mut SacredScanStats,
     ) -> std::result::Result<(), SkipReason> {
         let path = &candidate.path;
+        if path
+            .file_name()
+            .is_some_and(protection::is_emergency_receipt_name)
+        {
+            return Err(SkipReason::SacredStowaway);
+        }
 
         // 5. Does not contain a repository, protection marker, active lease
         //    or configured protected-path glob at any depth. The sacred walk
@@ -3005,7 +3011,7 @@ where
                 }
                 continue;
             }
-            if name == protection::MARKER_FILENAME {
+            if name == protection::MARKER_FILENAME || protection::is_emergency_receipt_name(&name) {
                 return DeepContainment::ProtectMarker;
             }
             if active_lease::is_lease_sidecar_name(&name)

@@ -23,7 +23,44 @@ use crate::platform::types::{SacredPath, SacredPathKind, SacredPathSource};
 
 /// Filename placed in directories to protect them from sbh cleanup.
 pub const MARKER_FILENAME: &str = ".sbh-protect";
+/// A receipt's name protects it even in a general-purpose private directory.
+pub(crate) const EMERGENCY_RECEIPT_SUFFIX: &str = ".sbh-emergency.jsonl";
 pub const DEFAULT_STOWAWAY_SCAN_DEPTH: usize = 3;
+
+pub(crate) fn is_emergency_receipt_name(name: &std::ffi::OsStr) -> bool {
+    let bytes = name.as_encoded_bytes();
+    if bytes.ends_with(EMERGENCY_RECEIPT_SUFFIX.as_bytes()) {
+        return true;
+    }
+    // The original writer emitted <UTC with nine fractional digits>-<pid>-<seq>.jsonl.
+    // Check only plausible JSONL names on this per-directory-entry hot path.
+    let Some(stem) = bytes.strip_suffix(b".jsonl") else {
+        return false;
+    };
+    let mut parts = stem.split(|&byte| byte == b'-');
+    let (Some(time), Some(pid), Some(seq), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    let digits = |part: &[u8]| !part.is_empty() && part.iter().all(u8::is_ascii_digit);
+    time.len() == 26
+        && time[8] == b'T'
+        && time[15] == b'.'
+        && time[25] == b'Z'
+        && digits(&time[..8])
+        && digits(&time[9..15])
+        && digits(&time[16..25])
+        && digits(pid)
+        && digits(seq)
+        && pid.first() != Some(&b'0')
+        && (seq.len() == 1 || seq.first() != Some(&b'0'))
+        && std::str::from_utf8(pid).is_ok_and(|pid| pid.parse::<u32>().is_ok())
+        && std::str::from_utf8(seq).is_ok_and(|seq| seq.parse::<u64>().is_ok())
+        && std::str::from_utf8(time).is_ok_and(|time| {
+            chrono::NaiveDateTime::parse_from_str(time, "%Y%m%dT%H%M%S%.9fZ").is_ok()
+        })
+}
 
 /// Whether a path is an excluded entry or lies beneath one.
 ///
@@ -1689,6 +1726,30 @@ mod tests {
     use crate::platform::types::{SacredPath, SacredPathKind, SacredPathSource};
     use std::fs;
     use tempfile::TempDir;
+
+    #[test]
+    fn original_emergency_receipt_names_require_the_complete_writer_format() {
+        use std::ffi::OsStr;
+
+        for name in [
+            "20240229T235959.000000001Z-1-0.jsonl",
+            "20261129T012345.123456789Z-4294967295-18446744073709551615.jsonl",
+        ] {
+            assert!(is_emergency_receipt_name(OsStr::new(name)), "{name}");
+        }
+        for name in [
+            "activity.jsonl",
+            "20260229T235959.000000001Z-1-0.jsonl",
+            "20261129T012345.123Z-1-0.jsonl",
+            "20261129T012345.123456789Z-0-0.jsonl",
+            "20261129T012345.123456789Z-1-00.jsonl",
+            "20261129T012345.123456789Z-1-2-3.jsonl",
+            "20261129T012345.123456789Z-4294967296-0.jsonl",
+            "20261129T012345.123456789Z-1-18446744073709551616.jsonl",
+        ] {
+            assert!(!is_emergency_receipt_name(OsStr::new(name)), "{name}");
+        }
+    }
 
     #[cfg(unix)]
     #[test]
