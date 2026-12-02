@@ -769,6 +769,17 @@ fn note_opaque_signal(
     {
         signals.has_git = true;
     }
+    if name.eq_ignore_ascii_case("HEAD")
+        && let Some(dir) = entry.path().parent()
+        && (dir == root || !dir.ends_with(".git"))
+    {
+        signals.has_git |= crate::scanner::deletion::standalone_git_database_blocks(
+            root,
+            dir,
+            managed_git_deadline,
+        )
+        .unwrap_or(true);
+    }
     if depth <= 2 && is_dir {
         match name {
             "incremental" => signals.has_incremental = true,
@@ -984,10 +995,20 @@ pub(crate) fn replay_opaque_tree_probe(
             if meta.file_type().is_symlink() {
                 // A source marker vetoes by name. A link to a cache tag or
                 // other positive marker cannot establish regenerability.
-                signals.has_git |= entry
-                    .file_name()
-                    .as_encoded_bytes()
-                    .eq_ignore_ascii_case(b".git");
+                let name = entry.file_name();
+                if [b".git", b"HEAD"]
+                    .iter()
+                    .any(|marker| name.as_encoded_bytes().eq_ignore_ascii_case(*marker))
+                {
+                    note_opaque_signal(
+                        root,
+                        &mut signals,
+                        depth,
+                        entry,
+                        false,
+                        managed_git_deadline,
+                    );
+                }
                 return false;
             }
             note_opaque_signal(
@@ -5170,7 +5191,13 @@ mod tests {
     fn opaque_measurement_and_replay_keep_deep_git_markers_scoped_to_their_tree() {
         let tmp = TempDir::new().unwrap();
         let cancel = AtomicBool::new(false);
-        for case in ["checkout", "linked-worktree", "artifacts"] {
+        for case in [
+            "checkout",
+            "linked-worktree",
+            "bare-repository",
+            "worktree-admin",
+            "artifacts",
+        ] {
             let root = tmp.path().join(case);
             let nested = root.join("debug/deps/generated/one/two/three");
             fs::create_dir_all(nested.join("incremental")).unwrap();
@@ -5178,6 +5205,16 @@ mod tests {
                 "checkout" => fs::create_dir(nested.join(".git")).unwrap(),
                 "linked-worktree" => {
                     fs::write(nested.join(".GIT"), "gitdir: /worktrees/example").unwrap();
+                }
+                "bare-repository" => {
+                    fs::write(nested.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+                    fs::create_dir(nested.join("objects")).unwrap();
+                    fs::create_dir(nested.join("refs")).unwrap();
+                }
+                "worktree-admin" => {
+                    fs::write(nested.join("HEAD"), b"ref: refs/heads/local\n").unwrap();
+                    fs::write(nested.join("gitdir"), b"/other/checkout/.git\n").unwrap();
+                    fs::write(nested.join("commondir"), b"../..\n").unwrap();
                 }
                 _ => fs::write(nested.join("objects.rlib"), b"compiled").unwrap(),
             }

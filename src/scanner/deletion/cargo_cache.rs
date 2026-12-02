@@ -22,6 +22,61 @@ pub(crate) fn managed_checkout_deadline() -> Instant {
     Instant::now() + GIT_QUERY_TIMEOUT
 }
 
+/// Cargo reclaims its entire git/db store, not individual refs or objects.
+/// Confirm the database belongs to that physical store and has no attached
+/// worktree before treating its HEAD as cache metadata. Use the same bounded,
+/// owner-isolated Git query and shared traversal deadline as checkout proofs.
+#[cfg(unix)]
+pub(super) fn managed_database(scope: &Path, dir: &Path, deadline: Instant) -> bool {
+    let name_matches = dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            name.rsplit_once('-').is_some_and(|(name, hash)| {
+                !name.is_empty()
+                    && hash.len() == 16
+                    && hash
+                        .bytes()
+                        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            })
+        });
+    if dir.parent() != Some(scope)
+        || !scope.ends_with("git/db")
+        || !name_matches
+        || Instant::now() >= deadline
+    {
+        return false;
+    }
+    let (Ok(store), Ok(database)) = (fs::canonicalize(scope), fs::canonicalize(dir)) else {
+        return false;
+    };
+    if !store.ends_with("git/db")
+        || !crate::scanner::patterns::is_cargo_cache_store(&store)
+        || database.parent() != Some(store.as_path())
+        || ["worktrees", "index", "commondir", "gitdir"]
+            .iter()
+            .any(|name| !absent(&database.join(name)))
+    {
+        return false;
+    }
+    let Ok(meta) = fs::symlink_metadata(&database) else {
+        return false;
+    };
+    let Some(mut git) = git_query_command(&database, &database, &meta) else {
+        return false;
+    };
+    git.arg("--git-dir")
+        .arg(&database)
+        .args(["rev-parse", "--is-bare-repository"]);
+    git_query_output(&mut git, deadline, 128)
+        .is_some_and(|output| output.status.success() && output.stdout == b"true\n")
+}
+
+#[cfg(not(unix))]
+pub(super) fn managed_database(_scope: &Path, _dir: &Path, _deadline: Instant) -> bool {
+    false
+}
+
 pub(crate) fn managed_checkout_marker(root: &Path, marker: &Path, deadline: Instant) -> bool {
     Instant::now() < deadline && checked_checkout(root, marker, deadline).is_some()
 }

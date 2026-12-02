@@ -185,6 +185,90 @@ fn emergency_receipts_survive_later_cleanup_of_the_file_or_its_ancestors() {
 }
 
 #[test]
+fn standalone_git_databases_survive_direct_ancestor_and_partial_reclamation() {
+    use std::process::Command;
+
+    for mode in [DeletionMode::Unlink, DeletionMode::Quarantine] {
+        let temp = scratch();
+        let base = temp.path().canonicalize().unwrap();
+        let enclosing = base.join("target");
+        let db = enclosing.join("stale/bundle/history");
+        fs::create_dir_all(&db).unwrap();
+        let working = base.join("working-tree");
+        let status = Command::new("git")
+            .args(["init", "--quiet", "--template=", "--separate-git-dir"])
+            .arg(&db)
+            .arg(&working)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let head = db.join("HEAD");
+        let original = fs::read(&head).unwrap();
+        let executor = DeletionExecutor::new(config(&base, mode), None);
+        for path in [&enclosing, &db, &db.join("objects"), &head] {
+            let result = executor.execute(&raw_plan(vec![candidate(path)], mode), None);
+            assert_eq!(
+                result.skipped_by_reason.get("contains_git"),
+                Some(&1),
+                "{path:?}: {result:?}"
+            );
+            assert_eq!(fs::read(&head).unwrap(), original);
+        }
+        let peer = artifact(&base, "sibling.o");
+        let result = executor.execute(&raw_plan(vec![peer.clone()], mode), None);
+        assert_eq!(result.items_deleted, 1, "{mode:?}: {result:?}");
+        assert!(!peer.path.exists());
+    }
+}
+
+#[test]
+fn cargo_git_database_is_reclaimable_only_as_its_recognized_store() {
+    let temp = scratch();
+    let base = temp.path().canonicalize().unwrap();
+    let store = base.join(".cargo/git/db");
+    let db = store.join("dependency-0123456789abcdef");
+    fs::create_dir_all(&db).unwrap();
+    assert!(
+        std::process::Command::new("git")
+            .args(["init", "--bare", "--quiet", "--template="])
+            .arg(&db)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let executor = DeletionExecutor::new(config(&base, DeletionMode::Unlink), None);
+    for path in [
+        &base.join(".cargo/git"),
+        &db,
+        &db.join("objects"),
+        &db.join("HEAD"),
+    ] {
+        assert_eq!(
+            executor
+                .delete_candidate_checked(&candidate(path), None)
+                .unwrap(),
+            CheckedDeletion::Skipped(SkipReason::ContainsGit),
+            "{path:?}"
+        );
+    }
+    // A Cargo-shaped bare database can still own live linked worktrees.
+    fs::create_dir(db.join("worktrees")).unwrap();
+    assert_eq!(
+        executor
+            .delete_candidate_checked(&candidate(&store), None)
+            .unwrap(),
+        CheckedDeletion::Skipped(SkipReason::ContainsGit)
+    );
+    fs::remove_dir(db.join("worktrees")).unwrap();
+    assert_eq!(
+        executor
+            .delete_candidate_checked(&candidate(&store), None)
+            .unwrap(),
+        CheckedDeletion::Deleted
+    );
+}
+
+#[test]
 fn descendant_active_lease_preserves_parent_in_public_mutation_paths() {
     for mode in [DeletionMode::Unlink, DeletionMode::Quarantine] {
         let dir = scratch();

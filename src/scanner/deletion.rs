@@ -2990,6 +2990,18 @@ where
                 return DeepContainment::Incomplete;
             };
             let name = entry.file_name();
+            // A bare repository or separate Git directory has no .git child.
+            // Only descend into a .git directory after the checkout proof
+            // below; its own HEAD must not reverse that scoped exemption.
+            if name.as_encoded_bytes().eq_ignore_ascii_case(b"HEAD")
+                && (dir == globs.root() || !dir.ends_with(".git"))
+            {
+                match standalone_git_database_blocks(path, &dir, managed_git_deadline) {
+                    Ok(true) => return DeepContainment::Repository,
+                    Ok(false) => {}
+                    Err(_) => return DeepContainment::Incomplete,
+                }
+            }
             if !globs.is_empty() && globs.matches(&entry.path(), file_type.is_dir()) {
                 return DeepContainment::ConfiguredPath;
             }
@@ -3080,6 +3092,42 @@ const fn git_query_path(euid_is_root: bool) -> &'static str {
     }
 }
 
+/// A Git directory can be named anything (`git init --bare` or
+/// `--separate-git-dir`). Match its HEAD, object store and ref namespace
+/// together. Inspecting links without following them keeps inspection bounded
+/// and preserves repositories using a linked HEAD or object directory.
+fn is_standalone_git_database(dir: &Path) -> std::io::Result<bool> {
+    fn marker(path: &Path, directory: bool) -> std::io::Result<bool> {
+        match fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_symlink() => Ok(true),
+            Ok(meta) => Ok(if directory {
+                meta.is_dir()
+            } else {
+                meta.is_file()
+            }),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+    if !marker(&dir.join("HEAD"), false)? {
+        return Ok(false);
+    }
+    // A linked worktree keeps its own HEAD, index and in-progress state
+    // here; its objects and refs may live in the other directory.
+    Ok(
+        (marker(&dir.join("commondir"), false)? && marker(&dir.join("gitdir"), false)?)
+            || (marker(&dir.join("objects"), true)? && marker(&dir.join("refs"), true)?),
+    )
+}
+
+pub(crate) fn standalone_git_database_blocks(
+    scope: &Path,
+    dir: &Path,
+    deadline: Instant,
+) -> std::io::Result<bool> {
+    Ok(is_standalone_git_database(dir)? && !cargo_cache::managed_database(scope, dir, deadline))
+}
+
 /// Veto tracked subtrees independently of source extensions and artifact names.
 /// Untracked build outputs inside a valid repository remain reclaimable. If a
 /// repository marker exists but its index cannot be queried, keep the candidate:
@@ -3089,6 +3137,12 @@ fn contains_tracked_git_content(path: &Path) -> bool {
         return true;
     };
     for root in path.ancestors().skip(1) {
+        // A candidate inside the object/ref store may have no Git markers
+        // among its own descendants. Check physical ancestors, including
+        // when the scan root reached the database through an alias.
+        if is_standalone_git_database(root).unwrap_or(true) {
+            return true;
+        }
         let dot_git = root.join(".git");
         let marker = match fs::symlink_metadata(&dot_git) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
