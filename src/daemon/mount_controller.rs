@@ -193,6 +193,19 @@ impl fmt::Display for IdleReason {
 
 // ──────────────────── inputs / outputs ────────────────────
 
+/// The resource whose candidate rules a reclaim pass actually examines.
+/// Equal pressure levels do not make an empty byte pass evidence about inodes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReclaimResource {
+    /// Ordinary filesystem capacity and its byte forecast.
+    #[default]
+    Bytes,
+    /// Bounded tmpfs relief for the host's swap shortfall.
+    Swap,
+    /// Finite filesystem inode capacity, including zero-byte artifacts.
+    Inodes,
+}
+
 /// Signals that wake an idle mount before its backoff expires.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct WakeSignals {
@@ -316,6 +329,11 @@ pub struct MountController {
     idle_until: Option<Instant>,
     /// Pressure already attempted during the current empty-pass incident.
     idle_wake: IdleWake,
+    /// Empty-pass evidence belongs to the resource the scanner examined.
+    resource: ReclaimResource,
+    /// A delayed pass from an earlier resource episode cannot park this one,
+    /// even if the mount has since returned to the same resource and level.
+    resource_changed_at: Option<Instant>,
     /// Only a native release attempt consumes the Recovery retry interval.
     last_recovery_release_attempt: Option<Instant>,
     last_transition: Option<(MountState, MountState)>,
@@ -339,6 +357,8 @@ impl MountController {
             empty_passes: 0,
             idle_until: None,
             idle_wake: IdleWake::default(),
+            resource: ReclaimResource::Bytes,
+            resource_changed_at: None,
             last_recovery_release_attempt: None,
             last_transition: None,
         }
@@ -397,9 +417,28 @@ impl MountController {
         self.config = config;
     }
 
-    /// Advance the state machine one tick.
-    #[allow(clippy::too_many_lines)]
+    /// Advance one ordinary byte-pressure tick. Multi-resource callers use
+    /// [`Self::observe_resource`] to preserve the scan objective.
     pub fn observe(&mut self, input: MountTickInput) -> MountDecision {
+        self.observe_resource(input, ReclaimResource::Bytes)
+    }
+
+    /// Advance using the resource admitted to this tick's scanner request.
+    /// A newly actionable objective gets its own empty-pass evidence without
+    /// changing any surface, pressure, recovery or mutation permission.
+    #[allow(clippy::too_many_lines)]
+    pub fn observe_resource(
+        &mut self,
+        input: MountTickInput,
+        resource: ReclaimResource,
+    ) -> MountDecision {
+        let resource_changed = self.resource != resource;
+        if resource_changed {
+            self.resource = resource;
+            self.resource_changed_at = Some(input.now);
+            self.empty_passes = 0;
+            self.idle_wake.reset();
+        }
         self.level = input.level;
         self.urgency = input.urgency;
         self.surface = input.surface;
@@ -498,6 +537,7 @@ impl MountController {
                         input.now,
                     );
                 } else if input.wake.any()
+                    || resource_changed
                     || backoff_expired
                     || input.releasable_ballast
                     || (pressure_wake && input.surface.scannable())
@@ -585,13 +625,44 @@ impl MountController {
         self.note_pass(dispatchable_candidates, releasable_ballast, now)
     }
 
+    /// Apply asynchronous scan evidence only to the resource episode it saw.
+    /// Unknown or stale empty observations prove nothing; positive discoveries
+    /// keep their existing ability to reset the empty-pass streak.
+    #[allow(clippy::too_many_arguments)]
+    pub fn note_pass_for_resource(
+        &mut self,
+        resource: Option<ReclaimResource>,
+        started_at: Instant,
+        pass_level: PressureLevel,
+        background: bool,
+        dispatchable_candidates: usize,
+        releasable_ballast: bool,
+        now: Instant,
+    ) -> Option<(MountState, MountState)> {
+        if dispatchable_candidates == 0
+            && (resource != Some(self.resource)
+                || self
+                    .resource_changed_at
+                    .is_some_and(|changed_at| started_at < changed_at))
+        {
+            return None;
+        }
+        self.note_pass_at_level(
+            pass_level,
+            background,
+            dispatchable_candidates,
+            releasable_ballast,
+            now,
+        )
+    }
+
     /// Record the outcome of a full scan pass over this mount's roots.
     ///
     /// A pass with nothing dispatchable and no ballast left to release parks
     /// the mount in `Idle` with an exponential rescan backoff; anything found
     /// resets the backoff. Returns the transition, if any.
-    /// Asynchronous callers should use [`Self::note_pass_at_level`] so a
-    /// delayed result cannot consume a newer pressure wake.
+    /// Asynchronous callers should use [`Self::note_pass_for_resource`] so a
+    /// delayed result cannot consume a newer pressure or resource wake.
     pub fn note_pass(
         &mut self,
         dispatchable_candidates: usize,
@@ -893,6 +964,122 @@ mod tests {
 
     fn fresh() -> MountController {
         MountController::new(PathBuf::from("/data"), MountControllerConfig::default())
+    }
+
+    #[test]
+    fn changing_the_reclaim_resource_wakes_identical_pressure_once() {
+        for (previous, next) in [
+            (ReclaimResource::Bytes, ReclaimResource::Inodes),
+            (ReclaimResource::Swap, ReclaimResource::Inodes),
+            (ReclaimResource::Inodes, ReclaimResource::Bytes),
+            (ReclaimResource::Inodes, ReclaimResource::Swap),
+        ] {
+            let now = Instant::now();
+            let mut controller = fresh();
+            let mut tick = input(PressureLevel::Critical, configured(), now);
+            assert!(controller.observe_resource(tick, previous).scan);
+            controller.note_pass_for_resource(
+                Some(previous),
+                now,
+                tick.level,
+                false,
+                0,
+                false,
+                now,
+            );
+            assert_eq!(controller.state(), MountState::Idle);
+            tick.now += Duration::from_secs(1);
+            assert!(!controller.observe_resource(tick, previous).scan);
+
+            tick.now += Duration::from_secs(1);
+            let changed = controller.observe_resource(tick, next);
+            assert_eq!(changed.state, MountState::Reclaim);
+            assert!(changed.scan, "{previous:?} -> {next:?}");
+            assert_eq!(controller.empty_passes(), 0);
+            controller.note_pass_for_resource(
+                Some(next),
+                tick.now,
+                tick.level,
+                false,
+                0,
+                false,
+                tick.now,
+            );
+            tick.now += Duration::from_secs(1);
+            assert!(!controller.observe_resource(tick, next).scan);
+            assert_eq!(controller.state(), MountState::Idle);
+            assert_eq!(controller.empty_passes(), 1);
+        }
+    }
+
+    #[test]
+    fn old_resource_results_cannot_park_a_new_episode_at_the_same_level() {
+        let now = Instant::now();
+        let mut controller = fresh();
+        let mut tick = input(PressureLevel::Critical, configured(), now);
+        controller.observe_resource(tick, ReclaimResource::Bytes);
+        tick.now += Duration::from_secs(1);
+        controller.observe_resource(tick, ReclaimResource::Inodes);
+        tick.now += Duration::from_secs(1);
+        controller.observe_resource(tick, ReclaimResource::Bytes);
+
+        for (resource, started_at) in [
+            (Some(ReclaimResource::Inodes), tick.now),
+            (Some(ReclaimResource::Bytes), now),
+            (None, tick.now),
+        ] {
+            assert_eq!(
+                controller.note_pass_for_resource(
+                    resource, started_at, tick.level, false, 0, false, tick.now,
+                ),
+                None,
+            );
+            assert_eq!(controller.state(), MountState::Reclaim);
+            assert_eq!(controller.empty_passes(), 0);
+        }
+        assert_eq!(
+            controller.note_pass_for_resource(
+                Some(ReclaimResource::Bytes),
+                tick.now,
+                tick.level,
+                false,
+                0,
+                false,
+                tick.now,
+            ),
+            Some((MountState::Reclaim, MountState::Idle)),
+        );
+    }
+
+    #[test]
+    fn resource_changes_preserve_missing_surfaces_and_recovery_holds() {
+        let now = Instant::now();
+        let mut controller = fresh();
+        let mut tick = input(PressureLevel::Critical, MountSurface::default(), now);
+        assert!(
+            !controller
+                .observe_resource(tick, ReclaimResource::Inodes)
+                .scan
+        );
+        assert_eq!(controller.state(), MountState::ObserveOnly);
+        tick.surface = configured();
+        tick.recovery_needed = true;
+        controller.observe_resource(tick, ReclaimResource::Inodes);
+        assert_eq!(controller.state(), MountState::Recovery);
+        tick.now += Duration::from_secs(1);
+        tick.recovery_needed = false;
+        assert!(
+            !controller
+                .observe_resource(tick, ReclaimResource::Bytes)
+                .scan
+        );
+        assert_eq!(controller.state(), MountState::Recovery);
+        tick.recovery_probe_ok = Some(true);
+        assert!(
+            controller
+                .observe_resource(tick, ReclaimResource::Bytes)
+                .scan
+        );
     }
 
     #[test]

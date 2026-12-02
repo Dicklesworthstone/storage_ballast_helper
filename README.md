@@ -1192,6 +1192,12 @@ inode and swap allowances. Among equally pressured mounts, a mount that could
 not obtain a queue slot runs ahead of repeatedly admitted peers. A rejected
 catalog request remains due for retry instead of consuming its scan epoch.
 
+An empty scan's idle backoff belongs to the resource it examined. If a mount
+switches between byte, inode, and swap pressure, its next actionable observation
+wakes cleanup even when the reported pressure level stays the same. A delayed
+empty result from an earlier resource episode cannot park the mount again.
+Repeated empty scans for the same resource still use the normal backoff.
+
 If the logger falls behind, a dropped-event counter is incremented and reported periodically rather than blocking the monitor loop.
 
 Each worker thread has panic recovery: up to 3 respawns within a 5-minute window before the daemon shuts down. Thread health is tracked by the self-monitor, which also watches RSS memory usage and state-file write success.

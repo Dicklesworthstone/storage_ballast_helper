@@ -56,7 +56,7 @@ use crate::daemon::filesystem_reclaim::FilesystemReclaimScope;
 use crate::daemon::inode_reclaim::InodeReclaimRequest;
 use crate::daemon::mount_controller::{
     IdleReason, MountController, MountControllerConfig, MountState, MountStateRecord, MountSurface,
-    MountTickInput, ReserveBurst, ReserveState, WakeSignals, global_tick,
+    MountTickInput, ReclaimResource, ReserveBurst, ReserveState, WakeSignals, global_tick,
 };
 use crate::daemon::notifications::{NotificationEvent, NotificationLevel, NotificationManager};
 use crate::daemon::policy::{
@@ -1373,6 +1373,17 @@ impl ScanRequest {
         self.ram_reclaim.is_some() || self.inode_reclaim.is_some()
     }
 
+    /// Empty-pass evidence names the request's actual candidate rules.
+    /// A malformed request carrying two permissions proves no empty scope.
+    fn reclaim_resource(&self) -> Option<ReclaimResource> {
+        match (self.ram_reclaim.is_some(), self.inode_reclaim.is_some()) {
+            (false, false) => Some(ReclaimResource::Bytes),
+            (true, false) => Some(ReclaimResource::Swap),
+            (false, true) => Some(ReclaimResource::Inodes),
+            (true, true) => None,
+        }
+    }
+
     /// Exclude hints for a different known device before competing for the
     /// bounded shortlist. Matching device numbers cannot establish mount,
     /// path or object identity; replay still renews each winning record.
@@ -2140,6 +2151,10 @@ enum WorkerReport {
         timed_out: bool,
         /// Pressure examined by this pass, before any newer monitor tick.
         pressure_level: PressureLevel,
+        /// Resource examined and when the pass began. A delayed empty result
+        /// cannot consume a newer resource episode at the same pressure level.
+        resource: Option<ReclaimResource>,
+        started_at: Instant,
         /// A Green maintenance walk or an event-scoped pass: run on the
         /// scanner's own schedule, not for any mount's pressure or prediction
         /// (bd-lihi). Its empty result cannot park a mount in Reclaim.
@@ -9239,6 +9254,8 @@ impl MonitoringDaemon {
                     root_stats,
                     timed_out,
                     pressure_level,
+                    resource,
+                    started_at,
                     background,
                 } => {
                     self.summary_scans += 1;
@@ -9253,7 +9270,14 @@ impl MonitoringDaemon {
                         stat.record_scheduler_feedback(&mut self.voi_scheduler, now);
                     }
                     self.voi_scheduler.end_window();
-                    self.note_scan_pass_per_mount(&root_stats, pressure_level, background, now);
+                    self.note_scan_pass_per_mount(
+                        &root_stats,
+                        pressure_level,
+                        resource,
+                        started_at,
+                        background,
+                        now,
+                    );
                 }
                 WorkerReport::DeletionCompleted {
                     deleted,
@@ -10544,19 +10568,29 @@ impl MonitoringDaemon {
                 .mount_controllers
                 .entry(mount.clone())
                 .or_insert_with(|| MountController::new(mount.clone(), controller_config));
-            let decision = controller.observe(MountTickInput {
-                level: tick.response.level,
-                urgency: tick.response.urgency,
-                free_pct: tick.response.free_pct,
-                seconds_to_red: tick.seconds_to_red,
-                prediction_confident: tick.prediction_confident,
-                surface,
-                releasable_ballast,
-                recovery_needed,
-                recovery_probe_ok,
-                wake,
-                now,
-            });
+            let resource = if tick.inode_reclaim.is_some() {
+                ReclaimResource::Inodes
+            } else if tick.ram_reclaim.is_some() {
+                ReclaimResource::Swap
+            } else {
+                ReclaimResource::Bytes
+            };
+            let decision = controller.observe_resource(
+                MountTickInput {
+                    level: tick.response.level,
+                    urgency: tick.response.urgency,
+                    free_pct: tick.response.free_pct,
+                    seconds_to_red: tick.seconds_to_red,
+                    prediction_confident: tick.prediction_confident,
+                    surface,
+                    releasable_ballast,
+                    recovery_needed,
+                    recovery_probe_ok,
+                    wake,
+                    now,
+                },
+                resource,
+            );
             cadence.push(controller.cadence(base_poll, tick.response.scan_interval));
             let idle_with_nothing_to_reclaim = decision.state == MountState::Idle
                 && controller.idle_reason() == Some(IdleReason::NothingToReclaim);
@@ -11754,6 +11788,8 @@ impl MonitoringDaemon {
         &mut self,
         root_stats: &[RootScanResult],
         pressure_level: PressureLevel,
+        resource: Option<ReclaimResource>,
+        started_at: Instant,
         background: bool,
         now: Instant,
     ) {
@@ -11778,9 +11814,15 @@ impl MonitoringDaemon {
             let Some(controller) = self.mount_controllers.get_mut(&mount) else {
                 continue;
             };
-            if let Some((from, to)) =
-                controller.note_pass_at_level(pressure_level, background, found, releasable, now)
-            {
+            if let Some((from, to)) = controller.note_pass_for_resource(
+                resource,
+                started_at,
+                pressure_level,
+                background,
+                found,
+                releasable,
+                now,
+            ) {
                 let message = format!(
                     "mount {} {from} -> {to} (empty_passes={} rescan_in={}s idle_reason={})",
                     mount.display(),
@@ -15945,6 +15987,8 @@ fn scanner_thread_main(
                 root_stats,
                 timed_out: false,
                 pressure_level: request.pressure_level,
+                resource: request.reclaim_resource(),
+                started_at: Instant::now(),
                 background: request_background,
             });
             continue;
@@ -16843,6 +16887,8 @@ fn scanner_thread_main(
                 root_stats,
                 timed_out: true,
                 pressure_level: request.pressure_level,
+                resource: request.reclaim_resource(),
+                started_at: scan_start,
                 background: request_background,
             });
             eprintln!(
@@ -16939,6 +16985,8 @@ fn scanner_thread_main(
                 root_stats,
                 timed_out: false,
                 pressure_level: request.pressure_level,
+                resource: request.reclaim_resource(),
+                started_at: scan_start,
                 background: request_background,
             });
             if held_by_certainty > 0 {
@@ -17838,6 +17886,8 @@ fn scanner_thread_main(
             root_stats: root_stats_map.into_values().collect(),
             timed_out: scan_timed_out,
             pressure_level: request.pressure_level,
+            resource: request.reclaim_resource(),
+            started_at: scan_start,
             background: request_background,
         });
 
@@ -20007,7 +20057,14 @@ mod tests {
             RootScanResult::unvisited(b, false),
         ];
         roots[1].finish_recursive_walk(Some(&[]));
-        daemon.note_scan_pass_per_mount(&roots, PressureLevel::Orange, false, now);
+        daemon.note_scan_pass_per_mount(
+            &roots,
+            PressureLevel::Orange,
+            Some(ReclaimResource::Bytes),
+            now,
+            false,
+            now,
+        );
         assert_eq!(
             daemon.mount_controllers[&mount].state(),
             MountState::Reclaim
@@ -20019,21 +20076,42 @@ mod tests {
             RootScanResult::unvisited(fixture.directory.path().join("unmapped"), false);
         unknown.finish_recursive_walk(Some(&[]));
         roots.push(unknown);
-        daemon.note_scan_pass_per_mount(&roots, PressureLevel::Orange, false, now);
+        daemon.note_scan_pass_per_mount(
+            &roots,
+            PressureLevel::Orange,
+            Some(ReclaimResource::Bytes),
+            now,
+            false,
+            now,
+        );
         assert_eq!(
             daemon.mount_controllers[&mount].state(),
             MountState::Reclaim
         );
         let unknown = roots.pop().unwrap();
 
-        daemon.note_scan_pass_per_mount(&roots, PressureLevel::Orange, false, now);
+        daemon.note_scan_pass_per_mount(
+            &roots,
+            PressureLevel::Orange,
+            Some(ReclaimResource::Bytes),
+            now,
+            false,
+            now,
+        );
         assert_eq!(daemon.mount_controllers[&mount].state(), MountState::Idle);
         assert_eq!(daemon.mount_controllers[&mount].empty_passes(), 1);
         roots[0].coverage_complete = false;
         roots[0].candidates_found = 1;
         roots[0].potential_bytes = 0;
         roots.push(unknown);
-        daemon.note_scan_pass_per_mount(&roots, PressureLevel::Orange, false, now);
+        daemon.note_scan_pass_per_mount(
+            &roots,
+            PressureLevel::Orange,
+            Some(ReclaimResource::Bytes),
+            now,
+            false,
+            now,
+        );
         assert_eq!(daemon.mount_controllers[&mount].empty_passes(), 0);
     }
 
@@ -31009,6 +31087,119 @@ mod tests {
         fixture.daemon.platform = Arc::clone(&platform);
         fixture.daemon.fs_collector = FsStatsCollector::new(platform, Duration::ZERO);
         (mount, other)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn tied_inode_and_byte_pressure_rewake_idle_mounts_without_accepting_old_scan_results() {
+        use crate::platform::pal::{InodeStats, PlatformPaths};
+
+        let mut fixture = RegretDaemonFixture::new();
+        let memory = exhausted_swap_sample();
+        let (mount, _) =
+            install_tmpfs_pressure_probe(&mut fixture, memory.clone(), "ext4", 1 << 30, false);
+        let home = fixture.directory.path().to_path_buf();
+        let (scan_tx, scan_rx) = bounded(4);
+        let (del_tx, _del_rx) = bounded(4);
+        let (report_tx, report_rx) = bounded(4);
+        let mut previous_passes = Vec::new();
+        let empty_report = |resource, started_at| {
+            let mut root = RootScanResult::unvisited(mount.clone(), false);
+            root.finish_recursive_walk(Some(&[]));
+            WorkerReport::ScanCompleted {
+                candidates: 0,
+                duration: Duration::ZERO,
+                root_stats: vec![root],
+                timed_out: false,
+                pressure_level: PressureLevel::Critical,
+                resource: Some(resource),
+                started_at,
+                background: false,
+            }
+        };
+
+        for (available, expected) in [
+            (9_000, ReclaimResource::Bytes),
+            (0, ReclaimResource::Inodes),
+            (9_000, ReclaimResource::Bytes),
+        ] {
+            let daemon = &mut fixture.daemon;
+            let mounts = daemon.platform.mount_points().unwrap();
+            let stats = mounts
+                .iter()
+                .map(|mount| {
+                    (
+                        mount.path.clone(),
+                        daemon.platform.fs_stats(&mount.path).unwrap(),
+                    )
+                })
+                .collect();
+            let platform: Arc<dyn Platform> = Arc::new(
+                MockPlatform::new(mounts, stats, memory.clone(), PlatformPaths::default())
+                    .with_inode_stats(HashMap::from([(
+                        mount.clone(),
+                        InodeStats::new(10_000, available, available).unwrap(),
+                    )]))
+                    .with_home(&home)
+                    .with_temp_dirs(Vec::new())
+                    .with_cache_roots(Vec::new()),
+            );
+            daemon.platform = Arc::clone(&platform);
+            daemon.fs_collector = FsStatsCollector::new(platform, Duration::ZERO);
+            daemon.config.scanner.quarantine_enabled = false;
+            *daemon.shared_scanner_config.write() = daemon.config.scanner.clone();
+            let response = daemon.check_pressure().unwrap();
+            assert_eq!(response.level, PressureLevel::Critical);
+            daemon.update_behavior_mode(
+                MemoryPressureLevel::Normal,
+                response.level,
+                "startup",
+                Duration::ZERO,
+            );
+            daemon.handle_pressure(&response, &scan_tx, &scan_rx, &del_tx);
+            finish_quarantine_worker(daemon);
+            let response = daemon.check_pressure().unwrap();
+            daemon.handle_pressure(&response, &scan_tx, &scan_rx, &del_tx);
+            assert_eq!(
+                daemon.mount_controllers[&mount].state(),
+                MountState::Reclaim
+            );
+            let request = scan_rx
+                .try_iter()
+                .last()
+                .expect("a different reclaim resource must not inherit the previous empty verdict");
+            assert_eq!(request.paths, vec![mount.clone()]);
+            assert_eq!(request.reclaim_resource(), Some(expected));
+
+            // Deliver genuinely older reports through the monitor's channel,
+            // including the first byte pass after bytes -> inodes -> bytes.
+            let started_at = Instant::now();
+            for &(old_resource, old_start) in &previous_passes {
+                report_tx
+                    .send(empty_report(old_resource, old_start))
+                    .unwrap();
+                daemon.drain_worker_reports(&report_rx);
+                assert_eq!(
+                    daemon.mount_controllers[&mount].state(),
+                    MountState::Reclaim
+                );
+                assert_eq!(daemon.mount_controllers[&mount].empty_passes(), 0);
+            }
+            report_tx.send(empty_report(expected, started_at)).unwrap();
+            daemon.drain_worker_reports(&report_rx);
+            assert_eq!(daemon.mount_controllers[&mount].state(), MountState::Idle);
+            assert_eq!(daemon.mount_controllers[&mount].empty_passes(), 1);
+
+            let response = daemon.check_pressure().unwrap();
+            daemon.handle_pressure(&response, &scan_tx, &scan_rx, &del_tx);
+            assert_eq!(daemon.mount_controllers[&mount].state(), MountState::Idle);
+            assert!(
+                scan_rx.try_recv().is_err(),
+                "unchanged resource must still back off"
+            );
+            previous_passes.push((expected, started_at));
+        }
     }
 
     #[cfg(target_os = "linux")]
