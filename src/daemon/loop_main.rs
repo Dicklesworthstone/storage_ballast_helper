@@ -5012,6 +5012,16 @@ impl EventPassTemplate {
         self.event_config == *event_config
             && scanner_mutation_scope_matches(&self.admitted_scanner, config, false)
     }
+
+    fn matches_request(&self, request: &ScanRequest) -> bool {
+        self.paths == request.paths
+            && Arc::ptr_eq(&self.admitted_scanner, &request.admitted_scanner)
+            && match (&self.filesystem_reclaim, &request.filesystem_reclaim) {
+                (Some(template), Some(request)) => Arc::ptr_eq(template, request),
+                (None, None) => true,
+                _ => false,
+            }
+    }
 }
 
 /// Keep idle wakeups for every requested scope, not just the mount that
@@ -5131,9 +5141,9 @@ impl EventPassTemplates {
                 ram_reclaim: None,
             });
             if request.is_some() {
-                // Pacing may defer this request. Advance only once its pass
-                // starts, or a fixed poll/cooldown cadence can repeatedly
-                // spend one root's turns while only its neighbor gets to run.
+                // Global pacing may defer this request. Retain its turn until
+                // it starts or its own scope is rejected/deferred; rotating
+                // for global CPU/duty holds can phase-lock a root out forever.
                 self.templates.push_front(template);
                 return request;
             }
@@ -5142,21 +5152,28 @@ impl EventPassTemplates {
         None
     }
 
-    fn pass_started(&mut self, request: &ScanRequest) {
-        if let Some(index) = self.templates.iter().position(|template| {
-            template.paths == request.paths
-                && template
-                    .filesystem_reclaim
-                    .as_ref()
-                    .map(|scope| scope.mount())
-                    == request
-                        .filesystem_reclaim
-                        .as_ref()
-                        .map(|scope| scope.mount())
-        }) && let Some(template) = self.templates.remove(index)
+    /// A refused binding cannot acquire fresh authority by winning another
+    /// idle poll. Its dirty work remains pending for a new monitor request.
+    fn discard_request(&mut self, request: &ScanRequest) {
+        self.templates
+            .retain(|template| !template.matches_request(request));
+    }
+
+    /// A scope's own cooldown must not delay a ready peer. Global CPU and
+    /// duty-cycle holds do not call this: they preserve the selected turn.
+    fn defer_scope(&mut self, request: &ScanRequest) {
+        if let Some(index) = self
+            .templates
+            .iter()
+            .position(|template| template.matches_request(request))
+            && let Some(template) = self.templates.remove(index)
         {
             self.templates.push_back(template);
         }
+    }
+
+    fn pass_started(&mut self, request: &ScanRequest) {
+        self.defer_scope(request);
     }
 }
 
@@ -15619,6 +15636,9 @@ fn scanner_thread_main(
         {
             // A cached request cannot reacquire a replaced or read-only
             // mount. Fresh monitor evidence is needed before another pass.
+            if request_from_events {
+                event_request_templates.discard_request(&request);
+            }
             continue;
         }
         if executor_config
@@ -15693,6 +15713,9 @@ fn scanner_thread_main(
             current_scanner_config.min_rescan_interval_secs,
             Instant::now(),
         ) {
+            if request_from_events {
+                event_request_templates.defer_scope(&request);
+            }
             if let Some(claim) = &mut operator_claim {
                 claim.defer(WORKER_SHUTDOWN_POLL_INTERVAL);
             }
@@ -48647,8 +48670,8 @@ mod tests {
         assert!(!request.maintenance);
         assert!(!request.force_full_scan);
 
-        // Polling while cooldown or CPU budget defers A must not spend its
-        // turn. Otherwise a fixed interval can starve one root forever.
+        // Polling while global CPU or duty-cycle pacing defers A must not
+        // spend its turn. A fixed interval can starve one root forever.
         pending.reconciliation.insert(root_b.clone());
         for _ in 0..3 {
             assert_eq!(
@@ -48683,6 +48706,238 @@ mod tests {
             }
             templates.pass_started(&request);
         }
+    }
+
+    fn event_test_mount_platform(roots: &[PathBuf]) -> Arc<dyn Platform> {
+        use crate::platform::pal::{FsStats, MountPoint, PlatformPaths};
+
+        Arc::new(MockPlatform::new(
+            roots
+                .iter()
+                .map(|root| MountPoint {
+                    path: root.clone(),
+                    device: "event-test-device".into(),
+                    fs_type: "fixture".into(),
+                    is_ram_backed: false,
+                })
+                .collect(),
+            roots
+                .iter()
+                .map(|root| {
+                    (
+                        root.clone(),
+                        FsStats {
+                            total_bytes: 100_000,
+                            free_bytes: 50_000,
+                            available_bytes: 50_000,
+                            fs_type: "fixture".into(),
+                            mount_point: root.clone(),
+                            is_readonly: false,
+                        },
+                    )
+                })
+                .collect(),
+            MockPlatform::healthy().memory_info().unwrap(),
+            PlatformPaths::default(),
+        ))
+    }
+
+    fn event_test_native_scope(
+        root: &Path,
+        config: &ScannerConfig,
+        collector: &FsStatsCollector,
+    ) -> Arc<FilesystemReclaimScope> {
+        let paths = [root.to_path_buf()];
+        let sample = collector.collect_admission_sample(root).unwrap();
+        Arc::new(
+            FilesystemReclaimScope::from_observed_roots(
+                &sample,
+                &paths,
+                std::slice::from_ref(&sample),
+                config,
+                false,
+            )
+            .unwrap(),
+        )
+    }
+
+    #[test]
+    fn idle_event_mount_replacement_does_not_starve_other_dirty_roots() {
+        let temp = tempfile::tempdir().unwrap();
+        let roots = vec![temp.path().join("a"), temp.path().join("b")];
+        for root in &roots {
+            std::fs::create_dir(root).unwrap();
+        }
+        let config = ScannerConfig {
+            root_paths: roots.clone(),
+            ..ScannerConfig::default()
+        };
+        let platform = event_test_mount_platform(&roots);
+        let collector = FsStatsCollector::new(Arc::clone(&platform), Duration::ZERO);
+        let [request_a, request_b] = [&roots[0], &roots[1]].map(|root| {
+            let mut request = event_test_request_for_config(vec![root.clone()], &config);
+            request.filesystem_reclaim = Some(event_test_native_scope(root, &config, &collector));
+            request
+        });
+        let event_config = EventSourceConfig::from_scanner_config(&roots, &config);
+        let mut templates = EventPassTemplates::default();
+        templates.remember(&request_a, &config);
+        templates.remember(&request_b, &config);
+        let mut pending = PendingScannerEvents {
+            reconciliation: roots.iter().cloned().collect(),
+            ..PendingScannerEvents::default()
+        };
+        let selected = templates
+            .next_request(&pending, &event_config, &config)
+            .unwrap();
+        assert_eq!(selected.paths, request_a.paths);
+        let original = selected.filesystem_reclaim.as_ref().unwrap();
+        assert!(original.authorize_mount(platform.as_ref()).is_ok());
+        // Keep the old inode alive so the same pathname really names a replacement.
+        std::fs::rename(&roots[0], temp.path().join("retired-a")).unwrap();
+        std::fs::create_dir(&roots[0]).unwrap();
+        assert!(original.authorize_mount(platform.as_ref()).is_err());
+        templates.discard_request(&selected);
+        assert_eq!(pending.reconciliation.len(), 2);
+        let next = templates
+            .next_request(&pending, &event_config, &config)
+            .unwrap();
+        assert_eq!(next.paths, request_b.paths);
+        assert!(
+            next.filesystem_reclaim
+                .as_ref()
+                .unwrap()
+                .authorize_mount(platform.as_ref())
+                .is_ok()
+        );
+        pending.acknowledge_walk(&next.paths, Some(&[]));
+        assert!(
+            templates
+                .next_request(&pending, &event_config, &config)
+                .is_none()
+        );
+        assert!(pending.has_work_within(&request_a.paths));
+        // Only a fresh binding can resume A; an old rejection cannot revoke it.
+        let mut fresh_a = request_a.clone();
+        fresh_a.filesystem_reclaim = Some(event_test_native_scope(&roots[0], &config, &collector));
+        templates.remember(&fresh_a, &config);
+        templates.discard_request(&selected);
+        let resumed = templates
+            .next_request(&pending, &event_config, &config)
+            .unwrap();
+        assert_eq!(resumed.paths, fresh_a.paths);
+        assert!(Arc::ptr_eq(
+            resumed.filesystem_reclaim.as_ref().unwrap(),
+            fresh_a.filesystem_reclaim.as_ref().unwrap()
+        ));
+        assert!(
+            resumed
+                .filesystem_reclaim
+                .as_ref()
+                .unwrap()
+                .authorize_mount(platform.as_ref())
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn idle_event_scope_cooldown_keeps_peers_running_and_its_work_pending() {
+        let config = ScannerConfig {
+            root_paths: vec!["/a".into(), "/b".into()],
+            min_rescan_interval_secs: 90,
+            ..ScannerConfig::default()
+        };
+        let event_config = EventSourceConfig::from_scanner_config(&config.root_paths, &config);
+        let mut request_a = event_test_request_for_config(vec!["/a".into()], &config);
+        request_a.pressure_level = PressureLevel::Yellow;
+        request_a.free_pct = Some(17.0);
+        let mut request_b = event_test_request_for_config(vec!["/b".into()], &config);
+        request_b.free_pct = Some(70.0);
+        request_b.max_delete_batch = 2;
+        let mut templates = EventPassTemplates::default();
+        templates.remember(&request_a, &config);
+        templates.remember(&request_b, &config);
+        let pending = PendingScannerEvents {
+            reconciliation: config.root_paths.iter().cloned().collect(),
+            ..PendingScannerEvents::default()
+        };
+        let now = Instant::now();
+        let mut backoffs = ScanBackoffs::default();
+        backoffs.reconfigure(&config, &ScoringConfig::default());
+        backoffs
+            .for_request(&request_a, now)
+            .record_empty(false, request_a.pressure_level, now);
+        for _ in 0..3 {
+            let waiting = templates
+                .next_request(&pending, &event_config, &config)
+                .unwrap();
+            assert_eq!(waiting.paths, request_a.paths);
+            assert!(
+                backoffs
+                    .for_request(&waiting, now)
+                    .cooldown_active(&waiting, true, 90, now)
+            );
+            templates.defer_scope(&waiting);
+            let ready = templates
+                .next_request(&pending, &event_config, &config)
+                .unwrap();
+            assert_eq!(ready.paths, request_b.paths);
+            assert_eq!(ready.free_pct, Some(70.0));
+            assert_eq!(ready.max_delete_batch, 2);
+            assert!(
+                !backoffs
+                    .for_request(&ready, now)
+                    .cooldown_active(&ready, true, 90, now)
+            );
+            templates.pass_started(&ready);
+            assert_eq!(pending.reconciliation.len(), 2);
+        }
+        let resumed_at = now + Duration::from_secs(91);
+        let resumed = templates
+            .next_request(&pending, &event_config, &config)
+            .unwrap();
+        assert_eq!(resumed.paths, request_a.paths);
+        assert!(
+            !backoffs
+                .for_request(&resumed, resumed_at)
+                .cooldown_active(&resumed, true, 90, resumed_at)
+        );
+    }
+
+    #[test]
+    fn idle_event_rejection_cannot_remove_a_newer_same_path_template() {
+        let config = ScannerConfig {
+            root_paths: vec!["/a".into()],
+            ..ScannerConfig::default()
+        };
+        let event_config = EventSourceConfig::from_scanner_config(&config.root_paths, &config);
+        let old = event_test_request_for_config(config.root_paths.clone(), &config);
+        let mut templates = EventPassTemplates::default();
+        templates.remember(&old, &config);
+        let pending = PendingScannerEvents {
+            reconciliation: config.root_paths.iter().cloned().collect(),
+            ..PendingScannerEvents::default()
+        };
+        let rejected = templates
+            .next_request(&pending, &event_config, &config)
+            .unwrap();
+        let mut fresh = old.clone();
+        fresh.admitted_scanner = Arc::new(config.clone());
+        fresh.pressure_level = PressureLevel::Yellow;
+        fresh.free_pct = Some(17.0);
+        templates.remember(&fresh, &config);
+        templates.discard_request(&rejected);
+        assert_eq!(templates.templates.len(), 1);
+        let selected = templates
+            .next_request(&pending, &event_config, &config)
+            .unwrap();
+        assert!(Arc::ptr_eq(
+            &selected.admitted_scanner,
+            &fresh.admitted_scanner
+        ));
+        assert_eq!(selected.pressure_level, PressureLevel::Yellow);
+        assert_eq!(selected.free_pct, Some(17.0));
+        assert_eq!(pending.reconciliation.len(), 1);
     }
 
     #[test]

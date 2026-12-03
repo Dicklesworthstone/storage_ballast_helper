@@ -2206,6 +2206,12 @@ effort.
 
 Fixed-interval full scans waste IO bandwidth when most directories haven't changed. For v1, the Value-of-Information (VOI) scheduler allocates a limited scan budget (default: <!-- claim:constants.voi.scan_budget_per_interval -->5<!-- /claim --> paths per cycle) to the paths most likely to yield reclaimable space. For v2, the same pressure signal decides when to use the persistent candidate index, event-dirty roots, or bounded reconciliation instead of recursively walking every configured root.
 
+A missing, replaced, or read-only filesystem cannot keep other roots' pending
+changes waiting behind its refused event scan. Its own changes remain queued
+until fresh monitor evidence admits that filesystem again. A root waiting out
+its own empty-pass cooldown also gives ready roots a turn; the daemon-wide CPU
+and scan duty-cycle limits still apply.
+
 #### Per-Path Statistics
 
 The scheduler maintains EWMA-smoothed statistics for each watched path:

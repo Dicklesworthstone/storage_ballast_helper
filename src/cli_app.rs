@@ -22774,7 +22774,12 @@ mod tests {
         );
         let json = tmpfs_quota_status_json(&view);
         assert_eq!(json["status"], "partial");
-        assert!(json["issues"][0].as_str().unwrap().contains("permission denied"));
+        assert!(
+            json["issues"][0]
+                .as_str()
+                .unwrap()
+                .contains("permission denied")
+        );
         assert_eq!(probe.cached.as_ref().unwrap().0, sampled_at);
         probe.start(|| panic!("failed refreshes must retain their retry interval"));
         assert!(probe.pending.is_none());

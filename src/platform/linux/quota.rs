@@ -257,7 +257,10 @@ pub fn read_tmpfs_quota_for_user(
     Ok(usage)
 }
 
-fn quota_users(issues: &mut Vec<String>, within_deadline: &impl Fn() -> bool) -> Vec<(u32, String)> {
+fn quota_users(
+    issues: &mut Vec<String>,
+    within_deadline: &impl Fn() -> bool,
+) -> Vec<(u32, String)> {
     let effective_uid = nix::unistd::geteuid().as_raw();
     let can_query_others = match read_inventory(Path::new("/proc/self/status"), within_deadline) {
         Ok(raw) => has_admin_capability(&raw).unwrap_or_else(|| {
@@ -627,7 +630,10 @@ mod tests {
                 },
             );
             assert_eq!(reads.get(), 1);
-            assert!(checked.get(), "a stopped read must still verify mount identity");
+            assert!(
+                checked.get(),
+                "a stopped read must still verify mount identity"
+            );
             assert!(mount.issues[0].contains("2 selected users unobserved"));
             if current_device == 7 {
                 assert_eq!(mount.users.len(), 1);
@@ -687,7 +693,9 @@ mod tests {
         assert_eq!(checks.get(), 4);
         assert_eq!(issues.len(), 1);
         assert!(issues[0].contains("coverage is partial"));
-        let uid = fs::symlink_metadata(directory.path().join("123")).unwrap().uid();
+        let uid = fs::symlink_metadata(directory.path().join("123"))
+            .unwrap()
+            .uid();
         let expected = if uid == 0 {
             BTreeSet::new()
         } else {
