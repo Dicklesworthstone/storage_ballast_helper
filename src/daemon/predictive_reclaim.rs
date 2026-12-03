@@ -1191,10 +1191,7 @@ mod tests {
             assert!(policy.authorize(&queued, observed_at).is_ok());
 
             let renewed_at = started + Duration::from_secs(renewed);
-            policy.observe_samples(
-                &[observation(imminent(1.5), renewed_at, 10)],
-                renewed_at,
-            );
+            policy.observe_samples(&[observation(imminent(1.5), renewed_at, 10)], renewed_at);
             assert!(
                 policy
                     .authorize(&queued, started + Duration::from_secs(deadline - 1))

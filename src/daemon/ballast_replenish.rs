@@ -125,11 +125,31 @@ impl BallastReplenisher {
 
     /// Renew only from this tick's eligible physical pools. Cancellation is
     /// irreversible even if pressure recovers before a blocked syscall returns.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn observe(&self, eligible: &HashSet<PathBuf>, now: Instant) {
         for worker in &self.workers {
             if eligible.contains(&worker.mount) && worker.permission.allowed() {
                 *worker.permission.observed_at.lock() = now;
             } else {
+                worker.permission.cancel();
+            }
+        }
+    }
+
+    /// Renew eligible pools and immediately cancel explicitly refused pools,
+    /// while letting pools that merely missed a single monitor tick (e.g. a
+    /// slow sleeping USB volume) remain bounded by [`PERMISSION_MAX_AGE`]
+    /// instead of cancelling mid-allocation on the first skipped tick.
+    pub(super) fn observe_with_refusals(
+        &self,
+        eligible: &HashSet<PathBuf>,
+        refused: &HashSet<PathBuf>,
+        now: Instant,
+    ) {
+        for worker in &self.workers {
+            if eligible.contains(&worker.mount) && worker.permission.allowed() {
+                *worker.permission.observed_at.lock() = now;
+            } else if refused.contains(&worker.mount) {
                 worker.permission.cancel();
             }
         }
@@ -462,5 +482,44 @@ mod tests {
             assert!(report.created.is_empty());
             assert!(!report.errors.is_empty());
         }
+    }
+
+    #[test]
+    fn missed_tick_does_not_cancel_refill_until_refused_or_expired() {
+        let mut fixture = Fixture::new();
+        let mut worker = BallastReplenisher::default();
+        fixture.platform.block_next.store(true, Ordering::Release);
+        worker
+            .start(
+                fixture.task(),
+                Arc::new(AtomicBool::new(false)),
+                Instant::now(),
+            )
+            .unwrap();
+        fixture.wait_for_probe();
+
+        // A single tick where a slow USB volume isn't sampled (neither eligible
+        // nor explicitly refused) must not cancel the in-flight refill.
+        worker.observe_with_refusals(&HashSet::new(), &HashSet::new(), Instant::now());
+        fixture.release.send(()).unwrap();
+        let (task, report) = finish(&mut worker);
+        assert_eq!(report.unwrap().files_created, 1);
+        assert!(fixture.coordinator.finish_replenishment(task));
+        assert_eq!(fixture.coordinator.total_releasable(), 8192);
+
+        // Explicit refusal still cancels immediately.
+        fixture.platform.block_next.store(true, Ordering::Release);
+        worker
+            .start(
+                fixture.task(),
+                Arc::new(AtomicBool::new(false)),
+                Instant::now(),
+            )
+            .unwrap();
+        fixture.wait_for_probe();
+        let refused = HashSet::from([fixture.directory.path().to_path_buf()]);
+        worker.observe_with_refusals(&HashSet::new(), &refused, Instant::now());
+        fixture.release.send(()).unwrap();
+        assert_eq!(finish(&mut worker).1.unwrap().files_created, 0);
     }
 }

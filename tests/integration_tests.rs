@@ -223,7 +223,8 @@ fn check_predict_keeps_collapsed_bounds_conservative_without_claiming_zero_runwa
             &config.paths.state_file,
             serde_json::to_vec(&serde_json::json!({
                 "schema_version": 2, "last_updated": chrono::Utc::now().to_rfc3339(), "rates": rates
-            })).unwrap(),
+            }))
+            .unwrap(),
         )
         .unwrap();
 
@@ -298,13 +299,20 @@ fn check_predict_keeps_collapsed_bounds_conservative_without_claiming_zero_runwa
                 "bytes_per_sec": 1_000.0, "confidence": 1.0, "seconds_to_red": 1.0
             } }
         });
-        fs::write(&config.paths.state_file, serde_json::to_vec(&publication).unwrap()).unwrap();
+        fs::write(
+            &config.paths.state_file,
+            serde_json::to_vec(&publication).unwrap(),
+        )
+        .unwrap();
         let output = run(true);
         let payload: Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(output.status.code(), Some(0), "{payload}");
         assert_eq!(payload["status"], "ok", "{payload}");
         assert!(payload["unprotected"].is_null(), "{payload}");
-        assert!(payload["forecast"].as_str().unwrap().contains("unknown"), "{payload}");
+        assert!(
+            payload["forecast"].as_str().unwrap().contains("unknown"),
+            "{payload}"
+        );
     }
 
     // An active legacy daemon can publish a fresh heartbeat without the
@@ -316,14 +324,17 @@ fn check_predict_keeps_collapsed_bounds_conservative_without_claiming_zero_runwa
             "bytes_per_sec": 1_000.0, "confidence": 1.0, "seconds_to_red": 1.0
         } }
     });
-    fs::write(&config.paths.state_file, serde_json::to_vec(&legacy).unwrap()).unwrap();
+    fs::write(
+        &config.paths.state_file,
+        serde_json::to_vec(&legacy).unwrap(),
+    )
+    .unwrap();
     let output = run(true);
     let payload: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(output.status.code(), Some(0), "{payload}");
     assert_eq!(payload["status"], "ok", "{payload}");
     assert_eq!(
-        payload["forecast"],
-        "unknown (daemon rate lacks mount evidence)",
+        payload["forecast"], "unknown (daemon rate lacks mount evidence)",
         "{payload}",
     );
 }

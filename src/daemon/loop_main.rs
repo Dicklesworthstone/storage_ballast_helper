@@ -5514,16 +5514,16 @@ struct PaceControls {
     pause: Arc<AtomicBool>,
 }
 
-struct PauseGuard<'a>(&'a AtomicBool);
+struct PauseGuard(Arc<AtomicBool>);
 
-impl<'a> PauseGuard<'a> {
-    fn new(flag: &'a AtomicBool) -> Self {
+impl PauseGuard {
+    fn new(flag: Arc<AtomicBool>) -> Self {
         flag.store(true, Ordering::Release);
         Self(flag)
     }
 }
 
-impl Drop for PauseGuard<'_> {
+impl Drop for PauseGuard {
     fn drop(&mut self) {
         self.0.store(false, Ordering::Release);
     }
@@ -5593,9 +5593,7 @@ impl PassLimits {
         stop_deadline: Instant,
         deadline_stop: PassStop,
     ) -> Option<PassStop> {
-        let Some(mut delay) = self.cpu.pace_delay(Instant::now()) else {
-            return None;
-        };
+        let mut delay = self.cpu.pace_delay(Instant::now())?;
         let now = Instant::now();
         if now >= stop_deadline {
             return Some(deadline_stop);
@@ -5607,7 +5605,10 @@ impl PassLimits {
         {
             return Some(deadline_stop);
         }
-        let pause_guard = self.pace.as_ref().map(|ctx| PauseGuard::new(&ctx.pause));
+        let pause_guard = self
+            .pace
+            .as_ref()
+            .map(|ctx| PauseGuard::new(Arc::clone(&ctx.pause)));
         loop {
             if let Some(ctx) = &self.pace {
                 ctx.heartbeat.beat();
@@ -5630,12 +5631,11 @@ impl PassLimits {
             if !slice.is_zero() {
                 std::thread::sleep(slice);
             }
-            match self.cpu.pace_delay(Instant::now()) {
-                Some(next_delay) => delay = next_delay,
-                None => {
-                    drop(pause_guard);
-                    return None;
-                }
+            if let Some(next_delay) = self.cpu.pace_delay(Instant::now()) {
+                delay = next_delay;
+            } else {
+                drop(pause_guard);
+                return None;
             }
         }
     }

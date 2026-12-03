@@ -214,7 +214,10 @@ fn imminent_writer_can_be_confirmed_before_the_long_forecast_warms_up() {
             for unconfirmed in [transient, single_interval] {
                 assert!(unconfirmed.seconds_to_threshold <= 300.0);
                 assert!(unconfirmed.forecast_rate_bytes_per_second.is_none());
-                assert!(!action(&unconfirmed).should_release_ballast(), "{unconfirmed:?}");
+                assert!(
+                    !action(&unconfirmed).should_release_ballast(),
+                    "{unconfirmed:?}"
+                );
             }
         }
     }

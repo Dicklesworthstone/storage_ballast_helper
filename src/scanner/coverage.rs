@@ -478,7 +478,7 @@ mod tests {
             PlatformPaths::default(),
         );
 
-        let coverage = RootCoverage::new(&[root_a.clone()], false, false, &platform);
+        let coverage = RootCoverage::new(std::slice::from_ref(&root_a), false, false, &platform);
         assert!(
             coverage.isolated_roots.is_empty(),
             "unreadable nested mount inside root_a must still mark root_a ambiguous"
@@ -507,7 +507,8 @@ mod tests {
             MockPlatform::healthy().memory_info().unwrap(),
             PlatformPaths::default(),
         );
-        let bind_coverage = RootCoverage::new(&[root_a.clone()], false, false, &bind_platform);
+        let bind_coverage =
+            RootCoverage::new(std::slice::from_ref(&root_a), false, false, &bind_platform);
         assert!(
             bind_coverage.isolated_roots.is_empty(),
             "same-device nested bind mount must mark enclosing root ambiguous"
@@ -525,7 +526,8 @@ mod tests {
             MockPlatform::healthy().memory_info().unwrap(),
             PlatformPaths::default(),
         );
-        let clean_coverage = RootCoverage::new(&[root_b.clone()], false, false, &clean_platform);
+        let clean_coverage =
+            RootCoverage::new(std::slice::from_ref(&root_b), false, false, &clean_platform);
         assert_eq!(clean_coverage.isolated_roots, vec![root_b]);
     }
 }

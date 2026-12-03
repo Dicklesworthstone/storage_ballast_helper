@@ -218,8 +218,7 @@ mod unix {
         /// previous device, even when its managed directory uses the same path.
         pub(in super::super) fn matches_device(&self, expected: u64) -> bool {
             self.snapshots.values().all(|snapshot| {
-                snapshot.directory.device == expected
-                    && snapshot.file.identity.device == expected
+                snapshot.directory.device == expected && snapshot.file.identity.device == expected
             })
         }
 
@@ -767,7 +766,8 @@ mod release_tests {
             );
             for index in 1..=3 {
                 assert_eq!(
-                    dir.join(format!("SBH_BALLAST_FILE_{index:05}.dat")).exists(),
+                    dir.join(format!("SBH_BALLAST_FILE_{index:05}.dat"))
+                        .exists(),
                     index <= 3 - permitted_files
                 );
             }

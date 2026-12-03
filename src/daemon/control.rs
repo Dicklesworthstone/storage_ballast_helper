@@ -775,19 +775,29 @@ pub fn request(
         source,
     };
     let write_error = transport::write_frame(&stream, &line, Instant::now(), IO_TIMEOUT).err();
-    let outcome_hint = if write_error.is_none() && matches!(cmd, "ballast" | "scan-now" | "scan_now") {
-        "; command outcome is unknown, inspect status before retrying"
-    } else {
-        ""
-    };
-    let reply = transport::read_frame(&stream, MAX_RESPONSE_BYTES, Instant::now(), response_budget(cmd))
-        .map_err(|error| match &write_error {
-            Some(write_error) => io(std::io::Error::new(write_error.kind(), write_error.to_string())),
-            None if !outcome_hint.is_empty() => io(std::io::Error::new(
-                error.kind(), format!("{error}{outcome_hint}"),
-            )),
-            None => io(error),
-        })?;
+    let outcome_hint =
+        if write_error.is_none() && matches!(cmd, "ballast" | "scan-now" | "scan_now") {
+            "; command outcome is unknown, inspect status before retrying"
+        } else {
+            ""
+        };
+    let reply = transport::read_frame(
+        &stream,
+        MAX_RESPONSE_BYTES,
+        Instant::now(),
+        response_budget(cmd),
+    )
+    .map_err(|error| match &write_error {
+        Some(write_error) => io(std::io::Error::new(
+            write_error.kind(),
+            write_error.to_string(),
+        )),
+        None if !outcome_hint.is_empty() => io(std::io::Error::new(
+            error.kind(),
+            format!("{error}{outcome_hint}"),
+        )),
+        None => io(error),
+    })?;
     if reply.iter().all(u8::is_ascii_whitespace) {
         return Err(SbhError::Runtime {
             details: format!(

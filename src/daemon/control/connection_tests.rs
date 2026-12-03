@@ -62,8 +62,8 @@ fn a_lost_reply_after_ballast_dispatch_reports_an_unknown_outcome() {
     let listener = UnixListener::bind(&path).unwrap();
     let server = thread::spawn(move || {
         let (stream, _) = listener.accept().unwrap();
-        let frame = transport::read_frame(&stream, MAX_LINE_BYTES, Instant::now(), IO_TIMEOUT)
-            .unwrap();
+        let frame =
+            transport::read_frame(&stream, MAX_LINE_BYTES, Instant::now(), IO_TIMEOUT).unwrap();
         let request: ControlRequest = serde_json::from_slice(&frame).unwrap();
         assert_eq!(request.cmd, "ballast");
         // The command reached the server, but its receipt never reached the client.

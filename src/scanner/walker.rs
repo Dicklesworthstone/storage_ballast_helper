@@ -6553,6 +6553,7 @@ mod tests {
                 &protection,
                 None,
                 &worker_cancel,
+                &AtomicBool::new(false),
                 true,
                 &mut TaskCompletion::default(),
             );
@@ -6920,6 +6921,7 @@ mod tests {
             &protection,
             None,
             &cancel,
+            &AtomicBool::new(false),
             true,
             &mut completion,
         );
@@ -8113,7 +8115,6 @@ mod tests {
         assert!(!is_path_open_by_ancestor(&idle, &ancestors));
     }
 
-    #[cfg(target_os = "linux")]
     fn per_item_artifact(path: &Path) -> crate::scanner::scoring::CandidacyScore {
         use crate::scanner::patterns::ArtifactClassification;
 

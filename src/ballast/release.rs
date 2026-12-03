@@ -319,7 +319,10 @@ impl BallastReleaseController {
         if receipt.released > 0 {
             self.on_released(mount_path, receipt.released);
         }
-        let state = self.states.get_mut(mount_path).expect("release budget state");
+        let state = self
+            .states
+            .get_mut(mount_path)
+            .expect("release budget state");
         // Advancing the baseline prevents a later real native observation from
         // charging these same confirmed removals to the cumulative target twice.
         state.observe_inventory(receipt.available_before.saturating_sub(receipt.released));
@@ -347,7 +350,10 @@ impl BallastReleaseController {
         history: &BallastUnboundReleaseHistory,
     ) -> bool {
         if !Arc::ptr_eq(origin, &history.origin)
-            || history.available.checked_add(history.release_credit).is_none()
+            || history
+                .available
+                .checked_add(history.release_credit)
+                .is_none()
         {
             return false;
         }
@@ -368,8 +374,7 @@ impl BallastReleaseController {
     ) -> Option<&mut MountReleaseState> {
         let identity = BallastReleaseHistory::pool_identity(directory)?;
         let state = self.states.entry(mount_path.to_path_buf()).or_default();
-        if state.unbound_origin.is_some()
-            || state.pool_identity.is_some_and(|old| old != identity)
+        if state.unbound_origin.is_some() || state.pool_identity.is_some_and(|old| old != identity)
         {
             *state = MountReleaseState::default();
         }
@@ -752,7 +757,6 @@ mod tests {
     use super::*;
     use crate::ballast::manager::BallastManager;
     use crate::core::config::BallastConfig;
-
 
     #[cfg(unix)]
     #[test]

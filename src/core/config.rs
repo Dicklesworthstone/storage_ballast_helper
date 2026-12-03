@@ -2758,6 +2758,7 @@ impl Config {
             .root_paths
             .iter_mut()
             .chain(self.scanner.excluded_paths.iter_mut())
+            .chain(self.scanner.target_only_roots.iter_mut())
         {
             *path = expand_home_path(path);
         }
@@ -4159,8 +4160,7 @@ mod tests {
         let edit_second = |transformed: &mut bool| -> std::io::Result<Option<std::path::PathBuf>> {
             let second = super::ConfigWriteTransaction::acquire(&path)?;
             *transformed = true;
-            let mut document: toml::Table =
-                toml::from_str(second.contents()?.unwrap()).unwrap();
+            let mut document: toml::Table = toml::from_str(second.contents()?.unwrap()).unwrap();
             assert_eq!(document["first"].as_bool(), Some(true));
             document.insert("second".to_string(), toml::Value::Boolean(true));
             let contents = toml::to_string_pretty(&document).unwrap();
@@ -4169,7 +4169,10 @@ mod tests {
         let mut transformed = false;
         let error = edit_second(&mut transformed).unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
-        assert!(!transformed, "a refused writer must not derive stale replacement text");
+        assert!(
+            !transformed,
+            "a refused writer must not derive stale replacement text"
+        );
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
 
         let first_backup = first
@@ -4183,7 +4186,10 @@ mod tests {
                 })
                 .unwrap_err();
                 assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
-                assert!(!validated, "full replacements must share transaction ownership");
+                assert!(
+                    !validated,
+                    "full replacements must share transaction ownership"
+                );
                 Ok(())
             })
             .unwrap()
@@ -4193,7 +4199,10 @@ mod tests {
         let second_backup = edit_second(&mut transformed).unwrap().unwrap();
         assert!(transformed);
         assert_ne!(first_backup, second_backup);
-        assert_eq!(std::fs::read_to_string(second_backup).unwrap(), first_contents);
+        assert_eq!(
+            std::fs::read_to_string(second_backup).unwrap(),
+            first_contents
+        );
         let accepted: toml::Table =
             toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(accepted["first"].as_bool(), Some(true));
@@ -4202,11 +4211,13 @@ mod tests {
             accepted["operator"]["note"].as_str(),
             Some("keep this unknown table")
         );
-        assert!(
-            std::fs::read_dir(dir.path())
+        assert!(std::fs::read_dir(dir.path()).unwrap().all(|entry| {
+            entry
                 .unwrap()
-                .all(|entry| entry.unwrap().path().extension().is_none_or(|ext| ext != "tmp"))
-        );
+                .path()
+                .extension()
+                .is_none_or(|ext| ext != "tmp")
+        }));
     }
 
     #[cfg(unix)]
@@ -4246,7 +4257,12 @@ mod tests {
         drop(owner);
         super::write_config_atomic(&alias, "accepted", |_| Ok(())).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "accepted");
-        assert!(std::fs::symlink_metadata(alias).unwrap().file_type().is_symlink());
+        assert!(
+            std::fs::symlink_metadata(alias)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
     }
 
     #[cfg(unix)]
@@ -4280,10 +4296,10 @@ mod tests {
         ));
         assert!(!second_transformed);
 
-        assert!(super::update_sacred_config(first, |sacred| {
-            sacred.add_protected_path("/first")
-        })
-        .unwrap());
+        assert!(
+            super::update_sacred_config(first, |sacred| { sacred.add_protected_path("/first") })
+                .unwrap()
+        );
         assert!(edit_second(&mut second_transformed).unwrap());
         assert!(second_transformed);
 
@@ -4306,18 +4322,23 @@ mod tests {
         let before_noop = std::fs::read(&path).unwrap();
         let entries_before = std::fs::read_dir(dir.path()).unwrap().count();
         let noop = super::ConfigWriteTransaction::acquire(&path).unwrap();
-        assert!(!super::update_sacred_config(noop, |sacred| {
-            sacred.add_protected_path("/second")
-        })
-        .unwrap());
+        assert!(
+            !super::update_sacred_config(noop, |sacred| { sacred.add_protected_path("/second") })
+                .unwrap()
+        );
         assert_eq!(std::fs::read(&path).unwrap(), before_noop);
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), entries_before);
+        assert_eq!(
+            std::fs::read_dir(dir.path()).unwrap().count(),
+            entries_before
+        );
 
         let removal = super::ConfigWriteTransaction::acquire(&path).unwrap();
-        assert!(super::update_sacred_config(removal, |sacred| {
-            sacred.remove_protected_path("/existing")
-        })
-        .unwrap());
+        assert!(
+            super::update_sacred_config(removal, |sacred| {
+                sacred.remove_protected_path("/existing")
+            })
+            .unwrap()
+        );
         assert_eq!(
             load_sacred_config(&path).unwrap().protected_paths,
             ["/first", "/second"]

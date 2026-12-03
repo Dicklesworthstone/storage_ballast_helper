@@ -19,7 +19,7 @@ use crate::platform::macos::libproc::native_or;
 use crate::platform::types::{OPEN_FILES_MAX_PIDS, OPEN_FILES_SCAN_BUDGET};
 
 const MAX_DESCRIPTORS: usize = 262_144;
-const MAX_DESCRIPTORS_PER_PID: usize = 16_384;
+const MAX_DESCRIPTORS_PER_PID: usize = 131_072;
 const MAX_RETAINED_PATH_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Clone, Copy)]

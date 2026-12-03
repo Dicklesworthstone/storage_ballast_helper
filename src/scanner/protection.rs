@@ -178,16 +178,18 @@ pub(crate) fn path_overlaps_current_protection(path: &Path, patterns: &[String])
         let mut spellings = vec![expanded.clone()];
         if let Some(prefix) = literal_glob_prefix_path(&expanded) {
             let prefix_text = normalize_path_for_matching(&prefix);
-            let suffix = expanded.strip_prefix(&prefix_text).ok_or_else(|| {
-                SbhError::InvalidConfig {
-                    details: format!("cannot resolve protected pattern {pattern:?}"),
-                }
-            })?;
+            let suffix =
+                expanded
+                    .strip_prefix(&prefix_text)
+                    .ok_or_else(|| SbhError::InvalidConfig {
+                        details: format!("cannot resolve protected pattern {pattern:?}"),
+                    })?;
             let prefixes = exclusion_path_spellings(&prefix)
                 .map_err(|source| SbhError::io(&prefix, source))?;
-            if candidates.iter().any(|candidate| {
-                prefixes.iter().any(|sacred| sacred.starts_with(candidate))
-            }) {
+            if candidates
+                .iter()
+                .any(|candidate| prefixes.iter().any(|sacred| sacred.starts_with(candidate)))
+            {
                 return Ok(true);
             }
             if Path::new(&expanded).is_absolute() {

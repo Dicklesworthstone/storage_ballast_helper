@@ -1005,13 +1005,13 @@ mod tests {
     #[test]
     fn cooperative_pacing_extends_pass_within_rate_and_burst_bound() {
         use std::sync::Arc;
-        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::atomic::{AtomicU32, Ordering};
 
         let t0 = Instant::now();
-        let cpu_millis = Arc::new(AtomicU64::new(0));
+        let cpu_millis = Arc::new(AtomicU32::new(0));
         let reader = Arc::clone(&cpu_millis);
         let mut guard = PassCpuGuard::new(Some(5.0), t0, move || {
-            Some(reader.load(Ordering::Relaxed) as f64 / 1000.0)
+            Some(f64::from(reader.load(Ordering::Relaxed)) / 1000.0)
         })
         .with_sample_interval(Duration::ZERO)
         .with_pacing(|| Some(0.5)); // 50% of one core

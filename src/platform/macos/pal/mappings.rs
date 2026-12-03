@@ -17,9 +17,9 @@ use super::{macos_process_path_variants, observed_process_path_under_root, regio
 use crate::platform::macos::libproc::{proc_listpids_safe, proc_pidinfo_task_all};
 use crate::platform::types::{MappedRegion, OPEN_FILES_MAX_PIDS};
 
-const SCAN_TIME: Duration = Duration::from_secs(12);
+const SCAN_TIME: Duration = Duration::from_secs(30);
 const MAX_QUERIES: usize = 262_144;
-const MAX_QUERIES_PER_PID: usize = 16_384;
+const MAX_QUERIES_PER_PID: usize = 65_536;
 const MAX_REGIONS: usize = 65_536;
 const MAX_ROOTS: usize = 4096;
 const MAX_PATH_BYTES: usize = 8192;

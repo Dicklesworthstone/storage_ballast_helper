@@ -7,11 +7,10 @@
 use super::{
     ActiveMode, ActivityEvent, ActivityLoggerHandle, Arc, AtomicBool, AtomicU64, CandidacyScore,
     Config, Duration, HashMap, HashSet, Instant, MonitoringDaemon, MountTickResponse, Mutex,
-    Ordering, Path, PathBuf, Platform, PolicyEngine, PressureLevel,
-    QUARANTINE_FIRST_CHANCE_SECS, QUARANTINE_PRESSURE_RETRY_SECS, QUARANTINE_SWEEP_INTERVAL,
-    QuarantineRecord, QuarantineStore, QuarantineSweepMode, RwLock, ScannerConfig,
-    SharedExecutorConfig, SharedRegret, SkipReason, SystemTime, VecDeque, bounded,
-    scanner_mutation_scope_matches, thread,
+    Ordering, Path, PathBuf, Platform, PolicyEngine, PressureLevel, QUARANTINE_FIRST_CHANCE_SECS,
+    QUARANTINE_PRESSURE_RETRY_SECS, QUARANTINE_SWEEP_INTERVAL, QuarantineRecord, QuarantineStore,
+    QuarantineSweepMode, RwLock, ScannerConfig, SharedExecutorConfig, SharedRegret, SkipReason,
+    SystemTime, VecDeque, bounded, scanner_mutation_scope_matches, thread,
 };
 
 #[derive(Clone)]
@@ -1308,11 +1307,10 @@ mod tests {
                     PressureLevel::Critical,
                 );
                 assert_eq!(
-                    fixture.daemon.shared_executor_config.dispatch_certainty_for(
-                        PressureLevel::Orange,
-                        false,
-                        false,
-                    ),
+                    fixture
+                        .daemon
+                        .shared_executor_config
+                        .dispatch_certainty_for(PressureLevel::Orange, false, false,),
                     Err(SkipReason::PolicyChanged),
                 );
                 let mut tick = fixture.tick(PressureLevel::Orange, &fixture.root);
@@ -1391,15 +1389,18 @@ mod tests {
                 let eligible = fixture.hold("b", "GoCache", ttl);
                 let mut updated = fixture.daemon.config.clone();
                 match restriction {
-                    "protected" => updated.scanner.protected_paths.push(
-                        kept.original_path.parent().unwrap().display().to_string(),
-                    ),
-                    "protected-descendant" => updated.scanner.protected_paths.push(
-                        kept.original_path.join("keep").display().to_string(),
-                    ),
-                    "protected-glob-descendant" => updated.scanner.protected_paths.push(
-                        format!("{}/keep/**", kept.original_path.display()),
-                    ),
+                    "protected" => updated
+                        .scanner
+                        .protected_paths
+                        .push(kept.original_path.parent().unwrap().display().to_string()),
+                    "protected-descendant" => updated
+                        .scanner
+                        .protected_paths
+                        .push(kept.original_path.join("keep").display().to_string()),
+                    "protected-glob-descendant" => updated
+                        .scanner
+                        .protected_paths
+                        .push(format!("{}/keep/**", kept.original_path.display())),
                     "excluded" => updated
                         .scanner
                         .excluded_paths
@@ -1435,10 +1436,7 @@ mod tests {
                     fs::read(kept.quarantine_path.join("payload.bin")).unwrap(),
                     b"retained"
                 );
-                assert!(
-                    !eligible.quarantine_path.exists(),
-                    "{mode}: {restriction}"
-                );
+                assert!(!eligible.quarantine_path.exists(), "{mode}: {restriction}");
                 let store = QuarantineStore::under(&fixture.root);
                 assert_eq!(store.record("a").unwrap(), Some(kept));
                 assert!(store.record("b").unwrap().is_none());
@@ -1484,10 +1482,7 @@ mod tests {
         );
         assert_eq!(fixture.sweep(true).held_bytes, Some(0));
         assert!(!rebuilt.quarantine_path.exists());
-        assert_eq!(
-            fs::read(&rebuilt.original_path).unwrap(),
-            b"new artifact"
-        );
+        assert_eq!(fs::read(&rebuilt.original_path).unwrap(), b"new artifact");
 
         let missing = fixture.hold("b", "RustTarget", Duration::from_hours(24));
         fs::rename(

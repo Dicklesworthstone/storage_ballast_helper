@@ -138,6 +138,16 @@ impl SystemdConfig {
         // Special locations the daemon reclaims from.
         paths.push(PathBuf::from("/dev/shm"));
         paths.extend(config.scanner.root_paths.iter().cloned());
+        for target_root in &config.scanner.target_only_roots {
+            let text = target_root.to_string_lossy();
+            if text.contains('*') || text.contains('?') || text.contains('[') {
+                if let Some(parent) = target_root.parent() {
+                    paths.push(parent.to_path_buf());
+                }
+            } else {
+                paths.push(target_root.clone());
+            }
+        }
         paths.push(config.paths.ballast_dir.clone());
         for (mount, volume) in &config.ballast.overrides {
             if volume.enabled {

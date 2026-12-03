@@ -1382,7 +1382,9 @@ impl BallastPoolCoordinator {
                 coordinator
                     .skipped_pools
                     .get(key)
-                    .map_or("no ballast pool serves this mount", |pool| pool.reason.as_str()),
+                    .map_or("no ballast pool serves this mount", |pool| {
+                        pool.reason.as_str()
+                    }),
             ));
         };
         let allowed = || {
@@ -1562,7 +1564,10 @@ impl BallastPoolCoordinator {
 
             // Skip RAM-backed (tmpfs/ramfs) — ballast on RAM defeats the purpose.
             if mount.is_ram_backed || RAM_FILESYSTEMS.contains(&mount.fs_type.as_str()) {
-                skip_with("ram-backed filesystem (ballast disabled)".to_string(), false);
+                skip_with(
+                    "ram-backed filesystem (ballast disabled)".to_string(),
+                    false,
+                );
                 continue;
             }
 
@@ -3746,7 +3751,10 @@ mod tests {
         .unwrap();
         initial.set_provision_floor(0.0);
         assert_eq!(
-            initial.provision_all(platform.as_ref()).unwrap().total_files_created(),
+            initial
+                .provision_all(platform.as_ref())
+                .unwrap()
+                .total_files_created(),
             6
         );
         drop(initial);

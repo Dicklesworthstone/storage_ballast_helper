@@ -45,7 +45,7 @@
 //! are scheduling hints: ancestry, structure and every safety observation are
 //! renewed before a target is surveyed.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -72,8 +72,14 @@ use crate::tuning::writeback::human_bytes;
 /// The lowest pressure a pass runs at. Below it the executor would only
 /// quarantine, and nothing needs the space.
 const START_LEVEL: PressureLevel = PressureLevel::Yellow;
-/// Shortest gap between two passes.
+/// Shortest gap between two passes when the previous pass completed.
 pub const PASS_INTERVAL: Duration = Duration::from_mins(10);
+/// Shortest gap before continuing an incomplete discovery/survey slice while
+/// a target-only root's mount is at Orange or above.
+const CONTINUATION_INTERVAL: Duration = Duration::from_secs(60);
+/// Bounded shallow-first subdirectory queue per frame / level before falling
+/// back to immediate descent so no directory is ever dropped.
+const MAX_DEFERRED_SUBDIRS: usize = 4_096;
 /// Deepest candidate below a root. Agent scratch nests a target at
 /// `<root>/<project>/<session>/scratchpad/<target>`, depth 4.
 const MAX_DEPTH: usize = 6;
@@ -310,7 +316,7 @@ pub(super) fn still_idle(
     let Some(cutoff) = cutoff else {
         return false;
     };
-    let facts = survey(dir, cutoff, Instant::now() + DISCOVERY_BUDGET);
+    let facts = survey(dir, cutoff, Instant::now() + SURVEY_BUDGET);
     facts.kept.is_none()
         && facts.identity == Some(expected)
         && current_identity(dir) == Some(expected)
@@ -665,6 +671,40 @@ struct DiscoveryFrame {
     path: PathBuf,
     identity: FsIdentity,
     listing: fs::ReadDir,
+    listing_done: bool,
+    subdirs: VecDeque<PathBuf>,
+}
+
+/// Verify every ancestor strictly between `root` (inclusive) and `dir`
+/// (exclusive): same device, non-symlink, no `.sbh-protect`, no `.git`, and
+/// no cargo target marker below `root`.
+fn verify_ancestors(
+    dir: &Path,
+    root: &Path,
+    root_identity: FsIdentity,
+    excluded: &[PathBuf],
+) -> Option<Vec<(PathBuf, FsIdentity)>> {
+    let relative = dir.strip_prefix(root).ok()?;
+    let components: Vec<_> = relative.components().collect();
+    if components.is_empty() || components.len() > MAX_DEPTH {
+        return None;
+    }
+    let mut path = root.to_path_buf();
+    let (root_id, _) = discovery_directory(&path, root, root_identity, excluded)?;
+    let mut ancestors = Vec::with_capacity(components.len());
+    ancestors.push((path.clone(), root_id));
+    for component in &components[..components.len() - 1] {
+        if !matches!(component, std::path::Component::Normal(_)) {
+            return None;
+        }
+        path.push(component);
+        let (id, markers) = discovery_directory(&path, root, root_identity, excluded)?;
+        if markers.cargo {
+            return None;
+        }
+        ancestors.push((path.clone(), id));
+    }
+    Some(ancestors)
 }
 
 /// Identity witnesses only, never retained purity or idleness evidence. A
@@ -686,14 +726,16 @@ impl DiscoveryWitness {
     }
 }
 
-/// Bounded-depth DFS avoids a breadth frontier proportional to the tree.
-/// Readers retain their exact position even in listings larger than a slice.
-/// At most MAX_DEPTH readers and one unread name survive; none is evidence
-/// that a target is still pure, idle, protected or held by a process.
+/// Bounded-depth shallow-first discovery: visits depth-1 entries of the root
+/// first, then depth-2 entries across all depth-1 siblings, before descending
+/// into depths 3..=MAX_DEPTH. This keeps giant deep non-target trees from
+/// starving shallow Cargo target directories while retaining at most MAX_DEPTH
+/// live directory readers and strictly bounded queue memory.
 #[derive(Debug, Default)]
 struct DiscoveryProgress {
     stack: Vec<DiscoveryFrame>,
     next: Option<PathBuf>,
+    deeper_queue: VecDeque<PathBuf>,
     started: bool,
     /// At most the current candidate page; the survey takes these witnesses
     /// with its names and retains only the unfinished tail.
@@ -724,6 +766,14 @@ impl DiscoveryProgress {
     /// every retained reader below it. Do not replay its old names through
     /// the replacement path, even if the replacement is also a directory.
     fn renew(&mut self, root: &Path, identity: FsIdentity, excluded: &[PathBuf]) {
+        if let Some(first) = self.stack.first()
+            && first.path != root
+            && verify_ancestors(&first.path, root, identity, excluded).is_none()
+        {
+            self.stack.clear();
+            self.next = None;
+            return;
+        }
         let invalid = self.stack.iter().position(|frame| {
             discovery_directory(&frame.path, root, identity, excluded).is_none_or(
                 |(current, markers)| {
@@ -739,6 +789,7 @@ impl DiscoveryProgress {
 
     /// Return whether this discovery cycle reached its end. Budget stops
     /// retain the next position, not an ever-growing queue or cached facts.
+    #[allow(clippy::too_many_lines)]
     fn discover(
         &mut self,
         root: &Path,
@@ -752,6 +803,7 @@ impl DiscoveryProgress {
         if !self.started {
             self.started = true;
             self.next = Some(root.to_path_buf());
+            self.deeper_queue.clear();
         }
         self.renew(root, identity, excluded);
         let (mut directories, mut entries) = (0usize, 0usize);
@@ -764,54 +816,116 @@ impl DiscoveryProgress {
                 return false;
             }
             if let Some(dir) = self.next.take() {
-                let depth = self.stack.len();
+                let Some(depth) = dir
+                    .strip_prefix(root)
+                    .ok()
+                    .map(|relative| relative.components().count())
+                else {
+                    continue;
+                };
+                if depth > MAX_DEPTH {
+                    continue;
+                }
                 let Some((current, markers)) = discovery_directory(&dir, root, identity, excluded)
                 else {
                     continue;
                 };
                 directories += 1;
                 if depth > 0 && markers.cargo {
+                    let ancestors = if self.stack.len() == depth
+                        && self.stack.first().is_some_and(|frame| frame.path == root)
+                        && self
+                            .stack
+                            .last()
+                            .is_some_and(|frame| dir.parent() == Some(frame.path.as_path()))
+                    {
+                        self.stack
+                            .iter()
+                            .map(|frame| (frame.path.clone(), frame.identity))
+                            .collect()
+                    } else if let Some(ancestors) = verify_ancestors(&dir, root, identity, excluded)
+                    {
+                        ancestors
+                    } else {
+                        continue;
+                    };
                     self.page_witnesses.insert(
                         dir.clone(),
                         DiscoveryWitness {
                             target: current,
-                            ancestors: self
-                                .stack
-                                .iter()
-                                .map(|frame| (frame.path.clone(), frame.identity))
-                                .collect(),
+                            ancestors,
                         },
                     );
                     found.push(dir);
-                } else if depth < MAX_DEPTH
-                    && let Ok(listing) = fs::read_dir(&dir)
-                {
-                    self.stack.push(DiscoveryFrame {
-                        path: dir,
-                        identity: current,
-                        listing,
-                    });
+                } else if depth < MAX_DEPTH {
+                    // Depth 1 while root's immediate listing is still open: finish
+                    // scanning all depth-1 entries before descending into depth 2.
+                    if depth == 1
+                        && let Some(root_frame) = self.stack.first_mut()
+                        && root_frame.path == root
+                        && !root_frame.listing_done
+                        && root_frame.subdirs.len() < MAX_DEFERRED_SUBDIRS
+                    {
+                        root_frame.subdirs.push_back(dir);
+                        continue;
+                    }
+                    // Depth 2 while root still has unvisited depth-1 siblings: defer
+                    // depth-3..MAX_DEPTH subtrees until all depth-1 & depth-2 Cargo
+                    // target candidates have been discovered.
+                    if depth == 2
+                        && self.stack.first().is_some_and(|frame| {
+                            frame.path == root && (!frame.listing_done || !frame.subdirs.is_empty())
+                        })
+                        && self.deeper_queue.len() < MAX_DEFERRED_SUBDIRS
+                    {
+                        self.deeper_queue.push_back(dir);
+                        continue;
+                    }
+                    if let Ok(listing) = fs::read_dir(&dir) {
+                        self.stack.push(DiscoveryFrame {
+                            path: dir,
+                            identity: current,
+                            listing,
+                            listing_done: false,
+                            subdirs: VecDeque::new(),
+                        });
+                    }
                 }
                 continue;
             }
-            let Some(frame) = self.stack.last_mut() else {
-                self.started = false;
-                return true;
-            };
-            match frame.listing.next() {
-                Some(Ok(entry)) => {
-                    entries += 1;
-                    // Keep the consumed name if the native read used the
-                    // remaining wall time. Admission runs on the next turn
-                    // and rechecks metadata; d_type only avoids probing files.
-                    if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-                        self.next = Some(entry.path());
+            if let Some(frame) = self.stack.last_mut() {
+                if !frame.listing_done {
+                    match frame.listing.next() {
+                        Some(Ok(entry)) => {
+                            entries += 1;
+                            // Keep the consumed name if the native read used the
+                            // remaining wall time. Admission runs on the next turn
+                            // and rechecks metadata; d_type only avoids probing files.
+                            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                                self.next = Some(entry.path());
+                            }
+                            continue;
+                        }
+                        Some(Err(_)) | None => {
+                            frame.listing_done = true;
+                        }
                     }
                 }
-                Some(Err(_)) | None => {
+                if let Some(child) = frame.subdirs.pop_front() {
+                    self.next = Some(child);
+                } else {
                     self.stack.pop();
                 }
+                continue;
             }
+            if let Some(deeper_dir) = self.deeper_queue.pop_front() {
+                if verify_ancestors(&deeper_dir, root, identity, excluded).is_some() {
+                    self.next = Some(deeper_dir);
+                }
+                continue;
+            }
+            self.started = false;
+            return true;
         }
     }
 }
@@ -1165,7 +1279,7 @@ fn select_with_limits(
     let mut selection = Selection::default();
     let checked = survey_page(root, &config.scanner, now, progress, limits, &mut selection);
     score_checked(
-        checked,
+        &checked,
         platform,
         urgency,
         || ScoringEngine::from_config(&config.scoring, config.scanner.min_file_age_minutes),
@@ -1174,11 +1288,74 @@ fn select_with_limits(
     selection
 }
 
+/// Probe direct Cargo profile subdirectories (`debug/`, `release/`, `release-*`,
+/// and `<target-triple>/{debug,release,release-*}`) of a purity-verified target
+/// directory so targets carrying `.rustc_info.json` without `CACHEDIR.TAG`
+/// expose their real Cargo structural markers (`.fingerprint`, `deps`,
+/// `incremental`, `build`) to the classifier and certainty gate.
+fn enrich_cargo_profile_signals(
+    dir: &Path,
+    signals: &mut crate::scanner::patterns::StructuralSignals,
+) {
+    if signals.has_cachedir_tag
+        || (signals.has_fingerprint && signals.has_deps && signals.has_incremental)
+    {
+        return;
+    }
+    let inspect_profile =
+        |profile_dir: &Path, signals: &mut crate::scanner::patterns::StructuralSignals| {
+            if fs::symlink_metadata(profile_dir.join(".fingerprint"))
+                .is_ok_and(|meta| meta.is_dir())
+            {
+                signals.has_fingerprint = true;
+            }
+            if fs::symlink_metadata(profile_dir.join("deps")).is_ok_and(|meta| meta.is_dir()) {
+                signals.has_deps = true;
+            }
+            if fs::symlink_metadata(profile_dir.join("incremental")).is_ok_and(|meta| meta.is_dir())
+            {
+                signals.has_incremental = true;
+            }
+            if fs::symlink_metadata(profile_dir.join("build")).is_ok_and(|meta| meta.is_dir()) {
+                signals.has_build = true;
+            }
+        };
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.take(64).flatten() {
+        if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if matches!(name, "debug" | "release") || is_release_profile(name) {
+            inspect_profile(&entry.path(), signals);
+        } else if is_target_triple(name)
+            && let Ok(sub_entries) = fs::read_dir(entry.path())
+        {
+            for sub in sub_entries.take(16).flatten() {
+                if !sub.file_type().is_ok_and(|ft| ft.is_dir()) {
+                    continue;
+                }
+                let sub_name = sub.file_name();
+                if let Some(sub_name) = sub_name.to_str()
+                    && (matches!(sub_name, "debug" | "release") || is_release_profile(sub_name))
+                {
+                    inspect_profile(&sub.path(), signals);
+                }
+            }
+        }
+    }
+}
+
 /// Build the learned scoring view after potentially slow filesystem and
 /// process-reference inspection. A target-only protection exception does not
 /// grant an exception to the scanner's deletion-feedback rules.
 fn score_checked(
-    checked: Vec<Checked>,
+    checked: &[Checked],
     platform: &dyn Platform,
     urgency: f64,
     make_engine: impl FnOnce() -> ScoringEngine,
@@ -1204,14 +1381,16 @@ fn score_checked(
     {
         // The batch pins the surveyed inode, which the executor checks again
         // before removal; a directory swapped since the survey is left.
-        if current_identity(&dir) != Some(identity) {
+        if current_identity(dir) != Some(*identity) {
             selection.leave("changed");
             continue;
         }
         // An agent's target dir has any name (`target-wasm`, `cargo-target`):
-        // with a valid CACHEDIR.TAG the classifier calls it a tagged cache.
-        let signals = structural_signals_for_path(&dir);
-        let classification = registry.classify(&dir, signals);
+        // with a valid CACHEDIR.TAG the classifier calls it a tagged cache, and
+        // `.rustc_info.json` targets expose their Cargo profile markers below.
+        let mut signals = structural_signals_for_path(dir);
+        enrich_cargo_profile_signals(dir, &mut signals);
+        let classification = registry.classify(dir, signals);
         if !matches!(
             classification.category,
             ArtifactCategory::RustTarget | ArtifactCategory::CacheDir
@@ -1220,10 +1399,10 @@ fn score_checked(
             continue;
         }
         let input = CandidateInput {
-            active_references: references.summary_for(&dir),
-            path: dir,
-            size_bytes: bytes,
-            age,
+            active_references: references.summary_for(dir),
+            path: dir.clone(),
+            size_bytes: *bytes,
+            age: *age,
             classification,
             signals,
             is_open: false,
@@ -1239,7 +1418,7 @@ fn score_checked(
             selection.leave("scored_keep");
             continue;
         }
-        score.identity = Some(identity);
+        score.identity = Some(*identity);
         selection.candidates.push(score);
     }
     selection.candidates.sort_by(|a, b| {
@@ -1385,6 +1564,10 @@ pub struct TargetTier {
     /// At most one retired generation waits for the retained worker. Until
     /// it starts, repeated revocations only replace empty live maps.
     retired_progress: Option<Arc<Mutex<HashMap<PathBuf, SurveyProgress>>>>,
+    /// Set when the latest worker pass left an incomplete discovery/survey
+    /// slice under Orange/Red/Critical pressure so the next slice resumes on
+    /// `CONTINUATION_INTERVAL` instead of waiting a full `PASS_INTERVAL`.
+    continuation_due: Arc<AtomicBool>,
 }
 
 impl TargetTier {
@@ -1425,6 +1608,7 @@ impl TargetTier {
         self.started = None;
         self.last_probe = None;
         self.last_start = None;
+        self.continuation_due.store(false, Ordering::Release);
         // The old worker owns its old map and cannot publish late scheduling
         // hints into the next generation after the pressure evidence returns.
         self.retire_discovery_progress();
@@ -1523,6 +1707,7 @@ impl TargetTier {
     /// Publish live pressure and start one worker when a probe is due. Root
     /// pattern expansion, filesystem probes and target surveys all happen on
     /// that worker; a stuck filesystem never blocks the monitor's next tick.
+    #[allow(clippy::too_many_lines)]
     pub fn tick(
         &mut self,
         now: Instant,
@@ -1539,13 +1724,18 @@ impl TargetTier {
         };
         self.poll_worker();
         self.start_retirement_worker();
+        let required_interval = if self.continuation_due.load(Ordering::Acquire) {
+            CONTINUATION_INTERVAL
+        } else {
+            PASS_INTERVAL
+        };
         if config.scanner.target_only_roots.is_empty()
             || self.running.load(Ordering::Acquire)
             || self.worker.is_some()
             || self.retired_progress.is_some()
             || self
                 .last_start
-                .is_some_and(|last| now.saturating_duration_since(last) < PASS_INTERVAL)
+                .is_some_and(|last| now.saturating_duration_since(last) < required_interval)
             || self
                 .last_probe
                 .is_some_and(|last| now.saturating_duration_since(last) < PROBE_INTERVAL)
@@ -1553,6 +1743,7 @@ impl TargetTier {
             return;
         }
         self.last_probe = Some(now);
+        self.continuation_due.store(false, Ordering::Release);
         self.forecast_intervention_started = true;
         self.running.store(true, Ordering::Release);
         let guard = RunningGuard(Arc::clone(&self.running));
@@ -1564,6 +1755,7 @@ impl TargetTier {
         let pressure = Arc::clone(&self.pressure);
         let expanded_roots = Arc::clone(&self.expanded_roots);
         let survey_progress = Arc::clone(&self.survey_progress);
+        let continuation_due = Arc::clone(&self.continuation_due);
         let regret = self.regret.clone();
         let (started_tx, started_rx) = crossbeam_channel::bounded(1);
         let spawned = std::thread::Builder::new()
@@ -1577,11 +1769,12 @@ impl TargetTier {
                 // Publish before requiring pressure: a dedicated target root
                 // may be the only configured path on its filesystem. The
                 // monitor obtains fresh samples through its normal collector.
-                *expanded_roots.lock() = roots.clone();
+                expanded_roots.lock().clone_from(&roots);
                 let mut progress_by_root = std::mem::take(&mut *survey_progress.lock());
                 progress_by_root.retain(|root, _| roots.binary_search(root).is_ok());
                 order_discovery_roots(&mut roots, &progress_by_root);
                 let mut pass_started = false;
+                let mut any_incomplete_under_pressure = false;
                 for root in roots {
                     if revoked.load(Ordering::Acquire) {
                         break;
@@ -1601,7 +1794,7 @@ impl TargetTier {
                         pass_started = true;
                     }
                     let progress = progress_by_root.entry(root.clone()).or_default();
-                    let message = run_root(
+                    let (message, incomplete_under_pressure) = run_root_with_continuation(
                         &due,
                         &config,
                         platform.as_ref(),
@@ -1612,6 +1805,7 @@ impl TargetTier {
                         progress,
                         regret.as_deref(),
                     );
+                    any_incomplete_under_pressure |= incomplete_under_pressure;
                     if !retain_discovery {
                         // A small waiting root keeps its immediate fresh
                         // opportunity. Only four roots retain readers/pages;
@@ -1622,6 +1816,7 @@ impl TargetTier {
                     logger.send(ActivityEvent::Info { message });
                 }
                 if !revoked.load(Ordering::Acquire) {
+                    continuation_due.store(any_incomplete_under_pressure, Ordering::Release);
                     *survey_progress.lock() = progress_by_root;
                 }
             });
@@ -1653,7 +1848,7 @@ impl Drop for TargetTier {
 
 /// One root: select, then hand the candidates to the executor as a
 /// target-only batch. Returns the summary line.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, dead_code)]
 fn run_root(
     due: &DueRoot,
     config: &Config,
@@ -1665,8 +1860,29 @@ fn run_root(
     progress: &mut SurveyProgress,
     regret: Option<&SharedRegret>,
 ) -> String {
+    run_root_with_continuation(
+        due, config, platform, del_tx, now, revoked, pressure, progress, regret,
+    )
+    .0
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn run_root_with_continuation(
+    due: &DueRoot,
+    config: &Config,
+    platform: &dyn Platform,
+    del_tx: &Sender<DeletionBatch>,
+    now: SystemTime,
+    revoked: &Arc<AtomicBool>,
+    pressure: &RwLock<MountPressure>,
+    progress: &mut SurveyProgress,
+    regret: Option<&SharedRegret>,
+) -> (String, bool) {
     if revoked.load(Ordering::Acquire) {
-        return format!("root={} target-only consent revoked", due.root.display());
+        return (
+            format!("root={} target-only consent revoked", due.root.display()),
+            false,
+        );
     }
     let mut selection = Selection::default();
     let checked = survey_page(
@@ -1677,38 +1893,73 @@ fn run_root(
         SelectionLimits::default(),
         &mut selection,
     );
-    score_checked(
-        checked,
-        platform,
-        due.urgency,
-        || {
-            regret.map_or_else(
-                || ScoringEngine::from_config(&config.scoring, config.scanner.min_file_age_minutes),
-                |regret| regret.target_scoring_engine(config),
-            )
-        },
-        &mut selection,
-    );
-    let summary = selection.summary(&due.root);
+    let incomplete_under_pressure = !selection.complete && due.level >= PressureLevel::Orange;
+    let make_engine = || {
+        regret.map_or_else(
+            || ScoringEngine::from_config(&config.scoring, config.scanner.min_file_age_minutes),
+            |regret| regret.target_scoring_engine(config),
+        )
+    };
+    score_checked(&checked, platform, due.urgency, make_engine, &mut selection);
+    let mut summary = selection.summary(&due.root);
     if revoked.load(Ordering::Acquire) {
-        return format!("{summary}; target-only consent revoked; no batch submitted");
+        return (
+            format!("{summary}; target-only consent revoked; no batch submitted"),
+            false,
+        );
     }
     if selection.candidates.is_empty() {
-        return summary;
+        return (summary, incomplete_under_pressure);
     }
     let root = resolve_absolute_path(&due.root);
     let Some(current) = probe_root(&due.root, platform, pressure) else {
-        return format!("{summary}; current pressure unavailable; no batch submitted");
+        return (
+            format!("{summary}; current pressure unavailable; no batch submitted"),
+            incomplete_under_pressure,
+        );
     };
     if current.mount != due.mount
         || current.identity != due.identity
+        || current.level < START_LEVEL
         || current.level < due.level
-        || current.urgency < due.urgency
     {
-        return format!("{summary}; root or pressure changed; no batch submitted");
+        return (
+            format!("{summary}; root or pressure changed; no batch submitted"),
+            false,
+        );
+    }
+    // PID urgency is a continuous float that can jitter in the last digits while
+    // pressure stays Red/Critical. Re-score against the current urgency instead
+    // of discarding a valid surveyed batch when pressure remains at or above
+    // `due.level`.
+    if current.urgency < due.urgency {
+        let preserved_discovered = selection.discovered;
+        let preserved_complete = selection.complete;
+        selection = Selection {
+            discovered: preserved_discovered,
+            complete: preserved_complete,
+            ..Selection::default()
+        };
+        score_checked(
+            &checked,
+            platform,
+            current.urgency,
+            make_engine,
+            &mut selection,
+        );
+        summary = selection.summary(&due.root);
+        if selection.candidates.is_empty() {
+            return (
+                format!("{summary}; root or pressure changed; no batch submitted"),
+                incomplete_under_pressure,
+            );
+        }
     }
     if revoked.load(Ordering::Acquire) {
-        return format!("{summary}; target-only consent revoked; no batch submitted");
+        return (
+            format!("{summary}; target-only consent revoked; no batch submitted"),
+            false,
+        );
     }
     let batch = DeletionBatch {
         candidates: selection.candidates,
@@ -1731,13 +1982,14 @@ fn run_root(
             Arc::clone(revoked),
         )),
     };
-    match del_tx.try_send(batch) {
+    let message = match del_tx.try_send(batch) {
         Ok(()) => format!(
             "{summary}; sent to the executor (level={:?})",
             current.level
         ),
         Err(_) => format!("{summary}; executor queue full, a later pass retries"),
-    }
+    };
+    (message, incomplete_under_pressure)
 }
 
 /// Clears `running` when the pass ends, however it ends.
@@ -3610,7 +3862,7 @@ pub(super) mod tests {
                 );
             });
             fixture.requested(&root);
-            assert_eq!(tier.observation_paths(), vec![root.clone()]);
+            assert_eq!(tier.observation_paths(), vec![root]);
             assert!(tier.running.load(Ordering::Acquire));
             let platform = Arc::clone(&fixture.platform);
             let handle = logger.handle.clone();
@@ -3819,7 +4071,7 @@ pub(super) mod tests {
             assert!(!queued.permits(&bound_root, &config.scanner));
             assert!(tier.pressure.read().observed_at.is_none());
             assert!(tier.pressure.read().mounts.is_empty());
-            assert_eq!(tier.observation_paths(), vec![root.clone()]);
+            assert_eq!(tier.observation_paths(), vec![root]);
             assert!(tier.running.load(Ordering::Acquire));
             assert!(!Arc::ptr_eq(&old_progress, &tier.survey_progress));
 
@@ -3988,5 +4240,120 @@ pub(super) mod tests {
         assert!(del_rx.try_recv().is_err());
         logger.shutdown();
         join.join().unwrap();
+    }
+
+    #[test]
+    fn shallow_first_discovery_finds_depth_1_and_2_targets_ahead_of_deep_non_target_subtrees() {
+        let (_temp, root) = scratch_root();
+        // Create a deep non-target tree with many regular files at depth 3..4.
+        let deep_noise = root.join("aaa-huge-films/layer1/frames");
+        fs::create_dir_all(&deep_noise).unwrap();
+        for idx in 0..300 {
+            fs::write(deep_noise.join(format!("frame-{idx:04}.bin")), b"x").unwrap();
+        }
+        // Place real Cargo targets at depth 1 and depth 2 after the noise prefix.
+        let depth1_target = root.join("zzz-depth1-target");
+        let depth2_target = root.join("zzz-group/depth2-target");
+        cargo_target(&depth1_target);
+        cargo_target(&depth2_target);
+
+        let mut progress = DiscoveryProgress::default();
+        let mut found = Vec::new();
+        // Tight entry budget (50 entries << 300 noise files): DFS diving into
+        // `aaa-huge-films/layer1/frames` would exhaust 50 entries with 0 targets;
+        // shallow-first discovery must find both depth-1 and depth-2 targets first.
+        let _ = progress.discover(
+            &root,
+            current_identity(&root).unwrap(),
+            &[],
+            &mut found,
+            DiscoveryLimits {
+                entries: 50,
+                ..DiscoveryLimits::default()
+            },
+        );
+        assert!(
+            found.contains(&depth1_target),
+            "depth-1 target must be discovered ahead of deep non-target noise: {found:?}"
+        );
+        assert!(
+            found.contains(&depth2_target),
+            "depth-2 target must be discovered ahead of deep non-target noise: {found:?}"
+        );
+    }
+
+    #[test]
+    fn rustc_info_cargo_target_without_cachedir_tag_is_classified_definite_and_nominated() {
+        let (_temp, root) = scratch_root();
+        // Arbitrary directory name (like `darwin-arm64` or `toon`) with
+        // `.rustc_info.json` and `release/{deps,.fingerprint,build}` but NO `CACHEDIR.TAG`.
+        let target = root.join("dsr-dcg-v0170/darwin-arm64");
+        fs::create_dir_all(target.join("release/deps")).unwrap();
+        fs::create_dir_all(target.join("release/.fingerprint")).unwrap();
+        fs::create_dir_all(target.join("release/build")).unwrap();
+        fs::write(target.join(".rustc_info.json"), r#"{"outputs":{}}"#).unwrap();
+        fs::write(target.join("release/deps/libfoo.rlib"), vec![0xAA_u8; 8192]).unwrap();
+        age(&root, 48);
+
+        let mut progress = SurveyProgress::default();
+        let selection = select_with_progress(
+            &root,
+            &Config::default(),
+            &MockPlatform::healthy(),
+            0.9,
+            later(),
+            &mut progress,
+            SurveyLimits::default(),
+        );
+        assert_eq!(selection.discovered, 1);
+        assert_eq!(
+            selection.candidates.len(),
+            1,
+            "pure .rustc_info.json Cargo target must be nominated, left={:?}",
+            selection.left
+        );
+        assert_eq!(
+            selection.candidates[0].decision.certainty,
+            crate::scanner::scoring::ArtifactCertainty::Definite
+        );
+    }
+
+    #[test]
+    fn minor_pid_urgency_jitter_at_same_pressure_level_still_submits_batch() {
+        let (_temp, root) = scratch_root();
+        cargo_target(&root.join("session/target"));
+        age(&root, 48);
+        let platform = MockPlatform::healthy();
+        let pressure = Arc::new(RwLock::new(MountPressure {
+            observed_at: Some(Instant::now()),
+            mounts: HashMap::from([(PathBuf::from("/"), (PressureLevel::Critical, 0.999_999_0))]),
+        }));
+        let due = probe_root(&root, &platform, &pressure).unwrap();
+        // Simulate floating-point PID jitter while mount stays Critical.
+        pressure
+            .write()
+            .mounts
+            .insert(PathBuf::from("/"), (PressureLevel::Critical, 0.999_998_5));
+        let (del_tx, del_rx) = crossbeam_channel::bounded(1);
+        let mut cfg = Config::default();
+        cfg.scanner.target_only_roots = vec![root];
+        let summary = run_root(
+            &due,
+            &cfg,
+            &platform,
+            &del_tx,
+            later(),
+            &Arc::new(AtomicBool::new(false)),
+            &pressure,
+            &mut SurveyProgress::default(),
+            None,
+        );
+        assert!(
+            summary.contains("sent to the executor"),
+            "minor PID jitter at Critical must not drop surveyed batch: {summary}"
+        );
+        let batch = del_rx.try_recv().expect("batch must be submitted");
+        assert_eq!(batch.candidates.len(), 1);
+        assert_eq!(batch.pressure_level, PressureLevel::Critical);
     }
 }
