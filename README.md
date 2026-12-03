@@ -1778,6 +1778,15 @@ or `sbh undo --all-since 2h`. Restore renames the remaining payload back. It
 refuses when the original path exists again unless `--force-suffix`, which
 restores beside it as `<name>.restored-<decision-id>`.
 
+Bulk undo restores selected parent directories before their separately held
+children, while `undo --list` keeps its chronological order. If a selected
+parent cannot return to its original destination, or is restored beside a
+replacement with `--force-suffix`, its dependent children stay quarantined.
+Children are restored only beneath the original restored parent identity;
+path aliases and rebuilt symlinks cannot redirect them into another tree.
+Competing versions of one destination keep their chronological order, and
+ambiguous parent generations require selecting a specific decision to restore.
+
 Undo also checks quarantine stores along the original path's ancestors, so
 an entry held at its filesystem's fallback store remains discoverable after
 its entire scan root was moved. `--root` limits recovered entries to original

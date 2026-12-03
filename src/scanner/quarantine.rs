@@ -1173,6 +1173,18 @@ impl QuarantineStore {
         safety::restore(self, &reviewed.decision_id, force_suffix, Some(reviewed))
     }
 
+    /// Restore a reviewed entry beneath directories restored by this operation.
+    /// Every supplied ancestor must still occupy its original destination with
+    /// the reviewed device and inode before the descendant can be renamed.
+    pub fn restore_reviewed_with_ancestors(
+        &self,
+        reviewed: &QuarantineRecord,
+        force_suffix: bool,
+        ancestors: &[&QuarantineRecord],
+    ) -> Result<RestoreOutcome> {
+        safety::restore_with_ancestors(self, reviewed, force_suffix, ancestors)
+    }
+
     /// The record whose original path is `path`, if held.
     pub fn record_for_path(&self, path: &Path) -> Result<Option<QuarantineRecord>> {
         let path = std::path::absolute(path).map_err(|e| SbhError::io(path, e))?;

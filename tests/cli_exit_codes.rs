@@ -1568,6 +1568,279 @@ fn undo_fixture_command(directory: &Path, config: &Path, args: &[&str]) -> Outpu
         .expect("run fixture quarantine restore")
 }
 
+/// Bulk undo must return the original parent object before restoring a child
+/// that was held separately, including paths selected through root aliases.
+#[cfg(unix)]
+#[test]
+fn undo_bulk_restores_ancestors_before_their_separately_held_children() {
+    use std::os::unix::fs::MetadataExt;
+    use storage_ballast_helper::scanner::quarantine::QuarantineStore;
+
+    for alias_parent in [false, true] {
+        let directory = tempfile::tempdir_in("/tmp").unwrap();
+        let config = config_in(directory.path());
+        let root = directory.path().join("root").canonicalize().unwrap();
+        let alias = directory.path().join("root-alias");
+        std::os::unix::fs::symlink(&root, &alias).unwrap();
+        let parent = root.join("build-session");
+        let child = if alias_parent {
+            parent.join("nested/target")
+        } else {
+            alias.join("build-session/nested/target")
+        };
+        let parent_source = if alias_parent {
+            alias.join("build-session")
+        } else {
+            parent.clone()
+        };
+        fs::create_dir_all(&child).unwrap();
+        fs::write(parent.join("parent-only.txt"), b"whole parent payload").unwrap();
+        fs::write(child.join("child-only.txt"), b"separate child payload").unwrap();
+        let unrelated = root.join("unrelated.txt");
+        fs::write(&unrelated, b"keep unrelated destination").unwrap();
+        let store = QuarantineStore::under(&root);
+        store
+            .quarantine(
+                &child,
+                "a-child",
+                22,
+                std::time::Duration::from_hours(24),
+                None,
+            )
+            .unwrap();
+        let parent_record = store
+            .quarantine(
+                &parent_source,
+                "z-parent",
+                20,
+                std::time::Duration::from_hours(24),
+                None,
+            )
+            .unwrap();
+        let listing = undo_fixture_command(
+            directory.path(),
+            &config,
+            &["--list", "--root", root.to_str().unwrap()],
+        );
+        assert_eq!(listing.status.code(), Some(0), "{listing:?}");
+        let inventory: serde_json::Value = serde_json::from_slice(&listing.stdout).unwrap();
+        assert_eq!(inventory["held"][0]["decision_id"], "a-child");
+        assert_eq!(inventory["held"][1]["decision_id"], "z-parent");
+
+        let output = undo_fixture_command(
+            directory.path(),
+            &config,
+            &["--all-since", "1h", "--root", root.to_str().unwrap()],
+        );
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["restored"].as_array().unwrap().len(), 2, "{report}");
+        assert_eq!(report["restored"][0]["decision_id"], "z-parent");
+        assert_eq!(report["restored"][1]["decision_id"], "a-child");
+        assert!(report["failed"].as_array().unwrap().is_empty(), "{report}");
+        assert_eq!(fs::metadata(&parent).unwrap().ino(), parent_record.inode);
+        assert_eq!(
+            fs::read(parent.join("parent-only.txt")).unwrap(),
+            b"whole parent payload"
+        );
+        assert_eq!(
+            fs::read(child.join("child-only.txt")).unwrap(),
+            b"separate child payload"
+        );
+        assert_eq!(fs::read(&unrelated).unwrap(), b"keep unrelated destination");
+        assert!(store.records().unwrap().is_empty());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn undo_bulk_holds_children_when_the_selected_parent_conflicts_or_uses_a_suffix() {
+    use storage_ballast_helper::scanner::quarantine::QuarantineStore;
+
+    for (force_suffix, redirected_parent) in
+        [(false, false), (true, false), (false, true), (true, true)]
+    {
+        let directory = tempfile::tempdir_in("/tmp").unwrap();
+        let config = config_in(directory.path());
+        let root = directory.path().join("root").canonicalize().unwrap();
+        let alias = directory.path().join("root-alias");
+        std::os::unix::fs::symlink(&root, &alias).unwrap();
+        let parent = root.join("build-session");
+        let child = alias.join("build-session/nested/target");
+        fs::create_dir_all(&child).unwrap();
+        fs::write(parent.join("parent-only.txt"), b"whole parent payload").unwrap();
+        fs::write(child.join("child-only.txt"), b"separate child payload").unwrap();
+        let store = QuarantineStore::under(&root);
+        let child_record = store
+            .quarantine(
+                &child,
+                "a-child",
+                22,
+                std::time::Duration::from_hours(24),
+                None,
+            )
+            .unwrap();
+        let parent_record = store
+            .quarantine(
+                &parent,
+                "z-parent",
+                20,
+                std::time::Duration::from_hours(24),
+                None,
+            )
+            .unwrap();
+        let replacement = if redirected_parent {
+            root.join("rebuilt")
+        } else {
+            parent.clone()
+        };
+        fs::create_dir(&replacement).unwrap();
+        fs::write(
+            replacement.join("keep-current.txt"),
+            b"unrelated replacement",
+        )
+        .unwrap();
+        if redirected_parent {
+            std::os::unix::fs::symlink(&replacement, &parent).unwrap();
+        }
+        let mut args = vec!["--all-since", "1h", "--root", root.to_str().unwrap()];
+        if force_suffix {
+            args.push("--force-suffix");
+        }
+        let output = undo_fixture_command(directory.path(), &config, &args);
+        assert_eq!(
+            output.status.code(),
+            Some(if force_suffix { 4 } else { 2 }),
+            "{output:?}"
+        );
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(
+            report["restored"].as_array().unwrap().len(),
+            usize::from(force_suffix)
+        );
+        assert!(
+            report["failed"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["decision_id"] == "a-child")
+        );
+        assert_eq!(
+            fs::read(parent.join("keep-current.txt")).unwrap(),
+            b"unrelated replacement"
+        );
+        assert!(
+            !parent.join("nested").exists(),
+            "a held child must not alter the replacement parent"
+        );
+        assert_eq!(
+            fs::read(child_record.quarantine_path.join("child-only.txt")).unwrap(),
+            b"separate child payload"
+        );
+        assert!(store.record("a-child").unwrap().is_some());
+        let recovered_parent = if force_suffix {
+            root.join("build-session.restored-z-parent")
+        } else {
+            parent_record.quarantine_path
+        };
+        assert_eq!(
+            fs::read(recovered_parent.join("parent-only.txt")).unwrap(),
+            b"whole parent payload"
+        );
+        assert!(
+            !recovered_parent.join("nested/target").exists(),
+            "children must not be implicitly redirected to a suffix"
+        );
+    }
+}
+
+/// Competing generations retain their original order, and cannot grant an
+/// ambiguous destination to a separately quarantined child.
+#[cfg(unix)]
+#[test]
+fn undo_bulk_preserves_version_order_without_guessing_a_childs_parent_generation() {
+    use storage_ballast_helper::scanner::quarantine::QuarantineStore;
+
+    for force_suffix in [false, true] {
+        let directory = tempfile::tempdir_in("/tmp").unwrap();
+        let config = config_in(directory.path());
+        let root = directory.path().join("root").canonicalize().unwrap();
+        let parent = root.join("build-session");
+        let child = parent.join("nested/target");
+        fs::create_dir_all(&child).unwrap();
+        fs::write(parent.join("generation.txt"), b"old generation").unwrap();
+        fs::write(child.join("child.txt"), b"held child").unwrap();
+        let store = QuarantineStore::under(&root);
+        let child_record = store
+            .quarantine(
+                &child,
+                "a-child",
+                10,
+                std::time::Duration::from_hours(24),
+                None,
+            )
+            .unwrap();
+        store
+            .quarantine(
+                &parent,
+                "b-parent-old",
+                14,
+                std::time::Duration::from_hours(24),
+                None,
+            )
+            .unwrap();
+        fs::create_dir(&parent).unwrap();
+        fs::write(parent.join("generation.txt"), b"new generation").unwrap();
+        let newer = store
+            .quarantine(
+                &parent,
+                "c-parent-new",
+                14,
+                std::time::Duration::from_hours(24),
+                None,
+            )
+            .unwrap();
+        let mut args = vec!["--all-since", "1h", "--root", root.to_str().unwrap()];
+        if force_suffix {
+            args.push("--force-suffix");
+        }
+        let output = undo_fixture_command(directory.path(), &config, &args);
+        assert_eq!(output.status.code(), Some(4), "{output:?}");
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["restored"][0]["decision_id"], "b-parent-old");
+        assert_eq!(
+            report["restored"].as_array().unwrap().len(),
+            1 + usize::from(force_suffix)
+        );
+        assert!(
+            report["failed"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["decision_id"] == "a-child")
+        );
+        assert_eq!(
+            fs::read(parent.join("generation.txt")).unwrap(),
+            b"old generation"
+        );
+        assert!(!child.exists());
+        assert_eq!(
+            fs::read(child_record.quarantine_path.join("child.txt")).unwrap(),
+            b"held child"
+        );
+        let newer_path = if force_suffix {
+            assert_eq!(report["restored"][1]["decision_id"], "c-parent-new");
+            root.join("build-session.restored-c-parent-new")
+        } else {
+            newer.quarantine_path
+        };
+        assert_eq!(
+            fs::read(newer_path.join("generation.txt")).unwrap(),
+            b"new generation"
+        );
+    }
+}
+
 /// The restore manifest contains its own authority. Missing, malformed and
 /// unreadable configurations cannot strand a payload in an explicit scope.
 #[cfg(unix)]
