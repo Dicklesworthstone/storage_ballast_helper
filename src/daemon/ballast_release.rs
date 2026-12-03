@@ -26,6 +26,10 @@ use super::policy::PolicyEngine;
 const WORKER_LIMIT: usize = 2;
 const FIRST_CHANCE: Duration = Duration::from_secs(2);
 const RETRY_INTERVAL: Duration = Duration::from_secs(1);
+// Only retained native workers may wait for a busy policy/config reader. The
+// monitor never waits, and one guard cannot extend this fixed retry window.
+const AUTHORITY_RETRY_BUDGET: Duration = Duration::from_millis(50);
+const AUTHORITY_RETRY_PAUSE: Duration = Duration::from_millis(1);
 
 /// Reserve authority supplied by this mount's admitted exhaustion forecast.
 /// Keep it separate from physical pressure: a small volume can fill in seconds
@@ -121,6 +125,13 @@ struct Permission {
     context: ReleaseContext,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PermissionObservation {
+    Allowed,
+    Contended,
+    Revoked,
+}
+
 impl Permission {
     fn new(request: &ReleaseRequest, context: ReleaseContext) -> Self {
         Self {
@@ -132,24 +143,32 @@ impl Permission {
         }
     }
 
-    fn allowed(&self) -> bool {
-        if self.cancelled.load(Ordering::Acquire) {
-            return false;
-        }
+    fn current(&self) -> bool {
         let fresh = {
             let (observed_at, max_age) = *self.evidence.lock();
             Instant::now()
                 .checked_duration_since(observed_at)
                 .is_some_and(|age| age < max_age)
         };
-        // Guards are released before any native probe or unlink. A contended
-        // control update fails closed instead of parking behind its lock.
+        fresh
+            && !self.cancelled.load(Ordering::Acquire)
+            && !self.context.shutdown.load(Ordering::Acquire)
+    }
+
+    fn observe(&self) -> PermissionObservation {
+        if !self.current() {
+            self.cancel();
+            return PermissionObservation::Revoked;
+        }
+        // Guards are released before any native probe or unlink. A monitor
+        // read and a worker read may contend with each other even when policy
+        // is unchanged; unavailable evidence is not evidence of revocation.
         let scanner_allows = self
             .context
             .scanner
             .try_read()
-            .is_some_and(|scanner| !scanner.dry_run);
-        let policy_allows = self.context.policy.try_lock().is_some_and(|policy| {
+            .map(|scanner| !scanner.dry_run);
+        let policy_allows = self.context.policy.try_lock().map(|policy| {
             !policy.config().kill_switch
                 && policy.transitions_total() == self.policy_transitions
                 && (!self.requires_forecast_policy || policy.mode().allows_deletion())
@@ -157,19 +176,62 @@ impl Permission {
         // Physical pressure may release sacrificial reserve in Observe mode.
         // A forecast cannot add adaptive authority in Observe/FallbackSafe,
         // and every mode transition revokes the captured authorization.
-        let allowed = fresh
-            && scanner_allows
-            && policy_allows
-            && !self.context.shutdown.load(Ordering::Acquire);
-        if !allowed {
+        if scanner_allows == Some(false) || policy_allows == Some(false) || !self.current() {
             self.cancel();
+            return PermissionObservation::Revoked;
         }
-        allowed && !self.cancelled.load(Ordering::Acquire)
+        if scanner_allows.is_none() || policy_allows.is_none() {
+            PermissionObservation::Contended
+        } else {
+            PermissionObservation::Allowed
+        }
+    }
+
+    /// Monitor-side admission, renewal and first-chance checks never wait.
+    fn allowed(&self) -> bool {
+        self.observe() == PermissionObservation::Allowed
+    }
+
+    fn allowed_on_worker(&self) -> bool {
+        self.retry_authority_until(
+            Instant::now() + AUTHORITY_RETRY_BUDGET,
+            Instant::now,
+            std::thread::sleep,
+        )
+    }
+
+    fn retry_authority_until(
+        &self,
+        deadline: Instant,
+        now: impl Fn() -> Instant,
+        mut pause: impl FnMut(Duration),
+    ) -> bool {
+        let mut waited = false;
+        loop {
+            if waited && now() >= deadline {
+                return false;
+            }
+            match self.observe() {
+                PermissionObservation::Allowed => return true,
+                PermissionObservation::Revoked => return false,
+                PermissionObservation::Contended => {
+                    let remaining = deadline.saturating_duration_since(now());
+                    if remaining.is_zero() {
+                        // This guard authorizes no native operation on
+                        // timeout. Any later guard must independently
+                        // verify live authority before allowing work.
+                        return false;
+                    }
+                    pause(remaining.min(AUTHORITY_RETRY_PAUSE));
+                    waited = true;
+                }
+            }
+        }
     }
 
     fn renew(&self, request: &ReleaseRequest) {
-        // Expiry and every other refusal are sticky: a later healthy tick
-        // cannot resurrect a request paused inside a native call.
+        // Revocation is sticky; temporary contention neither renews evidence
+        // nor cancels a worker that can still verify the original permission.
         if self.allowed() {
             *self.evidence.lock() = (request.observed_at, request.max_age);
         }
@@ -298,7 +360,7 @@ impl BallastReleaser {
                 .spawn(move || {
                     // Unknown free space is not a zero baseline. A stalled
                     // native pre-sample retains this slot and no monitor lock.
-                    let free_before = if worker_permission.allowed() {
+                    let free_before = if worker_permission.allowed_on_worker() {
                         platform
                             .fs_stats(task.mount())
                             .ok()
@@ -306,7 +368,7 @@ impl BallastReleaser {
                     } else {
                         None
                     };
-                    let report = task.run(&plan, &|| worker_permission.allowed());
+                    let report = task.run(&plan, &|| worker_permission.allowed_on_worker());
                     ReleaseCompletion {
                         task,
                         report,
@@ -702,6 +764,166 @@ mod tests {
                 ForecastRelease::Imminent
             },
         )
+    }
+
+    #[test]
+    fn monitor_lock_contention_does_not_revoke_or_renew_release_authority() {
+        for contend_policy in [false, true] {
+            let fixture = Fixture::new(1);
+            let request = fixture.request(0);
+            let permission = Permission::new(&request, fixture.context.clone());
+            let mut renewed = request.clone();
+            renewed.observed_at = Instant::now();
+            let policy_guard = contend_policy.then(|| fixture.context.policy.lock());
+            let scanner_guard = (!contend_policy).then(|| fixture.context.scanner.write());
+
+            assert!(!permission.allowed(), "contention cannot grant permission");
+            assert!(!permission.cancelled.load(Ordering::Acquire));
+            permission.renew(&renewed);
+            assert_eq!(permission.evidence.lock().0, request.observed_at);
+            assert!(
+                !permission.retry_authority_until(Instant::now(), Instant::now, |_| {
+                    panic!("an exhausted retry window must not wait")
+                })
+            );
+            assert!(!permission.cancelled.load(Ordering::Acquire));
+            assert_eq!(fixture.physical_count(0), 2);
+
+            // A known refusal outranks uncertainty in the other control lock.
+            if contend_policy {
+                fixture.context.scanner.write().dry_run = true;
+            } else {
+                fixture.context.shutdown.store(true, Ordering::Release);
+            }
+            assert_eq!(permission.observe(), PermissionObservation::Revoked);
+            drop(policy_guard);
+            drop(scanner_guard);
+            fixture.context.scanner.write().dry_run = false;
+            fixture.context.shutdown.store(false, Ordering::Release);
+            assert!(!permission.allowed_on_worker(), "revocation remains sticky");
+            assert_eq!(fixture.physical_count(0), 2);
+        }
+    }
+
+    #[test]
+    fn worker_lock_retry_deadline_cannot_be_extended_by_a_late_wakeup() {
+        use std::cell::{Cell, RefCell};
+
+        let fixture = Fixture::new(1);
+        let request = fixture.request(0);
+        let permission = Permission::new(&request, fixture.context.clone());
+        let started = Instant::now();
+        let deadline = started + AUTHORITY_RETRY_BUDGET;
+        let now = Cell::new(started);
+        let held = RefCell::new(Some(fixture.context.policy.lock()));
+        let pauses = Cell::new(0);
+        assert!(!permission.retry_authority_until(
+            deadline,
+            || now.get(),
+            |pause| {
+                assert!(pause <= AUTHORITY_RETRY_PAUSE);
+                pauses.set(pauses.get() + 1);
+                drop(held.borrow_mut().take());
+                now.set(deadline);
+            }
+        ));
+        assert_eq!(pauses.get(), 1);
+        assert!(!permission.cancelled.load(Ordering::Acquire));
+        assert_eq!(fixture.physical_count(0), 2);
+        assert!(
+            permission.allowed(),
+            "the timeout did not claim policy revocation"
+        );
+    }
+
+    #[test]
+    fn worker_lock_contention_rechecks_live_authority_before_native_release() {
+        use super::super::policy::{ActiveMode, PolicyConfig};
+        use std::cell::{Cell, RefCell};
+
+        for change in [
+            "none",
+            "kill",
+            "generation",
+            "mode",
+            "dry_run",
+            "expiry",
+            "shutdown",
+        ] {
+            let mut fixture = Fixture::new(1);
+            let mut request = fixture.request(0);
+            request.response.level = PressureLevel::Green;
+            request.response.urgency = 0.0;
+            request.forecast = Some(ForecastRelease::Critical);
+            let permission = Permission::new(&request, fixture.context.clone());
+            let mut task = fixture
+                .coordinator
+                .prepare_release(&fixture.mounts[0])
+                .unwrap();
+            let plan = BallastReleasePlan {
+                response: request.response.clone(),
+                release_all: true,
+                history: None,
+                unbound_history: None,
+                efficiency: 1.0,
+                device_id: request.device_id,
+            };
+            let held = RefCell::new(Some(fixture.context.policy.lock()));
+            let pauses = Cell::new(0);
+            let retry_now = Instant::now();
+            let report = task.run(&plan, &|| {
+                permission.retry_authority_until(
+                    retry_now + AUTHORITY_RETRY_BUDGET,
+                    || retry_now,
+                    |pause| {
+                        assert!(pause <= AUTHORITY_RETRY_PAUSE);
+                        pauses.set(pauses.get() + 1);
+                        assert_eq!(
+                            fixture.physical_count(0),
+                            2,
+                            "no unlink while controls are busy"
+                        );
+                        let mut held = held.borrow_mut();
+                        let policy = held.as_mut().expect("only the first guard should contend");
+                        match change {
+                            "kill" | "generation" => {
+                                let mut config = policy.config().clone();
+                                config.kill_switch = true;
+                                policy.update_config(config.clone());
+                                if change == "generation" {
+                                    config.kill_switch = false;
+                                    policy.update_config(config);
+                                }
+                            }
+                            "mode" => {
+                                **policy = PolicyEngine::new(PolicyConfig {
+                                    initial_mode: ActiveMode::Observe,
+                                    ..Default::default()
+                                });
+                            }
+                            "dry_run" => fixture.context.scanner.write().dry_run = true,
+                            "expiry" => {
+                                *permission.evidence.lock() = (
+                                    Instant::now().checked_sub(Duration::from_secs(61)).unwrap(),
+                                    Duration::from_secs(60),
+                                );
+                            }
+                            "shutdown" => fixture.context.shutdown.store(true, Ordering::Release),
+                            _ => {}
+                        }
+                        drop(held.take());
+                    },
+                )
+            });
+            assert_eq!(pauses.get(), 1, "{change}: exercise actual contention");
+            let expected = if change == "none" { 2 } else { 0 };
+            assert_eq!(report.files_released, expected, "{change}");
+            assert_eq!(fixture.physical_count(0), 2 - expected, "{change}");
+            assert_eq!(
+                permission.cancelled.load(Ordering::Acquire),
+                change != "none"
+            );
+        }
     }
 
     #[test]
