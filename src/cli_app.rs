@@ -22,7 +22,7 @@ use storage_ballast_helper::ballast::coordinator::{
     resolve_configured_pool_alias,
 };
 use storage_ballast_helper::ballast::manager::{
-    BallastAvailability, BallastHealth, BallastManager, ReleaseReport,
+    BallastAvailability, BallastHealth, BallastManager, ProvisionReport, ReleaseReport,
 };
 use storage_ballast_helper::cli::RELEASE_REPOSITORY;
 use storage_ballast_helper::cli::emergency_receipt::EmergencyReceipts;
@@ -9241,6 +9241,32 @@ impl<'a> ScopedBallast<'a> {
     }
 }
 
+fn ballast_provision_result(report: &ProvisionReport) -> Result<(), CliError> {
+    if report.errors.is_empty() && report.skipped_for_floor == 0 {
+        return Ok(());
+    }
+    let mut details = report.errors.clone();
+    if report.skipped_for_floor > 0 {
+        details.push(format!(
+            "headroom floor {:.1}% free prevented creation of {} ballast file(s)",
+            report.floor_pct, report.skipped_for_floor,
+        ));
+    }
+    let message = format!(
+        "created {} ballast file(s), {} already present: {}",
+        report.files_created,
+        report.files_skipped,
+        details.join("; "),
+    );
+    Err(if report.files_created > 0 {
+        CliError::Partial(message)
+    } else if report.errors.is_empty() {
+        CliError::User(message)
+    } else {
+        CliError::Runtime(message)
+    })
+}
+
 fn ballast_release_result(report: &ReleaseReport, requested: usize) -> Result<(), CliError> {
     if report.errors.is_empty() && report.files_released == requested {
         return Ok(());
@@ -9511,6 +9537,7 @@ fn run_ballast(cli: &Cli, args: &BallastArgs) -> Result<(), CliError> {
             let report = manager
                 .provision(Some(&free_check))
                 .map_err(|e| CliError::Runtime(e.to_string()))?;
+            let result = ballast_provision_result(&report);
 
             match output_mode(cli) {
                 OutputMode::Human => {
@@ -9552,19 +9579,14 @@ fn run_ballast(cli: &Cli, args: &BallastArgs) -> Result<(), CliError> {
                         "free_pct_after": report.free_pct_after,
                         "total_bytes": report.total_bytes,
                         "errors": report.errors,
+                        "error": result.as_ref().err().map(ToString::to_string),
+                        "exit_code": result.as_ref().err().map_or(0, CliError::exit_code),
                     });
                     write_json_line(&payload)?;
                 }
             }
 
-            if report.errors.is_empty() {
-                Ok(())
-            } else {
-                Err(CliError::Partial(format!(
-                    "{} errors during provisioning",
-                    report.errors.len()
-                )))
-            }
+            result
         }
         Some(BallastCommand::Release(release_args)) => {
             let count = release_args.count;
@@ -9641,6 +9663,7 @@ fn run_ballast(cli: &Cli, args: &BallastArgs) -> Result<(), CliError> {
             let report = manager
                 .replenish(Some(&free_check))
                 .map_err(|e| CliError::Runtime(e.to_string()))?;
+            let result = ballast_provision_result(&report);
 
             match output_mode(cli) {
                 OutputMode::Human => {
@@ -9678,19 +9701,14 @@ fn run_ballast(cli: &Cli, args: &BallastArgs) -> Result<(), CliError> {
                         "free_pct_after": report.free_pct_after,
                         "total_bytes": report.total_bytes,
                         "errors": report.errors,
+                        "error": result.as_ref().err().map(ToString::to_string),
+                        "exit_code": result.as_ref().err().map_or(0, CliError::exit_code),
                     });
                     write_json_line(&payload)?;
                 }
             }
 
-            if report.errors.is_empty() {
-                Ok(())
-            } else {
-                Err(CliError::Partial(format!(
-                    "{} errors during replenish",
-                    report.errors.len()
-                )))
-            }
+            result
         }
         Some(BallastCommand::Verify) => {
             let report = manager
@@ -23853,6 +23871,107 @@ mod tests {
                 .exit_code(),
             1
         );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn configured_ballast_growth_preserves_failed_and_partial_results() {
+        use std::os::unix::fs::symlink;
+        use storage_ballast_helper::core::config::BallastConfig;
+
+        for replenish in [false, true] {
+            for (created, expected) in [(0, 2), (1, 4)] {
+                let root = tempfile::tempdir().unwrap();
+                let pool = root.path().join("pool");
+                std::fs::create_dir(&pool).unwrap();
+                let foreign = root.path().join("unrelated-data");
+                std::fs::write(&foreign, b"must remain untouched").unwrap();
+                let blocked = pool.join(format!("SBH_BALLAST_FILE_{:05}.dat", created + 1));
+                symlink(&foreign, &blocked).unwrap();
+                let mut manager = BallastManager::new(
+                    pool.clone(),
+                    BallastConfig {
+                        file_count: created + 1,
+                        file_size_bytes: 12_288,
+                        ..BallastConfig::default()
+                    },
+                )
+                .unwrap();
+                manager.set_provision_floor(0.0);
+                let report = if replenish {
+                    manager.replenish(None)
+                } else {
+                    manager.provision(None)
+                }
+                .unwrap();
+                assert_eq!(report.files_created, created);
+                assert_eq!(report.files_skipped, 0);
+                assert_eq!(report.skipped_for_floor, 0);
+                assert!(!report.errors.is_empty());
+                let total_bytes: u64 = (1..=created)
+                    .map(|index| {
+                        std::fs::metadata(pool.join(format!("SBH_BALLAST_FILE_{index:05}.dat")))
+                            .unwrap()
+                            .len()
+                    })
+                    .sum();
+                assert_eq!(report.total_bytes, total_bytes);
+                let error = ballast_provision_result(&report).unwrap_err();
+                assert_eq!(error.exit_code(), expected);
+                assert!(error.to_string().contains(&report.errors[0]));
+                assert_eq!(std::fs::read(&foreign).unwrap(), b"must remain untouched");
+                assert_eq!(std::fs::read_link(&blocked).unwrap(), foreign);
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn configured_ballast_growth_reports_partial_floor_refusal() {
+        use std::cell::Cell;
+        use storage_ballast_helper::core::config::BallastConfig;
+
+        for replenish in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let pool = root.path().join("pool");
+            let mut manager = BallastManager::new(
+                pool.clone(),
+                BallastConfig {
+                    file_count: 3,
+                    file_size_bytes: 12_288,
+                    ..BallastConfig::default()
+                },
+            )
+            .unwrap();
+            manager.set_provision_floor(0.0);
+            let calls = Cell::new(0);
+            let free_check = || {
+                let call = calls.get();
+                calls.set(call + 1);
+                if call == 0 { 100.0 } else { 0.0 }
+            };
+            let report = if replenish {
+                manager.replenish(Some(&free_check))
+            } else {
+                manager.provision(Some(&free_check))
+            }
+            .unwrap();
+            assert_eq!(calls.get(), 2);
+            assert_eq!(report.files_created, 1);
+            assert_eq!(report.files_skipped, 0);
+            assert_eq!(report.skipped_for_floor, 2);
+            assert!(report.errors.is_empty());
+            let created = pool.join("SBH_BALLAST_FILE_00001.dat");
+            assert_eq!(
+                report.total_bytes,
+                std::fs::metadata(created).unwrap().len()
+            );
+            assert!(!pool.join("SBH_BALLAST_FILE_00002.dat").exists());
+            assert!(!pool.join("SBH_BALLAST_FILE_00003.dat").exists());
+            let error = ballast_provision_result(&report).unwrap_err();
+            assert_eq!(error.exit_code(), 4);
+            assert!(error.to_string().contains("headroom floor"));
+        }
     }
 
     #[test]

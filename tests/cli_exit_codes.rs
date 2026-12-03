@@ -76,6 +76,83 @@ fn verified_ballast_fixture(root: &Path, count: usize) -> PathBuf {
 
 #[cfg(unix)]
 #[test]
+fn configured_ballast_growth_reports_floor_refusal_and_existing_reserve() {
+    use storage_ballast_helper::core::config::Config;
+    use storage_ballast_helper::daemon::policy::BehaviorPreset;
+
+    for command in ["provision", "replenish"] {
+        for available in 0..=2 {
+            for json in [false, true] {
+                let dir = disk_tempdir();
+                let pool = verified_ballast_fixture(dir.path(), available);
+                let existing: Vec<_> = (1..=available)
+                    .map(|index| {
+                        let slot = pool.join(format!("SBH_BALLAST_FILE_{index:05}.dat"));
+                        let bytes = fs::read(&slot).unwrap();
+                        (slot, bytes)
+                    })
+                    .collect();
+                let path = config_in(dir.path());
+                let mut config = Config::load(Some(&path)).unwrap();
+                config.paths.ballast_dir = pool.clone();
+                config.ballast.file_count = 2;
+                config.ballast.file_size_bytes = 12_288;
+                // v0.5 can release at Yellow. Rebuilding must leave Green
+                // plus hysteresis: this valid 100% floor refuses every new
+                // allocation without relying on how full the host is.
+                config.behavior.preset = BehaviorPreset::V0_5;
+                config.pressure.green_min_free_pct = 99.0;
+                config.pressure.controller.hysteresis_pct = 1.0;
+                config.pressure.green_min_free_bytes = 0;
+                config.pressure.yellow_min_free_bytes = 0;
+                config.pressure.orange_min_free_bytes = 0;
+                config.pressure.red_min_free_bytes = 0;
+                config.validate().unwrap();
+                assert!((config.ballast_provision_floor_pct() - 100.0).abs() < f64::EPSILON);
+                fs::write(&path, toml::to_string(&config).unwrap()).unwrap();
+
+                let mut args = vec!["ballast", command];
+                if json {
+                    args.push("--json");
+                }
+                let output = sbh(&path, &args);
+                let expected = i32::from(available < 2);
+                assert_eq!(output.status.code(), Some(expected), "{output:?}");
+                if json {
+                    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+                    assert_eq!(report["files_created"], 0);
+                    assert_eq!(report["files_skipped"], available);
+                    assert_eq!(report["skipped_for_floor"], 2 - available);
+                    assert_eq!(report["total_bytes"], 0);
+                    assert!(report["errors"].as_array().unwrap().is_empty());
+                    assert_eq!(report["exit_code"], expected);
+                    assert_eq!(report["error"].is_null(), expected == 0);
+                } else {
+                    assert!(
+                        stdout(&output).contains(&format!("Files skipped (existing): {available}")),
+                        "{output:?}"
+                    );
+                }
+                if expected != 0 {
+                    assert!(stderr(&output).contains("headroom floor"), "{output:?}");
+                }
+                for (slot, bytes) in existing {
+                    assert_eq!(fs::read(slot).unwrap(), bytes);
+                }
+                for index in (available + 1)..=2 {
+                    assert!(
+                        !pool
+                            .join(format!("SBH_BALLAST_FILE_{index:05}.dat"))
+                            .exists()
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn configured_ballast_release_reports_only_completed_requests_as_success() {
     use std::os::unix::fs::MetadataExt;
     use storage_ballast_helper::core::config::Config;

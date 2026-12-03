@@ -626,6 +626,13 @@ The tables are generated from the dashboard's keymap (`sbh docs --section dashbo
 
 To operate on a specific volume from the CLI, copy its exact absolute mount point from `sbh ballast status`. With the daemon running, `sbh ballast release 2 --mount /data` and `sbh ballast replenish --mount /data` use its control socket. With the daemon stopped, scoped release discovers the selected pool from the current configuration and releases its verified reserve directly, including when `ballast.auto_provision` is disabled. It checks the requested mount and daemon lock throughout the release. The JSON receipt for a direct release carries `result.offline: true`. Both routes report the number of files released and bytes freed, and a partially fulfilled request exits nonzero. Without `--mount`, these commands operate directly on the configured local pool.
 
+For the configured pool, `sbh ballast provision` and `sbh ballast replenish`
+exit `0` only when the reserve is complete, including when every file already
+exists. A headroom floor that prevents growth exits `1` if no file was created;
+creation failures exit `2` if no file was created. Either condition after some
+files were created exits `4`. JSON reports include the same `exit_code` and
+`error`, alongside the actual creation and skipped counts.
+
 If configuration is broken or unavailable, select the reserve directory explicitly:
 
 ```bash
