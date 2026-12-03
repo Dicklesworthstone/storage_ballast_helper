@@ -22,10 +22,10 @@ use std::sync::{Arc, Mutex};
 
 /// Maximum recursive roots in a stream, independent of descendant count.
 pub const MAX_ROOTS: usize = 1024;
-const MAX_PENDING_PATHS: usize = 2048;
-const MAX_PENDING_BYTES: usize = 512 * 1024;
+const MAX_PENDING_PATHS: usize = 16_384;
+const MAX_PENDING_BYTES: usize = 4 * 1024 * 1024;
 const MAX_PATH_BYTES: usize = 4096;
-const MAX_CALLBACK_EVENTS: usize = 4096;
+const MAX_CALLBACK_EVENTS: usize = 16_384;
 
 // FSEvents.h: history is advisory; a lost/coalesced subtree event cannot be
 // treated as a complete list of changes. FileEvents gives paths for writes

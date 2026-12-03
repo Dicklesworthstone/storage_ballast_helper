@@ -439,41 +439,74 @@ impl LinuxInotifyBackend {
                 EventMask::CREATE | EventMask::MOVED_TO | EventMask::DELETE | EventMask::MOVED_FROM,
             )
         {
-            self.require_repair();
-            invalidation.generation_bump = true;
-            invalidation
-                .reasons
-                .insert("recursive inotify directory topology changed".to_string());
-            if event
-                .mask
-                .intersects(EventMask::DELETE | EventMask::MOVED_FROM)
-            {
+            if event.mask.contains(EventMask::MOVED_FROM) {
+                // Moving a watched subtree out can relocate or rename nested
+                // entries before a paired MOVED_TO arrives.
+                self.require_repair();
+                invalidation.generation_bump = true;
+                invalidation
+                    .reasons
+                    .insert("recursive inotify directory topology changed".to_string());
                 self.forget_subtree(&path, rates);
+            } else if event.mask.contains(EventMask::DELETE) {
+                // On Linux, rmdir only removes an empty directory. `apply_path_event`
+                // already dirtied `&path` for scoped index revocation, and
+                // `retire_subtree` releases any watch on it without forcing a
+                // 30s full rebuild or wiping unrelated index generations.
+                self.retire_subtree(&path, rates);
             }
             if event
                 .mask
                 .intersects(EventMask::CREATE | EventMask::MOVED_TO)
             {
-                // The directory might already contain arbitrarily many nested
-                // directories. Do not recursively enumerate them in a drain:
-                // report the gap and close it in the paced watch-plan repair.
+                // The directory might already contain nested directories (e.g.
+                // `mkdir -p` or `mv`). Check quickly without recursing: an empty
+                // (or file-only) newly created directory gets full recursive
+                // coverage from `add_watch` alone, avoiding global generation
+                // wipes and 30-second watch-rebuild storms on routine `mkdir`.
                 if self.watch_paths.len() >= self.max_watches {
+                    // Already at the configured watch budget: mark `&path` as a
+                    // dirty frontier subtree for reconciliation and let the
+                    // periodic replan rebalance watches by event rate instead of
+                    // thrashing all watches every 30 seconds.
                     invalidation.merge(self.apply_path_event(
                         tracker,
                         config,
                         FsEventKind::WatchBudgetExceeded,
                         &path,
                     ));
-                } else if let Err(error) = self.add_watch(&path) {
-                    invalidation.merge(self.apply_path_event(
-                        tracker,
-                        config,
-                        FsEventKind::PermissionLost,
-                        &path,
-                    ));
-                    invalidation
-                        .reasons
-                        .insert(format!("recursive inotify add-watch failed: {error}"));
+                } else {
+                    match self.add_watch(&path) {
+                        Ok(()) => {
+                            if event.mask.contains(EventMask::MOVED_TO)
+                                || dir_may_have_unwatched_subdirs(&path)
+                            {
+                                self.require_repair();
+                                invalidation.generation_bump = true;
+                                invalidation.reasons.insert(
+                                    "recursive inotify directory topology changed".to_string(),
+                                );
+                            }
+                        }
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                            // Short-lived temp directory disappeared before we
+                            // could attach a watch. `apply_path_event` already
+                            // marked `&path` dirty; no coverage gap remains.
+                        }
+                        Err(error) => {
+                            self.require_repair();
+                            invalidation.generation_bump = true;
+                            invalidation.merge(self.apply_path_event(
+                                tracker,
+                                config,
+                                FsEventKind::PermissionLost,
+                                &path,
+                            ));
+                            invalidation
+                                .reasons
+                                .insert(format!("recursive inotify add-watch failed: {error}"));
+                        }
+                    }
                 }
             }
         }
@@ -532,22 +565,28 @@ impl LinuxInotifyBackend {
                 .any(|ancestor| self.retiring_roots.contains(ancestor))
     }
 
-    fn forget_subtree(&mut self, path: &Path, rates: &EventRateTracker) {
+    fn retire_subtree(&mut self, path: &Path, rates: &EventRateTracker) -> bool {
         if self.path_is_retiring(path) {
-            return;
+            return false;
         }
         // Admit only prefixes with retained state. Unwatched directory churn
         // cannot grow a queue of empty retirement jobs without bound.
         if first_subtree_path(&self.path_watches, path).is_none()
             && first_subtree_path(&rates.rates, path).is_none()
         {
-            return;
+            return false;
         }
         // A parent revocation subsumes previously queued descendants. No
         // physical watch or rate-history walk takes place in this event.
         drop(remove_subtree_entries(&mut self.retiring_roots, path));
         self.retiring_roots.insert(path.to_path_buf());
-        self.require_repair();
+        true
+    }
+
+    fn forget_subtree(&mut self, path: &Path, rates: &EventRateTracker) {
+        if self.retire_subtree(path, rates) {
+            self.require_repair();
+        }
     }
 
     fn retire_one(&mut self, rates: &mut EventRateTracker) {
@@ -644,6 +683,38 @@ fn watch_mask() -> WatchMask {
         | WatchMask::MOVE
         | WatchMask::MOVE_SELF
         | WatchMask::ONLYDIR
+}
+
+/// Bounded single-directory peek after `add_watch(&path)` on `CREATE | ISDIR`.
+///
+/// Returns `false` only when `read_dir` reaches EOF cleanly within the entry
+/// cap and observes zero subdirectories (a normal `mkdir` or file-only dir,
+/// which `add_watch(&path)` already covers completely) or when the directory
+/// has already disappeared (`NotFound`). Any subdirectory, permission error, or
+/// wide listing returns `true` so the caller conservatively triggers repair and
+/// index revocation.
+fn dir_may_have_unwatched_subdirs(path: &Path) -> bool {
+    const MAX_PEEK_ENTRIES: usize = 64;
+    let entries = match std::fs::read_dir(path) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return false,
+        Err(_) => return true,
+    };
+    for (seen, entry) in entries.enumerate() {
+        if seen >= MAX_PEEK_ENTRIES {
+            return true;
+        }
+        let Ok(entry) = entry else {
+            return true;
+        };
+        let Ok(file_type) = entry.file_type() else {
+            return true;
+        };
+        if file_type.is_dir() {
+            return true;
+        }
+    }
+    false
 }
 
 fn event_kind(mask: EventMask) -> FsEventKind {
@@ -1648,5 +1719,77 @@ mod tests {
             assert_eq!(backend.path_watches.get(path), Some(watch));
         }
         assert!(!backend.needs_repair());
+    }
+
+    #[test]
+    fn empty_dir_create_and_dir_delete_do_not_trigger_repair_or_generation_wipe() {
+        let (_temp, config) = fixture();
+        let root = &config.root_paths()[0];
+        let child = root.join("fresh-empty");
+        fs::create_dir(&child).unwrap();
+        let mut backend = LinuxInotifyBackend::start(std::slice::from_ref(root), 16).unwrap();
+
+        let created = event(
+            &backend,
+            root,
+            EventMask::CREATE | EventMask::ISDIR,
+            Some("fresh-empty"),
+        );
+        let create_inv = handle(&mut backend, &config, &created);
+        assert!(
+            !backend.needs_repair(),
+            "empty mkdir watched cleanly needs no 30s full rebuild"
+        );
+        assert!(
+            !create_inv.requires_index_generation_bump(),
+            "empty mkdir should only invalidate its own dirty path, not wipe global index generation"
+        );
+        assert!(create_inv.dirty_paths().contains(&child));
+        assert_eq!(backend.watched_dirs().count(), 2);
+
+        fs::remove_dir(&child).unwrap();
+        let deleted = event(
+            &backend,
+            root,
+            EventMask::DELETE | EventMask::ISDIR,
+            Some("fresh-empty"),
+        );
+        let delete_inv = handle(&mut backend, &config, &deleted);
+        assert!(
+            !backend.needs_repair(),
+            "rmdir of a watched directory retires cleanly without triggering full rebuild"
+        );
+        assert!(
+            !delete_inv.requires_index_generation_bump(),
+            "rmdir should not wipe unrelated index records across other roots"
+        );
+        assert!(delete_inv.dirty_paths().contains(&child));
+        assert_eq!(backend.watched_dirs().count(), 1);
+    }
+
+    #[test]
+    fn watch_budget_exceeded_marks_frontier_without_global_generation_wipe_or_repair_storm() {
+        let (_temp, config) = fixture();
+        let root = &config.root_paths()[0];
+        let extra = root.join("over-budget-dir");
+        fs::create_dir(&extra).unwrap();
+        let mut backend = LinuxInotifyBackend::start(std::slice::from_ref(root), 1).unwrap();
+
+        let created = event(
+            &backend,
+            root,
+            EventMask::CREATE | EventMask::ISDIR,
+            Some("over-budget-dir"),
+        );
+        let inv = handle(&mut backend, &config, &created);
+        assert!(
+            !backend.needs_repair(),
+            "hitting max_watches should defer rebalancing to periodic replan, not 30s repair storms"
+        );
+        assert!(
+            !inv.requires_index_generation_bump(),
+            "frontier subtree overflow must not wipe unrelated cached index generations"
+        );
+        assert!(inv.dirty_roots().contains(&extra));
     }
 }

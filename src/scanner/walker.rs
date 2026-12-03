@@ -1300,6 +1300,10 @@ pub struct DirectoryWalker {
     /// instead of blocking on full channels. This prevents thread leaks when the
     /// scanner times out a scan pass.
     cancel: Arc<AtomicBool>,
+    /// Optional cooperative CPU-pacing pause flag. While `true`, walker threads
+    /// yield in short sleeps (still beating their heartbeat and checking `cancel`)
+    /// so CPU-paced passes can finish large trees without burning CPU during waits.
+    pause: Arc<AtomicBool>,
     /// Entries of one directory processed per pass.
     dir_window: u32,
     /// Whether a walked directory's entry carries its immediate files' size.
@@ -1318,6 +1322,7 @@ impl DirectoryWalker {
             protection: Arc::new(parking_lot::RwLock::new(protection)),
             heartbeat: None,
             cancel: Arc::new(AtomicBool::new(false)),
+            pause: Arc::new(AtomicBool::new(false)),
             dir_window: MAX_ENTRIES_PER_DIR,
             measure_files: true,
             dispatch_cursor: None,
@@ -1374,6 +1379,13 @@ impl DirectoryWalker {
     /// instead of blocking on full channels.
     pub fn cancel_token(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.cancel)
+    }
+
+    /// Share a cooperative pause token with worker threads for CPU pacing.
+    #[must_use]
+    pub fn with_pause_token(mut self, pause: Arc<AtomicBool>) -> Self {
+        self.pause = pause;
+        self
     }
 
     /// Set a heartbeat callback to be called periodically by worker threads.
@@ -1490,6 +1502,7 @@ impl DirectoryWalker {
             let protection = Arc::clone(&self.protection);
             let heartbeat = self.heartbeat.clone();
             let cancel = Arc::clone(&self.cancel);
+            let pause = Arc::clone(&self.pause);
             let windows = Arc::clone(&windows);
             let unfinished = Arc::clone(&unfinished);
             let measure_files = self.measure_files;
@@ -1503,6 +1516,7 @@ impl DirectoryWalker {
                     &protection,
                     heartbeat.as_ref(),
                     &cancel,
+                    &pause,
                     &unfinished,
                     measure_files,
                 );
@@ -1523,6 +1537,28 @@ impl DirectoryWalker {
     }
 }
 
+/// Yield cooperatively while the scanner's CPU pacer pauses workers.
+/// Returns `true` if cancellation was requested.
+fn wait_while_paused(
+    pause: &AtomicBool,
+    cancel: &AtomicBool,
+    heartbeat: Option<&Arc<dyn Fn() + Send + Sync>>,
+) -> bool {
+    if !pause.load(Ordering::Relaxed) {
+        return cancel.load(Ordering::Relaxed);
+    }
+    while pause.load(Ordering::Acquire) {
+        if cancel.load(Ordering::Relaxed) {
+            return true;
+        }
+        if let Some(hb) = heartbeat {
+            hb();
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    cancel.load(Ordering::Relaxed)
+}
+
 /// Worker thread function: pulls directories from work channel, processes them,
 /// sends results and new subdirectories back.
 #[allow(clippy::too_many_arguments)]
@@ -1534,13 +1570,14 @@ fn walker_thread(
     protection: &parking_lot::RwLock<ProtectionRegistry>,
     heartbeat: Option<&Arc<dyn Fn() + Send + Sync>>,
     cancel: &AtomicBool,
+    pause: &AtomicBool,
     unfinished: &parking_lot::Mutex<Vec<PathBuf>>,
     measure_files: bool,
 ) {
     let mut results = ResultBatch::new(result_tx, WALK_BATCH_ENTRIES, unfinished);
     loop {
-        // Check cancellation flag before doing any work.
-        if cancel.load(Ordering::Relaxed) {
+        // Check cancellation flag (and cooperative CPU-budget pause) before doing any work.
+        if wait_while_paused(pause, cancel, heartbeat) {
             results.flush(cancel);
             return;
         }
@@ -1574,6 +1611,7 @@ fn walker_thread(
                     protection,
                     heartbeat,
                     cancel,
+                    pause,
                     measure_files,
                     &mut completion,
                 );
@@ -1626,6 +1664,7 @@ fn process_directory(
     protection: &parking_lot::RwLock<ProtectionRegistry>,
     heartbeat: Option<&Arc<dyn Fn() + Send + Sync>>,
     cancel: &AtomicBool,
+    pause: &AtomicBool,
     measure_files: bool,
     completion: &mut TaskCompletion,
 ) {
@@ -1739,7 +1778,9 @@ fn process_directory(
                 &meta,
                 config,
                 results,
+                heartbeat,
                 cancel,
+                pause,
                 completion,
             );
         }
@@ -1817,7 +1858,7 @@ fn process_directory(
         // cancellation during the hot loop so the daemon can stop promptly
         // when a scan budget expires instead of waiting for the entire
         // directory to finish.
-        if cancel.load(Ordering::Relaxed) {
+        if wait_while_paused(pause, cancel, heartbeat) {
             results.mark_unfinished(dir_path);
             completion.interrupted = true;
             if retain_reads {
@@ -1849,7 +1890,7 @@ fn process_directory(
 
         // Check before taking another entry, so cancellation cannot consume
         // and lose the next name from a reader that will be resumed.
-        if cancel.load(Ordering::Relaxed) {
+        if wait_while_paused(pause, cancel, heartbeat) {
             results.mark_unfinished(dir_path);
             completion.interrupted = true;
             if retain_reads {
@@ -2453,18 +2494,20 @@ fn emit_opaque_candidate(
     meta: &fs::Metadata,
     config: &WalkerConfig,
     results: &mut ResultBatch<'_>,
+    heartbeat: Option<&Arc<dyn Fn() + Send + Sync>>,
     cancel: &AtomicBool,
+    pause: &AtomicBool,
     completion: &mut TaskCompletion,
 ) {
     let mut emeta = entry_metadata(meta);
     let mut probe_signals = StructuralSignals::default();
     if emeta.is_dir {
-        let probe = opaque_tree_probe(
+        let probe = opaque_tree_probe_while(
             &path,
             config.cross_devices,
             root_dev,
             OPAQUE_SIZE_PROBE_BUDGET,
-            cancel,
+            || !wait_while_paused(pause, cancel, heartbeat),
         );
         emeta.tree_last_modified = probe.newest_mtime.max(
             opaque_tree

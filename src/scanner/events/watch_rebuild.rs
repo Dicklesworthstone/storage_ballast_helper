@@ -460,6 +460,12 @@ pub(super) fn poll_or_start(source: &mut ScannerEventSource, now: Instant) -> Ev
                     EventSourceBackend::RecursiveInotify(_),
                 ) = (&mut old, &source.backend)
                 {
+                    if previous.needs_repair() {
+                        source.consecutive_repairs =
+                            source.consecutive_repairs.saturating_add(1).min(4);
+                    } else {
+                        source.consecutive_repairs = 0;
+                    }
                     invalidation.merge(previous.drain(
                         &source.tracker,
                         &source.config,
@@ -472,6 +478,7 @@ pub(super) fn poll_or_start(source: &mut ScannerEventSource, now: Instant) -> Ev
                         "recursive inotify watch coverage rebuilt",
                     );
                 } else {
+                    source.consecutive_repairs = 0;
                     // A transition to or from polling cannot account for
                     // events during installation, so discard discovery hints.
                     invalidation.mark_all_roots(
@@ -556,6 +563,7 @@ fn revoke_if_overdue(
 }
 
 fn failed(source: &mut ScannerEventSource, error: &io::Error) -> EventInvalidation {
+    source.consecutive_repairs = 0;
     // Do not throw away the remaining live watches on permission, resource,
     // deadline, worker-panic, or admission failures. Reconciliation remains
     // conservative and the normal timed repair policy retries later.

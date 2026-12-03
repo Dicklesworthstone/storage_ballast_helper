@@ -21,8 +21,8 @@ use sbh_mach::fsevents::{Fsevents, MAX_ROOTS};
 const MAX_ROOTS: usize = 1024;
 
 const RETRY_INTERVAL: Duration = Duration::from_secs(30);
-const MAX_MAPPED_PATHS: usize = 2048;
-const MAX_MAPPED_BYTES: usize = 512 * 1024;
+const MAX_MAPPED_PATHS: usize = 16_384;
+const MAX_MAPPED_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RootAlias {
@@ -394,7 +394,7 @@ pub(super) fn refresh_backend(
     capability: &mut EventSourceCapability,
     pending: &mut EventInvalidation,
     now: Instant,
-) {
+) -> bool {
     let plan = root_plan(config);
     if matches!(backend, EventSourceBackend::ReconciliationOnly)
         && plan.summary.backend == EventBackendKind::ReconciliationOnly
@@ -402,7 +402,7 @@ pub(super) fn refresh_backend(
         // Still no usable root: report the retry's coverage, but do not
         // trigger another full scan of the same unavailable filesystem.
         *capability = EventSourceCapability::from_plan(&plan.summary);
-        return;
+        return false;
     }
     if let EventSourceBackend::Fsevents(current) = backend
         && !current.restart_pending
@@ -412,9 +412,10 @@ pub(super) fn refresh_backend(
         // A permanently absent or budget-excluded root must not cause a
         // whole-tree scan and native stream churn on every retry interval.
         *capability = EventSourceCapability::from_plan(&plan.summary);
-        return;
+        return false;
     }
     *backend = install_plan(config, &plan, capability, pending, now);
+    true
 }
 
 #[cfg(test)]

@@ -396,6 +396,10 @@ pub struct PassCpuGuard {
     sample_interval: Duration,
     exhausted: bool,
     sampler: Box<dyn FnMut() -> Option<f64> + Send>,
+    rate_sampler: Option<Box<dyn Fn() -> Option<f64> + Send>>,
+    earned_secs: f64,
+    last_credit_at: Instant,
+    paused: bool,
 }
 
 impl std::fmt::Debug for PassCpuGuard {
@@ -431,7 +435,77 @@ impl PassCpuGuard {
             sample_interval: CPU_SAMPLE_INTERVAL,
             exhausted: false,
             sampler: Box::new(sampler),
+            rate_sampler: None,
+            earned_secs: allowance_secs.unwrap_or(0.0),
+            last_credit_at: now,
+            paused: false,
         }
+    }
+
+    /// Enable cooperative CPU pacing for this pass using a live refill-rate
+    /// reader (`Some(cpu_secs_per_wall_sec)` while the budget is active, `None`
+    /// if disabled). Instead of hard-aborting the pass once the initial burst
+    /// runs out, callers poll [`Self::pace_delay`] to sleep briefly while
+    /// wall-time credit refills, keeping total CPU strictly within
+    /// `initial_allowance + rate * elapsed <= burst + (pct/100) * elapsed`.
+    #[must_use]
+    pub fn with_pacing(mut self, rate_sampler: impl Fn() -> Option<f64> + Send + 'static) -> Self {
+        self.rate_sampler = Some(Box::new(rate_sampler));
+        self
+    }
+
+    /// Whether cooperative CPU pacing is active on this guard.
+    #[must_use]
+    pub fn is_paced(&self) -> bool {
+        self.rate_sampler.is_some()
+    }
+
+    /// When cooperative pacing is enabled and this pass has spent more CPU
+    /// than its initial allowance plus wall-time refill credit, returns how
+    /// long to pause before resuming so the daemon stays within its configured
+    /// CPU percentage without aborting the scan mid-tree.
+    ///
+    /// Returns `None` when unpaced, unlimited, disabled, or currently within
+    /// earned CPU credit.
+    pub fn pace_delay(&mut self, now: Instant) -> Option<Duration> {
+        let initial = self.allowance_secs?;
+        let rate_sampler = self.rate_sampler.as_ref()?;
+        if !self.paused
+            && now
+                .checked_duration_since(self.last_sample)
+                .is_none_or(|elapsed| elapsed < self.sample_interval)
+        {
+            return None;
+        }
+        self.last_sample = now;
+        let Some(rate) = rate_sampler().filter(|r| r.is_finite() && *r > 0.0) else {
+            self.paused = false;
+            return None;
+        };
+        let dt = now
+            .checked_duration_since(self.last_credit_at)
+            .map_or(0.0, |elapsed| elapsed.as_secs_f64());
+        self.last_credit_at = now;
+        self.sample();
+        if dt > 0.0 {
+            // Never hoard more unspent headroom than the initial burst allowance.
+            let max_credit = self.spent_secs + initial;
+            self.earned_secs = dt.mul_add(rate, self.earned_secs).min(max_credit);
+        }
+        let cushion = (initial * 0.25).clamp(0.05, 0.25);
+        let resume_target = if self.paused {
+            self.spent_secs + cushion
+        } else {
+            self.spent_secs
+        };
+        if self.earned_secs >= resume_target {
+            self.paused = false;
+            return None;
+        }
+        self.paused = true;
+        let deficit = (self.spent_secs + cushion - self.earned_secs).max(0.0);
+        let wait_secs = (deficit / rate).clamp(0.05, 5.0);
+        Some(Duration::from_secs_f64(wait_secs))
     }
 
     /// An inert guard: no allowance, nothing to sample. Used for operator
@@ -926,6 +1000,45 @@ mod tests {
         assert_eq!(b.pct(), 50);
         assert!((b.deficit_secs() - before).abs() < 1e-9);
         assert!(b.yield_for(PressureLevel::Green, secs(1000.0)) < secs(before / 0.25));
+    }
+
+    #[test]
+    fn cooperative_pacing_extends_pass_within_rate_and_burst_bound() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let t0 = Instant::now();
+        let cpu_millis = Arc::new(AtomicU64::new(0));
+        let reader = Arc::clone(&cpu_millis);
+        let mut guard = PassCpuGuard::new(Some(5.0), t0, move || {
+            Some(reader.load(Ordering::Relaxed) as f64 / 1000.0)
+        })
+        .with_sample_interval(Duration::ZERO)
+        .with_pacing(|| Some(0.5)); // 50% of one core
+
+        assert!(guard.is_paced());
+        // Spending 4.5 CPU-s in 1s wall is inside initial 5.0 + 0.5*1 = 5.5 credit.
+        cpu_millis.store(4_500, Ordering::Relaxed);
+        assert_eq!(guard.pace_delay(t0 + secs(1.0)), None);
+
+        // Spending 6.0 CPU-s by 1.5s wall exceeds earned 5.5 + 0.25 = 5.75 -> requests pause.
+        cpu_millis.store(6_000, Ordering::Relaxed);
+        let delay = guard
+            .pace_delay(t0 + secs(1.5))
+            .expect("overshoot must trigger cooperative pause");
+        assert!(delay >= Duration::from_millis(50));
+
+        // While paused with 0 additional CPU for 1.2s wall, credit refills by 0.6s
+        // (earned = 5.75 + 0.6 = 6.35 >= 6.0 + 0.25 cushion) -> resumes without aborting!
+        assert_eq!(guard.pace_delay(t0 + secs(2.7)), None);
+
+        // Unspent headroom is capped at initial allowance (never hoards past burst).
+        assert_eq!(guard.pace_delay(t0 + secs(1000.0)), None);
+        cpu_millis.store(11_200, Ordering::Relaxed);
+        assert!(
+            guard.pace_delay(t0 + secs(1000.1)).is_some(),
+            "hoarded idle time must not allow burning more than initial burst at once"
+        );
     }
 
     proptest::proptest! {

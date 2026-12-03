@@ -329,6 +329,11 @@ const WATCH_REPLAN_INTERVAL: Duration = Duration::from_mins(15);
 /// Retry coverage loss or a failed backend without depending on new events.
 #[cfg(target_os = "linux")]
 const WATCH_REPAIR_INTERVAL: Duration = Duration::from_secs(30);
+/// Cap on exponential backoff for consecutive topology-driven watch repairs on
+/// an already-running inotify backend. Prevents busy build trees from rebuilding
+/// all 8,192 watches every 30 seconds while still converging within minutes.
+#[cfg(target_os = "linux")]
+const WATCH_REPAIR_MAX_BACKOFF: Duration = Duration::from_mins(5);
 /// First overflow backoff window; doubles per consecutive overflow.
 const OVERFLOW_BACKOFF_BASE: Duration = Duration::from_secs(30);
 /// Cap on the overflow backoff window.
@@ -883,6 +888,8 @@ pub struct ScannerEventSource {
     rebuild: Option<watch_rebuild::Rebuild>,
     #[cfg(target_os = "linux")]
     absent_audit: Option<watch_rebuild::RootAudit>,
+    #[cfg(target_os = "linux")]
+    consecutive_repairs: u32,
 }
 
 impl ScannerEventSource {
@@ -974,6 +981,8 @@ impl ScannerEventSource {
             rebuild: None,
             #[cfg(target_os = "linux")]
             absent_audit: None,
+            #[cfg(target_os = "linux")]
+            consecutive_repairs: 0,
         }
     }
 
@@ -1150,7 +1159,13 @@ impl ScannerEventSource {
                 EventSourceBackend::RecursiveInotify(backend) if !backend.needs_repair() => {
                     WATCH_REPLAN_INTERVAL
                 }
-                _ => WATCH_REPAIR_INTERVAL,
+                EventSourceBackend::RecursiveInotify(_) => {
+                    let shift = self.consecutive_repairs.min(4);
+                    WATCH_REPAIR_INTERVAL
+                        .saturating_mul(1u32 << shift)
+                        .min(WATCH_REPAIR_MAX_BACKOFF)
+                }
+                EventSourceBackend::ReconciliationOnly => WATCH_REPAIR_INTERVAL,
             };
             now.saturating_duration_since(self.planned_at) >= interval
         }
@@ -1164,17 +1179,18 @@ impl ScannerEventSource {
     #[cfg(target_os = "macos")]
     fn replan(&mut self, now: Instant) -> EventInvalidation {
         self.planned_at = now;
-        self.replans = self.replans.saturating_add(1);
         let mut invalidation = EventInvalidation::empty();
         // The replacement starts before the old stream is dropped. A full
         // reconciliation closes the SinceNow gap and removes stale aliases.
-        fsevents::refresh_backend(
+        if fsevents::refresh_backend(
             &self.config,
             &mut self.backend,
             &mut self.capability,
             &mut invalidation,
             now,
-        );
+        ) {
+            self.replans = self.replans.saturating_add(1);
+        }
         self.rates.retain_watched(self.config.root_paths());
         invalidation
     }

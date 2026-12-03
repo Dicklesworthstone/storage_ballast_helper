@@ -24,7 +24,12 @@ pub(crate) struct RootCoverage {
 }
 
 impl RootCoverage {
-    pub(crate) fn new(roots: &[PathBuf], follow_links: bool, platform: &dyn Platform) -> Self {
+    pub(crate) fn new(
+        roots: &[PathBuf],
+        follow_links: bool,
+        cross_devices: bool,
+        platform: &dyn Platform,
+    ) -> Self {
         let mut result = Self::default();
         if follow_links {
             return result;
@@ -65,11 +70,26 @@ impl RootCoverage {
             }
             for mount in &mounts {
                 if mount.path != *real && mount.path.starts_with(real) {
-                    ambiguous.insert(id.device_id);
                     let Ok(nested) = identity_for_path(&mount.path, true) else {
-                        return result;
+                        // An unreadable nested mount makes this enclosing device
+                        // ambiguous, without invalidating unrelated volumes.
+                        ambiguous.insert(id.device_id);
+                        continue;
                     };
-                    ambiguous.insert(nested.device_id);
+                    if nested.device_id == id.device_id {
+                        // Same-device bind mount nested under this root can alias
+                        // paths on the enclosing filesystem.
+                        ambiguous.insert(id.device_id);
+                    } else if cross_devices {
+                        // A cross-device walk may descend into the nested mount,
+                        // creating an additional route to its filesystem.
+                        ambiguous.insert(id.device_id);
+                        ambiguous.insert(nested.device_id);
+                    }
+                    // A different-device nested mount (e.g. a tmpfs or loopback
+                    // mount inside /tmp or /data/tmp) is never entered when
+                    // `cross_devices == false` and cannot share (dev, ino) with
+                    // entries on `id.device_id`.
                 }
             }
         }
@@ -227,6 +247,7 @@ impl CleanupWalk {
         let coverage = RootCoverage::new(
             &config.root_paths,
             config.follow_symlinks,
+            config.cross_devices,
             detect_platform()?.as_ref(),
         );
         // Roots are not emitted as entries, but their identities connect aliases.
@@ -415,5 +436,96 @@ impl CleanupWalk {
         let mut reasons = self.rejections(&scores).into_iter();
         scores.retain(|_| reasons.next() == Some(WalkRejection::Admitted));
         scores
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::platform::pal::{MockPlatform, MountPoint, PlatformPaths};
+
+    #[test]
+    fn nested_unreadable_mount_does_not_invalidate_unrelated_volume_isolation() {
+        let temp = tempfile::tempdir().unwrap();
+        let root_a = temp.path().join("root-a");
+        let root_b = temp.path().join("root-b");
+        std::fs::create_dir_all(&root_a).unwrap();
+        std::fs::create_dir_all(&root_b).unwrap();
+        let root_a = std::fs::canonicalize(&root_a).unwrap();
+        let root_b = std::fs::canonicalize(&root_b).unwrap();
+        let missing_nested = root_a.join("unreadable-nested");
+
+        // Same-device mount entry directly inside root_a (missing path -> stat fails)
+        // must only mark root_a's device ambiguous (here both roots share tmpfs/ext4,
+        // so check single-root ambiguity and nested same-device detection).
+        let platform = MockPlatform::new(
+            vec![
+                MountPoint {
+                    path: PathBuf::from("/"),
+                    device: "root-dev".into(),
+                    fs_type: "apfs".into(),
+                    is_ram_backed: false,
+                },
+                MountPoint {
+                    path: missing_nested,
+                    device: "tmpfs".into(),
+                    fs_type: "tmpfs".into(),
+                    is_ram_backed: true,
+                },
+            ],
+            HashMap::new(),
+            MockPlatform::healthy().memory_info().unwrap(),
+            PlatformPaths::default(),
+        );
+
+        let coverage = RootCoverage::new(&[root_a.clone()], false, false, &platform);
+        assert!(
+            coverage.isolated_roots.is_empty(),
+            "unreadable nested mount inside root_a must still mark root_a ambiguous"
+        );
+
+        // Nested existing dir on the SAME device as root_a simulates a bind mount
+        // inside root_a -> must remain ambiguous even when cross_devices=false.
+        let nested_same_dev = root_a.join("bind-nested");
+        std::fs::create_dir_all(&nested_same_dev).unwrap();
+        let bind_platform = MockPlatform::new(
+            vec![
+                MountPoint {
+                    path: PathBuf::from("/"),
+                    device: "root-dev".into(),
+                    fs_type: "apfs".into(),
+                    is_ram_backed: false,
+                },
+                MountPoint {
+                    path: nested_same_dev,
+                    device: "root-dev".into(),
+                    fs_type: "apfs".into(),
+                    is_ram_backed: false,
+                },
+            ],
+            HashMap::new(),
+            MockPlatform::healthy().memory_info().unwrap(),
+            PlatformPaths::default(),
+        );
+        let bind_coverage = RootCoverage::new(&[root_a.clone()], false, false, &bind_platform);
+        assert!(
+            bind_coverage.isolated_roots.is_empty(),
+            "same-device nested bind mount must mark enclosing root ambiguous"
+        );
+
+        // Clean root without nested mounts remains isolated on its single mount.
+        let clean_platform = MockPlatform::new(
+            vec![MountPoint {
+                path: PathBuf::from("/"),
+                device: "root-dev".into(),
+                fs_type: "apfs".into(),
+                is_ram_backed: false,
+            }],
+            HashMap::new(),
+            MockPlatform::healthy().memory_info().unwrap(),
+            PlatformPaths::default(),
+        );
+        let clean_coverage = RootCoverage::new(&[root_b.clone()], false, false, &clean_platform);
+        assert_eq!(clean_coverage.isolated_roots, vec![root_b]);
     }
 }

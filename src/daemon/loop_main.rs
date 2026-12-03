@@ -5508,6 +5508,27 @@ fn system_root_observation_path() -> PathBuf {
 /// CPU limit ([`PassCpuGuard`]) restores the configured wall budget
 /// (`scanner.scan_time_budget_secs`, 900 s by default) as the thing that
 /// actually bounds the pass.
+struct PaceControls {
+    shutdown: Arc<AtomicBool>,
+    heartbeat: Arc<ThreadHeartbeat>,
+    pause: Arc<AtomicBool>,
+}
+
+struct PauseGuard<'a>(&'a AtomicBool);
+
+impl<'a> PauseGuard<'a> {
+    fn new(flag: &'a AtomicBool) -> Self {
+        flag.store(true, Ordering::Release);
+        Self(flag)
+    }
+}
+
+impl Drop for PauseGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 struct PassLimits {
     scan_start: Instant,
     /// Wall ceiling for the whole pass.
@@ -5520,6 +5541,7 @@ struct PassLimits {
     history_poll_at: Instant,
     predictive_authority: Option<(ScanRequest, Arc<SharedExecutorConfig>)>,
     policy_changed: bool,
+    pace: Option<PaceControls>,
 }
 
 impl PassLimits {
@@ -5544,6 +5566,77 @@ impl PassLimits {
             history_poll_at: scan_start,
             predictive_authority: None,
             policy_changed: false,
+            pace: None,
+        }
+    }
+
+    fn with_pace_controls(
+        mut self,
+        shutdown: Arc<AtomicBool>,
+        heartbeat: Arc<ThreadHeartbeat>,
+        pause: Arc<AtomicBool>,
+    ) -> Self {
+        self.pace = Some(PaceControls {
+            shutdown,
+            heartbeat,
+            pause,
+        });
+        self
+    }
+
+    fn pause_token(&self) -> Option<Arc<AtomicBool>> {
+        self.pace.as_ref().map(|ctx| Arc::clone(&ctx.pause))
+    }
+
+    fn pace_for_deadline(
+        &mut self,
+        stop_deadline: Instant,
+        deadline_stop: PassStop,
+    ) -> Option<PassStop> {
+        let Some(mut delay) = self.cpu.pace_delay(Instant::now()) else {
+            return None;
+        };
+        let now = Instant::now();
+        if now >= stop_deadline {
+            return Some(deadline_stop);
+        }
+        if now
+            .checked_add(delay)
+            .is_none_or(|until| until >= stop_deadline)
+            && delay > Duration::from_secs(1)
+        {
+            return Some(deadline_stop);
+        }
+        let pause_guard = self.pace.as_ref().map(|ctx| PauseGuard::new(&ctx.pause));
+        loop {
+            if let Some(ctx) = &self.pace {
+                ctx.heartbeat.beat();
+                if ctx.shutdown.load(Ordering::Relaxed) {
+                    drop(pause_guard);
+                    return None;
+                }
+            }
+            let now = Instant::now();
+            if self.policy_changed_at(now) {
+                drop(pause_guard);
+                return Some(PassStop::PolicyChanged);
+            }
+            if now >= stop_deadline {
+                drop(pause_guard);
+                return Some(deadline_stop);
+            }
+            let remaining_wall = stop_deadline.saturating_duration_since(now);
+            let slice = delay.min(remaining_wall).min(Duration::from_millis(50));
+            if !slice.is_zero() {
+                std::thread::sleep(slice);
+            }
+            match self.cpu.pace_delay(Instant::now()) {
+                Some(next_delay) => delay = next_delay,
+                None => {
+                    drop(pause_guard);
+                    return None;
+                }
+            }
         }
     }
 
@@ -5603,11 +5696,14 @@ impl PassLimits {
         if now >= self.deadline {
             return Some(PassStop::Wall);
         }
-        if self.cpu.exhausted(now) {
-            return Some(PassStop::Cpu);
-        }
         if now >= self.prescan_deadline {
             return Some(PassStop::PrescanPhase);
+        }
+        if self.cpu.is_paced() {
+            return self.pace_for_deadline(self.prescan_deadline, PassStop::PrescanPhase);
+        }
+        if self.cpu.exhausted(now) {
+            return Some(PassStop::Cpu);
         }
         self.cpu
             .allowance_secs()
@@ -5643,6 +5739,9 @@ impl PassLimits {
         }
         if now >= self.deadline {
             return Some(PassStop::Wall);
+        }
+        if self.cpu.is_paced() {
+            return self.pace_for_deadline(self.deadline, PassStop::Wall);
         }
         self.cpu.exhausted(now).then_some(PassStop::Cpu)
     }
@@ -10919,12 +11018,12 @@ impl MonitoringDaemon {
                 }
             }
         }
-        if !self.config.ballast.auto_provision
+        let global_refill_blocked = !self.config.ballast.auto_provision
             || self.config.policy.kill_switch
             || self.config.scanner.dry_run
             || self.signal_handler.should_shutdown()
-            || self.discovery_pending()
-        {
+            || self.discovery_pending();
+        if global_refill_blocked {
             replenish_mounts.clear();
         }
         if self.discovery_pending() {
@@ -10932,7 +11031,12 @@ impl MonitoringDaemon {
                 blockers.push(BallastRefillBlocker::NotEvaluated);
             }
         }
-        self.ballast_replenisher.observe(&replenish_mounts, now);
+        if global_refill_blocked {
+            self.ballast_replenisher.cancel();
+        } else {
+            self.ballast_replenisher
+                .observe_with_refusals(&replenish_mounts, &refill_refused, now);
+        }
         // Rotate eligible physical pools so a stalled allocation on one mount
         // leaves the remaining capacity available to every other mount.
         let refill_order = self
@@ -12025,6 +12129,13 @@ impl MonitoringDaemon {
                 "[SBH-BALLAST] refill incomplete for {}: {error}",
                 pool_mount.display()
             );
+            self.logger_handle.send(ActivityEvent::Warning {
+                code: "SBH-3002".to_string(),
+                message: format!(
+                    "ballast refill incomplete for {}: {error}",
+                    pool_mount.display()
+                ),
+            });
         }
         if !current {
             // A completed write remains audit evidence, but cannot reset the
@@ -14215,9 +14326,19 @@ struct ScanSafety {
 }
 
 impl ScanSafety {
-    fn new(roots: &[PathBuf], follow_links: bool, platform: &dyn Platform) -> Self {
+    fn new(
+        roots: &[PathBuf],
+        follow_links: bool,
+        cross_devices: bool,
+        platform: &dyn Platform,
+    ) -> Self {
         let mut result = Self {
-            coverage: crate::scanner::coverage::RootCoverage::new(roots, follow_links, platform),
+            coverage: crate::scanner::coverage::RootCoverage::new(
+                roots,
+                follow_links,
+                cross_devices,
+                platform,
+            ),
             ..Self::default()
         };
         for root in roots {
@@ -15288,13 +15409,31 @@ const MAINTENANCE_KEEP_TRACKED: usize = 65_536;
 /// entries recur on every pass: on ts1 (2026-10-15) that was 100,000 identical
 /// lines a day, 95% of sbh's journal, on a host at 95% disk. A path is logged
 /// when first seen, when its verdict changes, and otherwise hourly.
+/// Maximum `maintenance keep:` lines emitted to stderr per repeat window so
+/// large trees cannot fill the disk with diagnostic log output.
+const MAINTENANCE_KEEP_MAX_PER_WINDOW: usize = 256;
+
 #[derive(Default)]
 struct MaintenanceKeepLog {
     logged: HashMap<PathBuf, (String, Instant)>,
+    window_start: Option<Instant>,
+    window_logged: usize,
 }
 
 impl MaintenanceKeepLog {
     fn should_log(&mut self, path: &Path, verdict: String, now: Instant) -> bool {
+        if self
+            .window_start
+            .is_none_or(|start| now.saturating_duration_since(start) >= MAINTENANCE_KEEP_REPEAT)
+        {
+            self.window_start = Some(now);
+            self.window_logged = 0;
+            self.logged
+                .retain(|_, (_, at)| now.saturating_duration_since(*at) < MAINTENANCE_KEEP_REPEAT);
+        }
+        if self.window_logged >= MAINTENANCE_KEEP_MAX_PER_WINDOW {
+            return false;
+        }
         if let Some((last, at)) = self.logged.get(path)
             && *last == verdict
             && now.saturating_duration_since(*at) < MAINTENANCE_KEEP_REPEAT
@@ -15305,10 +15444,11 @@ impl MaintenanceKeepLog {
             self.logged
                 .retain(|_, (_, at)| now.saturating_duration_since(*at) < MAINTENANCE_KEEP_REPEAT);
             if self.logged.len() >= MAINTENANCE_KEEP_TRACKED {
-                self.logged.clear();
+                return false;
             }
         }
         self.logged.insert(path.to_path_buf(), (verdict, now));
+        self.window_logged = self.window_logged.saturating_add(1);
         true
     }
 }
@@ -15363,6 +15503,11 @@ fn start_recursive_walk(
         });
     let walker = if let Some(cursor) = dispatch_cursor {
         walker.with_dispatch_cursor(Arc::clone(cursor))
+    } else {
+        walker
+    };
+    let walker = if let Some(pause) = limits.pause_token() {
+        walker.with_pause_token(pause)
     } else {
         walker
     };
@@ -16066,17 +16211,35 @@ fn scanner_thread_main(
         let scan_deadline =
             scan_start + effective_scan_budget(&current_scanner_config, request.pressure_level);
         // Q7: the CPU budget is enforced as a *measured* CPU allowance while
-        // the pass runs, not as a wall deadline modelled from it. Folding it
-        // into the wall deadline as `cpu_secs / parallelism` capped every
-        // discretionary pass at `burst / parallelism` seconds — 0.7 s on the
-        // fleet — and was the reason a big tree never got scanned at all. A
-        // pass that really burns CPU is still stopped at the same cost; an
-        // I/O-bound walk now runs to `scanner.scan_time_budget_secs`.
+        // the pass runs. At Green/Yellow, discretionary maintenance passes stop
+        // once the initial burst slice is spent; under Orange/Red/Critical
+        // pressure, passes cooperatively pace (pausing walker threads briefly
+        // while wall-time credit refills at `pct/100`) so large trees finish
+        // within `scan_time_budget_secs` while still strictly obeying the
+        // `pct/100 * wall + burst` daemon CPU bound.
+        let walk_pause_token = Arc::new(AtomicBool::new(false));
+        let cpu_guard =
+            if request.pressure_level >= PressureLevel::Orange && budget_allowance.is_some() {
+                let budget_ref = Arc::clone(cpu_budget);
+                PassCpuGuard::new(budget_allowance, scan_start, current_scan_cpu_secs).with_pacing(
+                    move || {
+                        let budget = budget_ref.lock();
+                        budget.enabled().then(|| budget.rate())
+                    },
+                )
+            } else {
+                PassCpuGuard::new(budget_allowance, scan_start, current_scan_cpu_secs)
+            };
         let mut limits = PassLimits::new(
             scan_start,
             scan_deadline,
             Duration::from_secs(current_scanner_config.prescan_time_budget_secs),
-            PassCpuGuard::new(budget_allowance, scan_start, current_scan_cpu_secs),
+            cpu_guard,
+        )
+        .with_pace_controls(
+            Arc::clone(shutdown),
+            Arc::clone(heartbeat),
+            Arc::clone(&walk_pause_token),
         )
         .with_history(Arc::clone(regret))
         .with_predictive_authority(&request, executor_config);
@@ -16091,7 +16254,10 @@ fn scanner_thread_main(
         let mut dispatched_this_pass = PassDispatch::default();
         let mut scan_safety = ScanSafety::new(
             &active_scan_paths,
-            current_scanner_config.follow_symlinks,
+            current_scanner_config.follow_symlinks && !request.has_resource_reclaim(),
+            current_scanner_config.cross_devices
+                && !request.has_resource_reclaim()
+                && request.scan_now.is_none(),
             platform.as_ref(),
         );
         // Replay and the priority pre-scan may find more useful candidates
