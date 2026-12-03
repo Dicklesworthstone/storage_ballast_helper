@@ -1212,6 +1212,9 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let target = tmp.path().join("target");
         fs::create_dir(&target).unwrap();
+        // Ensure a permissive host umask (e.g. 0002 -> 0775) does not mark the
+        // fixture root group-writable without a sticky bit.
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
         let id = crate::scanner::walker::identity_for_path(&target, false).unwrap();
         let fallback = target.join(format!(".sbh-emergency-{}", Uid::effective().as_raw()));
         let unavailable = tmp.path().join("state");

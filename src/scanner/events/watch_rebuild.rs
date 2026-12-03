@@ -460,7 +460,7 @@ pub(super) fn poll_or_start(source: &mut ScannerEventSource, now: Instant) -> Ev
                     EventSourceBackend::RecursiveInotify(_),
                 ) = (&mut old, &source.backend)
                 {
-                    if previous.needs_repair() {
+                    if previous.needs_repair() && !plan.complete {
                         source.consecutive_repairs =
                             source.consecutive_repairs.saturating_add(1).min(4);
                     } else {

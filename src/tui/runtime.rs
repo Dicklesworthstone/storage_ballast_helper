@@ -1404,7 +1404,7 @@ mod tests {
     fn replay_keeps_fetch_data_and_ballast_actions_off_the_host() {
         use super::super::replay::{ReplaySpeed, ReplayStatus};
         let mut model = test_model();
-        let temp = TempDir::new().unwrap();
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
         let state = temp.path().join("state.json");
         let history = DaemonState {
             last_updated: "2000-01-01T00:00:00Z".into(),
@@ -1449,7 +1449,7 @@ mod tests {
 
     #[test]
     fn release_without_a_daemon_or_pool_settings_is_a_typed_refusal() {
-        let temp = TempDir::new().unwrap();
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
         let state = temp.path().join("state.json");
         let dir = temp.path().join("ballast").display().to_string();
         let err = release_ballast(&state, None, "/data", &dir, 1).unwrap_err();
@@ -1670,7 +1670,7 @@ mod tests {
             }
         }
 
-        let temp = TempDir::new().unwrap();
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
         let state = temp.path().join("state.json");
         let socket = control_socket_path(&state);
         let server = ControlServer::start(&socket, "secret", Arc::new(PoolBackend)).unwrap();

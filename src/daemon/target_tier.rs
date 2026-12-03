@@ -4516,7 +4516,7 @@ pub(super) mod tests {
             None,
         );
         assert!(
-            summary.contains("not_pure=1"),
+            summary.contains("impure=1"),
             "rescoring after minor PID jitter must preserve survey skip reasons: {summary}"
         );
     }
