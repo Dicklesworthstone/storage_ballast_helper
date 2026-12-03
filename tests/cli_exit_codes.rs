@@ -1227,6 +1227,272 @@ fn verified_emergency_skips_quarantine_and_walk_on_an_already_recovered_filesyst
     );
 }
 
+/// Verified recovery inventories the pressured volume even when a large,
+/// already recovered peer is requested first. Plain emergency still inventories
+/// both; inode goals and explicit reserve pools also imply verified recovery.
+#[cfg(unix)]
+#[test]
+fn verified_emergency_skips_healthy_peers_before_reclaiming_bytes_or_inodes() {
+    use storage_ballast_helper::scanner::quarantine::QuarantineStore;
+
+    for (inode_goal, require_target, explicit_reserve) in [
+        (false, true, false),
+        (true, false, false),
+        (false, false, true),
+        (false, false, false),
+    ] {
+        let verified = inode_goal || require_target || explicit_reserve;
+        let directory = tempfile::tempdir_in("/tmp").unwrap();
+        let fixture = directory.path().canonicalize().unwrap();
+        let (healthy, held) = quarantined_emergency_fixture(&fixture.join("healthy"), 3);
+        let pressured = fixture.join("pressured");
+        let alias = directory.path().join("healthy-alias");
+        std::os::unix::fs::symlink(&healthy, &alias).unwrap();
+        for index in 0..64 {
+            fs::create_dir_all(healthy.join(format!("inventory/ordinary-{index}"))).unwrap();
+        }
+        for root in [&healthy, &pressured] {
+            let cache = root.join("cache");
+            fs::create_dir_all(&cache).unwrap();
+            fs::write(
+                cache.join("CACHEDIR.TAG"),
+                "Signature: 8a477f597d28d172789f06886806bc55\n",
+            )
+            .unwrap();
+            fs::write(cache.join("payload.bin"), vec![7_u8; 262_144]).unwrap();
+        }
+        let mount = |path: &Path, free: u64, available: u64| {
+            serde_json::json!({
+                "path": path, "fs_type": "ext4", "total": 1_000_000, "free": free,
+                "inodes": {"total": 1000, "free": 500, "available": available},
+            })
+        };
+        let table = serde_json::json!({"mounts": [
+            mount(&healthy, 900_000, 500),
+            mount(&pressured, if inode_goal { 900_000 } else { 1000 }, if inode_goal { 1 } else { 500 }),
+        ]});
+        let mut command = Command::new(common::sbh_bin_path());
+        command
+            .args([
+                "--json",
+                "emergency",
+                "--yes",
+                "--min-age",
+                "0",
+                "--receipt-dir",
+            ])
+            .arg(directory.path().join("receipts"))
+            .arg(&alias)
+            .arg(&pressured)
+            .env("SBH_TEST_MODE", "1")
+            .env("SBH_TEST_FS_STATS", table.to_string())
+            .env("SBH_USE_XDG_PATHS", "1")
+            .env("HOME", directory.path().join("home"))
+            .env("XDG_CONFIG_HOME", directory.path().join("config"))
+            .env("XDG_DATA_HOME", directory.path().join("data"))
+            .env("XDG_STATE_HOME", directory.path().join("state"));
+        if require_target {
+            command.arg("--require-target");
+        }
+        if inode_goal {
+            command.args(["--target-free-inodes", "10"]);
+        }
+        if explicit_reserve {
+            command
+                .arg("--ballast-dir")
+                .arg(verified_ballast_fixture(&healthy, 1));
+        }
+        if verified {
+            command.args(["--max-scan-entries", "16"]);
+        }
+        let output = command.output().unwrap();
+        // The injected pressured counters remain low after actual removal.
+        let exit = if verified { 4 } else { 0 };
+        assert_eq!(output.status.code(), Some(exit), "{output:?}");
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["exit_code"], exit, "{report}");
+        // The two simulated mounts share a real device. Ordinary inventory
+        // includes the healthy quarantine omission, so coverage cannot prove
+        // either candidate independent on that ambiguous device. Preserve
+        // this fail-closed behavior; verified runs avoid that inventory.
+        assert_eq!(report["items_deleted"], usize::from(verified), "{report}");
+        assert_eq!(report["items_failed"], 0, "{report}");
+        assert_eq!(pressured.join("cache").exists(), !verified, "{report}");
+        assert!(healthy.join("cache/payload.bin").is_file());
+        if explicit_reserve {
+            assert_eq!(report["ballast_release"]["files_released"], 0, "{report}");
+            assert!(
+                healthy
+                    .join("verified-reserve/SBH_BALLAST_FILE_00001.dat")
+                    .is_file()
+            );
+        }
+        assert_eq!(
+            QuarantineStore::under(&healthy)
+                .record("emergency-held")
+                .unwrap(),
+            Some(held),
+        );
+        assert_eq!(
+            report["quarantine_drain"]["candidates_count"],
+            usize::from(!verified),
+        );
+        assert_eq!(
+            report["candidates_count"],
+            usize::from(verified),
+            "{report}",
+        );
+        let scanned = report["scanned_directories"].as_u64().unwrap();
+        assert_eq!(
+            scanned < 64,
+            verified,
+            "healthy inventory must not delay recovery: {report}",
+        );
+        let goals = report["recovery_goals"].as_array().unwrap();
+        assert_eq!(goals.len(), 2, "{report}");
+        assert_eq!(goals[0]["path"], serde_json::json!(alias));
+        assert_eq!(goals[0]["targets_met"], true, "{report}");
+        assert_eq!(goals[1]["path"], serde_json::json!(pressured));
+        assert_eq!(goals[1]["targets_met"], false, "{report}");
+        assert!(goals.iter().all(|goal| goal["issue"].is_null()), "{report}");
+    }
+}
+
+/// A selected nested filesystem is independently actionable even when its
+/// selected ancestor has enough free space. Root aliases retain that scope.
+#[cfg(unix)]
+#[test]
+fn verified_emergency_retains_pressured_nested_roots_below_a_healthy_alias() {
+    let directory = tempfile::tempdir_in("/tmp").unwrap();
+    let healthy = directory.path().canonicalize().unwrap().join("healthy");
+    let nested = healthy.join("nested");
+    let cache = nested.join("cache");
+    fs::create_dir_all(&cache).unwrap();
+    fs::write(
+        cache.join("CACHEDIR.TAG"),
+        "Signature: 8a477f597d28d172789f06886806bc55\n",
+    )
+    .unwrap();
+    fs::write(cache.join("payload.bin"), vec![7_u8; 262_144]).unwrap();
+    for index in 0..64 {
+        fs::create_dir_all(healthy.join(format!("inventory/ordinary-{index}"))).unwrap();
+    }
+    let alias = directory.path().join("selected");
+    std::os::unix::fs::symlink(&healthy, &alias).unwrap();
+    let table = serde_json::json!({"mounts": [
+        {"path": &healthy, "fs_type": "ext4", "total": 1_000_000, "free": 900_000},
+        {"path": &nested, "fs_type": "ext4", "total": 1_000_000, "free": 1000},
+    ]});
+    let output = Command::new(common::sbh_bin_path())
+        .args([
+            "--json",
+            "emergency",
+            "--yes",
+            "--require-target",
+            "--min-age",
+            "0",
+            "--max-scan-entries",
+            "16",
+            "--receipt-dir",
+        ])
+        .arg(directory.path().join("receipts"))
+        .arg(&alias)
+        .arg(alias.join("nested"))
+        .env("SBH_TEST_MODE", "1")
+        .env("SBH_TEST_FS_STATS", table.to_string())
+        .env("SBH_USE_XDG_PATHS", "1")
+        .env("HOME", directory.path().join("home"))
+        .env("XDG_CONFIG_HOME", directory.path().join("config"))
+        .env("XDG_DATA_HOME", directory.path().join("data"))
+        .env("XDG_STATE_HOME", directory.path().join("state"))
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(4), "{output:?}");
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["items_deleted"], 1, "{report}");
+    assert_eq!(report["items_failed"], 0, "{report}");
+    assert_eq!(report["candidates_count"], 1, "{report}");
+    assert_eq!(report["candidates"][0]["path"], serde_json::json!(cache));
+    assert!(
+        report["scanned_directories"].as_u64().unwrap() < 64,
+        "{report}"
+    );
+    let goals = report["recovery_goals"].as_array().unwrap();
+    assert_eq!(goals.len(), 2, "{report}");
+    assert_eq!(goals[0]["path"], serde_json::json!(alias));
+    assert_eq!(goals[0]["targets_met"], true, "{report}");
+    assert_eq!(goals[1]["path"], serde_json::json!(alias.join("nested")));
+    assert_eq!(goals[1]["targets_met"], false, "{report}");
+    assert!(!cache.exists());
+    assert_eq!(fs::read_dir(healthy.join("inventory")).unwrap().count(), 64);
+}
+
+/// Skipping a recovered nested request must preserve the scope that its
+/// independent walk would have contributed to an opaque parent's admission.
+#[cfg(target_os = "linux")]
+#[test]
+fn verified_emergency_preserves_recovered_nested_scope_inside_an_opaque_candidate() {
+    let directory = tempfile::tempdir_in("/tmp").unwrap();
+    let root = directory.path().canonicalize().unwrap().join("root");
+    let enclosing = root.join("enclosing-target");
+    let peer = root.join("peer-target");
+    for target in [&enclosing, &peer] {
+        fs::create_dir_all(target.join("debug/deps")).unwrap();
+        fs::create_dir_all(target.join("debug/incremental")).unwrap();
+        fs::write(target.join(".rustc_info.json"), "{}").unwrap();
+        fs::write(target.join("debug/deps/payload.bin"), vec![7_u8; 262_144]).unwrap();
+    }
+    let nested = enclosing.join("debug/deps/snapshot/captured");
+    let source = nested.join("source");
+    fs::create_dir_all(&source).unwrap();
+    fs::write(source.join("keep.rs"), "fn main() {}").unwrap();
+    let alias = directory.path().join("recovered-alias");
+    std::os::unix::fs::symlink(&nested, &alias).unwrap();
+    let table = serde_json::json!({"mounts": [
+        {"path": &root, "fs_type": "ext4", "total": 1_000_000, "free": 1000},
+        {"path": &nested, "fs_type": "ext4", "total": 1_000_000, "free": 900_000},
+    ]});
+    let output = Command::new(common::sbh_bin_path())
+        .args([
+            "--json",
+            "emergency",
+            "--yes",
+            "--require-target",
+            "--min-age",
+            "0",
+            "--max-scan-entries",
+            "16",
+            "--receipt-dir",
+        ])
+        .arg(directory.path().join("receipts"))
+        .arg(&root)
+        .arg(&alias)
+        .env("SBH_TEST_MODE", "1")
+        .env("SBH_TEST_FS_STATS", table.to_string())
+        .env("SBH_USE_XDG_PATHS", "1")
+        .env("HOME", directory.path().join("home"))
+        .env("XDG_CONFIG_HOME", directory.path().join("config"))
+        .env("XDG_DATA_HOME", directory.path().join("data"))
+        .env("XDG_STATE_HOME", directory.path().join("state"))
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(4), "{output:?}");
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["candidates_count"], 1, "{report}");
+    assert_eq!(report["candidates"][0]["path"], serde_json::json!(peer));
+    assert_eq!(report["items_deleted"], 1, "{report}");
+    assert_eq!(report["items_failed"], 0, "{report}");
+    assert!(!peer.exists());
+    assert!(enclosing.join(".rustc_info.json").is_file());
+    assert_eq!(fs::read(source.join("keep.rs")).unwrap(), b"fn main() {}");
+    let goals = report["recovery_goals"].as_array().unwrap();
+    assert_eq!(goals.len(), 2, "{report}");
+    assert_eq!(goals[0]["path"], serde_json::json!(root));
+    assert_eq!(goals[0]["targets_met"], false, "{report}");
+    assert_eq!(goals[1]["path"], serde_json::json!(alias));
+    assert_eq!(goals[1]["targets_met"], true, "{report}");
+}
+
 #[cfg(unix)]
 fn emergency_fixture_command(directory: &Path, root: &Path, yes: bool) -> Output {
     let mut command = emergency_fixture_process(directory, root);

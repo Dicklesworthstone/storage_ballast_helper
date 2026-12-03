@@ -2592,10 +2592,22 @@ before restarting work.
 sbh emergency /data --target-free 15 --force --require-target --yes
 ```
 
-Success then requires verified recovery on every path. When all requested byte and inode targets are already met, verified recovery reports the measurements immediately and skips the directory walk. A quarantine drain that supplies the remaining headroom also avoids a subsequent scan. An unmet target exits
-1, unavailable evidence exits 2, and either condition after a completed removal
-exits 4. Without `--require-target`, byte-only cleanup keeps its usual exit
-behavior. Both modes report the measured outcome in `--json` under
+Success then requires verified recovery on every path. The command skips
+already recovered peer roots when choosing quarantine stores and directory
+walks. It refreshes each requested root's capacity after reserve release and
+again after quarantine, before choosing which roots still need a scan.
+Explicitly selected nested filesystems retain their own recovery goals. Missing,
+changed, or unobservable roots remain unverified in the final report. A skipped
+healthy nested root also prevents cleanup of an enclosing artifact whose scan
+could omit that root's safety evidence. When all
+requested byte and inode targets are already met, verified recovery reports the
+measurements immediately. A quarantine drain that supplies the remaining
+headroom also avoids a subsequent scan. Ordinary byte-only emergency runs
+without `--require-target` or `--ballast-dir` retain their full candidate inventory.
+An unmet target exits 1, unavailable evidence exits 2, and either condition after
+a completed removal exits 4. Without `--require-target` or `--ballast-dir`,
+byte-only cleanup keeps its usual exit behavior. Both modes report the measured
+outcome in `--json` under
 `recovery_goals`.
 
 If files cannot be created because the filesystem has exhausted its inodes,

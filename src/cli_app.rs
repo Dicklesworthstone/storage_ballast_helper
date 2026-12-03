@@ -20444,6 +20444,29 @@ fn emergency_recovery_goals(
     )
 }
 
+/// A verified recovery needs inventory only where fresh evidence has not yet
+/// satisfied every requested resource. This narrows work, never authority:
+/// callers retain all original bindings for mutation checks and final reports.
+/// An absent or mismatched observation must not hide a requested root.
+fn emergency_work_roots<'a>(
+    roots: &'a [CleanupRoot],
+    goals: &[RecoveryGoal],
+) -> Vec<&'a CleanupRoot> {
+    roots
+        .iter()
+        .enumerate()
+        .filter(|(index, root)| {
+            !goals.get(*index).is_some_and(|goal| {
+                goal.path == root.requested
+                    && goal.required
+                    && goal.issue.is_none()
+                    && goal.targets_met
+            })
+        })
+        .map(|(_, root)| root)
+        .collect()
+}
+
 fn observe_recovery_goals<'a>(
     roots: impl Iterator<Item = &'a CleanupRoot>,
     target_free: Option<f64>,
@@ -21215,32 +21238,22 @@ fn run_emergency(cli: &Cli, args: &EmergencyArgs) -> Result<(), CliError> {
             interruption,
         )
     };
-    // Scripts requesting a verified recovery can stop as soon as every
-    // original root has fresh evidence for every requested resource. Ordinary
-    // best-effort runs keep their candidate inventory even on healthy disks.
-    let finish_if_recovered = |quarantine: &EmergencyQuarantineReport,
-                               ballast: &EmergencyBallastReport|
-     -> Result<bool, CliError> {
-        if !args.require_target && args.target_free_inodes.is_none() && args.ballast_dirs.is_empty()
-        {
-            return Ok(false);
-        }
-        let goals = recovery_goals();
-        if goals.is_empty()
-            || goals
-                .iter()
-                .any(|goal| goal.issue.is_some() || !goal.targets_met)
-        {
-            return Ok(false);
-        }
-        finish_before_plan(quarantine, ballast, &goals, None)?;
-        Ok(true)
+    // Do not inventory a healthy peer before relieving a pressured filesystem.
+    // Ordinary best-effort runs retain their full candidate inventory.
+    let verify_goals =
+        args.require_target || args.target_free_inodes.is_some() || !args.ballast_dirs.is_empty();
+    let initial_goals = if verify_goals {
+        recovery_goals()
+    } else {
+        Vec::new()
     };
-    if finish_if_recovered(
-        &EmergencyQuarantineReport::default(),
-        &EmergencyBallastReport::default(),
-    )? {
-        return Ok(());
+    if emergency_work_roots(&recovery_roots, &initial_goals).is_empty() {
+        return finish_before_plan(
+            &EmergencyQuarantineReport::default(),
+            &EmergencyBallastReport::default(),
+            &initial_goals,
+            None,
+        );
     }
     // A healthy request must not block on a pool it does not need. Capture
     // pool identities only after the no-work exit, but before any confirmation.
@@ -21266,13 +21279,28 @@ fn run_emergency(cli: &Cli, args: &EmergencyArgs) -> Result<(), CliError> {
             );
         }
     };
-    if !args.ballast_dirs.is_empty()
-        && finish_if_recovered(&EmergencyQuarantineReport::default(), &ballast)?
-    {
-        return Ok(());
+    // Reserve release may recover only some requested filesystems. Refresh
+    // every root before choosing quarantine work, preserving each original
+    // requested spelling for quarantine's ancestor-store lookup.
+    let before_quarantine = if verify_goals {
+        recovery_goals()
+    } else {
+        Vec::new()
+    };
+    let quarantine_roots: Vec<_> = emergency_work_roots(&recovery_roots, &before_quarantine)
+        .into_iter()
+        .map(|root| root.requested.clone())
+        .collect();
+    if quarantine_roots.is_empty() {
+        return finish_before_plan(
+            &EmergencyQuarantineReport::default(),
+            &ballast,
+            &before_quarantine,
+            None,
+        );
     }
     let quarantine = match drain_emergency_quarantine(
-        &raw_roots,
+        &quarantine_roots,
         args,
         |record, attempt_id, outcome| receipts.purge(record, attempt_id, outcome),
         |completed| record_quarantine_completions(&config.paths.sqlite_db, completed),
@@ -21297,8 +21325,34 @@ fn run_emergency(cli: &Cli, args: &EmergencyArgs) -> Result<(), CliError> {
         }
     };
 
-    if !quarantine.removals.is_empty() && finish_if_recovered(&quarantine, &ballast)? {
-        return Ok(());
+    // Quarantine or an independent reclaimer may have recovered another root.
+    // Refresh before the expensive walk, including roots that were healthy
+    // initially. Explicit nested roots remain independent work surfaces; this
+    // command never crosses devices through a selected ancestor.
+    let before_scan = if verify_goals {
+        recovery_goals()
+    } else {
+        Vec::new()
+    };
+    let scan_roots = emergency_work_roots(&recovery_roots, &before_scan);
+    // A skipped nested root can contain safety evidence absent from an opaque
+    // ancestor's observation. Retain its scope without walking it, so pruning
+    // inventory cannot authorize an enclosing recursive deletion.
+    let retained_scopes: Vec<_> = recovery_roots
+        .iter()
+        .filter(|root| {
+            !scan_roots
+                .iter()
+                .any(|work| work.requested == root.requested)
+        })
+        .filter_map(|root| root.binding.as_ref().ok())
+        .collect();
+    root_paths = scan_roots
+        .iter()
+        .filter_map(|root| root.binding.as_ref().ok().map(|(path, _)| path.clone()))
+        .collect();
+    if root_paths.is_empty() {
+        return finish_before_plan(&quarantine, &ballast, &before_scan, None);
     }
 
     // Marker-only protection: honors .sbh-protect files on disk, no config patterns.
@@ -21430,7 +21484,16 @@ fn run_emergency(cli: &Cli, args: &EmergencyArgs) -> Result<(), CliError> {
     );
     // A child or alias can carry the veto that protects a whole deletion scope.
     // Admit the complete walk before applying emergency Review eligibility.
-    let plan = executor.plan(walk.admit_walk_scores(scored));
+    let admitted = walk
+        .admit_walk_scores(scored)
+        .into_iter()
+        .filter(|candidate| {
+            !retained_scopes.iter().any(|(scope, identity)| {
+                scope.starts_with(&candidate.path) || candidate.identity == Some(*identity)
+            })
+        })
+        .collect();
+    let plan = executor.plan(admitted);
 
     if plan.candidates.is_empty() {
         if output_mode(cli) == OutputMode::Human {
@@ -27213,6 +27276,8 @@ mod tests {
             ballast_dirs: vec![pool.clone()],
             ..EmergencyArgs::default()
         };
+        let before_release = emergency_recovery_goals(&roots, &args, &collector, platform.as_ref());
+        assert_eq!(emergency_work_roots(&roots, &before_release).len(), 1);
         let report = release_emergency_ballast(
             &roots,
             &pools,
@@ -27241,6 +27306,10 @@ mod tests {
         assert_eq!(receipts.coverage().records_synced, 1);
         let goals = emergency_recovery_goals(&roots, &args, &collector, platform.as_ref());
         assert!(goals.iter().all(|goal| goal.required && goal.targets_met));
+        assert!(
+            emergency_work_roots(&roots, &goals).is_empty(),
+            "fresh post-release capacity must remove the recovered root from later inventory",
+        );
         let deletions = empty_emergency_report();
         assert!(
             emergency_ballast_completion_result(
@@ -27534,6 +27603,14 @@ mod tests {
             assert!(goal.available_bytes.is_none());
         }
         assert!(goals[2].targets_met);
+        let work = emergency_work_roots(&roots, &goals);
+        assert_eq!(
+            work.iter()
+                .map(|root| root.requested.as_path())
+                .collect::<Vec<_>>(),
+            [root.as_path(), alias.as_path()],
+            "replaced roots cannot inherit the peer's recovered status",
+        );
     }
 
     #[cfg(unix)]
@@ -27906,6 +27983,7 @@ mod tests {
     fn emergency_inode_goal_reports_unmet_and_unavailable_recovery() {
         let directory = tempfile::tempdir_in("/tmp").unwrap();
         let root = directory.path().canonicalize().unwrap();
+        let roots = capture_cleanup_roots(std::slice::from_ref(&root));
         let platform = std::sync::Arc::new(EmergencyInodePlatform::new(&root));
         let collector = FsStatsCollector::new(platform.clone(), Duration::from_hours(1));
         let args = EmergencyArgs {
@@ -27917,15 +27995,15 @@ mod tests {
             if unavailable {
                 *platform.inodes.lock() = None;
             }
-            let goals = emergency_recovery_goals(
-                &capture_cleanup_roots(std::slice::from_ref(&root)),
-                &args,
-                &collector,
-                platform.as_ref(),
-            );
+            let goals = emergency_recovery_goals(&roots, &args, &collector, platform.as_ref());
             assert_eq!(goals.len(), 1);
             assert!(!goals[0].targets_met);
             assert_eq!(goals[0].issue.is_some(), unavailable);
+            assert_eq!(
+                emergency_work_roots(&roots, &goals).len(),
+                1,
+                "missing inode evidence is not recovered capacity",
+            );
             assert_eq!(
                 serde_json::to_value(&goals).unwrap()[0]["targets_met"],
                 false
@@ -27964,6 +28042,19 @@ mod tests {
         assert_eq!(
             emergency_pressure_skip(&collector, platform.as_ref(), &root, &args),
             Some(SkipReason::TargetFreeReached),
+        );
+        let goals = emergency_recovery_goals(&roots, &args, &collector, platform.as_ref());
+        assert!(emergency_work_roots(&roots, &goals).is_empty());
+        let inventory = emergency_recovery_goals(
+            &roots,
+            &EmergencyArgs::default(),
+            &collector,
+            platform.as_ref(),
+        );
+        assert_eq!(
+            emergency_work_roots(&roots, &inventory).len(),
+            1,
+            "ordinary best-effort emergency retains its inventory",
         );
     }
 
