@@ -76,6 +76,109 @@ fn verified_ballast_fixture(root: &Path, count: usize) -> PathBuf {
 
 #[cfg(unix)]
 #[test]
+fn configured_ballast_release_reports_only_completed_requests_as_success() {
+    use std::os::unix::fs::MetadataExt;
+    use storage_ballast_helper::core::config::Config;
+
+    for (available, requested, expected) in [(2, "2", 0), (1, "2", 4), (0, "1", 1)] {
+        for json in [false, true] {
+            let dir = disk_tempdir();
+            let pool = verified_ballast_fixture(dir.path(), available);
+            let allocated: u64 = (1..=available)
+                .map(|index| {
+                    let meta = fs::metadata(pool.join(format!("SBH_BALLAST_FILE_{index:05}.dat")))
+                        .unwrap();
+                    meta.len().min(meta.blocks().saturating_mul(512))
+                })
+                .sum();
+            let path = config_in(dir.path());
+            let mut config = Config::load(Some(&path)).unwrap();
+            config.paths.ballast_dir = pool.clone();
+            config.ballast.file_count = 2;
+            config.ballast.file_size_bytes = 12_288;
+            fs::write(&path, toml::to_string(&config).unwrap()).unwrap();
+            let mut args = vec!["ballast", "release", requested];
+            if json {
+                args.push("--json");
+            }
+            let output = sbh(&path, &args);
+            assert_eq!(output.status.code(), Some(expected), "{output:?}");
+            if json {
+                let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+                assert_eq!(report["requested"], requested.parse::<u64>().unwrap());
+                assert_eq!(report["files_released"], available);
+                assert_eq!(report["bytes_freed"], allocated);
+                assert_eq!(report["bytes_basis"], "allocated_estimate");
+                assert_eq!(report["remaining"], 0);
+                assert_eq!(report["exit_code"], expected);
+                assert_eq!(report["error"].is_null(), expected == 0);
+            } else {
+                assert!(
+                    stdout(&output).contains(&format!(
+                        "Files released: {available} of {requested} requested"
+                    )),
+                    "{output:?}"
+                );
+            }
+            if expected != 0 {
+                assert!(
+                    stderr(&output).contains("requested ballast file"),
+                    "{output:?}"
+                );
+            }
+            for index in 1..=available {
+                assert!(
+                    !pool
+                        .join(format!("SBH_BALLAST_FILE_{index:05}.dat"))
+                        .exists()
+                );
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn configured_ballast_release_distinguishes_refused_from_partial_removal() {
+    use std::os::unix::fs::{MetadataExt, symlink};
+    use storage_ballast_helper::core::config::Config;
+
+    for (available, expected) in [(0, 2), (1, 4)] {
+        let dir = disk_tempdir();
+        let pool = verified_ballast_fixture(dir.path(), available);
+        let first = pool.join("SBH_BALLAST_FILE_00001.dat");
+        let allocated = if available == 0 {
+            0
+        } else {
+            let meta = fs::metadata(&first).unwrap();
+            meta.len().min(meta.blocks().saturating_mul(512))
+        };
+        let foreign = dir.path().join("unrelated-data");
+        fs::write(&foreign, b"must remain untouched").unwrap();
+        let blocked = pool.join("SBH_BALLAST_FILE_00002.dat");
+        symlink(&foreign, &blocked).unwrap();
+        let path = config_in(dir.path());
+        let mut config = Config::load(Some(&path)).unwrap();
+        config.paths.ballast_dir = pool.clone();
+        config.ballast.file_count = 2;
+        config.ballast.file_size_bytes = 12_288;
+        fs::write(&path, toml::to_string(&config).unwrap()).unwrap();
+
+        let output = sbh(&path, &["--json", "ballast", "release", "2"]);
+        assert_eq!(output.status.code(), Some(expected), "{output:?}");
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["files_released"], available);
+        assert_eq!(report["bytes_freed"], allocated);
+        assert_eq!(report["exit_code"], expected);
+        assert!(!report["errors"].as_array().unwrap().is_empty());
+        assert_eq!(fs::read(&foreign).unwrap(), b"must remain untouched");
+        assert_eq!(fs::read_link(blocked).unwrap(), foreign);
+        assert!(!first.exists());
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn explicit_ballast_directory_release_works_with_broken_or_missing_config() {
     use std::os::unix::fs::{MetadataExt, symlink};
 

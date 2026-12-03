@@ -9223,20 +9223,17 @@ impl<'a> ScopedBallast<'a> {
     }
 }
 
-fn verified_ballast_release_result(
-    report: &ReleaseReport,
-    requested: usize,
-) -> Result<(), CliError> {
+fn ballast_release_result(report: &ReleaseReport, requested: usize) -> Result<(), CliError> {
     if report.errors.is_empty() && report.files_released == requested {
         return Ok(());
     }
     let detail = if report.errors.is_empty() {
-        "not enough verified ballast files are available".to_string()
+        "not enough releasable ballast files are available".to_string()
     } else {
         report.errors.join("; ")
     };
     let message = format!(
-        "released {} of {requested} requested verified ballast file(s): {detail}",
+        "released {} of {requested} requested ballast file(s): {detail}",
         report.files_released,
     );
     Err(if report.files_released > 0 {
@@ -9257,7 +9254,7 @@ fn run_verified_ballast_release(cli: &Cli, directory: &Path, count: usize) -> Re
     };
     let (report, result) = match execution {
         Ok(report) => {
-            let result = verified_ballast_release_result(&report, count);
+            let result = ballast_release_result(&report, count);
             (Some(report), result)
         }
         Err(error) => (None, Err(error)),
@@ -9553,20 +9550,19 @@ fn run_ballast(cli: &Cli, args: &BallastArgs) -> Result<(), CliError> {
         }
         Some(BallastCommand::Release(release_args)) => {
             let count = release_args.count;
-            let available = manager.available_count();
 
             if count == 0 {
                 return Err(CliError::User("release count must be > 0".to_string()));
             }
-            if available == 0 {
-                return Err(CliError::User(
-                    "no ballast files available to release".to_string(),
-                ));
-            }
 
+            // Only the locked release observes the authoritative inventory.
+            // A daemon or another CLI can replenish or release the pool after
+            // this manager was opened; its cached count cannot admit or refuse
+            // recovery. Success means the requested count actually completed.
             let report = manager
                 .release(count)
                 .map_err(|e| CliError::Runtime(e.to_string()))?;
+            let result = ballast_release_result(&report, count);
 
             match output_mode(cli) {
                 OutputMode::Human => {
@@ -9596,22 +9592,18 @@ fn run_ballast(cli: &Cli, args: &BallastArgs) -> Result<(), CliError> {
                         "requested": count,
                         "files_released": report.files_released,
                         "bytes_freed": report.bytes_freed,
+                        "bytes_basis": "allocated_estimate",
                         "remaining": manager.available_count(),
                         "warnings": report.warnings,
                         "errors": report.errors,
+                        "error": result.as_ref().err().map(ToString::to_string),
+                        "exit_code": result.as_ref().err().map_or(0, CliError::exit_code),
                     });
                     write_json_line(&payload)?;
                 }
             }
 
-            if report.errors.is_empty() {
-                Ok(())
-            } else {
-                Err(CliError::Partial(format!(
-                    "{} errors during release",
-                    report.errors.len()
-                )))
-            }
+            result
         }
         Some(BallastCommand::Replenish(_)) => {
             let platform = detect_platform().map_err(|e| CliError::Runtime(e.to_string()))?;
