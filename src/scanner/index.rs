@@ -493,15 +493,15 @@ impl ScannerCandidateIndex {
             self.forget_observation(&record.path, previous);
         }
         if let Some(existing) = self.records.get(&record.identity) {
-            let alias = if existing.path != record.path {
+            let alias = if existing.path == record.path {
+                None
+            } else {
                 // Rename or a newly observed alias of the same identity:
                 // reusing its old path later must not retire this new binding.
                 self.paths.remove(&existing.path);
                 // A rename retires the old spelling. A live alias still
                 // connects its descendants and direct veto to this object.
                 existing.may_still_name_object().then(|| existing.clone())
-            } else {
-                None
             };
             record.inherit_backoff(existing);
             if let Some(alias) = alias {

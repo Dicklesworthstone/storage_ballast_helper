@@ -2,7 +2,8 @@
 //!
 //! A native lookup cannot be cancelled safely. Its single slot remains occupied
 //! across new requests, expiry and shutdown until the thread has really exited.
-//! Discovery is atomic: an incomplete or obsolete plan grants no new authority.
+//! Complete discovery is atomic. A separate bounded operation may open the
+//! existing configured reserve for release while unrelated layout work waits.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -21,7 +22,7 @@ use crate::daemon::self_monitor::{
 };
 use crate::monitor::fs_stats::FsStatsCollector;
 use crate::monitor::special_locations::SpecialLocationRegistry;
-use crate::platform::pal::Platform;
+use crate::platform::pal::{MountPoint, Platform};
 
 const DISCOVERY_MAX_AGE: Duration = Duration::from_secs(60);
 const DISCOVERY_RETRY: Duration = Duration::from_secs(30);
@@ -165,6 +166,64 @@ pub(super) struct DiscoverySnapshot {
     pub(super) release_controller: BallastReleaseController,
 }
 
+/// Existing configured reserve, independent of global mount/legacy discovery.
+/// The daemon keeps allocation blocked until a complete plan is adopted.
+pub(super) struct BootstrapDiscoverySnapshot {
+    pub(super) prior_revision: Option<BallastDiscoveryRevision>,
+    pub(super) owner: MountPoint,
+    pub(super) ballast_coordinator: BallastPoolCoordinator,
+    pub(super) inventory: Vec<PoolInventory>,
+    pub(super) release_controller: BallastReleaseController,
+}
+
+impl BootstrapDiscoverySnapshot {
+    pub(super) fn collect_with_history(
+        config: &Config,
+        platform: &Arc<dyn Platform>,
+        previous_pools: Vec<BallastPoolState>,
+    ) -> Result<Option<Self>> {
+        use crate::core::errors::SbhError;
+        use crate::monitor::fs_stats::ObservedDirectory;
+
+        let configured_binding = ObservedDirectory::collect(&config.paths.ballast_dir);
+        let Some((mut ballast_coordinator, owner)) =
+            BallastPoolCoordinator::discover_existing_configured_pool(
+                &config.ballast,
+                platform,
+                &config.paths.ballast_dir,
+            )?
+        else {
+            return Ok(None);
+        };
+        ballast_coordinator.set_provision_floor_rule(config.ballast_provision_floor());
+        // The configured pool has already been verified. Optional orphan
+        // reporting follows directory entries and can reach an unrelated
+        // filesystem through a symlink; keep it out of this startup path.
+        let inventory = ballast_coordinator.inventory_cached();
+        let release_controller =
+            restored_release_controller(config, &ballast_coordinator, &inventory, previous_pools);
+        let pool = ballast_coordinator
+            .pool_for_mount(&owner.path)
+            .expect("configured discovery opens exactly one pool");
+        if configured_binding.is_none()
+            || ObservedDirectory::collect(&config.paths.ballast_dir) != configured_binding
+            || platform.mount_identity(&pool.ballast_dir)? != owner
+        {
+            return Err(SbhError::SafetyVeto {
+                path: config.paths.ballast_dir.clone(),
+                reason: "configured ballast binding changed while restoring history".into(),
+            });
+        }
+        Ok(Some(Self {
+            prior_revision: None,
+            owner,
+            ballast_coordinator,
+            inventory,
+            release_controller,
+        }))
+    }
+}
+
 impl DiscoverySnapshot {
     pub(super) fn collect(config: &Config, platform: &Arc<dyn Platform>) -> Result<Self> {
         let previous = SelfMonitor::read_state(&config.paths.state_file)
@@ -223,28 +282,8 @@ impl DiscoverySnapshot {
             ],
             &monitored,
         );
-        let mut release_controller =
-            BallastReleaseController::new(config.ballast.replenish_cooldown_minutes);
-        for saved in previous_pools {
-            let mount = std::path::PathBuf::from(&saved.mount);
-            let Some(pool) = ballast_coordinator.pool_for_mount(&mount) else {
-                continue;
-            };
-            if !saved.skipped
-                && let Some(history) = saved.release_history
-                && release_controller.restore_pool_history(&mount, &pool.ballast_dir, history)
-                && let Some(efficiency) = saved.release_efficiency
-            {
-                release_controller.set_release_efficiency(&mount, efficiency);
-            }
-        }
-        for pool in inventory.iter().filter(|pool| !pool.skipped) {
-            let _ = release_controller.pool_history(
-                &pool.mount_point,
-                &pool.ballast_dir,
-                pool.files_available,
-            );
-        }
+        let release_controller =
+            restored_release_controller(config, &ballast_coordinator, &inventory, previous_pools);
         Ok(Self {
             prior_revision: None,
             special_locations,
@@ -254,6 +293,37 @@ impl DiscoverySnapshot {
             release_controller,
         })
     }
+}
+
+fn restored_release_controller(
+    config: &Config,
+    ballast_coordinator: &BallastPoolCoordinator,
+    inventory: &[PoolInventory],
+    previous_pools: Vec<BallastPoolState>,
+) -> BallastReleaseController {
+    let mut release_controller =
+        BallastReleaseController::new(config.ballast.replenish_cooldown_minutes);
+    for saved in previous_pools {
+        let mount = std::path::PathBuf::from(&saved.mount);
+        let Some(pool) = ballast_coordinator.pool_for_mount(&mount) else {
+            continue;
+        };
+        if !saved.skipped
+            && let Some(history) = saved.release_history
+            && release_controller.restore_pool_history(&mount, &pool.ballast_dir, history)
+            && let Some(efficiency) = saved.release_efficiency
+        {
+            release_controller.set_release_efficiency(&mount, efficiency);
+        }
+    }
+    for pool in inventory.iter().filter(|pool| !pool.skipped) {
+        let _ = release_controller.pool_history(
+            &pool.mount_point,
+            &pool.ballast_dir,
+            pool.files_available,
+        );
+    }
+    release_controller
 }
 
 #[cfg(test)]
@@ -267,6 +337,130 @@ mod tests {
             assert!(Instant::now() < deadline, "worker did not finish");
             std::thread::yield_now();
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn configured_bootstrap_restores_physical_history_without_reading_state_or_peer_paths() {
+        use crate::ballast::manager::BallastManager;
+        use crate::core::config::PathsConfig;
+        use crate::monitor::pid::{PressureLevel, PressureResponse};
+        use crate::platform::pal::{FsStats, MemoryInfo, MockPlatform, PlatformPaths};
+        use std::collections::HashMap;
+
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("ballast");
+        let unavailable = root.path().join("unavailable");
+        let mut config = Config::with_paths(PathsConfig {
+            config_file: unavailable.join("config.toml"),
+            ballast_dir: directory.clone(),
+            state_file: unavailable.join("state.json"),
+            sqlite_db: unavailable.join("activity.sqlite3"),
+            jsonl_log: unavailable.join("activity.jsonl"),
+        });
+        config.scanner.root_paths = vec![unavailable.clone()];
+        config.ballast.file_count = 3;
+        config.ballast.file_size_bytes = 8192;
+        let mut manager =
+            BallastManager::new_unfloored(directory.clone(), config.ballast.clone()).unwrap();
+        assert_eq!(manager.provision(None).unwrap().files_created, 3);
+        let mut previous_controller = BallastReleaseController::new(10);
+        previous_controller
+            .pool_history(root.path(), &directory, 3)
+            .unwrap();
+        assert_eq!(manager.release(1).unwrap().files_released, 1);
+        let history = previous_controller
+            .pool_history(root.path(), &directory, 2)
+            .unwrap();
+        let previous = vec![BallastPoolState {
+            mount: root.path().display().to_string(),
+            ballast_dir: directory.display().to_string(),
+            available: 2,
+            total: 3,
+            release_history: Some(history),
+            release_efficiency: Some(0.5),
+            ..BallastPoolState::default()
+        }];
+        let owner = MountPoint {
+            path: root.path().to_path_buf(),
+            device: "/dev/bootstrap".into(),
+            fs_type: "ext4".into(),
+            is_ram_backed: false,
+        };
+        let platform: Arc<dyn Platform> = Arc::new(MockPlatform::new(
+            vec![owner.clone()],
+            HashMap::from([(
+                owner.path.clone(),
+                FsStats {
+                    total_bytes: 100_000_000_000,
+                    free_bytes: 50_000_000_000,
+                    available_bytes: 50_000_000_000,
+                    fs_type: owner.fs_type.clone(),
+                    mount_point: owner.path.clone(),
+                    is_readonly: false,
+                },
+            )]),
+            MemoryInfo {
+                total_bytes: 16_000_000_000,
+                available_bytes: 8_000_000_000,
+                swap_total_bytes: 0,
+                swap_free_bytes: 0,
+            },
+            PlatformPaths::default(),
+        ));
+        let mut snapshot =
+            BootstrapDiscoverySnapshot::collect_with_history(&config, &platform, previous)
+                .unwrap()
+                .unwrap();
+        assert_eq!(snapshot.owner, owner);
+        assert!(snapshot.prior_revision.is_none());
+        assert_eq!(snapshot.ballast_coordinator.pool_count(), 1);
+        assert_eq!(snapshot.inventory.len(), 1);
+        assert_eq!(snapshot.inventory[0].files_available, 2);
+        assert_eq!(
+            snapshot.release_controller.cached_pool_history(root.path()),
+            Some(history)
+        );
+        assert_eq!(
+            snapshot.release_controller.release_efficiency(root.path()),
+            0.5
+        );
+        let response = PressureResponse {
+            level: PressureLevel::Orange,
+            urgency: 0.4,
+            scan_interval: Duration::from_secs(1),
+            release_ballast_files: 0,
+            max_delete_batch: 0,
+            fallback_active: false,
+            causing_mount: root.path().to_path_buf(),
+            free_pct: 10.0,
+            predicted_seconds: None,
+        };
+        assert_eq!(
+            snapshot
+                .release_controller
+                .files_to_release(root.path(), &response, 2, 3),
+            1,
+            "restored efficiency and depletion both govern the next release"
+        );
+        assert!(
+            !unavailable.exists(),
+            "bootstrap accessed unrelated configured state"
+        );
+    }
+
+    #[test]
+    fn configured_bootstrap_missing_pool_does_not_create_a_snapshot_or_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.paths.ballast_dir = root.path().join("missing").join("ballast");
+        let platform: Arc<dyn Platform> = Arc::new(crate::platform::pal::MockPlatform::healthy());
+        assert!(
+            BootstrapDiscoverySnapshot::collect_with_history(&config, &platform, Vec::new())
+                .unwrap()
+                .is_none()
+        );
+        assert!(!root.path().join("missing").exists());
     }
 
     #[test]

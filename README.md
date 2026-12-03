@@ -1199,7 +1199,19 @@ deadline, and only if no intervening release or refill changed the active pool
 inventory. An unavailable volume can keep the whole optional plan pending;
 it cannot stall monitoring of healthy roots. `state.json.discovery` reports
 pending discovery, reload progress and errors. Saved release history survives
-this pending window, but its old file and byte counts are reported as unknown.
+this pending window, but its old file and byte counts remain unknown until new
+inventory is verified.
+
+During startup, one additional retained worker can open an existing configured
+ballast directory independently of the complete layout plan. It checks the
+directory, native filesystem owner and current inventory, restores only matching
+physical release history, and makes that reserve available for pressure relief.
+It creates no directories or files and performs no legacy-reserve or orphan
+discovery. A fresh native observation can route a bind mount of the same block
+device to that reserve. The complete plan later preserves its release credit,
+cooldowns and effectiveness measurements; it cannot treat the released files as
+a new initial-provisioning allowance. Missing, disabled, RAM-backed, network or
+read-only configured pools do not gain this early release path.
 
 Configuration loading has its own retained worker, so a blocked discovery job
 cannot prevent a newer policy from being read and applied. While a new policy

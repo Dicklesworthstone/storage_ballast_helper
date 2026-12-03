@@ -51,7 +51,7 @@ use crate::daemon::control::{
 };
 use crate::daemon::coverage::{UncoveredMountTracker, UncoveredObservation};
 use crate::daemon::cpu_budget::{CpuBudget, MAX_TICK_YIELD, PassCpuGuard, paced_pct};
-use crate::daemon::discovery::{DiscoverySnapshot, RetainedDiscovery};
+use crate::daemon::discovery::{BootstrapDiscoverySnapshot, DiscoverySnapshot, RetainedDiscovery};
 use crate::daemon::filesystem_reclaim::FilesystemReclaimScope;
 use crate::daemon::inode_reclaim::InodeReclaimRequest;
 use crate::daemon::mount_controller::{
@@ -107,7 +107,7 @@ use crate::monitor::special_locations::{
 use crate::monitor::voi_scheduler::VoiScheduler;
 use crate::monitor::voi_scheduler::pressure_order::PressureOrder;
 use crate::platform::cleanup_catalog::{self, ExpandedCatalogRoot};
-use crate::platform::pal::{MemoryInfo, Platform, detect_platform};
+use crate::platform::pal::{MemoryInfo, MountPoint, Platform, detect_platform};
 use crate::platform::types::{
     FullDiskAccessState, FullDiskAccessStatus, MemoryPressure, MemoryPressureCallback,
     MemoryPressureLevel,
@@ -4440,6 +4440,11 @@ pub struct MonitoringDaemon {
     /// Whole-plan discovery and config loading have independent retained slots.
     /// An unavailable optional volume cannot block monitoring or a newer policy.
     discovery: Option<RetainedDiscovery<DiscoverySnapshot>>,
+    /// An existing configured reserve can serve pressure while complete layout
+    /// discovery waits elsewhere. This independent slot never allocates files.
+    bootstrap_discovery: Option<RetainedDiscovery<Option<BootstrapDiscoverySnapshot>>>,
+    bootstrap_generation: Option<u64>,
+    bootstrap_owner: Option<MountPoint>,
     /// A completed load may reject a config without leaving discovery pending.
     config_reload: Option<RetainedDiscovery<Result<Config>>>,
     initial_discovery: bool,
@@ -6807,6 +6812,9 @@ impl MonitoringDaemon {
             special_locations,
             ballast_coordinator,
             discovery: background.then(RetainedDiscovery::default),
+            bootstrap_discovery: background.then(RetainedDiscovery::default),
+            bootstrap_generation: None,
+            bootstrap_owner: None,
             config_reload: background.then(RetainedDiscovery::default),
             initial_discovery: background,
             startup_pool_history,
@@ -6954,7 +6962,78 @@ impl MonitoringDaemon {
                 .is_some_and(RetainedDiscovery::pending)
     }
 
+    fn poll_bootstrap_discovery(&mut self) {
+        let Some(discovery) = self
+            .discovery
+            .as_ref()
+            .filter(|discovery| discovery.pending())
+        else {
+            return;
+        };
+        if !self.initial_discovery || self.signal_handler.should_shutdown() {
+            return;
+        }
+        let generation = discovery.generation();
+        let bootstrap = self
+            .bootstrap_discovery
+            .get_or_insert_with(RetainedDiscovery::default);
+        if self.bootstrap_generation != Some(generation) {
+            // Supersede an old configuration or topology without replacing a
+            // blocked native operation. Its eventual result grants no authority.
+            bootstrap.request();
+            self.bootstrap_generation = Some(generation);
+        }
+        if self.ballast_coordinator.pool_count() != 0
+            || self.ballast_replenisher.busy()
+            || self.ballast_releaser.busy()
+            || self.ballast_control.busy()
+        {
+            return;
+        }
+        let config = self.config.clone();
+        let platform = Arc::clone(&self.platform);
+        let prior_revision = self.ballast_coordinator.discovery_revision();
+        let previous_pools = self.startup_pool_history.clone();
+        let completed = bootstrap.poll(Instant::now(), move || {
+            BootstrapDiscoverySnapshot::collect_with_history(&config, &platform, previous_pools)
+                .map(|snapshot| {
+                    snapshot.map(|mut snapshot| {
+                        snapshot.prior_revision = Some(prior_revision);
+                        snapshot
+                    })
+                })
+                .map_err(|error| error.to_string())
+        });
+        let Some(Some(snapshot)) = completed else {
+            return;
+        };
+        if snapshot.prior_revision.as_ref().is_some_and(|revision| {
+            !self
+                .ballast_coordinator
+                .matches_discovery_revision(revision)
+        }) {
+            bootstrap.request();
+            return;
+        }
+        self.release_controller
+            .adopt_discovery_history(snapshot.release_controller);
+        self.bootstrap_owner = Some(snapshot.owner);
+        self.ballast_coordinator = snapshot.ballast_coordinator;
+        self.ballast_reserve_monitor.invalidate_all();
+        self.prime_filesystem_observations();
+        // Keep initial discovery and its allocation hold active. A complete
+        // snapshot started before this adoption fails the revision check and
+        // must observe this reserve again before replacing it.
+        self.logger_handle.send(ActivityEvent::Info {
+            message: format!(
+                "existing configured ballast reserve available for release ({} files); complete filesystem discovery and new allocations remain pending",
+                snapshot.inventory.iter().map(|pool| pool.files_available).sum::<usize>(),
+            ),
+        });
+    }
+
     fn poll_discovery(&mut self) {
+        self.poll_bootstrap_discovery();
         let Some(discovery) = self.discovery.as_mut() else {
             return;
         };
@@ -7010,8 +7089,11 @@ impl MonitoringDaemon {
                             .iter()
                             .filter(|pool| !pool.skipped && pool.configured_bytes > 0)
                             .filter(|pool| {
-                                self.initial_discovery
-                                    || previous_initial.contains(&pool.mount_point)
+                                // The configured bootstrap pool may already
+                                // have released files. It must observe normal
+                                // refill cooldowns instead of gaining a new
+                                // initial-provision allowance at this handoff.
+                                previous_initial.contains(&pool.mount_point)
                                     || self
                                         .ballast_coordinator
                                         .pool_for_mount(&pool.mount_point)
@@ -7021,9 +7103,11 @@ impl MonitoringDaemon {
                     );
                 }
                 if self.initial_discovery {
-                    self.release_controller = snapshot.release_controller;
+                    self.release_controller
+                        .adopt_discovery_history(snapshot.release_controller);
                     self.initial_discovery = false;
                     self.startup_pool_history.clear();
+                    self.bootstrap_owner = None;
                 }
                 self.ballast_coordinator = snapshot.ballast_coordinator;
                 self.replace_special_locations(snapshot.special_locations);
@@ -9688,6 +9772,37 @@ impl MonitoringDaemon {
             std::mem::take(&mut self.pressure_observation_recovery.topology_changed);
         // Update monitors for each active mount.
         for (mount_path, sample) in stats_by_mount {
+            // A configured reserve may have been opened before global mount
+            // discovery finishes. Route a healthy bind alias using the native
+            // evidence already collected off-thread; never probe here or infer
+            // shared storage from pseudo-device labels such as "overlay".
+            if self.initial_discovery
+                && sample.mount_owner().path == mount_path
+                && now
+                    .checked_duration_since(sample.collected_at)
+                    .is_some_and(|age| age <= Self::filesystem_observation_max_age(&self.config))
+                && self.mount_monitors.get(&mount_path).is_none_or(|monitor| {
+                    monitor
+                        .last_observation
+                        .as_ref()
+                        .is_none_or(|last| sample.collected_at >= last.sample.collected_at)
+                })
+                && self
+                    .config
+                    .ballast
+                    .is_volume_enabled(&mount_path.to_string_lossy())
+                && let (Some(owner), Some(device_id)) =
+                    (self.bootstrap_owner.as_ref(), sample.mount_device_id())
+                && self.ballast_coordinator.register_discovered_alias(
+                    owner,
+                    &sample.mount_owner(),
+                    device_id,
+                )
+            {
+                // An in-flight complete plan may predate this fresh binding.
+                // Advance its generation before it can discard the new route.
+                mounts_changed = true;
+            }
             // A late-mounted configured root has no previous per-mount
             // monitor, so it cannot enter the binding-change branch below.
             // Refresh once when it first appears outside the current plan;
@@ -13569,6 +13684,7 @@ impl MonitoringDaemon {
                     self.ballast_releaser.cancel();
                     self.cancel_ballast_control("configuration changed during the command");
                     self.initial_provision.clear();
+                    self.bootstrap_owner = None;
                     if self.discovery.is_some() {
                         self.ballast_coordinator.retain_release_only(
                             &new_config.ballast,
@@ -20397,12 +20513,21 @@ mod tests {
     }
 
     #[cfg(unix)]
+    struct DiscoveryIdentityGate {
+        directory: PathBuf,
+        block: AtomicBool,
+        entered: Sender<()>,
+        release: Receiver<()>,
+    }
+
+    #[cfg(unix)]
     struct DiscoveryGatePlatform {
         inner: MockPlatform,
         control_thread: std::thread::ThreadId,
         block: AtomicBool,
         entered: Sender<()>,
         release: Receiver<()>,
+        configured_identity: Option<DiscoveryIdentityGate>,
     }
 
     #[cfg(unix)]
@@ -20412,8 +20537,21 @@ mod tests {
             self.inner.fs_stats(path)
         }
 
+        fn observe_fs_stats(&self, path: &Path) -> Result<crate::platform::pal::FsStats> {
+            assert_ne!(std::thread::current().id(), self.control_thread);
+            self.inner.fs_stats(path)
+        }
+
         fn mount_identity(&self, path: &Path) -> Result<crate::platform::pal::MountPoint> {
             assert_ne!(std::thread::current().id(), self.control_thread);
+            if let Some(gate) = &self.configured_identity
+                && std::thread::current().name() == Some("sbh-discovery")
+                && path == gate.directory
+                && gate.block.swap(false, Ordering::AcqRel)
+            {
+                gate.entered.send(()).unwrap();
+                gate.release.recv().unwrap();
+            }
             self.inner.mount_identity(path)
         }
 
@@ -20455,9 +20593,26 @@ mod tests {
     fn pending_discovery_fixture_with_history(
         prior_history: bool,
     ) -> (RegretDaemonFixture, Sender<()>) {
+        let (fixture, release, _) =
+            pending_discovery_fixture_with_gates(prior_history, None, false);
+        (fixture, release)
+    }
+
+    #[cfg(unix)]
+    fn pending_discovery_fixture_with_gates(
+        prior_history: bool,
+        reserve_files: Option<usize>,
+        block_bootstrap: bool,
+    ) -> (RegretDaemonFixture, Sender<()>, Option<Sender<()>>) {
         use crate::core::config::PathsConfig;
         let directory = tempfile::tempdir().unwrap();
-        let root = directory.path();
+        let root = if reserve_files.is_some() {
+            MockPlatform::healthy()
+                .mount_lookup_path(directory.path())
+                .unwrap()
+        } else {
+            directory.path().to_path_buf()
+        };
         let mut config = Config::with_paths(PathsConfig {
             config_file: root.join("config.toml"),
             ballast_dir: root.join("ballast"),
@@ -20465,12 +20620,12 @@ mod tests {
             sqlite_db: root.join("activity.sqlite3"),
             jsonl_log: root.join("activity.jsonl"),
         });
-        config.scanner.root_paths = vec![root.to_path_buf()];
-        config.ballast.file_count = 2;
+        config.scanner.root_paths = vec![root.clone()];
+        config.ballast.file_count = reserve_files.unwrap_or(2);
         config.ballast.file_size_bytes = 8192;
         config.ballast.auto_provision = true;
         if prior_history {
-            let platform: Arc<dyn Platform> = Arc::new(MockPlatform::healthy().with_home(root));
+            let platform: Arc<dyn Platform> = Arc::new(MockPlatform::healthy().with_home(&root));
             let mut snapshot = DiscoverySnapshot::collect(&config, &platform).unwrap();
             snapshot
                 .ballast_coordinator
@@ -20505,15 +20660,34 @@ mod tests {
                 serde_json::to_vec(&previous).unwrap(),
             )
             .unwrap();
+        } else if let Some(files) = reserve_files {
+            let mut manager = crate::ballast::manager::BallastManager::new_unfloored(
+                config.paths.ballast_dir.clone(),
+                config.ballast.clone(),
+            )
+            .unwrap();
+            assert_eq!(manager.provision(None).unwrap().files_created, files);
         }
         let (entered_tx, entered_rx) = bounded(1);
         let (release_tx, release_rx) = bounded(1);
+        let (pool_entered_tx, pool_entered_rx) = bounded(1);
+        let (pool_release_tx, pool_release_rx) = bounded(1);
         let platform = Arc::new(DiscoveryGatePlatform {
-            inner: MockPlatform::healthy().with_home(root),
+            inner: if reserve_files.is_some() {
+                ballast_release_platform(&root)
+            } else {
+                MockPlatform::healthy().with_home(&root)
+            },
             control_thread: std::thread::current().id(),
             block: AtomicBool::new(true),
             entered: entered_tx,
             release: release_rx,
+            configured_identity: block_bootstrap.then(|| DiscoveryIdentityGate {
+                directory: config.paths.ballast_dir.clone(),
+                block: AtomicBool::new(true),
+                entered: pool_entered_tx,
+                release: pool_release_rx,
+            }),
         });
         let daemon = MonitoringDaemon::init_with_platform_mode(
             config,
@@ -20523,7 +20697,16 @@ mod tests {
         )
         .unwrap();
         entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        (RegretDaemonFixture { daemon, directory }, release_tx)
+        if block_bootstrap {
+            pool_entered_rx
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+        }
+        (
+            RegretDaemonFixture { daemon, directory },
+            release_tx,
+            block_bootstrap.then_some(pool_release_tx),
+        )
     }
 
     #[cfg(unix)]
@@ -20540,7 +20723,8 @@ mod tests {
     #[test]
     fn pending_startup_preserves_restart_credit_without_claiming_old_reserve() {
         use crate::ballast::coordinator::BallastReserveState;
-        let (mut fixture, release) = pending_discovery_fixture_with_history(true);
+        let (mut fixture, release, bootstrap_release) =
+            pending_discovery_fixture_with_gates(true, None, true);
         let daemon = &mut fixture.daemon;
         let expected = daemon.startup_pool_history[0].release_history;
         let response = daemon.initial_pressure_check().unwrap();
@@ -20564,6 +20748,7 @@ mod tests {
         );
         assert!(!saved.reserve.as_ref().unwrap().inventory_authoritative);
 
+        bootstrap_release.unwrap().send(()).unwrap();
         release.send(()).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         while daemon.discovery_pending() {
@@ -20641,6 +20826,196 @@ mod tests {
             "initial growth binds its newly created directory"
         );
         assert_eq!(history["release_credit"], 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn configured_bootstrap_releases_while_full_discovery_waits_and_preserves_live_budget() {
+        use crate::ballast::manager::BallastAvailability;
+
+        let (mut fixture, release, _) = pending_discovery_fixture_with_gates(false, Some(3), false);
+        let daemon = &mut fixture.daemon;
+        let mount = daemon.config.scanner.root_paths[0].clone();
+        let directory = daemon.config.paths.ballast_dir.clone();
+        daemon.initial_pressure_check().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while daemon.ballast_coordinator.pool_count() == 0 {
+            daemon.poll_discovery();
+            assert!(
+                Instant::now() < deadline,
+                "configured reserve waited for global discovery"
+            );
+            thread::yield_now();
+        }
+        assert!(daemon.discovery_pending());
+        assert!(daemon.initial_discovery);
+        assert_eq!(daemon.bootstrap_owner.as_ref().unwrap().path, mount);
+        assert_eq!(
+            daemon
+                .ballast_coordinator
+                .pool_for_mount(&mount)
+                .unwrap()
+                .available_count(),
+            3
+        );
+        assert!(daemon.initial_provision.is_empty());
+        wait_for_ballast_release_evidence(daemon, &mount);
+        let mut response = quarantine_tick(PressureLevel::Orange, &mount).response;
+        response.urgency = 0.4;
+        assert!(
+            daemon
+                .request_ballast_release(&mount, &response, false, None)
+                .unwrap()
+        );
+        assert_eq!(finish_ballast_releases(daemon), 1);
+        assert_eq!(
+            BallastAvailability::observe(&directory, &daemon.config.ballast).available_count,
+            2,
+            "the independent pool actually released native reserve"
+        );
+        let history = daemon
+            .release_controller
+            .cached_pool_history(&mount)
+            .unwrap();
+        let ledger = serde_json::to_value(history).unwrap();
+        assert_eq!(ledger["available"], 2);
+        assert_eq!(ledger["release_credit"], 1);
+        daemon
+            .release_controller
+            .set_release_efficiency(&mount, 0.5);
+        assert!(!daemon.maybe_replenish_pool(&mount, PressureLevel::Green, Instant::now()));
+        assert!(
+            daemon
+                .execute_ballast_action(&ControlBallastAction::Replenish {
+                    mount: Some(mount.clone()),
+                })
+                .unwrap_err()
+                .contains("discovery is pending")
+        );
+        assert!(!daemon.ballast_replenisher.busy());
+        assert_eq!(
+            BallastAvailability::observe(&directory, &daemon.config.ballast).available_count,
+            2,
+            "pending layout must not refill the reserve it just released"
+        );
+
+        release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while daemon.discovery_pending() {
+            daemon.poll_discovery();
+            assert!(
+                Instant::now() < deadline,
+                "complete discovery was not adopted"
+            );
+            thread::yield_now();
+        }
+        assert!(!daemon.initial_discovery);
+        assert!(daemon.bootstrap_owner.is_none());
+        assert_eq!(
+            daemon
+                .ballast_coordinator
+                .pool_for_mount(&mount)
+                .unwrap()
+                .available_count(),
+            2
+        );
+        assert_eq!(
+            daemon.release_controller.cached_pool_history(&mount),
+            Some(history)
+        );
+        assert_eq!(daemon.release_controller.release_efficiency(&mount), 0.5);
+        assert_eq!(
+            daemon
+                .release_controller
+                .files_to_release(&mount, &response, 2, 3),
+            1
+        );
+        assert!(
+            !daemon.initial_provision.contains(&mount),
+            "full discovery must not turn an already released pool into a new initial fill"
+        );
+        assert!(
+            !daemon.maybe_replenish_pool(&mount, PressureLevel::Green, Instant::now()),
+            "the live release cooldown survives the complete-plan handoff"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn redirected_bootstrap_rejects_the_old_worker_and_adopts_only_the_new_pool() {
+        use crate::ballast::manager::{BallastAvailability, BallastManager};
+
+        let (mut fixture, release, bootstrap_release) =
+            pending_discovery_fixture_with_gates(false, Some(3), true);
+        let daemon = &mut fixture.daemon;
+        let mount = daemon.config.scanner.root_paths[0].clone();
+        let original = daemon.config.paths.ballast_dir.clone();
+        let replacement = mount.join("replacement-ballast");
+        let original_config = daemon.config.ballast.clone();
+        let mut requested = daemon.config.clone();
+        requested.paths.ballast_dir = replacement.clone();
+        requested.ballast.file_count = 1;
+        let mut manager =
+            BallastManager::new_unfloored(replacement.clone(), requested.ballast.clone()).unwrap();
+        assert_eq!(manager.provision(None).unwrap().files_created, 1);
+        let original_generation = daemon.discovery.as_ref().unwrap().generation();
+        assert!(daemon.bootstrap_discovery.as_ref().unwrap().occupied());
+        assert_eq!(daemon.ballast_coordinator.pool_count(), 0);
+        daemon.apply_config_reload(Ok(requested));
+        assert_eq!(daemon.config.paths.ballast_dir, replacement);
+        assert!(daemon.discovery.as_ref().unwrap().generation() > original_generation);
+        for _ in 0..16 {
+            daemon.poll_discovery();
+            assert!(daemon.bootstrap_discovery.as_ref().unwrap().occupied());
+            assert_eq!(daemon.ballast_coordinator.pool_count(), 0);
+            assert!(daemon.bootstrap_owner.is_none());
+        }
+        assert_eq!(
+            daemon.bootstrap_generation,
+            Some(daemon.discovery.as_ref().unwrap().generation())
+        );
+        bootstrap_release.unwrap().send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while daemon.ballast_coordinator.pool_count() == 0 {
+            daemon.poll_discovery();
+            if let Some(pool) = daemon.ballast_coordinator.pool_for_mount(&mount) {
+                assert_eq!(
+                    pool.ballast_dir, replacement,
+                    "superseded reserve was published"
+                );
+            }
+            assert!(
+                Instant::now() < deadline,
+                "replacement bootstrap did not finish"
+            );
+            thread::yield_now();
+        }
+        assert!(daemon.discovery_pending());
+        let pool = daemon.ballast_coordinator.pool_for_mount(&mount).unwrap();
+        assert_eq!(pool.ballast_dir, replacement);
+        assert_eq!(pool.available_count(), 1);
+        assert_eq!(
+            BallastAvailability::observe(&original, &original_config).available_count,
+            3,
+            "redirecting bootstrap never removes the old reserve"
+        );
+        release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while daemon.discovery_pending() {
+            daemon.poll_discovery();
+            assert!(
+                Instant::now() < deadline,
+                "replacement complete plan did not finish"
+            );
+            thread::yield_now();
+        }
+        let pool = daemon.ballast_coordinator.pool_for_mount(&mount).unwrap();
+        assert_eq!(pool.ballast_dir, replacement);
+        assert_eq!(pool.available_count(), 1);
+        assert_eq!(
+            BallastAvailability::observe(&original, &original_config).available_count,
+            3
+        );
     }
 
     #[cfg(unix)]
