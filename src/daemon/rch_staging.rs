@@ -28,10 +28,10 @@
 //!    (`--project=<name> --execute`).
 //!
 //! The pass runs only in Enforce mode and never under `scanner.dry_run`. A
-//! configuration change or pressure recovery revokes an in-flight pass;
-//! cancellation is checked again before any rch command starts. The `rch` it
-//! runs must be owned, together with every directory above it, by root or the
-//! daemon's user and be writable by no one else.
+//! policy transition, configuration change or pressure recovery revokes an
+//! in-flight pass; cancellation is checked again before any rch command starts.
+//! The `rch` it runs must be owned, together with every directory above it, by
+//! root or the daemon's user and be writable by no one else.
 
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::{OsStr, OsString};
@@ -48,7 +48,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
 use crate::core::config::{Config, PressureConfig, ScannerConfig};
-use crate::daemon::policy::{ActiveMode, BehaviorConfig, PolicyConfig};
+use crate::daemon::policy::{ActiveMode, BehaviorConfig, PolicyConfig, PolicyEngine};
 use crate::logger::dual::{ActivityEvent, ActivityLoggerHandle};
 use crate::monitor::pid::PressureLevel;
 use crate::platform::pal::Platform;
@@ -728,8 +728,8 @@ pub struct RchStagingTier {
     forecast_intervention_started: bool,
     /// Cover a native sample collected just before the worker finishes.
     forecast_intervention_was_running: bool,
-    /// Set when the tier may no longer run; the pass in flight stops before
-    /// its next project.
+    /// Stable policy cancellation boundary for the retained probe or pass.
+    /// Reset only after the previous worker exits, under the policy lock.
     stop: Arc<AtomicBool>,
     last_run: HashMap<PathBuf, Instant>,
     last_probe: Option<Instant>,
@@ -798,10 +798,30 @@ impl RchStagingTier {
         current.then_some(admission).flatten()
     }
 
+    /// Bind live policy revocation and schedule in the same policy lock. No
+    /// filesystem or executable checks run here, so a blocked worker cannot
+    /// prevent demotion from revoking its next destructive command.
+    pub(super) fn tick_with_policy(
+        &mut self,
+        now: Instant,
+        config: &Config,
+        platform: &Arc<dyn Platform>,
+        mounts: &HashMap<PathBuf, (PressureLevel, f64)>,
+        logger: &ActivityLoggerHandle,
+        policy: &parking_lot::Mutex<PolicyEngine>,
+    ) {
+        let mut policy = policy.lock();
+        if !policy.register_rch_staging_stop(&self.stop) {
+            self.stop_running_pass();
+            return;
+        }
+        self.tick(now, config, platform, mounts, policy.mode(), logger);
+    }
+
     /// Start a read-only probe or admit its result using this tick's pressure.
-    /// Filesystem and executable checks never run on the monitor thread.
+    /// Production callers retain the policy lock through either stop reset.
     /// `mounts` maps each monitored mount to its pressure level and urgency.
-    pub fn tick(
+    fn tick(
         &mut self,
         now: Instant,
         config: &Config,
@@ -874,7 +894,9 @@ impl RchStagingTier {
         bases: Vec<PathBuf>,
     ) {
         self.last_probe = Some(now);
-        self.stop = Arc::new(AtomicBool::new(false));
+        // No previous probe or pass remains. Keep the policy's registered
+        // token when starting fresh work instead of replacing its boundary.
+        self.stop.store(false, Ordering::Release);
         let stop = Arc::clone(&self.stop);
         let worker_stop = Arc::clone(&stop);
         let config = config.clone();
@@ -964,7 +986,9 @@ impl RchStagingTier {
         for entry in &due {
             self.last_run.insert(entry.base.clone(), now);
         }
-        self.stop = Arc::new(AtomicBool::new(false));
+        // The admission probe has been joined and no pass is running. The
+        // caller still holds the policy lock protecting this reset.
+        self.stop.store(false, Ordering::Release);
         self.forecast_intervention_started = true;
         self.running.store(true, Ordering::Release);
         let guard = RunningGuard(Arc::clone(&self.running));
@@ -1693,8 +1717,11 @@ pub(super) mod tests {
             probe.started + Duration::from_secs(4),
             &mount_at(PressureLevel::Red),
         );
-        assert!(!Arc::ptr_eq(&stop, &probe.tier.stop));
-        assert!(stop.load(Ordering::Acquire));
+        assert!(Arc::ptr_eq(&stop, &probe.tier.stop));
+        assert!(
+            !stop.load(Ordering::Acquire),
+            "only a fresh probe after its predecessor exits can reset the policy token"
+        );
         probe.finish_probe();
         let admitted_at = probe.started + Duration::from_secs(5);
         probe.tick(admitted_at, &mount_at(PressureLevel::Red));
@@ -1778,6 +1805,165 @@ pub(super) mod tests {
         assert_eq!(hours(PressureLevel::Orange), Some(72));
         assert_eq!(hours(PressureLevel::Red), Some(48));
         assert_eq!(hours(PressureLevel::Critical), Some(24));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn policy_changes_revoke_a_paused_real_pass_without_another_monitor_tick() {
+        use crate::daemon::policy::FallbackReason;
+
+        for change in [
+            "demote_canary",
+            "demote_observe",
+            "fallback",
+            "kill_switch",
+            "unrelated_config",
+        ] {
+            let cancelled = change != "unrelated_config";
+            let mut pass = PausedPass::new(PressureLevel::Red);
+            let policy = parking_lot::Mutex::new(PolicyEngine::new(PolicyConfig {
+                initial_mode: ActiveMode::Enforce,
+                ..pass.config.policy.clone()
+            }));
+            let platform: Arc<dyn Platform> = pass.platform.clone();
+            let now = pass.started + BASE_INTERVAL + PROBE_INTERVAL;
+            // The real worker is paused after both dry runs. Register its
+            // retained slot through the same entry point the monitor uses.
+            pass.tier.tick_with_policy(
+                now,
+                &pass.config,
+                &platform,
+                &mount_at(PressureLevel::Red),
+                &pass.logger.handle,
+                &policy,
+            );
+            let stop = Arc::clone(&pass.tier.stop);
+            assert!(!stop.load(Ordering::Acquire));
+
+            {
+                let mut engine = policy.lock();
+                match change {
+                    "demote_canary" => assert!(engine.demote()),
+                    "demote_observe" => {
+                        assert!(engine.demote());
+                        assert!(engine.demote());
+                    }
+                    "fallback" => engine.enter_fallback(FallbackReason::GuardrailDrift),
+                    "kill_switch" => {
+                        let mut updated = engine.config().clone();
+                        updated.kill_switch = true;
+                        engine.update_config(updated.clone());
+                        assert!(stop.load(Ordering::Acquire));
+                        updated.kill_switch = false;
+                        engine.update_config(updated);
+                    }
+                    "unrelated_config" => {
+                        let mut updated = engine.config().clone();
+                        updated.observe_min_interval_secs += 1;
+                        engine.update_config(updated);
+                    }
+                    _ => unreachable!(),
+                }
+                assert_eq!(stop.load(Ordering::Acquire), cancelled, "{change}");
+                // Restore Enforce before any monitor call can observe the
+                // revoked mode. Snapshot polling alone misses this interval.
+                while engine.mode() != ActiveMode::Enforce {
+                    assert!(engine.promote(), "{change}");
+                }
+            }
+            assert_eq!(stop.load(Ordering::Acquire), cancelled, "{change}");
+            pass.tier.tick_with_policy(
+                now + Duration::from_secs(1),
+                &pass.config,
+                &platform,
+                &mount_at(PressureLevel::Red),
+                &pass.logger.handle,
+                &policy,
+            );
+            assert!(Arc::ptr_eq(&stop, &pass.tier.stop));
+            assert_eq!(stop.load(Ordering::Acquire), cancelled, "{change}");
+            assert!(pass.tier.running.load(Ordering::Acquire));
+            assert_eq!(
+                calls(&pass.root).len(),
+                2,
+                "{change}: blocked slot retained"
+            );
+            assert_eq!(
+                pass.platform.fs_probes.load(Ordering::Relaxed),
+                0,
+                "policy changes must not perform filesystem admission on the monitor",
+            );
+            let calls = pass.finish();
+            assert_eq!(
+                calls.len(),
+                if cancelled { 2 } else { 3 },
+                "{change}: {calls:?}"
+            );
+            assert_eq!(
+                calls.iter().any(|call| call.contains("--execute")),
+                !cancelled,
+                "{change}: {calls:?}",
+            );
+        }
+    }
+
+    #[test]
+    fn policy_binding_survives_cancelled_probe_and_fresh_pass_admission() {
+        let mut probe = BlockedAdmission::new();
+        let policy = parking_lot::Mutex::new(PolicyEngine::new(PolicyConfig {
+            initial_mode: ActiveMode::Enforce,
+            ..probe.config.policy.clone()
+        }));
+        let tick = |probe: &mut BlockedAdmission, now| {
+            let platform: Arc<dyn Platform> = probe.platform.clone();
+            probe.tier.tick_with_policy(
+                now,
+                &probe.config,
+                &platform,
+                &mount_at(PressureLevel::Red),
+                &probe.logger.handle,
+                &policy,
+            );
+        };
+        let started = probe.started;
+        tick(&mut probe, started + Duration::from_millis(500));
+        let stop = Arc::clone(&probe.tier.stop);
+        let worker = probe.tier.probe.as_ref().unwrap().worker.thread().id();
+        {
+            let mut engine = policy.lock();
+            assert!(engine.demote());
+            assert!(stop.load(Ordering::Acquire));
+            assert!(engine.promote());
+        }
+        tick(&mut probe, started + Duration::from_secs(1));
+        assert!(stop.load(Ordering::Acquire));
+        assert_eq!(
+            probe.tier.probe.as_ref().unwrap().worker.thread().id(),
+            worker
+        );
+        probe.finish_probe();
+        tick(&mut probe, started + Duration::from_secs(2));
+        assert!(probe.tier.probe.is_none());
+        assert!(
+            probe.tier.last_run.is_empty(),
+            "revoked evidence was discarded"
+        );
+        assert!(stop.load(Ordering::Acquire));
+
+        let retry = started + PROBE_INTERVAL + Duration::from_secs(3);
+        tick(&mut probe, retry);
+        assert!(Arc::ptr_eq(&stop, &probe.tier.stop));
+        assert!(!stop.load(Ordering::Acquire));
+        probe.finish_probe();
+        tick(&mut probe, retry + Duration::from_secs(1));
+        assert!(probe.tier.started_since(&probe.base, retry));
+        assert!(Arc::ptr_eq(&stop, &probe.tier.stop));
+        assert_eq!(probe.platform.fs_probes.load(Ordering::Relaxed), 2);
+        assert!(policy.lock().demote());
+        assert!(
+            stop.load(Ordering::Acquire),
+            "fresh probe and pass resets must keep the live policy binding",
+        );
     }
 
     #[test]

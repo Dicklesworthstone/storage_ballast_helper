@@ -1102,6 +1102,8 @@ pub struct PolicyEngine {
     /// One retained compression pass shares its cancellation boundary with
     /// policy transitions. A weak slot cannot keep a finished worker alive.
     compression_stop: Weak<AtomicBool>,
+    /// The independently retained rch staging worker requires Enforce mode.
+    rch_staging_stop: Weak<AtomicBool>,
     pre_fallback_mode: ActiveMode,
     fallback_reason: Option<FallbackReason>,
     /// When fallback_safe mode was entered (for emergency escalation timer).
@@ -1185,6 +1187,7 @@ impl PolicyEngine {
             config,
             mode: intended,
             compression_stop: Weak::new(),
+            rch_staging_stop: Weak::new(),
             pre_fallback_mode: intended,
             fallback_reason: None,
             fallback_entered_at: None,
@@ -1265,6 +1268,24 @@ impl PolicyEngine {
             return false;
         }
         self.compression_stop = Arc::downgrade(stop);
+        true
+    }
+
+    /// Bind the rch staging tier to live Enforce authority. The caller holds
+    /// this engine through scheduling and retains the same token until its
+    /// worker exits, including after cancellation and a later promotion.
+    #[cfg(any(feature = "daemon", test))]
+    pub(super) fn register_rch_staging_stop(&mut self, stop: &Arc<AtomicBool>) -> bool {
+        if self.mode != ActiveMode::Enforce
+            || self
+                .rch_staging_stop
+                .upgrade()
+                .is_some_and(|active| !Arc::ptr_eq(&active, stop))
+        {
+            stop.store(true, Ordering::Release);
+            return false;
+        }
+        self.rch_staging_stop = Arc::downgrade(stop);
         true
     }
 
@@ -2035,12 +2056,14 @@ impl PolicyEngine {
     ) {
         // A later promotion cannot revive work admitted before a demotion or
         // fallback, even if both transitions happen between monitor ticks.
-        // The worker retains its slot and exits at its existing checked file
-        // or raw-range boundary; policy changes never wait for native I/O.
-        if from != to
-            && let Some(stop) = self.compression_stop.upgrade()
-        {
-            stop.store(true, Ordering::Release);
+        // Each worker retains its slot and exits at its existing checked
+        // mutation boundary; policy changes never wait for native I/O.
+        if from != to {
+            for slot in [&self.compression_stop, &self.rch_staging_stop] {
+                if let Some(stop) = slot.upgrade() {
+                    stop.store(true, Ordering::Release);
+                }
+            }
         }
         if self.transition_log.len() >= 1000 {
             self.transition_log.drain(..500);
@@ -3547,6 +3570,44 @@ mod tests {
         let fresh = Arc::new(AtomicBool::new(false));
         assert!(engine.register_compression_stop(&fresh));
         assert!(!fresh.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn rch_registration_requires_enforce_and_keeps_compression_independent() {
+        let mut engine = PolicyEngine::new(default_config());
+        let denied = Arc::new(AtomicBool::new(false));
+        assert!(!engine.register_rch_staging_stop(&denied));
+        assert!(denied.load(Ordering::Acquire));
+
+        assert!(engine.promote());
+        let canary = Arc::new(AtomicBool::new(false));
+        assert!(!engine.register_rch_staging_stop(&canary));
+        assert!(canary.load(Ordering::Acquire));
+
+        assert!(engine.promote());
+        let compression = Arc::new(AtomicBool::new(false));
+        let staging = Arc::new(AtomicBool::new(false));
+        assert!(engine.register_compression_stop(&compression));
+        assert!(engine.register_rch_staging_stop(&staging));
+        let replacement = Arc::new(AtomicBool::new(false));
+        assert!(!engine.register_rch_staging_stop(&replacement));
+        assert!(replacement.load(Ordering::Acquire));
+        assert!(!compression.load(Ordering::Acquire));
+        assert!(!staging.load(Ordering::Acquire));
+
+        assert!(engine.demote());
+        assert!(compression.load(Ordering::Acquire));
+        assert!(staging.load(Ordering::Acquire));
+        assert!(!engine.register_rch_staging_stop(&staging));
+        assert!(engine.promote());
+        assert!(engine.register_rch_staging_stop(&staging));
+        assert!(staging.load(Ordering::Acquire));
+
+        drop(staging);
+        let fresh = Arc::new(AtomicBool::new(false));
+        assert!(engine.register_rch_staging_stop(&fresh));
+        assert!(!fresh.load(Ordering::Acquire));
+        assert!(compression.load(Ordering::Acquire));
     }
 
     #[test]

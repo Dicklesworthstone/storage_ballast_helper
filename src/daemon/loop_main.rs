@@ -11337,14 +11337,13 @@ impl MonitoringDaemon {
                 &self.logger_handle,
             );
         }
-        let mode = self.policy_engine.lock().mode();
-        self.rch_staging.tick(
+        self.rch_staging.tick_with_policy(
             now,
             &self.config,
             &self.platform,
             &mounts,
-            mode,
             &self.logger_handle,
+            &self.policy_engine,
         );
 
         self.report_ballast_reserves(Instant::now());
