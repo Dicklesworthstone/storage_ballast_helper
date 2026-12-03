@@ -14,7 +14,11 @@ use crate::platform::quota::{
     TMPFS_QUOTA_FRESHNESS_SECS, TmpfsQuotaReport, TmpfsQuotaState, TmpfsQuotaStatus,
 };
 
-const PROBE_INTERVAL: Duration = Duration::from_secs(TMPFS_QUOTA_FRESHNESS_SECS);
+const MAX_OBSERVATION_AGE: Duration = Duration::from_secs(TMPFS_QUOTA_FRESHNESS_SECS);
+// Reserve half the evidence lifetime for collection and monitor polling. A
+// completed report otherwise expires before a completion-based refresh can
+// even start, interrupting every sustained quota alarm in state and metrics.
+const REFRESH_INTERVAL: Duration = Duration::from_secs(TMPFS_QUOTA_FRESHNESS_SECS / 2);
 const STALE_QUOTA: &str = "quota observation exceeded its 30-second freshness window";
 type QuotaResult = Result<TmpfsQuotaReport, String>;
 
@@ -27,6 +31,7 @@ pub(super) struct QuotaNotifications {
     )>,
     reported_stall: bool,
     next_probe: Option<Instant>,
+    completed_sample: Option<(Instant, chrono::DateTime<chrono::Utc>)>,
     pressure: PressureNotifications,
     last_issue: Option<String>,
 }
@@ -52,7 +57,8 @@ impl QuotaNotifications {
         if let Some((started_at, sampled_at, worker)) = &self.worker
             && !worker.is_finished()
         {
-            if now.saturating_duration_since(*started_at) >= PROBE_INTERVAL && !self.reported_stall
+            if now.saturating_duration_since(*started_at) >= MAX_OBSERVATION_AGE
+                && !self.reported_stall
             {
                 let sampled_at = *sampled_at;
                 self.reported_stall = true;
@@ -63,6 +69,11 @@ impl QuotaNotifications {
                     &mut log,
                 ));
             }
+            if self.completed_sample.is_some() && !self.completed_report_is_fresh(now, wall_now) {
+                let sampled_at = *sampled_at;
+                self.completed_sample = None;
+                return Some(Self::pending_state(sampled_at));
+            }
             return None;
         }
         if let Some((started_at, sampled_at, worker)) = self.worker.take() {
@@ -70,10 +81,15 @@ impl QuotaNotifications {
             // Quota enumeration samples different users at different times.
             // Joining a slow read cannot renew its earliest counters.
             let observed_now = Instant::now().max(now);
-            self.next_probe = Some(observed_now + PROBE_INTERVAL);
+            // Start-to-start pacing leaves time to refresh a still-current
+            // report. A slow result does not add another full interval of
+            // blindness; the next poll may retry, with only one reader live.
+            self.next_probe = Some((started_at + REFRESH_INTERVAL).max(observed_now));
+            self.completed_sample = None;
             return Some(match result {
                 Ok(Ok(report))
-                    if observed_now.saturating_duration_since(started_at) >= PROBE_INTERVAL =>
+                    if observed_now.saturating_duration_since(started_at)
+                        >= MAX_OBSERVATION_AGE =>
                 {
                     self.record_issue(Some(STALE_QUOTA.to_owned()), &mut log);
                     TmpfsQuotaState {
@@ -106,6 +122,16 @@ impl QuotaNotifications {
         if self.next_probe.is_some_and(|next| now < next) {
             return None;
         }
+        self.start_probe(now, wall_now, read, &mut log)
+    }
+
+    fn start_probe(
+        &mut self,
+        now: Instant,
+        wall_now: chrono::DateTime<chrono::Utc>,
+        read: impl FnOnce() -> Result<TmpfsQuotaReport, String> + Send + 'static,
+        log: &mut impl FnMut(ActivityEvent),
+    ) -> Option<TmpfsQuotaState> {
         match thread::Builder::new()
             .name("sbh-quota-report".to_owned())
             .spawn(read)
@@ -113,21 +139,49 @@ impl QuotaNotifications {
             Ok(worker) => {
                 self.worker = Some((now, wall_now, worker));
                 self.reported_stall = false;
-                Some(TmpfsQuotaState {
-                    status: TmpfsQuotaStatus::Pending,
-                    sampled_at: Some(wall_now),
-                    ..TmpfsQuotaState::default()
-                })
+                // Leave the existing state document intact during a refresh.
+                // Its original timestamp continues to bound its authority;
+                // polling publishes Pending if it expires before completion.
+                if self.completed_report_is_fresh(now, wall_now) {
+                    None
+                } else {
+                    self.completed_sample = None;
+                    Some(Self::pending_state(wall_now))
+                }
             }
             Err(error) => {
-                self.next_probe = Some(now + PROBE_INTERVAL);
+                self.next_probe = Some(now + REFRESH_INTERVAL);
                 Some(self.failed_state(
                     TmpfsQuotaStatus::Unavailable,
                     wall_now,
                     format!("could not start quota observation worker: {error}"),
-                    &mut log,
+                    log,
                 ))
             }
+        }
+    }
+
+    fn completed_report_is_fresh(
+        &self,
+        now: Instant,
+        wall_now: chrono::DateTime<chrono::Utc>,
+    ) -> bool {
+        self.completed_sample
+            .is_some_and(|(started_at, sampled_at)| {
+                now.checked_duration_since(started_at)
+                    .is_some_and(|age| age < MAX_OBSERVATION_AGE)
+                    && wall_now
+                        .signed_duration_since(sampled_at)
+                        .to_std()
+                        .is_ok_and(|age| age < MAX_OBSERVATION_AGE)
+            })
+    }
+
+    fn pending_state(sampled_at: chrono::DateTime<chrono::Utc>) -> TmpfsQuotaState {
+        TmpfsQuotaState {
+            status: TmpfsQuotaStatus::Pending,
+            sampled_at: Some(sampled_at),
+            ..TmpfsQuotaState::default()
         }
     }
 
@@ -178,6 +232,7 @@ impl QuotaNotifications {
         self.record_issue((!issues.is_empty()).then(|| issues.join("; ")), log);
         self.pressure
             .observe(&observations, observed_now, log, notify);
+        self.completed_sample = Some((started_at, sampled_at));
         TmpfsQuotaState {
             status,
             sampled_at: Some(sampled_at),
@@ -193,6 +248,7 @@ impl QuotaNotifications {
         issue: String,
         log: &mut impl FnMut(ActivityEvent),
     ) -> TmpfsQuotaState {
+        self.completed_sample = None;
         self.record_issue(Some(issue.clone()), log);
         TmpfsQuotaState {
             status,
@@ -254,16 +310,27 @@ mod tests {
         log: &mut Vec<ActivityEvent>,
         notices: &mut Vec<(NotificationEvent, Option<u64>)>,
     ) {
-        let _ = quota.poll(
+        let _ = poll_snapshot(quota, now, chrono::Utc::now(), read, log, notices);
+    }
+
+    fn poll_snapshot(
+        quota: &mut QuotaNotifications,
+        now: Instant,
+        wall_now: chrono::DateTime<chrono::Utc>,
+        read: impl FnOnce() -> Result<TmpfsQuotaReport, String> + Send + 'static,
+        log: &mut Vec<ActivityEvent>,
+        notices: &mut Vec<(NotificationEvent, Option<u64>)>,
+    ) -> Option<TmpfsQuotaState> {
+        quota.poll(
             now,
-            chrono::Utc::now(),
+            wall_now,
             read,
             |event| log.push(event),
             |event, device| {
                 notices.push((event.clone(), device));
                 NotificationDispatchOutcome::Accepted
             },
-        );
+        )
     }
 
     fn finish(
@@ -301,6 +368,292 @@ mod tests {
             "completion must wait for the next probe interval"
         );
         state
+    }
+
+    fn synthetic_clock() -> (Instant, chrono::DateTime<chrono::Utc>) {
+        // poll also reads the real monotonic clock after joining. Keep that
+        // clock behind the simulated timeline so scheduler delays cannot move
+        // the exact refresh boundary asserted by these lifecycle regressions.
+        (Instant::now() + Duration::from_mins(1), chrono::Utc::now())
+    }
+
+    #[test]
+    fn completed_quota_report_stays_visible_while_next_probe_refreshes() {
+        let (now, sampled) = synthetic_clock();
+        let mut quota = QuotaNotifications::default();
+        let mut log = Vec::new();
+        let mut notices = Vec::new();
+        let initial = poll_snapshot(
+            &mut quota,
+            now,
+            sampled,
+            || Ok(report(970)),
+            &mut log,
+            &mut notices,
+        )
+        .unwrap();
+        assert_eq!(initial.status, TmpfsQuotaStatus::Pending);
+        let mut published = finish(
+            &mut quota,
+            now + Duration::from_secs(1),
+            &mut log,
+            &mut notices,
+        );
+
+        for cycle in 1..=4 {
+            let offset = REFRESH_INTERVAL * cycle;
+            let refresh_at = now + offset;
+            let refresh_wall = sampled + chrono::Duration::from_std(offset).unwrap();
+            assert_eq!(quota.next_probe, Some(refresh_at));
+            assert!(
+                poll_snapshot(
+                    &mut quota,
+                    refresh_at - Duration::from_nanos(1),
+                    refresh_wall - chrono::Duration::nanoseconds(1),
+                    || panic!("refreshes must respect start-to-start pacing"),
+                    &mut log,
+                    &mut notices,
+                )
+                .is_none()
+            );
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            let previous_timestamp = published.sampled_at;
+            assert!(
+                poll_snapshot(
+                    &mut quota,
+                    refresh_at,
+                    refresh_wall,
+                    move || {
+                        entered_tx.send(()).unwrap();
+                        release_rx.recv().unwrap();
+                        Ok(report(980))
+                    },
+                    &mut log,
+                    &mut notices,
+                )
+                .is_none(),
+                "starting a refresh must not replace a fresh alarm with empty Pending state"
+            );
+            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(
+                poll_snapshot(
+                    &mut quota,
+                    refresh_at + Duration::from_millis(500),
+                    refresh_wall + chrono::Duration::milliseconds(500),
+                    || panic!("the refresh reader already owns its slot"),
+                    &mut log,
+                    &mut notices,
+                )
+                .is_none()
+            );
+            assert!(
+                published
+                    .fresh_report_at(refresh_wall + chrono::Duration::milliseconds(500))
+                    .unwrap()
+                    .mounts[0]
+                    .pressured()
+            );
+            assert_eq!(published.sampled_at, previous_timestamp);
+            release_tx.send(()).unwrap();
+            published = finish(
+                &mut quota,
+                refresh_at + Duration::from_secs(1),
+                &mut log,
+                &mut notices,
+            );
+            assert_eq!(published.status, TmpfsQuotaStatus::Known);
+            assert_eq!(published.sampled_at, Some(refresh_wall));
+            assert_eq!(published.report.mounts[0].users[0].used_bytes, 980);
+        }
+        assert_eq!(
+            notices.len(),
+            1,
+            "refreshes must not replay a sustained alarm"
+        );
+        assert_eq!(log.len(), 1, "refreshes are not pressure transitions");
+    }
+
+    #[test]
+    fn quota_refresh_expiry_withholds_counters_and_retains_one_blocked_reader() {
+        let (now, sampled) = synthetic_clock();
+        let mut quota = QuotaNotifications::default();
+        let mut log = Vec::new();
+        let mut notices = Vec::new();
+        let _ = poll_snapshot(
+            &mut quota,
+            now,
+            sampled,
+            || Ok(report(970)),
+            &mut log,
+            &mut notices,
+        );
+        let published = finish(&mut quota, now, &mut log, &mut notices);
+        let refresh_at = now + REFRESH_INTERVAL;
+        let refresh_wall = sampled + chrono::Duration::from_std(REFRESH_INTERVAL).unwrap();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        assert!(
+            poll_snapshot(
+                &mut quota,
+                refresh_at,
+                refresh_wall,
+                move || {
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    Ok(report(0))
+                },
+                &mut log,
+                &mut notices,
+            )
+            .is_none()
+        );
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let retained_worker = quota.worker.as_ref().unwrap().2.thread().id();
+        let before_expiry = MAX_OBSERVATION_AGE - Duration::from_nanos(1);
+        let before_wall = sampled + chrono::Duration::from_std(before_expiry).unwrap();
+        assert!(
+            poll_snapshot(
+                &mut quota,
+                now + before_expiry,
+                before_wall,
+                || panic!("blocked readers retain their slot"),
+                &mut log,
+                &mut notices,
+            )
+            .is_none()
+        );
+        assert!(published.fresh_report_at(before_wall).is_some());
+
+        let expired_wall = sampled + chrono::Duration::from_std(MAX_OBSERVATION_AGE).unwrap();
+        let pending = poll_snapshot(
+            &mut quota,
+            now + MAX_OBSERVATION_AGE,
+            expired_wall,
+            || panic!("expiry must not start a second reader"),
+            &mut log,
+            &mut notices,
+        )
+        .expect("expiry must withdraw the retained current counters");
+        assert_eq!(pending.status, TmpfsQuotaStatus::Pending);
+        assert_eq!(pending.sampled_at, Some(refresh_wall));
+        assert!(pending.report.mounts.is_empty());
+        assert!(pending.fresh_report_at(expired_wall).is_none());
+        assert!(published.fresh_report_at(expired_wall).is_none());
+
+        let stalled_at = refresh_at + MAX_OBSERVATION_AGE;
+        let stalled = poll_snapshot(
+            &mut quota,
+            stalled_at,
+            refresh_wall + chrono::Duration::from_std(MAX_OBSERVATION_AGE).unwrap(),
+            || panic!("a stalled native reader cannot be replaced"),
+            &mut log,
+            &mut notices,
+        )
+        .unwrap();
+        assert_eq!(stalled.status, TmpfsQuotaStatus::Unavailable);
+        assert_eq!(stalled.sampled_at, Some(refresh_wall));
+        assert_eq!(
+            quota.worker.as_ref().unwrap().2.thread().id(),
+            retained_worker
+        );
+        release_tx.send(()).unwrap();
+        let late = finish(&mut quota, stalled_at, &mut log, &mut notices);
+        assert_eq!(late.status, TmpfsQuotaStatus::Stale);
+        assert_eq!(late.sampled_at, Some(refresh_wall));
+        assert_eq!(late.report.mounts[0].users[0].used_bytes, 0);
+        assert_eq!(
+            notices.len(),
+            1,
+            "an expired healthy result cannot clear an alarm"
+        );
+        assert_eq!(
+            log.len(),
+            2,
+            "record one alarm and one stalled-read warning"
+        );
+    }
+
+    #[test]
+    fn quota_refresh_failure_retries_from_probe_start_without_replaying_pressure() {
+        let (now, sampled) = synthetic_clock();
+        let mut quota = QuotaNotifications::default();
+        let mut log = Vec::new();
+        let mut notices = Vec::new();
+        let _ = poll_snapshot(
+            &mut quota,
+            now,
+            sampled,
+            || Ok(report(970)),
+            &mut log,
+            &mut notices,
+        );
+        finish(
+            &mut quota,
+            now + Duration::from_secs(1),
+            &mut log,
+            &mut notices,
+        );
+        let refresh_at = now + REFRESH_INTERVAL;
+        let refresh_wall = sampled + chrono::Duration::from_std(REFRESH_INTERVAL).unwrap();
+        assert!(
+            poll_snapshot(
+                &mut quota,
+                refresh_at,
+                refresh_wall,
+                || Err("quota reader lost access".to_owned()),
+                &mut log,
+                &mut notices,
+            )
+            .is_none()
+        );
+        let failed = finish(
+            &mut quota,
+            refresh_at + Duration::from_secs(5),
+            &mut log,
+            &mut notices,
+        );
+        assert_eq!(failed.status, TmpfsQuotaStatus::Unavailable);
+        assert_eq!(failed.sampled_at, Some(refresh_wall));
+        assert!(failed.fresh_report_at(refresh_wall).is_none());
+        assert_eq!(quota.next_probe, Some(refresh_at + REFRESH_INTERVAL));
+        assert!(
+            poll_snapshot(
+                &mut quota,
+                refresh_at + Duration::from_secs(6),
+                refresh_wall + chrono::Duration::seconds(6),
+                || panic!("failed reads must still respect refresh pacing"),
+                &mut log,
+                &mut notices,
+            )
+            .is_none()
+        );
+        let retry_at = refresh_at + REFRESH_INTERVAL;
+        let retry_wall = refresh_wall + chrono::Duration::from_std(REFRESH_INTERVAL).unwrap();
+        let pending = poll_snapshot(
+            &mut quota,
+            retry_at,
+            retry_wall,
+            || Ok(report(970)),
+            &mut log,
+            &mut notices,
+        )
+        .expect("failed evidence cannot be retained while retrying");
+        assert_eq!(pending.status, TmpfsQuotaStatus::Pending);
+        let recovered = finish(
+            &mut quota,
+            retry_at + Duration::from_secs(1),
+            &mut log,
+            &mut notices,
+        );
+        assert_eq!(recovered.status, TmpfsQuotaStatus::Known);
+        assert_eq!(recovered.sampled_at, Some(retry_wall));
+        assert!(quota.last_issue.is_none());
+        assert_eq!(
+            notices.len(),
+            1,
+            "read recovery is not quota-pressure recovery"
+        );
     }
 
     #[test]
@@ -418,7 +771,7 @@ mod tests {
         entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         let blocked = quota
             .poll(
-                now + PROBE_INTERVAL,
+                now + MAX_OBSERVATION_AGE,
                 sampled + chrono::Duration::seconds(30),
                 || panic!("blocked readers retain their slot"),
                 |event| log.push(event),
@@ -571,7 +924,12 @@ mod tests {
             &mut log,
             &mut notices,
         );
-        finish(&mut quota, started + PROBE_INTERVAL, &mut log, &mut notices);
+        finish(
+            &mut quota,
+            started + MAX_OBSERVATION_AGE,
+            &mut log,
+            &mut notices,
+        );
         assert_eq!(
             log.iter()
                 .filter(|event| matches!(event, ActivityEvent::Info { .. }))
