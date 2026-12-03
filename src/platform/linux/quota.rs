@@ -6,9 +6,12 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use crate::core::errors::{Result, SbhError};
-use crate::platform::quota::{TmpfsQuotaMount, TmpfsQuotaReport, UserQuotaUsage};
+use crate::platform::quota::{
+    TMPFS_QUOTA_FRESHNESS_SECS, TmpfsQuotaMount, TmpfsQuotaReport, UserQuotaUsage,
+};
 
 use super::disk;
 
@@ -19,14 +22,22 @@ const MAX_QUOTA_MOUNTS: usize = 256;
 const MAX_QUOTA_QUERIES: usize = 16_384;
 const MAX_USER_NAME_BYTES: usize = 256;
 const CAP_SYS_ADMIN_BIT: u32 = 21;
+// Stop admitting collection work well before the earliest counters expire.
+// The remaining lifetime allows final identity checks and worker publication.
+const COLLECTION_TIME_BUDGET: Duration = Duration::from_secs(TMPFS_QUOTA_FRESHNESS_SECS / 3);
 
 /// Read quota-enabled tmpfs mounts and relevant users visible in this namespace.
 ///
 /// Calls may wait in the kernel. The daemon invokes this from its bounded
 /// observation worker, never its monitoring loop. Each native failure remains
 /// an explicit gap; it is not converted into zero usage or an unlimited quota.
+/// A cooperative deadline stops new collection work and retains verified rows
+/// with partial coverage. It cannot preempt an in-flight native operation.
 pub fn read_tmpfs_user_quotas() -> Result<TmpfsQuotaReport> {
-    let mut mounts: Vec<_> = mounted_tmpfs_quota_states()?
+    let started_at = Instant::now();
+    let deadline = started_at + COLLECTION_TIME_BUDGET;
+    let within_deadline = || Instant::now() < deadline;
+    let mounts: Vec<_> = mounted_tmpfs_quota_states()?
         .into_iter()
         .filter_map(|(path, enabled)| enabled.then_some(path))
         .collect();
@@ -36,6 +47,47 @@ pub fn read_tmpfs_user_quotas() -> Result<TmpfsQuotaReport> {
     }
 
     let mut report = TmpfsQuotaReport::default();
+    // Leave most of the collection window for querying known users, even
+    // when the active-process inventory is too slow to finish.
+    let inventory_deadline = started_at + COLLECTION_TIME_BUDGET / 3;
+    let users = quota_users(&mut report.issues, &|| Instant::now() < inventory_deadline);
+    collect_mounts(
+        mounts,
+        &users,
+        &mut report,
+        &within_deadline,
+        |mount, selected| match sbh_quota::TmpfsQuotaReader::open(&mount.mount_point) {
+            Ok(reader) => {
+                collect_mount_users(
+                    mount,
+                    reader.device_id(),
+                    selected,
+                    &within_deadline,
+                    |uid| reader.read_user_quota(uid),
+                    |path| fs::metadata(path).map(|metadata| metadata.dev()),
+                );
+                true
+            }
+            Err(error) => {
+                mount.issues.push(format!(
+                    "quota mount could not be opened and verified: {error}"
+                ));
+                false
+            }
+        },
+    );
+    Ok(report)
+}
+
+/// Admit bounded work per mount. A failed open does not spend its reserved
+/// query allowance, leaving that allowance available to subsequent mounts.
+fn collect_mounts(
+    mut mounts: Vec<PathBuf>,
+    users: &[(u32, String)],
+    report: &mut TmpfsQuotaReport,
+    within_deadline: &impl Fn() -> bool,
+    mut collect: impl FnMut(&mut TmpfsQuotaMount, &[(u32, String)]) -> bool,
+) {
     if mounts.len() > MAX_QUOTA_MOUNTS {
         report.issues.push(format!(
             "quota mount inventory has {} mounts; only the first {MAX_QUOTA_MOUNTS} \
@@ -44,7 +96,6 @@ pub fn read_tmpfs_user_quotas() -> Result<TmpfsQuotaReport> {
         ));
         mounts.truncate(MAX_QUOTA_MOUNTS);
     }
-    let users = quota_users(&mut report.issues);
     let mount_count = mounts.len();
     let mut query_budget = MAX_QUOTA_QUERIES;
     let mut query_limited = false;
@@ -54,10 +105,11 @@ pub fn read_tmpfs_user_quotas() -> Result<TmpfsQuotaReport> {
             mount_point,
             ..TmpfsQuotaMount::default()
         };
-        match sbh_quota::TmpfsQuotaReader::open(&mount.mount_point) {
-            Ok(reader) => {
-                let (selected, omitted) =
-                    budgeted_users(&users, &mut query_budget, mount_count - mount_index);
+        if within_deadline() {
+            let unspent = query_budget;
+            let (selected, omitted) =
+                budgeted_users(users, &mut query_budget, mount_count - mount_index);
+            if collect(&mut mount, selected) {
                 if omitted != 0 {
                     query_limited = true;
                     mount.issues.push(format!(
@@ -65,17 +117,15 @@ pub fn read_tmpfs_user_quotas() -> Result<TmpfsQuotaReport> {
                          coverage is partial"
                     ));
                 }
-                collect_mount_users(
-                    &mut mount,
-                    reader.device_id(),
-                    selected,
-                    |uid| reader.read_user_quota(uid),
-                    |path| fs::metadata(path).map(|metadata| metadata.dev()),
-                );
+            } else {
+                query_budget = unspent;
             }
-            Err(error) => mount.issues.push(format!(
-                "quota mount could not be opened and verified: {error}"
-            )),
+        } else {
+            mount.issues.push(
+                "quota collection deadline reached before opening this mount; \
+                 selected users are unobserved and coverage is partial"
+                    .to_owned(),
+            );
         }
         report.mounts.push(mount);
     }
@@ -85,7 +135,6 @@ pub fn read_tmpfs_user_quotas() -> Result<TmpfsQuotaReport> {
              user coverage is partial"
         ));
     }
-    Ok(report)
 }
 
 /// Sample one pinned filesystem, then verify that its public name still points
@@ -95,11 +144,19 @@ fn collect_mount_users(
     mount: &mut TmpfsQuotaMount,
     device_id: u64,
     users: &[(u32, String)],
+    within_deadline: &impl Fn() -> bool,
     mut read_user: impl FnMut(u32) -> io::Result<sbh_quota::UserQuota>,
     current_device: impl FnOnce(&Path) -> io::Result<u64>,
 ) {
     mount.device_id = Some(device_id);
-    for (uid, user) in users {
+    for (index, (uid, user)) in users.iter().enumerate() {
+        if !within_deadline() {
+            mount.issues.push(format!(
+                "quota collection deadline left {} selected users unobserved; coverage is partial",
+                users.len() - index
+            ));
+            break;
+        }
         match read_user(*uid) {
             Ok(usage) => {
                 // Successful unlimited rows neither warn nor prove recovery
@@ -116,6 +173,11 @@ fn collect_mount_users(
         }
     }
 
+    // Complete this identity check even when new collection work was stopped.
+    // Retaining a known alarm without it would misattribute the old counters
+    // if the public mount name changed while enumeration was running. Like a
+    // quota call, this final check cannot be preempted; consumers independently
+    // reject the complete report if its original observation time expires.
     let issue = match current_device(&mount.mount_point) {
         Ok(current) if current == device_id => return,
         Ok(_) => "quota mount filesystem changed during user enumeration".to_owned(),
@@ -195,9 +257,9 @@ pub fn read_tmpfs_quota_for_user(
     Ok(usage)
 }
 
-fn quota_users(issues: &mut Vec<String>) -> Vec<(u32, String)> {
+fn quota_users(issues: &mut Vec<String>, within_deadline: &impl Fn() -> bool) -> Vec<(u32, String)> {
     let effective_uid = nix::unistd::geteuid().as_raw();
-    let can_query_others = match read_bounded(Path::new("/proc/self/status")) {
+    let can_query_others = match read_inventory(Path::new("/proc/self/status"), within_deadline) {
         Ok(raw) => has_admin_capability(&raw).unwrap_or_else(|| {
             issues.push("could not determine quota-query capabilities".to_string());
             false
@@ -209,7 +271,7 @@ fn quota_users(issues: &mut Vec<String>) -> Vec<(u32, String)> {
             false
         }
     };
-    let local_users = match read_bounded(Path::new("/etc/passwd")) {
+    let local_users = match read_inventory(Path::new("/etc/passwd"), within_deadline) {
         Ok(raw) => {
             let (users, invalid) = local_users(&raw);
             if invalid != 0 {
@@ -225,7 +287,7 @@ fn quota_users(issues: &mut Vec<String>) -> Vec<(u32, String)> {
         }
     };
     let process_users = if can_query_others {
-        process_users(Path::new("/proc"), issues)
+        process_users(Path::new("/proc"), issues, within_deadline)
     } else {
         issues.push(format!(
             "quota visibility is limited to effective uid {effective_uid}; \
@@ -272,6 +334,16 @@ fn read_bounded(path: &Path) -> io::Result<Vec<u8>> {
         ));
     }
     Ok(bytes)
+}
+
+fn read_inventory(path: &Path, within_deadline: &impl Fn() -> bool) -> io::Result<Vec<u8>> {
+    if !within_deadline() {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "quota collection deadline reached before inventory read; coverage is partial",
+        ));
+    }
+    read_bounded(path)
 }
 
 fn tmpfs_quota_states(raw: &[u8]) -> Result<BTreeMap<PathBuf, bool>> {
@@ -351,9 +423,19 @@ fn local_users(raw: &[u8]) -> (BTreeMap<u32, String>, usize) {
     (users, invalid)
 }
 
-fn process_users(proc_root: &Path, issues: &mut Vec<String>) -> BTreeSet<u32> {
+fn process_users(
+    proc_root: &Path,
+    issues: &mut Vec<String>,
+    within_deadline: &impl Fn() -> bool,
+) -> BTreeSet<u32> {
     let mut users = BTreeSet::new();
-    let entries = match fs::read_dir(proc_root) {
+    let stopped = "quota collection deadline stopped active process owner inventory; \
+                   coverage is partial";
+    if !within_deadline() {
+        issues.push(stopped.to_owned());
+        return users;
+    }
+    let mut entries = match fs::read_dir(proc_root) {
         Ok(entries) => entries,
         Err(error) => {
             issues.push(format!("could not inspect active process owners: {error}"));
@@ -361,11 +443,18 @@ fn process_users(proc_root: &Path, issues: &mut Vec<String>) -> BTreeSet<u32> {
         }
     };
     let mut failures = 0;
-    for (count, entry) in entries.enumerate() {
+    for count in 0.. {
         if count >= MAX_PROCESS_ENTRIES {
             issues.push("active process owner inventory exceeded its entry bound".to_string());
             break;
         }
+        if !within_deadline() {
+            issues.push(stopped.to_owned());
+            break;
+        }
+        let Some(entry) = entries.next() else {
+            break;
+        };
         let Ok(entry) = entry else {
             failures += 1;
             continue;
@@ -377,6 +466,10 @@ fn process_users(proc_root: &Path, issues: &mut Vec<String>) -> BTreeSet<u32> {
             .all(u8::is_ascii_digit)
         {
             continue;
+        }
+        if !within_deadline() {
+            issues.push(stopped.to_owned());
+            break;
         }
         match fs::symlink_metadata(entry.path()) {
             Ok(metadata) if metadata.is_dir() && metadata.uid() != 0 => {
@@ -446,6 +539,193 @@ mod tests {
     }
 
     #[test]
+    fn quota_deadline_stops_unopened_mounts_and_preserves_an_earlier_alarm() {
+        use std::cell::Cell;
+
+        for allow_first in [false, true] {
+            let started = Instant::now();
+            let deadline = started + COLLECTION_TIME_BUDGET;
+            let now = Cell::new(if allow_first { started } else { deadline });
+            let opens = Cell::new(0);
+            let mut report = TmpfsQuotaReport::default();
+            let users = [(1000, "dev".into())];
+            collect_mounts(
+                vec![PathBuf::from("/first"), PathBuf::from("/unobserved")],
+                &users,
+                &mut report,
+                &|| now.get() < deadline,
+                |mount, selected| {
+                    opens.set(opens.get() + 1);
+                    assert_eq!(mount.mount_point, Path::new("/first"));
+                    collect_mount_users(
+                        mount,
+                        7,
+                        selected,
+                        &|| now.get() < deadline,
+                        |uid| {
+                            now.set(deadline);
+                            Ok(finite_quota(uid, 7, 1000, 1))
+                        },
+                        |_| Ok(7),
+                    );
+                    true
+                },
+            );
+            assert_eq!(opens.get(), usize::from(allow_first));
+            assert_eq!(report.mounts.len(), 2);
+            if allow_first {
+                assert!(report.mounts[0].pressured());
+                assert_eq!(report.mounts[0].users[0].uid, 1000);
+                assert_eq!(report.mounts[0].level(), "critical");
+                assert!(report.mounts[0].issues.is_empty());
+            } else {
+                assert_eq!(report.mounts[0].level(), "unknown");
+                assert!(report.mounts[0].issues[0].contains("deadline"));
+            }
+            let unobserved = &report.mounts[1];
+            assert!(unobserved.device_id.is_none());
+            assert!(unobserved.users.is_empty());
+            assert_eq!(unobserved.level(), "unknown");
+            assert!(unobserved.issues[0].contains("coverage is partial"));
+        }
+    }
+
+    #[test]
+    fn quota_deadline_retains_only_a_verified_user_prefix() {
+        use std::cell::Cell;
+
+        for current_device in [7, 9] {
+            let started = Instant::now();
+            let deadline = started + COLLECTION_TIME_BUDGET;
+            let now = Cell::new(started);
+            let reads = Cell::new(0);
+            let checked = Cell::new(false);
+            let mut mount = TmpfsQuotaMount {
+                mount_point: "/tmp".into(),
+                ..TmpfsQuotaMount::default()
+            };
+            let users = [
+                (1000, "measured".into()),
+                (1001, "unobserved".into()),
+                (1002, "also-unobserved".into()),
+            ];
+            collect_mount_users(
+                &mut mount,
+                7,
+                &users,
+                &|| now.get() < deadline,
+                |uid| {
+                    assert_eq!(uid, 1000, "no quota call may start after the deadline");
+                    reads.set(reads.get() + 1);
+                    now.set(deadline);
+                    Ok(finite_quota(uid, 7, 970, 1))
+                },
+                |_| {
+                    assert_eq!(now.get(), deadline);
+                    checked.set(true);
+                    Ok(current_device)
+                },
+            );
+            assert_eq!(reads.get(), 1);
+            assert!(checked.get(), "a stopped read must still verify mount identity");
+            assert!(mount.issues[0].contains("2 selected users unobserved"));
+            if current_device == 7 {
+                assert_eq!(mount.users.len(), 1);
+                assert_eq!(mount.users[0].uid, 1000);
+                assert_eq!(mount.level(), "red");
+            } else {
+                assert!(mount.users.is_empty());
+                assert_eq!(mount.level(), "unknown");
+                assert!(mount.issues[1].contains("filesystem changed"));
+            }
+        }
+    }
+
+    #[test]
+    fn quota_deadline_refuses_inventory_io_and_retains_effective_user_identity() {
+        let directory = tempfile::tempdir().unwrap();
+        let missing = directory.path().join("not-an-inventory");
+        let error = read_inventory(&missing, &|| false).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+
+        let mut issues = Vec::new();
+        assert!(process_users(&missing, &mut issues, &|| false).is_empty());
+        assert_eq!(issues.len(), 1);
+        assert!(issues[0].contains("deadline"));
+        assert!(!issues[0].contains("could not inspect"));
+
+        issues.clear();
+        let users = quota_users(&mut issues, &|| false);
+        let effective_uid = nix::unistd::geteuid().as_raw();
+        assert_eq!(users, [(effective_uid, effective_uid.to_string())]);
+        assert!(issues.iter().any(|issue| issue.contains("deadline")));
+    }
+
+    #[test]
+    fn quota_process_inventory_deadline_stops_between_entries_without_losing_owners() {
+        use std::cell::Cell;
+
+        let directory = tempfile::tempdir().unwrap();
+        fs::create_dir(directory.path().join("123")).unwrap();
+        fs::create_dir(directory.path().join("456")).unwrap();
+        let started = Instant::now();
+        let inventory_deadline = started + COLLECTION_TIME_BUDGET / 3;
+        let collection_deadline = started + COLLECTION_TIME_BUDGET;
+        let now = Cell::new(started);
+        let checks = Cell::new(0);
+        let mut issues = Vec::new();
+        let owners = process_users(directory.path(), &mut issues, &|| {
+            let count = checks.get();
+            checks.set(count + 1);
+            // Permit the open, first entry and its stat. The next iteration
+            // observes the inventory deadline before requesting another entry.
+            if count == 3 {
+                now.set(inventory_deadline);
+            }
+            now.get() < inventory_deadline
+        });
+        assert_eq!(checks.get(), 4);
+        assert_eq!(issues.len(), 1);
+        assert!(issues[0].contains("coverage is partial"));
+        let uid = fs::symlink_metadata(directory.path().join("123")).unwrap().uid();
+        let expected = if uid == 0 {
+            BTreeSet::new()
+        } else {
+            BTreeSet::from([uid])
+        };
+        assert_eq!(owners, expected);
+        assert!(now.get() < collection_deadline);
+
+        // An incomplete active-user inventory still leaves time to observe
+        // known local users. Its coverage issue travels with that alarm.
+        let mut report = TmpfsQuotaReport {
+            issues,
+            ..TmpfsQuotaReport::default()
+        };
+        let users = [(1000, "known-user".into())];
+        collect_mounts(
+            vec![PathBuf::from("/tmp")],
+            &users,
+            &mut report,
+            &|| now.get() < collection_deadline,
+            |mount, selected| {
+                collect_mount_users(
+                    mount,
+                    7,
+                    selected,
+                    &|| now.get() < collection_deadline,
+                    |uid| Ok(finite_quota(uid, 7, 1000, 1)),
+                    |_| Ok(7),
+                );
+                true
+            },
+        );
+        assert!(report.mounts[0].pressured());
+        assert_eq!(report.mounts[0].users[0].uid, 1000);
+        assert!(report.issues[0].contains("coverage is partial"));
+    }
+
+    #[test]
     fn quota_enumeration_verifies_identity_after_all_users_and_preserves_finite_evidence() {
         let mut mount = TmpfsQuotaMount {
             mount_point: "/tmp".into(),
@@ -463,6 +743,7 @@ mod tests {
             &mut mount,
             7,
             &users,
+            &|| true,
             |uid| {
                 reads.set(reads.get() + 1);
                 match uid {
@@ -512,6 +793,7 @@ mod tests {
                 &mut mount,
                 7,
                 &users,
+                &|| true,
                 |uid| {
                     reads.set(reads.get() + 1);
                     if uid == 1001 {
@@ -550,6 +832,7 @@ mod tests {
                 &mut mount,
                 7,
                 &users,
+                &|| true,
                 |uid| {
                     reads.set(reads.get() + 1);
                     Ok(if uid == 1000 {
@@ -766,9 +1049,9 @@ mod tests {
         fs::write(directory.path().join("456"), b"not a process directory").unwrap();
         std::os::unix::fs::symlink("target", directory.path().join("789")).unwrap();
         let mut issues = Vec::new();
-        assert!(process_users(directory.path(), &mut issues).is_empty());
+        assert!(process_users(directory.path(), &mut issues, &|| true).is_empty());
         fs::create_dir(directory.path().join("123")).unwrap();
-        let users = process_users(directory.path(), &mut issues);
+        let users = process_users(directory.path(), &mut issues, &|| true);
         let uid = directory.path().metadata().unwrap().uid();
         assert_eq!(
             users,

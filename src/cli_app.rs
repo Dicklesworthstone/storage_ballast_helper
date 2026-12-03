@@ -63,7 +63,9 @@ use storage_ballast_helper::monitor::pid::{PressureLevel, classify_level};
 use storage_ballast_helper::platform::pal::{
     BlockDeviceInfo, FsStats, InodeStats, MemoryInfo, Platform, ServiceManager, detect_platform,
 };
-use storage_ballast_helper::platform::quota::{TmpfsQuotaMount, TmpfsQuotaReport, quota_level};
+use storage_ballast_helper::platform::quota::{
+    TMPFS_QUOTA_FRESHNESS_SECS, TmpfsQuotaMount, TmpfsQuotaReport, quota_level,
+};
 use storage_ballast_helper::platform::types::{
     Capacity, DELETED_OPEN_DEFAULT_TIMEOUT_SECS, DELETED_OPEN_MAX_TIMEOUT_SECS,
     DELETED_OPEN_MIN_TIMEOUT_SECS, FullDiskAccessState, FullDiskAccessStatus, MemoryPressure,
@@ -12814,6 +12816,7 @@ type StatusQuotaSample = (std::time::Instant, Result<TmpfsQuotaReport, String>);
 struct StatusQuotaProbe {
     pending: Option<std::sync::mpsc::Receiver<StatusQuotaSample>>,
     cached: Option<StatusQuotaSample>,
+    next_refresh: Option<std::time::Instant>,
 }
 
 /// A mount path may be reused during the cache interval. Keep each row only
@@ -12848,32 +12851,44 @@ fn retain_current_quota_mounts(
 }
 
 impl StatusQuotaProbe {
-    const INTERVAL: Duration = Duration::from_secs(30);
+    const MAX_AGE: Duration = Duration::from_secs(TMPFS_QUOTA_FRESHNESS_SECS);
+    const REFRESH_INTERVAL: Duration = Duration::from_secs(TMPFS_QUOTA_FRESHNESS_SECS / 2);
 
     fn start(&mut self, read: impl FnOnce() -> Result<TmpfsQuotaReport, String> + Send + 'static) {
-        if self.pending.is_some()
-            || self
-                .cached
-                .as_ref()
-                .is_some_and(|(at, _)| at.elapsed() < Self::INTERVAL)
-        {
+        let started = std::time::Instant::now();
+        if self.pending.is_some() || self.next_refresh.is_some_and(|next| started < next) {
             return;
         }
         let (tx, rx) = std::sync::mpsc::channel();
-        let started = std::time::Instant::now();
+        self.next_refresh = Some(started + Self::REFRESH_INTERVAL);
         match std::thread::Builder::new()
             .name("sbh-status-quota".into())
             .spawn(move || {
                 let _ = tx.send((started, read()));
             }) {
             Ok(_) => self.pending = Some(rx),
-            Err(error) => {
-                self.cached = Some((
-                    started,
-                    Err(format!("could not start quota reader: {error}")),
-                ));
-            }
+            Err(error) => self.complete((
+                started,
+                Err(format!("could not start quota reader: {error}")),
+            )),
         }
+    }
+
+    /// A failed refresh does not erase still-current measured pressure. Keep
+    /// its original timestamp, report the failure, and respect the retry
+    /// interval independently of the older sample's remaining lifetime.
+    fn complete(&mut self, sample: StatusQuotaSample) {
+        if let Err(error) = &sample.1
+            && let Some((started, Ok(report))) = self.cached.as_mut()
+            && started.elapsed() < Self::MAX_AGE
+        {
+            let issue = format!("quota refresh failed; retaining unexpired observation: {error}");
+            if !report.issues.contains(&issue) {
+                report.issues.push(issue);
+            }
+            return;
+        }
+        self.cached = Some(sample);
     }
 
     fn observation(
@@ -12886,27 +12901,17 @@ impl StatusQuotaProbe {
 
         if let Some(rx) = &self.pending {
             let sample = match rx.recv_timeout(wait) {
-                Ok(sample) => sample,
-                Err(RecvTimeoutError::Disconnected) => (
+                Ok(sample) => Some(sample),
+                Err(RecvTimeoutError::Disconnected) => Some((
                     std::time::Instant::now(),
                     Err("quota reader exited without an observation".into()),
-                ),
-                Err(RecvTimeoutError::Timeout) => {
-                    return Err(
-                        if self
-                            .cached
-                            .as_ref()
-                            .is_some_and(|(_, result)| result.is_ok())
-                        {
-                            StatusQuotaIssue::RefreshPending
-                        } else {
-                            StatusQuotaIssue::Pending
-                        },
-                    );
-                }
+                )),
+                Err(RecvTimeoutError::Timeout) => None,
             };
-            self.cached = Some(sample);
-            self.pending = None;
+            if let Some(sample) = sample {
+                self.complete(sample);
+                self.pending = None;
+            }
         }
         let (started, result) = self.cached.as_mut().ok_or(StatusQuotaIssue::Pending)?;
         // Age the report from the start of enumeration. A reader that spent
@@ -12914,8 +12919,12 @@ impl StatusQuotaProbe {
         let report = result
             .as_mut()
             .map_err(|error| StatusQuotaIssue::Unavailable(error.clone()))?;
-        if started.elapsed() >= Self::INTERVAL {
-            return Err(StatusQuotaIssue::Expired);
+        if started.elapsed() >= Self::MAX_AGE {
+            return Err(if self.pending.is_some() {
+                StatusQuotaIssue::RefreshPending
+            } else {
+                StatusQuotaIssue::Expired
+            });
         }
         retain_current_quota_mounts(report, mounts, |path| {
             std::fs::metadata(path).ok().map(|meta| meta.dev())
@@ -22697,14 +22706,29 @@ mod tests {
             1
         );
 
-        probe.cached.as_mut().unwrap().0 = Instant::now() - StatusQuotaProbe::INTERVAL;
+        let sampled_at = Instant::now() - StatusQuotaProbe::REFRESH_INTERVAL;
+        probe.cached.as_mut().unwrap().0 = sampled_at;
+        probe.next_refresh = Some(Instant::now());
         let (release, blocked) = mpsc::channel();
         probe.start(move || {
             blocked.recv().unwrap();
             Ok(TmpfsQuotaReport::default())
         });
         for _ in 0..3 {
-            probe.start(|| Err("duplicate reader".into()));
+            probe.start(|| panic!("a pending refresh owns the only reader"));
+            let view = probe.observation(Duration::ZERO, &mounts);
+            assert!(
+                status_quota_mount(&view, Path::new("/dev/shm"), "tmpfs")
+                    .unwrap()
+                    .pressured(),
+                "refreshing must not hide an unexpired exhaustion observation"
+            );
+            assert_eq!(tmpfs_quota_status_json(&view)["status"], "known");
+            assert_eq!(probe.cached.as_ref().unwrap().0, sampled_at);
+        }
+        probe.cached.as_mut().unwrap().0 = Instant::now() - StatusQuotaProbe::MAX_AGE;
+        for _ in 0..3 {
+            probe.start(|| panic!("an expired refresh must not start another reader"));
             let view = probe.observation(Duration::ZERO, &mounts);
             assert!(matches!(&view, Err(StatusQuotaIssue::RefreshPending)));
             assert!(status_quota_mount(&view, Path::new("/dev/shm"), "tmpfs").is_none());
@@ -22712,6 +22736,101 @@ mod tests {
         }
         release.send(()).unwrap();
         assert!(probe.observation(wait, &mounts).unwrap().mounts.is_empty());
+    }
+
+    #[test]
+    fn status_quota_failed_refresh_preserves_only_unexpired_observations() {
+        use std::time::Instant;
+
+        let mounts = [MountPoint {
+            path: "/dev/shm".into(),
+            device: "tmpfs".into(),
+            fs_type: "tmpfs".into(),
+            is_ram_backed: true,
+        }];
+        let report = TmpfsQuotaReport {
+            mounts: vec![TmpfsQuotaMount {
+                mount_point: "/dev/shm".into(),
+                users: vec![storage_ballast_helper::platform::quota::UserQuotaUsage {
+                    used_bytes: 1_000,
+                    block_hard_limit_bytes: 1_000,
+                    ..Default::default()
+                }],
+                ..TmpfsQuotaMount::default()
+            }],
+            ..TmpfsQuotaReport::default()
+        };
+        let sampled_at = Instant::now() - StatusQuotaProbe::REFRESH_INTERVAL;
+        let mut probe = StatusQuotaProbe {
+            cached: Some((sampled_at, Ok(report))),
+            ..StatusQuotaProbe::default()
+        };
+        probe.start(|| Err("permission denied".into()));
+        let view = probe.observation(Duration::from_secs(5), &mounts);
+        assert!(
+            status_quota_mount(&view, Path::new("/dev/shm"), "tmpfs")
+                .unwrap()
+                .pressured()
+        );
+        let json = tmpfs_quota_status_json(&view);
+        assert_eq!(json["status"], "partial");
+        assert!(json["issues"][0].as_str().unwrap().contains("permission denied"));
+        assert_eq!(probe.cached.as_ref().unwrap().0, sampled_at);
+        probe.start(|| panic!("failed refreshes must retain their retry interval"));
+        assert!(probe.pending.is_none());
+
+        probe.cached.as_mut().unwrap().0 = Instant::now() - StatusQuotaProbe::MAX_AGE;
+        let view = probe.observation(Duration::ZERO, &mounts);
+        assert!(matches!(&view, Err(StatusQuotaIssue::Expired)));
+        assert!(status_quota_mount(&view, Path::new("/dev/shm"), "tmpfs").is_none());
+
+        probe.next_refresh = Some(Instant::now());
+        probe.start(|| Ok(TmpfsQuotaReport::default()));
+        let view = probe.observation(Duration::from_secs(5), &mounts);
+        assert!(view.as_ref().unwrap().mounts.is_empty());
+        assert_eq!(tmpfs_quota_status_json(&view)["status"], "known");
+    }
+
+    #[test]
+    fn status_quota_pending_refresh_rechecks_cached_mount_membership() {
+        use std::sync::mpsc;
+        use std::time::Instant;
+
+        let original = TmpfsQuotaReport {
+            mounts: vec![TmpfsQuotaMount {
+                mount_point: "/removed".into(),
+                users: vec![storage_ballast_helper::platform::quota::UserQuotaUsage {
+                    used_bytes: 1_000,
+                    block_hard_limit_bytes: 1_000,
+                    ..Default::default()
+                }],
+                ..TmpfsQuotaMount::default()
+            }],
+            ..TmpfsQuotaReport::default()
+        };
+        let sampled_at = Instant::now() - StatusQuotaProbe::REFRESH_INTERVAL;
+        let mut probe = StatusQuotaProbe {
+            cached: Some((sampled_at, Ok(original))),
+            ..StatusQuotaProbe::default()
+        };
+        let (release, blocked) = mpsc::channel();
+        probe.start(move || {
+            blocked.recv().unwrap();
+            Ok(TmpfsQuotaReport::default())
+        });
+        let view = probe.observation(Duration::ZERO, &[]);
+        assert!(view.as_ref().unwrap().mounts.is_empty());
+        assert_eq!(tmpfs_quota_status_json(&view)["status"], "partial");
+        assert_eq!(probe.cached.as_ref().unwrap().0, sampled_at);
+        assert!(probe.pending.is_some());
+        release.send(()).unwrap();
+        assert!(
+            probe
+                .observation(Duration::from_secs(5), &[])
+                .unwrap()
+                .issues
+                .is_empty()
+        );
     }
 
     #[test]
@@ -22759,14 +22878,14 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let mut probe = StatusQuotaProbe {
             pending: Some(rx),
-            cached: None,
+            ..StatusQuotaProbe::default()
         };
         assert!(matches!(
             probe.observation(Duration::ZERO, &[]),
             Err(StatusQuotaIssue::Pending)
         ));
         tx.send((
-            Instant::now() - StatusQuotaProbe::INTERVAL,
+            Instant::now() - StatusQuotaProbe::MAX_AGE,
             Ok(TmpfsQuotaReport::default()),
         ))
         .unwrap();

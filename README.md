@@ -1882,9 +1882,19 @@ in the pressure pane, including when a fresh quota result arrives during a long
 filesystem-monitor sleep. Quota pressure never changes physical free-space
 measurements or authorizes cleanup. Incomplete coverage stays explicit as
 `partial`, and observations at least 30 seconds old are `stale`.
-The daemon starts refreshes every 15 seconds while retaining the previous
-observation until its original 30-second freshness deadline. A blocked refresh
-never extends that deadline or starts a second reader.
+The daemon and `sbh status --watch` start refreshes every 15 seconds while
+retaining the previous observation until its original 30-second freshness
+deadline. A blocked refresh never extends that deadline or starts a second
+reader. A failed status refresh preserves an unexpired warning and reports the
+refresh failure as partial coverage.
+
+Quota collection stops admitting new inventory and quota reads after a
+10-second budget, preserving already verified counters and naming the mounts
+or users left unobserved. Process inventory uses only the first third of that
+window so known users can still be checked on hosts with many processes.
+The limit is cooperative: a native call already in progress and the final
+mount-identity check can run longer; the original freshness deadline still
+applies.
 
 Prometheus exports `sbh_tmpfs_quota_observation_status`, observation availability
 and completeness, and `sbh_tmpfs_quota_observed_timestamp_seconds`. Fresh finite
