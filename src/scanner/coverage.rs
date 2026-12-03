@@ -161,8 +161,9 @@ pub enum WalkRejection {
     Uncovered,
 }
 
-/// Cooperative discovery limits for a manual recovery walk. They bound the
-/// retained observations and waiting for discovery, not a blocking kernel
+/// Cooperative discovery limits for a manual recovery walk.
+///
+/// These bound retained observations and waiting for discovery, not a blocking kernel
 /// filesystem call. Cancellation waits up to two seconds for worker receipts;
 /// unavailable coverage retains every candidate.
 #[derive(Debug, Clone, Copy)]

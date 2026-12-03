@@ -77,7 +77,7 @@ mod unix {
     use std::fs::{File, Metadata, OpenOptions};
     use std::io::{self, Read};
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     use rustix::fs::{AtFlags, FlockOperation, Mode, OFlags, flock, openat, unlinkat};
 
@@ -276,6 +276,23 @@ mod unix {
         Ok(())
     }
 
+    /// Account for one completed unlink only after releasing its open handle.
+    /// The receipt can then use the reclaimed space before the next slot runs.
+    fn complete_release(
+        report: &mut ReleaseReport,
+        file: File,
+        path: PathBuf,
+        size: u64,
+        metadata: &Metadata,
+        released: &dyn Fn(&Path, u64, &Metadata),
+    ) {
+        drop(file);
+        report.files_released += 1;
+        report.bytes_freed = report.bytes_freed.saturating_add(size);
+        released(&path, size, metadata);
+        report.released.push((path, size));
+    }
+
     pub(in super::super) fn release(
         manager: &mut BallastManager,
         count: usize,
@@ -349,13 +366,7 @@ mod unix {
             if report.files_released < count && !revoked {
                 match remove_current(&guard.directory, OsStr::new(&name), &meta, still_allowed) {
                     Ok(true) => {
-                        report.files_released += 1;
-                        report.bytes_freed = report.bytes_freed.saturating_add(size);
-                        // Closing the last verified handle makes the unlinked
-                        // reserve available before its receipt needs space.
-                        drop(file);
-                        released(&path, size, &meta);
-                        report.released.push((path, size));
+                        complete_release(&mut report, file, path, size, &meta, released);
                         continue;
                     }
                     // Continue observing the remaining inventory, but a later

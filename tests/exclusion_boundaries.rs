@@ -3,6 +3,7 @@
 
 #![cfg(unix)]
 
+use std::collections::HashSet;
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
@@ -123,7 +124,7 @@ fn bounded_cleanup_walk_holds_unseen_subtrees_without_losing_completed_coverage(
         follow_symlinks: false,
         cross_devices: false,
         parallelism: 1,
-        excluded_paths: Default::default(),
+        excluded_paths: HashSet::new(),
         opaque_pruning: false,
     };
     let partial = CleanupWalk::collect_bounded(
@@ -152,7 +153,7 @@ fn bounded_cleanup_walk_holds_unseen_subtrees_without_losing_completed_coverage(
             follow_symlinks: false,
             cross_devices: false,
             parallelism: 1,
-            excluded_paths: Default::default(),
+            excluded_paths: HashSet::new(),
             opaque_pruning: false,
         },
         ProtectionRegistry::marker_only(),
@@ -184,7 +185,7 @@ fn expired_cleanup_walk_budget_cannot_authorize_an_unseen_root() {
             follow_symlinks: false,
             cross_devices: false,
             parallelism: 1,
-            excluded_paths: Default::default(),
+            excluded_paths: HashSet::new(),
             opaque_pruning: false,
         },
         ProtectionRegistry::marker_only(),
