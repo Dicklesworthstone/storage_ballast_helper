@@ -1559,7 +1559,7 @@ fn available_explain_source(cli: &Cli, config: &Config) -> Option<ExplainSource>
             eprintln!(
                 "Warning: could not open decision log {}: {error}",
                 path.display()
-            )
+            );
         },
     );
     if !readers.is_empty() {
@@ -13746,6 +13746,7 @@ fn render_status(
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 fn run_log(cli: &Cli, args: &LogArgs) -> Result<(), CliError> {
     use storage_ballast_helper::cli::logs::{ActivityLogReader, write_json_entry};
 
@@ -17535,7 +17536,7 @@ fn run_undo(cli: &Cli, args: &UndoArgs) -> Result<(), CliError> {
             }
             Err(e) => {
                 eprintln!("[SBH-UNDO] {} not restored: {e}", record.decision_id);
-                failed.push((record.decision_id.clone(), e.to_string()));
+                failed.push((record.decision_id.clone(), e.clone()));
             }
         }
     }
@@ -17870,13 +17871,15 @@ fn run_clean(cli: &Cli, args: &CleanArgs) -> Result<(), CliError> {
     let (report, confirmation_error) = if args.yes || args.dry_run || plan.candidates.is_empty() {
         (executor.execute(&plan, Some(&check)), None)
     } else {
-        match run_confirmed_cleanup_with_check(
+        // The terminal locks end with this statement, before the outcome is used.
+        let confirmed = run_confirmed_cleanup_with_check(
             &executor,
             &plan,
             &check,
             &mut io::stdin().lock(),
             &mut io::stderr().lock(),
-        ) {
+        );
+        match confirmed {
             Ok(report) => (report, None),
             Err(failure) => (*failure.report, Some(failure.error)),
         }
@@ -20885,7 +20888,7 @@ fn drain_emergency_quarantine(
                 .root()
                 .parent()
                 .and_then(Path::parent)
-                .unwrap_or(store.root());
+                .unwrap_or_else(|| store.root());
             match confirm(base, &reviewed) {
                 Ok(true) => {}
                 Ok(false) => {
@@ -22821,7 +22824,9 @@ mod tests {
             1
         );
 
-        let sampled_at = Instant::now() - StatusQuotaProbe::REFRESH_INTERVAL;
+        let sampled_at = Instant::now()
+            .checked_sub(StatusQuotaProbe::REFRESH_INTERVAL)
+            .unwrap();
         probe.cached.as_mut().unwrap().0 = sampled_at;
         probe.next_refresh = Some(Instant::now());
         let (release, blocked) = mpsc::channel();
@@ -22841,7 +22846,9 @@ mod tests {
             assert_eq!(tmpfs_quota_status_json(&view)["status"], "known");
             assert_eq!(probe.cached.as_ref().unwrap().0, sampled_at);
         }
-        probe.cached.as_mut().unwrap().0 = Instant::now() - StatusQuotaProbe::MAX_AGE;
+        probe.cached.as_mut().unwrap().0 = Instant::now()
+            .checked_sub(StatusQuotaProbe::MAX_AGE)
+            .unwrap();
         for _ in 0..3 {
             probe.start(|| panic!("an expired refresh must not start another reader"));
             let view = probe.observation(Duration::ZERO, &mounts);
@@ -22875,7 +22882,9 @@ mod tests {
             }],
             ..TmpfsQuotaReport::default()
         };
-        let sampled_at = Instant::now() - StatusQuotaProbe::REFRESH_INTERVAL;
+        let sampled_at = Instant::now()
+            .checked_sub(StatusQuotaProbe::REFRESH_INTERVAL)
+            .unwrap();
         let mut probe = StatusQuotaProbe {
             cached: Some((sampled_at, Ok(report))),
             ..StatusQuotaProbe::default()
@@ -22899,7 +22908,9 @@ mod tests {
         probe.start(|| panic!("failed refreshes must retain their retry interval"));
         assert!(probe.pending.is_none());
 
-        probe.cached.as_mut().unwrap().0 = Instant::now() - StatusQuotaProbe::MAX_AGE;
+        probe.cached.as_mut().unwrap().0 = Instant::now()
+            .checked_sub(StatusQuotaProbe::MAX_AGE)
+            .unwrap();
         let view = probe.observation(Duration::ZERO, &mounts);
         assert!(matches!(&view, Err(StatusQuotaIssue::Expired)));
         assert!(status_quota_mount(&view, Path::new("/dev/shm"), "tmpfs").is_none());
@@ -22928,7 +22939,9 @@ mod tests {
             }],
             ..TmpfsQuotaReport::default()
         };
-        let sampled_at = Instant::now() - StatusQuotaProbe::REFRESH_INTERVAL;
+        let sampled_at = Instant::now()
+            .checked_sub(StatusQuotaProbe::REFRESH_INTERVAL)
+            .unwrap();
         let mut probe = StatusQuotaProbe {
             cached: Some((sampled_at, Ok(original))),
             ..StatusQuotaProbe::default()
@@ -23005,7 +23018,9 @@ mod tests {
             Err(StatusQuotaIssue::Pending)
         ));
         tx.send((
-            Instant::now() - StatusQuotaProbe::MAX_AGE,
+            Instant::now()
+                .checked_sub(StatusQuotaProbe::MAX_AGE)
+                .unwrap(),
             Ok(TmpfsQuotaReport::default()),
         ))
         .unwrap();
@@ -26897,7 +26912,7 @@ mod tests {
         let linked = root.join("shortcut/artifact");
         for (paths, expected) in [
             (vec![root.clone()], WalkRejection::Uncovered),
-            (vec![root.clone(), outside.clone()], WalkRejection::Admitted),
+            (vec![root.clone(), outside], WalkRejection::Admitted),
         ] {
             let roots = capture_cleanup_roots(&paths);
             let walk = CleanupWalk::collect(
@@ -27057,7 +27072,7 @@ mod tests {
             DeletionConfig {
                 check_open_files: false,
                 mode: DeletionMode::Quarantine,
-                quarantine_roots: vec![old.clone(), peer.clone()],
+                quarantine_roots: vec![old, peer.clone()],
                 ..DeletionConfig::default()
             },
             None,
@@ -27466,7 +27481,8 @@ mod tests {
         }
 
         fn inode_stats(&self, _path: &Path) -> PalResult<Option<InodeStats>> {
-            if let Some(stats) = self.after_inode.lock().take() {
+            let after = self.after_inode.lock().take();
+            if let Some(stats) = after {
                 *self.stats.lock() = stats;
             }
             Ok(*self.inodes.lock())
@@ -27720,7 +27736,7 @@ mod tests {
         let roots = capture_cleanup_roots(std::slice::from_ref(&base));
         let args = EmergencyArgs {
             yes: true,
-            ballast_dirs: vec![first.clone(), busy.clone()],
+            ballast_dirs: vec![first, busy.clone()],
             ..EmergencyArgs::default()
         };
         let pools = capture_cleanup_roots(&args.ballast_dirs);
@@ -28375,7 +28391,7 @@ mod tests {
                 check_open_files: false,
                 require_identity: true,
                 mode: DeletionMode::Quarantine,
-                quarantine_roots: vec![root.clone()],
+                quarantine_roots: vec![root],
                 ..DeletionConfig::default()
             },
             None,
@@ -29381,7 +29397,7 @@ mod tests {
             size_bytes: score.size_bytes,
             age: score.age,
             classification: score.classification.clone(),
-            signals: Default::default(),
+            signals: storage_ballast_helper::scanner::patterns::StructuralSignals::default(),
             active_references: ActiveReferenceSummary::default(),
             is_open: false,
             excluded: false,

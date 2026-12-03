@@ -308,7 +308,7 @@ impl SpecialLocationRates {
             );
             let measured = estimate
                 .forecast_rate_bytes_per_second
-                .or(shrinking.then_some(immediate_rate))
+                .or_else(|| shrinking.then_some(immediate_rate))
                 .filter(|rate| !estimate.fallback_active && rate.is_finite());
             rate_state.rate = measured
                 .map(|rate| rate.max(0.0))

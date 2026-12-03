@@ -379,6 +379,7 @@ impl NotificationEvent {
 
     /// Short human-readable summary line.
     #[must_use]
+    #[allow(clippy::too_many_lines)]
     pub fn summary(&self) -> String {
         match self {
             Self::PressureChanged {
@@ -4041,7 +4042,10 @@ mod tests {
         let now = Instant::now();
         let expired = quota_event("/tmp", 1000, UserQuotaResource::Bytes);
         let live = quota_event("/tmp", 1001, UserQuotaResource::Bytes);
-        for (event, at) in [(&expired, now - Duration::from_secs(6)), (&live, now)] {
+        for (event, at) in [
+            (&expired, now.checked_sub(Duration::from_secs(6)).unwrap()),
+            (&live, now),
+        ] {
             assert_eq!(
                 manager.notify_at(event, at),
                 NotificationDispatchOutcome::Accepted
@@ -4078,7 +4082,7 @@ mod tests {
 
         let expiry = start + Duration::from_secs(DEFAULT_URGENT_NOTIFY_INTERVAL_SECS);
         let other = quota_event("/tmp", 1001, UserQuotaResource::Bytes);
-        let before_expiry = expiry - Duration::from_nanos(1);
+        let before_expiry = expiry.checked_sub(Duration::from_nanos(1)).unwrap();
         assert_eq!(
             manager.notify_at(&other, before_expiry),
             NotificationDispatchOutcome::Accepted

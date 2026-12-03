@@ -7505,7 +7505,7 @@ impl MonitoringDaemon {
         self.behavior_state.mode
     }
 
-    fn publish_behavior_policy(&mut self) {
+    fn publish_behavior_policy(&self) {
         let mode = self.action_behavior_mode();
         let observations = &self.pressure_observation_recovery;
         let gap_blocks_deletion = (observations.holds_recovery()
@@ -8116,11 +8116,11 @@ impl MonitoringDaemon {
                 Ok(Ok(_)) if !pending.admission.try_start() => ControlAdmission::expired_response(),
                 Ok(Ok(scopes)) => {
                     let paths: Vec<PathBuf> = scopes.iter().flat_map(ScanNowScope::paths).collect();
-                    match self
+                    let queued = self
                         .scan_now_queue
                         .lock()
-                        .enqueue(scopes, CONTROL_CHANNEL_CAP)
-                    {
+                        .enqueue(scopes, CONTROL_CHANNEL_CAP);
+                    match queued {
                         Ok(()) => ControlResponse::success(json!({
                             "queued": true,
                             "paths": paths,
@@ -8230,6 +8230,7 @@ impl MonitoringDaemon {
 
     /// Consume receipts and dispatch only into free native slots. Every lookup
     /// here uses cached routing; the task owns all native validation and I/O.
+    #[allow(clippy::too_many_lines)]
     fn poll_ballast_control(&mut self) {
         // A cancelled automatic worker can finish between pressure ticks.
         // Reap its receipt during the short control wake interval so queued
@@ -8950,7 +8951,18 @@ impl MonitoringDaemon {
         }
         let startup_monitor_tick = self.maybe_write_self_monitor_state(&initial_response);
         if startup_monitor_tick.should_exit_for_rss_hard_limit() {
-            return Err(self.rss_hard_limit_error(startup_monitor_tick));
+            // The state writer is asynchronous, so returning here would exit
+            // before the fatal RSS sample reached the state file. Build (and
+            // log) the error while the logger is alive, then run the tail of
+            // the shutdown sequence: workers and channels do not exist yet,
+            // as in the shutdown-during-startup branch above.
+            let error = self.rss_hard_limit_error(startup_monitor_tick);
+            if let Err(notify_error) = self.platform.service_manager().notify_stopping() {
+                eprintln!("[SBH-DAEMON] sd_notify STOPPING=1 failed: {notify_error}");
+            }
+            let uptime_secs = self.start_time.elapsed().as_secs();
+            self.finish_shutdown("rss hard limit exceeded", uptime_secs);
+            return Err(error);
         }
 
         let (memory_pressure_tx, memory_pressure_rx) =
@@ -12461,7 +12473,7 @@ impl MonitoringDaemon {
         for start in self.ballast_releaser.start_pending(
             &mut self.ballast_coordinator,
             &self.release_controller,
-            context,
+            &context,
             now,
         ) {
             match start {
@@ -12507,7 +12519,7 @@ impl MonitoringDaemon {
         if !current {
             if budget_current && let Some(budget) = budget {
                 self.release_controller
-                    .apply_release_budget(&pool_mount, budget);
+                    .apply_release_budget(&pool_mount, &budget);
             }
             if budget_current && released > 0 {
                 self.ballast_coordinator
@@ -13073,6 +13085,7 @@ impl MonitoringDaemon {
             self.pending_signal_roots
                 .retain(|root| !paths.contains(root));
         }
+        drop(queue);
         if self.pending_signal_roots.is_empty() {
             eprintln!("[SBH-DAEMON] forced scan triggered (SIGUSR1)");
         }
@@ -14562,12 +14575,12 @@ impl ScanSafety {
                         .unclassified_parents
                         .entry(parent.to_owned())
                         .or_insert_with(|| {
-                            if parent.join(".git").exists() {
-                                return true;
-                            }
                             // Reuse the walk's structural evidence only from a completely
                             // enumerated parent. Wide or unreadable parents wait for EOF.
                             const MAX_PARENT_NAMES: usize = 256;
+                            if parent.join(".git").exists() {
+                                return true;
+                            }
                             let Ok(listing) = std::fs::read_dir(parent) else {
                                 return false;
                             };
@@ -18057,20 +18070,18 @@ fn scanner_thread_main(
         }
         if catalog_complete {
             scored.append(&mut awaiting_coverage);
-        } else {
-            if prewalk_stop.is_none()
-                && let Some(unfinished) = completed_walk.as_ref().or(partial_walk.as_ref())
-                && let Some(omitted) = omissions.lock().as_ref()
-            {
-                let mut gaps = unfinished.clone();
-                gaps.extend(omitted.iter().cloned());
-                scan_safety.release_covered(
-                    &mut scored,
-                    awaiting_coverage,
-                    Some(&gaps),
-                    unprocessed_entry.as_deref(),
-                );
-            }
+        } else if prewalk_stop.is_none()
+            && let Some(unfinished) = completed_walk.as_ref().or(partial_walk.as_ref())
+            && let Some(omitted) = omissions.lock().as_ref()
+        {
+            let mut gaps = unfinished.clone();
+            gaps.extend(omitted.iter().cloned());
+            scan_safety.release_covered(
+                &mut scored,
+                awaiting_coverage,
+                Some(&gaps),
+                unprocessed_entry.as_deref(),
+            );
         }
         scan_safety.admit(&mut scored, scanner_index.as_ref());
 
@@ -20359,6 +20370,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn partial_or_unmapped_roots_cannot_park_a_mount_but_positive_findings_still_count() {
         use crate::platform::pal::{MountPoint, PlatformPaths};
 
@@ -20765,6 +20777,7 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[allow(clippy::too_many_lines)]
     fn pending_discovery_fixture_with_gates(
         prior_history: bool,
         reserve_files: Option<usize>,
@@ -20996,6 +21009,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn configured_bootstrap_releases_while_full_discovery_waits_and_preserves_live_budget() {
         use crate::ballast::manager::BallastAvailability;
 
@@ -22342,6 +22356,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn manual_ballast_keeps_control_and_sibling_pools_responsive_while_refill_blocks() {
         let (mut fixture, mount) = ballast_release_fixture();
         let sibling = mount.join("sibling-mount");
@@ -25339,6 +25354,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn pressure_observation_rebinding_rejects_stale_physical_aliases() {
         use crate::platform::pal::{FsStats, MountPoint, PlatformPaths};
 
@@ -39006,6 +39022,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn index_replay_renews_ordinary_directory_blocks_activity_and_process_use() {
         use crate::scanner::index::{CandidateSafetyState, IndexedPruneDecision};
         use crate::scanner::walker::{entry_metadata, identity_for_path};
@@ -39048,7 +39065,7 @@ mod tests {
         };
         let identity = identity_for_path(&cache, false).unwrap();
         let record = CandidateIndexRecord {
-            path: cache.clone(),
+            path: cache,
             identity: identity.into(),
             parent_identity: None,
             parent_mtime_nanos: None,
@@ -43166,6 +43183,7 @@ mod tests {
                 );
             }
             assert!(calibration.suspended("PythonCache", Instant::now()));
+            drop(calibration);
         }
         let mut request = event_test_request_for_config(vec![root], &config.scanner);
         request.pressure_level = PressureLevel::Critical;
@@ -48790,16 +48808,16 @@ mod tests {
         daemon.mount_responses.clear();
         daemon.self_monitor.force_next_write();
         daemon.maybe_write_self_monitor_state(&response);
-        let state = SelfMonitor::read_state(&daemon.config.paths.state_file).unwrap();
-        assert_eq!(state.pressure.mounts.len(), 1);
-        assert!((state.pressure.mounts[0].free_pct - 12.0).abs() < f64::EPSILON);
+        let snapshot = SelfMonitor::read_state(&daemon.config.paths.state_file).unwrap();
+        assert_eq!(snapshot.pressure.mounts.len(), 1);
+        assert!((snapshot.pressure.mounts[0].free_pct - 12.0).abs() < f64::EPSILON);
 
         assert!(daemon.check_pressure().is_err());
         daemon.self_monitor.force_next_write();
         daemon.maybe_write_pressure_state(None);
-        let state = SelfMonitor::read_state(&daemon.config.paths.state_file).unwrap();
-        assert_eq!(state.pressure.overall, "unknown");
-        assert!(state.pressure.mounts.is_empty());
+        let snapshot = SelfMonitor::read_state(&daemon.config.paths.state_file).unwrap();
+        assert_eq!(snapshot.pressure.overall, "unknown");
+        assert!(snapshot.pressure.mounts.is_empty());
     }
 
     #[test]
@@ -51569,7 +51587,7 @@ mod tests {
         };
         let inode = ScanRequest {
             inode_reclaim: Some(InodeReclaimRequest::new(
-                selected.clone(),
+                selected,
                 device,
                 100,
                 20,
@@ -51997,10 +52015,14 @@ mod tests {
         };
         let mut index = ScannerCandidateIndex::new(ctx.clone());
         for score in candidates() {
-            let record =
-                CandidateIndexRecord::from_candidate_score(&score, None, Default::default(), 0)
-                    .unwrap()
-                    .unwrap();
+            let record = CandidateIndexRecord::from_candidate_score(
+                &score,
+                None,
+                crate::scanner::patterns::StructuralSignals::default(),
+                0,
+            )
+            .unwrap()
+            .unwrap();
             index.upsert(record);
         }
         let mut safety = ScanSafety::default();
@@ -52106,7 +52128,7 @@ mod tests {
                 .iter()
                 .enumerate()
                 .filter(|(i, _)| mask & (1 << i) != 0)
-                .map(|(_, gap)| path(*gap))
+                .map(|(_, gap)| path(gap))
                 .collect();
             for popped in [
                 None,
@@ -53329,7 +53351,9 @@ mod tests {
 
         // A rejected reminder also remains due. Logging has its own clock,
         // so repeated delivery attempts cannot turn into an activity storm.
-        let expired = Instant::now() - SWAP_THRASH_WARNING_COOLDOWN;
+        let expired = Instant::now()
+            .checked_sub(SWAP_THRASH_WARNING_COOLDOWN)
+            .unwrap();
         daemon.last_swap_thrash_warning = Some(expired);
         daemon.last_swap_thrash_notification = Some(expired);
         config.enabled = false;

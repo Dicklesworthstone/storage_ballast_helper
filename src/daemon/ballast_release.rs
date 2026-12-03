@@ -285,7 +285,7 @@ impl BallastReleaser {
         &mut self,
         coordinator: &mut BallastPoolCoordinator,
         controller: &BallastReleaseController,
-        context: ReleaseContext,
+        context: &ReleaseContext,
         now: Instant,
     ) -> Vec<std::result::Result<ReleaseStart, (PathBuf, std::io::Error)>> {
         self.requests.retain(|_, request| request.fresh(now));
@@ -615,7 +615,9 @@ mod tests {
             assert_eq!(coordinator.pool_count(), count);
             let context = ReleaseContext {
                 platform: platform.clone(),
-                policy: Arc::new(Mutex::new(PolicyEngine::new(Default::default()))),
+                policy: Arc::new(Mutex::new(PolicyEngine::new(
+                    super::super::policy::PolicyConfig::default(),
+                ))),
                 scanner: Arc::new(RwLock::new(ScannerConfig::default())),
                 shutdown: Arc::new(AtomicBool::new(false)),
             };
@@ -659,7 +661,7 @@ mod tests {
             let starts = releaser.start_pending(
                 &mut self.coordinator,
                 &self.controller,
-                self.context.clone(),
+                &self.context,
                 Instant::now(),
             );
             assert!(starts.iter().all(std::result::Result::is_ok));
@@ -713,7 +715,9 @@ mod tests {
     ) -> (PressureResponse, ForecastRelease) {
         use crate::monitor::ewma::DiskRateEstimator;
         use crate::monitor::pid::{PidConfig, PidPressureController, PressureReading};
-        use crate::monitor::predictive::{PredictiveAction, PredictiveActionPolicy};
+        use crate::monitor::predictive::{
+            PredictiveAction, PredictiveActionPolicy, PredictiveConfig,
+        };
 
         let start = Instant::now()
             .checked_sub(Duration::from_secs(1810))
@@ -739,7 +743,7 @@ mod tests {
             total_bytes: total,
             mount: mount.to_path_buf(),
         };
-        let action = PredictiveActionPolicy::new(Default::default()).evaluate(
+        let action = PredictiveActionPolicy::new(PredictiveConfig::default()).evaluate(
             &estimate,
             reading.free_pct(),
             mount.to_path_buf(),
@@ -837,6 +841,9 @@ mod tests {
     }
 
     #[test]
+    // The closure holds the contended guard until its last statement on
+    // purpose; clippy reads `policy` (a borrow of that guard) as droppable.
+    #[allow(clippy::significant_drop_tightening)]
     fn worker_lock_contention_rechecks_live_authority_before_native_release() {
         use super::super::policy::{ActiveMode, PolicyConfig};
         use std::cell::{Cell, RefCell};

@@ -305,7 +305,7 @@ impl BallastReleaseController {
     pub(crate) fn apply_release_budget(
         &mut self,
         mount_path: &Path,
-        receipt: BallastReleaseBudgetReceipt,
+        receipt: &BallastReleaseBudgetReceipt,
     ) {
         if let Some(before) = receipt.observation {
             self.observe_pool_inventory(mount_path, before);

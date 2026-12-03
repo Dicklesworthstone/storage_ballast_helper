@@ -58,7 +58,7 @@ impl ScanDispatchProgress {
 /// Dropping a refused send, an early-returned batch or its last queued copy
 /// always retires the corresponding pending work.
 #[derive(Debug)]
-pub(crate) struct ScanDispatchReceipt {
+pub struct ScanDispatchReceipt {
     progress: Arc<ScanDispatchProgress>,
 }
 

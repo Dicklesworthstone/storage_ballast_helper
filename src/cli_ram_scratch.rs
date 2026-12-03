@@ -1272,7 +1272,7 @@ mod tests {
         let path = mount.join("build");
         let table = serde_json::json!({"mounts": [{
             "path": mount, "fs_type": "tmpfs", "options": ["rw", "usrquota"],
-            "total": 1000000, "free": 900000, "user_quotas": [
+            "total": 1_000_000, "free": 900_000, "user_quotas": [
                 {"uid": uid, "user": "self", "used_bytes": 980, "block_hard_limit_bytes": 1000}
             ]
         }]});
@@ -1350,7 +1350,7 @@ mod tests {
         let path = mount.join("build");
         let table = serde_json::json!({"mounts": [{
             "path": mount, "fs_type": "tmpfs", "options": ["rw", "usrquota"],
-            "total": 1000000, "free": 900000, "user_quotas": [
+            "total": 1_000_000, "free": 900_000, "user_quotas": [
                 {"uid": uid.wrapping_add(1), "user": "other", "used_bytes": 100, "block_hard_limit_bytes": 100},
                 {"uid": uid, "user": "self", "used_bytes": 90, "block_hard_limit_bytes": 100}
             ]

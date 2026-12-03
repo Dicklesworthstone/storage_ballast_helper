@@ -799,13 +799,13 @@ impl ScannerCandidateIndex {
         else {
             return false;
         };
-        if !self.records.contains_key(&identity) {
-            self.upsert(row);
-        } else {
+        if self.records.contains_key(&identity) {
             if let Some(displaced) = self.paths.get(path).copied() {
                 self.forget_observation(path, displaced);
             }
             self.insert_alias(row);
+        } else {
+            self.upsert(row);
         }
         true
     }
@@ -1349,7 +1349,7 @@ mod tests {
         let mut index = ScannerCandidateIndex::new(context("scoped-alias"));
         index.upsert(observed(&a, 0.8));
         index.upsert(observed(&b, 0.9));
-        let scopes = [original.clone()];
+        let scopes = [original];
         assert_eq!(
             index.ranked_records_within(&scopes, UNIX_EPOCH, 1)[0].path,
             a

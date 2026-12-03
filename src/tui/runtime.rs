@@ -1459,6 +1459,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn without_a_daemon_the_cockpit_confirms_the_pool_before_changing_it() {
         use crate::ballast::manager::BallastManager;
         use crate::core::config::BallastVolumeOverride;
@@ -1468,7 +1469,7 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let mount = temp.path();
         let dir = mount.join("ballast");
-        let state = mount.join("state.json");
+        let state_file = mount.join("state.json");
         let config_path = mount.join("config.toml");
         let stats = FsStats {
             total_bytes: 100 << 30,
@@ -1498,7 +1499,7 @@ mod tests {
         let dir_text = dir.to_str().unwrap();
         let mut config = Config::default();
         config.scanner.root_paths = vec![mount.to_owned()];
-        config.paths.state_file = state.clone();
+        config.paths.state_file = state_file.clone();
         config.paths.ballast_dir = dir.clone();
         config.ballast.file_count = 1;
         config.ballast.file_size_bytes = 1024 * 1024;
@@ -1515,7 +1516,7 @@ mod tests {
         };
         let run = |action: DirectBallastAction, selected_mount: &str, displayed_dir: &str| {
             action.run_with_platform(
-                &state,
+                &state_file,
                 Some(&fallback),
                 selected_mount,
                 displayed_dir,
@@ -1600,6 +1601,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn release_over_the_control_socket_summarises_the_daemon_report() {
         use crate::daemon::control::{
             BallastAction, ControlBackend, ControlCommand, ControlEndpoint, ControlResponse,
@@ -1718,8 +1720,13 @@ mod tests {
             socket,
             token: "wrong".to_string(),
         };
+        // The daemon's own refusal reason is surfaced (988df532), not a
+        // generic "daemon refused".
         let refused = release_ballast_at(&wrong_token, "/data", 1).unwrap_err();
-        assert!(refused.contains("refused"), "{refused}");
+        assert!(
+            refused.contains("token does not match the running daemon's lock file"),
+            "{refused}"
+        );
         server.stop();
     }
 

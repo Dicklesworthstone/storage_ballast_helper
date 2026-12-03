@@ -160,6 +160,7 @@ fn active_cargo(base: &Path, home: &Path) -> ActiveCargo {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn cargo_git_checkouts_clean_preserves_local_work_and_active_clients() {
     #[cfg(target_os = "linux")]
     if std::env::args_os().next().is_some_and(|arg| {

@@ -408,7 +408,7 @@ mod tests {
             assert!(
                 poll_snapshot(
                     &mut quota,
-                    refresh_at - Duration::from_nanos(1),
+                    refresh_at.checked_sub(Duration::from_nanos(1)).unwrap(),
                     refresh_wall - chrono::Duration::nanoseconds(1),
                     || panic!("refreshes must respect start-to-start pacing"),
                     &mut log,
@@ -510,7 +510,9 @@ mod tests {
         );
         entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         let retained_worker = quota.worker.as_ref().unwrap().2.thread().id();
-        let before_expiry = MAX_OBSERVATION_AGE - Duration::from_nanos(1);
+        let before_expiry = MAX_OBSERVATION_AGE
+            .checked_sub(Duration::from_nanos(1))
+            .unwrap();
         let before_wall = sampled + chrono::Duration::from_std(before_expiry).unwrap();
         assert!(
             poll_snapshot(
@@ -887,7 +889,11 @@ mod tests {
                 used: 970, limit: 1000, ..
             }, Some(7)) if to == "Red"
         ));
-        let before_next = quota.next_probe.unwrap() - Duration::from_nanos(1);
+        let before_next = quota
+            .next_probe
+            .unwrap()
+            .checked_sub(Duration::from_nanos(1))
+            .unwrap();
         poll(
             &mut quota,
             before_next,

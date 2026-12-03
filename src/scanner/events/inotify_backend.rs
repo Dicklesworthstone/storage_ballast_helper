@@ -368,6 +368,7 @@ impl LinuxInotifyBackend {
         Ok(())
     }
 
+    #[allow(clippy::too_many_lines)]
     fn handle_event(
         &mut self,
         tracker: &DirtyRootTracker,

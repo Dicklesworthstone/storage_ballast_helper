@@ -1870,6 +1870,7 @@ pub(super) mod tests {
                 while engine.mode() != ActiveMode::Enforce {
                     assert!(engine.promote(), "{change}");
                 }
+                drop(engine);
             }
             assert_eq!(stop.load(Ordering::Acquire), cancelled, "{change}");
             pass.tier.tick_with_policy(
@@ -1934,6 +1935,7 @@ pub(super) mod tests {
             assert!(engine.demote());
             assert!(stop.load(Ordering::Acquire));
             assert!(engine.promote());
+            drop(engine);
         }
         tick(&mut probe, started + Duration::from_secs(1));
         assert!(stop.load(Ordering::Acquire));

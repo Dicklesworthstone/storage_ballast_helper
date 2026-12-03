@@ -41,7 +41,8 @@ fn snapshot(root: &Path) -> BTreeMap<PathBuf, EntrySnapshot> {
         let bytes = if metadata.is_file() {
             assert!(
                 metadata.len() <= 1024 * 1024,
-                "status unexpectedly allocated a large file: {path:?}"
+                "status unexpectedly allocated a large file: {}",
+                path.display()
             );
             fs::read(&path).unwrap()
         } else {
@@ -224,7 +225,7 @@ fn mount_row<'a>(rows: &'a Value, path: &Path) -> &'a Value {
         .unwrap()
         .iter()
         .find(|row| row["path"] == json!(path))
-        .unwrap_or_else(|| panic!("missing mount {path:?}: {rows}"))
+        .unwrap_or_else(|| panic!("missing mount {}: {rows}", path.display()))
 }
 
 fn user_row(mount: &Value, uid: u32) -> &Value {

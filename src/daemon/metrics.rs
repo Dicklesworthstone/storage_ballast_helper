@@ -1271,7 +1271,7 @@ mod tests {
         )));
         assert_eq!(text, render_at(&state, "fixture", now));
         let mut baseline = quota_fixture(now);
-        baseline.tmpfs_quotas = Default::default();
+        baseline.tmpfs_quotas = crate::platform::quota::TmpfsQuotaState::default();
         let nonquota = |text: &str| {
             text.lines()
                 .filter(|line| !line.contains("sbh_tmpfs_quota_"))

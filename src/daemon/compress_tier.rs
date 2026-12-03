@@ -533,6 +533,9 @@ impl CompressTier {
     /// Authorize scheduling and cancellation registration in one policy lock.
     /// This tick never performs native I/O: a blocked worker cannot delay a
     /// demotion, which cancels its next mutation without another monitor tick.
+    // The guard deliberately spans `tick`: releasing it after registration
+    // would let a demotion land between registration and scheduling.
+    #[allow(clippy::significant_drop_tightening)]
     pub(super) fn tick_with_policy(
         &mut self,
         now: Instant,
@@ -2483,6 +2486,7 @@ pub(super) mod tests {
                 while engine.mode() != ActiveMode::Enforce {
                     assert!(engine.promote(), "{change}");
                 }
+                drop(engine);
             }
             assert_eq!(tier.stop.load(Ordering::Acquire), cancelled, "{change}");
             tick(&mut tier);

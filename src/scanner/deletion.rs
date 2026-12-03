@@ -3261,14 +3261,15 @@ fn git_query_output(
         loop {
             let out_done = read_git_query_pipe(&mut stdout, &mut out, limit).ok()?;
             let err_done = read_git_query_pipe(&mut stderr, &mut err, limit).ok()?;
-            if let Some(status) = child.try_wait().ok()? {
-                if out_done && err_done {
-                    return Some(std::process::Output {
-                        status,
-                        stdout: out,
-                        stderr: err,
-                    });
-                }
+            if let Some(status) = child.try_wait().ok()?
+                && out_done
+                && err_done
+            {
+                return Some(std::process::Output {
+                    status,
+                    stdout: out,
+                    stderr: err,
+                });
             }
             if Instant::now() >= deadline {
                 return None;
@@ -4553,25 +4554,24 @@ mod tests {
                     captured.lock().push((id.to_owned(), phase));
                 },
             );
-            match route {
-                "checked" => assert_eq!(
+            if route == "checked" {
+                assert_eq!(
                     executor.delete_candidate_checked(&candidate, None).unwrap(),
                     CheckedDeletion::Deleted,
-                ),
-                _ => {
-                    let plan = executor.plan(vec![candidate]);
-                    let report = if route == "confirmed" {
-                        executor
-                            .execute_confirmed(&plan, None, |_, _| {
-                                Ok::<_, ()>(DeletionConfirmation::Accept)
-                            })
-                            .unwrap()
-                    } else {
-                        executor.execute(&plan, None)
-                    };
-                    assert_eq!(report.items_deleted, 1);
-                    assert_eq!(report.items_failed, 0);
-                }
+                );
+            } else {
+                let plan = executor.plan(vec![candidate]);
+                let report = if route == "confirmed" {
+                    executor
+                        .execute_confirmed(&plan, None, |_, _| {
+                            Ok::<_, ()>(DeletionConfirmation::Accept)
+                        })
+                        .unwrap()
+                } else {
+                    executor.execute(&plan, None)
+                };
+                assert_eq!(report.items_deleted, 1);
+                assert_eq!(report.items_failed, 0);
             }
             let events = events.lock();
             assert_eq!(events.len(), 2);

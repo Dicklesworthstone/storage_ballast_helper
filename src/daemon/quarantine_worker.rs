@@ -1180,6 +1180,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn cancelled_quarantine_completion_retains_incident_without_rearming_a_cleared_generation() {
         use crate::scanner::quarantine::with_purge_sync_error;
 
@@ -1657,6 +1658,7 @@ mod tests {
                             );
                         }
                         assert!(calibrator.suspended("RustTarget", Instant::now()));
+                        drop(calibrator);
                     }
                     _ => unreachable!(),
                 }

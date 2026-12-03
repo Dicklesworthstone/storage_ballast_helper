@@ -381,7 +381,7 @@ mod tests {
                     } else {
                         executor.execute(&plan, None)
                     };
-                    assert_eq!(report.deleted_paths, [sibling.clone()]);
+                    assert_eq!(report.deleted_paths, std::slice::from_ref(&sibling));
                     assert_eq!(
                         report.skipped_by_reason.get("vetoed"),
                         Some(&(1 + usize::from(already_refused)))

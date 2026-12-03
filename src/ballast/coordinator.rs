@@ -691,6 +691,7 @@ pub(crate) struct BallastReleasePlan {
     pub device_id: u64,
 }
 
+#[derive(Clone, Copy)]
 enum ReleaseCount<'a> {
     Automatic(&'a BallastReleasePlan),
     Operator(usize),
@@ -786,6 +787,7 @@ impl BallastRelease {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn run_scoped(
         &mut self,
         device_id: u64,
@@ -1285,10 +1287,7 @@ impl BallastPoolCoordinator {
         if alias.path == owner.path
             || self.pools.contains_key(&alias.path)
             || self.aliases.contains_key(&alias.path)
-            || owner
-                .device
-                .strip_prefix("/dev/")
-                .is_none_or(|device| device.is_empty())
+            || owner.device.strip_prefix("/dev/").is_none_or(str::is_empty)
             || alias.device != owner.device
             || alias.fs_type != owner.fs_type
             || alias.is_ram_backed != owner.is_ram_backed
@@ -1635,6 +1634,7 @@ impl BallastPoolCoordinator {
 
     /// Decide which mounts get a pool (and why the others do not), observing
     /// conventional legacy locations without creating or changing anything.
+    #[allow(clippy::too_many_lines)]
     fn plan_pools(
         config: &BallastConfig,
         watched_paths: &[PathBuf],
@@ -2862,6 +2862,7 @@ mod tests {
         use std::os::unix::fs::{MetadataExt, symlink};
         use std::sync::atomic::{AtomicUsize, Ordering};
 
+        #[allow(clippy::struct_excessive_bools)]
         struct LocalOnlyPlatform {
             owner: MountPoint,
             directory: PathBuf,
@@ -3590,7 +3591,7 @@ mod tests {
             );
 
             let mut controller = BallastReleaseController::new(0);
-            controller.apply_release_budget(mount.path(), budget);
+            controller.apply_release_budget(mount.path(), &budget);
             assert!(controller.cached_pool_history(mount.path()).is_none());
             fs::rename(second.join(".lock.saved"), second.join(".lock")).unwrap();
             for (level, expected) in [(PressureLevel::Orange, 0), (PressureLevel::Red, 2)] {
@@ -3683,10 +3684,7 @@ mod tests {
             let refused_once = Cell::new(false);
             let mut task = coordinator.prepare_release(mount.path()).unwrap();
             let report = task.run(&plan(mount.path(), true), &|| {
-                if !retired_last.exists() && !refused_once.replace(true) {
-                    return false;
-                }
-                true
+                !(!retired_last.exists() && !refused_once.replace(true))
             });
             assert!(refused_once.get());
             assert_eq!(report.files_released, 1);

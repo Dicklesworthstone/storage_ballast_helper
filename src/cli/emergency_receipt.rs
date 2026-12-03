@@ -49,8 +49,10 @@ fn directories() -> Vec<PathBuf> {
 }
 
 /// Stream completed emergency actions from this user's existing default
-/// receipt stores. Neither config nor the daemon ledger is needed. Stores
-/// and records are visited in filesystem order, without allocating a list.
+/// receipt stores.
+///
+/// Neither config nor the daemon ledger is needed. Stores and records are
+/// visited in filesystem order, without allocating a list.
 pub fn visit_default_receipts(visit: impl FnMut(&Path, DateTime<Utc>, Value)) -> io::Result<()> {
     visit_receipts_in(&directories(), is_emergency_completion, visit)
 }
@@ -165,7 +167,8 @@ fn visit_receipts_in(
 }
 
 fn is_owner_private(meta: &fs::Metadata) -> bool {
-    meta.uid() == Uid::effective().as_raw() && meta.mode() & 0o077 == 0
+    // No group or other permission bits: `mode & 0o077 == 0`.
+    meta.uid() == Uid::effective().as_raw() && meta.mode().trailing_zeros() >= 6
 }
 
 fn visit_private_file(
@@ -264,9 +267,11 @@ fn read_receipts(
     })
 }
 
-/// Read an operator-selected copy of a receipt file. Unlike discovery, an
-/// import can be outside a private store and legacy records can lack a clock.
-/// Only complete, bounded JSONL records provide evidence, just as in a store.
+/// Read an operator-selected copy of a receipt file.
+///
+/// Unlike discovery, an import can be outside a private store and legacy
+/// records can lack a clock. Only complete, bounded JSONL records provide
+/// evidence, just as in a store.
 pub fn visit_imported_audit_receipts(path: &Path, visit: impl FnMut(Value)) -> io::Result<()> {
     let file = fs::OpenOptions::new()
         .read(true)
@@ -701,17 +706,18 @@ impl EmergencyReceipts {
         directory: Option<PathBuf>,
         roots: impl IntoIterator<Item = (PathBuf, FsIdentity)>,
     ) -> Self {
-        let directories = if let Some(dir) = directory {
-            vec![Destination::State(dir)]
-        } else {
-            directories()
-                .into_iter()
-                .map(Destination::State)
-                .chain(roots.into_iter().filter_map(|(path, id)| {
-                    (id.kind == FsEntryKind::Directory).then_some(Destination::Target(path, id))
-                }))
-                .collect()
-        };
+        let directories = directory.map_or_else(
+            || {
+                directories()
+                    .into_iter()
+                    .map(Destination::State)
+                    .chain(roots.into_iter().filter_map(|(path, id)| {
+                        (id.kind == FsEntryKind::Directory).then_some(Destination::Target(path, id))
+                    }))
+                    .collect()
+            },
+            |dir| vec![Destination::State(dir)],
+        );
         Self {
             directories,
             output: Mutex::default(),
@@ -1030,7 +1036,7 @@ mod tests {
             let coverage = history.coverage();
             assert_eq!(coverage.records_synced, 1);
             assert_eq!(coverage.records_unconfirmed, 0);
-            assert_eq!(coverage.directories, [dir.clone()]);
+            assert_eq!(coverage.directories, std::slice::from_ref(&dir));
             assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
         }
     }

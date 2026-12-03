@@ -1232,6 +1232,7 @@ fn verified_emergency_skips_quarantine_and_walk_on_an_already_recovered_filesyst
 /// both; inode goals and explicit reserve pools also imply verified recovery.
 #[cfg(unix)]
 #[test]
+#[allow(clippy::too_many_lines)]
 fn verified_emergency_skips_healthy_peers_before_reclaiming_bytes_or_inodes() {
     use storage_ballast_helper::scanner::quarantine::QuarantineStore;
 

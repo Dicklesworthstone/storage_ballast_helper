@@ -12,6 +12,7 @@
 mod common;
 
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -1039,11 +1040,10 @@ fn log_receipt_directory_preserves_audit_phases_without_false_deletion_credit() 
         .collect();
     let path = directory.join("audit.jsonl");
     // The chronological tail must not depend on append order.
-    let lines: String = records
-        .iter()
-        .rev()
-        .map(|record| format!("{record}\n"))
-        .collect();
+    let lines = records.iter().rev().fold(String::new(), |mut out, record| {
+        let _ = writeln!(out, "{record}");
+        out
+    });
     fs::write(&path, lines).unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
     let query = |extra: &[&str]| -> Vec<Value> {
@@ -1474,7 +1474,7 @@ fn emergency_prints_decision_ids_and_writes_no_ledger() {
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
     assert_eq!(events.len(), 2 * candidates.len());
-    for pair in events.chunks_exact(2) {
+    for pair in events.as_chunks::<2>().0 {
         assert_eq!(pair[0]["event"], "emergency_deletion_attempt");
         assert_eq!(pair[0]["outcome"], "attempted");
         assert_eq!(pair[0]["completed"], false);
@@ -1612,7 +1612,10 @@ fn write_emergency_history(state: &Path, name: &str, rows: &[Value]) {
     fs::create_dir_all(&dir).unwrap();
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
     let path = dir.join(name);
-    let lines: String = rows.iter().map(|row| format!("{row}\n")).collect();
+    let lines = rows.iter().fold(String::new(), |mut out, row| {
+        let _ = writeln!(out, "{row}");
+        out
+    });
     fs::write(&path, lines).unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
 }
@@ -1685,7 +1688,7 @@ fn explain_history_selects_receipts_without_config_sqlite_or_existing_artifacts(
     });
     // The newest event is first in its file, and another generation contains
     // an older local clock that is a newer instant than the final line.
-    write_emergency_history(&state, "one.jsonl", &[newest.clone(), oldest.clone()]);
+    write_emergency_history(&state, "one.jsonl", &[newest.clone(), oldest]);
     write_emergency_history(&state, "two.jsonl", std::slice::from_ref(&middle));
     let before = tree_fingerprint(tmp.path());
 

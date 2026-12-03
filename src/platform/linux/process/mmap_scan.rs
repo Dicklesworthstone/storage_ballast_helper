@@ -1624,6 +1624,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn stalled_maps_read_times_out_once_and_its_late_absence_cannot_admit_mutation() {
         use std::io::Write;
         use std::os::unix::net::UnixStream;

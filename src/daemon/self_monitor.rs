@@ -1797,12 +1797,11 @@ impl SelfMonitor {
         };
         if let Some(writer) = &mut self.state_writer {
             writer.submit(self.state_write_sequence, publication);
-            Ok(())
         } else {
             publish_state(&self.state_file_path, &publication)?;
             self.published_sequence = self.state_write_sequence;
-            Ok(())
         }
+        Ok(())
     }
 
     fn pressure_snapshot(&self, pressure: Option<(PressureLevel, f64, &str)>) -> PressureState {

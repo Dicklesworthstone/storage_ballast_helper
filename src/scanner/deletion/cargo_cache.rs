@@ -18,7 +18,7 @@ const MAX_QUERY_OUTPUT: usize = 4 * 1024 * 1024;
 
 /// Each traversal shares one deadline across all checkout proofs. A cache
 /// containing many repositories cannot multiply the subprocess allowance.
-pub(crate) fn managed_checkout_deadline() -> Instant {
+pub fn managed_checkout_deadline() -> Instant {
     Instant::now() + GIT_QUERY_TIMEOUT
 }
 
@@ -77,7 +77,7 @@ pub(super) fn managed_database(_scope: &Path, _dir: &Path, _deadline: Instant) -
     false
 }
 
-pub(crate) fn managed_checkout_marker(root: &Path, marker: &Path, deadline: Instant) -> bool {
+pub fn managed_checkout_marker(root: &Path, marker: &Path, deadline: Instant) -> bool {
     Instant::now() < deadline && checked_checkout(root, marker, deadline).is_some()
 }
 
@@ -87,6 +87,7 @@ fn checked_checkout(_root: &Path, _marker: &Path, _deadline: Instant) -> Option<
 }
 
 #[cfg(unix)]
+#[allow(clippy::too_many_lines)]
 fn checked_checkout(root: &Path, marker: &Path, deadline: Instant) -> Option<()> {
     if root.file_name()? != "checkouts"
         || !crate::scanner::patterns::is_cargo_cache_store(root)
@@ -489,6 +490,7 @@ fn ordinary_index(bytes: &[u8]) -> bool {
 /// cached tree comparison nor --no-filters can execute worktree filters.
 /// Absolute paths are passed as separate arguments in bounded batches.
 #[cfg(unix)]
+#[allow(clippy::too_many_lines)]
 fn raw_worktree_matches(
     checkout: &Path,
     index: &[u8],
@@ -978,6 +980,7 @@ mod tests {
 
     #[test]
     fn managed_cargo_raw_hash_does_not_execute_filters_and_holds_symlinked_parents() {
+        use std::os::unix::fs::PermissionsExt as _;
         let fixture = Fixture::new();
         let index = git(&fixture.checkout, &["ls-files", "-v", "--stage", "-z"]);
         let marker = fixture.checkout.join(".git");
@@ -1016,7 +1019,6 @@ mod tests {
             .is_some()
         );
         // Git stores the owner's executable bit, not "any execute bit".
-        use std::os::unix::fs::PermissionsExt as _;
         let source = fixture.checkout.join("src/lib.rs");
         let object = git(&fixture.checkout, &["rev-parse", "HEAD:src/lib.rs"]);
         let executable = format!("H 100755 {} 0\tsrc/lib.rs\0", object.trim());

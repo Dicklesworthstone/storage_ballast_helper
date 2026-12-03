@@ -341,6 +341,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn configured_bootstrap_restores_physical_history_without_reading_state_or_peer_paths() {
         use crate::ballast::manager::BallastManager;
         use crate::core::config::PathsConfig;

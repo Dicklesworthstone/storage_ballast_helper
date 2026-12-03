@@ -583,7 +583,7 @@ mod tests {
         let platform = platform(temp.path(), "original", false);
         let scope = capture(Arc::clone(&platform), temp.path(), &paths, &config, false);
 
-        let reversed = vec![b.clone(), a.clone()];
+        let reversed = vec![b, a.clone()];
         let reordered = capture(
             Arc::clone(&platform),
             temp.path(),

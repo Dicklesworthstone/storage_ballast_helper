@@ -302,7 +302,7 @@ fn save_with(
         return Err(invalid("scanner checkpoint record limit exceeded"));
     }
     let records = OrderedRecords(&index.records);
-    let aliases = (!index.aliases.is_empty()).then(|| OrderedRecords(&index.aliases));
+    let aliases = (!index.aliases.is_empty()).then_some(OrderedRecords(&index.aliases));
     let integrity_hash = if let Some(aliases) = &aliases {
         integrity_hash(
             &index.context,
@@ -362,6 +362,7 @@ pub(super) fn load(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn load_with_limit(
     path: &Path,
     expected_context: &ScannerIndexContext,
@@ -551,7 +552,7 @@ mod tests {
         let mut old = legacy(&index);
         old.version = 2;
         fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
-        let (loaded, status) = load(&path, index.context.clone());
+        let (loaded, status) = load(&path, index.context);
         assert!(matches!(status, ScannerIndexLoadStatus::Stale(_)));
         assert!(loaded.is_empty());
     }

@@ -179,7 +179,7 @@ mod inode_replay_tests {
         // binding. Only the persisted shortlist evidence below is synthetic;
         // the alias must pass the production native binding renewal.
         let input = CandidateInput {
-            path: path.clone(),
+            path,
             size_bytes: 0,
             age: Duration::ZERO,
             classification: ArtifactClassification::unknown(),

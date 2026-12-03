@@ -1255,7 +1255,7 @@ impl ReclaimableAllocation {
                 let links = self
                     .shared
                     .entry((meta.dev(), meta.ino()))
-                    .or_insert(LinkAllocation {
+                    .or_insert_with(|| LinkAllocation {
                         observed: 0,
                         required: meta.nlink(),
                         bytes,
@@ -2980,6 +2980,7 @@ impl DirWindows {
                 scopes.insert(path.to_owned());
             }
         }
+        drop(state);
     }
 }
 

@@ -267,7 +267,8 @@ mod tests {
         let (release, wait) = mpsc::channel();
         let mut writer = LatestWriter::start(
             move |_| {
-                let _held = &worker_lease;
+                // Capture the lease so it lives exactly as long as this writer.
+                let _ = &worker_lease;
                 entered.send(()).unwrap();
                 wait.recv().unwrap();
                 Ok(())

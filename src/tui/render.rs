@@ -6504,7 +6504,8 @@ mod tests {
             .mounts
             .clear();
         assert!(quota_presentation(&model, now).is_none());
-        model.daemon_state.as_mut().unwrap().tmpfs_quotas = Default::default();
+        model.daemon_state.as_mut().unwrap().tmpfs_quotas =
+            crate::platform::quota::TmpfsQuotaState::default();
         assert!(quota_presentation(&model, now).is_none());
     }
 

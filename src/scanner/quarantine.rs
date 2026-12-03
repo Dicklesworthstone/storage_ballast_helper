@@ -748,17 +748,18 @@ impl QuarantineStore {
                 let recovery_failure =
                     QuarantineRecoveryFailure::from_error(&e, admitted_device, Instant::now());
                 let recovery_cause = recovery_failure.as_ref().map(|failure| failure.cause);
-                let failures = if let Some(failure) = &recovery_failure {
-                    // Publish revocation before best-effort native bookkeeping
-                    // or another entry. A filesystem failure is not an artifact
-                    // defect and must remain retryable after mount recovery.
-                    if let Some(observer) = recovery {
-                        observer(failure);
-                    }
-                    1
-                } else {
-                    self.note_stuck(record, &e.to_string(), now_unix).failures
-                };
+                let failures = recovery_failure.as_ref().map_or_else(
+                    || self.note_stuck(record, &e.to_string(), now_unix).failures,
+                    |failure| {
+                        // Publish revocation before best-effort native bookkeeping
+                        // or another entry. A filesystem failure is not an artifact
+                        // defect and must remain retryable after mount recovery.
+                        if let Some(observer) = recovery {
+                            observer(failure);
+                        }
+                        1
+                    },
+                );
                 let code = e.code().to_string();
                 let error = e.to_string();
                 out.failures.push(DrainFailure {

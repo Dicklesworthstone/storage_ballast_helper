@@ -350,7 +350,7 @@ impl UncoveredMountTracker {
             };
             if !aliases.iter().any(|alias| alias.path == observation.mount) {
                 retired.push(observation.mount.clone());
-                observation.mount = aliases[0].path.clone();
+                observation.mount.clone_from(&aliases[0].path);
                 observation.unknown = true;
             }
             true
@@ -986,7 +986,11 @@ mod tests {
         // Path and filesystem type match, but these healthy counters still
         // belong to the old device and must not become the new owner's state.
         let replaced_at = start + UNCOVERED_REFRESH_INTERVAL;
-        let cached_old = native_observation(&old, 50, replaced_at - Duration::from_secs(1));
+        let cached_old = native_observation(
+            &old,
+            50,
+            replaced_at.checked_sub(Duration::from_secs(1)).unwrap(),
+        );
         let replaced = tracker
             .poll(
                 Some(std::slice::from_ref(&new)),

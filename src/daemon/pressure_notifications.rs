@@ -1151,7 +1151,7 @@ mod tests {
             matches!(&notices[0], NotificationEvent::UserQuotaPressureChanged {
             mount, uid: 1000, user, resource: UserQuotaResource::Bytes,
             used: 970, limit: 1000, used_pct, from, to,
-        } if mount == "/dev/shm" && user == "dev-1000" && *used_pct == 97.0
+        } if mount == "/dev/shm" && user == "dev-1000" && (*used_pct - 97.0).abs() < f64::EPSILON
             && from == "Green" && to == "Red")
         );
         assert!(
