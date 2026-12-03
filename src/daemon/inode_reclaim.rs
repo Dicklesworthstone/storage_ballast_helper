@@ -686,8 +686,9 @@ mod tests {
     fn scope_rejects_child_escape_root_retarget_and_both_exclusion_spellings() {
         use std::os::unix::fs::symlink;
         let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("root");
-        let outside = temp.path().join("outside");
+        let base = fs::canonicalize(temp.path()).unwrap_or_else(|_| temp.path().to_path_buf());
+        let root = base.join("root");
+        let outside = base.join("outside");
         fs::create_dir(&root).unwrap();
         fs::create_dir(&outside).unwrap();
         let own = candidate(root.join("target"));
@@ -713,10 +714,10 @@ mod tests {
             Err(SkipReason::PolicyChanged)
         );
 
-        let alias = temp.path().join("alias");
+        let alias = base.join("alias");
         symlink(&root, &alias).unwrap();
         let alias_request = InodeReclaimRequest::new(
-            temp.path().to_path_buf(),
+            base.clone(),
             own.identity.unwrap().device_id,
             10_000,
             1_050,
@@ -741,7 +742,7 @@ mod tests {
                 .authorize_scope(&alias.join("target"), &scanner)
                 .is_ok()
         );
-        fs::rename(&alias, temp.path().join("saved-alias")).unwrap();
+        fs::rename(&alias, base.join("saved-alias")).unwrap();
         symlink(&outside, &alias).unwrap();
         assert_eq!(
             alias_request.authorize_scope(&foreign.path, &scanner),

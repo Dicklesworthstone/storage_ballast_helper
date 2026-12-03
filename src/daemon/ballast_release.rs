@@ -550,14 +550,17 @@ mod tests {
     impl Fixture {
         fn new(count: usize) -> Self {
             let directory = tempfile::tempdir().unwrap();
+            let base = fs::canonicalize(directory.path())
+                .unwrap_or_else(|_| directory.path().to_path_buf());
             let mounts: Vec<_> = (0..count)
-                .map(|index| directory.path().join(format!("mount-{index}")))
+                .map(|index| base.join(format!("mount-{index}")))
                 .collect();
             let mut stats = HashMap::new();
             let mut mount_points = Vec::new();
             for (index, mount) in mounts.iter().enumerate() {
                 let pool = mount.join(".sbh/ballast");
                 fs::create_dir_all(&pool).unwrap();
+                fs::write(pool.join(".lock"), b"").unwrap();
                 for slot in 1..=2 {
                     // Configured damaged regular reserve is still releasable.
                     fs::write(

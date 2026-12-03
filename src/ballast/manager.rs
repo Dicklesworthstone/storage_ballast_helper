@@ -1037,12 +1037,14 @@ impl BallastManager {
     }
 
     fn local_snapshot_release_warnings(&self) -> Vec<String> {
-        let Ok(capacity) = self.platform.capacity(&self.ballast_dir) else {
+        // Use the local native observation path so emergency/bootstrap release
+        // never triggers optional global APFS capacity metadata probes.
+        let Ok(stats) = self.platform.observe_fs_stats(&self.ballast_dir) else {
             return Vec::new();
         };
         let Ok(snapshots) = self
             .platform
-            .local_time_machine_snapshots(&capacity.mount_point)
+            .local_time_machine_snapshots(&stats.mount_point)
         else {
             return Vec::new();
         };
@@ -1051,7 +1053,7 @@ impl BallastManager {
         }
 
         vec![time_machine_snapshot_release_warning(
-            &capacity.mount_point,
+            &stats.mount_point,
             &snapshots,
         )]
     }
@@ -1662,7 +1664,8 @@ mod tests {
         use std::os::unix::fs::{MetadataExt, symlink};
 
         let root = tempfile::tempdir().unwrap();
-        let pool = root.path().join("pool");
+        let base = fs::canonicalize(root.path()).unwrap_or_else(|_| root.path().to_path_buf());
+        let pool = base.join("pool");
         let mut manager = BallastManager::new_unfloored(pool.clone(), small_config()).unwrap();
         assert_eq!(manager.provision(None).unwrap().files_created, 3);
         let slot = |index| pool.join(ballast_file_name(index));
@@ -1776,7 +1779,8 @@ mod tests {
 
         for denied in [false, true] {
             let root = tempfile::tempdir().unwrap();
-            let pool = root.path().join("pool");
+            let base = fs::canonicalize(root.path()).unwrap_or_else(|_| root.path().to_path_buf());
+            let pool = base.join("pool");
             let mut manager = BallastManager::new_unfloored(pool.clone(), small_config()).unwrap();
             assert_eq!(manager.provision(None).unwrap().files_created, 3);
             let last = pool.join(ballast_file_name(3));

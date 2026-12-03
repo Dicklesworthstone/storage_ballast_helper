@@ -44725,9 +44725,16 @@ mod tests {
             let all_paths: std::collections::BTreeSet<_> =
                 records.iter().map(|record| record.path.clone()).collect();
             assert_eq!(all_paths.len(), records.len(), "no duplicate indexed paths");
+            let is_veto = |record: &CandidateIndexRecord| {
+                matches!(
+                    record.safety_state,
+                    crate::scanner::index::CandidateSafetyState::Vetoed
+                        | crate::scanner::index::CandidateSafetyState::ActiveReference
+                )
+            };
             let indexed: std::collections::BTreeSet<_> = records
                 .iter()
-                .filter(|record| !record.safety_state.is_veto())
+                .filter(|record| !is_veto(record))
                 .map(|record| record.path.clone())
                 .collect();
             // Non-candidate index entries must only be persisted veto safety
@@ -44735,7 +44742,7 @@ mod tests {
             assert!(
                 records
                     .iter()
-                    .filter(|record| record.safety_state.is_veto())
+                    .filter(|record| is_veto(record))
                     .all(|record| record.score.is_none()),
                 "veto-only safety bindings must not carry candidate scores"
             );
@@ -45907,6 +45914,7 @@ mod tests {
         let replayed = run_scan(
             temp.path(),
             &root,
+            PressureLevel::Orange,
             ArtifactCertainty::Likely,
             1,
             "index-open.json",
@@ -45950,6 +45958,7 @@ mod tests {
         let walked = run_scan(
             temp.path(),
             &cargo_root,
+            PressureLevel::Orange,
             ArtifactCertainty::Likely,
             1,
             "index-cargo.json",
@@ -45962,6 +45971,7 @@ mod tests {
         let replayed_target = run_scan(
             temp.path(),
             &cargo_root,
+            PressureLevel::Orange,
             ArtifactCertainty::Likely,
             1,
             "index-cargo.json",
@@ -45996,6 +46006,7 @@ mod tests {
         let paced = run_scan(
             temp.path(),
             &cargo_root,
+            PressureLevel::Orange,
             ArtifactCertainty::Likely,
             2,
             "index-cargo.json",

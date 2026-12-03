@@ -2950,17 +2950,17 @@ mod tests {
         #[test]
         fn configured_alias_opens_existing_reserve_without_global_or_legacy_probes() {
             let root = tempfile::tempdir().unwrap();
-            let directory = root.path().join("active");
-            let alias = root.path().join("selected");
-            let legacy = root.path().join(BALLAST_SUBDIR);
+            let base = fs::canonicalize(root.path()).unwrap_or_else(|_| root.path().to_path_buf());
+            let directory = base.join("active");
+            let alias = base.join("selected");
+            let legacy = base.join(BALLAST_SUBDIR);
             provision(&directory);
             provision(&legacy);
             symlink(&directory, &alias).unwrap();
-            let platform: Arc<dyn Platform> =
-                Arc::new(LocalOnlyPlatform::new(root.path(), &directory));
+            let platform: Arc<dyn Platform> = Arc::new(LocalOnlyPlatform::new(&base, &directory));
             let mut config = tiny_ballast_config();
             config.overrides.insert(
-                root.path().display().to_string(),
+                base.display().to_string(),
                 BallastVolumeOverride {
                     file_count: Some(2),
                     ..BallastVolumeOverride::default()
@@ -2972,9 +2972,9 @@ mod tests {
                 )
                 .unwrap()
                 .unwrap();
-            assert_eq!(owner.path, root.path());
+            assert_eq!(owner.path, base);
             assert_eq!(coordinator.pool_count(), 1);
-            let pool = coordinator.pool_for_mount(root.path()).unwrap();
+            let pool = coordinator.pool_for_mount(&base).unwrap();
             assert_eq!(pool.ballast_dir, directory);
             assert_eq!(
                 pool.expected_count(),
@@ -2987,7 +2987,7 @@ mod tests {
                 "verified surplus stays releasable"
             );
             assert!(pool.stranded_files().is_empty());
-            let mut release = coordinator.prepare_release(root.path()).unwrap();
+            let mut release = coordinator.prepare_release(&base).unwrap();
             assert_eq!(release.run_manual(1, &|| true).files_released, 1);
             assert!(coordinator.finish_release(release));
             assert_eq!(
@@ -3278,15 +3278,13 @@ mod tests {
         #[test]
         fn stranded_only_release_publishes_fresh_managed_inventory() {
             let (mount, mut coordinator, _) = fixture(true);
+            let stranded_dir = fs::canonicalize(mount.path().join(BALLAST_SUBDIR))
+                .unwrap_or_else(|_| mount.path().join(BALLAST_SUBDIR));
             let mut task = coordinator.prepare_release(mount.path()).unwrap();
             fs::remove_file(mount.path().join("active/SBH_BALLAST_FILE_00003.dat")).unwrap();
             let report = task.run(&plan(mount.path(), false), &|| true);
             assert_eq!(report.files_released, 1);
-            assert!(
-                report.released[0]
-                    .0
-                    .starts_with(mount.path().join(BALLAST_SUBDIR))
-            );
+            assert!(report.released[0].0.starts_with(&stranded_dir));
             assert!(task.observations().is_some());
             assert!(coordinator.finish_release(task));
             let pool = coordinator.pool_for_mount(mount.path()).unwrap();
@@ -3298,6 +3296,8 @@ mod tests {
         #[test]
         fn absent_managed_directory_can_publish_completed_stranded_inventory() {
             let (mount, mut coordinator, _) = fixture(true);
+            let stranded_dir = fs::canonicalize(mount.path().join(BALLAST_SUBDIR))
+                .unwrap_or_else(|_| mount.path().join(BALLAST_SUBDIR));
             let managed = mount.path().join("active");
             fs::remove_dir_all(&managed).unwrap();
             let mut task = coordinator.prepare_release(mount.path()).unwrap();
@@ -3307,7 +3307,7 @@ mod tests {
                 report
                     .released
                     .iter()
-                    .all(|(path, _)| { path.starts_with(mount.path().join(BALLAST_SUBDIR)) })
+                    .all(|(path, _)| path.starts_with(&stranded_dir))
             );
             assert!(
                 task.observations().is_none(),

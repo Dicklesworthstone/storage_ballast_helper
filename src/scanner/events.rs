@@ -1441,7 +1441,8 @@ mod tests {
     #[test]
     fn recursive_plan_covers_nested_directories_within_budget() {
         let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().join("root");
+        let base = fs::canonicalize(tmp.path()).unwrap_or_else(|_| tmp.path().to_path_buf());
+        let root = base.join("root");
         fs::create_dir(&root).unwrap();
         fs::create_dir(root.join("a")).unwrap();
         fs::create_dir(root.join("a").join("b")).unwrap();
@@ -1465,7 +1466,8 @@ mod tests {
     #[test]
     fn watch_budget_exhaustion_marks_the_frontier_dirty_not_the_root() {
         let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().join("root");
+        let base = fs::canonicalize(tmp.path()).unwrap_or_else(|_| tmp.path().to_path_buf());
+        let root = base.join("root");
         fs::create_dir(&root).unwrap();
         fs::create_dir(root.join("a")).unwrap();
         fs::create_dir(root.join("a").join("b")).unwrap();
@@ -1505,7 +1507,8 @@ mod tests {
     #[test]
     fn hot_directories_win_the_remaining_budget() {
         let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().join("root");
+        let base = fs::canonicalize(tmp.path()).unwrap_or_else(|_| tmp.path().to_path_buf());
+        let root = base.join("root");
         let cold = root.join("a").join("cold");
         let hot = root.join("b").join("hot");
         fs::create_dir_all(&cold).unwrap();
