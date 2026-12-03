@@ -1760,8 +1760,20 @@ for the cancellation and shared resource-allowance rules.
 
 Queued deletion batches also recheck policy and dry-run before each candidate
 mutation. Enforce-to-Canary transitions defer the remaining candidates for
-fresh quota evaluation. Temporary policy refusals do not create per-path
+fresh quota evaluation. A pause, fallback, or kill-switch transition revokes
+the batch's existing approvals even if Enforce resumes before native preflight
+returns; later work requires a fresh policy evaluation.
+Temporary policy refusals do not create per-path
 backoff, and batches already planned as dry-runs retain their preview counts.
+
+If quarantine removal encounters filesystem-level `EROFS` or `ENOSPC`, the
+sweep stops and immediately holds candidate and quarantine deletion for the
+observed filesystem, or for the affected path while its filesystem is unresolved.
+The daemon then uses its recovery and write-probe path. These incidents do not
+give the artifact a one-hour stuck-entry cooldown, so a successful recovery
+probe permits a fresh attempt. Ordinary per-entry permission failures still
+allow eligible peers to proceed; read-only namespace restrictions remain
+distinct from a read-only filesystem.
 
 RAM- and inode-only pressure apply their narrower artifact rules to held
 payloads too. A record needs a known structural category and a stored

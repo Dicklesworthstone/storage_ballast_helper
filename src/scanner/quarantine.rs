@@ -20,11 +20,12 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
 use crate::core::errors::{Result, SbhError};
+use crate::scanner::deletion::{RecoveryCause, error_recovery_cause, read_only_is_mount_local};
 use crate::scanner::patterns::ArtifactCategory;
 use crate::scanner::protection::{MARKER_FILENAME, create_marker};
 
@@ -59,6 +60,43 @@ const MAX_PURGE_FAILURES: u32 = 5;
 /// `json`, so `records()` can never mistake it for a record.
 const STUCK_EXTENSION: &str = "stuck";
 
+#[cfg(test)]
+std::thread_local! {
+    static PURGE_SYNC_ERROR: std::cell::RefCell<Option<(PathBuf, i32)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Fail one real purge-intent sync on this thread, restoring the hook on panic.
+#[cfg(test)]
+pub(crate) fn with_purge_sync_error<T>(payload: &Path, errno: i32, run: impl FnOnce() -> T) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            PURGE_SYNC_ERROR.with(|fault| *fault.borrow_mut() = None);
+        }
+    }
+    PURGE_SYNC_ERROR.with(|fault| {
+        assert!(fault.borrow().is_none(), "nested purge sync fault");
+        *fault.borrow_mut() = Some((payload.to_path_buf(), errno));
+    });
+    let _reset = Reset;
+    run()
+}
+
+#[cfg(test)]
+fn purge_sync_error(payload: &Path) -> Option<io::Error> {
+    PURGE_SYNC_ERROR.with(|fault| {
+        let mut fault = fault.borrow_mut();
+        if fault.as_ref().is_some_and(|(path, _)| path == payload) {
+            fault
+                .take()
+                .map(|(_, errno)| io::Error::from_raw_os_error(errno))
+        } else {
+            None
+        }
+    })
+}
+
 /// One entry a drain could not unlink, with the reason.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DrainFailure {
@@ -72,7 +110,45 @@ pub struct DrainFailure {
     pub code: String,
     /// The underlying error.
     pub error: String,
+    /// A filesystem incident stops the drain without an artifact cooldown.
+    pub recovery_cause: Option<RecoveryCause>,
 }
+
+/// A native filesystem refusal, retained independently of purge authority.
+/// Device evidence is present only after admission read the locked manifest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct QuarantineRecoveryFailure {
+    pub(crate) path: PathBuf,
+    pub(crate) device_id: Option<u64>,
+    pub(crate) failed_at: Instant,
+    pub(crate) cause: RecoveryCause,
+}
+
+impl QuarantineRecoveryFailure {
+    pub(crate) fn from_error(
+        error: &SbhError,
+        device_id: Option<u64>,
+        failed_at: Instant,
+    ) -> Option<Self> {
+        let cause = error_recovery_cause(error)?;
+        let SbhError::Io { path, .. } = error else {
+            return None;
+        };
+        // A read-only bind in the daemon's namespace needs a unit fix, not
+        // ballast release or a recovery hold on the writable superblock.
+        if cause == RecoveryCause::ReadOnly && read_only_is_mount_local(path) {
+            return None;
+        }
+        Some(Self {
+            path: path.clone(),
+            device_id,
+            failed_at,
+            cause,
+        })
+    }
+}
+
+type QuarantineRecoveryObserver<'a> = dyn FnMut(&QuarantineRecoveryFailure) + 'a;
 
 /// How [`QuarantineStore::sweep`] drains a store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -145,8 +221,10 @@ pub(crate) type QuarantineReceiptObserver<'a> =
 
 /// What a drain actually managed to do.
 ///
-/// Drains are best-effort per entry: a single unremovable entry must never
-/// abort the batch. Before this existed the drains propagated the first
+/// Drains are best-effort per entry: an artifact refusal must not abort the
+/// batch. A native filesystem incident stops it until recovery instead of
+/// assigning each remaining artifact a cooldown. Before this existed the
+/// drains propagated the first
 /// per-entry error with `?`, and because `records()` is sorted oldest-first
 /// and the sweep re-enters from the top every minute, one stuck entry wedged
 /// the whole store permanently while `sbh status` still read green.
@@ -578,7 +656,8 @@ impl QuarantineStore {
 
     /// Try one selected entry. Return false when a budget pause or transient
     /// contention yields the drain; genuine per-entry failures still let the
-    /// batch continue. Never record an admission wait as a stuck payload.
+    /// batch continue. Filesystem incidents stop it without a payload cooldown.
+    /// Never record an admission wait as a stuck payload.
     fn try_purge(
         &self,
         record: &QuarantineRecord,
@@ -609,7 +688,7 @@ impl QuarantineStore {
         select: &mut impl FnMut(&QuarantineRecord) -> bool,
         gate: &mut impl FnMut(&QuarantineRecord) -> bool,
     ) -> bool {
-        self.try_purge_with_receipts(record, now_unix, out, budget, select, gate, None)
+        self.try_purge_with_receipts(record, now_unix, out, budget, select, gate, None, None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -622,12 +701,17 @@ impl QuarantineStore {
         select: &mut impl FnMut(&QuarantineRecord) -> bool,
         gate: &mut impl FnMut(&QuarantineRecord) -> bool,
         receipt: Option<&mut QuarantineReceiptObserver<'_>>,
+        recovery: Option<&mut QuarantineRecoveryObserver<'_>>,
     ) -> bool {
         // Selection runs on the fresh locked manifest, including subsequent
         // checkpoints within a partial payload. An ineligible oldest record
         // must not prevent later eligible records from relieving pressure.
         let mut filtered = false;
+        let mut admitted_device = None;
         let mut admit = |fresh: &QuarantineRecord| {
+            // This manifest was reopened beneath the locked store. Discovery
+            // hints alone cannot assign an earlier lock/read failure a device.
+            admitted_device = Some(fresh.device_id);
             if select(fresh) {
                 gate(fresh)
             } else {
@@ -661,16 +745,33 @@ impl QuarantineStore {
                 return false;
             }
             Err(e) => {
+                let recovery_failure =
+                    QuarantineRecoveryFailure::from_error(&e, admitted_device, Instant::now());
+                let recovery_cause = recovery_failure.as_ref().map(|failure| failure.cause);
+                let failures = if let Some(failure) = &recovery_failure {
+                    // Publish revocation before best-effort native bookkeeping
+                    // or another entry. A filesystem failure is not an artifact
+                    // defect and must remain retryable after mount recovery.
+                    if let Some(observer) = recovery {
+                        observer(failure);
+                    }
+                    1
+                } else {
+                    self.note_stuck(record, &e.to_string(), now_unix).failures
+                };
                 let code = e.code().to_string();
                 let error = e.to_string();
-                let marker = self.note_stuck(record, &error, now_unix);
                 out.failures.push(DrainFailure {
                     decision_id: record.decision_id.clone(),
                     path: record.quarantine_path.clone(),
-                    failures: marker.failures,
+                    failures,
                     code,
                     error,
+                    recovery_cause,
                 });
+                if recovery_cause.is_some() {
+                    return false;
+                }
             }
         }
         true
@@ -982,9 +1083,11 @@ impl QuarantineStore {
             &mut select,
             &mut gate,
             Some(&mut receipt),
+            None,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn drain_pressure_records(
         &self,
         records: &[QuarantineRecord],
@@ -993,6 +1096,7 @@ impl QuarantineStore {
         select: &mut impl FnMut(&QuarantineRecord) -> bool,
         gate: &mut impl FnMut(&QuarantineRecord) -> bool,
         mut receipt: Option<&mut QuarantineReceiptObserver<'_>>,
+        mut recovery: Option<&mut QuarantineRecoveryObserver<'_>>,
     ) -> DrainOutcome {
         let mut drained = DrainOutcome::default();
         let mut budget = PurgeBudget::bounded(DEFAULT_DRAIN_WORK);
@@ -1011,6 +1115,7 @@ impl QuarantineStore {
                 select,
                 gate,
                 receipt.as_deref_mut(),
+                recovery.as_deref_mut(),
             );
             if !keep_going {
                 break;
@@ -1060,12 +1165,43 @@ impl QuarantineStore {
         &self,
         now_unix: u64,
         mode: SweepMode,
+        select: impl FnMut(&QuarantineRecord) -> bool,
+        pressure_gate: impl FnMut(&QuarantineRecord) -> bool,
+        maintenance_select: impl FnMut(&QuarantineRecord) -> bool,
+        maintenance_gate: impl FnMut(&QuarantineRecord) -> bool,
+    ) -> Result<SweepOutcome> {
+        self.sweep_with_filters_gates_and_recovery(
+            now_unix,
+            mode,
+            select,
+            pressure_gate,
+            maintenance_select,
+            maintenance_gate,
+            |_| {},
+        )
+    }
+
+    /// Publish a typed filesystem incident before bookkeeping or later entries.
+    /// Inventory failures have no admitted device. The observer must retain
+    /// revocation even after cancellation and must not perform native I/O.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn sweep_with_filters_gates_and_recovery(
+        &self,
+        now_unix: u64,
+        mode: SweepMode,
         mut select: impl FnMut(&QuarantineRecord) -> bool,
         mut pressure_gate: impl FnMut(&QuarantineRecord) -> bool,
         mut maintenance_select: impl FnMut(&QuarantineRecord) -> bool,
         mut maintenance_gate: impl FnMut(&QuarantineRecord) -> bool,
+        mut recovery: impl FnMut(&QuarantineRecoveryFailure),
     ) -> Result<SweepOutcome> {
-        let records = self.records()?;
+        let records = self.records().inspect_err(|error| {
+            if let Some(failure) =
+                QuarantineRecoveryFailure::from_error(error, None, Instant::now())
+            {
+                recovery(&failure);
+            }
+        })?;
         let mut held = records
             .iter()
             .map(|r| r.size_bytes)
@@ -1082,6 +1218,7 @@ impl QuarantineStore {
                     &mut select,
                     &mut pressure_gate,
                     None,
+                    Some(&mut recovery),
                 );
             }
             SweepMode::Maintenance { cap_bytes } => {
@@ -1094,13 +1231,15 @@ impl QuarantineStore {
                         continue;
                     }
                     let before = drained.entries;
-                    keep_going = self.try_purge_with_filter(
+                    keep_going = self.try_purge_with_receipts(
                         entry,
                         now_unix,
                         &mut drained,
                         &mut budget,
                         &mut maintenance_select,
                         &mut maintenance_gate,
+                        None,
+                        Some(&mut recovery),
                     );
                     if drained.entries > before {
                         purged.insert(entry.decision_id.as_str());
@@ -1128,13 +1267,15 @@ impl QuarantineStore {
                             capped.skipped_stuck += 1;
                             continue;
                         }
-                        if !self.try_purge_with_filter(
+                        if !self.try_purge_with_receipts(
                             entry,
                             now_unix,
                             &mut capped,
                             &mut budget,
                             &mut maintenance_select,
                             &mut maintenance_gate,
+                            None,
+                            Some(&mut recovery),
                         ) {
                             break;
                         }
@@ -1402,6 +1543,99 @@ mod tests {
             "{err}"
         );
         assert!(target.exists());
+    }
+
+    #[test]
+    fn filesystem_incidents_stop_sweeps_without_artifact_cooldowns() {
+        for mode in ["pressure", "ttl", "cap"] {
+            for (errno, cause) in [
+                (libc::ENOSPC, Some(RecoveryCause::NoSpace)),
+                (libc::EROFS, Some(RecoveryCause::ReadOnly)),
+                (libc::EACCES, None),
+            ] {
+                let directory = tempfile::tempdir().unwrap();
+                let store = QuarantineStore::under(directory.path());
+                let first = store
+                    .quarantine(
+                        &tree(directory.path(), "a/target", 1),
+                        "a",
+                        100,
+                        if mode == "ttl" {
+                            Duration::ZERO
+                        } else {
+                            Duration::from_hours(24)
+                        },
+                        None,
+                    )
+                    .unwrap();
+                let second = store
+                    .quarantine(
+                        &tree(directory.path(), "b/target", 1),
+                        "b",
+                        100,
+                        Duration::from_hours(24),
+                        None,
+                    )
+                    .unwrap();
+                let sweep_mode = if mode == "pressure" {
+                    SweepMode::Pressure
+                } else {
+                    SweepMode::Maintenance { cap_bytes: Some(0) }
+                };
+                let now = second.quarantined_at;
+                let mut incidents = Vec::new();
+                let swept = with_purge_sync_error(&first.quarantine_path, errno, || {
+                    store.sweep_with_filters_gates_and_recovery(
+                        now,
+                        sweep_mode,
+                        |_| true,
+                        |_| true,
+                        |_| true,
+                        |_| true,
+                        |failure| {
+                            // Delivery precedes stuck bookkeeping and any
+                            // same-store sibling mutation.
+                            assert!(!store.stuck_path("a").exists());
+                            assert!(second.quarantine_path.exists());
+                            incidents.push(failure.clone());
+                        },
+                    )
+                })
+                .unwrap();
+                assert_eq!(swept.drained.failures.len(), 1, "{mode}: {errno}");
+                assert_eq!(swept.drained.failures[0].recovery_cause, cause);
+                assert!(first.quarantine_path.exists());
+                assert!(!swept.drained.budget_exhausted);
+                if cause.is_some() {
+                    assert_eq!(swept.drained.counts(), (0, 0), "{mode}: {errno}");
+                    assert_eq!(swept.held_bytes, 200);
+                    assert_eq!(incidents.len(), 1);
+                    assert_eq!(incidents[0].path, first.quarantine_path);
+                    assert_eq!(incidents[0].device_id, Some(first.device_id));
+                    assert!(second.quarantine_path.exists());
+                    assert!(store.stuck_entries().unwrap().is_empty());
+                    // Fresh authority after recovery can retry immediately,
+                    // without an hour-long artifact hold.
+                    assert_eq!(
+                        store.sweep(now, sweep_mode).unwrap().drained.counts(),
+                        (2, 200)
+                    );
+                    assert!(store.records().unwrap().is_empty());
+                } else {
+                    // Permission failures retain per-entry isolation: later
+                    // eligible payloads proceed and only this artifact cools.
+                    assert!(incidents.is_empty());
+                    assert_eq!(swept.drained.counts(), (1, 100));
+                    assert!(!second.quarantine_path.exists());
+                    assert_eq!(store.stuck_entries().unwrap().len(), 1);
+                    assert_eq!(
+                        store.sweep(now, sweep_mode).unwrap().drained.counts(),
+                        (0, 0)
+                    );
+                    assert!(first.quarantine_path.exists());
+                }
+            }
+        }
     }
 
     #[test]

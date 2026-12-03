@@ -231,6 +231,7 @@ mod tests {
             &mut |_| true,
             &mut |_| true,
             Some(&mut observe),
+            None,
         ));
         assert_eq!(first.counts(), (0, 0));
         assert!(first.completed.is_empty());
@@ -357,6 +358,7 @@ mod tests {
             &mut |_| true,
             &mut |_| true,
             Some(&mut observe),
+            None,
         ));
         assert_eq!(receipts, 0);
         assert_eq!(remaining_files(&record), 8);

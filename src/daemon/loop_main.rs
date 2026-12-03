@@ -4363,6 +4363,9 @@ pub struct MonitoringDaemon {
     pending_recovery: HashSet<PathBuf>,
     pending_recovery_incidents: Vec<RecoveryIncident>,
     deferred_worker_report: Option<WorkerReport>,
+    /// A completed quarantine sweep retains its incident when the bounded
+    /// unresolved queue is full. Do not reap its successor until admission.
+    deferred_quarantine_recovery_incidents: Vec<RecoveryIncident>,
     /// One retained native recovery probe per mount, with a fixed global cap.
     recovery_probes: BackgroundProbes<RecoveryProbeKey>,
     /// Policy transitions already logged as `policy_transition` events
@@ -6774,6 +6777,7 @@ impl MonitoringDaemon {
             pending_recovery: HashSet::new(),
             pending_recovery_incidents: Vec::new(),
             deferred_worker_report: None,
+            deferred_quarantine_recovery_incidents: Vec::new(),
             recovery_probes: BackgroundProbes::default(),
             policy_transitions_seen: 0,
             floor_limited: HashSet::new(),
@@ -13892,11 +13896,22 @@ impl MonitoringDaemon {
         // Preserve possible mutation before polling clears a finished handle,
         // including callers that reap work before the next pressure sample.
         self.last_tick_cleanup_ran |= self.quarantine_sweeper.forecast_intervention();
+        let mut deferred = std::mem::take(&mut self.deferred_quarantine_recovery_incidents);
+        if !self.admit_recovery_incidents(&mut deferred) {
+            self.deferred_quarantine_recovery_incidents = deferred;
+            return;
+        }
         let now = Instant::now();
-        if let Some(completed) = self
+        if let Some(mut completed) = self
             .quarantine_sweeper
             .poll(&self.shared_executor_config.quarantine_first, now)
         {
+            // A real write failure revokes authority even if this sweep was
+            // cancelled or its inventory expired before the monitor polled.
+            // Keep its original timestamp so a later successful probe wins
+            // over delayed delivery of the same incident.
+            self.admit_recovery_incidents(&mut completed.recovery_incidents);
+            self.deferred_quarantine_recovery_incidents = completed.recovery_incidents;
             if let Some(bytes) = completed.held_bytes {
                 self.quarantine_held.insert(completed.mount, bytes);
             }
@@ -27266,6 +27281,105 @@ mod tests {
         fixture.daemon.drain_worker_reports(&receiver);
         assert_eq!(fixture.daemon.summary_deleted, 6);
         assert_eq!(fixture.daemon.summary_failed, 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn quarantine_recovery_retains_incidents_until_bounded_admission_is_available() {
+        let mut fixture = RegretDaemonFixture::new();
+        fixture.daemon.enable_background_filesystem_observations();
+        fixture.daemon.pending_recovery_incidents = (0..MAX_PENDING_RECOVERY_INCIDENTS)
+            .map(|index| RecoveryIncident {
+                path: fixture.directory.path().join(format!("unresolved-{index}")),
+                device_id: Some(u64::MAX),
+                failed_at: Instant::now(),
+            })
+            .collect();
+        let incident = RecoveryIncident {
+            path: fixture.directory.path().join("quarantine-overflow"),
+            device_id: Some(u64::MAX),
+            failed_at: Instant::now(),
+        };
+        fixture
+            .daemon
+            .shared_executor_config
+            .recovery_holds
+            .note_failure(&incident.path, incident.device_id, incident.failed_at);
+        fixture.daemon.deferred_quarantine_recovery_incidents = vec![incident.clone()];
+        for _ in 0..3 {
+            fixture.daemon.poll_quarantine_worker();
+            assert_eq!(
+                fixture.daemon.deferred_quarantine_recovery_incidents,
+                vec![incident.clone()],
+                "full admission must retain the original failure and timestamp",
+            );
+            assert_eq!(
+                fixture.daemon.pending_recovery_incidents.len(),
+                MAX_PENDING_RECOVERY_INCIDENTS,
+            );
+        }
+
+        fixture.daemon.pending_recovery_incidents.pop();
+        fixture.daemon.poll_quarantine_worker();
+        assert!(
+            fixture
+                .daemon
+                .deferred_quarantine_recovery_incidents
+                .is_empty()
+        );
+        assert_eq!(
+            fixture.daemon.pending_recovery_incidents.len(),
+            MAX_PENDING_RECOVERY_INCIDENTS,
+        );
+        fixture.daemon.poll_quarantine_worker();
+        assert_eq!(
+            fixture
+                .daemon
+                .pending_recovery_incidents
+                .iter()
+                .filter(|pending| **pending == incident)
+                .count(),
+            1,
+            "repeated polling must admit the failure exactly once",
+        );
+        assert!(
+            fixture
+                .daemon
+                .shared_executor_config
+                .recovery_holds
+                .device_is_held(u64::MAX)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn quarantine_recovery_delivery_cannot_rearm_a_successfully_probed_incident() {
+        let mut fixture = RegretDaemonFixture::new();
+        let sample = observed_recovery_fixture(&mut fixture);
+        let mount = fixture.directory.path().to_path_buf();
+        let device = sample.mount_device_id().unwrap();
+        let incident = RecoveryIncident {
+            path: mount.join("quarantine-failure"),
+            device_id: Some(device),
+            failed_at: Instant::now(),
+        };
+        let shared = Arc::clone(&fixture.daemon.shared_executor_config);
+        shared
+            .recovery_holds
+            .note_failure(&incident.path, incident.device_id, incident.failed_at);
+        let generation = shared.recovery_holds.generation(device);
+        assert!(shared.recovery_holds.release(generation));
+        fixture.daemon.deferred_quarantine_recovery_incidents = vec![incident];
+        fixture.daemon.poll_quarantine_worker();
+        assert!(!shared.recovery_holds.device_is_held(device));
+        assert!(fixture.daemon.pending_recovery.is_empty());
+        assert!(fixture.daemon.pending_recovery_incidents.is_empty());
+        assert!(
+            fixture
+                .daemon
+                .deferred_quarantine_recovery_incidents
+                .is_empty()
+        );
     }
 
     #[cfg(unix)]

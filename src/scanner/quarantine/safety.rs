@@ -543,7 +543,15 @@ fn remove_records_at(root: &Directory, id: &str) -> io::Result<()> {
 // Removing and syncing that existing directory entry needs no new inode or
 // manifest allocation, even when this purge is relieving inode exhaustion.
 fn revoke_intact_witness(root: &Directory, record: &mut QuarantineRecord) -> io::Result<()> {
-    revoke_intact_witness_with_sync(root, record, Directory::sync)
+    #[cfg(test)]
+    let payload = record.quarantine_path.clone();
+    revoke_intact_witness_with_sync(root, record, |root| {
+        #[cfg(test)]
+        if let Some(error) = super::purge_sync_error(&payload) {
+            return Err(error);
+        }
+        root.sync()
+    })
 }
 
 fn revoke_intact_witness_with_sync(
