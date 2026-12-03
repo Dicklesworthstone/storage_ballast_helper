@@ -203,6 +203,13 @@ mod unix {
         if !still_allowed() {
             return Ok(false);
         }
+        // The authority callback can itself block on fresh capacity reads.
+        // A name that was verified before that observation may now identify
+        // another payload, or the verified inode may have acquired a link.
+        let renewed = open_regular(directory, name)?;
+        if !same_file(expected, &renewed.metadata()?) {
+            return Err(invalid("ballast slot changed during recovery observation"));
+        }
         unlinkat(directory, name, AtFlags::empty())?;
         Ok(true)
     }
@@ -273,6 +280,7 @@ mod unix {
         manager: &mut BallastManager,
         count: usize,
         still_allowed: &dyn Fn() -> bool,
+        released: &dyn Fn(&Path, u64, &Metadata),
     ) -> Result<ReleaseReport> {
         let mut report = empty_report();
         if count == 0 || !still_allowed() {
@@ -343,6 +351,10 @@ mod unix {
                     Ok(true) => {
                         report.files_released += 1;
                         report.bytes_freed = report.bytes_freed.saturating_add(size);
+                        // Closing the last verified handle makes the unlinked
+                        // reserve available before its receipt needs space.
+                        drop(file);
+                        released(&path, size, &meta);
                         report.released.push((path, size));
                         continue;
                     }
@@ -1005,6 +1017,7 @@ pub(super) fn release(
     manager: &mut BallastManager,
     count: usize,
     still_allowed: &dyn Fn() -> bool,
+    released: &dyn Fn(&std::path::Path, u64, &std::fs::Metadata),
 ) -> Result<ReleaseReport> {
     let mut report = empty_report();
     if count == 0 || !still_allowed() {
@@ -1019,7 +1032,8 @@ pub(super) fn release(
             break;
         }
         let path = manager.file_path(index);
-        let size = std::fs::metadata(&path).map_or(0, |meta| meta.len());
+        let metadata = std::fs::metadata(&path).ok();
+        let size = metadata.as_ref().map_or(0, std::fs::Metadata::len);
         if !still_allowed() {
             break;
         }
@@ -1027,6 +1041,9 @@ pub(super) fn release(
             Ok(()) => {
                 report.files_released += 1;
                 report.bytes_freed = report.bytes_freed.saturating_add(size);
+                if let Some(metadata) = &metadata {
+                    released(&path, size, metadata);
+                }
                 report.released.push((path, size));
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}

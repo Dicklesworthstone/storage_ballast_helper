@@ -1,7 +1,8 @@
 //! Append-only receipts for irreversible emergency actions.
 //!
-//! A checked attempt is synced before removal, then its outcome is appended.
-//! Recording failures remain advisory, so a full disk never prevents recovery.
+//! Artifact removal syncs a checked attempt before appending its outcome.
+//! Verified ballast release records completion after unlinking, without a
+//! prerequisite write. Recording failures never prevent recovery on a full disk.
 
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
@@ -192,6 +193,7 @@ pub fn is_emergency_completion(record: &Value) -> bool {
     record["event"].as_str().is_some_and(|event| {
         event.eq_ignore_ascii_case("emergency_deletion")
             || event.eq_ignore_ascii_case("emergency_quarantine_deletion")
+            || event.eq_ignore_ascii_case("emergency_ballast_release")
     }) && record["decision_id"]
         .as_str()
         .is_some_and(|id| !id.is_empty())
@@ -680,7 +682,7 @@ struct Output {
     coverage: EmergencyReceiptCoverage,
 }
 
-/// One run's receipt stream, shared by the quarantine and unlink paths.
+/// One run's receipt stream, shared by ballast, quarantine and artifact removal.
 pub struct EmergencyReceipts {
     directories: Vec<Destination>,
     output: Mutex<Output>,
@@ -810,6 +812,46 @@ impl EmergencyReceipts {
             }
         }
         Err(error)
+    }
+
+    /// Record a verified reserve slot immediately after its successful unlink.
+    /// The supplied metadata belongs to the removed file, even if its path has
+    /// since been reused. Allocated bytes are an estimate, not measured recovery.
+    pub fn ballast_release(
+        &self,
+        path: &Path,
+        allocated_bytes: u64,
+        metadata: &fs::Metadata,
+    ) -> String {
+        let identity = FsIdentity {
+            device_id: metadata.dev(),
+            inode: metadata.ino(),
+            kind: FsEntryKind::File,
+        };
+        let id = stable_decision_id(path, Some(identity), allocated_bytes);
+        let mut record = json!({
+            "decision_id": id,
+            "kind": "Ballast",
+            "action": "Release",
+            "reason": "verified sacrificial reserve",
+            "score": null,
+            "estimated_bytes": allocated_bytes,
+            "bytes_basis": "allocated_estimate",
+            "mtime": metadata.modified().ok().map(timestamp),
+            "device_id": metadata.dev(),
+            "inode": metadata.ino(),
+            "is_directory": false,
+        });
+        let attempt_id = format!("{:032x}", rand::random::<u128>());
+        annotate_audit_record(
+            &mut record,
+            "emergency_ballast_release",
+            &attempt_id,
+            ReceiptState::Completed,
+            SystemTime::now(),
+        );
+        self.append(record, path, path);
+        id
     }
 
     /// Persist a checked attempt before unlinking, then its actual outcome.
@@ -1258,6 +1300,87 @@ mod tests {
         })
         .unwrap();
         rows
+    }
+
+    #[test]
+    fn ballast_completion_preserves_released_identity_and_is_visible_to_audit_readers() {
+        use crate::ballast::manager::BallastManager;
+        use crate::core::config::BallastConfig;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let pool = tmp.path().join("ballast");
+        let mut manager = BallastManager::new_unfloored(
+            pool.clone(),
+            BallastConfig {
+                file_count: 1,
+                file_size_bytes: 12_288,
+                ..BallastConfig::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(manager.provision(None).unwrap().files_created, 1);
+        let slot = pool.join("SBH_BALLAST_FILE_00001.dat");
+        // Keep the unlinked inode alive so a replacement cannot reuse it.
+        let original = File::open(&slot).unwrap();
+        let metadata = original.metadata().unwrap();
+        let directory = tmp.path().join("receipts");
+        let history = EmergencyReceipts::new(Some(directory.clone()));
+        assert!(!directory.exists());
+
+        let release = BallastManager::release_verified_directory(&pool, 1).unwrap();
+        assert_eq!(release.files_released, 1);
+        assert_eq!(release.bytes_freed, 12_288);
+        assert!(release.errors.is_empty());
+        assert!(!slot.exists());
+        assert!(
+            !directory.exists(),
+            "release needs no prerequisite receipt write"
+        );
+        fs::write(&slot, b"replacement data").unwrap();
+        assert_ne!(fs::metadata(&slot).unwrap().ino(), metadata.ino());
+
+        let id = history.ballast_release(&slot, release.bytes_freed, &metadata);
+        assert_eq!(
+            id,
+            stable_decision_id(
+                &slot,
+                Some(FsIdentity {
+                    device_id: metadata.dev(),
+                    inode: metadata.ino(),
+                    kind: FsEntryKind::File,
+                }),
+                12_288,
+            )
+        );
+        let mut completed = Vec::new();
+        visit_receipt_directory(&directory, |_, _, record| completed.push(record)).unwrap();
+        let mut audit = Vec::new();
+        visit_audit_receipt_directory(&directory, |_, _, record| audit.push(record)).unwrap();
+        assert_eq!(completed, audit);
+        assert_eq!(completed.len(), 1);
+        let record = &completed[0];
+        assert_eq!(record["event"], "emergency_ballast_release");
+        assert_eq!(record["decision_id"], id);
+        assert_eq!(record["kind"], "Ballast");
+        assert_eq!(record["action"], "Release");
+        assert_eq!(record["reason"], "verified sacrificial reserve");
+        assert_eq!(record["outcome"], "completed");
+        assert_eq!(record["completed"], true);
+        assert_eq!(record["ok"], true);
+        assert_eq!(record["estimated_bytes"], 12_288);
+        assert_eq!(record["bytes_basis"], "allocated_estimate");
+        assert!(record["reclaimed_bytes"].is_null());
+        assert!(record["score"].is_null());
+        assert_eq!(record["path"], json!(slot));
+        assert_eq!(record["device_id"], metadata.dev());
+        assert_eq!(record["inode"], metadata.ino());
+        assert_eq!(record["mtime"], timestamp(metadata.modified().unwrap()));
+        assert_eq!(record["is_directory"], false);
+        assert_eq!(record["attempt_id"].as_str().unwrap().len(), 32);
+        let coverage = history.coverage();
+        assert_eq!(coverage.records_synced, 1);
+        assert_eq!(coverage.records_unconfirmed, 0);
+        assert_eq!(fs::read(&slot).unwrap(), b"replacement data");
     }
 
     #[test]

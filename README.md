@@ -647,6 +647,36 @@ with no removals exits `2`. A missing or busy pool lock never causes the
 command to initialize or wait for another writer. Reported bytes remain an
 estimate because filesystem snapshots can retain blocks after unlink.
 
+To use that reserve before removing artifacts or quarantine recovery copies,
+pass its directory to emergency recovery:
+
+```bash
+sbh emergency /data/tmp --ballast-dir /data/.sbh/ballast --yes
+```
+
+`--ballast-dir` is repeatable and does not load configuration. Each explicit
+pool must be on a filesystem selected by the recovery paths, although it may
+sit outside their subtrees. The command verifies its original directory
+identity and the selected root again after confirmation and before each
+verified release. A missing or busy lock never blocks recovery or initializes
+a pool. Other cleanup safety checks remain unchanged.
+
+Reserve release stops as soon as that filesystem meets the requested byte
+and optional inode goals. When all selected paths have recovered, emergency
+exits before inspecting quarantine or scanning artifacts; already-recovered
+invocations retain all reserve and do not inspect the selected pool paths.
+Otherwise the normal quarantine and artifact stages continue. This option
+also requires the final recovery goals to be verified: an empty reserve and
+unmet goals return a nonzero exit status, and failures after successful
+releases retain those successes in the report and exit with partial success.
+
+JSON reports reserve operations separately in `ballast_release`; artifact
+counts remain separate. Each successful verified unlink also writes a
+best-effort `emergency_ballast_release` completion receipt before the next
+slot is considered. `sbh log --type deletion` and `sbh explain` can read those
+receipts, and `receipt_coverage` reports their durability. Reserve bytes are
+allocated-byte estimates, never a promise of observed filesystem free space.
+
 When you confirm a ballast action (`x`, `Shift-X`, or `p` followed by `Enter`), the dashboard sends it to the running daemon for the selected mount. With the daemon stopped, the dashboard rereads the configuration and checks which reserve directory currently serves that mount. If it still matches the displayed directory, the dashboard applies the volume's configured reserve size and free-space floor. The dashboard shows the outcome in a notification.
 
 **Mouse support:**

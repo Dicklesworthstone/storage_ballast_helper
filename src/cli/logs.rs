@@ -96,7 +96,9 @@ fn matches_filter(line: &str, filter: Option<&str>) -> bool {
                     value.get("ok").and_then(Value::as_bool) == Some(true)
                 }
                 // The receipt writer emits these only after physical completion.
-                "emergency_deletion" | "emergency_quarantine_deletion" => {
+                "emergency_deletion"
+                | "emergency_quarantine_deletion"
+                | "emergency_ballast_release" => {
                     super::emergency_receipt::is_emergency_completion(&value)
                 }
                 _ => false,
@@ -526,7 +528,11 @@ mod tests {
             let line = format!(r#"{{"event":"{event}","ok":true}}"#);
             assert!(matches_filter(&line, filter));
         }
-        for event in ["emergency_deletion", "emergency_quarantine_deletion"] {
+        for event in [
+            "emergency_deletion",
+            "emergency_quarantine_deletion",
+            "emergency_ballast_release",
+        ] {
             let line = format!(r#"{{"event":"{event}","decision_id":"123"}}"#);
             assert!(matches_filter(&line, filter));
         }
@@ -538,6 +544,9 @@ mod tests {
             r#"{"event":"emergency_deletion","decision_id":"123","ok":false}"#,
             r#"{"event":"emergency_deletion","decision_id":"123","quarantined":true}"#,
             r#"{"event":"emergency_deletion"}"#,
+            r#"{"event":"emergency_ballast_release","decision_id":"123","completed":false}"#,
+            r#"{"event":"emergency_ballast_release","decision_id":"123","outcome":"incomplete"}"#,
+            r#"{"event":"emergency_ballast_release"}"#,
             r#"{"event":"deletion_failed","ok":true}"#,
             r#"{"event":"info","path":"/tmp/deletion"}"#,
             r#"{"message":"deletion"}"#,
@@ -549,6 +558,24 @@ mod tests {
             r#"{"event":"artifact_delete","ok":false}"#,
             Some("artifact")
         ));
+    }
+
+    #[test]
+    fn deletion_tail_and_follow_include_completed_ballast_releases() {
+        let fixture = tempfile::tempdir().unwrap();
+        let path = fixture.path().join("emergency.jsonl");
+        let first = r#"{"event":"emergency_ballast_release","decision_id":"012345abcdef","completed":true,"outcome":"completed","ok":true}"#;
+        let second = r#"{"event":"EMERGENCY_BALLAST_RELEASE","decision_id":"fedcba543210","completed":true,"outcome":"completed","ok":true}"#;
+        fs::write(&path, format!("{first}\n")).unwrap();
+        let mut reader = ActivityLogReader::open(&path, Some("deletion")).unwrap();
+        assert_eq!(tail(&mut reader, 1, true), [first]);
+        append(
+            &path,
+            b"{\"event\":\"emergency_ballast_release\",\"decision_id\":\"incomplete\",\"completed\":false}\n",
+        );
+        append(&path, format!("{second}\n").as_bytes());
+        assert_eq!(poll(&mut reader), [second]);
+        assert!(poll(&mut reader).is_empty());
     }
 
     #[test]

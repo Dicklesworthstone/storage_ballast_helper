@@ -939,7 +939,7 @@ impl BallastManager {
     /// removals consume the quota, including verified surplus after a target
     /// change. A busy pool can be retried on a later tick.
     pub fn release(&mut self, count: usize) -> Result<ReleaseReport> {
-        emergency::release(self, count, &|| true)
+        emergency::release(self, count, &|| true, &|_, _, _| {})
     }
 
     /// Release verified ballast from an explicitly selected directory without
@@ -951,13 +951,21 @@ impl BallastManager {
     /// The requested directory spelling and physical identity are renewed
     /// immediately before each unlink, including when the spelling is an alias.
     pub fn release_verified_directory(directory: &Path, count: usize) -> Result<ReleaseReport> {
-        Self::release_verified_directory_guarded(directory, count, &|| true)
+        Self::release_verified_directory_guarded(directory, count, &|| Ok(true), &|_, _, _| {})
     }
 
-    fn release_verified_directory_guarded(
+    /// Release an explicitly selected reserve while renewing its recovery need.
+    ///
+    /// `Ok(false)` retains the remaining reserve normally (the recovery target
+    /// was reached). `Err` retains it and records why authority was lost. Pool
+    /// identity is checked after this potentially blocking callback. `released`
+    /// observes each successful unlink immediately, before another slot can be
+    /// removed, with the exact metadata that passed verification.
+    pub fn release_verified_directory_guarded(
         directory: &Path,
         count: usize,
-        still_allowed: &dyn Fn() -> bool,
+        still_needed: &dyn Fn() -> std::result::Result<bool, String>,
+        released: &dyn Fn(&Path, u64, &fs::Metadata),
     ) -> Result<ReleaseReport> {
         use super::release::BallastInventoryObservation;
 
@@ -986,27 +994,33 @@ impl BallastManager {
             ..BallastConfig::default()
         };
         let mut manager = Self::new(resolved.clone(), config)?;
-        let revoked = std::cell::Cell::new(false);
+        let refusal = std::cell::RefCell::new(None);
         let resolves_to_original = || requested.canonicalize().is_ok_and(|path| path == resolved);
         let allowed = || {
             // A caller's permission check and native metadata reads may block.
             // Reobserve the alias after those reads as well as before them.
-            let current = still_allowed()
-                && resolves_to_original()
+            match still_needed() {
+                Ok(false) => return false,
+                Err(error) => {
+                    refusal.borrow_mut().get_or_insert(error);
+                    return false;
+                }
+                Ok(true) => {}
+            }
+            let current = resolves_to_original()
                 && BallastInventoryObservation::capture(&resolved, 0)
                     .is_some_and(|observed| binding.same_pool(observed))
                 && resolves_to_original();
             if !current {
-                revoked.set(true);
+                refusal.borrow_mut().get_or_insert_with(|| {
+                    "selected ballast directory changed; remaining reserve retained".to_string()
+                });
             }
             current
         };
-        let mut report = manager.release_guarded(count, &allowed)?;
-        if revoked.get() {
-            report.errors.push(
-                "selected ballast directory or release authority changed; remaining reserve retained"
-                    .to_string(),
-            );
+        let mut report = emergency::release(&mut manager, count, &allowed, released)?;
+        if let Some(error) = refusal.into_inner() {
+            report.errors.push(error);
         }
         Ok(report)
     }
@@ -1019,7 +1033,7 @@ impl BallastManager {
         count: usize,
         still_allowed: &dyn Fn() -> bool,
     ) -> Result<ReleaseReport> {
-        emergency::release(self, count, still_allowed)
+        emergency::release(self, count, still_allowed, &|_, _, _| {})
     }
 
     fn local_snapshot_release_warnings(&self) -> Vec<String> {
@@ -1718,20 +1732,25 @@ mod tests {
             let requested = if replace_alias { &alias } else { &pool };
             let retained = root.path().join("retained-pool");
             let changed = std::cell::Cell::new(false);
-            let report = BallastManager::release_verified_directory_guarded(requested, 3, &|| {
-                if !changed.get() && !pool.join(ballast_file_name(3)).exists() {
-                    changed.set(true);
-                    if replace_alias {
-                        let replacement = root.path().join("new-alias");
-                        symlink(&peer, &replacement).unwrap();
-                        fs::rename(replacement, &alias).unwrap();
-                    } else {
-                        fs::rename(&pool, &retained).unwrap();
-                        fs::rename(&peer, &pool).unwrap();
+            let report = BallastManager::release_verified_directory_guarded(
+                requested,
+                3,
+                &|| {
+                    if !changed.get() && !pool.join(ballast_file_name(3)).exists() {
+                        changed.set(true);
+                        if replace_alias {
+                            let replacement = root.path().join("new-alias");
+                            symlink(&peer, &replacement).unwrap();
+                            fs::rename(replacement, &alias).unwrap();
+                        } else {
+                            fs::rename(&pool, &retained).unwrap();
+                            fs::rename(&peer, &pool).unwrap();
+                        }
                     }
-                }
-                true
-            })
+                    Ok(true)
+                },
+                &|_, _, _| {},
+            )
             .unwrap();
             assert!(changed.get());
             assert_eq!(report.files_released, 1);
@@ -1748,6 +1767,138 @@ mod tests {
                 assert!(replacement.join(ballast_file_name(index)).exists());
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verified_directory_release_stops_normally_and_observes_each_completed_unlink() {
+        use std::os::unix::fs::MetadataExt;
+
+        for denied in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let pool = root.path().join("pool");
+            let mut manager = BallastManager::new_unfloored(pool.clone(), small_config()).unwrap();
+            assert_eq!(manager.provision(None).unwrap().files_created, 3);
+            let last = pool.join(ballast_file_name(3));
+            let released_inode = fs::metadata(&last).unwrap().ino();
+            let observations = std::cell::RefCell::new(Vec::new());
+            let report = BallastManager::release_verified_directory_guarded(
+                &pool,
+                usize::MAX,
+                &|| {
+                    if last.exists() {
+                        Ok(true)
+                    } else if denied {
+                        Err("selected recovery root disappeared".into())
+                    } else {
+                        Ok(false)
+                    }
+                },
+                &|path, bytes, metadata| {
+                    assert!(!path.exists(), "the observer must follow actual unlink");
+                    assert!(pool.join(ballast_file_name(2)).exists());
+                    observations
+                        .borrow_mut()
+                        .push((path.to_owned(), bytes, metadata.ino()));
+                },
+            )
+            .unwrap();
+            assert_eq!(report.files_released, 1);
+            assert_eq!(
+                observations.into_inner(),
+                [(last, small_config().file_size_bytes, released_inode)]
+            );
+            assert_eq!(report.errors.is_empty(), !denied);
+            if denied {
+                assert!(report.errors[0].contains("recovery root disappeared"));
+            }
+            assert!(pool.join(ballast_file_name(1)).exists());
+            assert!(pool.join(ballast_file_name(2)).exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verified_directory_release_renews_slot_after_capacity_callback() {
+        use std::os::unix::fs::MetadataExt;
+
+        for replace_payload in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let pool = root.path().join("pool");
+            let mut manager = BallastManager::new_unfloored(pool.clone(), small_config()).unwrap();
+            assert_eq!(manager.provision(None).unwrap().files_created, 3);
+            let last = pool.join(ballast_file_name(3));
+            let retained = root.path().join("retained-payload");
+            let original = fs::read(&last).unwrap();
+            let calls = std::cell::Cell::new(0);
+            let report = BallastManager::release_verified_directory_guarded(
+                &pool,
+                1,
+                &|| {
+                    calls.set(calls.get() + 1);
+                    if calls.get() == 2 {
+                        // First admission preceded slot inspection. Simulate
+                        // a change during the per-unlink capacity observation.
+                        if replace_payload {
+                            fs::rename(&last, &retained).unwrap();
+                            fs::write(&last, b"ordinary replacement data").unwrap();
+                        } else {
+                            fs::hard_link(&last, &retained).unwrap();
+                        }
+                    }
+                    Ok(calls.get() <= 2)
+                },
+                &|_, _, _| panic!("changed slots must not receive completion receipts"),
+            )
+            .unwrap();
+            assert_eq!(report.files_released, 0);
+            assert_eq!(report.bytes_freed, 0);
+            assert!(report.released.is_empty());
+            assert!(!report.errors.is_empty());
+            assert_eq!(fs::read(&retained).unwrap(), original);
+            if replace_payload {
+                assert_eq!(fs::read(&last).unwrap(), b"ordinary replacement data");
+            } else {
+                assert_eq!(fs::metadata(&last).unwrap().nlink(), 2);
+                assert_eq!(fs::read(&last).unwrap(), original);
+            }
+            for index in 1..=2 {
+                assert!(pool.join(ballast_file_name(index)).exists());
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn verified_directory_release_closes_payload_before_completion_observer() {
+        use std::os::unix::fs::MetadataExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let pool = root.path().join("pool");
+        let mut manager = BallastManager::new_unfloored(pool.clone(), small_config()).unwrap();
+        assert_eq!(manager.provision(None).unwrap().files_created, 3);
+        let observed = std::cell::Cell::new(false);
+        let report = BallastManager::release_verified_directory_guarded(
+            &pool,
+            1,
+            &|| Ok(true),
+            &|path, _, metadata| {
+                observed.set(true);
+                assert!(!path.exists());
+                for entry in fs::read_dir("/proc/self/fd").unwrap().flatten() {
+                    if let Ok(opened) = fs::metadata(entry.path()) {
+                        assert!(
+                            opened.dev() != metadata.dev() || opened.ino() != metadata.ino(),
+                            "an open released payload still reserves the receipt's disk space"
+                        );
+                    }
+                }
+            },
+        )
+        .unwrap();
+        assert!(observed.get());
+        assert_eq!(report.files_released, 1);
+        assert!(report.errors.is_empty());
     }
 
     #[cfg(unix)]

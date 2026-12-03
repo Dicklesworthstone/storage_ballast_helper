@@ -830,6 +830,11 @@ const EMERGENCY_RECOVERY_TARGET_PCT: f64 = 10.0;
 
 #[derive(Debug, Clone, Args, Serialize)]
 struct EmergencyArgs {
+    /// Release verified reserve from this directory before quarantined or
+    /// scored artifacts. Repeat for multiple pools; each must be on a selected
+    /// recovery filesystem. Also requires verified final recovery goals.
+    #[arg(long = "ballast-dir", value_name = "DIR")]
+    ballast_dirs: Vec<PathBuf>,
     /// Write completion receipts in this private directory (can be on another filesystem).
     #[arg(long, value_name = "DIR")]
     receipt_dir: Option<PathBuf>,
@@ -866,6 +871,7 @@ impl Default for EmergencyArgs {
     fn default() -> Self {
         Self {
             paths: Vec::new(),
+            ballast_dirs: Vec::new(),
             receipt_dir: None,
             target_free: EMERGENCY_RECOVERY_TARGET_PCT,
             force: false,
@@ -19802,6 +19808,65 @@ struct EmergencyQuarantineReport {
     duration: Duration,
 }
 
+/// Reserve is accounted separately from scored artifacts and undo copies.
+/// Once recovery is needed, rows describe the explicitly selected pools,
+/// including refusals. Already-recovered invocations do not inspect pools.
+#[derive(Debug, Default, Serialize)]
+struct EmergencyBallastReport {
+    files_released: usize,
+    bytes_freed: u64,
+    pools: Vec<EmergencyBallastPool>,
+}
+
+#[derive(Debug, Default, Serialize)]
+struct EmergencyBallastPool {
+    directory: String,
+    files_released: usize,
+    bytes_freed: u64,
+    released: Vec<Value>,
+    warnings: Vec<String>,
+    errors: Vec<String>,
+    retained_reason: Option<String>,
+}
+
+impl EmergencyBallastReport {
+    fn failed_pools(&self) -> usize {
+        self.pools.iter().filter(|pool| !pool.errors.is_empty()).count()
+    }
+
+    fn payload(&self) -> Value {
+        json!({
+            "files_released": self.files_released,
+            "bytes_freed": self.bytes_freed,
+            "bytes_basis": "allocated_estimate",
+            "pools": self.pools,
+        })
+    }
+
+    fn print_summary(&self) {
+        if self.pools.is_empty() {
+            return;
+        }
+        println!(
+            "  Ballast reserve: {} verified files released, estimated {} of allocated space.",
+            self.files_released,
+            format_bytes(self.bytes_freed),
+        );
+        for pool in &self.pools {
+            println!(
+                "    {}: {} file(s) released",
+                pool.directory, pool.files_released
+            );
+            if let Some(reason) = &pool.retained_reason {
+                println!("      Remaining reserve retained: {reason}");
+            }
+            for message in pool.warnings.iter().chain(&pool.errors) {
+                println!("      {message}");
+            }
+        }
+    }
+}
+
 impl EmergencyQuarantineReport {
     fn merge_into(&self, report: &mut DeletionReport) {
         report.items_deleted = report.items_deleted.saturating_add(self.removals.len());
@@ -20040,6 +20105,172 @@ fn capture_cleanup_roots(paths: &[PathBuf]) -> Vec<CleanupRoot> {
         .collect()
 }
 
+/// An explicit reserve may be outside the selected subtree, but it may only
+/// relieve a filesystem named by an original, still-live recovery root.
+fn emergency_ballast_needed(
+    roots: &[CleanupRoot],
+    pool: &CleanupRoot,
+    collector: &FsStatsCollector,
+    platform: &dyn Platform,
+    args: &EmergencyArgs,
+) -> Result<bool, String> {
+    use storage_ballast_helper::scanner::walker::{FsEntryKind, identity_for_path};
+
+    let (directory, identity) = pool.binding.as_ref().map_err(Clone::clone)?;
+    let current_pool = || {
+        identity.kind == FsEntryKind::Directory
+            && pool.requested.canonicalize().ok().as_ref() == Some(directory)
+            && identity_for_path(directory, false).ok().as_ref() == Some(identity)
+    };
+    if !current_pool() {
+        return Err("selected ballast directory changed or is not a directory".into());
+    }
+    let mut reason = "ballast directory is not on a selected recovery filesystem".to_string();
+    for root in roots {
+        let Ok(binding) = &root.binding else {
+            continue;
+        };
+        if binding.1.device_id != identity.device_id {
+            continue;
+        }
+        match recovery_capacity_snapshot(
+            collector,
+            platform,
+            &root.requested,
+            args.target_free_inodes.is_some(),
+            Some(binding),
+        ) {
+            Ok((stats, inodes)) => {
+                if !current_pool() {
+                    return Err(
+                        "selected ballast directory changed during capacity observation".into()
+                    );
+                }
+                let bytes_met = stats.available_bytes
+                    >= recovery_target_count(stats.total_bytes, args.target_free);
+                let inodes_met = args.target_free_inodes.is_none_or(|percentage| {
+                    inodes.is_some_and(|counts| {
+                        counts.available >= recovery_target_count(counts.total, percentage)
+                    })
+                });
+                return Ok(!bytes_met || !inodes_met);
+            }
+            Err(error) => reason = format!("cannot renew selected recovery root: {error}"),
+        }
+    }
+    Err(reason)
+}
+
+fn confirm_emergency_ballast(
+    directory: &Path,
+    input: &mut impl io::BufRead,
+    output: &mut impl Write,
+) -> Result<bool, CliError> {
+    writeln!(
+        output,
+        "Release verified sacrificial ballast in {} until its selected filesystem's recovery goals are met? [y/N]",
+        directory.display(),
+    )?;
+    output.flush()?;
+    let mut answer = String::new();
+    input.read_line(&mut answer)?;
+    Ok(matches!(
+        answer.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    ))
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn release_emergency_ballast(
+    roots: &[CleanupRoot],
+    pools: &[CleanupRoot],
+    args: &EmergencyArgs,
+    collector: &FsStatsCollector,
+    platform: &dyn Platform,
+    receipts: &EmergencyReceipts,
+    mut confirm: impl FnMut(&Path) -> Result<bool, CliError>,
+) -> Result<EmergencyBallastReport, (Box<EmergencyBallastReport>, CliError)> {
+    let mut report = EmergencyBallastReport::default();
+    let mut seen = HashSet::new();
+    for pool in pools {
+        let mut row = EmergencyBallastPool {
+            directory: pool.requested.to_string_lossy().into_owned(),
+            ..EmergencyBallastPool::default()
+        };
+        match emergency_ballast_needed(roots, pool, collector, platform, args) {
+            Ok(false) => row.retained_reason = Some("target_free_reached".into()),
+            Err(error) => row.errors.push(error),
+            Ok(true) => {}
+        }
+        if row.retained_reason.is_some() || !row.errors.is_empty() {
+            report.pools.push(row);
+            continue;
+        }
+        if pool
+            .binding
+            .as_ref()
+            .is_ok_and(|(_, identity)| !seen.insert(*identity))
+        {
+            row.retained_reason = Some("duplicate_pool".into());
+            report.pools.push(row);
+            continue;
+        }
+        if !args.yes {
+            match confirm(&pool.requested) {
+                Ok(true) => {}
+                Ok(false) => {
+                    row.retained_reason = Some("user_declined".into());
+                    report.pools.push(row);
+                    continue;
+                }
+                Err(error) => {
+                    row.retained_reason = Some("confirmation_failed".into());
+                    report.pools.push(row);
+                    return Err((Box::new(report), error));
+                }
+            }
+        }
+        let stopped_at_target = std::cell::Cell::new(false);
+        let released = std::cell::RefCell::new(Vec::new());
+        let result = BallastManager::release_verified_directory_guarded(
+            &pool.requested,
+            usize::MAX,
+            &|| {
+                let needed = emergency_ballast_needed(roots, pool, collector, platform, args)?;
+                stopped_at_target.set(!needed);
+                Ok(needed)
+            },
+            &|path, bytes, metadata| {
+                let decision_id = receipts.ballast_release(path, bytes, metadata);
+                released.borrow_mut().push(json!({
+                    "path": path.to_string_lossy(),
+                    "size_bytes": bytes,
+                    "decision_id": decision_id,
+                }));
+            },
+        );
+        match result {
+            Ok(released_report) => {
+                row.files_released = released_report.files_released;
+                row.bytes_freed = released_report.bytes_freed;
+                row.released = released.into_inner();
+                row.warnings = released_report.warnings;
+                row.errors = released_report.errors;
+                if stopped_at_target.get() {
+                    row.retained_reason = Some("target_free_reached".into());
+                } else if row.files_released == 0 && row.errors.is_empty() {
+                    row.retained_reason = Some("no_verified_reserve".into());
+                }
+                report.files_released = report.files_released.saturating_add(row.files_released);
+                report.bytes_freed = report.bytes_freed.saturating_add(row.bytes_freed);
+            }
+            Err(error) => row.errors.push(error.to_string()),
+        }
+        report.pools.push(row);
+    }
+    Ok(report)
+}
+
 #[derive(Debug, Serialize)]
 struct RecoveryGoal {
     path: PathBuf,
@@ -20174,7 +20405,7 @@ fn emergency_recovery_goals(
         roots.iter(),
         Some(args.target_free),
         args.target_free_inodes,
-        args.require_target || args.target_free_inodes.is_some(),
+        args.require_target || args.target_free_inodes.is_some() || !args.ballast_dirs.is_empty(),
         collector,
         platform,
     )
@@ -20614,12 +20845,13 @@ fn empty_emergency_report() -> DeletionReport {
     empty_cleanup_batch(DeletionMode::Unlink).1
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn finish_emergency_report(
     cli: &Cli,
     plan: &DeletionPlan,
     mut report: DeletionReport,
     quarantine: &EmergencyQuarantineReport,
+    ballast: &EmergencyBallastReport,
     receipts: &EmergencyReceipts,
     dir_count: usize,
     scan_elapsed: Duration,
@@ -20634,20 +20866,26 @@ fn finish_emergency_report(
     let result = match interruption {
         Some((stage, error))
             if report.items_deleted > 0
+                || ballast.files_released > 0
                 || report.items_failed > 0
                 || quarantine.metadata_only_entries > 0 =>
         {
             Err(CliError::Partial(format!(
-                "emergency recovery stopped during {stage} after {} completed and {} failed removal(s): {error}",
-                report.items_deleted, report.items_failed
+                "emergency recovery stopped during {stage} after {} completed artifact removals, {} reserve releases and {} failed removal(s): {error}",
+                report.items_deleted, ballast.files_released, report.items_failed
             )))
         }
         Some((_, error)) => Err(error),
-        None => emergency_completion_result(&report, quarantine, goals),
+        None => emergency_ballast_completion_result(
+            emergency_completion_result(&report, quarantine, goals),
+            &report,
+            ballast,
+        ),
     };
     match output_mode(cli) {
         OutputMode::Human => {
             print_clean_summary(&report);
+            ballast.print_summary();
             if let Some((stage, error)) = &interrupted {
                 println!("  Recovery interrupted during {stage}: {error}");
             }
@@ -20679,6 +20917,9 @@ fn finish_emergency_report(
             let mut payload =
                 clean_report_payload(plan, &report, dir_count, scan_elapsed, 0, "emergency", None);
             payload["quarantine_drain"] = quarantine.payload();
+            payload["ballast_release"] = ballast.payload();
+            payload["total_reclaimed_bytes_estimate"] =
+                json!(report.bytes_freed.saturating_add(ballast.bytes_freed));
             payload["receipt_coverage"] = coverage.payload();
             if let Some((stage, error)) = &interrupted {
                 payload["interruption"] = json!({ "stage": stage, "error": error });
@@ -20689,6 +20930,41 @@ fn finish_emergency_report(
             payload["exit_code"] = json!(result.as_ref().err().map_or(0, CliError::exit_code));
             write_json_line(&payload)?;
         }
+    }
+    result
+}
+
+fn emergency_ballast_completion_result(
+    result: Result<(), CliError>,
+    deletions: &DeletionReport,
+    ballast: &EmergencyBallastReport,
+) -> Result<(), CliError> {
+    if ballast.failed_pools() > 0 {
+        return Err(CliError::Partial(format!(
+            "{} selected ballast pool(s) could not complete recovery; {} verified reserve file(s) released{}",
+            ballast.failed_pools(),
+            ballast.files_released,
+            result.as_ref().err().map_or(String::new(), |error| format!("; {error}")),
+        )));
+    }
+    if ballast.files_released > 0 {
+        return result.map_err(|error| {
+            CliError::Partial(format!(
+                "released {} verified reserve file(s), but further recovery did not complete: {error}",
+                ballast.files_released,
+            ))
+        });
+    }
+    if result.is_ok()
+        && deletions.items_deleted == 0
+        && ballast
+            .pools
+            .iter()
+            .any(|pool| pool.retained_reason.as_deref() == Some("user_declined"))
+    {
+        return Err(CliError::User(
+            "user declined ballast release; no items deleted".into(),
+        ));
     }
     result
 }
@@ -20818,7 +21094,8 @@ fn run_emergency(cli: &Cli, args: &EmergencyArgs) -> Result<(), CliError> {
     }
 
     if root_paths.is_empty() {
-        if (args.require_target || args.target_free_inodes.is_some()) && !recovery_roots.is_empty()
+        if (args.require_target || args.target_free_inodes.is_some() || !args.ballast_dirs.is_empty())
+            && !recovery_roots.is_empty()
         {
             return Err(CliError::Runtime(
                 "cannot verify any requested emergency recovery root".to_string(),
@@ -20827,8 +21104,9 @@ fn run_emergency(cli: &Cli, args: &EmergencyArgs) -> Result<(), CliError> {
         return Err(CliError::User("no valid scan paths found".to_string()));
     }
 
-    // Quarantine goes first, but a reversible cleanup decision is not consent
-    // to discard its undo copy. Authorize the reviewed entries before purging.
+    // Explicit sacrificial reserve goes before quarantine and scored artifacts.
+    // Consent to reversible cleanup is not consent to discard an undo copy;
+    // each later quarantine purge retains its own confirmation.
     let platform = detect_platform().map_err(|error| CliError::Runtime(error.to_string()))?;
     let collector = FsStatsCollector::new(std::sync::Arc::clone(&platform), Duration::ZERO);
     let pressure_check = |path: &Path| {
@@ -20843,14 +21121,17 @@ fn run_emergency(cli: &Cli, args: &EmergencyArgs) -> Result<(), CliError> {
     ));
     let recovery_goals =
         || emergency_recovery_goals(&recovery_roots, args, &collector, platform.as_ref());
-    let finish_before_plan =
-        |quarantine: &EmergencyQuarantineReport, goals: &[RecoveryGoal], interruption| {
+    let finish_before_plan = |quarantine: &EmergencyQuarantineReport,
+                              ballast: &EmergencyBallastReport,
+                              goals: &[RecoveryGoal],
+                              interruption| {
             let (plan, report) = empty_cleanup_batch(DeletionMode::Unlink);
             finish_emergency_report(
                 cli,
                 &plan,
                 report,
                 quarantine,
+                ballast,
                 &receipts,
                 0,
                 start.elapsed(),
@@ -20861,8 +21142,10 @@ fn run_emergency(cli: &Cli, args: &EmergencyArgs) -> Result<(), CliError> {
     // Scripts requesting a verified recovery can stop as soon as every
     // original root has fresh evidence for every requested resource. Ordinary
     // best-effort runs keep their candidate inventory even on healthy disks.
-    let finish_if_recovered = |quarantine: &EmergencyQuarantineReport| -> Result<bool, CliError> {
-        if !args.require_target && args.target_free_inodes.is_none() {
+    let finish_if_recovered = |quarantine: &EmergencyQuarantineReport,
+                               ballast: &EmergencyBallastReport|
+     -> Result<bool, CliError> {
+        if !args.require_target && args.target_free_inodes.is_none() && args.ballast_dirs.is_empty() {
             return Ok(false);
         }
         let goals = recovery_goals();
@@ -20873,10 +21156,46 @@ fn run_emergency(cli: &Cli, args: &EmergencyArgs) -> Result<(), CliError> {
         {
             return Ok(false);
         }
-        finish_before_plan(quarantine, &goals, None)?;
+        finish_before_plan(quarantine, ballast, &goals, None)?;
         Ok(true)
     };
-    if finish_if_recovered(&EmergencyQuarantineReport::default())? {
+    if finish_if_recovered(
+        &EmergencyQuarantineReport::default(),
+        &EmergencyBallastReport::default(),
+    )? {
+        return Ok(());
+    }
+    // A healthy request must not block on a pool it does not need. Capture
+    // pool identities only after the no-work exit, but before any confirmation.
+    let ballast_pools = capture_cleanup_roots(&args.ballast_dirs);
+    let ballast = match release_emergency_ballast(
+        &recovery_roots,
+        &ballast_pools,
+        args,
+        &collector,
+        platform.as_ref(),
+        &receipts,
+        |directory| {
+            confirm_emergency_ballast(
+                directory,
+                &mut io::stdin().lock(),
+                &mut io::stderr().lock(),
+            )
+        },
+    ) {
+        Ok(report) => report,
+        Err((partial, error)) => {
+            return finish_before_plan(
+                &EmergencyQuarantineReport::default(),
+                &partial,
+                &recovery_goals(),
+                Some(("ballast confirmation", error)),
+            );
+        }
+    };
+    if !args.ballast_dirs.is_empty()
+        && finish_if_recovered(&EmergencyQuarantineReport::default(), &ballast)?
+    {
         return Ok(());
     }
     let quarantine = match drain_emergency_quarantine(
@@ -20898,13 +21217,14 @@ fn run_emergency(cli: &Cli, args: &EmergencyArgs) -> Result<(), CliError> {
         Err((partial, error)) => {
             return finish_before_plan(
                 &partial,
+                &ballast,
                 &recovery_goals(),
                 Some(("quarantine confirmation", error)),
             );
         }
     };
 
-    if !quarantine.removals.is_empty() && finish_if_recovered(&quarantine)? {
+    if !quarantine.removals.is_empty() && finish_if_recovered(&quarantine, &ballast)? {
         return Ok(());
     }
 
@@ -20933,6 +21253,7 @@ fn run_emergency(cli: &Cli, args: &EmergencyArgs) -> Result<(), CliError> {
         Err(error) => {
             return finish_before_plan(
                 &quarantine,
+                &ballast,
                 &recovery_goals(),
                 Some(("scan", CliError::Runtime(error.to_string()))),
             );
@@ -21050,6 +21371,7 @@ fn run_emergency(cli: &Cli, args: &EmergencyArgs) -> Result<(), CliError> {
             &plan,
             executor.execute(&plan, None),
             &quarantine,
+            &ballast,
             &receipts,
             dir_count,
             scan_elapsed,
@@ -21105,6 +21427,7 @@ fn run_emergency(cli: &Cli, args: &EmergencyArgs) -> Result<(), CliError> {
         &plan,
         report,
         &quarantine,
+        &ballast,
         &receipts,
         dir_count,
         scan_elapsed,
@@ -26514,6 +26837,7 @@ mod tests {
         stats: parking_lot::Mutex<FsStats>,
         inodes: parking_lot::Mutex<Option<InodeStats>>,
         after_inode: parking_lot::Mutex<Option<FsStats>>,
+        recover_after_removal: parking_lot::Mutex<Option<PathBuf>>,
     }
 
     #[cfg(unix)]
@@ -26542,6 +26866,7 @@ mod tests {
                 stats: parking_lot::Mutex::new(stats),
                 inodes: parking_lot::Mutex::new(InodeStats::new(3, 0, 0)),
                 after_inode: parking_lot::Mutex::new(None),
+                recover_after_removal: parking_lot::Mutex::new(None),
             }
         }
     }
@@ -26549,7 +26874,17 @@ mod tests {
     #[cfg(unix)]
     impl Platform for EmergencyInodePlatform {
         fn fs_stats(&self, _path: &Path) -> PalResult<FsStats> {
-            Ok(self.stats.lock().clone())
+            let mut stats = self.stats.lock().clone();
+            if self
+                .recover_after_removal
+                .lock()
+                .as_ref()
+                .is_some_and(|path| !path.exists())
+            {
+                stats.available_bytes = stats.total_bytes / 2;
+                stats.free_bytes = stats.available_bytes;
+            }
+            Ok(stats)
         }
 
         fn inode_stats(&self, _path: &Path) -> PalResult<Option<InodeStats>> {
@@ -26578,6 +26913,305 @@ mod tests {
         fn service_manager(&self) -> Box<dyn ServiceManager> {
             self.inventory.service_manager()
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn emergency_ballast_releases_only_needed_reserve_and_records_completion() {
+        let fixture = tempfile::tempdir().unwrap();
+        let base = fixture.path().canonicalize().unwrap();
+        let work = base.join("work");
+        std::fs::create_dir(&work).unwrap();
+        let pool = base.join("reserve");
+        provision_emergency_test_ballast(&pool);
+        let last = pool.join("SBH_BALLAST_FILE_00003.dat");
+        let platform = std::sync::Arc::new(EmergencyInodePlatform::new(&base));
+        platform.stats.lock().available_bytes = 50;
+        *platform.recover_after_removal.lock() = Some(last.clone());
+        let collector = FsStatsCollector::new(platform.clone(), Duration::ZERO);
+        let roots = capture_cleanup_roots(std::slice::from_ref(&work));
+        let pools = capture_cleanup_roots(std::slice::from_ref(&pool));
+        let receipts = EmergencyReceipts::new(Some(base.join("receipts")));
+        let args = EmergencyArgs {
+            yes: true,
+            ballast_dirs: vec![pool.clone()],
+            ..EmergencyArgs::default()
+        };
+        let report = release_emergency_ballast(
+            &roots,
+            &pools,
+            &args,
+            &collector,
+            platform.as_ref(),
+            &receipts,
+            |_| panic!("--yes must not prompt"),
+        )
+        .unwrap();
+        assert_eq!(report.files_released, 1);
+        assert_eq!(report.bytes_freed, 12_288);
+        assert_eq!(report.failed_pools(), 0);
+        assert_eq!(
+            report.pools[0].retained_reason.as_deref(),
+            Some("target_free_reached")
+        );
+        assert_eq!(report.pools[0].released.len(), 1);
+        assert!(!last.exists());
+        for index in 1..=2 {
+            assert!(pool.join(format!("SBH_BALLAST_FILE_{index:05}.dat")).exists());
+        }
+        assert_eq!(receipts.coverage().records_synced, 1);
+        let goals = emergency_recovery_goals(&roots, &args, &collector, platform.as_ref());
+        assert!(goals.iter().all(|goal| goal.required && goal.targets_met));
+        let deletions = empty_emergency_report();
+        assert!(
+            emergency_ballast_completion_result(
+                emergency_completion_result(
+                    &deletions,
+                    &EmergencyQuarantineReport::default(),
+                    &goals,
+                ),
+                &deletions,
+                &report,
+            )
+            .is_ok()
+        );
+        let healthy = release_emergency_ballast(
+            &roots,
+            &pools,
+            &EmergencyArgs { yes: false, ..args },
+            &collector,
+            platform.as_ref(),
+            &receipts,
+            |_| panic!("healthy pool must not prompt"),
+        )
+        .unwrap();
+        assert_eq!(healthy.files_released, 0);
+        assert_eq!(healthy.failed_pools(), 0);
+        assert_eq!(receipts.coverage().records_synced, 1);
+    }
+
+    #[cfg(unix)]
+    fn provision_emergency_test_ballast(path: &Path) {
+        use storage_ballast_helper::core::config::BallastConfig;
+
+        let mut manager = BallastManager::new(
+            path.to_path_buf(),
+            BallastConfig {
+                file_count: 3,
+                file_size_bytes: 12_288,
+                ..BallastConfig::default()
+            },
+        )
+        .unwrap();
+        manager.set_provision_floor(0.0);
+        assert_eq!(manager.provision(None).unwrap().files_created, 3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn emergency_ballast_deduplicates_pools_without_claiming_depleted_recovery() {
+        let fixture = tempfile::tempdir().unwrap();
+        let base = fixture.path().canonicalize().unwrap();
+        let pool = base.join("reserve");
+        provision_emergency_test_ballast(&pool);
+        let alias = base.join("reserve-alias");
+        std::os::unix::fs::symlink(&pool, &alias).unwrap();
+        let platform = std::sync::Arc::new(EmergencyInodePlatform::new(&base));
+        platform.stats.lock().available_bytes = 50;
+        let collector = FsStatsCollector::new(platform.clone(), Duration::ZERO);
+        let roots = capture_cleanup_roots(std::slice::from_ref(&base));
+        let args = EmergencyArgs {
+            yes: true,
+            ballast_dirs: vec![pool, alias],
+            ..EmergencyArgs::default()
+        };
+        let pools = capture_cleanup_roots(&args.ballast_dirs);
+        let receipts = EmergencyReceipts::new(Some(base.join("receipts")));
+        let drain = || {
+            release_emergency_ballast(
+                &roots,
+                &pools,
+                &args,
+                &collector,
+                platform.as_ref(),
+                &receipts,
+                |_| panic!("--yes must not prompt"),
+            )
+            .unwrap()
+        };
+        let duplicate = drain();
+        assert_eq!(duplicate.files_released, 3);
+        assert_eq!(
+            duplicate.pools[1].retained_reason.as_deref(),
+            Some("duplicate_pool")
+        );
+        let empty = drain();
+        assert_eq!(empty.files_released, 0);
+        assert_eq!(
+            empty.pools[0].retained_reason.as_deref(),
+            Some("no_verified_reserve")
+        );
+        assert_eq!(receipts.coverage().records_synced, 3);
+        let goals = emergency_recovery_goals(&roots, &args, &collector, platform.as_ref());
+        let deletions = empty_emergency_report();
+        let result = emergency_ballast_completion_result(
+            emergency_completion_result(&deletions, &EmergencyQuarantineReport::default(), &goals),
+            &deletions,
+            &empty,
+        );
+        assert_eq!(
+            result.unwrap_err().exit_code(),
+            1,
+            "an empty reserve cannot satisfy recovery"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn emergency_ballast_rechecks_selected_root_and_pool_after_confirmation() {
+        for replace_pool in [false, true] {
+            let fixture = tempfile::tempdir().unwrap();
+            let base = fixture.path().canonicalize().unwrap();
+            let work = base.join("work");
+            std::fs::create_dir(&work).unwrap();
+            let pool = base.join("reserve");
+            provision_emergency_test_ballast(&pool);
+            let platform = std::sync::Arc::new(EmergencyInodePlatform::new(&base));
+            platform.stats.lock().available_bytes = 50;
+            let collector = FsStatsCollector::new(platform.clone(), Duration::ZERO);
+            let roots = capture_cleanup_roots(std::slice::from_ref(&work));
+            let pools = capture_cleanup_roots(std::slice::from_ref(&pool));
+            let receipts_dir = base.join("receipts");
+            let receipts = EmergencyReceipts::new(Some(receipts_dir.clone()));
+            let retained = base.join("retained");
+            let report = release_emergency_ballast(
+                &roots,
+                &pools,
+                &EmergencyArgs::default(),
+                &collector,
+                platform.as_ref(),
+                &receipts,
+                |_| {
+                    let changed = if replace_pool { &pool } else { &work };
+                    std::fs::rename(changed, &retained).unwrap();
+                    std::fs::create_dir(changed).unwrap();
+                    Ok(true)
+                },
+            )
+            .unwrap();
+            assert_eq!(report.files_released, 0);
+            assert_eq!(report.failed_pools(), 1);
+            let actual_pool = if replace_pool { &retained } else { &pool };
+            for index in 1..=3 {
+                assert!(
+                    actual_pool
+                        .join(format!("SBH_BALLAST_FILE_{index:05}.dat"))
+                        .exists()
+                );
+            }
+            assert!(!receipts_dir.exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn emergency_ballast_preserves_success_when_another_pool_is_busy() {
+        use rustix::fs::{FlockOperation, flock};
+
+        let fixture = tempfile::tempdir().unwrap();
+        let base = fixture.path().canonicalize().unwrap();
+        let first = base.join("first");
+        let busy = base.join("busy");
+        for pool in [&first, &busy] {
+            provision_emergency_test_ballast(pool);
+        }
+        let lock = std::fs::File::open(busy.join(".lock")).unwrap();
+        flock(&lock, FlockOperation::NonBlockingLockExclusive).unwrap();
+        let platform = std::sync::Arc::new(EmergencyInodePlatform::new(&base));
+        platform.stats.lock().available_bytes = 50;
+        let collector = FsStatsCollector::new(platform.clone(), Duration::ZERO);
+        let roots = capture_cleanup_roots(std::slice::from_ref(&base));
+        let args = EmergencyArgs {
+            yes: true,
+            ballast_dirs: vec![first.clone(), busy.clone()],
+            ..EmergencyArgs::default()
+        };
+        let pools = capture_cleanup_roots(&args.ballast_dirs);
+        let receipts = EmergencyReceipts::new(Some(base.join("receipts")));
+        let report = release_emergency_ballast(
+            &roots,
+            &pools,
+            &args,
+            &collector,
+            platform.as_ref(),
+            &receipts,
+            |_| panic!("no prompt"),
+        )
+        .unwrap();
+        assert_eq!(report.files_released, 3);
+        assert_eq!(report.failed_pools(), 1);
+        assert_eq!(report.pools[0].released.len(), 3);
+        assert!(report.pools[1].errors[0].contains("busy"));
+        assert_eq!(receipts.coverage().records_synced, 3);
+        for index in 1..=3 {
+            assert!(busy.join(format!("SBH_BALLAST_FILE_{index:05}.dat")).exists());
+        }
+        let goals = emergency_recovery_goals(&roots, &args, &collector, platform.as_ref());
+        let deletions = empty_emergency_report();
+        let result = emergency_ballast_completion_result(
+            emergency_completion_result(&deletions, &EmergencyQuarantineReport::default(), &goals),
+            &deletions,
+            &report,
+        );
+        assert_eq!(result.unwrap_err().exit_code(), 4);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn emergency_ballast_never_borrows_authority_from_another_filesystem() {
+        let fixture = tempfile::tempdir().unwrap();
+        let base = fixture.path().canonicalize().unwrap();
+        let pool = base.join("reserve");
+        provision_emergency_test_ballast(&pool);
+        let platform = std::sync::Arc::new(EmergencyInodePlatform::new(&base));
+        platform.stats.lock().available_bytes = 50;
+        let collector = FsStatsCollector::new(platform.clone(), Duration::ZERO);
+        let roots = capture_cleanup_roots(&[PathBuf::from("/proc")]);
+        let pools = capture_cleanup_roots(std::slice::from_ref(&pool));
+        let receipts_dir = base.join("receipts");
+        let receipts = EmergencyReceipts::new(Some(receipts_dir.clone()));
+        let report = release_emergency_ballast(
+            &roots,
+            &pools,
+            &EmergencyArgs::default(),
+            &collector,
+            platform.as_ref(),
+            &receipts,
+            |_| panic!("foreign pool must not prompt"),
+        )
+        .unwrap();
+        assert_eq!(report.files_released, 0);
+        assert!(report.pools[0].errors[0].contains("not on a selected recovery filesystem"));
+        assert!(!receipts_dir.exists());
+    }
+
+    #[test]
+    fn emergency_ballast_directories_repeat_without_expanding_scan_roots() {
+        let cli = Cli::try_parse_from([
+            "sbh", "emergency", "/tmp/selected", "--ballast-dir", "/reserve/one",
+            "--ballast-dir", "/reserve/two",
+        ])
+        .unwrap();
+        let Command::Emergency(args) = cli.command else {
+            panic!("expected emergency");
+        };
+        assert_eq!(args.paths, [PathBuf::from("/tmp/selected")]);
+        assert_eq!(
+            args.ballast_dirs,
+            [PathBuf::from("/reserve/one"), PathBuf::from("/reserve/two")]
+        );
+        assert!(!args.yes);
+        assert!(!args.force);
     }
 
     #[cfg(unix)]

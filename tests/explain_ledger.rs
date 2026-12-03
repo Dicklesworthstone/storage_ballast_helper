@@ -610,6 +610,227 @@ fn tree_fingerprint(dir: &Path) -> Vec<(PathBuf, u64, SystemTime)> {
     out
 }
 
+fn provision_emergency_ballast(pool: &Path) -> Vec<PathBuf> {
+    use storage_ballast_helper::ballast::manager::BallastManager;
+    use storage_ballast_helper::core::config::BallastConfig;
+
+    let mut manager = BallastManager::new(
+        pool.to_owned(),
+        BallastConfig {
+            file_count: 3,
+            file_size_bytes: 12_288,
+            ..BallastConfig::default()
+        },
+    )
+    .unwrap();
+    manager.set_provision_floor(0.0);
+    let report = manager.provision(None).unwrap();
+    assert_eq!(report.files_created, 3, "{report:?}");
+    assert!(report.errors.is_empty(), "{report:?}");
+    (1..=3)
+        .map(|index| pool.join(format!("SBH_BALLAST_FILE_{index:05}.dat")))
+        .collect()
+}
+
+fn emergency_ballast_command(
+    root: &Path,
+    pool: &Path,
+    config: &Path,
+    home: &Path,
+    receipts: &Path,
+    free: u64,
+) -> Command {
+    let table = json!({
+        "mounts": [{
+            "path": fs::canonicalize(root).unwrap(),
+            "fs_type": "ext4",
+            "total": 1_000_000,
+            "free": free,
+        }],
+    });
+    let mut command = Command::new(common::sbh_bin_path());
+    command
+        .args(["--json", "--config"])
+        .arg(config)
+        .arg("emergency")
+        .arg(root)
+        .args(["--yes", "--target-free", "10", "--ballast-dir"])
+        .arg(pool)
+        .arg("--receipt-dir")
+        .arg(receipts)
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_DATA_HOME", home.join(".local/share"))
+        .env("XDG_STATE_HOME", home.join(".local/state"))
+        .env("SBH_TEST_MODE", "1")
+        .env("SBH_TEST_FS_STATS", table.to_string());
+    command
+}
+
+#[test]
+fn emergency_ballast_keeps_recovered_filesystems_untouched_without_configuration() {
+    let tmp = scratch();
+    let home = tmp.path().join("home");
+    let data = home.join(".local/share/sbh");
+    fs::create_dir_all(&data).unwrap();
+    fs::write(data.join("activity.sqlite3"), b"ledger sentinel").unwrap();
+    fs::write(data.join("activity.jsonl"), b"log sentinel").unwrap();
+    // A directory cannot be read as a config file even by a root test runner.
+    let config = tmp.path().join("unreadable-config.toml");
+    fs::create_dir(&config).unwrap();
+    let root = tmp.path().join("recovery");
+    let target = definite_target(&root.join("project"), Duration::from_hours(48), 8192);
+    let pool = tmp.path().join("reserve");
+    let slots = provision_emergency_ballast(&pool);
+    let receipts = tmp.path().join("receipts");
+    let before = tree_fingerprint(tmp.path());
+
+    let output = emergency_ballast_command(&root, &pool, &config, &home, &receipts, 900_000)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let payload = stdout_json(&output);
+    assert_eq!(payload["exit_code"], 0);
+    assert_eq!(payload["scanned_directories"], 0);
+    assert_eq!(payload["items_deleted"], 0);
+    assert_eq!(payload["ballast_release"]["files_released"], 0);
+    assert_eq!(payload["recovery_goals"][0]["targets_met"], true);
+    assert_eq!(payload["receipt_coverage"]["records_synced"], 0);
+    assert_eq!(payload["receipt_coverage"]["records_unconfirmed"], 0);
+    assert!(target.is_dir());
+    assert!(slots.iter().all(|path| path.is_file()));
+    assert!(!receipts.exists());
+    assert_eq!(tree_fingerprint(tmp.path()), before);
+    assert!(!home.join(".config").exists());
+    assert!(!home.join(".local/state").exists());
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn emergency_ballast_reports_partial_recovery_and_readable_receipts_without_configuration() {
+    let tmp = scratch();
+    let home = tmp.path().join("home");
+    let data = home.join(".local/share/sbh");
+    fs::create_dir_all(&data).unwrap();
+    fs::write(data.join("activity.sqlite3"), b"ledger sentinel").unwrap();
+    fs::write(data.join("activity.jsonl"), b"log sentinel").unwrap();
+    let untouched_home = tree_fingerprint(&home);
+    let config = tmp.path().join("unreadable-config.toml");
+    fs::create_dir(&config).unwrap();
+    let root = tmp.path().join("recovery");
+    fs::create_dir(&root).unwrap();
+    let pool = tmp.path().join("reserve");
+    let slots = provision_emergency_ballast(&pool);
+    let receipts = tmp.path().join("receipts");
+
+    // Constant observed pressure cannot be satisfied by estimated reserve bytes.
+    let output = emergency_ballast_command(&root, &pool, &config, &home, &receipts, 50_000)
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(4),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let payload = stdout_json(&output);
+    assert_eq!(payload["exit_code"], 4);
+    assert_eq!(payload["items_deleted"], 0);
+    assert_eq!(payload["candidates_count"], 0);
+    assert_eq!(payload["bytes_freed"], 0);
+    assert_eq!(payload["ballast_release"]["files_released"], 3);
+    assert_eq!(payload["ballast_release"]["bytes_freed"], 36_864);
+    assert_eq!(
+        payload["ballast_release"]["bytes_basis"],
+        "allocated_estimate"
+    );
+    assert_eq!(payload["total_reclaimed_bytes_estimate"], 36_864);
+    assert_eq!(payload["recovery_goals"][0]["targets_met"], false);
+    assert_eq!(payload["recovery_goals"][0]["available_bytes"], 50_000);
+    assert_eq!(payload["receipt_coverage"]["records_synced"], 3);
+    assert_eq!(payload["receipt_coverage"]["records_unconfirmed"], 0);
+    let released = payload["ballast_release"]["pools"][0]["released"]
+        .as_array()
+        .unwrap();
+    assert_eq!(released.len(), 3);
+    assert!(slots.iter().all(|path| !path.exists()));
+    assert!(pool.join(".lock").is_file());
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+
+    let log = Command::new(common::sbh_bin_path())
+        .args(["--json", "--config"])
+        .arg(&config)
+        .args(["log", "--type", "deletion", "--emergency-receipt"])
+        .arg(&receipts)
+        .env("HOME", &home)
+        .output()
+        .unwrap();
+    assert!(
+        log.status.success(),
+        "{}",
+        String::from_utf8_lossy(&log.stderr)
+    );
+    let records: Vec<Value> = String::from_utf8(log.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(records.len(), 3);
+    for record in &records {
+        assert_eq!(record["event"], "emergency_ballast_release");
+        assert_eq!(record["completed"], true);
+        assert_eq!(record["kind"], "Ballast");
+        assert_eq!(record["estimated_bytes"], 12_288);
+        assert_eq!(record["bytes_basis"], "allocated_estimate");
+        assert!(record["reclaimed_bytes"].is_null());
+        assert!(record["score"].is_null());
+        let id = record["decision_id"].as_str().unwrap();
+        assert!(is_decision_id(id));
+        assert!(released.iter().any(|entry| entry["decision_id"] == id));
+        let explain = Command::new(common::sbh_bin_path())
+            .args(["--json", "--config"])
+            .arg(&config)
+            .args(["explain", "--id", id, "--emergency-receipt"])
+            .arg(&receipts)
+            .env("HOME", &home)
+            .output()
+            .unwrap();
+        assert!(
+            explain.status.success(),
+            "{}",
+            String::from_utf8_lossy(&explain.stderr)
+        );
+        assert_eq!(&stdout_json(&explain)["receipt"], record);
+    }
+
+    let recorded = tree_fingerprint(&receipts);
+    let retry = emergency_ballast_command(&root, &pool, &config, &home, &receipts, 50_000)
+        .output()
+        .unwrap();
+    assert_eq!(
+        retry.status.code(),
+        Some(1),
+        "{}\n{}",
+        String::from_utf8_lossy(&retry.stdout),
+        String::from_utf8_lossy(&retry.stderr)
+    );
+    let retry_payload = stdout_json(&retry);
+    assert_eq!(retry_payload["exit_code"], 1);
+    assert_eq!(retry_payload["ballast_release"]["files_released"], 0);
+    assert_eq!(retry_payload["items_deleted"], 0);
+    assert_eq!(retry_payload["receipt_coverage"]["records_synced"], 0);
+    assert_eq!(tree_fingerprint(&receipts), recorded);
+    assert_eq!(tree_fingerprint(&home), untouched_home);
+    assert!(!home.join(".config").exists());
+    assert!(!home.join(".local/state").exists());
+}
+
 #[test]
 fn explain_emergency_receipt_accepts_legacy_quarantine_ids_without_configuration() {
     let tmp = scratch();
