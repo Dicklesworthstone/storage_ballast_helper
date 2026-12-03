@@ -2175,6 +2175,10 @@ const STATE_FIELD_MEANINGS: &[(&str, &str)] = &[
     ("last_updated", "RFC 3339 time of this write"),
     ("pressure", "Per-mount pressure levels and free space"),
     (
+        "tmpfs_quotas",
+        "Per-mount Linux tmpfs user-quota usage and pressure",
+    ),
+    (
         "ballast",
         "Ballast summary: provisioned and released counts",
     ),

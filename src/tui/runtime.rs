@@ -1467,7 +1467,7 @@ mod tests {
         use std::collections::HashMap;
 
         let temp = TempDir::new().unwrap();
-        let mount = temp.path();
+        let mount = std::fs::canonicalize(temp.path()).unwrap_or_else(|_| temp.path().to_owned());
         let dir = mount.join("ballast");
         let state_file = mount.join("state.json");
         let config_path = mount.join("config.toml");
@@ -1476,17 +1476,17 @@ mod tests {
             free_bytes: 50 << 30,
             available_bytes: 50 << 30,
             fs_type: "ext4".into(),
-            mount_point: mount.to_owned(),
+            mount_point: mount.clone(),
             is_readonly: false,
         };
-        let platform: Arc<dyn Platform> = Arc::new(MockPlatform::new(
+        let mut mock_platform = MockPlatform::new(
             vec![MountPoint {
-                path: mount.to_owned(),
+                path: mount.clone(),
                 device: "/dev/cockpit-test".into(),
                 fs_type: "ext4".into(),
                 is_ram_backed: false,
             }],
-            HashMap::from([(mount.to_owned(), stats)]),
+            HashMap::from([(mount.clone(), stats)]),
             MemoryInfo {
                 total_bytes: 1 << 30,
                 available_bytes: 1 << 29,
@@ -1494,11 +1494,21 @@ mod tests {
                 swap_free_bytes: 0,
             },
             PlatformPaths::default(),
-        ));
+        );
+        // MockPlatform does not inspect the real filesystem for block counts;
+        // provide the 512-byte block count for each 1 MiB ballast slot so
+        // verification does not classify newly created files as sparse.
+        for index in 1..=2 {
+            mock_platform = mock_platform.with_block_count(
+                dir.join(format!("SBH_BALLAST_FILE_{index:05}.dat")),
+                1024 * 1024 / 512,
+            );
+        }
+        let platform: Arc<dyn Platform> = Arc::new(mock_platform);
         let mount_text = mount.to_str().unwrap();
         let dir_text = dir.to_str().unwrap();
         let mut config = Config::default();
-        config.scanner.root_paths = vec![mount.to_owned()];
+        config.scanner.root_paths = vec![mount.clone()];
         config.paths.state_file = state_file.clone();
         config.paths.ballast_dir = dir.clone();
         config.ballast.file_count = 1;

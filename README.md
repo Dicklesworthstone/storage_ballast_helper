@@ -2989,6 +2989,7 @@ The top-level fields of the state document, generated from `DaemonState` by `sbh
 | `uptime_seconds` | number | Seconds since start |
 | `last_updated` | string | RFC 3339 time of this write |
 | `pressure` | object | Per-mount pressure levels and free space |
+| `tmpfs_quotas` | object | Per-mount Linux tmpfs user-quota usage and pressure |
 | `ballast` | object | Ballast summary: provisioned and released counts |
 | `ballast_pools` | array | One record per managed pool (mount, directory, counts) |
 | `voi` | object | VOI scan scheduler snapshot as of the last plan |

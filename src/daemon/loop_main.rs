@@ -11149,6 +11149,16 @@ impl MonitoringDaemon {
         for (pool, level) in refill_levels {
             self.release_controller.observe_level(&pool, level);
         }
+        let active_refill_pools: Vec<PathBuf> = self
+            .ballast_replenisher
+            .active_mounts()
+            .map(Path::to_path_buf)
+            .collect();
+        for pool in active_refill_pools {
+            if self.ballast_releaser.busy_mount(&pool) || self.ballast_releaser.requested(&pool) {
+                refill_refused.insert(pool);
+            }
+        }
         replenish_mounts.retain(|pool| {
             !refill_refused.contains(pool)
                 && !self.ballast_releaser.busy_mount(pool)
@@ -43629,7 +43639,10 @@ mod tests {
             write_cargo_cachedir_tag(&target);
         }
         let mut config = Config::default();
-        config.scanner.engine = ScannerEngineMode::V1;
+        // V2 enables opaque pruning so proven Cargo targets dispatch directly
+        // from the priority pre-scan while DefiniteOnly holds the recursive
+        // walk (fa831d66). A fresh empty index path ensures no index replay.
+        config.scanner.engine = ScannerEngineMode::V2;
         config.scanner.root_paths = vec![root.clone()];
         config.scanner.parallelism = 1;
         config.scanner.min_file_age_minutes = 0;
@@ -44263,9 +44276,11 @@ mod tests {
             }
 
             let mut config = Config::default();
-            // The first dispatch must come from the real priority cursor,
-            // without candidate-index replay obscuring which page was read.
-            config.scanner.engine = ScannerEngineMode::V1;
+            // V2 enables opaque pruning so proven Cargo targets dispatch
+            // directly from the priority pre-scan while DefiniteOnly holds the
+            // recursive walk (fa831d66). A fresh empty index path ensures no
+            // candidate-index replay obscures which cursor page was read.
+            config.scanner.engine = ScannerEngineMode::V2;
             config.scanner.root_paths = vec![root.clone()];
             config.scanner.parallelism = 1;
             config.scanner.min_file_age_minutes = 0;
@@ -44707,9 +44722,23 @@ mod tests {
             assert_eq!(field("timed_out").parse::<bool>().unwrap(), timed_out);
             let records: Vec<CandidateIndexRecord> =
                 serde_json::from_value(checkpoint["records"].clone()).unwrap();
-            let indexed: std::collections::BTreeSet<_> =
+            let all_paths: std::collections::BTreeSet<_> =
                 records.iter().map(|record| record.path.clone()).collect();
-            assert_eq!(indexed.len(), records.len(), "no duplicate indexed paths");
+            assert_eq!(all_paths.len(), records.len(), "no duplicate indexed paths");
+            let indexed: std::collections::BTreeSet<_> = records
+                .iter()
+                .filter(|record| !record.safety_state.is_veto())
+                .map(|record| record.path.clone())
+                .collect();
+            // Non-candidate index entries must only be persisted veto safety
+            // bindings (fa831d66), never unvetoed non-targets.
+            assert!(
+                records
+                    .iter()
+                    .filter(|record| record.safety_state.is_veto())
+                    .all(|record| record.score.is_none()),
+                "veto-only safety bindings must not carry candidate scores"
+            );
             PassObservation {
                 dispatched,
                 candidates: candidates_found,
@@ -45707,6 +45736,7 @@ mod tests {
         fn run_scan(
             temp: &Path,
             root: &Path,
+            pressure_level: PressureLevel,
             min_certainty: ArtifactCertainty,
             requests: usize,
             index_name: &str,
@@ -45753,7 +45783,7 @@ mod tests {
                         paths: vec![root.to_path_buf()],
                         admitted_scanner: Arc::new(shared_scanner_config.read().clone()),
                         urgency: 0.9,
-                        pressure_level: PressureLevel::Orange,
+                        pressure_level,
                         free_pct: Some(9.0),
                         max_delete_batch: 10,
                         force_full_scan: false,
@@ -45827,6 +45857,7 @@ mod tests {
         let open = run_scan(
             temp.path(),
             &root,
+            PressureLevel::Red,
             ArtifactCertainty::Unclear,
             1,
             "index-open.json",
@@ -45849,6 +45880,7 @@ mod tests {
         let held = run_scan(
             temp.path(),
             &root,
+            PressureLevel::Orange,
             ArtifactCertainty::Likely,
             2,
             "index-held.json",

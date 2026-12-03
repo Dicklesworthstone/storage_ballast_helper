@@ -766,11 +766,18 @@ impl DiscoveryProgress {
     /// every retained reader below it. Do not replay its old names through
     /// the replacement path, even if the replacement is also a directory.
     fn renew(&mut self, root: &Path, identity: FsIdentity, excluded: &[PathBuf]) {
+        if discovery_directory(root, root, identity, excluded).is_none() {
+            self.stack.clear();
+            self.deeper_queue.clear();
+            self.next = None;
+            return;
+        }
         if let Some(first) = self.stack.first()
             && first.path != root
             && verify_ancestors(&first.path, root, identity, excluded).is_none()
         {
             self.stack.clear();
+            self.deeper_queue.clear();
             self.next = None;
             return;
         }
@@ -782,7 +789,20 @@ impl DiscoveryProgress {
             )
         });
         if let Some(index) = invalid {
+            let invalidated_path = self.stack[index].path.clone();
             self.stack.truncate(index);
+            if index == 0 {
+                self.deeper_queue.clear();
+            } else {
+                self.deeper_queue
+                    .retain(|queued| !queued.starts_with(&invalidated_path));
+            }
+            self.next = None;
+        }
+        if let Some(next) = self.next.as_deref()
+            && next != root
+            && verify_ancestors(next, root, identity, excluded).is_none()
+        {
             self.next = None;
         }
     }
@@ -869,13 +889,14 @@ impl DiscoveryProgress {
                         root_frame.subdirs.push_back(dir);
                         continue;
                     }
-                    // Depth 2 while root still has unvisited depth-1 siblings: defer
-                    // depth-3..MAX_DEPTH subtrees until all depth-1 & depth-2 Cargo
-                    // target candidates have been discovered.
+                    // Depth 2 while root or any depth-1 frame still has unvisited
+                    // shallow entries: defer depth-3..MAX_DEPTH subtrees until
+                    // all depth-1 & depth-2 Cargo target candidates are checked.
                     if depth == 2
-                        && self.stack.first().is_some_and(|frame| {
-                            frame.path == root && (!frame.listing_done || !frame.subdirs.is_empty())
-                        })
+                        && self
+                            .stack
+                            .iter()
+                            .any(|frame| !frame.listing_done || !frame.subdirs.is_empty())
                         && self.deeper_queue.len() < MAX_DEFERRED_SUBDIRS
                     {
                         self.deeper_queue.push_back(dir);
@@ -1370,6 +1391,20 @@ fn score_checked(
         .map(|candidate| candidate.path.clone())
         .collect();
     let references = collect_active_reference_index(platform, &paths);
+    score_checked_with_references(checked, &references, urgency, make_engine, selection);
+}
+
+fn score_checked_with_references(
+    checked: &[Checked],
+    references: &crate::scanner::walker::ActiveReferenceIndex,
+    urgency: f64,
+    make_engine: impl FnOnce() -> ScoringEngine,
+    selection: &mut Selection,
+) {
+    if checked.is_empty() {
+        return;
+    }
+
     let registry = ArtifactPatternRegistry::default();
     let engine = make_engine();
     for Checked {
@@ -1608,7 +1643,6 @@ impl TargetTier {
         self.started = None;
         self.last_probe = None;
         self.last_start = None;
-        self.continuation_due.store(false, Ordering::Release);
         // The old worker owns its old map and cannot publish late scheduling
         // hints into the next generation after the pressure evidence returns.
         self.retire_discovery_progress();
@@ -1637,6 +1671,8 @@ impl TargetTier {
     }
 
     fn retire_discovery_progress(&mut self) {
+        self.continuation_due.store(false, Ordering::Release);
+        self.continuation_due = Arc::new(AtomicBool::new(false));
         let previous = std::mem::take(&mut self.survey_progress);
         if self.retired_progress.is_some() {
             // Worker admission drains retirement first, so no new generation
@@ -1894,13 +1930,31 @@ fn run_root_with_continuation(
         &mut selection,
     );
     let incomplete_under_pressure = !selection.complete && due.level >= PressureLevel::Orange;
+    let left_after_survey = selection.left.clone();
     let make_engine = || {
         regret.map_or_else(
             || ScoringEngine::from_config(&config.scoring, config.scanner.min_file_age_minutes),
             |regret| regret.target_scoring_engine(config),
         )
     };
-    score_checked(&checked, platform, due.urgency, make_engine, &mut selection);
+    let references = if checked.is_empty() {
+        None
+    } else {
+        let paths: Vec<PathBuf> = checked
+            .iter()
+            .map(|candidate| candidate.path.clone())
+            .collect();
+        Some(collect_active_reference_index(platform, &paths))
+    };
+    if let Some(references) = references.as_ref() {
+        score_checked_with_references(
+            &checked,
+            references,
+            due.urgency,
+            make_engine,
+            &mut selection,
+        );
+    }
     let mut summary = selection.summary(&due.root);
     if revoked.load(Ordering::Acquire) {
         return (
@@ -1931,22 +1985,25 @@ fn run_root_with_continuation(
     // PID urgency is a continuous float that can jitter in the last digits while
     // pressure stays Red/Critical. Re-score against the current urgency instead
     // of discarding a valid surveyed batch when pressure remains at or above
-    // `due.level`.
+    // `due.level`, reusing the active-reference index and survey skip counts.
     if current.urgency < due.urgency {
         let preserved_discovered = selection.discovered;
         let preserved_complete = selection.complete;
         selection = Selection {
             discovered: preserved_discovered,
             complete: preserved_complete,
-            ..Selection::default()
+            left: left_after_survey,
+            candidates: Vec::new(),
         };
-        score_checked(
-            &checked,
-            platform,
-            current.urgency,
-            make_engine,
-            &mut selection,
-        );
+        if let Some(references) = references.as_ref() {
+            score_checked_with_references(
+                &checked,
+                references,
+                current.urgency,
+                make_engine,
+                &mut selection,
+            );
+        }
         summary = selection.summary(&due.root);
         if selection.candidates.is_empty() {
             return (
@@ -4355,5 +4412,112 @@ pub(super) mod tests {
         let batch = del_rx.try_recv().expect("batch must be submitted");
         assert_eq!(batch.candidates.len(), 1);
         assert_eq!(batch.pressure_level, PressureLevel::Critical);
+    }
+
+    #[test]
+    fn last_depth1_sibling_still_defers_deep_subtrees_behind_sibling_depth2_targets() {
+        let (_temp, root) = scratch_root();
+        // Single depth-1 directory (so root_frame.subdirs is empty as soon as
+        // it is popped) containing both deep non-target noise and a depth-2 target.
+        let deep_noise = root.join("only-group/aaa-deep-noise/layer3/layer4");
+        fs::create_dir_all(&deep_noise).unwrap();
+        for idx in 0..300 {
+            fs::write(deep_noise.join(format!("item-{idx:04}.bin")), b"x").unwrap();
+        }
+        let depth2_target = root.join("only-group/zzz-target");
+        cargo_target(&depth2_target);
+
+        let mut progress = DiscoveryProgress::default();
+        let mut found = Vec::new();
+        let _ = progress.discover(
+            &root,
+            current_identity(&root).unwrap(),
+            &[],
+            &mut found,
+            DiscoveryLimits {
+                entries: 50,
+                ..DiscoveryLimits::default()
+            },
+        );
+        assert!(
+            found.contains(&depth2_target),
+            "depth-2 target under the last depth-1 sibling must be discovered before diving into depth-3 noise: {found:?}"
+        );
+    }
+
+    #[test]
+    fn renew_prunes_deferred_subtrees_when_ancestor_is_invalidated() {
+        let (_temp, root) = scratch_root();
+        // Give both depth-1 groups a depth-2/3 subtree so regardless of
+        // filesystem readdir order, the first depth-1 group queues a depth-2
+        // path into `deeper_queue` before the second depth-1 group is visited.
+        fs::create_dir_all(root.join("group-a/sub/deeper")).unwrap();
+        fs::create_dir_all(root.join("group-b/sub/deeper")).unwrap();
+
+        let mut progress = DiscoveryProgress::default();
+        let mut found = Vec::new();
+        // Dir 1: root; Dir 2-3: depth-1 deferral of group-a & group-b;
+        // Dir 4: first depth-1 group opened; Dir 5: its `sub` queued into `deeper_queue`.
+        let done = progress.discover(
+            &root,
+            current_identity(&root).unwrap(),
+            &[],
+            &mut found,
+            DiscoveryLimits {
+                directories: 5,
+                ..DiscoveryLimits::default()
+            },
+        );
+        assert!(!done);
+        assert!(
+            !progress.deeper_queue.is_empty(),
+            "precondition: discovery must have deferred at least one depth-2 subtree"
+        );
+        // Protect root itself so index 0 is invalidated on renew.
+        fs::write(root.join(MARKER_FILENAME), "").unwrap();
+        progress.renew(&root, current_identity(&root).unwrap(), &[]);
+        assert!(
+            progress.deeper_queue.is_empty(),
+            "invalidating root must also clear deferred deeper_queue entries"
+        );
+    }
+
+    #[test]
+    fn minor_pid_jitter_rescoring_preserves_survey_left_reasons() {
+        let (_temp, root) = scratch_root();
+        cargo_target(&root.join("session/good-target"));
+        let impure = root.join("session/impure-target");
+        cargo_target(&impure);
+        fs::write(impure.join("user-notes.txt"), b"keep").unwrap();
+        age(&root, 48);
+
+        let platform = MockPlatform::healthy();
+        let pressure = Arc::new(RwLock::new(MountPressure {
+            observed_at: Some(Instant::now()),
+            mounts: HashMap::from([(PathBuf::from("/"), (PressureLevel::Critical, 0.999_999_0))]),
+        }));
+        let due = probe_root(&root, &platform, &pressure).unwrap();
+        pressure
+            .write()
+            .mounts
+            .insert(PathBuf::from("/"), (PressureLevel::Critical, 0.999_998_5));
+        let (del_tx, _del_rx) = crossbeam_channel::bounded(1);
+        let mut cfg = Config::default();
+        cfg.scanner.target_only_roots = vec![root];
+        let summary = run_root(
+            &due,
+            &cfg,
+            &platform,
+            &del_tx,
+            later(),
+            &Arc::new(AtomicBool::new(false)),
+            &pressure,
+            &mut SurveyProgress::default(),
+            None,
+        );
+        assert!(
+            summary.contains("not_pure=1"),
+            "rescoring after minor PID jitter must preserve survey skip reasons: {summary}"
+        );
     }
 }

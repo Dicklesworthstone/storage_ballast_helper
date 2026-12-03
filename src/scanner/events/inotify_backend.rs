@@ -61,6 +61,10 @@ pub(super) struct LinuxInotifyBackend {
     // max_watches until a bounded retirement step releases them. No pathname
     // under these prefixes is live event evidence in the meantime.
     retiring_roots: BTreeSet<PathBuf>,
+    // Bounded ring of leaf watch descriptors retired immediately on
+    // `DELETE | ISDIR` so a paired kernel `DELETE_SELF` queued in the same
+    // batch does not look like an event for an unknown watch.
+    retired_leaf_watches: VecDeque<WatchDescriptor>,
     // Preserve alternation across calls, including a deadline that permits
     // only one work unit. Restarting every drain with cleanup starves events.
     retirement_turn: bool,
@@ -115,6 +119,7 @@ impl LinuxInotifyBackend {
             watch_paths: BTreeMap::new(),
             path_watches: BTreeMap::new(),
             retiring_roots: BTreeSet::new(),
+            retired_leaf_watches: VecDeque::new(),
             retirement_turn: true,
             buffer: vec![0; EVENT_BUFFER_BYTES],
             pending_events: VecDeque::new(),
@@ -395,6 +400,19 @@ impl LinuxInotifyBackend {
             // Explicit removals enqueue IGNORED after we retire their mapping.
             // Never attach such a stale event to a newly named directory.
             if event.mask.contains(EventMask::IGNORED) {
+                self.retired_leaf_watches.retain(|w| w != &event.watch);
+                return EventInvalidation::empty();
+            }
+            // Linux queues `(wd_child, DELETE_SELF)` alongside `(wd_parent,
+            // DELETE | ISDIR)`. If the parent event already retired this leaf
+            // watch and dirtied its path, absorb the paired `DELETE_SELF`
+            // cleanly without triggering a full watch rebuild.
+            if event.mask.contains(EventMask::DELETE_SELF)
+                && !event
+                    .mask
+                    .intersects(EventMask::MOVE_SELF | EventMask::UNMOUNT)
+                && self.retired_leaf_watches.iter().any(|w| w == &event.watch)
+            {
                 return EventInvalidation::empty();
             }
             self.require_repair();
@@ -424,6 +442,22 @@ impl LinuxInotifyBackend {
             .name
             .as_ref()
             .map_or_else(|| base.clone(), |name| base.join(name));
+        if event.mask.contains(EventMask::DELETE_SELF)
+            && !event
+                .mask
+                .intersects(EventMask::MOVE_SELF | EventMask::UNMOUNT)
+            && !self.is_watched_root(&base, config)
+            && !has_watched_descendant(&self.path_watches, &base)
+        {
+            // On Linux, rmdir only removes an empty directory and the kernel
+            // immediately detaches its watch (`DELETE_SELF` + `IGNORED`). Drop
+            // our mapping now so the paired `IGNORED` is absorbed cleanly and
+            // only `&base` is invalidated, avoiding a 30s rebuild storm.
+            self.watch_paths.remove(&event.watch);
+            self.path_watches.remove(&base);
+            rates.rates.remove(&base);
+            return self.apply_path_event(tracker, config, FsEventKind::Remove, &base);
+        }
         if event.mask.intersects(
             EventMask::IGNORED | EventMask::UNMOUNT | EventMask::DELETE_SELF | EventMask::MOVE_SELF,
         ) {
@@ -450,11 +484,24 @@ impl LinuxInotifyBackend {
                     .insert("recursive inotify directory topology changed".to_string());
                 self.forget_subtree(&path, rates);
             } else if event.mask.contains(EventMask::DELETE) {
-                // On Linux, rmdir only removes an empty directory. `apply_path_event`
-                // already dirtied `&path` for scoped index revocation, and
-                // `retire_subtree` releases any watch on it without forcing a
-                // 30s full rebuild or wiping unrelated index generations.
-                self.retire_subtree(&path, rates);
+                if self.is_watched_root(&path, config)
+                    || has_watched_descendant(&self.path_watches, &path)
+                {
+                    // Unexpected watched root or non-leaf delete: fall back to
+                    // conservative subtree retirement and full repair.
+                    self.require_repair();
+                    invalidation.generation_bump = true;
+                    invalidation
+                        .reasons
+                        .insert("recursive inotify directory topology changed".to_string());
+                    self.forget_subtree(&path, rates);
+                } else {
+                    // On Linux, rmdir only removes an empty directory. Retire
+                    // any single leaf watch immediately (recording its wd so a
+                    // queued kernel `DELETE_SELF` is absorbed) without forcing
+                    // a 30s rebuild or blocking immediate `mkdir` reuse.
+                    self.retire_leaf_watch(&path, rates);
+                }
             }
             if event
                 .mask
@@ -559,6 +606,29 @@ impl LinuxInotifyBackend {
         invalidation
     }
 
+    fn is_watched_root(&self, path: &Path, config: &EventSourceConfig) -> bool {
+        config.root_paths().iter().any(|root| root == path)
+            || self
+                .root_bindings
+                .iter()
+                .any(|binding| binding.canonical == path || binding.configured == path)
+    }
+
+    fn retire_leaf_watch(&mut self, path: &Path, rates: &mut EventRateTracker) {
+        const MAX_RETIRED_LEAF_WATCHES: usize = 256;
+        rates.rates.remove(path);
+        if let Some(watch) = self.path_watches.remove(path) {
+            self.watch_paths.remove(&watch);
+            let _ = self.inotify.watches().remove(watch.clone());
+            if !self.retired_leaf_watches.iter().any(|w| w == &watch) {
+                if self.retired_leaf_watches.len() >= MAX_RETIRED_LEAF_WATCHES {
+                    self.retired_leaf_watches.pop_front();
+                }
+                self.retired_leaf_watches.push_back(watch);
+            }
+        }
+    }
+
     fn path_is_retiring(&self, path: &Path) -> bool {
         // Quiet steady state must not walk every path's ancestors merely to
         // discover there is no retirement work at all.
@@ -641,10 +711,18 @@ impl LinuxInotifyBackend {
                 "recursive inotify watch aliases an existing directory",
             ));
         }
+        self.retired_leaf_watches.retain(|w| w != &watch);
         self.path_watches.insert(path.to_path_buf(), watch.clone());
         self.watch_paths.insert(watch, path.to_path_buf());
         Ok(())
     }
+}
+
+fn has_watched_descendant<T>(entries: &BTreeMap<PathBuf, T>, root: &Path) -> bool {
+    entries
+        .range::<Path, _>((std::ops::Bound::Excluded(root), std::ops::Bound::Unbounded))
+        .next()
+        .is_some_and(|(path, _)| path.starts_with(root))
 }
 
 fn first_subtree_path<T>(entries: &BTreeMap<PathBuf, T>, root: &Path) -> Option<PathBuf> {
@@ -1794,5 +1872,82 @@ mod tests {
             "unwatched descendant subtree must still revoke cached index replay"
         );
         assert!(inv.dirty_roots().contains(&extra));
+    }
+
+    #[test]
+    fn real_kernel_mkdir_rmdir_and_reuse_drain_cleanly_without_repair_or_generation_wipe() {
+        let (_temp, config) = fixture();
+        let root = &config.root_paths()[0];
+        let child = root.join("ephemeral-dir");
+        let mut backend = LinuxInotifyBackend::start(std::slice::from_ref(root), 16).unwrap();
+
+        // Create an empty directory and drain the real kernel CREATE|ISDIR event.
+        fs::create_dir(&child).unwrap();
+        let create_inv = drain(&mut backend, &config, DrainBudget::default());
+        assert!(
+            !backend.needs_repair(),
+            "real kernel mkdir of empty dir must not request repair"
+        );
+        assert!(
+            !create_inv.requires_index_generation_bump(),
+            "real kernel mkdir of empty dir must not wipe global index generation"
+        );
+        assert!(create_inv.dirty_paths().contains(&child));
+        assert_eq!(backend.watched_dirs().count(), 2);
+
+        // Remove the watched directory and drain all real kernel events
+        // (DELETE|ISDIR, DELETE_SELF, IGNORED in whichever order Linux emits them).
+        fs::remove_dir(&child).unwrap();
+        let delete_inv = drain(&mut backend, &config, DrainBudget::default());
+        assert!(
+            !backend.needs_repair(),
+            "real kernel rmdir of watched leaf dir must not trigger 30s repair storm"
+        );
+        assert!(
+            !delete_inv.requires_index_generation_bump(),
+            "real kernel rmdir of watched leaf dir must not bump global index generation"
+        );
+        assert!(delete_inv.dirty_paths().contains(&child));
+        assert_eq!(backend.watched_dirs().count(), 1);
+        assert!(backend.retiring_roots.is_empty());
+
+        // Immediately recreating the same directory name must re-watch cleanly.
+        fs::create_dir(&child).unwrap();
+        let recreate_inv = drain(&mut backend, &config, DrainBudget::default());
+        assert!(
+            !backend.needs_repair(),
+            "immediate mkdir reuse after rmdir must not hit WouldBlock or repair"
+        );
+        assert!(!recreate_inv.requires_index_generation_bump());
+        assert_eq!(backend.watched_dirs().count(), 2);
+    }
+
+    #[test]
+    fn delete_self_before_parent_delete_retires_leaf_watch_without_repair() {
+        let (_temp, config) = fixture();
+        let root = &config.root_paths()[0];
+        let child = root.join("leaf-child");
+        fs::create_dir(&child).unwrap();
+        let mut backend = LinuxInotifyBackend::start(&[root.clone(), child.clone()], 16).unwrap();
+
+        let self_deleted = event(&backend, &child, EventMask::DELETE_SELF, None);
+        let ignored = event(&backend, &child, EventMask::IGNORED, None);
+        let parent_deleted = event(
+            &backend,
+            root,
+            EventMask::DELETE | EventMask::ISDIR,
+            Some("leaf-child"),
+        );
+        let inv1 = handle(&mut backend, &config, &self_deleted);
+        let inv2 = handle(&mut backend, &config, &ignored);
+        let inv3 = handle(&mut backend, &config, &parent_deleted);
+
+        assert!(!backend.needs_repair());
+        assert!(!inv1.requires_index_generation_bump());
+        assert!(!inv2.requires_index_generation_bump());
+        assert!(!inv3.requires_index_generation_bump());
+        assert!(inv1.dirty_paths().contains(&child));
+        assert!(inv3.dirty_paths().contains(&child));
+        assert_eq!(backend.watched_dirs().count(), 1);
     }
 }

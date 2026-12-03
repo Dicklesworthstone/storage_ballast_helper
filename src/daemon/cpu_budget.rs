@@ -487,12 +487,14 @@ impl PassCpuGuard {
             .map_or(0.0, |elapsed| elapsed.as_secs_f64());
         self.last_credit_at = now;
         self.sample();
+        let cushion = (initial * 0.25).clamp(0.05, 0.25);
         if dt > 0.0 {
-            // Never hoard more unspent headroom than the initial burst allowance.
-            let max_credit = self.spent_secs + initial;
+            // Never hoard more unspent headroom than the initial burst
+            // allowance, while still permitting earned credit to reach the
+            // resume cushion when `initial` is smaller than 0.05 CPU-s.
+            let max_credit = self.spent_secs + initial.max(cushion);
             self.earned_secs = dt.mul_add(rate, self.earned_secs).min(max_credit);
         }
-        let cushion = (initial * 0.25).clamp(0.05, 0.25);
         let resume_target = if self.paused {
             self.spent_secs + cushion
         } else {
@@ -1039,6 +1041,37 @@ mod tests {
             guard.pace_delay(t0 + secs(1000.1)).is_some(),
             "hoarded idle time must not allow burning more than initial burst at once"
         );
+    }
+
+    #[test]
+    fn cooperative_pacing_does_not_livelock_with_small_initial_allowance() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        for initial in [0.0, 0.01, 0.049] {
+            let t0 = Instant::now();
+            let cpu_millis = Arc::new(AtomicU32::new(0));
+            let reader = Arc::clone(&cpu_millis);
+            let mut guard = PassCpuGuard::new(Some(initial), t0, move || {
+                Some(f64::from(reader.load(Ordering::Relaxed)) / 1000.0)
+            })
+            .with_sample_interval(Duration::ZERO)
+            .with_pacing(|| Some(0.5)); // 50% of one core
+
+            // Spend 0.08 CPU-s immediately, exceeding `initial` -> enters paused state.
+            cpu_millis.store(80, Ordering::Relaxed);
+            assert!(
+                guard.pace_delay(t0 + secs(0.01)).is_some(),
+                "overshoot at initial={initial} must pause"
+            );
+
+            // Waiting 1.0s wall at rate=0.5 earns 0.5 CPU-s (> 0.05 cushion) -> MUST resume.
+            assert_eq!(
+                guard.pace_delay(t0 + secs(1.01)),
+                None,
+                "initial={initial} must not livelock below the 0.05 CPU-s resume cushion"
+            );
+        }
     }
 
     proptest::proptest! {
