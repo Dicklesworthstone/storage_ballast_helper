@@ -1036,6 +1036,12 @@ impl ScannerEventSource {
                     now,
                 ));
                 self.capability.watched_dirs = backend.watched_dirs().count();
+                if invalidation
+                    .reason_summary()
+                    .contains("WatchBudgetExceeded")
+                {
+                    self.capability.complete = false;
+                }
                 if backend.needs_repair() {
                     self.capability.complete = false;
                     self.capability.frontier_dirs = 0;

@@ -797,6 +797,7 @@ fn note_opaque_signal(
 /// The probe also collects the structural signals found anywhere under the
 /// root: the evidence the walker scores an opaque root with. The scanner
 /// index persists those signals so a replay does not repeat this walk.
+#[cfg(test)]
 pub(crate) fn opaque_tree_probe(
     root: &Path,
     cross_devices: bool,

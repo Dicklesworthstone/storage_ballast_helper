@@ -466,9 +466,11 @@ impl LinuxInotifyBackend {
                 // wipes and 30-second watch-rebuild storms on routine `mkdir`.
                 if self.watch_paths.len() >= self.max_watches {
                     // Already at the configured watch budget: mark `&path` as a
-                    // dirty frontier subtree for reconciliation and let the
-                    // periodic replan rebalance watches by event rate instead of
-                    // thrashing all watches every 30 seconds.
+                    // dirty frontier subtree and revoke replay (`generation_bump`)
+                    // because `&path`'s descendants are unwatched, while letting
+                    // the periodic replan rebalance watches by event rate instead
+                    // of thrashing all watches every 30 seconds.
+                    invalidation.generation_bump = true;
                     invalidation.merge(self.apply_path_event(
                         tracker,
                         config,
@@ -1768,7 +1770,7 @@ mod tests {
     }
 
     #[test]
-    fn watch_budget_exceeded_marks_frontier_without_global_generation_wipe_or_repair_storm() {
+    fn watch_budget_exceeded_marks_frontier_without_repair_storm() {
         let (_temp, config) = fixture();
         let root = &config.root_paths()[0];
         let extra = root.join("over-budget-dir");
@@ -1787,8 +1789,8 @@ mod tests {
             "hitting max_watches should defer rebalancing to periodic replan, not 30s repair storms"
         );
         assert!(
-            !inv.requires_index_generation_bump(),
-            "frontier subtree overflow must not wipe unrelated cached index generations"
+            inv.requires_index_generation_bump(),
+            "unwatched descendant subtree must still revoke cached index replay"
         );
         assert!(inv.dirty_roots().contains(&extra));
     }
