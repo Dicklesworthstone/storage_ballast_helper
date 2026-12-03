@@ -1479,7 +1479,7 @@ mod tests {
             mount_point: mount.to_owned(),
             is_readonly: false,
         };
-        let platform: Arc<dyn Platform> = Arc::new(MockPlatform::new(
+        let mut mock = MockPlatform::new(
             vec![MountPoint {
                 path: mount.to_owned(),
                 device: "/dev/cockpit-test".into(),
@@ -1494,7 +1494,20 @@ mod tests {
                 swap_free_bytes: 0,
             },
             PlatformPaths::default(),
-        ));
+        );
+        // Mock block counts default to zero, which reserve verification reads
+        // as an underallocated slot: the guarded refill would then stop after
+        // its first file. Report both 1 MiB slots as fully allocated, under the
+        // temp path and its canonical spelling (macOS /var -> /private/var).
+        let slot_blocks = (1024 * 1024_u64).div_ceil(512);
+        let canonical_dir = mount.canonicalize().unwrap().join("ballast");
+        for index in 1..=2_u32 {
+            let name = format!("SBH_BALLAST_FILE_{index:05}.dat");
+            mock = mock
+                .with_block_count(dir.join(&name), slot_blocks)
+                .with_block_count(canonical_dir.join(&name), slot_blocks);
+        }
+        let platform: Arc<dyn Platform> = Arc::new(mock);
         let mount_text = mount.to_str().unwrap();
         let dir_text = dir.to_str().unwrap();
         let mut config = Config::default();
