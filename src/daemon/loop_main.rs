@@ -14709,10 +14709,12 @@ fn persist_scanner_index_records(
     // binding in one pass. Keep its direct refusal after all upserts; a
     // separately rescored safe sibling stays independently replayable.
     dirty |= index.remember_pass_safety(safety.observed_scopes());
+    // A pass without new candidates must still retire proven-dead event
+    // invalidations. The index limits native probes and retains its cursor.
+    dirty |= index.evict_stale(SystemTime::now()) > 0;
     if !dirty {
         return;
     }
-    index.evict_stale(SystemTime::now());
     if let Err(err) = index.save_checkpoint(scanner_index_path) {
         logger.send(ActivityEvent::Error {
             code: err.code().to_string(),

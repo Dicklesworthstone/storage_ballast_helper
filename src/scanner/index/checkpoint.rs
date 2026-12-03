@@ -9,7 +9,7 @@
 //! This is a cache, not deletion authority. Missing, stale, oversized, changed,
 //! or corrupt checkpoints fall back to an empty index and ordinary discovery.
 
-use std::collections::{BTreeMap, btree_map::Entry};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -465,7 +465,12 @@ fn load_with_limit(
         }
     }
     let mut aliases = BTreeMap::new();
+    let mut alias_paths: BTreeMap<IndexedIdentity, BTreeSet<PathBuf>> = BTreeMap::new();
     for alias in checkpoint.aliases {
+        alias_paths
+            .entry(alias.identity)
+            .or_default()
+            .insert(alias.path.clone());
         if alias.event_generation > checkpoint.event_generation
             || paths.contains_key(&alias.path)
             || aliases.insert(alias.path.clone(), alias).is_some()
@@ -479,6 +484,8 @@ fn load_with_limit(
         records,
         paths,
         aliases,
+        alias_paths,
+        stale_cursor: super::StaleObservationCursor::default(),
     })
 }
 
