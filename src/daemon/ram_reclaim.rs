@@ -109,13 +109,14 @@ impl RamReclaimRequest {
         }
     }
 
-    /// Distinguish independent tmpfs-pressure objectives in the scan pacing
-    /// ledger. Unlike the mutable shared allowance, the original target is
-    /// stable for the lifetime of this pass.
-    pub(super) fn same_scan_scope(&self, other: &Self) -> bool {
+    /// A completed or pending pass also covers a smaller byte goal on the
+    /// same admitted filesystem and roots. A larger shortfall needs its own
+    /// scan; recovering swap must not reset empty-pass pacing or duplicate
+    /// work while the original batches are still running.
+    pub(super) fn covers_scan_scope(&self, other: &Self) -> bool {
         self.mount == other.mount
             && self.device_id == other.device_id
-            && self.target_bytes == other.target_bytes
+            && self.target_bytes >= other.target_bytes
             && self.roots == other.roots
     }
 

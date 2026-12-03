@@ -111,11 +111,11 @@ impl ScanScope {
         }
     }
 
-    fn matches(&self, other: &Self) -> bool {
+    fn covers(&self, other: &Self) -> bool {
         self.paths == other.paths
             && self.catalog_roots == other.catalog_roots
             && match (&self.ram, &other.ram) {
-                (Some(left), Some(right)) => left.same_scan_scope(right),
+                (Some(left), Some(right)) => left.covers_scan_scope(right),
                 (None, None) => true,
                 _ => false,
             }
@@ -134,7 +134,6 @@ impl ScanScope {
 }
 
 struct ScopedBackoff {
-    scope: ScanScope,
     state: ScanBackoff,
     last_used: Instant,
 }
@@ -169,13 +168,32 @@ impl ScanBackoffs {
 
     pub(super) fn for_request(&mut self, request: &ScanRequest, now: Instant) -> &mut ScanBackoff {
         let scope = ScanScope::new(request);
+        // A broader pending pass must not be hidden by an older completed
+        // scope for a smaller goal. Otherwise use the newest actual result:
+        // polling a deferred request does not renew its evidence.
         if let Some(index) = self
             .scopes
             .iter()
-            .position(|entry| entry.scope.matches(&scope))
+            .enumerate()
+            .filter(|(_, entry)| {
+                entry
+                    .state
+                    .scope
+                    .as_ref()
+                    .is_some_and(|previous| previous.covers(&scope))
+            })
+            .max_by_key(|(_, entry)| {
+                (
+                    entry.state.pending_dispatch.is_some(),
+                    entry.state.last_result_at,
+                )
+            })
+            .map(|(index, _)| index)
         {
-            self.scopes[index].last_used = now;
-            return &mut self.scopes[index].state;
+            let entry = &mut self.scopes[index];
+            entry.last_used = now;
+            entry.state.requested_scope = Some(scope);
+            return &mut entry.state;
         }
         if self.scopes.len() >= MAX_SCOPES {
             let oldest = self
@@ -187,8 +205,10 @@ impl ScanBackoffs {
             self.scopes.remove(oldest);
         }
         self.scopes.push(ScopedBackoff {
-            scope,
-            state: ScanBackoff::default(),
+            state: ScanBackoff {
+                scope: Some(scope),
+                ..ScanBackoff::default()
+            },
             last_used: now,
         });
         &mut self.scopes.last_mut().expect("just inserted scope").state
@@ -197,6 +217,9 @@ impl ScanBackoffs {
 
 #[derive(Default)]
 pub(super) struct ScanBackoff {
+    scope: Option<ScanScope>,
+    requested_scope: Option<ScanScope>,
+    last_result_at: Option<Instant>,
     last_empty_at: Option<Instant>,
     consecutive_empty: u32,
     inconclusive_empty: u32,
@@ -210,6 +233,12 @@ impl ScanBackoff {
     /// receipt only after the new pass actually starts, never while a CPU or
     /// duty-cycle gate merely defers a dequeued request.
     pub(super) fn begin_pass(&mut self) {
+        // A smaller request may reuse a broader pass's pacing, but its own
+        // result cannot renew evidence for the former larger objective.
+        // Deferred requests leave the original receipt and scope together.
+        if let Some(scope) = self.requested_scope.take() {
+            self.scope = Some(scope);
+        }
         self.pending_dispatch = None;
     }
 
@@ -221,6 +250,7 @@ impl ScanBackoff {
             timed_out,
         );
         self.last_empty_at = Some(now);
+        self.last_result_at = Some(now);
         note_empty_pass_level(&mut self.empty_level_peak, level, now);
     }
 
@@ -243,6 +273,9 @@ impl ScanBackoff {
         }
         let (progress, prediction) = self.pending_dispatch.take().expect("pending pass exists");
         let outcome = confirm_scanner_dispatch(&progress, prediction.as_ref(), config, now);
+        if outcome.is_some() {
+            self.last_result_at = Some(now);
+        }
         if outcome == Some(true) {
             record_dispatching_pass(
                 false,
@@ -361,6 +394,17 @@ mod tests {
             state.record_empty(false, request.pressure_level, now);
         }
         state.last_pass_level = Some(request.pressure_level);
+    }
+
+    fn ram_request(target_bytes: u64) -> ScanRequest {
+        let mut scan = request("/tmpfs", PressureLevel::Red);
+        scan.ram_reclaim = Some(RamReclaimRequest::from_observed_roots(
+            PathBuf::from("/tmpfs"),
+            42,
+            target_bytes,
+            &[],
+        ));
+        scan
     }
 
     #[test]
@@ -485,6 +529,200 @@ mod tests {
                 .for_request(&first, now)
                 .cooldown_active(&first, false, 90, now)
         );
+    }
+
+    #[test]
+    fn shrinking_ram_goals_retain_empty_backoff_and_allow_pressure_escalation() {
+        let now = Instant::now();
+        let mut backoffs = ScanBackoffs::default();
+        let original = ram_request(8192);
+        exhaust(&mut backoffs, &original, now);
+        let empty_passes = backoffs.for_request(&original, now).consecutive_empty();
+
+        // Recovery and oscillation below the already-inspected goal do not
+        // establish new candidates or retire the existing empty evidence.
+        for target in [8191, 4096, 2048, 8192] {
+            let next = ram_request(target);
+            let state = backoffs.for_request(&next, now);
+            assert!(state.cooldown_active(&next, false, 90, now));
+            assert_eq!(state.consecutive_empty(), empty_passes);
+        }
+        assert_eq!(backoffs.scopes.len(), 1);
+
+        let larger = ram_request(16_384);
+        assert!(
+            !backoffs
+                .for_request(&larger, now)
+                .cooldown_active(&larger, false, 90, now)
+        );
+        assert_eq!(backoffs.scopes.len(), 2);
+
+        let mut critical = ram_request(4096);
+        critical.pressure_level = PressureLevel::Critical;
+        let state = backoffs.for_request(&critical, now);
+        state.reset_on_escalation(&critical, now);
+        assert!(!state.cooldown_active(&critical, false, 90, now));
+    }
+
+    #[test]
+    fn shrinking_ram_goals_wait_for_the_original_executor_result() {
+        let now = Instant::now();
+        let shared = SharedExecutorConfig::new(false, 10, 0.0, 60, 3600, false, 0);
+        for reclaimed in [false, true] {
+            let mut backoffs = ScanBackoffs::default();
+            let original = ram_request(8192);
+            exhaust(&mut backoffs, &original, now);
+            let progress = Arc::new(ScanDispatchProgress::default());
+            let receipt = progress.receipt();
+            let state = backoffs.for_request(&original, now);
+            let empty_passes = state.consecutive_empty();
+            state.record_dispatch(progress, None);
+
+            let smaller = ram_request(4096);
+            assert!(
+                backoffs
+                    .for_request(&smaller, now)
+                    .cooldown_active(&smaller, false, 0, now),
+                "a reduced goal cannot duplicate its pending predecessor"
+            );
+            assert_eq!(backoffs.scopes.len(), 1);
+
+            if reclaimed {
+                receipt.note_reclaim();
+            }
+            drop(receipt);
+            backoffs.confirm_dispatches(&shared, now);
+            let state = backoffs.for_request(&smaller, now);
+            assert!(state.pending_dispatch.is_none());
+            assert_eq!(
+                state.consecutive_empty(),
+                if reclaimed { 0 } else { empty_passes + 1 }
+            );
+            assert_eq!(state.cooldown_active(&smaller, false, 90, now), !reclaimed);
+        }
+    }
+
+    #[test]
+    fn broader_pending_ram_pass_and_its_result_take_precedence_over_an_older_scope() {
+        let now = Instant::now();
+        let shared = SharedExecutorConfig::new(false, 10, 0.0, 60, 3600, false, 0);
+        for reclaimed in [false, true] {
+            let mut backoffs = ScanBackoffs::default();
+            let original = ram_request(4096);
+            exhaust(&mut backoffs, &original, now);
+            let larger = ram_request(8192);
+            let progress = Arc::new(ScanDispatchProgress::default());
+            let receipt = progress.receipt();
+            let state = backoffs.for_request(&larger, now);
+            state.begin_pass();
+            state.last_pass_level = Some(larger.pressure_level);
+            state.record_dispatch(Arc::clone(&progress), None);
+
+            let later = now + Duration::from_hours(24);
+            let smaller = ram_request(2048);
+            let state = backoffs.for_request(&smaller, later);
+            assert!(state.cooldown_active(&smaller, false, 0, later));
+            assert!(Arc::ptr_eq(
+                &state.pending_dispatch.as_ref().unwrap().0,
+                &progress,
+            ));
+            assert_eq!(backoffs.scopes.len(), 2);
+
+            if reclaimed {
+                receipt.note_reclaim();
+            }
+            drop(receipt);
+            backoffs.confirm_dispatches(&shared, later);
+            let state = backoffs.for_request(&smaller, later);
+            assert!(state.pending_dispatch.is_none());
+            assert_eq!(
+                state.consecutive_empty(),
+                u32::from(!reclaimed),
+                "the actual later result wins over the older empty scope"
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_started_smaller_ram_pass_narrows_the_scope_of_its_next_result() {
+        let now = Instant::now();
+        let mut backoffs = ScanBackoffs::default();
+        let original = ram_request(8192);
+        let smaller = ram_request(4096);
+        exhaust(&mut backoffs, &original, now);
+
+        // Merely deferring a smaller request must retain the broader pass's
+        // original evidence, including when its goal is requested again.
+        assert!(
+            backoffs
+                .for_request(&smaller, now)
+                .cooldown_active(&smaller, false, 90, now)
+        );
+        assert!(
+            backoffs
+                .for_request(&original, now)
+                .cooldown_active(&original, false, 90, now)
+        );
+        assert_eq!(backoffs.scopes.len(), 1);
+
+        let later = now + Duration::from_hours(24);
+        let state = backoffs.for_request(&smaller, later);
+        assert!(!state.cooldown_active(&smaller, false, 90, later));
+        state.begin_pass();
+        state.record_empty(false, smaller.pressure_level, later);
+        assert!(
+            backoffs
+                .for_request(&smaller, later)
+                .cooldown_active(&smaller, false, 90, later)
+        );
+        assert!(
+            !backoffs
+                .for_request(&original, later)
+                .cooldown_active(&original, false, 90, later),
+            "a smaller pass cannot renew empty evidence for a larger goal"
+        );
+        assert_eq!(backoffs.scopes.len(), 2);
+    }
+
+    #[test]
+    fn smaller_ram_goals_do_not_hide_changed_mounts_or_replaced_roots() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let observed = crate::monitor::fs_stats::ObservedDirectory::collect(&root).unwrap();
+        let make_request = |mount: PathBuf, target_bytes| {
+            let mut scan = request(&root.to_string_lossy(), PressureLevel::Red);
+            scan.ram_reclaim = Some(RamReclaimRequest::new(
+                mount,
+                observed.identity.device_id,
+                target_bytes,
+                std::slice::from_ref(&root),
+            ));
+            scan
+        };
+        let now = Instant::now();
+        let mut backoffs = ScanBackoffs::default();
+        let original = make_request(directory.path().to_owned(), 8192);
+        exhaust(&mut backoffs, &original, now);
+
+        let peer = make_request(directory.path().join("another-mount"), 4096);
+        assert!(
+            !backoffs
+                .for_request(&peer, now)
+                .cooldown_active(&peer, false, 90, now)
+        );
+
+        // Keep both directories alive so the inode cannot be reused. The
+        // configured path is unchanged, but its admitted identity is new.
+        std::fs::rename(&root, directory.path().join("retired-root")).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        let replacement = make_request(directory.path().to_owned(), 4096);
+        assert!(!backoffs.for_request(&replacement, now).cooldown_active(
+            &replacement,
+            false,
+            90,
+            now
+        ));
     }
 
     #[test]
