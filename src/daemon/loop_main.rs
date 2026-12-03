@@ -11039,12 +11039,13 @@ impl MonitoringDaemon {
         // Publish Yellow/Orange holds before dispatching their cleanup. The
         // executor shares these holds, including for already queued work.
         if compress_tier_may_run(&self.config, self.policy_engine.lock().mode()) {
-            self.compress_tier.tick(
+            self.compress_tier.tick_with_policy(
                 now,
                 &self.config,
                 &self.platform,
                 &mount_levels,
                 &self.logger_handle,
+                &self.policy_engine,
             );
         } else {
             self.compress_tier.stop_running_pass();

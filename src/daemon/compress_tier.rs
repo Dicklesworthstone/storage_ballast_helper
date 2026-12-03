@@ -1,8 +1,8 @@
 //! Opt-in daemon tier: lossless zstd compression of cold files on btrfs
 //! (bd-rxq5).
 //!
-//! With `[compress] enabled`, the monitor calls [`CompressTier::tick`] on every
-//! tick. A pass starts when a configured root sits on btrfs whose mount is at
+//! With `[compress] enabled`, the monitor authorizes compression on every tick.
+//! A pass starts when a configured root sits on btrfs whose mount is at
 //! or above `start_level`, no pass is running, and `interval_minutes` have
 //! passed since the last start. Root probes and passes have separate bounded
 //! worker slots, so filesystem admission, discovery and rewrite I/O do not run
@@ -27,6 +27,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use crate::core::config::{CompressConfig, Config, PressureConfig};
+use crate::daemon::policy::PolicyEngine;
 use crate::logger::compression::CompressionActivity;
 use crate::logger::dual::{ActivityEvent, ActivityLoggerHandle};
 use crate::monitor::pid::{PressureLevel, classify_level};
@@ -336,8 +337,8 @@ pub struct CompressTier {
     forecast_intervention_started: bool,
     /// Cover a native sample collected just before the worker finishes.
     forecast_intervention_was_running: bool,
-    /// Raised by [`CompressTier::stop_running_pass`]; the pass checks it
-    /// before each file and before every raw range of a started one.
+    /// Raised by policy transitions or [`CompressTier::stop_running_pass`];
+    /// the pass checks it before each file and each raw range of a started one.
     stop: Arc<AtomicBool>,
     last_start: Option<Instant>,
     /// Independent root continuations and the next pass's starting order.
@@ -529,9 +530,30 @@ impl CompressTier {
         }
     }
 
-    /// Start a pass on its own thread when one is due.
+    /// Authorize scheduling and cancellation registration in one policy lock.
+    /// This tick never performs native I/O: a blocked worker cannot delay a
+    /// demotion, which cancels its next mutation without another monitor tick.
+    pub(super) fn tick_with_policy(
+        &mut self,
+        now: Instant,
+        config: &Config,
+        platform: &Arc<dyn Platform>,
+        mount_levels: &HashMap<PathBuf, PressureLevel>,
+        logger: &ActivityLoggerHandle,
+        policy: &parking_lot::Mutex<PolicyEngine>,
+    ) {
+        let mut policy = policy.lock();
+        if !policy.register_compression_stop(&self.stop) {
+            self.stop_running_pass();
+            return;
+        }
+        self.tick(now, config, platform, mount_levels, logger);
+    }
+
+    /// Start a pass on its own thread when one is due. Production callers
+    /// enter through tick_with_policy so resetting stop is policy-atomic.
     #[allow(clippy::too_many_lines)]
-    pub fn tick(
+    fn tick(
         &mut self,
         now: Instant,
         config: &Config,
@@ -2358,6 +2380,132 @@ pub(super) mod tests {
                 "released compression pass did not exit"
             );
             std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn policy_changes_revoke_a_paused_real_pass_without_another_monitor_tick() {
+        use crate::daemon::policy::{ActiveMode, FallbackReason};
+
+        for change in [
+            "demote_canary",
+            "demote_observe",
+            "fallback",
+            "kill_switch",
+            "unrelated_config",
+        ] {
+            let cancelled = change != "unrelated_config";
+            let directory = crate::tempdir_outside_git();
+            let root = directory.path().canonicalize().unwrap().join("cold-files");
+            std::fs::create_dir(&root).unwrap();
+            let file = root.join("cold.bin");
+            std::fs::write(&file, b"unchanged cold payload").unwrap();
+            filetime::set_file_mtime(&file, filetime::FileTime::from_unix_time(1, 0)).unwrap();
+            let discovery_gate = root.join("discovery-observation");
+            let (send, requests) = mpsc::channel();
+            let gate = Arc::new(ProbeGate::default());
+            let fixture = ProbeFixture {
+                platform: Arc::new(ControlledPlatform {
+                    inner: mounted_platform(vec![
+                        volume(root.to_str().unwrap(), "btrfs", 1000, 1),
+                        // The positive control reaches per-file admission,
+                        // which refuses native mutation on every test host.
+                        volume(file.to_str().unwrap(), "ext4", 1000, 1),
+                    ]),
+                    requests: send,
+                    gate: Arc::clone(&gate),
+                    discovery_gate: Some(discovery_gate.clone()),
+                }),
+                requests,
+                gate,
+            };
+            let logger = ProbeLogger::new();
+            let mut config = probe_config(&[root.to_str().unwrap()]);
+            config.compress.policy.min_size_bytes = 1;
+            config.compress.policy.max_bytes = 64;
+            config.paths.state_file = directory.path().join("state.json");
+            config.policy.initial_mode = ActiveMode::Enforce;
+            let policy = parking_lot::Mutex::new(PolicyEngine::new(config.policy.clone()));
+            let levels = HashMap::from([(root.clone(), PressureLevel::Orange)]);
+            let mut tier = CompressTier::default();
+            let tick = |tier: &mut CompressTier| {
+                tier.tick_with_policy(
+                    Instant::now(),
+                    &config,
+                    &fixture.platform,
+                    &levels,
+                    &logger.handle,
+                    &policy,
+                );
+            };
+
+            fixture.gate.release(&root);
+            tick(&mut tier);
+            fixture.requested(&root);
+            drain_finished_probe(&mut tier, &config.compress.roots);
+            tick(&mut tier);
+            fixture.requested(&discovery_gate);
+            assert!(tier.running.load(Ordering::Acquire));
+            assert!(!tier.stop.load(Ordering::Acquire));
+
+            {
+                let mut engine = policy.lock();
+                match change {
+                    "demote_canary" => assert!(engine.demote()),
+                    "demote_observe" => {
+                        assert!(engine.demote());
+                        assert!(engine.demote());
+                    }
+                    "fallback" => engine.enter_fallback(FallbackReason::GuardrailDrift),
+                    "kill_switch" => {
+                        let mut updated = engine.config().clone();
+                        updated.kill_switch = true;
+                        engine.update_config(updated.clone());
+                        assert!(tier.stop.load(Ordering::Acquire));
+                        updated.kill_switch = false;
+                        engine.update_config(updated);
+                    }
+                    "unrelated_config" => {
+                        let mut updated = engine.config().clone();
+                        updated.observe_min_interval_secs += 1;
+                        engine.update_config(updated);
+                    }
+                    _ => unreachable!(),
+                }
+                assert_eq!(tier.stop.load(Ordering::Acquire), cancelled, "{change}");
+                // Restore the original mode before the monitor sees anything:
+                // live mode polling alone cannot detect this revoked pass.
+                while engine.mode() != ActiveMode::Enforce {
+                    assert!(engine.promote(), "{change}");
+                }
+            }
+            assert_eq!(tier.stop.load(Ordering::Acquire), cancelled, "{change}");
+            tick(&mut tier);
+            assert_eq!(tier.stop.load(Ordering::Acquire), cancelled, "{change}");
+            assert!(tier.running.load(Ordering::Acquire));
+            assert!(
+                fixture.requests.try_recv().is_err(),
+                "{change}: a cancelled worker must retain its occupied slot"
+            );
+
+            fixture.gate.release_all();
+            wait_for_pass(&tier);
+            if cancelled {
+                assert!(
+                    fixture.requests.try_recv().is_err(),
+                    "{change}: the cancelled pass must not reach file execution"
+                );
+            } else {
+                fixture.requested(&file);
+                assert!(fixture.requests.try_recv().is_err());
+            }
+            assert_eq!(std::fs::read(&file).unwrap(), b"unchanged cold payload");
+            assert!(!directory.path().join("compression-journal").exists());
         }
     }
 

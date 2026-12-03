@@ -12,6 +12,10 @@
 use std::collections::BTreeMap;
 use std::fmt::{self, Write as _};
 use std::str::FromStr;
+#[cfg(any(feature = "daemon", test))]
+use std::sync::Arc;
+use std::sync::Weak;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -1095,6 +1099,9 @@ pub const CANARY_REPROVE_SECS: u64 = 30 * 60;
 pub struct PolicyEngine {
     config: PolicyConfig,
     mode: ActiveMode,
+    /// One retained compression pass shares its cancellation boundary with
+    /// policy transitions. A weak slot cannot keep a finished worker alive.
+    compression_stop: Weak<AtomicBool>,
     pre_fallback_mode: ActiveMode,
     fallback_reason: Option<FallbackReason>,
     /// When fallback_safe mode was entered (for emergency escalation timer).
@@ -1177,6 +1184,7 @@ impl PolicyEngine {
         let mut engine = Self {
             config,
             mode: intended,
+            compression_stop: Weak::new(),
             pre_fallback_mode: intended,
             fallback_reason: None,
             fallback_entered_at: None,
@@ -1239,6 +1247,25 @@ impl PolicyEngine {
     #[must_use]
     pub fn mode(&self) -> ActiveMode {
         self.mode
+    }
+
+    /// Bind the single compression tier to live policy changes. The caller
+    /// keeps this engine locked through its bounded scheduling tick, so
+    /// resetting a completed pass's stop flag cannot race a demotion. An
+    /// occupied slot may be renewed, never replaced by another live worker.
+    #[cfg(any(feature = "daemon", test))]
+    pub(super) fn register_compression_stop(&mut self, stop: &Arc<AtomicBool>) -> bool {
+        if !self.mode.allows_deletion()
+            || self
+                .compression_stop
+                .upgrade()
+                .is_some_and(|active| !Arc::ptr_eq(&active, stop))
+        {
+            stop.store(true, Ordering::Release);
+            return false;
+        }
+        self.compression_stop = Arc::downgrade(stop);
+        true
     }
 
     /// Why the engine is in fallback mode (if applicable).
@@ -2006,6 +2033,15 @@ impl PolicyEngine {
         to: ActiveMode,
         reason: Option<String>,
     ) {
+        // A later promotion cannot revive work admitted before a demotion or
+        // fallback, even if both transitions happen between monitor ticks.
+        // The worker retains its slot and exits at its existing checked file
+        // or raw-range boundary; policy changes never wait for native I/O.
+        if from != to
+            && let Some(stop) = self.compression_stop.upgrade()
+        {
+            stop.store(true, Ordering::Release);
+        }
         if self.transition_log.len() >= 1000 {
             self.transition_log.drain(..500);
         }
@@ -3482,6 +3518,35 @@ mod tests {
         engine.observe_window(&bad);
         assert_eq!(engine.consecutive_clean_windows, 0);
         assert_eq!(engine.mode(), ActiveMode::FallbackSafe);
+    }
+
+    #[test]
+    fn compression_registration_requires_live_authority_and_retains_one_worker() {
+        let mut engine = PolicyEngine::new(default_config());
+        let denied = Arc::new(AtomicBool::new(false));
+        assert!(!engine.register_compression_stop(&denied));
+        assert!(denied.load(Ordering::Acquire));
+
+        assert!(engine.promote());
+        let active = Arc::new(AtomicBool::new(false));
+        assert!(engine.register_compression_stop(&active));
+        let replacement = Arc::new(AtomicBool::new(false));
+        assert!(!engine.register_compression_stop(&replacement));
+        assert!(replacement.load(Ordering::Acquire));
+        assert!(!active.load(Ordering::Acquire));
+
+        assert!(engine.demote());
+        assert!(active.load(Ordering::Acquire));
+        assert!(engine.promote());
+        assert!(engine.register_compression_stop(&active));
+        assert!(
+            active.load(Ordering::Acquire),
+            "restoring authority cannot revive a retained cancelled pass"
+        );
+        drop(active);
+        let fresh = Arc::new(AtomicBool::new(false));
+        assert!(engine.register_compression_stop(&fresh));
+        assert!(!fresh.load(Ordering::Acquire));
     }
 
     #[test]
