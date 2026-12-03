@@ -391,6 +391,31 @@ impl BallastReleaseController {
         self.replenish_cooldown = Duration::from_secs(minutes.saturating_mul(60));
     }
 
+    /// Adopt a completed discovery without resetting work already performed
+    /// against the same physical reserve during startup. The caller must bind
+    /// the snapshot to an unchanged coordinator revision before this handoff.
+    /// Discovery supplies the current inventory; matching live state keeps its
+    /// release credit, cooldowns and pending effectiveness measurement.
+    #[cfg(any(feature = "daemon", test))]
+    pub(crate) fn adopt_discovery_history(&mut self, mut discovered: Self) {
+        for (mount, observed) in &mut discovered.states {
+            if let Some(mut live) = self.states.remove(mount).filter(|live| {
+                observed.pool_identity.is_some()
+                    && live.pool_identity == observed.pool_identity
+                    && live.unbound_origin.is_none()
+            }) {
+                if let Some(available) = observed.last_available_count {
+                    live.observe_inventory(available);
+                }
+                *observed = live;
+            }
+        }
+        // Unrepresented and replaced pools cannot transplant old credit into
+        // the new coordinator. Configuration and explicit-reset policy remain
+        // those of the live controller, not a worker's earlier snapshot.
+        self.states = discovered.states;
+    }
+
     /// Restore only a still-matching pool before its first new observation.
     pub(crate) fn restore_pool_history(
         &mut self,
@@ -843,6 +868,136 @@ mod tests {
         let replacement = controller.cached_pool_history(mount).unwrap();
         assert_ne!(replacement.identity, saved.identity);
         assert_eq!((replacement.available, replacement.release_credit), (1, 0));
+    }
+
+    #[test]
+    fn discovery_handoff_preserves_live_release_budget_cooldown_and_effectiveness() {
+        let fixture = tempfile::tempdir().unwrap();
+        let directory = fixture.path().join("pool");
+        let mount = Path::new("/test");
+        let mut manager = BallastManager::new_unfloored(directory.clone(), test_config()).unwrap();
+        manager.provision(None).unwrap();
+        let orange = test_response(PressureLevel::Orange, 0.3, 1);
+        let mut live = BallastReleaseController::new(0);
+        let startup = live.pool_history(mount, &directory, 5).unwrap();
+        live.maybe_release(mount, &mut manager, &orange).unwrap();
+        assert_eq!(manager.available_count(), 4);
+        live.set_release_efficiency(mount, 0.5);
+        let now = Instant::now();
+        live.record_release(mount, 8192, 100_000, now);
+        live.observe_level(mount, PressureLevel::Green);
+        assert!(live.is_ready_for_replenish(mount, PressureLevel::Green, 4, 5));
+        let before = &live.states[mount];
+        let timers = (
+            before.last_release_time,
+            before.green_since,
+            before.last_replenish_time,
+        );
+        let released_since_green = before.released_since_green;
+
+        // A separate operator also releases a file before discovery finishes.
+        // The new inventory must reconcile that change exactly once while the
+        // live controller retains its own completed and pending observations.
+        assert_eq!(manager.release(1).unwrap().files_released, 1);
+        let mut discovered = BallastReleaseController::new(99);
+        assert!(discovered.restore_pool_history(mount, &directory, startup));
+        discovered.pool_history(mount, &directory, manager.available_count());
+        discovered.set_release_efficiency(mount, 0.25);
+        live.adopt_discovery_history(discovered);
+        let after = &live.states[mount];
+        assert_eq!(
+            (after.last_available_count, after.release_credit),
+            (Some(3), 2)
+        );
+        assert_eq!(
+            (
+                after.last_release_time,
+                after.green_since,
+                after.last_replenish_time
+            ),
+            timers
+        );
+        assert_eq!(after.released_since_green, released_since_green);
+        assert_eq!(after.release_efficiency, 0.5);
+        let pending = after.pending_release.unwrap();
+        assert_eq!(
+            (
+                pending.bytes_released,
+                pending.free_before,
+                pending.released_at
+            ),
+            (8192, 100_000, now)
+        );
+        assert_eq!(live.replenish_cooldown, Duration::ZERO);
+        assert!(!live.is_ready_for_replenish(mount, PressureLevel::Green, 3, 5));
+        assert!(
+            live.maybe_release(mount, &mut manager, &orange)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(manager.available_count(), 3);
+    }
+
+    #[test]
+    fn discovery_handoff_replaces_old_or_unbound_credit_with_verified_pool_history() {
+        for unbound in [false, true] {
+            let fixture = tempfile::tempdir().unwrap();
+            let directory = fixture.path().join("pool");
+            let mount = Path::new("/test");
+            let mut live = BallastReleaseController::new(0);
+            if unbound {
+                let origin = Arc::new(());
+                live.observe_unbound_pool_inventory(mount, &origin, 5);
+                live.on_released(mount, 3);
+                live.observe_unbound_pool_inventory(mount, &origin, 2);
+            } else {
+                std::fs::create_dir(&directory).unwrap();
+                live.pool_history(mount, &directory, 5).unwrap();
+                live.on_released(mount, 3);
+                live.pool_history(mount, &directory, 2).unwrap();
+                std::fs::rename(&directory, fixture.path().join("retired-pool")).unwrap();
+            }
+            live.set_release_efficiency(mount, 0.05);
+            let mut manager =
+                BallastManager::new_unfloored(directory.clone(), test_config()).unwrap();
+            manager.provision(None).unwrap();
+            let mut discovered = BallastReleaseController::new(0);
+            let expected = discovered.pool_history(mount, &directory, 5).unwrap();
+            live.adopt_discovery_history(discovered);
+            assert_eq!(live.cached_pool_history(mount), Some(expected));
+            assert!(live.cached_unbound_pool_history(mount).is_none());
+            assert_eq!(live.release_efficiency(mount), 1.0);
+            let orange = test_response(PressureLevel::Orange, 0.3, 1);
+            assert_eq!(
+                live.maybe_release(mount, &mut manager, &orange)
+                    .unwrap()
+                    .unwrap()
+                    .files_released,
+                1
+            );
+            assert_eq!(manager.available_count(), 4);
+        }
+    }
+
+    #[test]
+    fn discovery_handoff_does_not_let_an_early_pressure_tick_mask_restart_history() {
+        let fixture = tempfile::tempdir().unwrap();
+        let mount = Path::new("/test");
+        let directory = fixture.path();
+        let mut saved = BallastReleaseController::new(0);
+        saved.pool_history(mount, directory, 5).unwrap();
+        saved.pool_history(mount, directory, 2).unwrap();
+        let history = saved.cached_pool_history(mount).unwrap();
+        let mut live = BallastReleaseController::new(0);
+        live.observe_level(mount, PressureLevel::Green);
+        assert!(live.states.contains_key(mount));
+        assert!(live.cached_pool_history(mount).is_none());
+        let mut discovered = BallastReleaseController::new(0);
+        assert!(discovered.restore_pool_history(mount, directory, history));
+        live.adopt_discovery_history(discovered);
+        assert_eq!(live.cached_pool_history(mount), Some(history));
+        let red = test_response(PressureLevel::Red, 0.7, 3);
+        assert_eq!(live.files_to_release(mount, &red, 2, 5), 0);
     }
 
     #[test]

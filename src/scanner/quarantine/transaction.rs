@@ -216,6 +216,22 @@ impl Directory {
         })
     }
 
+    /// Require the opened destination parent to remain inside the exact
+    /// restored ancestor, including when an intermediate pathname is aliased.
+    pub(super) fn require_ancestor(&self, ancestor: &Self) -> io::Result<()> {
+        let required = ancestor.identity()?;
+        let mut found = false;
+        self.ancestors(|directory| {
+            found |= directory.identity()? == required;
+            Ok(())
+        })?;
+        if found {
+            Ok(())
+        } else {
+            Err(invalid("restore destination left its restored ancestor"))
+        }
+    }
+
     pub(super) fn sync_ancestors(&self) -> io::Result<()> {
         self.ancestors(Self::sync)
     }

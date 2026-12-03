@@ -9,9 +9,12 @@ use super::{
     Config, Duration, HashMap, HashSet, Instant, MonitoringDaemon, MountTickResponse, Mutex,
     Ordering, Path, PathBuf, Platform, PolicyEngine, PressureLevel, QUARANTINE_FIRST_CHANCE_SECS,
     QUARANTINE_PRESSURE_RETRY_SECS, QUARANTINE_SWEEP_INTERVAL, QuarantineRecord, QuarantineStore,
-    QuarantineSweepMode, RwLock, ScannerConfig, SharedExecutorConfig, SharedRegret, SkipReason,
-    SystemTime, VecDeque, bounded, scanner_mutation_scope_matches, thread,
+    QuarantineSweepMode, RecoveryIncident, RwLock, ScannerConfig, SharedExecutorConfig,
+    SharedRegret, SkipReason, SystemTime, VecDeque, bounded, scanner_mutation_scope_matches,
+    thread,
 };
+
+use crate::scanner::quarantine::QuarantineRecoveryFailure;
 
 #[derive(Clone)]
 struct SweepLease {
@@ -134,6 +137,7 @@ struct SweepResult {
     visited_roots: usize,
     finished_at: Option<Instant>,
     authorized_at_finish: bool,
+    recovery_incidents: Vec<RecoveryIncident>,
 }
 
 struct RunningSweep {
@@ -148,6 +152,8 @@ pub(super) struct QuarantineSweepCompletion {
     pub(super) mount: PathBuf,
     pub(super) held_bytes: Option<u64>,
     pub(super) attempted: bool,
+    /// Native failure facts survive cancellation and late receipt delivery.
+    pub(super) recovery_incidents: Vec<RecoveryIncident>,
 }
 
 /// One running worker, one pending task per current mount, and fair turns.
@@ -225,7 +231,11 @@ impl QuarantineSweeper {
                     .saturating_add(result.visited_roots.max(1)),
             );
         }
-        let current = same_generation && result.authorized_at_finish;
+        if !result.recovery_incidents.is_empty() {
+            self.completed_relief.remove(&mount);
+        }
+        let current =
+            same_generation && result.authorized_at_finish && result.recovery_incidents.is_empty();
         if current
             && running.task.resource_scoped()
             && !running.lease.cancelled.load(Ordering::Acquire)
@@ -245,6 +255,7 @@ impl QuarantineSweeper {
             mount,
             held_bytes: current.then_some(result.held_bytes).flatten(),
             attempted: result.attempted,
+            recovery_incidents: result.recovery_incidents,
         })
     }
 
@@ -538,6 +549,22 @@ impl QuarantineSweepContext {
             && scanner_mutation_scope_matches(&self.admitted_scanner, &self.scanner.read(), false)
     }
 
+    fn publish_recovery_failure(&self, failure: &QuarantineRecoveryFailure) -> RecoveryIncident {
+        let incident = RecoveryIncident {
+            path: failure.path.clone(),
+            device_id: failure.device_id,
+            failed_at: failure.failed_at,
+        };
+        // A failure revokes authority even after this sweep was cancelled.
+        // Do not wait for bookkeeping, logging or the monitor's next poll.
+        self.executor.recovery_holds.note_failure(
+            &incident.path,
+            incident.device_id,
+            incident.failed_at,
+        );
+        incident
+    }
+
     /// A past move into quarantine does not override a later protection,
     /// exclusion or category suspension. Renew these for every cleanup mode.
     fn authorize_record_policy(
@@ -732,9 +759,20 @@ impl QuarantineSweepContext {
                         Instant::now(),
                     ))
             {
-                held = held
-                    .zip(store.held_bytes().ok())
-                    .map(|(sum, bytes)| sum.saturating_add(bytes));
+                match store.held_bytes() {
+                    Ok(bytes) => held = held.map(|sum| sum.saturating_add(bytes)),
+                    Err(error) => {
+                        held = None;
+                        if let Some(failure) =
+                            QuarantineRecoveryFailure::from_error(&error, None, Instant::now())
+                        {
+                            result
+                                .recovery_incidents
+                                .push(self.publish_recovery_failure(&failure));
+                            break;
+                        }
+                    }
+                }
                 continue;
             }
             let mode = if task.pressured() {
@@ -796,13 +834,17 @@ impl QuarantineSweepContext {
                         .is_ok()
                     && self.current(lease)
             };
-            match store.sweep_with_filters_and_gates(
+            let mut recovery_incident = None;
+            match store.sweep_with_filters_gates_and_recovery(
                 now_unix,
                 mode,
                 select,
                 gate,
                 maintenance_select,
                 maintenance_gate,
+                |failure| {
+                    recovery_incident = Some(self.publish_recovery_failure(failure));
+                },
             ) {
                 Ok(swept) => {
                     held = held.map(|sum| sum.saturating_add(swept.held_bytes));
@@ -853,6 +895,14 @@ impl QuarantineSweepContext {
                     );
                 }
             }
+            if let Some(incident) = recovery_incident {
+                // Every task belongs to one mount. Its first native refusal
+                // ends the sweep, bounding retained recovery delivery to one
+                // incident and preventing same-mount sibling roots from retrying.
+                result.recovery_incidents.push(incident);
+                held = None;
+                break;
+            }
         }
         result.held_bytes = held;
         result.finished_at = Some(Instant::now());
@@ -886,6 +936,7 @@ impl QuarantineSweepContext {
             mount: task.mount().to_path_buf(),
             held_bytes: result.held_bytes,
             attempted: result.attempted,
+            recovery_incidents: result.recovery_incidents,
         }
     }
 }
@@ -1060,6 +1111,187 @@ mod tests {
                 let _ = logger.join();
             }
         }
+    }
+
+    #[test]
+    fn quarantine_native_failures_hold_mutation_before_monitor_delivery_and_retry_after_recovery() {
+        use crate::scanner::quarantine::with_purge_sync_error;
+
+        for mode in ["pressure", "ttl", "cap"] {
+            for errno in [libc::ENOSPC, libc::EROFS] {
+                let pressured = mode == "pressure";
+                let fixture = Fixture::new(pressured);
+                let first = fixture.hold(
+                    "a",
+                    "RustTarget",
+                    if mode == "ttl" {
+                        Duration::ZERO
+                    } else {
+                        Duration::from_hours(24)
+                    },
+                );
+                let second = fixture.hold("b", "GoCache", Duration::from_hours(24));
+                let started = Instant::now();
+                let completion = with_purge_sync_error(&first.quarantine_path, errno, || {
+                    fixture.sweep(pressured)
+                });
+                assert!(completion.attempted, "{mode}: {errno}");
+                assert_eq!(completion.held_bytes, None);
+                assert_eq!(completion.recovery_incidents.len(), 1);
+                let incident = &completion.recovery_incidents[0];
+                assert_eq!(incident.path, first.quarantine_path);
+                assert_eq!(incident.device_id, Some(first.device_id));
+                assert!(incident.failed_at >= started && incident.failed_at <= Instant::now());
+                let executor = &fixture.daemon.shared_executor_config;
+                assert!(
+                    executor
+                        .authorize_recovery_path(&first.original_path, Some(first.device_id))
+                        .is_err(),
+                    "mutation must stop before any monitor receipt: {mode}: {errno}"
+                );
+                assert!(!executor.recovery_holds.blocks(
+                    Path::new("/unrelated"),
+                    Some(first.device_id.wrapping_add(1)),
+                ));
+                for record in [&first, &second] {
+                    assert_eq!(
+                        fs::read(record.quarantine_path.join("payload.bin")).unwrap(),
+                        b"retained"
+                    );
+                }
+                let store = QuarantineStore::under(&fixture.root);
+                assert!(store.stuck_entries().unwrap().is_empty());
+
+                // The normal successful write-probe generation clears this
+                // failure. A fresh sweep can use these artifacts immediately.
+                let generation = executor.recovery_holds.generation(first.device_id);
+                assert!(executor.recovery_holds.release(generation));
+                assert!(
+                    executor
+                        .authorize_recovery_path(&first.original_path, Some(first.device_id))
+                        .is_ok()
+                );
+                let resumed = fixture.sweep(pressured);
+                assert!(resumed.recovery_incidents.is_empty());
+                assert_eq!(resumed.held_bytes, Some(0));
+                assert!(store.records().unwrap().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn cancelled_quarantine_completion_retains_incident_without_rearming_a_cleared_generation() {
+        use crate::scanner::quarantine::with_purge_sync_error;
+
+        let mut fixture = Fixture::new(true);
+        let record = fixture.hold("held", "RustTarget", Duration::from_hours(24));
+        let context = QuarantineSweepContext::new(&fixture.daemon);
+        let now = Instant::now();
+        let task = SweepTask {
+            tick: fixture.tick(PressureLevel::Critical, Path::new("/")),
+            roots: vec![fixture.root.clone()],
+            cap_pct: 0,
+            allow_mutation: true,
+            observed_at: now,
+            first_root: 0,
+            policy_transitions: context.admitted_policy_transitions,
+        };
+        let lease = SweepLease {
+            generation: Arc::clone(&fixture.daemon.quarantine_sweeper.generation),
+            admitted_generation: fixture
+                .daemon
+                .quarantine_sweeper
+                .generation
+                .load(Ordering::Acquire),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            deadline: now + Duration::from_secs(30),
+        };
+        let worker_task = task.clone();
+        let worker_lease = lease.clone();
+        let payload = record.quarantine_path.clone();
+        let (ready_tx, ready_rx) = bounded(1);
+        let (finish_tx, finish_rx) = bounded(1);
+        let worker = thread::spawn(move || {
+            let result = with_purge_sync_error(&payload, libc::ENOSPC, || {
+                context.run(&worker_task, Some(&worker_lease))
+            });
+            ready_tx.send(result.recovery_incidents[0].clone()).unwrap();
+            finish_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            result
+        });
+        fixture
+            .daemon
+            .shared_executor_config
+            .quarantine_first
+            .install(PathBuf::from("/"), lease.clone());
+        fixture.daemon.quarantine_sweeper.running = Some(RunningSweep {
+            task,
+            lease,
+            worker,
+        });
+        let reported = ready_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(reported.device_id, Some(record.device_id));
+        assert!(
+            fixture
+                .daemon
+                .shared_executor_config
+                .recovery_holds
+                .device_is_held(record.device_id)
+        );
+        fixture.daemon.quarantine_sweeper.cancel();
+        let generation = fixture
+            .daemon
+            .shared_executor_config
+            .recovery_holds
+            .generation(record.device_id);
+        assert!(
+            fixture
+                .daemon
+                .shared_executor_config
+                .recovery_holds
+                .release(generation)
+        );
+        finish_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !fixture.daemon.quarantine_sweeper.finished() {
+            assert!(
+                Instant::now() < deadline,
+                "quarantine worker did not finish"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        let mut completion = fixture
+            .daemon
+            .quarantine_sweeper
+            .poll(
+                &fixture.daemon.shared_executor_config.quarantine_first,
+                Instant::now(),
+            )
+            .unwrap();
+        assert_eq!(completion.held_bytes, None);
+        assert!(completion.attempted);
+        assert_eq!(completion.recovery_incidents, [reported]);
+        // The failure timestamp remains the original one through cancellation
+        // and delayed delivery. A later successful probe is not undone.
+        assert!(
+            fixture
+                .daemon
+                .admit_recovery_incidents(&mut completion.recovery_incidents)
+        );
+        assert!(completion.recovery_incidents.is_empty());
+        assert!(fixture.daemon.pending_recovery_incidents.is_empty());
+        assert!(fixture.daemon.pending_recovery.is_empty());
+        assert!(
+            !fixture
+                .daemon
+                .shared_executor_config
+                .recovery_holds
+                .device_is_held(record.device_id)
+        );
+        assert_eq!(
+            fs::read(record.quarantine_path.join("payload.bin")).unwrap(),
+            b"retained"
+        );
     }
 
     fn peer_behavior(level: PressureLevel, cleanup: CleanupAction) -> BehaviorConfig {

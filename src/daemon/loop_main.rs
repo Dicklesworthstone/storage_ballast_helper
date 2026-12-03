@@ -51,7 +51,7 @@ use crate::daemon::control::{
 };
 use crate::daemon::coverage::{UncoveredMountTracker, UncoveredObservation};
 use crate::daemon::cpu_budget::{CpuBudget, MAX_TICK_YIELD, PassCpuGuard, paced_pct};
-use crate::daemon::discovery::{DiscoverySnapshot, RetainedDiscovery};
+use crate::daemon::discovery::{BootstrapDiscoverySnapshot, DiscoverySnapshot, RetainedDiscovery};
 use crate::daemon::filesystem_reclaim::FilesystemReclaimScope;
 use crate::daemon::inode_reclaim::InodeReclaimRequest;
 use crate::daemon::mount_controller::{
@@ -107,7 +107,7 @@ use crate::monitor::special_locations::{
 use crate::monitor::voi_scheduler::VoiScheduler;
 use crate::monitor::voi_scheduler::pressure_order::PressureOrder;
 use crate::platform::cleanup_catalog::{self, ExpandedCatalogRoot};
-use crate::platform::pal::{MemoryInfo, Platform, detect_platform};
+use crate::platform::pal::{MemoryInfo, MountPoint, Platform, detect_platform};
 use crate::platform::types::{
     FullDiskAccessState, FullDiskAccessStatus, MemoryPressure, MemoryPressureCallback,
     MemoryPressureLevel,
@@ -505,6 +505,20 @@ impl SharedExecutorConfig {
             return Err(SkipReason::PolicyChanged);
         }
         Ok(())
+    }
+
+    fn authorize_policy_approval(
+        &self,
+        approved_mode: ActiveMode,
+        approved_policy_transitions: u64,
+        current_policy: &PolicyEngine,
+    ) -> std::result::Result<(), SkipReason> {
+        // A later promotion must not revive an approval made before an
+        // operator pause or fallback, even when the final mode matches.
+        if current_policy.transitions_total() != approved_policy_transitions {
+            return Err(SkipReason::PolicyChanged);
+        }
+        self.authorize_mutation(approved_mode, current_policy.mode())
     }
 
     fn authorize_recovery(
@@ -4349,6 +4363,9 @@ pub struct MonitoringDaemon {
     pending_recovery: HashSet<PathBuf>,
     pending_recovery_incidents: Vec<RecoveryIncident>,
     deferred_worker_report: Option<WorkerReport>,
+    /// A completed quarantine sweep retains its incident when the bounded
+    /// unresolved queue is full. Do not reap its successor until admission.
+    deferred_quarantine_recovery_incidents: Vec<RecoveryIncident>,
     /// One retained native recovery probe per mount, with a fixed global cap.
     recovery_probes: BackgroundProbes<RecoveryProbeKey>,
     /// Policy transitions already logged as `policy_transition` events
@@ -4423,6 +4440,11 @@ pub struct MonitoringDaemon {
     /// Whole-plan discovery and config loading have independent retained slots.
     /// An unavailable optional volume cannot block monitoring or a newer policy.
     discovery: Option<RetainedDiscovery<DiscoverySnapshot>>,
+    /// An existing configured reserve can serve pressure while complete layout
+    /// discovery waits elsewhere. This independent slot never allocates files.
+    bootstrap_discovery: Option<RetainedDiscovery<Option<BootstrapDiscoverySnapshot>>>,
+    bootstrap_generation: Option<u64>,
+    bootstrap_owner: Option<MountPoint>,
     /// A completed load may reject a config without leaving discovery pending.
     config_reload: Option<RetainedDiscovery<Result<Config>>>,
     initial_discovery: bool,
@@ -5012,6 +5034,16 @@ impl EventPassTemplate {
         self.event_config == *event_config
             && scanner_mutation_scope_matches(&self.admitted_scanner, config, false)
     }
+
+    fn matches_request(&self, request: &ScanRequest) -> bool {
+        self.paths == request.paths
+            && Arc::ptr_eq(&self.admitted_scanner, &request.admitted_scanner)
+            && match (&self.filesystem_reclaim, &request.filesystem_reclaim) {
+                (Some(template), Some(request)) => Arc::ptr_eq(template, request),
+                (None, None) => true,
+                _ => false,
+            }
+    }
 }
 
 /// Keep idle wakeups for every requested scope, not just the mount that
@@ -5131,9 +5163,9 @@ impl EventPassTemplates {
                 ram_reclaim: None,
             });
             if request.is_some() {
-                // Pacing may defer this request. Advance only once its pass
-                // starts, or a fixed poll/cooldown cadence can repeatedly
-                // spend one root's turns while only its neighbor gets to run.
+                // Global pacing may defer this request. Retain its turn until
+                // it starts or its own scope is rejected/deferred; rotating
+                // for global CPU/duty holds can phase-lock a root out forever.
                 self.templates.push_front(template);
                 return request;
             }
@@ -5142,21 +5174,28 @@ impl EventPassTemplates {
         None
     }
 
-    fn pass_started(&mut self, request: &ScanRequest) {
-        if let Some(index) = self.templates.iter().position(|template| {
-            template.paths == request.paths
-                && template
-                    .filesystem_reclaim
-                    .as_ref()
-                    .map(|scope| scope.mount())
-                    == request
-                        .filesystem_reclaim
-                        .as_ref()
-                        .map(|scope| scope.mount())
-        }) && let Some(template) = self.templates.remove(index)
+    /// A refused binding cannot acquire fresh authority by winning another
+    /// idle poll. Its dirty work remains pending for a new monitor request.
+    fn discard_request(&mut self, request: &ScanRequest) {
+        self.templates
+            .retain(|template| !template.matches_request(request));
+    }
+
+    /// A scope's own cooldown must not delay a ready peer. Global CPU and
+    /// duty-cycle holds do not call this: they preserve the selected turn.
+    fn defer_scope(&mut self, request: &ScanRequest) {
+        if let Some(index) = self
+            .templates
+            .iter()
+            .position(|template| template.matches_request(request))
+            && let Some(template) = self.templates.remove(index)
         {
             self.templates.push_back(template);
         }
+    }
+
+    fn pass_started(&mut self, request: &ScanRequest) {
+        self.defer_scope(request);
     }
 }
 
@@ -6842,6 +6881,7 @@ impl MonitoringDaemon {
             pending_recovery: HashSet::new(),
             pending_recovery_incidents: Vec::new(),
             deferred_worker_report: None,
+            deferred_quarantine_recovery_incidents: Vec::new(),
             recovery_probes: BackgroundProbes::default(),
             policy_transitions_seen: 0,
             floor_limited: HashSet::new(),
@@ -6871,6 +6911,9 @@ impl MonitoringDaemon {
             special_locations,
             ballast_coordinator,
             discovery: background.then(RetainedDiscovery::default),
+            bootstrap_discovery: background.then(RetainedDiscovery::default),
+            bootstrap_generation: None,
+            bootstrap_owner: None,
             config_reload: background.then(RetainedDiscovery::default),
             initial_discovery: background,
             startup_pool_history,
@@ -7018,7 +7061,78 @@ impl MonitoringDaemon {
                 .is_some_and(RetainedDiscovery::pending)
     }
 
+    fn poll_bootstrap_discovery(&mut self) {
+        let Some(discovery) = self
+            .discovery
+            .as_ref()
+            .filter(|discovery| discovery.pending())
+        else {
+            return;
+        };
+        if !self.initial_discovery || self.signal_handler.should_shutdown() {
+            return;
+        }
+        let generation = discovery.generation();
+        let bootstrap = self
+            .bootstrap_discovery
+            .get_or_insert_with(RetainedDiscovery::default);
+        if self.bootstrap_generation != Some(generation) {
+            // Supersede an old configuration or topology without replacing a
+            // blocked native operation. Its eventual result grants no authority.
+            bootstrap.request();
+            self.bootstrap_generation = Some(generation);
+        }
+        if self.ballast_coordinator.pool_count() != 0
+            || self.ballast_replenisher.busy()
+            || self.ballast_releaser.busy()
+            || self.ballast_control.busy()
+        {
+            return;
+        }
+        let config = self.config.clone();
+        let platform = Arc::clone(&self.platform);
+        let prior_revision = self.ballast_coordinator.discovery_revision();
+        let previous_pools = self.startup_pool_history.clone();
+        let completed = bootstrap.poll(Instant::now(), move || {
+            BootstrapDiscoverySnapshot::collect_with_history(&config, &platform, previous_pools)
+                .map(|snapshot| {
+                    snapshot.map(|mut snapshot| {
+                        snapshot.prior_revision = Some(prior_revision);
+                        snapshot
+                    })
+                })
+                .map_err(|error| error.to_string())
+        });
+        let Some(Some(snapshot)) = completed else {
+            return;
+        };
+        if snapshot.prior_revision.as_ref().is_some_and(|revision| {
+            !self
+                .ballast_coordinator
+                .matches_discovery_revision(revision)
+        }) {
+            bootstrap.request();
+            return;
+        }
+        self.release_controller
+            .adopt_discovery_history(snapshot.release_controller);
+        self.bootstrap_owner = Some(snapshot.owner);
+        self.ballast_coordinator = snapshot.ballast_coordinator;
+        self.ballast_reserve_monitor.invalidate_all();
+        self.prime_filesystem_observations();
+        // Keep initial discovery and its allocation hold active. A complete
+        // snapshot started before this adoption fails the revision check and
+        // must observe this reserve again before replacing it.
+        self.logger_handle.send(ActivityEvent::Info {
+            message: format!(
+                "existing configured ballast reserve available for release ({} files); complete filesystem discovery and new allocations remain pending",
+                snapshot.inventory.iter().map(|pool| pool.files_available).sum::<usize>(),
+            ),
+        });
+    }
+
     fn poll_discovery(&mut self) {
+        self.poll_bootstrap_discovery();
         let Some(discovery) = self.discovery.as_mut() else {
             return;
         };
@@ -7074,8 +7188,11 @@ impl MonitoringDaemon {
                             .iter()
                             .filter(|pool| !pool.skipped && pool.configured_bytes > 0)
                             .filter(|pool| {
-                                self.initial_discovery
-                                    || previous_initial.contains(&pool.mount_point)
+                                // The configured bootstrap pool may already
+                                // have released files. It must observe normal
+                                // refill cooldowns instead of gaining a new
+                                // initial-provision allowance at this handoff.
+                                previous_initial.contains(&pool.mount_point)
                                     || self
                                         .ballast_coordinator
                                         .pool_for_mount(&pool.mount_point)
@@ -7085,9 +7202,11 @@ impl MonitoringDaemon {
                     );
                 }
                 if self.initial_discovery {
-                    self.release_controller = snapshot.release_controller;
+                    self.release_controller
+                        .adopt_discovery_history(snapshot.release_controller);
                     self.initial_discovery = false;
                     self.startup_pool_history.clear();
+                    self.bootstrap_owner = None;
                 }
                 self.ballast_coordinator = snapshot.ballast_coordinator;
                 self.replace_special_locations(snapshot.special_locations);
@@ -9752,6 +9871,37 @@ impl MonitoringDaemon {
             std::mem::take(&mut self.pressure_observation_recovery.topology_changed);
         // Update monitors for each active mount.
         for (mount_path, sample) in stats_by_mount {
+            // A configured reserve may have been opened before global mount
+            // discovery finishes. Route a healthy bind alias using the native
+            // evidence already collected off-thread; never probe here or infer
+            // shared storage from pseudo-device labels such as "overlay".
+            if self.initial_discovery
+                && sample.mount_owner().path == mount_path
+                && now
+                    .checked_duration_since(sample.collected_at)
+                    .is_some_and(|age| age <= Self::filesystem_observation_max_age(&self.config))
+                && self.mount_monitors.get(&mount_path).is_none_or(|monitor| {
+                    monitor
+                        .last_observation
+                        .as_ref()
+                        .is_none_or(|last| sample.collected_at >= last.sample.collected_at)
+                })
+                && self
+                    .config
+                    .ballast
+                    .is_volume_enabled(&mount_path.to_string_lossy())
+                && let (Some(owner), Some(device_id)) =
+                    (self.bootstrap_owner.as_ref(), sample.mount_device_id())
+                && self.ballast_coordinator.register_discovered_alias(
+                    owner,
+                    &sample.mount_owner(),
+                    device_id,
+                )
+            {
+                // An in-flight complete plan may predate this fresh binding.
+                // Advance its generation before it can discard the new route.
+                mounts_changed = true;
+            }
             // A late-mounted configured root has no previous per-mount
             // monitor, so it cannot enter the binding-change branch below.
             // Refresh once when it first appears outside the current plan;
@@ -13645,6 +13795,7 @@ impl MonitoringDaemon {
                     self.ballast_releaser.cancel();
                     self.cancel_ballast_control("configuration changed during the command");
                     self.initial_provision.clear();
+                    self.bootstrap_owner = None;
                     if self.discovery.is_some() {
                         self.ballast_coordinator.retain_release_only(
                             &new_config.ballast,
@@ -13972,11 +14123,22 @@ impl MonitoringDaemon {
         // Preserve possible mutation before polling clears a finished handle,
         // including callers that reap work before the next pressure sample.
         self.last_tick_cleanup_ran |= self.quarantine_sweeper.forecast_intervention();
+        let mut deferred = std::mem::take(&mut self.deferred_quarantine_recovery_incidents);
+        if !self.admit_recovery_incidents(&mut deferred) {
+            self.deferred_quarantine_recovery_incidents = deferred;
+            return;
+        }
         let now = Instant::now();
-        if let Some(completed) = self
+        if let Some(mut completed) = self
             .quarantine_sweeper
             .poll(&self.shared_executor_config.quarantine_first, now)
         {
+            // A real write failure revokes authority even if this sweep was
+            // cancelled or its inventory expired before the monitor polled.
+            // Keep its original timestamp so a later successful probe wins
+            // over delayed delivery of the same incident.
+            self.admit_recovery_incidents(&mut completed.recovery_incidents);
+            self.deferred_quarantine_recovery_incidents = completed.recovery_incidents;
             if let Some(bytes) = completed.held_bytes {
                 self.quarantine_held.insert(completed.mount, bytes);
             }
@@ -14784,10 +14946,12 @@ fn persist_scanner_index_records(
     // binding in one pass. Keep its direct refusal after all upserts; a
     // separately rescored safe sibling stays independently replayable.
     dirty |= index.remember_pass_safety(safety.observed_scopes());
+    // A pass without new candidates must still retire proven-dead event
+    // invalidations. The index limits native probes and retains its cursor.
+    dirty |= index.evict_stale(SystemTime::now()) > 0;
     if !dirty {
         return;
     }
-    index.evict_stale(SystemTime::now());
     if let Err(err) = index.save_checkpoint(scanner_index_path) {
         logger.send(ActivityEvent::Error {
             code: err.code().to_string(),
@@ -15764,6 +15928,9 @@ fn scanner_thread_main(
         {
             // A cached request cannot reacquire a replaced or read-only
             // mount. Fresh monitor evidence is needed before another pass.
+            if request_from_events {
+                event_request_templates.discard_request(&request);
+            }
             continue;
         }
         if executor_config
@@ -15838,6 +16005,9 @@ fn scanner_thread_main(
             current_scanner_config.min_rescan_interval_secs,
             Instant::now(),
         ) {
+            if request_from_events {
+                event_request_templates.defer_scope(&request);
+            }
             if let Some(claim) = &mut operator_claim {
                 claim.defer(WORKER_SHUTDOWN_POLL_INTERVAL);
             }
@@ -18989,14 +19159,16 @@ fn executor_thread_main(
 
         // Gate candidates through the policy engine. The lock is held only for
         // the duration of evaluate() (pure computation, no I/O).
-        let decision = {
+        let (decision, policy_transitions) = {
             let guard_snapshot = shared_guard_diagnostics.read().clone();
             let guard_for_policy = guard_snapshot
                 .as_ref()
                 .filter(|diag| diag.status != GuardStatus::Unknown);
-            policy_engine
-                .lock()
-                .evaluate(&batch.candidates, guard_for_policy)
+            let mut policy = policy_engine.lock();
+            let decision = policy.evaluate(&batch.candidates, guard_for_policy);
+            // Evaluation can itself enter fallback. Bind its final state
+            // atomically so no concurrent transition can renew old consent.
+            (decision, policy.transitions_total())
         };
         // Every decision goes to the evidence ledger (SQLite decision_log +
         // JSONL `decision` lines) whether or not it is executed, so
@@ -19399,7 +19571,6 @@ fn executor_thread_main(
                     batch.ram_reclaim.is_some(),
                     batch.inode_reclaim.is_some(),
                 )?;
-                shared_config.authorize_mutation(policy_mode, policy_engine.lock().mode())?;
                 if batch.inode_reclaim.is_none() {
                     shared_config.authorize_compression_first(candidate, batch.pressure_level)?;
                 }
@@ -19417,10 +19588,15 @@ fn executor_thread_main(
                 }
             } else {
                 // Recovery may need a native identity lookup. Renew scoring
-                // only after it, so a blocked lookup cannot preserve an older
-                // score or certainty floor at the final mutation boundary.
+                // and policy only after it, so blocked preflight cannot
+                // preserve an older approval at the final mutation boundary.
                 shared_config.authorize_recovery(candidate)?;
                 batch.authorize_scoring(candidate, shared_config, Instant::now())?;
+                shared_config.authorize_policy_approval(
+                    policy_mode,
+                    policy_transitions,
+                    &policy_engine.lock(),
+                )?;
             }
             Ok(())
         };
@@ -20503,12 +20679,21 @@ mod tests {
     }
 
     #[cfg(unix)]
+    struct DiscoveryIdentityGate {
+        directory: PathBuf,
+        block: AtomicBool,
+        entered: Sender<()>,
+        release: Receiver<()>,
+    }
+
+    #[cfg(unix)]
     struct DiscoveryGatePlatform {
         inner: MockPlatform,
         control_thread: std::thread::ThreadId,
         block: AtomicBool,
         entered: Sender<()>,
         release: Receiver<()>,
+        configured_identity: Option<DiscoveryIdentityGate>,
     }
 
     #[cfg(unix)]
@@ -20518,8 +20703,21 @@ mod tests {
             self.inner.fs_stats(path)
         }
 
+        fn observe_fs_stats(&self, path: &Path) -> Result<crate::platform::pal::FsStats> {
+            assert_ne!(std::thread::current().id(), self.control_thread);
+            self.inner.fs_stats(path)
+        }
+
         fn mount_identity(&self, path: &Path) -> Result<crate::platform::pal::MountPoint> {
             assert_ne!(std::thread::current().id(), self.control_thread);
+            if let Some(gate) = &self.configured_identity
+                && std::thread::current().name() == Some("sbh-discovery")
+                && path == gate.directory
+                && gate.block.swap(false, Ordering::AcqRel)
+            {
+                gate.entered.send(()).unwrap();
+                gate.release.recv().unwrap();
+            }
             self.inner.mount_identity(path)
         }
 
@@ -20561,9 +20759,26 @@ mod tests {
     fn pending_discovery_fixture_with_history(
         prior_history: bool,
     ) -> (RegretDaemonFixture, Sender<()>) {
+        let (fixture, release, _) =
+            pending_discovery_fixture_with_gates(prior_history, None, false);
+        (fixture, release)
+    }
+
+    #[cfg(unix)]
+    fn pending_discovery_fixture_with_gates(
+        prior_history: bool,
+        reserve_files: Option<usize>,
+        block_bootstrap: bool,
+    ) -> (RegretDaemonFixture, Sender<()>, Option<Sender<()>>) {
         use crate::core::config::PathsConfig;
         let directory = tempfile::tempdir().unwrap();
-        let root = directory.path();
+        let root = if reserve_files.is_some() {
+            MockPlatform::healthy()
+                .mount_lookup_path(directory.path())
+                .unwrap()
+        } else {
+            directory.path().to_path_buf()
+        };
         let mut config = Config::with_paths(PathsConfig {
             config_file: root.join("config.toml"),
             ballast_dir: root.join("ballast"),
@@ -20571,12 +20786,12 @@ mod tests {
             sqlite_db: root.join("activity.sqlite3"),
             jsonl_log: root.join("activity.jsonl"),
         });
-        config.scanner.root_paths = vec![root.to_path_buf()];
-        config.ballast.file_count = 2;
+        config.scanner.root_paths = vec![root.clone()];
+        config.ballast.file_count = reserve_files.unwrap_or(2);
         config.ballast.file_size_bytes = 8192;
         config.ballast.auto_provision = true;
         if prior_history {
-            let platform: Arc<dyn Platform> = Arc::new(MockPlatform::healthy().with_home(root));
+            let platform: Arc<dyn Platform> = Arc::new(MockPlatform::healthy().with_home(&root));
             let mut snapshot = DiscoverySnapshot::collect(&config, &platform).unwrap();
             snapshot
                 .ballast_coordinator
@@ -20611,15 +20826,34 @@ mod tests {
                 serde_json::to_vec(&previous).unwrap(),
             )
             .unwrap();
+        } else if let Some(files) = reserve_files {
+            let mut manager = crate::ballast::manager::BallastManager::new_unfloored(
+                config.paths.ballast_dir.clone(),
+                config.ballast.clone(),
+            )
+            .unwrap();
+            assert_eq!(manager.provision(None).unwrap().files_created, files);
         }
         let (entered_tx, entered_rx) = bounded(1);
         let (release_tx, release_rx) = bounded(1);
+        let (pool_entered_tx, pool_entered_rx) = bounded(1);
+        let (pool_release_tx, pool_release_rx) = bounded(1);
         let platform = Arc::new(DiscoveryGatePlatform {
-            inner: MockPlatform::healthy().with_home(root),
+            inner: if reserve_files.is_some() {
+                ballast_release_platform(&root)
+            } else {
+                MockPlatform::healthy().with_home(&root)
+            },
             control_thread: std::thread::current().id(),
             block: AtomicBool::new(true),
             entered: entered_tx,
             release: release_rx,
+            configured_identity: block_bootstrap.then(|| DiscoveryIdentityGate {
+                directory: config.paths.ballast_dir.clone(),
+                block: AtomicBool::new(true),
+                entered: pool_entered_tx,
+                release: pool_release_rx,
+            }),
         });
         let daemon = MonitoringDaemon::init_with_platform_mode(
             config,
@@ -20629,7 +20863,16 @@ mod tests {
         )
         .unwrap();
         entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        (RegretDaemonFixture { daemon, directory }, release_tx)
+        if block_bootstrap {
+            pool_entered_rx
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+        }
+        (
+            RegretDaemonFixture { daemon, directory },
+            release_tx,
+            block_bootstrap.then_some(pool_release_tx),
+        )
     }
 
     #[cfg(unix)]
@@ -20646,7 +20889,8 @@ mod tests {
     #[test]
     fn pending_startup_preserves_restart_credit_without_claiming_old_reserve() {
         use crate::ballast::coordinator::BallastReserveState;
-        let (mut fixture, release) = pending_discovery_fixture_with_history(true);
+        let (mut fixture, release, bootstrap_release) =
+            pending_discovery_fixture_with_gates(true, None, true);
         let daemon = &mut fixture.daemon;
         let expected = daemon.startup_pool_history[0].release_history;
         let response = daemon.initial_pressure_check().unwrap();
@@ -20670,6 +20914,7 @@ mod tests {
         );
         assert!(!saved.reserve.as_ref().unwrap().inventory_authoritative);
 
+        bootstrap_release.unwrap().send(()).unwrap();
         release.send(()).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         while daemon.discovery_pending() {
@@ -20747,6 +20992,196 @@ mod tests {
             "initial growth binds its newly created directory"
         );
         assert_eq!(history["release_credit"], 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn configured_bootstrap_releases_while_full_discovery_waits_and_preserves_live_budget() {
+        use crate::ballast::manager::BallastAvailability;
+
+        let (mut fixture, release, _) = pending_discovery_fixture_with_gates(false, Some(3), false);
+        let daemon = &mut fixture.daemon;
+        let mount = daemon.config.scanner.root_paths[0].clone();
+        let directory = daemon.config.paths.ballast_dir.clone();
+        daemon.initial_pressure_check().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while daemon.ballast_coordinator.pool_count() == 0 {
+            daemon.poll_discovery();
+            assert!(
+                Instant::now() < deadline,
+                "configured reserve waited for global discovery"
+            );
+            thread::yield_now();
+        }
+        assert!(daemon.discovery_pending());
+        assert!(daemon.initial_discovery);
+        assert_eq!(daemon.bootstrap_owner.as_ref().unwrap().path, mount);
+        assert_eq!(
+            daemon
+                .ballast_coordinator
+                .pool_for_mount(&mount)
+                .unwrap()
+                .available_count(),
+            3
+        );
+        assert!(daemon.initial_provision.is_empty());
+        wait_for_ballast_release_evidence(daemon, &mount);
+        let mut response = quarantine_tick(PressureLevel::Orange, &mount).response;
+        response.urgency = 0.4;
+        assert!(
+            daemon
+                .request_ballast_release(&mount, &response, false, None)
+                .unwrap()
+        );
+        assert_eq!(finish_ballast_releases(daemon), 1);
+        assert_eq!(
+            BallastAvailability::observe(&directory, &daemon.config.ballast).available_count,
+            2,
+            "the independent pool actually released native reserve"
+        );
+        let history = daemon
+            .release_controller
+            .cached_pool_history(&mount)
+            .unwrap();
+        let ledger = serde_json::to_value(history).unwrap();
+        assert_eq!(ledger["available"], 2);
+        assert_eq!(ledger["release_credit"], 1);
+        daemon
+            .release_controller
+            .set_release_efficiency(&mount, 0.5);
+        assert!(!daemon.maybe_replenish_pool(&mount, PressureLevel::Green, Instant::now()));
+        assert!(
+            daemon
+                .execute_ballast_action(&ControlBallastAction::Replenish {
+                    mount: Some(mount.clone()),
+                })
+                .unwrap_err()
+                .contains("discovery is pending")
+        );
+        assert!(!daemon.ballast_replenisher.busy());
+        assert_eq!(
+            BallastAvailability::observe(&directory, &daemon.config.ballast).available_count,
+            2,
+            "pending layout must not refill the reserve it just released"
+        );
+
+        release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while daemon.discovery_pending() {
+            daemon.poll_discovery();
+            assert!(
+                Instant::now() < deadline,
+                "complete discovery was not adopted"
+            );
+            thread::yield_now();
+        }
+        assert!(!daemon.initial_discovery);
+        assert!(daemon.bootstrap_owner.is_none());
+        assert_eq!(
+            daemon
+                .ballast_coordinator
+                .pool_for_mount(&mount)
+                .unwrap()
+                .available_count(),
+            2
+        );
+        assert_eq!(
+            daemon.release_controller.cached_pool_history(&mount),
+            Some(history)
+        );
+        assert_eq!(daemon.release_controller.release_efficiency(&mount), 0.5);
+        assert_eq!(
+            daemon
+                .release_controller
+                .files_to_release(&mount, &response, 2, 3),
+            1
+        );
+        assert!(
+            !daemon.initial_provision.contains(&mount),
+            "full discovery must not turn an already released pool into a new initial fill"
+        );
+        assert!(
+            !daemon.maybe_replenish_pool(&mount, PressureLevel::Green, Instant::now()),
+            "the live release cooldown survives the complete-plan handoff"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn redirected_bootstrap_rejects_the_old_worker_and_adopts_only_the_new_pool() {
+        use crate::ballast::manager::{BallastAvailability, BallastManager};
+
+        let (mut fixture, release, bootstrap_release) =
+            pending_discovery_fixture_with_gates(false, Some(3), true);
+        let daemon = &mut fixture.daemon;
+        let mount = daemon.config.scanner.root_paths[0].clone();
+        let original = daemon.config.paths.ballast_dir.clone();
+        let replacement = mount.join("replacement-ballast");
+        let original_config = daemon.config.ballast.clone();
+        let mut requested = daemon.config.clone();
+        requested.paths.ballast_dir = replacement.clone();
+        requested.ballast.file_count = 1;
+        let mut manager =
+            BallastManager::new_unfloored(replacement.clone(), requested.ballast.clone()).unwrap();
+        assert_eq!(manager.provision(None).unwrap().files_created, 1);
+        let original_generation = daemon.discovery.as_ref().unwrap().generation();
+        assert!(daemon.bootstrap_discovery.as_ref().unwrap().occupied());
+        assert_eq!(daemon.ballast_coordinator.pool_count(), 0);
+        daemon.apply_config_reload(Ok(requested));
+        assert_eq!(daemon.config.paths.ballast_dir, replacement);
+        assert!(daemon.discovery.as_ref().unwrap().generation() > original_generation);
+        for _ in 0..16 {
+            daemon.poll_discovery();
+            assert!(daemon.bootstrap_discovery.as_ref().unwrap().occupied());
+            assert_eq!(daemon.ballast_coordinator.pool_count(), 0);
+            assert!(daemon.bootstrap_owner.is_none());
+        }
+        assert_eq!(
+            daemon.bootstrap_generation,
+            Some(daemon.discovery.as_ref().unwrap().generation())
+        );
+        bootstrap_release.unwrap().send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while daemon.ballast_coordinator.pool_count() == 0 {
+            daemon.poll_discovery();
+            if let Some(pool) = daemon.ballast_coordinator.pool_for_mount(&mount) {
+                assert_eq!(
+                    pool.ballast_dir, replacement,
+                    "superseded reserve was published"
+                );
+            }
+            assert!(
+                Instant::now() < deadline,
+                "replacement bootstrap did not finish"
+            );
+            thread::yield_now();
+        }
+        assert!(daemon.discovery_pending());
+        let pool = daemon.ballast_coordinator.pool_for_mount(&mount).unwrap();
+        assert_eq!(pool.ballast_dir, replacement);
+        assert_eq!(pool.available_count(), 1);
+        assert_eq!(
+            BallastAvailability::observe(&original, &original_config).available_count,
+            3,
+            "redirecting bootstrap never removes the old reserve"
+        );
+        release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while daemon.discovery_pending() {
+            daemon.poll_discovery();
+            assert!(
+                Instant::now() < deadline,
+                "replacement complete plan did not finish"
+            );
+            thread::yield_now();
+        }
+        let pool = daemon.ballast_coordinator.pool_for_mount(&mount).unwrap();
+        assert_eq!(pool.ballast_dir, replacement);
+        assert_eq!(pool.available_count(), 1);
+        assert_eq!(
+            BallastAvailability::observe(&original, &original_config).available_count,
+            3
+        );
     }
 
     #[cfg(unix)]
@@ -27389,6 +27824,105 @@ mod tests {
         fixture.daemon.drain_worker_reports(&receiver);
         assert_eq!(fixture.daemon.summary_deleted, 6);
         assert_eq!(fixture.daemon.summary_failed, 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn quarantine_recovery_retains_incidents_until_bounded_admission_is_available() {
+        let mut fixture = RegretDaemonFixture::new();
+        fixture.daemon.enable_background_filesystem_observations();
+        fixture.daemon.pending_recovery_incidents = (0..MAX_PENDING_RECOVERY_INCIDENTS)
+            .map(|index| RecoveryIncident {
+                path: fixture.directory.path().join(format!("unresolved-{index}")),
+                device_id: Some(u64::MAX),
+                failed_at: Instant::now(),
+            })
+            .collect();
+        let incident = RecoveryIncident {
+            path: fixture.directory.path().join("quarantine-overflow"),
+            device_id: Some(u64::MAX),
+            failed_at: Instant::now(),
+        };
+        fixture
+            .daemon
+            .shared_executor_config
+            .recovery_holds
+            .note_failure(&incident.path, incident.device_id, incident.failed_at);
+        fixture.daemon.deferred_quarantine_recovery_incidents = vec![incident.clone()];
+        for _ in 0..3 {
+            fixture.daemon.poll_quarantine_worker();
+            assert_eq!(
+                fixture.daemon.deferred_quarantine_recovery_incidents,
+                vec![incident.clone()],
+                "full admission must retain the original failure and timestamp",
+            );
+            assert_eq!(
+                fixture.daemon.pending_recovery_incidents.len(),
+                MAX_PENDING_RECOVERY_INCIDENTS,
+            );
+        }
+
+        fixture.daemon.pending_recovery_incidents.pop();
+        fixture.daemon.poll_quarantine_worker();
+        assert!(
+            fixture
+                .daemon
+                .deferred_quarantine_recovery_incidents
+                .is_empty()
+        );
+        assert_eq!(
+            fixture.daemon.pending_recovery_incidents.len(),
+            MAX_PENDING_RECOVERY_INCIDENTS,
+        );
+        fixture.daemon.poll_quarantine_worker();
+        assert_eq!(
+            fixture
+                .daemon
+                .pending_recovery_incidents
+                .iter()
+                .filter(|pending| **pending == incident)
+                .count(),
+            1,
+            "repeated polling must admit the failure exactly once",
+        );
+        assert!(
+            fixture
+                .daemon
+                .shared_executor_config
+                .recovery_holds
+                .device_is_held(u64::MAX)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn quarantine_recovery_delivery_cannot_rearm_a_successfully_probed_incident() {
+        let mut fixture = RegretDaemonFixture::new();
+        let sample = observed_recovery_fixture(&mut fixture);
+        let mount = fixture.directory.path().to_path_buf();
+        let device = sample.mount_device_id().unwrap();
+        let incident = RecoveryIncident {
+            path: mount.join("quarantine-failure"),
+            device_id: Some(device),
+            failed_at: Instant::now(),
+        };
+        let shared = Arc::clone(&fixture.daemon.shared_executor_config);
+        shared
+            .recovery_holds
+            .note_failure(&incident.path, incident.device_id, incident.failed_at);
+        let generation = shared.recovery_holds.generation(device);
+        assert!(shared.recovery_holds.release(generation));
+        fixture.daemon.deferred_quarantine_recovery_incidents = vec![incident];
+        fixture.daemon.poll_quarantine_worker();
+        assert!(!shared.recovery_holds.device_is_held(device));
+        assert!(fixture.daemon.pending_recovery.is_empty());
+        assert!(fixture.daemon.pending_recovery_incidents.is_empty());
+        assert!(
+            fixture
+                .daemon
+                .deferred_quarantine_recovery_incidents
+                .is_empty()
+        );
     }
 
     #[cfg(unix)]
@@ -34651,6 +35185,214 @@ mod tests {
             let released = executor.execute_with_guard(&retry, None, Some(&authorize));
             assert_eq!(released.items_deleted, 1, "{mode:?} dry_run={dry_run}");
             assert!(!held.exists());
+        }
+    }
+
+    #[cfg(unix)]
+    fn round_trip_executor_policy(policy: &mut PolicyEngine, kill_switch: bool) {
+        assert_eq!(policy.mode(), ActiveMode::Enforce);
+        if kill_switch {
+            policy.update_config(PolicyConfig {
+                kill_switch: true,
+                ..PolicyConfig::default()
+            });
+            assert_eq!(policy.mode(), ActiveMode::FallbackSafe);
+            policy.update_config(PolicyConfig::default());
+        } else {
+            assert!(policy.demote());
+        }
+        assert_eq!(policy.mode(), ActiveMode::Canary);
+        assert!(policy.promote());
+        assert_eq!(policy.mode(), ActiveMode::Enforce);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn executor_policy_round_trip_revokes_remaining_approvals_without_backoff() {
+        for kill_switch in [false, true] {
+            let scratch = temp_root_scratch_dir();
+            let project = scratch.path().join("project");
+            let first = project.join("target");
+            let held = project.join("node_modules");
+            let mut candidates = Vec::new();
+            for (path, score) in [(&first, 2.0), (&held, 1.0)] {
+                std::fs::create_dir_all(path).unwrap();
+                std::fs::write(path.join("artifact.o"), [7_u8; 16]).unwrap();
+                let mut candidate = test_candidate(&path.to_string_lossy(), score);
+                candidate.identity =
+                    Some(crate::scanner::walker::identity_for_path(path, false).unwrap());
+                candidate.size_bytes = 16;
+                candidates.push(candidate);
+            }
+            let policy = Mutex::new(PolicyEngine::new(PolicyConfig::default()));
+            let shared = test_dispatch_config();
+            let (decision, policy_transitions) = {
+                let mut current = policy.lock();
+                let decision = current.evaluate(&candidates, None);
+                (decision, current.transitions_total())
+            };
+            let approved_mode = decision.mode;
+            assert_eq!(decision.approved_for_deletion.len(), 2);
+            let executor = DeletionExecutor::new(
+                DeletionConfig {
+                    dry_run: false,
+                    min_score: 0.0,
+                    check_open_files: true,
+                    require_identity: true,
+                    ..DeletionConfig::default()
+                },
+                None,
+            )
+            .with_platform(Arc::new(MockPlatform::healthy()));
+            let plan = executor.plan(decision.approved_for_deletion);
+            assert_eq!(plan.candidates.len(), 2);
+            let authorize = |_: &CandidacyScore| {
+                shared.authorize_policy_approval(approved_mode, policy_transitions, &policy.lock())
+            };
+            let pause_and_resume = |candidate: &CandidacyScore, _: Instant| {
+                assert_eq!(candidate.path, first);
+                assert!(!first.exists());
+                round_trip_executor_policy(&mut policy.lock(), kill_switch);
+            };
+            let report =
+                executor.execute_with_hooks(&plan, None, Some(&authorize), Some(&pause_and_resume));
+            assert_eq!(policy.lock().mode(), approved_mode);
+            assert!(policy.lock().transitions_total() > policy_transitions);
+            assert_eq!(report.deleted_paths, vec![first.clone()]);
+            assert_eq!(report.skipped_by_reason.get("policy_changed"), Some(&1));
+            assert_eq!(report.items_failed, 0);
+            assert!(report.backoff_candidates.is_empty());
+            assert_eq!(std::fs::read(held.join("artifact.o")).unwrap(), [7_u8; 16]);
+
+            // A fresh evaluation can reclaim the held artifact immediately;
+            // the old approval's revocation is not a deletion-failure cooldown.
+            let (fresh, fresh_transitions) = {
+                let mut current = policy.lock();
+                let decision = current.evaluate(&[plan.candidates[1].clone()], None);
+                (decision, current.transitions_total())
+            };
+            assert_eq!(fresh.approved_for_deletion.len(), 1);
+            let fresh_mode = fresh.mode;
+            let retry = executor.plan(fresh.approved_for_deletion);
+            let authorize_fresh = |_: &CandidacyScore| {
+                shared.authorize_policy_approval(fresh_mode, fresh_transitions, &policy.lock())
+            };
+            let released = executor.execute_with_guard(&retry, None, Some(&authorize_fresh));
+            assert_eq!(released.items_deleted, 1, "kill_switch={kill_switch}");
+            assert_eq!(released.items_failed, 0);
+            assert!(!held.exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn executor_policy_round_trip_during_blocked_preflight_revokes_native_mutation() {
+        for mode in [DeletionMode::Unlink, DeletionMode::Quarantine] {
+            for change in ["demote-promote", "kill-switch", "unrelated-config"] {
+                let scratch = temp_root_scratch_dir();
+                let project = scratch.path().join("project");
+                let target = project.join("target");
+                std::fs::create_dir_all(&target).unwrap();
+                let payload = target.join("artifact.o");
+                std::fs::write(&payload, [7_u8; 16]).unwrap();
+                let mut candidate = test_candidate(&target.to_string_lossy(), 1.0);
+                candidate.identity =
+                    Some(crate::scanner::walker::identity_for_path(&target, false).unwrap());
+                candidate.size_bytes = 16;
+                let policy = Mutex::new(PolicyEngine::new(PolicyConfig::default()));
+                let shared = test_dispatch_config();
+                let (decision, policy_transitions) = {
+                    let mut current = policy.lock();
+                    let decision = current.evaluate(&[candidate], None);
+                    (decision, current.transitions_total())
+                };
+                let approved_mode = decision.mode;
+                let executor = DeletionExecutor::new(
+                    DeletionConfig {
+                        dry_run: false,
+                        min_score: 0.0,
+                        check_open_files: true,
+                        require_identity: true,
+                        mode,
+                        quarantine_roots: vec![project.clone()],
+                        ..DeletionConfig::default()
+                    },
+                    None,
+                )
+                .with_platform(Arc::new(MockPlatform::healthy()));
+                let plan = executor.plan(decision.approved_for_deletion);
+                assert_eq!(plan.candidates.len(), 1);
+                let (entered, waiting) = bounded(1);
+                let (resume, release) = bounded(1);
+                let pause = AtomicBool::new(true);
+                let platform = ReloadProbePlatform {
+                    inner: Arc::new(disk_pressure_platform(vec![disk_pressure_sample(
+                        "/", 100_000, 1_000,
+                    )])),
+                    before_probe: Box::new(move || {
+                        if pause.swap(false, Ordering::AcqRel) {
+                            entered.send(()).unwrap();
+                            release.recv_timeout(Duration::from_secs(5)).unwrap();
+                        }
+                    }),
+                };
+                let authorize = |candidate: &CandidacyScore| {
+                    // This is the ordinary executor's native pressure probe,
+                    // followed by recovery and final live policy renewal.
+                    shared.authorize_disk_reclaim_goal(
+                        candidate,
+                        PressureLevel::Critical,
+                        &platform,
+                    )?;
+                    shared.authorize_recovery(candidate)?;
+                    shared.authorize_policy_approval(
+                        approved_mode,
+                        policy_transitions,
+                        &policy.lock(),
+                    )
+                };
+                let report = thread::scope(|scope| {
+                    let worker =
+                        scope.spawn(|| executor.execute_with_guard(&plan, None, Some(&authorize)));
+                    waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+                    assert!(
+                        payload.exists(),
+                        "no mutation before the native probe returns"
+                    );
+                    {
+                        let mut current = policy.lock();
+                        if change == "unrelated-config" {
+                            current.update_config(PolicyConfig {
+                                max_candidates_per_loop: 200,
+                                ..PolicyConfig::default()
+                            });
+                        } else {
+                            round_trip_executor_policy(&mut current, change == "kill-switch");
+                        }
+                        assert_eq!(current.mode(), approved_mode);
+                    }
+                    resume.send(()).unwrap();
+                    worker.join().unwrap()
+                });
+                assert_eq!(report.items_failed, 0, "{mode:?} {change}: {report:?}");
+                assert!(report.backoff_candidates.is_empty());
+                if change == "unrelated-config" {
+                    assert_eq!(report.items_deleted, 1);
+                    assert_eq!(
+                        report.items_quarantined,
+                        usize::from(mode == DeletionMode::Quarantine),
+                    );
+                    assert!(!target.exists());
+                } else {
+                    assert_eq!(report.items_deleted, 0);
+                    assert_eq!(report.items_quarantined, 0);
+                    assert_eq!(report.skipped_by_reason.get("policy_changed"), Some(&1));
+                    assert_eq!(std::fs::read(&payload).unwrap(), [7_u8; 16]);
+                    assert!(!QuarantineStore::under(&project).root().exists());
+                }
+            }
         }
     }
 
@@ -48813,8 +49555,8 @@ mod tests {
         assert!(!request.maintenance);
         assert!(!request.force_full_scan);
 
-        // Polling while cooldown or CPU budget defers A must not spend its
-        // turn. Otherwise a fixed interval can starve one root forever.
+        // Polling while global CPU or duty-cycle pacing defers A must not
+        // spend its turn. A fixed interval can starve one root forever.
         pending.reconciliation.insert(root_b.clone());
         for _ in 0..3 {
             assert_eq!(
@@ -48849,6 +49591,238 @@ mod tests {
             }
             templates.pass_started(&request);
         }
+    }
+
+    fn event_test_mount_platform(roots: &[PathBuf]) -> Arc<dyn Platform> {
+        use crate::platform::pal::{FsStats, MountPoint, PlatformPaths};
+
+        Arc::new(MockPlatform::new(
+            roots
+                .iter()
+                .map(|root| MountPoint {
+                    path: root.clone(),
+                    device: "event-test-device".into(),
+                    fs_type: "fixture".into(),
+                    is_ram_backed: false,
+                })
+                .collect(),
+            roots
+                .iter()
+                .map(|root| {
+                    (
+                        root.clone(),
+                        FsStats {
+                            total_bytes: 100_000,
+                            free_bytes: 50_000,
+                            available_bytes: 50_000,
+                            fs_type: "fixture".into(),
+                            mount_point: root.clone(),
+                            is_readonly: false,
+                        },
+                    )
+                })
+                .collect(),
+            MockPlatform::healthy().memory_info().unwrap(),
+            PlatformPaths::default(),
+        ))
+    }
+
+    fn event_test_native_scope(
+        root: &Path,
+        config: &ScannerConfig,
+        collector: &FsStatsCollector,
+    ) -> Arc<FilesystemReclaimScope> {
+        let paths = [root.to_path_buf()];
+        let sample = collector.collect_admission_sample(root).unwrap();
+        Arc::new(
+            FilesystemReclaimScope::from_observed_roots(
+                &sample,
+                &paths,
+                std::slice::from_ref(&sample),
+                config,
+                false,
+            )
+            .unwrap(),
+        )
+    }
+
+    #[test]
+    fn idle_event_mount_replacement_does_not_starve_other_dirty_roots() {
+        let temp = tempfile::tempdir().unwrap();
+        let roots = vec![temp.path().join("a"), temp.path().join("b")];
+        for root in &roots {
+            std::fs::create_dir(root).unwrap();
+        }
+        let config = ScannerConfig {
+            root_paths: roots.clone(),
+            ..ScannerConfig::default()
+        };
+        let platform = event_test_mount_platform(&roots);
+        let collector = FsStatsCollector::new(Arc::clone(&platform), Duration::ZERO);
+        let [request_a, request_b] = [&roots[0], &roots[1]].map(|root| {
+            let mut request = event_test_request_for_config(vec![root.clone()], &config);
+            request.filesystem_reclaim = Some(event_test_native_scope(root, &config, &collector));
+            request
+        });
+        let event_config = EventSourceConfig::from_scanner_config(&roots, &config);
+        let mut templates = EventPassTemplates::default();
+        templates.remember(&request_a, &config);
+        templates.remember(&request_b, &config);
+        let mut pending = PendingScannerEvents {
+            reconciliation: roots.iter().cloned().collect(),
+            ..PendingScannerEvents::default()
+        };
+        let selected = templates
+            .next_request(&pending, &event_config, &config)
+            .unwrap();
+        assert_eq!(selected.paths, request_a.paths);
+        let original = selected.filesystem_reclaim.as_ref().unwrap();
+        assert!(original.authorize_mount(platform.as_ref()).is_ok());
+        // Keep the old inode alive so the same pathname really names a replacement.
+        std::fs::rename(&roots[0], temp.path().join("retired-a")).unwrap();
+        std::fs::create_dir(&roots[0]).unwrap();
+        assert!(original.authorize_mount(platform.as_ref()).is_err());
+        templates.discard_request(&selected);
+        assert_eq!(pending.reconciliation.len(), 2);
+        let next = templates
+            .next_request(&pending, &event_config, &config)
+            .unwrap();
+        assert_eq!(next.paths, request_b.paths);
+        assert!(
+            next.filesystem_reclaim
+                .as_ref()
+                .unwrap()
+                .authorize_mount(platform.as_ref())
+                .is_ok()
+        );
+        pending.acknowledge_walk(&next.paths, Some(&[]));
+        assert!(
+            templates
+                .next_request(&pending, &event_config, &config)
+                .is_none()
+        );
+        assert!(pending.has_work_within(&request_a.paths));
+        // Only a fresh binding can resume A; an old rejection cannot revoke it.
+        let mut fresh_a = request_a.clone();
+        fresh_a.filesystem_reclaim = Some(event_test_native_scope(&roots[0], &config, &collector));
+        templates.remember(&fresh_a, &config);
+        templates.discard_request(&selected);
+        let resumed = templates
+            .next_request(&pending, &event_config, &config)
+            .unwrap();
+        assert_eq!(resumed.paths, fresh_a.paths);
+        assert!(Arc::ptr_eq(
+            resumed.filesystem_reclaim.as_ref().unwrap(),
+            fresh_a.filesystem_reclaim.as_ref().unwrap()
+        ));
+        assert!(
+            resumed
+                .filesystem_reclaim
+                .as_ref()
+                .unwrap()
+                .authorize_mount(platform.as_ref())
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn idle_event_scope_cooldown_keeps_peers_running_and_its_work_pending() {
+        let config = ScannerConfig {
+            root_paths: vec!["/a".into(), "/b".into()],
+            min_rescan_interval_secs: 90,
+            ..ScannerConfig::default()
+        };
+        let event_config = EventSourceConfig::from_scanner_config(&config.root_paths, &config);
+        let mut request_a = event_test_request_for_config(vec!["/a".into()], &config);
+        request_a.pressure_level = PressureLevel::Yellow;
+        request_a.free_pct = Some(17.0);
+        let mut request_b = event_test_request_for_config(vec!["/b".into()], &config);
+        request_b.free_pct = Some(70.0);
+        request_b.max_delete_batch = 2;
+        let mut templates = EventPassTemplates::default();
+        templates.remember(&request_a, &config);
+        templates.remember(&request_b, &config);
+        let pending = PendingScannerEvents {
+            reconciliation: config.root_paths.iter().cloned().collect(),
+            ..PendingScannerEvents::default()
+        };
+        let now = Instant::now();
+        let mut backoffs = ScanBackoffs::default();
+        backoffs.reconfigure(&config, &ScoringConfig::default());
+        backoffs
+            .for_request(&request_a, now)
+            .record_empty(false, request_a.pressure_level, now);
+        for _ in 0..3 {
+            let waiting = templates
+                .next_request(&pending, &event_config, &config)
+                .unwrap();
+            assert_eq!(waiting.paths, request_a.paths);
+            assert!(
+                backoffs
+                    .for_request(&waiting, now)
+                    .cooldown_active(&waiting, true, 90, now)
+            );
+            templates.defer_scope(&waiting);
+            let ready = templates
+                .next_request(&pending, &event_config, &config)
+                .unwrap();
+            assert_eq!(ready.paths, request_b.paths);
+            assert_eq!(ready.free_pct, Some(70.0));
+            assert_eq!(ready.max_delete_batch, 2);
+            assert!(
+                !backoffs
+                    .for_request(&ready, now)
+                    .cooldown_active(&ready, true, 90, now)
+            );
+            templates.pass_started(&ready);
+            assert_eq!(pending.reconciliation.len(), 2);
+        }
+        let resumed_at = now + Duration::from_secs(91);
+        let resumed = templates
+            .next_request(&pending, &event_config, &config)
+            .unwrap();
+        assert_eq!(resumed.paths, request_a.paths);
+        assert!(
+            !backoffs
+                .for_request(&resumed, resumed_at)
+                .cooldown_active(&resumed, true, 90, resumed_at)
+        );
+    }
+
+    #[test]
+    fn idle_event_rejection_cannot_remove_a_newer_same_path_template() {
+        let config = ScannerConfig {
+            root_paths: vec!["/a".into()],
+            ..ScannerConfig::default()
+        };
+        let event_config = EventSourceConfig::from_scanner_config(&config.root_paths, &config);
+        let old = event_test_request_for_config(config.root_paths.clone(), &config);
+        let mut templates = EventPassTemplates::default();
+        templates.remember(&old, &config);
+        let pending = PendingScannerEvents {
+            reconciliation: config.root_paths.iter().cloned().collect(),
+            ..PendingScannerEvents::default()
+        };
+        let rejected = templates
+            .next_request(&pending, &event_config, &config)
+            .unwrap();
+        let mut fresh = old.clone();
+        fresh.admitted_scanner = Arc::new(config.clone());
+        fresh.pressure_level = PressureLevel::Yellow;
+        fresh.free_pct = Some(17.0);
+        templates.remember(&fresh, &config);
+        templates.discard_request(&rejected);
+        assert_eq!(templates.templates.len(), 1);
+        let selected = templates
+            .next_request(&pending, &event_config, &config)
+            .unwrap();
+        assert!(Arc::ptr_eq(
+            &selected.admitted_scanner,
+            &fresh.admitted_scanner
+        ));
+        assert_eq!(selected.pressure_level, PressureLevel::Yellow);
+        assert_eq!(selected.free_pct, Some(17.0));
+        assert_eq!(pending.reconciliation.len(), 1);
     }
 
     #[test]

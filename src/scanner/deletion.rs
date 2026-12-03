@@ -2805,7 +2805,7 @@ fn retain_planning_write_access_with(
 
 /// [`read_only_bind_in`] for this process; false when it cannot be decided,
 /// which keeps the read-only filesystem classification.
-fn read_only_is_mount_local(path: &Path) -> bool {
+pub(crate) fn read_only_is_mount_local(path: &Path) -> bool {
     #[cfg(target_os = "linux")]
     {
         let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());

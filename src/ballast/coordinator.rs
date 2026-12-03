@@ -65,6 +65,9 @@ pub fn ballast_discovery_paths(
     if let Some(parent) = config.paths.state_file.parent() {
         add(parent);
     }
+    // The reserve can itself be a mount or point to another filesystem. Its
+    // parent alone would omit that owner when the complete plan is adopted.
+    add(&config.paths.ballast_dir);
     if let Some(parent) = config.paths.ballast_dir.parent() {
         add(parent);
     }
@@ -1157,6 +1160,159 @@ impl BallastPoolCoordinator {
 
     pub(crate) fn matches_discovery_revision(&self, revision: &BallastDiscoveryRevision) -> bool {
         Arc::ptr_eq(&self.worker_origin, &revision.origin) && self.pool_revisions == revision.pools
+    }
+
+    /// Open the existing operator-selected reserve without probing another
+    /// filesystem. Startup can release this pool while the complete layout is
+    /// still being discovered; this result never authorizes initial growth.
+    pub(crate) fn discover_existing_configured_pool(
+        config: &BallastConfig,
+        platform: &Arc<dyn Platform>,
+        configured_dir: &Path,
+    ) -> Result<Option<(Self, MountPoint)>> {
+        use super::release::BallastInventoryObservation;
+        use crate::core::errors::SbhError;
+        use crate::monitor::fs_stats::ObservedDirectory;
+
+        let refuse = |reason: &str| SbhError::SafetyVeto {
+            path: configured_dir.to_path_buf(),
+            reason: reason.to_owned(),
+        };
+        match std::fs::symlink_metadata(configured_dir) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(SbhError::io(configured_dir, error)),
+        }
+        let configured_binding = ObservedDirectory::collect(configured_dir)
+            .ok_or_else(|| refuse("cannot bind the configured ballast directory"))?;
+        let ballast_dir = resolve_configured_pool_alias(configured_dir);
+        let pool_binding = BallastInventoryObservation::capture(&ballast_dir, 0)
+            .ok_or_else(|| refuse("configured ballast pool is not a real directory"))?;
+        let owner = platform.mount_identity(&ballast_dir)?;
+        let mount_str = owner.path.to_string_lossy();
+        let strategy = provision_strategy(&owner.fs_type);
+        if !config.is_volume_enabled(&mount_str)
+            || owner.is_ram_backed
+            || strategy == ProvisionStrategy::Skip
+        {
+            return Ok(None);
+        }
+        // Native capacity observations avoid optional APFS/global metadata.
+        // The returned owner must agree with the independently observed mount.
+        let stats = platform.observe_fs_stats(&ballast_dir)?;
+        if (&stats.mount_point, &stats.fs_type) != (&owner.path, &owner.fs_type) {
+            return Err(refuse("configured ballast filesystem ownership changed"));
+        }
+        if stats.is_readonly {
+            return Ok(None);
+        }
+        let mount_binding = ObservedDirectory::collect(&owner.path)
+            .ok_or_else(|| refuse("cannot bind the configured ballast filesystem"))?;
+        let device = pool_binding.device_id();
+        if configured_binding.identity.device_id != device
+            || mount_binding.identity.device_id != device
+        {
+            return Err(refuse(
+                "configured ballast pool is on a different filesystem",
+            ));
+        }
+        let volume_config = per_volume_config(config, &mount_str);
+        let observed = BallastAvailability::observe(&ballast_dir, &volume_config);
+        if !observed.is_authoritative() {
+            return Err(refuse(
+                "configured ballast inventory could not be read completely",
+            ));
+        }
+        let mut manager = BallastManager::with_platform(
+            ballast_dir.clone(),
+            volume_config,
+            Arc::clone(platform),
+        )?;
+        if manager.available_count() != observed.available_count
+            || manager.releasable_bytes() != observed.releasable_bytes
+        {
+            return Err(refuse(
+                "configured ballast inventory changed during discovery",
+            ));
+        }
+        let final_stats = platform.observe_fs_stats(&ballast_dir)?;
+        if final_stats.is_readonly
+            || (&final_stats.mount_point, &final_stats.fs_type) != (&owner.path, &owner.fs_type)
+            || platform.mount_identity(&ballast_dir)? != owner
+            || ObservedDirectory::collect(configured_dir).as_ref() != Some(&configured_binding)
+            || ObservedDirectory::collect(&owner.path).as_ref() != Some(&mount_binding)
+            || !BallastInventoryObservation::capture(&ballast_dir, 0)
+                .is_some_and(|current| pool_binding.same_pool(current))
+        {
+            return Err(refuse(
+                "configured ballast binding changed during discovery",
+            ));
+        }
+        if strategy == ProvisionStrategy::RandomData {
+            manager.set_skip_fallocate(true);
+        }
+        let pool = BallastPool {
+            mount_point: owner.path.clone(),
+            ballast_dir,
+            fs_type: owner.fs_type.clone(),
+            strategy,
+            refill_device: Some(device),
+            manager,
+            stranded: StrandedReserve::default(),
+            unreachable_reserve: Vec::new(),
+        };
+        Ok(Some((
+            Self {
+                pools: HashMap::from([(owner.path.clone(), pool)]),
+                ..Self::default()
+            },
+            owner,
+        )))
+    }
+
+    /// Route a freshly observed bind mount to the existing configured pool.
+    /// The caller owns freshness and config admission; this only compares
+    /// captured evidence and never probes or changes a physical pool.
+    pub(crate) fn register_discovered_alias(
+        &mut self,
+        owner: &MountPoint,
+        alias: &MountPoint,
+        device_id: u64,
+    ) -> bool {
+        let Some(pool) = self.pools.get(&owner.path) else {
+            return false;
+        };
+        if alias.path == owner.path
+            || self.pools.contains_key(&alias.path)
+            || self.aliases.contains_key(&alias.path)
+            || owner
+                .device
+                .strip_prefix("/dev/")
+                .is_none_or(|device| device.is_empty())
+            || alias.device != owner.device
+            || alias.fs_type != owner.fs_type
+            || alias.is_ram_backed != owner.is_ram_backed
+            || owner.is_ram_backed
+            || pool.fs_type != owner.fs_type
+            || pool.refill_device != Some(device_id)
+        {
+            return false;
+        }
+        self.aliases.insert(alias.path.clone(), owner.path.clone());
+        self.skipped_pools.insert(
+            alias.path.clone(),
+            SkippedPoolInfo {
+                ballast_dir: pool.ballast_dir.clone(),
+                fs_type: alias.fs_type.clone(),
+                strategy: pool.strategy,
+                reason: format!(
+                    "same filesystem as {} (its pool serves this mount)",
+                    owner.path.display()
+                ),
+                observation_failed: false,
+            },
+        );
+        true
     }
 
     /// Discover and initialize pools for all unique mount points derived from
@@ -2696,6 +2852,297 @@ mod tests {
             },
             PlatformPaths::default(),
         )
+    }
+
+    #[cfg(unix)]
+    mod configured_bootstrap {
+        use super::*;
+        use crate::core::errors::SbhError;
+        use crate::platform::pal::ServiceManager;
+        use std::os::unix::fs::{MetadataExt, symlink};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct LocalOnlyPlatform {
+            owner: MountPoint,
+            directory: PathBuf,
+            readonly: bool,
+            fail_observation: bool,
+            change_owner: bool,
+            replace_directory: bool,
+            observations: AtomicUsize,
+            owner_queries: AtomicUsize,
+        }
+
+        impl LocalOnlyPlatform {
+            fn new(mount: &Path, directory: &Path) -> Self {
+                Self {
+                    owner: mock_mount(mount, "/dev/configured-pool"),
+                    directory: directory.to_path_buf(),
+                    readonly: false,
+                    fail_observation: false,
+                    change_owner: false,
+                    replace_directory: false,
+                    observations: AtomicUsize::new(0),
+                    owner_queries: AtomicUsize::new(0),
+                }
+            }
+        }
+
+        impl Platform for LocalOnlyPlatform {
+            fn fs_stats(&self, _path: &Path) -> Result<FsStats> {
+                panic!("bootstrap requested optional/global capacity metadata")
+            }
+
+            fn observe_fs_stats(&self, path: &Path) -> Result<FsStats> {
+                assert_eq!(path, self.directory, "bootstrap probed an unrelated path");
+                let call = self.observations.fetch_add(1, Ordering::SeqCst);
+                if self.fail_observation {
+                    return Err(SbhError::io(path, std::io::Error::other("native failure")));
+                }
+                if self.replace_directory && call == 0 {
+                    fs::rename(&self.directory, self.directory.with_extension("retired")).unwrap();
+                    fs::create_dir(&self.directory).unwrap();
+                }
+                let mut stats = mock_stats(&self.owner.path, self.readonly);
+                stats.fs_type.clone_from(&self.owner.fs_type);
+                Ok(stats)
+            }
+
+            fn mount_points(&self) -> Result<Vec<MountPoint>> {
+                panic!("bootstrap requested the global mount inventory")
+            }
+
+            fn mount_identity(&self, path: &Path) -> Result<MountPoint> {
+                assert_eq!(path, self.directory, "bootstrap probed an unrelated path");
+                let call = self.owner_queries.fetch_add(1, Ordering::SeqCst);
+                let mut owner = self.owner.clone();
+                if self.change_owner && call > 0 {
+                    owner.device = "/dev/replacement".into();
+                }
+                Ok(owner)
+            }
+
+            fn is_ram_backed(&self, _path: &Path) -> Result<bool> {
+                panic!("bootstrap should use its local mount identity")
+            }
+
+            fn default_paths(&self) -> PlatformPaths {
+                panic!("bootstrap requested unrelated platform paths")
+            }
+
+            fn memory_info(&self) -> Result<MemoryInfo> {
+                panic!("bootstrap requested unrelated memory information")
+            }
+
+            fn service_manager(&self) -> Box<dyn ServiceManager> {
+                panic!("bootstrap requested installed-service discovery")
+            }
+        }
+
+        fn provision(directory: &Path) {
+            let mut manager =
+                BallastManager::new_unfloored(directory.to_path_buf(), tiny_ballast_config())
+                    .unwrap();
+            assert_eq!(manager.provision(None).unwrap().files_created, 3);
+        }
+
+        #[test]
+        fn configured_alias_opens_existing_reserve_without_global_or_legacy_probes() {
+            let root = tempfile::tempdir().unwrap();
+            let directory = root.path().join("active");
+            let alias = root.path().join("selected");
+            let legacy = root.path().join(BALLAST_SUBDIR);
+            provision(&directory);
+            provision(&legacy);
+            symlink(&directory, &alias).unwrap();
+            let platform: Arc<dyn Platform> =
+                Arc::new(LocalOnlyPlatform::new(root.path(), &directory));
+            let mut config = tiny_ballast_config();
+            config.overrides.insert(
+                root.path().display().to_string(),
+                BallastVolumeOverride {
+                    file_count: Some(2),
+                    ..BallastVolumeOverride::default()
+                },
+            );
+            let (mut coordinator, owner) =
+                BallastPoolCoordinator::discover_existing_configured_pool(
+                    &config, &platform, &alias,
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(owner.path, root.path());
+            assert_eq!(coordinator.pool_count(), 1);
+            let pool = coordinator.pool_for_mount(root.path()).unwrap();
+            assert_eq!(pool.ballast_dir, directory);
+            assert_eq!(
+                pool.expected_count(),
+                2,
+                "native owner chooses the override"
+            );
+            assert_eq!(
+                pool.available_count(),
+                3,
+                "verified surplus stays releasable"
+            );
+            assert!(pool.stranded_files().is_empty());
+            let mut release = coordinator.prepare_release(root.path()).unwrap();
+            assert_eq!(release.run_manual(1, &|| true).files_released, 1);
+            assert!(coordinator.finish_release(release));
+            assert_eq!(
+                BallastAvailability::observe(&legacy, &tiny_ballast_config()).available_count,
+                3,
+                "bootstrap has no authority over conventional legacy directories"
+            );
+        }
+
+        #[test]
+        fn missing_configured_pool_settles_without_native_probes_or_creation() {
+            let root = tempfile::tempdir().unwrap();
+            let directory = root.path().join("missing").join("ballast");
+            let local = Arc::new(LocalOnlyPlatform::new(root.path(), &directory));
+            let platform: Arc<dyn Platform> = local.clone();
+            assert!(
+                BallastPoolCoordinator::discover_existing_configured_pool(
+                    &tiny_ballast_config(),
+                    &platform,
+                    &directory,
+                )
+                .unwrap()
+                .is_none()
+            );
+            assert_eq!(local.owner_queries.load(Ordering::SeqCst), 0);
+            assert_eq!(local.observations.load(Ordering::SeqCst), 0);
+            assert!(!root.path().join("missing").exists());
+        }
+
+        #[test]
+        fn configured_bootstrap_respects_disabled_ram_network_and_readonly_mounts() {
+            for case in ["disabled", "ram_flag", "tmpfs", "nfs4", "readonly"] {
+                let root = tempfile::tempdir().unwrap();
+                let directory = root.path().join("ballast");
+                fs::create_dir(&directory).unwrap();
+                let mut local = LocalOnlyPlatform::new(root.path(), &directory);
+                let mut config = tiny_ballast_config();
+                match case {
+                    "disabled" => {
+                        config.overrides.insert(
+                            root.path().display().to_string(),
+                            BallastVolumeOverride {
+                                enabled: false,
+                                ..BallastVolumeOverride::default()
+                            },
+                        );
+                    }
+                    "ram_flag" => local.owner.is_ram_backed = true,
+                    "tmpfs" | "nfs4" => local.owner.fs_type = case.into(),
+                    "readonly" => local.readonly = true,
+                    _ => unreachable!(),
+                }
+                let platform: Arc<dyn Platform> = Arc::new(local);
+                assert!(
+                    BallastPoolCoordinator::discover_existing_configured_pool(
+                        &config, &platform, &directory,
+                    )
+                    .unwrap()
+                    .is_none(),
+                    "{case} acquired a pool"
+                );
+                assert_eq!(fs::read_dir(&directory).unwrap().count(), 0);
+            }
+        }
+
+        #[test]
+        fn native_failure_owner_change_and_directory_replacement_remain_retryable() {
+            for case in ["native_failure", "owner_change", "directory_replacement"] {
+                let root = tempfile::tempdir().unwrap();
+                let directory = root.path().join("ballast");
+                provision(&directory);
+                let mut local = LocalOnlyPlatform::new(root.path(), &directory);
+                match case {
+                    "native_failure" => local.fail_observation = true,
+                    "owner_change" => local.change_owner = true,
+                    "directory_replacement" => local.replace_directory = true,
+                    _ => unreachable!(),
+                }
+                let platform: Arc<dyn Platform> = Arc::new(local);
+                assert!(
+                    BallastPoolCoordinator::discover_existing_configured_pool(
+                        &tiny_ballast_config(),
+                        &platform,
+                        &directory,
+                    )
+                    .is_err(),
+                    "{case} settled instead of retrying"
+                );
+                let retained = if case == "directory_replacement" {
+                    directory.with_extension("retired")
+                } else {
+                    directory
+                };
+                assert_eq!(
+                    BallastAvailability::observe(&retained, &tiny_ballast_config()).available_count,
+                    3
+                );
+            }
+        }
+
+        #[test]
+        fn alias_registration_requires_real_source_and_matching_native_device() {
+            let root = tempfile::tempdir().unwrap();
+            let directory = root.path().join("ballast");
+            provision(&directory);
+            let platform: Arc<dyn Platform> =
+                Arc::new(LocalOnlyPlatform::new(root.path(), &directory));
+            let (mut coordinator, owner) =
+                BallastPoolCoordinator::discover_existing_configured_pool(
+                    &tiny_ballast_config(),
+                    &platform,
+                    &directory,
+                )
+                .unwrap()
+                .unwrap();
+            let device = fs::metadata(root.path()).unwrap().dev();
+            let revision = coordinator.discovery_revision();
+            let alias = MountPoint {
+                path: root.path().join("unprobed-bind"),
+                ..owner.clone()
+            };
+            assert!(!alias.path.exists());
+            assert!(!coordinator.register_discovered_alias(&owner, &alias, device.wrapping_add(1)));
+            let mut changed = alias.clone();
+            changed.device = "/dev/other".into();
+            assert!(!coordinator.register_discovered_alias(&owner, &changed, device));
+            changed.device.clone_from(&owner.device);
+            changed.fs_type = "btrfs".into();
+            assert!(!coordinator.register_discovered_alias(&owner, &changed, device));
+            changed.fs_type.clone_from(&owner.fs_type);
+            changed.is_ram_backed = true;
+            assert!(!coordinator.register_discovered_alias(&owner, &changed, device));
+            for source in ["overlay", "tmpfs", "none", "", "/dev/"] {
+                let mut pseudo_owner = owner.clone();
+                pseudo_owner.device = source.into();
+                let mut pseudo_alias = alias.clone();
+                pseudo_alias.device = source.into();
+                assert!(!coordinator.register_discovered_alias(
+                    &pseudo_owner,
+                    &pseudo_alias,
+                    device
+                ));
+            }
+            assert!(coordinator.register_discovered_alias(&owner, &alias, device));
+            assert!(!coordinator.register_discovered_alias(&owner, &alias, device));
+            assert_eq!(
+                coordinator.pool_for_mount(&alias.path).unwrap().ballast_dir,
+                directory
+            );
+            assert_eq!(coordinator.pool_count(), 1);
+            assert!(coordinator.matches_discovery_revision(&revision));
+            assert!(
+                !alias.path.exists(),
+                "alias registration performed native work"
+            );
+        }
     }
 
     #[cfg(unix)]
@@ -4994,6 +5441,170 @@ mod tests {
             dir_data.path().join(BALLAST_SUBDIR),
             "must not fall back to the hardcoded .sbh/ballast default when configured",
         );
+    }
+
+    #[test]
+    fn discovery_hints_preserve_a_configured_pool_mounted_below_its_parent() {
+        use crate::core::config::{Config, PathsConfig};
+        use crate::monitor::special_locations::SpecialLocationRegistry;
+
+        let directory = tempfile::tempdir().unwrap();
+        let parent = fs::canonicalize(directory.path()).unwrap();
+        let configured = parent.join("mounted-reserve");
+        let mut config = Config::with_paths(PathsConfig {
+            config_file: parent.join("config.toml"),
+            ballast_dir: configured.clone(),
+            state_file: parent.join("state.json"),
+            sqlite_db: parent.join("activity.sqlite3"),
+            jsonl_log: parent.join("activity.jsonl"),
+        });
+        config.scanner.root_paths = vec![parent.clone()];
+        config.ballast = tiny_ballast_config();
+        BallastManager::new_unfloored(configured.clone(), config.ballast.clone())
+            .unwrap()
+            .provision(None)
+            .unwrap();
+        let platform: Arc<dyn Platform> = Arc::new(mock_platform_two_volumes(&parent, &configured));
+        let (bootstrap, owner) = BallastPoolCoordinator::discover_existing_configured_pool(
+            &config.ballast,
+            &platform,
+            &configured,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(owner.path, configured);
+        assert_eq!(
+            bootstrap
+                .pool_for_mount(&owner.path)
+                .unwrap()
+                .available_count(),
+            3
+        );
+
+        let paths = ballast_discovery_paths(&config, &SpecialLocationRegistry::default());
+        let complete = BallastPoolCoordinator::discover_inner(
+            &config.ballast,
+            &paths,
+            platform.as_ref(),
+            &platform,
+            Some(&configured),
+        )
+        .unwrap();
+        let reserve = complete
+            .pool_for_mount(&owner.path)
+            .expect("complete discovery must keep the bootstrap reserve's owner");
+        assert_eq!(reserve.ballast_dir, configured);
+        assert_eq!(reserve.available_count(), 3);
+        let parent_pool = complete.pool_for_mount(&parent).unwrap();
+        assert_eq!(parent_pool.ballast_dir, parent.join(BALLAST_SUBDIR));
+        assert_eq!(parent_pool.available_count(), 0);
+        assert_eq!(complete.pool_count(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discovery_hints_preserve_a_configured_alias_on_an_unwatched_volume() {
+        use crate::core::config::{Config, PathsConfig};
+        use crate::monitor::special_locations::SpecialLocationRegistry;
+        use crate::platform::pal::ServiceManager;
+
+        struct AliasPlatform {
+            inner: MockPlatform,
+            alias: PathBuf,
+            target: PathBuf,
+        }
+
+        impl Platform for AliasPlatform {
+            fn fs_stats(&self, path: &Path) -> Result<FsStats> {
+                // MockPlatform uses lexical lookup; native statfs follows the
+                // configured symlink and reports the target filesystem.
+                self.inner.fs_stats(if path == self.alias {
+                    &self.target
+                } else {
+                    path
+                })
+            }
+
+            fn mount_points(&self) -> Result<Vec<MountPoint>> {
+                self.inner.mount_points()
+            }
+
+            fn is_ram_backed(&self, path: &Path) -> Result<bool> {
+                self.inner.is_ram_backed(path)
+            }
+
+            fn default_paths(&self) -> PlatformPaths {
+                self.inner.default_paths()
+            }
+
+            fn memory_info(&self) -> Result<MemoryInfo> {
+                self.inner.memory_info()
+            }
+
+            fn service_manager(&self) -> Box<dyn ServiceManager> {
+                self.inner.service_manager()
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(directory.path()).unwrap();
+        let parent = root.join("watched");
+        let owner = root.join("unwatched-volume");
+        fs::create_dir(&parent).unwrap();
+        fs::create_dir(&owner).unwrap();
+        let reserve = owner.join("reserve");
+        let alias = parent.join("configured-reserve");
+        let mut config = Config::with_paths(PathsConfig {
+            config_file: parent.join("config.toml"),
+            ballast_dir: alias.clone(),
+            state_file: parent.join("state.json"),
+            sqlite_db: parent.join("activity.sqlite3"),
+            jsonl_log: parent.join("activity.jsonl"),
+        });
+        config.scanner.root_paths = vec![parent.clone()];
+        config.ballast = tiny_ballast_config();
+        BallastManager::new_unfloored(reserve.clone(), config.ballast.clone())
+            .unwrap()
+            .provision(None)
+            .unwrap();
+        std::os::unix::fs::symlink(&reserve, &alias).unwrap();
+        let platform: Arc<dyn Platform> = Arc::new(AliasPlatform {
+            inner: mock_platform_two_volumes(&parent, &owner),
+            alias: alias.clone(),
+            target: reserve.clone(),
+        });
+        let (bootstrap, bootstrap_owner) =
+            BallastPoolCoordinator::discover_existing_configured_pool(
+                &config.ballast,
+                &platform,
+                &alias,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(bootstrap_owner.path, owner);
+        assert_eq!(
+            bootstrap.pool_for_mount(&owner).unwrap().available_count(),
+            3
+        );
+
+        let paths = ballast_discovery_paths(&config, &SpecialLocationRegistry::default());
+        let complete = BallastPoolCoordinator::discover_inner(
+            &config.ballast,
+            &paths,
+            platform.as_ref(),
+            &platform,
+            Some(&alias),
+        )
+        .unwrap();
+        let configured_pool = complete
+            .pool_for_mount(&owner)
+            .expect("complete discovery must retain the configured alias's target volume");
+        assert_eq!(configured_pool.ballast_dir, reserve);
+        assert_eq!(configured_pool.available_count(), 3);
+        let parent_pool = complete.pool_for_mount(&parent).unwrap();
+        assert_eq!(parent_pool.ballast_dir, parent.join(BALLAST_SUBDIR));
+        assert_eq!(parent_pool.available_count(), 0);
+        assert_eq!(complete.pool_count(), 2);
     }
 
     #[test]

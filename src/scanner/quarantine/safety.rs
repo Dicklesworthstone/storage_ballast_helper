@@ -543,7 +543,15 @@ fn remove_records_at(root: &Directory, id: &str) -> io::Result<()> {
 // Removing and syncing that existing directory entry needs no new inode or
 // manifest allocation, even when this purge is relieving inode exhaustion.
 fn revoke_intact_witness(root: &Directory, record: &mut QuarantineRecord) -> io::Result<()> {
-    revoke_intact_witness_with_sync(root, record, Directory::sync)
+    #[cfg(test)]
+    let payload = record.quarantine_path.clone();
+    revoke_intact_witness_with_sync(root, record, |root| {
+        #[cfg(test)]
+        if let Some(error) = super::purge_sync_error(&payload) {
+            return Err(error);
+        }
+        root.sync()
+    })
 }
 
 fn revoke_intact_witness_with_sync(
@@ -781,11 +789,39 @@ pub(super) fn restore(
     restore_with_hook(store, id, force_suffix, reviewed, &mut |_| {})
 }
 
+pub(super) fn restore_with_ancestors(
+    store: &QuarantineStore,
+    reviewed: &QuarantineRecord,
+    force_suffix: bool,
+    ancestors: &[&QuarantineRecord],
+) -> Result<RestoreOutcome> {
+    restore_with_ancestors_and_hook(
+        store,
+        &reviewed.decision_id,
+        force_suffix,
+        Some(reviewed),
+        ancestors,
+        &mut |_| {},
+    )
+}
+
 fn restore_with_hook(
     store: &QuarantineStore,
     id: &str,
     force_suffix: bool,
     reviewed: Option<&QuarantineRecord>,
+    hook: &mut impl FnMut(TransactionStep),
+) -> Result<RestoreOutcome> {
+    restore_with_ancestors_and_hook(store, id, force_suffix, reviewed, &[], hook)
+}
+
+#[allow(clippy::too_many_lines)]
+fn restore_with_ancestors_and_hook(
+    store: &QuarantineStore,
+    id: &str,
+    force_suffix: bool,
+    reviewed: Option<&QuarantineRecord>,
+    ancestors: &[&QuarantineRecord],
     hook: &mut impl FnMut(TransactionStep),
 ) -> Result<RestoreOutcome> {
     validate_id(id).map_err(|e| SbhError::io(store.root(), e))?;
@@ -807,6 +843,33 @@ fn restore_with_hook(
                 .to_string(),
         });
     }
+    // The batch may have just returned these directories to their original
+    // names. Their recorded identities, never a rebuilt or suffixed parent,
+    // bind the destination of each dependent payload.
+    let ancestors = ancestors
+        .iter()
+        .map(|ancestor| {
+            let directory = Directory::open_store(&ancestor.original_path)
+                .map_err(|error| SbhError::io(&ancestor.original_path, error))?;
+            let identity = directory
+                .identity()
+                .map_err(|error| SbhError::io(&ancestor.original_path, error))?;
+            if identity.kind != Kind::Directory || !identity.matches_record(ancestor) {
+                return Err(SbhError::SafetyVeto {
+                    path: ancestor.original_path.clone(),
+                    reason: "restored ancestor changed before its dependent restore".into(),
+                });
+            }
+            Ok((*ancestor, directory))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let check_ancestors = |destination: &Directory| -> io::Result<()> {
+        for (ancestor, directory) in &ancestors {
+            directory.require_path(&ancestor.original_path)?;
+            destination.require_ancestor(directory)?;
+        }
+        Ok(())
+    };
     let Some(source) =
         payload_at(&root, &record).map_err(|e| SbhError::io(&record.quarantine_path, e))?
     else {
@@ -824,6 +887,7 @@ fn restore_with_hook(
         payload
             .verify()
             .map_err(|e| SbhError::io(&destination, e))?;
+        check_ancestors(&payload.parent).map_err(|e| SbhError::io(&destination, e))?;
         finish_restore(&root, id, None, &payload.parent);
         return Ok(RestoreOutcome {
             decision_id: id.to_string(),
@@ -843,7 +907,7 @@ fn restore_with_hook(
     let (target, name) =
         Directory::parent_of(&destination).map_err(|e| SbhError::io(&destination, e))?;
     hook(TransactionStep::Prepared);
-    let check = || -> io::Result<()> {
+    let check = |destination: &Path| -> io::Result<()> {
         root.require_path(store.root())?;
         source.parent.require_path(&store.entry_dir(id))?;
         target.require_path(
@@ -851,9 +915,10 @@ fn restore_with_hook(
                 .parent()
                 .ok_or_else(|| invalid("restore has no parent"))?,
         )?;
-        target.require_outside(&root)
+        target.require_outside(&root)?;
+        check_ancestors(&target)
     };
-    check().map_err(|e| SbhError::io(&destination, e))?;
+    check(&destination).map_err(|e| SbhError::io(&destination, e))?;
     match source.move_to(&target, &name) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
@@ -869,6 +934,7 @@ fn restore_with_hook(
             let suffix = destination
                 .file_name()
                 .ok_or_else(|| SbhError::io(&destination, invalid("restore has no basename")))?;
+            check(&destination).map_err(|e| SbhError::io(&destination, e))?;
             source
                 .move_to(&target, suffix)
                 .map_err(|e| SbhError::io(&destination, e))?;
@@ -901,6 +967,64 @@ mod tests {
             .quarantine(&source, id, 100, Duration::from_secs(0), None)
             .unwrap();
         (store, record)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dependent_restore_refuses_replaced_ancestors_and_escaped_open_parents() {
+        use std::os::unix::fs::symlink;
+
+        for mutation in ["before_open", "after_open", "escaped_parent"] {
+            let temp = tempfile::tempdir().unwrap();
+            let base = temp.path().canonicalize().unwrap();
+            let store = QuarantineStore::under(&base);
+            let parent = base.join("project");
+            let child = parent.join("nested/artifact");
+            fs::create_dir_all(child.parent().unwrap()).unwrap();
+            fs::write(&child, b"only child copy").unwrap();
+            let child_record = store
+                .quarantine(&child, "child", 15, Duration::ZERO, None)
+                .unwrap();
+            let parent_record = store
+                .quarantine(&parent, "parent", 0, Duration::ZERO, None)
+                .unwrap();
+            store.restore("parent", false).unwrap();
+            let saved = base.join("retained-parent");
+            let result = restore_with_ancestors_and_hook(
+                &store,
+                "child",
+                false,
+                Some(&child_record),
+                &[&parent_record],
+                &mut |step| {
+                    if (mutation == "before_open" && step == TransactionStep::Locked)
+                        || (mutation == "after_open" && step == TransactionStep::Prepared)
+                    {
+                        fs::rename(&parent, &saved).unwrap();
+                        fs::create_dir(&parent).unwrap();
+                        fs::write(parent.join("keep.txt"), b"replacement").unwrap();
+                    } else if mutation == "escaped_parent" && step == TransactionStep::Prepared {
+                        // The opened destination parent keeps its inode, and
+                        // its original spelling still resolves to that inode.
+                        // Only its descriptor ancestry reveals the escape.
+                        fs::rename(parent.join("nested"), &saved).unwrap();
+                        symlink(&saved, parent.join("nested")).unwrap();
+                    }
+                },
+            );
+            assert!(result.is_err(), "{mutation}");
+            assert_eq!(
+                fs::read(&child_record.quarantine_path).unwrap(),
+                b"only child copy"
+            );
+            assert_eq!(store.record("child").unwrap(), Some(child_record));
+            assert!(!child.exists(), "{mutation}");
+            assert!(!saved.join("artifact").exists(), "{mutation}");
+            assert!(!saved.join("nested/artifact").exists(), "{mutation}");
+            if mutation != "escaped_parent" {
+                assert_eq!(fs::read(parent.join("keep.txt")).unwrap(), b"replacement");
+            }
+        }
     }
 
     #[cfg(unix)]

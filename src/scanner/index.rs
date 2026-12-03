@@ -7,8 +7,9 @@
 
 #![allow(missing_docs)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::ops::Bound::{Excluded, Unbounded};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -35,6 +36,10 @@ pub(crate) use replay::ReplayObjective;
 /// Older checkpoints could discard an alias's veto or encode a suspended
 /// category as safe. Rediscover once before trusting their replay hints.
 const CHECKPOINT_VERSION: u32 = 3;
+
+/// Native identity checks per completed scanner pass. This bounds maintenance
+/// work, not the size of the live index or a blocking filesystem syscall.
+const STALE_OBSERVATION_PROBE_BUDGET: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum IndexedEntryKind {
@@ -422,6 +427,19 @@ pub struct ScannerCandidateIndex {
     /// Other observed spellings contribute evidence, never another ranked
     /// replay slot for the same identity.
     aliases: BTreeMap<PathBuf, CandidateIndexRecord>,
+    /// Derived reverse lookup: retiring one binding must not scan or probe
+    /// every other alias before it can preserve an alternate spelling.
+    alias_paths: BTreeMap<IndexedIdentity, BTreeSet<PathBuf>>,
+    /// Keep maintenance moving through both namespaces, including when path
+    /// events invalidate hints without advancing the global generation.
+    stale_cursor: StaleObservationCursor,
+}
+
+#[derive(Debug, Clone, Default)]
+struct StaleObservationCursor {
+    primary_after: Option<IndexedIdentity>,
+    alias_after: Option<PathBuf>,
+    next_alias: bool,
 }
 
 impl ScannerCandidateIndex {
@@ -433,6 +451,8 @@ impl ScannerCandidateIndex {
             records: BTreeMap::new(),
             paths: BTreeMap::new(),
             aliases: BTreeMap::new(),
+            alias_paths: BTreeMap::new(),
+            stale_cursor: StaleObservationCursor::default(),
         }
     }
 
@@ -463,7 +483,7 @@ impl ScannerCandidateIndex {
 
     pub fn upsert(&mut self, mut record: CandidateIndexRecord) {
         record.event_generation = self.event_generation;
-        self.aliases.remove(&record.path);
+        self.remove_alias(&record.path);
         // A fresh observation of this path supersedes every earlier identity
         // at that path, even when the new candidate is vetoed or has no score.
         // Otherwise an obsolete high score can monopolize a bounded replay.
@@ -473,17 +493,20 @@ impl ScannerCandidateIndex {
             self.forget_observation(&record.path, previous);
         }
         if let Some(existing) = self.records.get(&record.identity) {
-            if existing.path != record.path {
+            let alias = if existing.path == record.path {
+                None
+            } else {
                 // Rename or a newly observed alias of the same identity:
                 // reusing its old path later must not retire this new binding.
                 self.paths.remove(&existing.path);
                 // A rename retires the old spelling. A live alias still
                 // connects its descendants and direct veto to this object.
-                if existing.may_still_name_object() {
-                    self.aliases.insert(existing.path.clone(), existing.clone());
-                }
-            }
+                existing.may_still_name_object().then(|| existing.clone())
+            };
             record.inherit_backoff(existing);
+            if let Some(alias) = alias {
+                self.insert_alias(alias);
+            }
         }
         self.paths.insert(record.path.clone(), record.identity);
         self.records.insert(record.identity, record);
@@ -614,7 +637,37 @@ impl ScannerCandidateIndex {
         {
             self.paths.remove(&record.path);
         }
-        self.aliases.retain(|_, alias| alias.identity != identity);
+        self.forget_aliases(identity);
+    }
+
+    fn insert_alias(&mut self, alias: CandidateIndexRecord) {
+        self.remove_alias(&alias.path);
+        self.alias_paths
+            .entry(alias.identity)
+            .or_default()
+            .insert(alias.path.clone());
+        self.aliases.insert(alias.path.clone(), alias);
+    }
+
+    fn remove_alias(&mut self, path: &Path) -> Option<CandidateIndexRecord> {
+        let alias = self.aliases.remove(path)?;
+        if let std::collections::btree_map::Entry::Occupied(mut paths) =
+            self.alias_paths.entry(alias.identity)
+        {
+            paths.get_mut().remove(path);
+            if paths.get().is_empty() {
+                paths.remove();
+            }
+        }
+        Some(alias)
+    }
+
+    fn forget_aliases(&mut self, identity: IndexedIdentity) {
+        if let Some(paths) = self.alias_paths.remove(&identity) {
+            for path in paths {
+                self.aliases.remove(&path);
+            }
+        }
     }
 
     /// Missing or replaced at this spelling. Other observed bindings still
@@ -623,12 +676,17 @@ impl ScannerCandidateIndex {
         if self.paths.get(path) == Some(&identity) {
             self.paths.remove(path);
             if let Some(previous) = self.records.remove(&identity) {
-                let next = self
-                    .aliases
-                    .values()
-                    .find(|alias| alias.identity == identity && alias.may_still_name_object())
-                    .map(|alias| alias.path.clone());
-                if let Some(mut promoted) = next.and_then(|key| self.aliases.remove(&key)) {
+                let next = self.alias_paths.get(&identity).and_then(|paths| {
+                    paths
+                        .iter()
+                        .find(|path| {
+                            self.aliases
+                                .get(*path)
+                                .is_some_and(CandidateIndexRecord::may_still_name_object)
+                        })
+                        .cloned()
+                });
+                if let Some(mut promoted) = next.and_then(|key| self.remove_alias(&key)) {
                     promoted.inherit_backoff(&previous);
                     if !promoted.alias_binding_current() {
                         promoted.score = None;
@@ -641,7 +699,7 @@ impl ScannerCandidateIndex {
                 } else {
                     // No binding remains. Orphaned aliases cannot restore
                     // this identity and must not poison a future checkpoint.
-                    self.aliases.retain(|_, alias| alias.identity != identity);
+                    self.forget_aliases(identity);
                 }
             }
         } else if self
@@ -649,7 +707,7 @@ impl ScannerCandidateIndex {
             .get(path)
             .is_some_and(|record| record.identity == identity)
         {
-            self.aliases.remove(path);
+            self.remove_alias(path);
         }
     }
 
@@ -747,53 +805,154 @@ impl ScannerCandidateIndex {
             if let Some(displaced) = self.paths.get(path).copied() {
                 self.forget_observation(path, displaced);
             }
-            self.aliases.insert(path.to_owned(), row);
+            self.insert_alias(row);
         }
         true
     }
 
-    /// Drop records that can neither be replayed nor hold a candidate back:
-    /// written before the current event generation, not cooling down, and
-    /// either never failed or no longer present. A walk that sees the path
-    /// again re-indexes it. Without this a long-lived index keeps every path
-    /// it ever scored, deleted ones included, until the checkpoint limit
-    /// refuses to save. Returns the number of records dropped.
+    /// Retire obsolete observations with bounded native maintenance work.
+    ///
+    /// Path events revoke scores without advancing the global generation, so
+    /// an invalidated deleted row will never enter replay for revalidation.
+    /// A retained cursor checks primary and alternate spellings fairly even
+    /// in that generation. Only confirmed absence or replacement retires a
+    /// binding; unreadable safety evidence remains intact. Older-generation
+    /// hints without veto, alias or retry evidence can still retire in memory.
+    /// Returns the number of primary or alternate observations retired.
     pub fn evict_stale(&mut self, now: SystemTime) -> usize {
+        self.evict_stale_with_probe(now, STALE_OBSERVATION_PROBE_BUDGET, |path| {
+            fs::symlink_metadata(path)
+        })
+    }
+
+    fn evict_stale_with_probe(
+        &mut self,
+        now: SystemTime,
+        probe_budget: usize,
+        mut probe: impl FnMut(&Path) -> std::io::Result<fs::Metadata>,
+    ) -> usize {
         let now_nanos = system_time_nanos(now);
         let generation = self.event_generation;
-        let before = self.records.len();
-        self.aliases
-            .retain(|_, alias| alias.may_still_name_object());
-        let alias_ids: std::collections::BTreeSet<_> =
-            self.aliases.values().map(|alias| alias.identity).collect();
-        for id in &alias_ids {
-            if let Some(missing) = self
-                .records
-                .get(id)
-                .filter(|row| !row.may_still_name_object())
-            {
-                let old_path = missing.path.clone();
-                self.forget_observation(&old_path, *id);
+        let before = self.records.len().saturating_add(self.aliases.len());
+        let mut primary_left = self.records.len();
+        let mut alias_left = self.aliases.len();
+        for _ in 0..before.min(probe_budget) {
+            let Some((path, identity, is_alias)) =
+                self.next_stale_observation(primary_left > 0, alias_left > 0)
+            else {
+                break;
+            };
+            if is_alias {
+                alias_left -= 1;
+            } else {
+                primary_left -= 1;
+            }
+            let retired = match probe(&path) {
+                Ok(metadata) => identity_from_metadata(&metadata) != identity,
+                Err(error) => matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ),
+            };
+            if retired {
+                self.retire_observed_binding(&path, identity);
             }
         }
+        let alias_paths = &self.alias_paths;
         self.records.retain(|_, record| {
-            // Confirmed disappearance or replacement releases a veto even
-            // when the event feed missed the change. An I/O error retains it.
-            if record.safety_state.is_veto() {
-                return record.may_still_name_object();
-            }
-            record.event_generation == generation
-                || (alias_ids.contains(&record.identity) && record.may_still_name_object())
+            record.safety_state.is_veto()
+                || record.event_generation == generation
+                || alias_paths.contains_key(&record.identity)
                 || record
                     .cooldown_until_nanos
                     .is_some_and(|until| now_nanos < until)
-                // Kept so a path that keeps failing keeps its growing backoff.
-                || (record.fail_count > 0 && fs::symlink_metadata(&record.path).is_ok())
+                // A failing path keeps its growing backoff until the bounded
+                // sweep positively establishes that this binding has gone.
+                || record.fail_count > 0
         });
         let records = &self.records;
         self.paths
             .retain(|_, identity| records.contains_key(identity));
-        before - self.records.len()
+        before.saturating_sub(self.records.len().saturating_add(self.aliases.len()))
+    }
+
+    fn next_stale_observation(
+        &mut self,
+        allow_primary: bool,
+        allow_alias: bool,
+    ) -> Option<(PathBuf, IndexedIdentity, bool)> {
+        let primary = || {
+            if !allow_primary {
+                return None;
+            }
+            let after = self.stale_cursor.primary_after.map_or(Unbounded, Excluded);
+            self.records
+                .range((after, Unbounded))
+                .next()
+                .or_else(|| self.records.first_key_value())
+                .map(|(identity, row)| (row.path.clone(), *identity, false))
+        };
+        let alias = || {
+            if !allow_alias {
+                return None;
+            }
+            let after = self
+                .stale_cursor
+                .alias_after
+                .as_deref()
+                .map_or(Unbounded, Excluded);
+            self.aliases
+                .range::<Path, _>((after, Unbounded))
+                .next()
+                .or_else(|| self.aliases.first_key_value())
+                .map(|(path, row)| (path.clone(), row.identity, true))
+        };
+        let next = if self.stale_cursor.next_alias {
+            alias().or_else(primary)
+        } else {
+            primary().or_else(alias)
+        };
+        if let Some((path, identity, is_alias)) = &next {
+            if *is_alias {
+                self.stale_cursor.alias_after = Some(path.clone());
+            } else {
+                self.stale_cursor.primary_after = Some(*identity);
+            }
+            self.stale_cursor.next_alias = !self.stale_cursor.next_alias;
+        }
+        next
+    }
+
+    /// The sweep has already confirmed this exact spelling disappeared or
+    /// changed identity. Preserve other historical spellings without doing
+    /// further native work outside its budget. An unverified promoted alias
+    /// contributes safety and backoff, but needs fresh scoring before replay.
+    fn retire_observed_binding(&mut self, path: &Path, identity: IndexedIdentity) {
+        if self.paths.get(path) == Some(&identity) {
+            self.paths.remove(path);
+            let Some(previous) = self.records.remove(&identity) else {
+                return;
+            };
+            let alternate = self
+                .alias_paths
+                .get(&identity)
+                .and_then(|paths| paths.first().cloned());
+            if let Some(mut promoted) = alternate.and_then(|path| self.remove_alias(&path)) {
+                promoted.inherit_backoff(&previous);
+                promoted.score = None;
+                if !promoted.safety_state.is_veto() {
+                    promoted.safety_state = CandidateSafetyState::Unknown;
+                }
+                self.paths.insert(promoted.path.clone(), identity);
+                self.records.insert(identity, promoted);
+            }
+        } else if self
+            .aliases
+            .get(path)
+            .is_some_and(|row| row.identity == identity)
+        {
+            self.remove_alias(path);
+        }
     }
 
     /// Persisted scores turned straight into dispatchable candidates. Kept
@@ -819,6 +978,8 @@ impl ScannerCandidateIndex {
             self.records.clear();
             self.paths.clear();
             self.aliases.clear();
+            self.alias_paths.clear();
+            self.stale_cursor = StaleObservationCursor::default();
             self.event_generation = 0;
         }
     }
@@ -1020,6 +1181,17 @@ mod tests {
             event_generation: 0,
             structural_signals: StructuralSignals::default(),
         }
+    }
+
+    fn observed_record(path: &Path, safety: CandidateSafetyState) -> CandidateIndexRecord {
+        let identity = identity_from_metadata(&fs::symlink_metadata(path).unwrap());
+        let mut row = CandidateIndexRecord::from_binding(path, identity, 0)
+            .unwrap()
+            .unwrap();
+        row.score = Some(0.9);
+        row.size_estimate_bytes = 1024;
+        row.safety_state = safety;
+        row
     }
 
     fn score(path: PathBuf, fs_identity: FsIdentity) -> CandidacyScore {
@@ -1430,36 +1602,253 @@ mod tests {
         let now = UNIX_EPOCH + Duration::from_secs(1_000);
         let base = Duration::from_secs(10);
         let max = Duration::from_mins(1);
-        let at = |n: u64, path: PathBuf| {
-            let mut r = record(identity(n), identity(99));
-            r.path = path;
-            r
+        let at = |name: &str| {
+            let path = tmp.path().join(name);
+            fs::create_dir(&path).unwrap();
+            observed_record(&path, CandidateSafetyState::Safe)
         };
         // Written in generation 0, then the generation advances.
-        index.upsert(at(1, tmp.path().join("stale")));
-        index.upsert(at(2, tmp.path().join("cooling")));
-        index.record_failure(identity(2), now, base, max);
-        let failing = tmp.path().join("failing");
-        std::fs::create_dir(&failing).unwrap();
-        index.upsert(at(3, failing));
-        index.record_failure(identity(3), now, base, max);
-        index.upsert(at(4, tmp.path().join("failed-and-gone")));
-        index.record_failure(identity(4), now, base, max);
+        let stale = at("stale");
+        let cooling = at("cooling");
+        let failing = at("failing");
+        let failed_and_gone = at("failed-and-gone");
+        for row in [&stale, &cooling, &failing, &failed_and_gone] {
+            index.upsert(row.clone());
+        }
+        for row in [&cooling, &failing, &failed_and_gone] {
+            index.record_failure(row.identity, now, base, max);
+        }
         index.mark_event_overflow();
-        index.upsert(at(5, tmp.path().join("current")));
+        let current = at("current");
+        index.upsert(current.clone());
 
         let later = now + Duration::from_secs(5);
         assert_eq!(index.evict_stale(later), 1, "only the idle stale record");
-        assert!(index.get(identity(1)).is_none());
-        assert!(index.get(identity(2)).is_some());
+        assert!(index.get(stale.identity).is_none());
+        assert!(index.get(cooling.identity).is_some());
 
         // After the cooldowns: a failing path that still exists keeps its
         // backoff history; one that is gone is dropped.
+        fs::rename(&cooling.path, tmp.path().join("retired-cooling")).unwrap();
+        fs::rename(&failed_and_gone.path, tmp.path().join("retired-failure")).unwrap();
         let after = now + Duration::from_secs(30);
         assert_eq!(index.evict_stale(after), 2);
-        assert!(index.get(identity(3)).is_some());
-        assert!(index.get(identity(5)).is_some());
+        assert!(index.get(failing.identity).is_some());
+        assert!(index.get(current.identity).is_some());
         assert_eq!(index.paths.len(), index.len());
+    }
+
+    #[test]
+    fn ordinary_path_events_retire_deleted_hints_without_a_generation_change() {
+        let tmp = tempfile::tempdir().unwrap();
+        let gone = tmp.path().join("gone");
+        let live = tmp.path().join("live");
+        fs::create_dir(&gone).unwrap();
+        fs::create_dir(&live).unwrap();
+        let obsolete = observed_record(&gone, CandidateSafetyState::Safe);
+        let current = observed_record(&live, CandidateSafetyState::Safe);
+        let mut index = ScannerCandidateIndex::new(context("ordinary-events"));
+        index.upsert(obsolete.clone());
+        index.upsert(current.clone());
+        fs::rename(&gone, tmp.path().join("retained-payload")).unwrap();
+        assert_eq!(index.invalidate_paths([gone.as_path()]), 1);
+        assert_eq!(index.event_generation(), 0);
+        assert_eq!(
+            index.get(obsolete.identity).unwrap().safety_state,
+            CandidateSafetyState::Unknown
+        );
+        assert_eq!(index.evict_stale(SystemTime::now()), 1);
+        assert_eq!(index.event_generation(), 0);
+        assert!(index.get(obsolete.identity).is_none());
+        assert!(!index.paths.contains_key(&gone));
+        assert_eq!(index.ranked_records(SystemTime::now(), 10), vec![current]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stale_sweep_bounds_probes_and_advances_through_primary_and_alias_rows() {
+        let tmp = tempfile::tempdir().unwrap();
+        let original = tmp.path().join("original");
+        let alias = tmp.path().join("alias");
+        let retained = tmp.path().join("retained");
+        fs::create_dir(&original).unwrap();
+        fs::create_dir(&retained).unwrap();
+        std::os::unix::fs::symlink(&original, &alias).unwrap();
+        let mut index = ScannerCandidateIndex::new(context("sweep-budget"));
+        let count = STALE_OBSERVATION_PROBE_BUDGET + 17;
+        for ordinal in 0..count {
+            let name = format!("target-{ordinal:04}");
+            let path = original.join(&name);
+            fs::create_dir(&path).unwrap();
+            index.upsert(observed_record(&path, CandidateSafetyState::Safe));
+            index.upsert(observed_record(
+                &alias.join(&name),
+                CandidateSafetyState::Safe,
+            ));
+            fs::rename(&path, retained.join(name)).unwrap();
+        }
+        assert_eq!(index.records.len(), count);
+        assert_eq!(index.aliases.len(), count);
+        index.invalidate_paths([original.as_path(), alias.as_path()]);
+        for pass in 0..8 {
+            let mut probed = Vec::new();
+            let retired = index.evict_stale_with_probe(
+                SystemTime::now(),
+                STALE_OBSERVATION_PROBE_BUDGET,
+                |path| {
+                    probed.push(path.to_path_buf());
+                    fs::symlink_metadata(path)
+                },
+            );
+            assert!(probed.len() <= STALE_OBSERVATION_PROBE_BUDGET);
+            assert!(retired > 0, "pass {pass} must make progress");
+            if pass == 0 {
+                assert_eq!(probed.len(), STALE_OBSERVATION_PROBE_BUDGET);
+                assert!(probed.iter().any(|path| path.starts_with(&original)));
+                assert!(probed.iter().any(|path| path.starts_with(&alias)));
+                assert!(!index.is_empty(), "one pass cannot inspect every binding");
+            }
+            if index.is_empty() {
+                break;
+            }
+        }
+        assert!(index.is_empty());
+        assert!(index.paths.is_empty());
+        assert!(index.aliases.is_empty());
+        assert!(index.alias_paths.is_empty());
+        assert_eq!(index.event_generation(), 0);
+    }
+
+    #[test]
+    fn stale_sweep_retires_replaced_identity_without_admitting_the_replacement() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("target");
+        fs::create_dir(&path).unwrap();
+        let old = observed_record(&path, CandidateSafetyState::Vetoed);
+        let mut index = ScannerCandidateIndex::new(context("sweep-replacement"));
+        index.upsert(old.clone());
+        // Keep the old inode allocated so this is a proved different binding.
+        fs::rename(&path, tmp.path().join("retained-target")).unwrap();
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("keep.txt"), b"new contents").unwrap();
+        let replacement = observed_record(&path, CandidateSafetyState::Safe);
+        assert_ne!(old.identity, replacement.identity);
+        assert_eq!(index.evict_stale(SystemTime::now()), 1);
+        assert!(index.get(old.identity).is_none());
+        assert!(index.ranked_records(SystemTime::now(), 10).is_empty());
+        assert_eq!(fs::read(path.join("keep.txt")).unwrap(), b"new contents");
+        index.upsert(replacement.clone());
+        assert_eq!(
+            index.ranked_records(SystemTime::now(), 10),
+            vec![replacement]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stale_primary_promotes_retained_alias_without_losing_veto_or_backoff() {
+        let tmp = tempfile::tempdir().unwrap();
+        let physical = tmp.path().join("physical");
+        fs::create_dir_all(physical.join("target")).unwrap();
+        let views: Vec<_> = ["a-veto", "b-bridge", "c-primary"]
+            .into_iter()
+            .map(|name| {
+                let view = tmp.path().join(name);
+                std::os::unix::fs::symlink(&physical, &view).unwrap();
+                view.join("target")
+            })
+            .collect();
+        let peer = tmp.path().join("peer");
+        fs::create_dir(&peer).unwrap();
+        let mut index = ScannerCandidateIndex::new(context("sweep-aliases"));
+        let held = observed_record(&views[0], CandidateSafetyState::Vetoed);
+        index.upsert(held.clone());
+        for view in &views[1..] {
+            index.upsert(observed_record(view, CandidateSafetyState::Safe));
+        }
+        let now = SystemTime::now();
+        index.record_failure(
+            held.identity,
+            now,
+            Duration::from_secs(30),
+            Duration::from_secs(60),
+        );
+        let cooldown = index.get(held.identity).unwrap().cooldown_until_nanos;
+        index.mark_event_overflow();
+        let peer = observed_record(&peer, CandidateSafetyState::Safe);
+        index.upsert(peer.clone());
+        fs::rename(
+            views[2].parent().unwrap(),
+            tmp.path().join("retired-primary-view"),
+        )
+        .unwrap();
+        assert_eq!(index.evict_stale(now), 1);
+        let promoted = index.get(held.identity).unwrap();
+        assert_eq!(promoted.path, views[0]);
+        assert_eq!(promoted.safety_state, CandidateSafetyState::Vetoed);
+        assert_eq!(promoted.fail_count, 1);
+        assert_eq!(promoted.cooldown_until_nanos, cooldown);
+        assert_eq!(index.aliases.len(), 1);
+        assert!(index.aliases.contains_key(&views[1]));
+        assert_eq!(
+            index.ranked_records(now + Duration::from_secs(120), 10),
+            vec![peer]
+        );
+
+        // The derived reverse lookup is rebuilt on load; the surviving
+        // spellings still block the same physical object after a restart.
+        let checkpoint = tmp.path().join("index.json");
+        index.save_checkpoint(&checkpoint).unwrap();
+        let (mut restored, status) =
+            ScannerCandidateIndex::load_checkpoint(&checkpoint, index.context().clone());
+        assert_eq!(status, ScannerIndexLoadStatus::Loaded);
+        assert_eq!(restored.alias_paths, index.alias_paths);
+        let mut newly_scored = observed_record(&views[1], CandidateSafetyState::Safe);
+        newly_scored.score = Some(1.0);
+        restored.upsert(newly_scored);
+        assert!(
+            restored
+                .ranked_records(SystemTime::now() + Duration::from_secs(120), 10)
+                .iter()
+                .all(|row| row.identity != held.identity)
+        );
+    }
+
+    #[test]
+    fn stale_sweep_preserves_unreadable_veto_and_failed_binding() {
+        let tmp = tempfile::tempdir().unwrap();
+        let held = tmp.path().join("held");
+        let failed = tmp.path().join("failed");
+        fs::create_dir(&held).unwrap();
+        fs::create_dir(&failed).unwrap();
+        let held = observed_record(&held, CandidateSafetyState::ActiveReference);
+        let failed = observed_record(&failed, CandidateSafetyState::Safe);
+        let mut index = ScannerCandidateIndex::new(context("sweep-unreadable"));
+        index.upsert(held.clone());
+        index.upsert(failed.clone());
+        let now = SystemTime::now();
+        index.record_failure(
+            failed.identity,
+            now,
+            Duration::from_secs(1),
+            Duration::from_secs(10),
+        );
+        index.mark_event_overflow();
+        let mut probes = 0;
+        assert_eq!(
+            index.evict_stale_with_probe(now + Duration::from_secs(20), 10, |_| {
+                probes += 1;
+                Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+            }),
+            0
+        );
+        assert_eq!(probes, 2);
+        assert_eq!(
+            index.get(held.identity).unwrap().safety_state,
+            CandidateSafetyState::ActiveReference
+        );
+        assert_eq!(index.get(failed.identity).unwrap().fail_count, 1);
+        assert!(index.ranked_records(SystemTime::now(), 10).is_empty());
     }
 
     #[test]

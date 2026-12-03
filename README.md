@@ -1199,7 +1199,19 @@ deadline, and only if no intervening release or refill changed the active pool
 inventory. An unavailable volume can keep the whole optional plan pending;
 it cannot stall monitoring of healthy roots. `state.json.discovery` reports
 pending discovery, reload progress and errors. Saved release history survives
-this pending window, but its old file and byte counts are reported as unknown.
+this pending window, but its old file and byte counts remain unknown until new
+inventory is verified.
+
+During startup, one additional retained worker can open an existing configured
+ballast directory independently of the complete layout plan. It checks the
+directory, native filesystem owner and current inventory, restores only matching
+physical release history, and makes that reserve available for pressure relief.
+It creates no directories or files and performs no legacy-reserve or orphan
+discovery. A fresh native observation can route a bind mount of the same block
+device to that reserve. The complete plan later preserves its release credit,
+cooldowns and effectiveness measurements; it cannot treat the released files as
+a new initial-provisioning allowance. Missing, disabled, RAM-backed, network or
+read-only configured pools do not gain this early release path.
 
 Configuration loading has its own retained worker, so a blocked discovery job
 cannot prevent a newer policy from being read and applied. While a new policy
@@ -1760,8 +1772,20 @@ for the cancellation and shared resource-allowance rules.
 
 Queued deletion batches also recheck policy and dry-run before each candidate
 mutation. Enforce-to-Canary transitions defer the remaining candidates for
-fresh quota evaluation. Temporary policy refusals do not create per-path
+fresh quota evaluation. A pause, fallback, or kill-switch transition revokes
+the batch's existing approvals even if Enforce resumes before native preflight
+returns; later work requires a fresh policy evaluation.
+Temporary policy refusals do not create per-path
 backoff, and batches already planned as dry-runs retain their preview counts.
+
+If quarantine removal encounters filesystem-level `EROFS` or `ENOSPC`, the
+sweep stops and immediately holds candidate and quarantine deletion for the
+observed filesystem, or for the affected path while its filesystem is unresolved.
+The daemon then uses its recovery and write-probe path. These incidents do not
+give the artifact a one-hour stuck-entry cooldown, so a successful recovery
+probe permits a fresh attempt. Ordinary per-entry permission failures still
+allow eligible peers to proceed; read-only namespace restrictions remain
+distinct from a read-only filesystem.
 
 RAM- and inode-only pressure apply their narrower artifact rules to held
 payloads too. A record needs a known structural category and a stored
@@ -1777,6 +1801,15 @@ line, in `sbh explain`, and in `sbh undo --list`), `sbh undo --path <original>`,
 or `sbh undo --all-since 2h`. Restore renames the remaining payload back. It
 refuses when the original path exists again unless `--force-suffix`, which
 restores beside it as `<name>.restored-<decision-id>`.
+
+Bulk undo restores selected parent directories before their separately held
+children, while `undo --list` keeps its chronological order. If a selected
+parent cannot return to its original destination, or is restored beside a
+replacement with `--force-suffix`, its dependent children stay quarantined.
+Children are restored only beneath the original restored parent identity;
+path aliases and rebuilt symlinks cannot redirect them into another tree.
+Competing versions of one destination keep their chronological order, and
+ambiguous parent generations require selecting a specific decision to restore.
 
 Undo also checks quarantine stores along the original path's ancestors, so
 an entry held at its filesystem's fallback store remains discoverable after
@@ -2205,6 +2238,12 @@ effort.
 ### VOI Scan Scheduling
 
 Fixed-interval full scans waste IO bandwidth when most directories haven't changed. For v1, the Value-of-Information (VOI) scheduler allocates a limited scan budget (default: <!-- claim:constants.voi.scan_budget_per_interval -->5<!-- /claim --> paths per cycle) to the paths most likely to yield reclaimable space. For v2, the same pressure signal decides when to use the persistent candidate index, event-dirty roots, or bounded reconciliation instead of recursively walking every configured root.
+
+A missing, replaced, or read-only filesystem cannot keep other roots' pending
+changes waiting behind its refused event scan. Its own changes remain queued
+until fresh monitor evidence admits that filesystem again. A root waiting out
+its own empty-pass cooldown also gives ready roots a turn; the daemon-wide CPU
+and scan duty-cycle limits still apply.
 
 #### Per-Path Statistics
 
@@ -2665,6 +2704,15 @@ The live daemon has two index-related code paths:
 - `src/scanner/merkle.rs` is an older Merkle-tree index implementation. It remains tested library code, but it is not the live daemon scanner index and should not be read as the current daemon behavior.
 
 v2 uses the candidate index to avoid cold full walks under pressure. At Green or Yellow pressure with no dirty event roots, it can report a no-op scan without recursively walking configured roots. Under Orange or higher pressure, it ranks persisted candidates first and only runs bounded reconciliation when the index or event state requires it. All deletion still goes through the same policy engine and final pre-flight safety checks.
+
+Completed scanner passes also check up to 256 indexed path bindings for confirmed
+disappearance or replacement, advancing across candidates and their aliases on
+successive passes. This retires deleted event-invalidated entries even when the
+event generation has not changed or a pass finds no new candidates. Unreadable
+bindings retain their safety vetoes and failure backoff; surviving aliases keep
+their safety relationships and require fresh scoring before replay if promoted.
+The probe budget bounds maintenance work, not the total size of a live index or
+the duration of an individual filesystem call.
 
 What feeds the index is platform-specific, and the daemon says which at startup (`scanner_events: backend=... complete=... reason=...` in the activity log, `sbh scan --json` capability fields):
 

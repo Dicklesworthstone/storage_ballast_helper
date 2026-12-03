@@ -17252,6 +17252,97 @@ fn discover_undo_entries(roots: &[PathBuf], exact_hint: Option<&Path>) -> UndoIn
     inventory
 }
 
+struct UndoRestoreStep<'a> {
+    index: usize,
+    entry: &'a (QuarantineStore, QuarantineRecord),
+    ancestors: Vec<(usize, &'a QuarantineRecord)>,
+}
+
+/// Order only the selected restore operations. Resolve every proper original
+/// ancestor separately: following a rebuilt parent link while resolving the
+/// complete child path must not erase that parent's dependency.
+fn plan_undo_restores<'a>(
+    selected: &[&'a (QuarantineStore, QuarantineRecord)],
+) -> Result<Vec<UndoRestoreStep<'a>>, CliError> {
+    let origins = selected
+        .iter()
+        .map(|entry| resolve_undo_origin(&entry.1.original_path))
+        .collect::<io::Result<Vec<_>>>()?;
+    let mut destinations: BTreeMap<&Path, Vec<usize>> = BTreeMap::new();
+    for (index, origin) in origins.iter().enumerate() {
+        destinations.entry(origin).or_default().push(index);
+    }
+    let mut parents = Vec::with_capacity(selected.len());
+    let mut dependents = vec![Vec::new(); selected.len()];
+    let mut pending = vec![0; selected.len()];
+    for (index, entry) in selected.iter().enumerate() {
+        let original = std::path::absolute(&entry.1.original_path)?;
+        let mut scopes: BTreeSet<PathBuf> = origins[index]
+            .ancestors()
+            .skip(1)
+            .map(Path::to_path_buf)
+            .collect();
+        for ancestor in original
+            .ancestors()
+            .skip(1)
+            .filter(|path| path.file_name().is_some())
+        {
+            scopes.insert(resolve_undo_origin(ancestor)?);
+        }
+        let ancestors: BTreeSet<usize> = scopes
+            .iter()
+            .filter(|scope| **scope != origins[index])
+            .filter_map(|scope| destinations.get(scope.as_path()))
+            .flatten()
+            .copied()
+            .collect();
+        let mut prerequisites = ancestors.clone();
+        // Preserve the existing chronology of competing versions at one
+        // destination, even when an earlier version has an ancestor dependency.
+        if let Some(previous) = destinations[origins[index].as_path()]
+            .iter()
+            .copied()
+            .take_while(|other| *other < index)
+            .last()
+        {
+            prerequisites.insert(previous);
+        }
+        pending[index] = prerequisites.len();
+        for prerequisite in prerequisites {
+            dependents[prerequisite].push(index);
+        }
+        parents.push(ancestors);
+    }
+    let mut ready: BTreeSet<_> = pending
+        .iter()
+        .enumerate()
+        .filter_map(|(index, count)| (*count == 0).then_some(index))
+        .collect();
+    let mut ordered = Vec::with_capacity(selected.len());
+    while let Some(index) = ready.pop_first() {
+        ordered.push(UndoRestoreStep {
+            index,
+            entry: selected[index],
+            ancestors: parents[index]
+                .iter()
+                .map(|parent| (*parent, &selected[*parent].1))
+                .collect(),
+        });
+        for dependent in &dependents[index] {
+            pending[*dependent] -= 1;
+            if pending[*dependent] == 0 {
+                ready.insert(*dependent);
+            }
+        }
+    }
+    if ordered.len() != selected.len() {
+        return Err(CliError::Runtime(
+            "selected quarantine destinations have cyclic restore dependencies; inspect them and select a specific decision to restore".into(),
+        ));
+    }
+    Ok(ordered)
+}
+
 /// `sbh undo`: put the remaining quarantined payloads back (Layer 7).
 #[allow(clippy::too_many_lines)]
 fn run_undo(cli: &Cli, args: &UndoArgs) -> Result<(), CliError> {
@@ -17385,13 +17476,37 @@ fn run_undo(cli: &Cli, args: &UndoArgs) -> Result<(), CliError> {
         )));
     }
 
+    let execution = plan_undo_restores(&selected)?;
+
     let ledger = config
         .as_ref()
         .and_then(|config| SqliteLogger::open(&config.paths.sqlite_db).ok());
     let mut restored = Vec::new();
     let mut failed = Vec::new();
-    for (store, record) in selected {
-        match store.restore_reviewed(record, args.force_suffix) {
+    let mut ancestor_outcomes = vec![false; selected.len()];
+    for step in execution {
+        let (store, record) = step.entry;
+        let result = (|| -> Result<RestoreOutcome, String> {
+            let ancestors = step
+                .ancestors
+                .iter()
+                .map(|(index, ancestor)| {
+                    ancestor_outcomes[*index].then_some(*ancestor).ok_or_else(|| {
+                        format!(
+                            "selected ancestor {} was not unambiguously restored to its original destination; dependent payload remains quarantined",
+                            ancestor.original_path.display(),
+                        )
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            store
+                .restore_reviewed_with_ancestors(record, args.force_suffix, &ancestors)
+                .map_err(|error| error.to_string())
+        })();
+        ancestor_outcomes[step.index] = result
+            .as_ref()
+            .is_ok_and(|outcome| outcome.restored_to == record.original_path);
+        match result {
             Ok(outcome) => {
                 let estimate = outcome
                     .size_bytes
