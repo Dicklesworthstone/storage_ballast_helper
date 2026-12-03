@@ -507,6 +507,20 @@ impl SharedExecutorConfig {
         Ok(())
     }
 
+    fn authorize_policy_approval(
+        &self,
+        approved_mode: ActiveMode,
+        approved_policy_transitions: u64,
+        current_policy: &PolicyEngine,
+    ) -> std::result::Result<(), SkipReason> {
+        // A later promotion must not revive an approval made before an
+        // operator pause or fallback, even when the final mode matches.
+        if current_policy.transitions_total() != approved_policy_transitions {
+            return Err(SkipReason::PolicyChanged);
+        }
+        self.authorize_mutation(approved_mode, current_policy.mode())
+    }
+
     fn authorize_recovery(
         &self,
         candidate: &CandidacyScore,
@@ -18846,14 +18860,16 @@ fn executor_thread_main(
 
         // Gate candidates through the policy engine. The lock is held only for
         // the duration of evaluate() (pure computation, no I/O).
-        let decision = {
+        let (decision, policy_transitions) = {
             let guard_snapshot = shared_guard_diagnostics.read().clone();
             let guard_for_policy = guard_snapshot
                 .as_ref()
                 .filter(|diag| diag.status != GuardStatus::Unknown);
-            policy_engine
-                .lock()
-                .evaluate(&batch.candidates, guard_for_policy)
+            let mut policy = policy_engine.lock();
+            let decision = policy.evaluate(&batch.candidates, guard_for_policy);
+            // Evaluation can itself enter fallback. Bind its final state
+            // atomically so no concurrent transition can renew old consent.
+            (decision, policy.transitions_total())
         };
         // Every decision goes to the evidence ledger (SQLite decision_log +
         // JSONL `decision` lines) whether or not it is executed, so
@@ -19256,7 +19272,6 @@ fn executor_thread_main(
                     batch.ram_reclaim.is_some(),
                     batch.inode_reclaim.is_some(),
                 )?;
-                shared_config.authorize_mutation(policy_mode, policy_engine.lock().mode())?;
                 if batch.inode_reclaim.is_none() {
                     shared_config.authorize_compression_first(candidate, batch.pressure_level)?;
                 }
@@ -19274,10 +19289,15 @@ fn executor_thread_main(
                 }
             } else {
                 // Recovery may need a native identity lookup. Renew scoring
-                // only after it, so a blocked lookup cannot preserve an older
-                // score or certainty floor at the final mutation boundary.
+                // and policy only after it, so blocked preflight cannot
+                // preserve an older approval at the final mutation boundary.
                 shared_config.authorize_recovery(candidate)?;
                 batch.authorize_scoring(candidate, shared_config, Instant::now())?;
+                shared_config.authorize_policy_approval(
+                    policy_mode,
+                    policy_transitions,
+                    &policy_engine.lock(),
+                )?;
             }
             Ok(())
         };
@@ -34508,6 +34528,214 @@ mod tests {
             let released = executor.execute_with_guard(&retry, None, Some(&authorize));
             assert_eq!(released.items_deleted, 1, "{mode:?} dry_run={dry_run}");
             assert!(!held.exists());
+        }
+    }
+
+    #[cfg(unix)]
+    fn round_trip_executor_policy(policy: &mut PolicyEngine, kill_switch: bool) {
+        assert_eq!(policy.mode(), ActiveMode::Enforce);
+        if kill_switch {
+            policy.update_config(PolicyConfig {
+                kill_switch: true,
+                ..PolicyConfig::default()
+            });
+            assert_eq!(policy.mode(), ActiveMode::FallbackSafe);
+            policy.update_config(PolicyConfig::default());
+        } else {
+            assert!(policy.demote());
+        }
+        assert_eq!(policy.mode(), ActiveMode::Canary);
+        assert!(policy.promote());
+        assert_eq!(policy.mode(), ActiveMode::Enforce);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn executor_policy_round_trip_revokes_remaining_approvals_without_backoff() {
+        for kill_switch in [false, true] {
+            let scratch = temp_root_scratch_dir();
+            let project = scratch.path().join("project");
+            let first = project.join("target");
+            let held = project.join("node_modules");
+            let mut candidates = Vec::new();
+            for (path, score) in [(&first, 2.0), (&held, 1.0)] {
+                std::fs::create_dir_all(path).unwrap();
+                std::fs::write(path.join("artifact.o"), [7_u8; 16]).unwrap();
+                let mut candidate = test_candidate(&path.to_string_lossy(), score);
+                candidate.identity =
+                    Some(crate::scanner::walker::identity_for_path(path, false).unwrap());
+                candidate.size_bytes = 16;
+                candidates.push(candidate);
+            }
+            let policy = Mutex::new(PolicyEngine::new(PolicyConfig::default()));
+            let shared = test_dispatch_config();
+            let (decision, policy_transitions) = {
+                let mut current = policy.lock();
+                let decision = current.evaluate(&candidates, None);
+                (decision, current.transitions_total())
+            };
+            let approved_mode = decision.mode;
+            assert_eq!(decision.approved_for_deletion.len(), 2);
+            let executor = DeletionExecutor::new(
+                DeletionConfig {
+                    dry_run: false,
+                    min_score: 0.0,
+                    check_open_files: true,
+                    require_identity: true,
+                    ..DeletionConfig::default()
+                },
+                None,
+            )
+            .with_platform(Arc::new(MockPlatform::healthy()));
+            let plan = executor.plan(decision.approved_for_deletion);
+            assert_eq!(plan.candidates.len(), 2);
+            let authorize = |_: &CandidacyScore| {
+                shared.authorize_policy_approval(approved_mode, policy_transitions, &policy.lock())
+            };
+            let pause_and_resume = |candidate: &CandidacyScore, _: Instant| {
+                assert_eq!(candidate.path, first);
+                assert!(!first.exists());
+                round_trip_executor_policy(&mut policy.lock(), kill_switch);
+            };
+            let report =
+                executor.execute_with_hooks(&plan, None, Some(&authorize), Some(&pause_and_resume));
+            assert_eq!(policy.lock().mode(), approved_mode);
+            assert!(policy.lock().transitions_total() > policy_transitions);
+            assert_eq!(report.deleted_paths, vec![first.clone()]);
+            assert_eq!(report.skipped_by_reason.get("policy_changed"), Some(&1));
+            assert_eq!(report.items_failed, 0);
+            assert!(report.backoff_candidates.is_empty());
+            assert_eq!(std::fs::read(held.join("artifact.o")).unwrap(), [7_u8; 16]);
+
+            // A fresh evaluation can reclaim the held artifact immediately;
+            // the old approval's revocation is not a deletion-failure cooldown.
+            let (fresh, fresh_transitions) = {
+                let mut current = policy.lock();
+                let decision = current.evaluate(&[plan.candidates[1].clone()], None);
+                (decision, current.transitions_total())
+            };
+            assert_eq!(fresh.approved_for_deletion.len(), 1);
+            let fresh_mode = fresh.mode;
+            let retry = executor.plan(fresh.approved_for_deletion);
+            let authorize_fresh = |_: &CandidacyScore| {
+                shared.authorize_policy_approval(fresh_mode, fresh_transitions, &policy.lock())
+            };
+            let released = executor.execute_with_guard(&retry, None, Some(&authorize_fresh));
+            assert_eq!(released.items_deleted, 1, "kill_switch={kill_switch}");
+            assert_eq!(released.items_failed, 0);
+            assert!(!held.exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn executor_policy_round_trip_during_blocked_preflight_revokes_native_mutation() {
+        for mode in [DeletionMode::Unlink, DeletionMode::Quarantine] {
+            for change in ["demote-promote", "kill-switch", "unrelated-config"] {
+                let scratch = temp_root_scratch_dir();
+                let project = scratch.path().join("project");
+                let target = project.join("target");
+                std::fs::create_dir_all(&target).unwrap();
+                let payload = target.join("artifact.o");
+                std::fs::write(&payload, [7_u8; 16]).unwrap();
+                let mut candidate = test_candidate(&target.to_string_lossy(), 1.0);
+                candidate.identity =
+                    Some(crate::scanner::walker::identity_for_path(&target, false).unwrap());
+                candidate.size_bytes = 16;
+                let policy = Mutex::new(PolicyEngine::new(PolicyConfig::default()));
+                let shared = test_dispatch_config();
+                let (decision, policy_transitions) = {
+                    let mut current = policy.lock();
+                    let decision = current.evaluate(&[candidate], None);
+                    (decision, current.transitions_total())
+                };
+                let approved_mode = decision.mode;
+                let executor = DeletionExecutor::new(
+                    DeletionConfig {
+                        dry_run: false,
+                        min_score: 0.0,
+                        check_open_files: true,
+                        require_identity: true,
+                        mode,
+                        quarantine_roots: vec![project.clone()],
+                        ..DeletionConfig::default()
+                    },
+                    None,
+                )
+                .with_platform(Arc::new(MockPlatform::healthy()));
+                let plan = executor.plan(decision.approved_for_deletion);
+                assert_eq!(plan.candidates.len(), 1);
+                let (entered, waiting) = bounded(1);
+                let (resume, release) = bounded(1);
+                let pause = AtomicBool::new(true);
+                let platform = ReloadProbePlatform {
+                    inner: Arc::new(disk_pressure_platform(vec![disk_pressure_sample(
+                        "/", 100_000, 1_000,
+                    )])),
+                    before_probe: Box::new(move || {
+                        if pause.swap(false, Ordering::AcqRel) {
+                            entered.send(()).unwrap();
+                            release.recv_timeout(Duration::from_secs(5)).unwrap();
+                        }
+                    }),
+                };
+                let authorize = |candidate: &CandidacyScore| {
+                    // This is the ordinary executor's native pressure probe,
+                    // followed by recovery and final live policy renewal.
+                    shared.authorize_disk_reclaim_goal(
+                        candidate,
+                        PressureLevel::Critical,
+                        &platform,
+                    )?;
+                    shared.authorize_recovery(candidate)?;
+                    shared.authorize_policy_approval(
+                        approved_mode,
+                        policy_transitions,
+                        &policy.lock(),
+                    )
+                };
+                let report = thread::scope(|scope| {
+                    let worker =
+                        scope.spawn(|| executor.execute_with_guard(&plan, None, Some(&authorize)));
+                    waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+                    assert!(
+                        payload.exists(),
+                        "no mutation before the native probe returns"
+                    );
+                    {
+                        let mut current = policy.lock();
+                        if change == "unrelated-config" {
+                            current.update_config(PolicyConfig {
+                                max_candidates_per_loop: 200,
+                                ..PolicyConfig::default()
+                            });
+                        } else {
+                            round_trip_executor_policy(&mut current, change == "kill-switch");
+                        }
+                        assert_eq!(current.mode(), approved_mode);
+                    }
+                    resume.send(()).unwrap();
+                    worker.join().unwrap()
+                });
+                assert_eq!(report.items_failed, 0, "{mode:?} {change}: {report:?}");
+                assert!(report.backoff_candidates.is_empty());
+                if change == "unrelated-config" {
+                    assert_eq!(report.items_deleted, 1);
+                    assert_eq!(
+                        report.items_quarantined,
+                        usize::from(mode == DeletionMode::Quarantine),
+                    );
+                    assert!(!target.exists());
+                } else {
+                    assert_eq!(report.items_deleted, 0);
+                    assert_eq!(report.items_quarantined, 0);
+                    assert_eq!(report.skipped_by_reason.get("policy_changed"), Some(&1));
+                    assert_eq!(std::fs::read(&payload).unwrap(), [7_u8; 16]);
+                    assert!(!QuarantineStore::under(&project).root().exists());
+                }
+            }
         }
     }
 
