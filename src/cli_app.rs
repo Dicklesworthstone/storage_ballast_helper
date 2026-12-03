@@ -73,7 +73,9 @@ use storage_ballast_helper::platform::types::{
 use storage_ballast_helper::scanner::active_lease::{
     self, ACTIVE_LEASE_TARGET_ENV, ACTIVE_LEASE_TOKEN_ENV, ActiveLease, LeasePolicy,
 };
-use storage_ballast_helper::scanner::coverage::{CleanupWalk, WalkRejection};
+use storage_ballast_helper::scanner::coverage::{
+    CleanupWalk, CleanupWalkLimits, CleanupWalkStop, WalkRejection,
+};
 use storage_ballast_helper::scanner::deletion::{
     DeletionConfig, DeletionConfirmation, DeletionConfirmationError, DeletionError,
     DeletionExecutor, DeletionMode, DeletionPlan, DeletionReport, SkipCheck, SkipReason,
@@ -865,6 +867,14 @@ struct EmergencyArgs {
     /// only age floor it has.
     #[arg(long, default_value_t = 5, value_name = "MINUTES")]
     min_age: u64,
+    /// Limit emergency directory discovery to this many seconds. Blocking
+    /// filesystem calls may outlast the budget; incomplete subtrees are kept.
+    #[arg(long, default_value_t = 60, value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(1..))]
+    scan_budget_secs: u64,
+    /// Limit directory observations retained for emergency scoring. Incomplete
+    /// subtrees are kept; narrow PATH or raise this limit to continue discovery.
+    #[arg(long, default_value_t = 100_000, value_name = "COUNT", value_parser = clap::value_parser!(u64).range(1..))]
+    max_scan_entries: u64,
 }
 
 impl Default for EmergencyArgs {
@@ -879,6 +889,8 @@ impl Default for EmergencyArgs {
             target_free_inodes: None,
             yes: false,
             min_age: 5,
+            scan_budget_secs: 60,
+            max_scan_entries: 100_000,
         }
     }
 }
@@ -19831,7 +19843,10 @@ struct EmergencyBallastPool {
 
 impl EmergencyBallastReport {
     fn failed_pools(&self) -> usize {
-        self.pools.iter().filter(|pool| !pool.errors.is_empty()).count()
+        self.pools
+            .iter()
+            .filter(|pool| !pool.errors.is_empty())
+            .count()
     }
 
     fn payload(&self) -> Value {
@@ -20143,7 +20158,7 @@ fn emergency_ballast_needed(
             Ok((stats, inodes)) => {
                 if !current_pool() {
                     return Err(
-                        "selected ballast directory changed during capacity observation".into()
+                        "selected ballast directory changed during capacity observation".into(),
                     );
                 }
                 let bytes_met = stats.available_bytes
@@ -20855,6 +20870,7 @@ fn finish_emergency_report(
     receipts: &EmergencyReceipts,
     dir_count: usize,
     scan_elapsed: Duration,
+    scan_stop: Option<CleanupWalkStop>,
     goals: &[RecoveryGoal],
     interruption: Option<(&'static str, CliError)>,
 ) -> Result<(), CliError> {
@@ -20882,10 +20898,20 @@ fn finish_emergency_report(
             ballast,
         ),
     };
+    let result = emergency_discovery_completion_result(result, scan_stop, goals);
+    let scan_stop_reason = scan_stop.map(|stop| match stop {
+        CleanupWalkStop::EntryLimit => "entry_limit",
+        CleanupWalkStop::TimeBudget => "time_budget",
+    });
     match output_mode(cli) {
         OutputMode::Human => {
             print_clean_summary(&report);
             ballast.print_summary();
+            if let Some(reason) = scan_stop_reason {
+                println!(
+                    "  Discovery stopped at {reason}; only fully inspected subtrees were eligible."
+                );
+            }
             if let Some((stage, error)) = &interrupted {
                 println!("  Recovery interrupted during {stage}: {error}");
             }
@@ -20918,6 +20944,10 @@ fn finish_emergency_report(
                 clean_report_payload(plan, &report, dir_count, scan_elapsed, 0, "emergency", None);
             payload["quarantine_drain"] = quarantine.payload();
             payload["ballast_release"] = ballast.payload();
+            payload["discovery_budget"] = json!({
+                "limit_reached": scan_stop.is_some(),
+                "stop_reason": scan_stop_reason,
+            });
             payload["total_reclaimed_bytes_estimate"] =
                 json!(report.bytes_freed.saturating_add(ballast.bytes_freed));
             payload["receipt_coverage"] = coverage.payload();
@@ -20934,6 +20964,26 @@ fn finish_emergency_report(
     result
 }
 
+fn emergency_discovery_completion_result(
+    result: Result<(), CliError>,
+    scan_stop: Option<CleanupWalkStop>,
+    goals: &[RecoveryGoal],
+) -> Result<(), CliError> {
+    if result.is_ok()
+        && scan_stop.is_some()
+        && (goals.is_empty()
+            || goals
+                .iter()
+                .any(|goal| goal.issue.is_some() || !goal.targets_met))
+    {
+        return Err(CliError::Partial(
+            "emergency discovery reached its budget before recovery was verified; narrow PATH or increase --scan-budget-secs or --max-scan-entries to continue"
+                .into(),
+        ));
+    }
+    result
+}
+
 fn emergency_ballast_completion_result(
     result: Result<(), CliError>,
     deletions: &DeletionReport,
@@ -20944,7 +20994,10 @@ fn emergency_ballast_completion_result(
             "{} selected ballast pool(s) could not complete recovery; {} verified reserve file(s) released{}",
             ballast.failed_pools(),
             ballast.files_released,
-            result.as_ref().err().map_or(String::new(), |error| format!("; {error}")),
+            result
+                .as_ref()
+                .err()
+                .map_or(String::new(), |error| format!("; {error}")),
         )));
     }
     if ballast.files_released > 0 {
@@ -21062,6 +21115,8 @@ fn run_emergency(cli: &Cli, args: &EmergencyArgs) -> Result<(), CliError> {
     // This must precede every mutation, including permanent quarantine purge.
     require_emergency_authorization(args.yes, io::stdout().is_terminal())?;
     require_emergency_recovery_target(args)?;
+    let max_scan_entries = usize::try_from(args.max_scan_entries)
+        .map_err(|_| CliError::User("--max-scan-entries exceeds this platform's limit".into()))?;
     let start = std::time::Instant::now();
 
     // Use defaults only — no config file or pre-cleanup activity ledger writes.
@@ -21094,7 +21149,9 @@ fn run_emergency(cli: &Cli, args: &EmergencyArgs) -> Result<(), CliError> {
     }
 
     if root_paths.is_empty() {
-        if (args.require_target || args.target_free_inodes.is_some() || !args.ballast_dirs.is_empty())
+        if (args.require_target
+            || args.target_free_inodes.is_some()
+            || !args.ballast_dirs.is_empty())
             && !recovery_roots.is_empty()
         {
             return Err(CliError::Runtime(
@@ -21125,27 +21182,29 @@ fn run_emergency(cli: &Cli, args: &EmergencyArgs) -> Result<(), CliError> {
                               ballast: &EmergencyBallastReport,
                               goals: &[RecoveryGoal],
                               interruption| {
-            let (plan, report) = empty_cleanup_batch(DeletionMode::Unlink);
-            finish_emergency_report(
-                cli,
-                &plan,
-                report,
-                quarantine,
-                ballast,
-                &receipts,
-                0,
-                start.elapsed(),
-                goals,
-                interruption,
-            )
-        };
+        let (plan, report) = empty_cleanup_batch(DeletionMode::Unlink);
+        finish_emergency_report(
+            cli,
+            &plan,
+            report,
+            quarantine,
+            ballast,
+            &receipts,
+            0,
+            start.elapsed(),
+            None,
+            goals,
+            interruption,
+        )
+    };
     // Scripts requesting a verified recovery can stop as soon as every
     // original root has fresh evidence for every requested resource. Ordinary
     // best-effort runs keep their candidate inventory even on healthy disks.
     let finish_if_recovered = |quarantine: &EmergencyQuarantineReport,
                                ballast: &EmergencyBallastReport|
      -> Result<bool, CliError> {
-        if !args.require_target && args.target_free_inodes.is_none() && args.ballast_dirs.is_empty() {
+        if !args.require_target && args.target_free_inodes.is_none() && args.ballast_dirs.is_empty()
+        {
             return Ok(false);
         }
         let goals = recovery_goals();
@@ -21176,11 +21235,7 @@ fn run_emergency(cli: &Cli, args: &EmergencyArgs) -> Result<(), CliError> {
         platform.as_ref(),
         &receipts,
         |directory| {
-            confirm_emergency_ballast(
-                directory,
-                &mut io::stdin().lock(),
-                &mut io::stderr().lock(),
-            )
+            confirm_emergency_ballast(directory, &mut io::stdin().lock(), &mut io::stderr().lock())
         },
     ) {
         Ok(report) => report,
@@ -21245,9 +21300,13 @@ fn run_emergency(cli: &Cli, args: &EmergencyArgs) -> Result<(), CliError> {
             .collect::<HashSet<_>>(),
         opaque_pruning: matches!(config.scanner.engine, ScannerEngineMode::V2),
     };
-    let walk = match storage_ballast_helper::scanner::coverage::CleanupWalk::collect(
+    let walk = match CleanupWalk::collect_bounded(
         walker_config,
         protection,
+        CleanupWalkLimits {
+            max_entries: max_scan_entries,
+            time_budget: Duration::from_secs(args.scan_budget_secs),
+        },
     ) {
         Ok(walk) => walk,
         Err(error) => {
@@ -21375,6 +21434,7 @@ fn run_emergency(cli: &Cli, args: &EmergencyArgs) -> Result<(), CliError> {
             &receipts,
             dir_count,
             scan_elapsed,
+            walk.budget_stop,
             &goals,
             None,
         );
@@ -21431,6 +21491,7 @@ fn run_emergency(cli: &Cli, args: &EmergencyArgs) -> Result<(), CliError> {
         &receipts,
         dir_count,
         scan_elapsed,
+        walk.budget_stop,
         &goals,
         confirmation_error.map(|error| ("deletion confirmation", error)),
     )
@@ -26671,6 +26732,102 @@ mod tests {
     }
 
     #[test]
+    fn emergency_discovery_limits_are_positive_and_config_independent() {
+        let cli = Cli::try_parse_from(["sbh", "emergency"]).unwrap();
+        let Command::Emergency(defaults) = cli.command else {
+            panic!("expected emergency");
+        };
+        assert_eq!(defaults.scan_budget_secs, 60);
+        assert_eq!(defaults.max_scan_entries, 100_000);
+        let cli = Cli::try_parse_from([
+            "sbh",
+            "emergency",
+            "--scan-budget-secs",
+            "5",
+            "--max-scan-entries",
+            "32",
+        ])
+        .unwrap();
+        let Command::Emergency(explicit) = cli.command else {
+            panic!("expected emergency");
+        };
+        assert_eq!(explicit.scan_budget_secs, 5);
+        assert_eq!(explicit.max_scan_entries, 32);
+        for flag in ["--scan-budget-secs", "--max-scan-entries"] {
+            for invalid in ["0", "-1", "1.5", "18446744073709551616"] {
+                assert!(Cli::try_parse_from(["sbh", "emergency", flag, invalid]).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn emergency_discovery_stop_requires_verified_recovery_for_success() {
+        let mut goal = RecoveryGoal {
+            path: PathBuf::from("/selected"),
+            target_free_pct: Some(10.0),
+            target_free_inodes_pct: None,
+            required: false,
+            available_bytes: Some(100),
+            total_bytes: Some(1_000),
+            free_pct: Some(10.0),
+            total_inodes: None,
+            available_inodes: None,
+            target_available_inodes: None,
+            targets_met: true,
+            issue: None,
+        };
+        for stop in [CleanupWalkStop::EntryLimit, CleanupWalkStop::TimeBudget] {
+            assert_eq!(
+                emergency_discovery_completion_result(Ok(()), Some(stop), &[])
+                    .unwrap_err()
+                    .exit_code(),
+                4,
+            );
+            assert!(
+                emergency_discovery_completion_result(
+                    Ok(()),
+                    Some(stop),
+                    std::slice::from_ref(&goal),
+                )
+                .is_ok(),
+                "verified recovery does not require finishing the inventory",
+            );
+            for unavailable in [false, true] {
+                goal.targets_met = unavailable;
+                goal.issue = unavailable.then(|| "selected root changed".into());
+                assert_eq!(
+                    emergency_discovery_completion_result(
+                        Ok(()),
+                        Some(stop),
+                        std::slice::from_ref(&goal),
+                    )
+                    .unwrap_err()
+                    .exit_code(),
+                    4,
+                );
+            }
+            goal.targets_met = true;
+            goal.issue = None;
+            assert_eq!(
+                emergency_discovery_completion_result(
+                    Err(CliError::Runtime("capacity unavailable".into())),
+                    Some(stop),
+                    std::slice::from_ref(&goal),
+                )
+                .unwrap_err()
+                .exit_code(),
+                2,
+                "a budget must not mask an existing failure",
+            );
+        }
+        goal.targets_met = false;
+        assert!(
+            emergency_discovery_completion_result(Ok(()), None, &[goal]).is_ok(),
+            "a complete best-effort inventory retains its existing exit contract",
+        );
+    }
+
+    #[test]
     fn emergency_extended_target_requires_force_without_weakening_consent_or_validation() {
         let cli = Cli::try_parse_from(["sbh", "emergency", "--yes"]).unwrap();
         let Command::Emergency(defaults) = cli.command else {
@@ -26957,7 +27114,10 @@ mod tests {
         assert_eq!(report.pools[0].released.len(), 1);
         assert!(!last.exists());
         for index in 1..=2 {
-            assert!(pool.join(format!("SBH_BALLAST_FILE_{index:05}.dat")).exists());
+            assert!(
+                pool.join(format!("SBH_BALLAST_FILE_{index:05}.dat"))
+                    .exists()
+            );
         }
         assert_eq!(receipts.coverage().records_synced, 1);
         let goals = emergency_recovery_goals(&roots, &args, &collector, platform.as_ref());
@@ -27154,7 +27314,10 @@ mod tests {
         assert!(report.pools[1].errors[0].contains("busy"));
         assert_eq!(receipts.coverage().records_synced, 3);
         for index in 1..=3 {
-            assert!(busy.join(format!("SBH_BALLAST_FILE_{index:05}.dat")).exists());
+            assert!(
+                busy.join(format!("SBH_BALLAST_FILE_{index:05}.dat"))
+                    .exists()
+            );
         }
         let goals = emergency_recovery_goals(&roots, &args, &collector, platform.as_ref());
         let deletions = empty_emergency_report();
@@ -27198,8 +27361,13 @@ mod tests {
     #[test]
     fn emergency_ballast_directories_repeat_without_expanding_scan_roots() {
         let cli = Cli::try_parse_from([
-            "sbh", "emergency", "/tmp/selected", "--ballast-dir", "/reserve/one",
-            "--ballast-dir", "/reserve/two",
+            "sbh",
+            "emergency",
+            "/tmp/selected",
+            "--ballast-dir",
+            "/reserve/one",
+            "--ballast-dir",
+            "/reserve/two",
         ])
         .unwrap();
         let Command::Emergency(args) = cli.command else {

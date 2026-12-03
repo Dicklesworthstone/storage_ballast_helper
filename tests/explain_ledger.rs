@@ -832,6 +832,100 @@ fn emergency_ballast_reports_partial_recovery_and_readable_receipts_without_conf
 }
 
 #[test]
+fn emergency_discovery_limit_reports_partial_without_deleting_an_uninspected_cache() {
+    let tmp = scratch();
+    let root = tmp.path().join("recovery");
+    let enclosing = root.join("cache");
+    let cache = |path: &Path| {
+        fs::create_dir_all(path).unwrap();
+        fs::write(
+            path.join("CACHEDIR.TAG"),
+            b"Signature: 8a477f597d28d172789f06886806bc55\n",
+        )
+        .unwrap();
+        fs::write(path.join("artifact.bin"), b"regenerable cache data").unwrap();
+    };
+    cache(&enclosing);
+    for index in 0..64 {
+        // Parallel traversal may emit a leaf first. Only the enclosing cache
+        // is tagged; an independently completed branch is not reclaimable.
+        let branch = enclosing.join(format!("branch-{index:03}"));
+        fs::create_dir(&branch).unwrap();
+        fs::write(branch.join("payload.bin"), b"ordinary retained data").unwrap();
+    }
+    let hidden = enclosing.join("branch-063/hidden");
+    fs::create_dir(&hidden).unwrap();
+    let marker = hidden.join(".sbh-protect");
+    fs::write(&marker, b"keep this subtree").unwrap();
+    set_mtime_recursive(
+        &enclosing,
+        filetime::FileTime::from_system_time(SystemTime::now() - Duration::from_hours(48)),
+    );
+    let home = tmp.path().join("home");
+    fs::create_dir(&home).unwrap();
+    let config = tmp.path().join("unreadable-config.toml");
+    fs::create_dir(&config).unwrap();
+    let receipts = tmp.path().join("receipts");
+    let before = tree_fingerprint(tmp.path());
+    let table = json!({
+        "mounts": [{
+            "path": fs::canonicalize(&root).unwrap(),
+            "fs_type": "ext4",
+            "total": 1_000_000,
+            "free": 50_000,
+        }],
+    });
+
+    // Whether discovery retains the enclosing cache or an ordinary branch,
+    // its single observation cannot authorize removal of the uninspected tree.
+    // The target is deliberately not required: interruption alone must fail.
+    let output = Command::new(common::sbh_bin_path())
+        .args(["--json", "--config"])
+        .arg(&config)
+        .arg("emergency")
+        .arg(&root)
+        .args([
+            "--yes",
+            "--target-free",
+            "10",
+            "--min-age",
+            "0",
+            "--max-scan-entries",
+            "1",
+            "--receipt-dir",
+        ])
+        .arg(&receipts)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_DATA_HOME", home.join(".local/share"))
+        .env("XDG_STATE_HOME", home.join(".local/state"))
+        .env("SBH_TEST_MODE", "1")
+        .env("SBH_TEST_FS_STATS", table.to_string())
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(4),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let payload = stdout_json(&output);
+    assert_eq!(payload["exit_code"], 4);
+    assert_eq!(payload["scanned_directories"], 1);
+    assert_eq!(payload["discovery_budget"]["limit_reached"], true);
+    assert_eq!(payload["discovery_budget"]["stop_reason"], "entry_limit");
+    assert_eq!(payload["recovery_goals"][0]["required"], false);
+    assert_eq!(payload["recovery_goals"][0]["targets_met"], false);
+    assert_eq!(payload["items_deleted"], 0);
+    assert_eq!(payload["receipt_coverage"]["records_synced"], 0);
+    assert!(enclosing.is_dir());
+    assert_eq!(fs::read(marker).unwrap(), b"keep this subtree");
+    assert_eq!(tree_fingerprint(tmp.path()), before);
+    assert!(!receipts.exists());
+}
+
+#[test]
 fn explain_emergency_receipt_accepts_legacy_quarantine_ids_without_configuration() {
     let tmp = scratch();
     let receipt = tmp.path().join("emergency.jsonl");

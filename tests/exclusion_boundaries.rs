@@ -9,6 +9,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use storage_ballast_helper::monitor::voi_scheduler::{VoiConfig, VoiScheduler};
+use storage_ballast_helper::scanner::coverage::{
+    CleanupWalk, CleanupWalkLimits, CleanupWalkStop, WalkRejection,
+};
 use storage_ballast_helper::scanner::deletion::{
     DeletionConfig, DeletionExecutor, DeletionMode, SkipReason,
 };
@@ -101,6 +104,102 @@ fn executor(root: &Path, excluded: Vec<PathBuf>, mode: DeletionMode) -> Deletion
         },
         None,
     )
+}
+
+#[test]
+fn bounded_cleanup_walk_holds_unseen_subtrees_without_losing_completed_coverage() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let large = root.join("large");
+    cache(&large);
+    for index in 0..256 {
+        cache(&large.join(format!("branch-{index:03}")));
+    }
+    fs::create_dir_all(large.join("branch-255/hidden")).unwrap();
+    fs::write(large.join("branch-255/hidden/.sbh-protect"), b"keep").unwrap();
+    let config = WalkerConfig {
+        root_paths: vec![large.clone()],
+        max_depth: 8,
+        follow_symlinks: false,
+        cross_devices: false,
+        parallelism: 1,
+        excluded_paths: Default::default(),
+        opaque_pruning: false,
+    };
+    let partial = CleanupWalk::collect_bounded(
+        config,
+        ProtectionRegistry::marker_only(),
+        CleanupWalkLimits {
+            max_entries: 8,
+            time_budget: Duration::from_secs(30),
+        },
+    )
+    .unwrap();
+    assert_eq!(partial.entries.len(), 8);
+    assert_eq!(partial.budget_stop, Some(CleanupWalkStop::EntryLimit));
+    let enclosing = candidate(&large);
+    assert_eq!(partial.rejections([&enclosing]), [WalkRejection::Uncovered]);
+    assert!(partial.admit(vec![enclosing]).is_empty());
+    assert!(large.join("branch-255/hidden/.sbh-protect").is_file());
+
+    // Exact entry-budget exhaustion at EOF does not suppress valid recovery.
+    let small = root.join("small");
+    cache(&small.join("cache"));
+    let complete = CleanupWalk::collect_bounded(
+        WalkerConfig {
+            root_paths: vec![small.clone()],
+            max_depth: 8,
+            follow_symlinks: false,
+            cross_devices: false,
+            parallelism: 1,
+            excluded_paths: Default::default(),
+            opaque_pruning: false,
+        },
+        ProtectionRegistry::marker_only(),
+        CleanupWalkLimits {
+            max_entries: 1,
+            time_budget: Duration::from_secs(30),
+        },
+    )
+    .unwrap();
+    assert_eq!(complete.entries.len(), 1);
+    assert_eq!(complete.budget_stop, None);
+    let safe = candidate(&small.join("cache"));
+    assert_eq!(complete.rejections([&safe]), [WalkRejection::Admitted]);
+    let cleaner = executor(&small, Vec::new(), DeletionMode::Unlink);
+    let plan = cleaner.plan(complete.admit(vec![safe]));
+    assert_eq!(cleaner.execute(&plan, None).items_deleted, 1);
+    assert!(!small.join("cache").exists());
+}
+
+#[test]
+fn expired_cleanup_walk_budget_cannot_authorize_an_unseen_root() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    cache(&root.join("cache"));
+    let walk = CleanupWalk::collect_bounded(
+        WalkerConfig {
+            root_paths: vec![root.clone()],
+            max_depth: 8,
+            follow_symlinks: false,
+            cross_devices: false,
+            parallelism: 1,
+            excluded_paths: Default::default(),
+            opaque_pruning: false,
+        },
+        ProtectionRegistry::marker_only(),
+        CleanupWalkLimits {
+            max_entries: 32,
+            time_budget: Duration::ZERO,
+        },
+    )
+    .unwrap();
+    assert!(walk.entries.is_empty());
+    assert_eq!(walk.budget_stop, Some(CleanupWalkStop::TimeBudget));
+    let unseen = candidate(&root.join("cache"));
+    assert_eq!(walk.rejections([&unseen]), [WalkRejection::Uncovered]);
+    assert!(walk.admit(vec![unseen]).is_empty());
+    assert!(root.join("cache/artifact.bin").is_file());
 }
 
 #[test]

@@ -2,7 +2,8 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 use crate::core::errors::Result;
 use crate::platform::pal::{Platform, detect_platform};
@@ -33,10 +34,8 @@ impl RootCoverage {
         };
         let mut bindings = Vec::new();
         for root in roots {
-            let (Ok(real), Ok(id)) = (
-                std::fs::canonicalize(root),
-                identity_for_path(root, true),
-            ) else {
+            let (Ok(real), Ok(id)) = (std::fs::canonicalize(root), identity_for_path(root, true))
+            else {
                 // An unresolved scan root might be another route to any device.
                 return result;
             };
@@ -67,8 +66,7 @@ impl RootCoverage {
             for mount in &mounts {
                 if mount.path != *real && mount.path.starts_with(real) {
                     ambiguous.insert(id.device_id);
-                    let Ok(nested) = identity_for_path(&mount.path, true)
-                    else {
+                    let Ok(nested) = identity_for_path(&mount.path, true) else {
                         return result;
                     };
                     ambiguous.insert(nested.device_id);
@@ -163,6 +161,27 @@ pub enum WalkRejection {
     Uncovered,
 }
 
+/// Cooperative discovery limits for a manual recovery walk. They bound the
+/// retained observations and waiting for discovery, not a blocking kernel
+/// filesystem call. Cancellation waits up to two seconds for worker receipts;
+/// unavailable coverage retains every candidate.
+#[derive(Debug, Clone, Copy)]
+pub struct CleanupWalkLimits {
+    /// Maximum directory observations retained for scoring.
+    pub max_entries: usize,
+    /// Wall time allowed for discovery, including root coverage preparation.
+    pub time_budget: Duration,
+}
+
+/// Why discovery stopped before receiving the end of the walk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CleanupWalkStop {
+    /// The retained observation limit was reached.
+    EntryLimit,
+    /// Discovery used its wall-time allowance.
+    TimeBudget,
+}
+
 /// A completed CLI walk, including evidence that a subtree could not be
 /// inspected. Collecting entries alone discards that evidence at end-of-stream.
 pub struct CleanupWalk {
@@ -170,6 +189,9 @@ pub struct CleanupWalk {
     pub entries: Vec<WalkEntry>,
     /// The walker retains the protection registry for reporting discovered markers.
     pub walker: DirectoryWalker,
+    /// A bounded walk reports its stop even when independent completed
+    /// subtrees retain enough coverage to remain reclaimable.
+    pub budget_stop: Option<CleanupWalkStop>,
     gaps: Option<Vec<PathBuf>>,
     roots: Vec<(PathBuf, Option<FsIdentity>)>,
     // When links are followed, traversal can observe data outside the request.
@@ -181,6 +203,26 @@ pub struct CleanupWalk {
 impl CleanupWalk {
     /// Walk the configured roots to EOF and capture both omitted and unfinished paths.
     pub fn collect(config: WalkerConfig, protection: ProtectionRegistry) -> Result<Self> {
+        Self::collect_inner(config, protection, None)
+    }
+
+    /// Stop discovery at the first limit, cancel its workers, and retain only
+    /// the coverage they actually completed. Unread batches, in-flight work,
+    /// and omitted scopes cannot authorize recursive cleanup.
+    pub fn collect_bounded(
+        config: WalkerConfig,
+        protection: ProtectionRegistry,
+        limits: CleanupWalkLimits,
+    ) -> Result<Self> {
+        Self::collect_inner(config, protection, Some(limits))
+    }
+
+    fn collect_inner(
+        config: WalkerConfig,
+        protection: ProtectionRegistry,
+        limits: Option<CleanupWalkLimits>,
+    ) -> Result<Self> {
+        let started = Instant::now();
         let coverage = RootCoverage::new(
             &config.root_paths,
             config.follow_symlinks,
@@ -202,16 +244,46 @@ impl CleanupWalk {
         let walker = DirectoryWalker::new(config, protection);
         let mut stream = walker.stream()?;
         let omissions = stream.omitted_scopes();
-        let entries = stream.by_ref().collect();
-        let gaps = stream
-            .unfinished_after_cancel(Duration::ZERO)
-            .and_then(|mut gaps| {
-                gaps.extend(omissions.lock().take()?);
-                Some(gaps)
-            });
+        let mut entries = Vec::new();
+        let budget_stop = loop {
+            let Some(limits) = limits else {
+                entries.extend(stream.by_ref());
+                break None;
+            };
+            if started.elapsed() >= limits.time_budget {
+                break Some(CleanupWalkStop::TimeBudget);
+            }
+            if entries.len() >= limits.max_entries {
+                break Some(CleanupWalkStop::EntryLimit);
+            }
+            match stream.recv_timeout(limits.time_budget.saturating_sub(started.elapsed())) {
+                Ok(entry) => entries.push(entry),
+                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break None,
+                Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                    break Some(CleanupWalkStop::TimeBudget);
+                }
+            }
+        };
+        let stop_wait = if budget_stop.is_some() {
+            walker.cancel_token().store(true, Ordering::Relaxed);
+            Duration::from_secs(2)
+        } else {
+            Duration::ZERO
+        };
+        let unfinished = stream.unfinished_after_cancel(stop_wait);
+        // Reaching the entry limit exactly at EOF is still a complete walk.
+        // Only the final worker receipt establishes this; an empty channel
+        // while workers are active cannot authorize cleanup.
+        let budget_stop =
+            budget_stop.filter(|_| unfinished.as_ref().is_none_or(|paths| !paths.is_empty()));
+        let gaps = unfinished.and_then(|mut gaps| {
+            gaps.extend(omissions.lock().take()?);
+            Some(gaps)
+        });
         Ok(Self {
             entries,
             walker,
+            budget_stop,
             gaps,
             roots,
             link_destinations,
