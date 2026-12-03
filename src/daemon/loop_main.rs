@@ -4414,7 +4414,8 @@ pub struct MonitoringDaemon {
     /// Whole-plan discovery and config loading have independent retained slots.
     /// An unavailable optional volume cannot block monitoring or a newer policy.
     discovery: Option<RetainedDiscovery<DiscoverySnapshot>>,
-    config_reload: Option<RetainedDiscovery<Config>>,
+    /// A completed load may reject a config without leaving discovery pending.
+    config_reload: Option<RetainedDiscovery<Result<Config>>>,
     initial_discovery: bool,
     /// Capture restart credit before the first new state write. Pending state
     /// republishes only its identity-bound history, never its old availability.
@@ -13489,10 +13490,10 @@ impl MonitoringDaemon {
             return;
         };
         let path = self.config.paths.config_file.clone();
-        if let Some(config) = loader.poll(Instant::now(), move || {
-            Config::load(Some(&path)).map_err(|error| error.to_string())
-        }) {
-            self.apply_config_reload(Ok(config));
+        // A parse, validation or read error completes this reload request.
+        // Keep worker failures and expired results on discovery's retry path.
+        if let Some(loaded) = loader.poll(Instant::now(), move || Ok(Config::load(Some(&path)))) {
+            self.apply_config_reload(loaded);
         }
     }
 
@@ -25294,6 +25295,204 @@ mod tests {
         fn service_manager(&self) -> Box<dyn crate::platform::pal::ServiceManager> {
             self.inner.service_manager()
         }
+    }
+
+    #[cfg(unix)]
+    fn finish_async_config_reload(daemon: &mut MonitoringDaemon) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while daemon.config_reload.as_ref().unwrap().pending() {
+            daemon.poll_config_reload();
+            assert!(
+                Instant::now() < deadline,
+                "completed config load left the reload pending"
+            );
+            thread::yield_now();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn failed_async_config_reload_preserves_refill_and_reports_the_error() {
+        for (failure, code) in [
+            ("parse", "SBH-1003"),
+            ("validation", "SBH-1001"),
+            ("missing", "SBH-1002"),
+        ] {
+            let (mut fixture, mount) = ballast_release_fixture();
+            let daemon = &mut fixture.daemon;
+            daemon.config_reload = Some(RetainedDiscovery::default());
+            daemon.config.ballast.auto_provision = true;
+            daemon.release_controller = BallastReleaseController::new(0);
+            daemon
+                .release_controller
+                .observe_level(&mount, PressureLevel::Green);
+            let original = daemon.config.clone();
+            assert!(!original.paths.config_file.exists());
+            match failure {
+                "parse" => {
+                    std::fs::write(&original.paths.config_file, "[pressure\n").unwrap();
+                }
+                "validation" => {
+                    let mut requested = original.clone();
+                    requested.scanner.dry_run = true;
+                    requested.pressure.green_min_free_pct = 101.0;
+                    std::fs::write(
+                        &original.paths.config_file,
+                        toml::to_string(&requested).unwrap(),
+                    )
+                    .unwrap();
+                }
+                "missing" => {}
+                _ => unreachable!(),
+            }
+            let (scan_tx, _scan_rx) = bounded(1);
+            daemon.handle_config_reload(&scan_tx);
+            finish_async_config_reload(daemon);
+
+            assert!(!daemon.discovery_pending(), "{failure}");
+            assert_eq!(daemon.config, original, "{failure}");
+            assert_eq!(
+                *daemon.shared_scanner_config.read(),
+                original.scanner,
+                "{failure}"
+            );
+            assert!(!daemon.wake_next_tick.reload, "{failure}");
+            assert!(
+                daemon.maybe_replenish_pool(&mount, PressureLevel::Green, Instant::now()),
+                "{failure}: rejected reload blocked automatic refill"
+            );
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while daemon.ballast_replenisher.busy() {
+                daemon.poll_ballast_replenishment();
+                assert!(Instant::now() < deadline, "automatic refill did not finish");
+                thread::yield_now();
+            }
+            assert_eq!(daemon.ballast_coordinator.total_releasable(), 8192);
+            let refill = daemon
+                .execute_ballast_action(&ControlBallastAction::Replenish {
+                    mount: Some(mount.clone()),
+                })
+                .unwrap();
+            assert_eq!(refill["pools"][0]["created"], 1, "{failure}: {refill}");
+            assert_eq!(daemon.ballast_coordinator.total_releasable(), 16_384);
+
+            fixture.flush_logger();
+            let events: Vec<Value> = std::fs::read_to_string(&original.paths.jsonl_log)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            let failures: Vec<_> = events
+                .iter()
+                .filter(|event| event["error_code"] == code)
+                .collect();
+            assert_eq!(failures.len(), 1, "{failure}: {events:?}");
+            assert!(
+                failures[0]["error_message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("config reload failed"),
+                "{failure}: {failures:?}"
+            );
+            assert!(!events.iter().any(|event| event["event"] == "config_reload"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn async_config_reload_rejects_bound_paths_and_accepts_a_later_policy() {
+        let mut fixture = RegretDaemonFixture::new();
+        let daemon = &mut fixture.daemon;
+        daemon.config_reload = Some(RetainedDiscovery::default());
+        daemon.discovery = Some(RetainedDiscovery::default());
+        let original = daemon.config.clone();
+        let scope = ScanNowScope::capture(&[], false, &original.scanner).unwrap();
+        daemon
+            .scan_now_queue
+            .lock()
+            .enqueue(vec![scope], 1)
+            .unwrap();
+        let queued = daemon.scan_now_queue.lock().paths();
+        assert!(!queued.is_empty());
+        let mut requested = original.clone();
+        requested.paths.state_file = fixture.directory.path().join("replacement-state.json");
+        requested.scanner.dry_run = true;
+        std::fs::write(
+            &original.paths.config_file,
+            toml::to_string(&requested).unwrap(),
+        )
+        .unwrap();
+        let (scan_tx, _scan_rx) = bounded(1);
+        daemon.handle_config_reload(&scan_tx);
+        finish_async_config_reload(daemon);
+
+        assert!(!daemon.discovery_pending());
+        assert_eq!(daemon.config, original);
+        assert_eq!(*daemon.shared_scanner_config.read(), original.scanner);
+        assert_eq!(daemon.scan_now_queue.lock().paths(), queued);
+        assert!(!daemon.wake_next_tick.reload);
+        assert_eq!(
+            daemon.self_monitor.state_file_path(),
+            &original.paths.state_file
+        );
+
+        let mut valid = original.clone();
+        valid.scanner.dry_run = true;
+        std::fs::write(
+            &original.paths.config_file,
+            toml::to_string(&valid).unwrap(),
+        )
+        .unwrap();
+        // Rejection completed the previous request. Fixing the file alone
+        // cannot apply it later through a lingering discovery retry.
+        daemon.poll_config_reload();
+        assert_eq!(daemon.config, original);
+        assert!(!daemon.discovery_pending());
+
+        daemon.handle_config_reload(&scan_tx);
+        finish_async_config_reload(daemon);
+        assert!(daemon.config.scanner.dry_run);
+        assert!(
+            daemon
+                .shared_executor_config
+                .dry_run
+                .load(Ordering::Acquire)
+        );
+        assert!(daemon.scan_now_queue.lock().paths().is_empty());
+        assert!(daemon.wake_next_tick.reload);
+        assert_eq!(daemon.config.paths.state_file, original.paths.state_file);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while daemon.discovery_pending() {
+            daemon.poll_discovery();
+            assert!(
+                Instant::now() < deadline,
+                "replacement discovery did not finish"
+            );
+            thread::yield_now();
+        }
+
+        fixture.flush_logger();
+        let events: Vec<Value> = std::fs::read_to_string(&original.paths.jsonl_log)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let failure = events
+            .iter()
+            .find(|event| event["error_code"] == "SBH-1001")
+            .expect("async startup-bound rejection has a structured error");
+        let message = failure["error_message"].as_str().unwrap();
+        assert!(message.contains("restart required"), "{message}");
+        assert!(message.contains("paths.state_file"), "{message}");
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event["event"] == "config_reload")
+                .count(),
+            1
+        );
     }
 
     #[cfg(unix)]
