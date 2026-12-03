@@ -3252,12 +3252,21 @@ fn predictive_ballast_intent(
     tick: &MountTickResponse,
     config: &crate::core::config::PredictionConfig,
 ) -> Option<(ForecastRelease, Duration)> {
+    // Inode relief and byte exhaustion can coexist on one filesystem. The
+    // inode pass must retain its own bounded cleanup authority, but it cannot
+    // veto an independently admitted byte forecast's sacrificial reserve.
+    // A changed effective level is coherent only with the inode permission
+    // bound to this tick's observed device; it never supplies forecast evidence.
+    let inode_binding_matches = tick
+        .inode_reclaim
+        .as_ref()
+        .is_none_or(|request| tick.device_id == Some(request.device_id()));
     if !config.enabled
         || !tick.prediction_confident
         || !tick.imminent_danger
         || tick.ram_reclaim.is_some()
-        || tick.inode_reclaim.is_some()
-        || tick.response.level != tick.filesystem_response.level
+        || !inode_binding_matches
+        || (tick.response.level != tick.filesystem_response.level && tick.inode_reclaim.is_none())
     {
         return None;
     }
@@ -28857,6 +28866,120 @@ mod tests {
                         mount.display(),
                     );
                 }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn inode_relief_preserves_independent_byte_forecast_ballast_without_widening_cleanup() {
+        for physical_level in [PressureLevel::Green, PressureLevel::Yellow] {
+            for forecast in ["none", "unconfident", "imminent", "critical"] {
+                let (mut fixture, [steady, filling, other]) = green_predictive_fixture();
+                let daemon = &mut fixture.daemon;
+                daemon.config.scanner.quarantine_enabled = false;
+                daemon.ballast_coordinator.set_provision_floor(0.0);
+                assert_eq!(
+                    daemon
+                        .ballast_coordinator
+                        .provision_all(daemon.platform.as_ref())
+                        .unwrap()
+                        .total_files_created(),
+                    6,
+                );
+                daemon.update_behavior_mode(
+                    MemoryPressureLevel::Normal,
+                    PressureLevel::Critical,
+                    "startup",
+                    Duration::ZERO,
+                );
+                let mut tick = green_predictive_tick(&filling);
+                tick.filesystem_response.level = physical_level;
+                tick.filesystem_response.urgency = 0.0;
+                tick.filesystem_response.release_ballast_files = 0;
+                tick.response = tick.filesystem_response.clone();
+                tick.response.level = PressureLevel::Critical;
+                tick.response.urgency = 1.0;
+                let device =
+                    crate::scanner::walker::device_id(&std::fs::metadata(&filling).unwrap());
+                tick.device_id = Some(device);
+                tick.inode_reclaim = Some(InodeReclaimRequest::new(
+                    filling.clone(),
+                    device,
+                    10_000,
+                    1_050,
+                    2,
+                    &daemon.config.pressure.inodes,
+                    &daemon.config.scanner.root_paths,
+                ));
+                tick.prediction_confident = forecast != "unconfident";
+                tick.seconds_to_red = Some(30.0);
+                tick.imminent_danger = forecast != "none";
+                tick.predictive_action = if forecast == "none" {
+                    PredictiveAction::Clear
+                } else {
+                    PredictiveAction::ImminentDanger {
+                        mount: filling.clone(),
+                        minutes_remaining: if forecast == "critical" { 1.0 } else { 3.0 },
+                        critical: forecast == "critical",
+                    }
+                };
+                // Reserve rescue cannot turn the concurrent inode pass into
+                // an unbounded byte cleanup or relax its configured score.
+                assert!(predictive_cleanup_mount(&tick).is_none());
+                let inode_pass = daemon
+                    .prepare_scan_request(
+                        &tick.response,
+                        &[filling.join("project")],
+                        None,
+                        tick.inode_reclaim.clone(),
+                    )
+                    .unwrap();
+                assert_eq!(inode_pass.paths, vec![filling.join("project")]);
+                assert!(inode_pass.predictive_reclaim.is_none());
+                assert!(inode_pass.target_bytes.is_none());
+                assert_eq!(
+                    inode_pass
+                        .inode_reclaim
+                        .as_ref()
+                        .unwrap()
+                        .remaining_artifacts(),
+                    2,
+                );
+
+                daemon.mount_responses = vec![tick.clone()];
+                let (scan_tx, scan_rx) = bounded(8);
+                let (del_tx, _del_rx) = bounded(2);
+                daemon.handle_pressure(&tick.response, &scan_tx, &scan_rx, &del_tx);
+                let expected = match forecast {
+                    "imminent" => 1,
+                    "critical" => 2,
+                    _ => 0,
+                };
+                assert_eq!(
+                    finish_ballast_releases(daemon),
+                    expected,
+                    "{physical_level:?}, {forecast}: only the byte forecast supplies reserve authority",
+                );
+                for (mount, remaining) in [(&filling, 2 - expected), (&steady, 2), (&other, 2)] {
+                    assert_eq!(
+                        daemon.ballast_available_for_release(mount),
+                        remaining,
+                        "{physical_level:?}, {forecast}: {}",
+                        mount.display(),
+                    );
+                }
+                assert_eq!(daemon.shared_executor_config.min_score(), 0.85);
+                assert_eq!(
+                    inode_pass
+                        .inode_reclaim
+                        .as_ref()
+                        .unwrap()
+                        .remaining_artifacts(),
+                    2,
+                    "ballast release cannot spend or enlarge the inode pass allowance",
+                );
             }
         }
     }
