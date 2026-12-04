@@ -2777,7 +2777,14 @@ impl Config {
         let normalized: BTreeMap<String, BallastVolumeOverride> = old_overrides
             .into_iter()
             .map(|(k, v)| {
-                let key = strip_trailing_separator(&k).to_string();
+                // Older normalization serialized the Unix root as an empty
+                // key. Restore it before trimming; BTreeMap order ensures an
+                // explicit "/" override takes precedence over that legacy key.
+                let key = if k.is_empty() {
+                    "/".to_owned()
+                } else {
+                    strip_trailing_separator(&k).to_string()
+                };
                 (key, v)
             })
             .collect();
@@ -4014,6 +4021,9 @@ fn parse_env_bool(name: &str, raw: &str) -> Result<bool> {
 }
 
 fn strip_trailing_separator(s: &str) -> &str {
+    if s == "/" {
+        return s;
+    }
     s.strip_suffix('/')
         .or_else(|| s.strip_suffix('\\'))
         .unwrap_or(s)
@@ -6064,6 +6074,64 @@ mod tests {
         };
         assert!(!cfg.is_volume_enabled("/tmp"));
         assert!(cfg.is_volume_enabled("/data"));
+    }
+
+    #[test]
+    fn ballast_root_volume_override_survives_normalization_and_roundtrip() {
+        let mut cfg = Config::default();
+        cfg.ballast.overrides.insert(
+            "/".to_owned(),
+            super::BallastVolumeOverride {
+                enabled: false,
+                file_count: Some(3),
+                file_size_bytes: Some(12_288),
+            },
+        );
+        // The native owner may be root before configuration is serialized.
+        assert_eq!(cfg.ballast.effective_file_count("/"), 3);
+        assert_eq!(cfg.ballast.effective_file_size_bytes("/"), 12_288);
+        assert!(!cfg.ballast.is_volume_enabled("/"));
+
+        cfg.normalize_paths();
+        assert!(cfg.ballast.overrides.contains_key("/"));
+        assert!(!cfg.ballast.overrides.contains_key(""));
+        let encoded = toml::to_string(&cfg).unwrap();
+        let mut decoded: Config = toml::from_str(&encoded).unwrap();
+        decoded.normalize_paths();
+        assert_eq!(decoded.ballast, cfg.ballast);
+        assert_eq!(decoded.ballast.effective_file_count("/"), 3);
+        assert!(!decoded.ballast.is_volume_enabled("/"));
+    }
+
+    #[test]
+    fn ballast_root_volume_override_restores_previously_serialized_empty_key() {
+        let mut cfg = Config::default();
+        cfg.ballast.overrides.insert(
+            String::new(),
+            super::BallastVolumeOverride {
+                enabled: false,
+                file_count: Some(3),
+                file_size_bytes: Some(12_288),
+            },
+        );
+        cfg.normalize_paths();
+        assert!(cfg.ballast.overrides.contains_key("/"));
+        assert!(!cfg.ballast.overrides.contains_key(""));
+        assert_eq!(cfg.ballast.effective_file_count("/"), 3);
+        assert_eq!(cfg.ballast.effective_file_size_bytes("/"), 12_288);
+        assert!(!cfg.ballast.is_volume_enabled("/"));
+
+        cfg.ballast.overrides.insert(
+            String::new(),
+            super::BallastVolumeOverride {
+                file_count: Some(1),
+                ..super::BallastVolumeOverride::default()
+            },
+        );
+        cfg.normalize_paths();
+        assert_eq!(cfg.ballast.effective_file_count("/"), 3);
+        assert!(!cfg.ballast.is_volume_enabled("/"));
+        assert_eq!(cfg.ballast.overrides.len(), 1);
     }
 
     #[test]

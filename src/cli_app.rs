@@ -18,8 +18,8 @@ use serde_json::{Value, json};
 use thiserror::Error;
 
 use storage_ballast_helper::ballast::coordinator::{
-    BallastRefillBlocker, BallastReserveSnapshot, BallastReserveState,
-    resolve_configured_pool_alias,
+    BallastRefillBlocker, BallastReserveSnapshot, BallastReserveState, ProvisionStrategy,
+    resolve_configured_pool, resolve_configured_pool_alias,
 };
 use storage_ballast_helper::ballast::manager::{
     BallastAvailability, BallastHealth, BallastManager, ProvisionReport, ReleaseReport,
@@ -9364,11 +9364,65 @@ fn run_ballast(cli: &Cli, args: &BallastArgs) -> Result<(), CliError> {
     let config =
         Config::load(cli.config.as_deref()).map_err(|e| CliError::Runtime(e.to_string()))?;
 
-    let mut manager = BallastManager::new(
-        resolve_configured_pool_alias(&config.paths.ballast_dir),
-        config.ballast.clone(),
+    let platform = detect_platform().map_err(|e| CliError::Runtime(e.to_string()))?;
+    let settings = resolve_configured_pool(
+        &config.ballast,
+        &config.paths.ballast_dir,
+        platform.as_ref(),
     )
     .map_err(|e| CliError::Runtime(e.to_string()))?;
+    if (!settings.enabled || settings.strategy == ProvisionStrategy::Skip)
+        && matches!(
+            &args.command,
+            Some(BallastCommand::Provision | BallastCommand::Replenish(_))
+        )
+    {
+        let command = if matches!(&args.command, Some(BallastCommand::Provision)) {
+            "ballast provision"
+        } else {
+            "ballast replenish"
+        };
+        let (reason, message) = if settings.enabled {
+            (
+                "filesystem_unsupported",
+                format!(
+                    "ballast growth is unsupported on {} ({})",
+                    settings.mount.path.display(),
+                    settings.mount.fs_type
+                ),
+            )
+        } else {
+            (
+                "volume_disabled",
+                format!(
+                    "ballast growth is disabled for {} by its volume override",
+                    settings.mount.path.display()
+                ),
+            )
+        };
+        if output_mode(cli) == OutputMode::Json {
+            write_json_line(&json!({
+                "command": command,
+                "ballast_dir": settings.ballast_dir.to_string_lossy(),
+                "mount_point": settings.mount.path.to_string_lossy(),
+                "filesystem": settings.mount.fs_type,
+                "files_created": 0,
+                "total_bytes": 0,
+                "reason": reason,
+                "error": message,
+                "exit_code": 1,
+            }))?;
+        }
+        return Err(CliError::User(message));
+    }
+    let pool_config = settings.config;
+    let mut manager = BallastManager::with_platform(
+        settings.ballast_dir,
+        pool_config.clone(),
+        std::sync::Arc::clone(&platform),
+    )
+    .map_err(|e| CliError::Runtime(e.to_string()))?;
+    manager.set_skip_fallocate(settings.strategy == ProvisionStrategy::RandomData);
     manager.set_provision_floor_rule(config.ballast_provision_floor());
 
     match &args.command {
@@ -9387,14 +9441,14 @@ fn run_ballast(cli: &Cli, args: &BallastArgs) -> Result<(), CliError> {
                     println!("  Directory: {}", config.paths.ballast_dir.display());
                     println!(
                         "  Configured: {} files x {}",
-                        config.ballast.file_count,
-                        format_bytes(config.ballast.file_size_bytes)
+                        pool_config.file_count,
+                        format_bytes(pool_config.file_size_bytes)
                     );
                     println!(
                         "  Total pool: {}",
                         format_bytes(ballast_total_pool_bytes(
-                            config.ballast.file_count,
-                            config.ballast.file_size_bytes,
+                            pool_config.file_count,
+                            pool_config.file_size_bytes,
                         ))
                     );
                     println!(
@@ -9403,7 +9457,7 @@ fn run_ballast(cli: &Cli, args: &BallastArgs) -> Result<(), CliError> {
                     );
                     println!(
                         "  Missing: {} files",
-                        config.ballast.file_count.saturating_sub(inventory.len())
+                        pool_config.file_count.saturating_sub(inventory.len())
                     );
                     println!("  Health: {}", manager.health());
                     if manager.health() == BallastHealth::Empty {
@@ -9498,16 +9552,18 @@ fn run_ballast(cli: &Cli, args: &BallastArgs) -> Result<(), CliError> {
                     let payload = json!({
                         "command": "ballast status",
                         "directory": config.paths.ballast_dir.to_string_lossy(),
-                        "configured_count": config.ballast.file_count,
-                        "configured_size_bytes": config.ballast.file_size_bytes,
+                        "mount_point": settings.mount.path.to_string_lossy(),
+                        "enabled": settings.enabled,
+                        "configured_count": pool_config.file_count,
+                        "configured_size_bytes": pool_config.file_size_bytes,
                         "total_pool_bytes": ballast_total_pool_bytes(
-                            config.ballast.file_count,
-                            config.ballast.file_size_bytes,
+                            pool_config.file_count,
+                            pool_config.file_size_bytes,
                         ),
                         "available_count": available,
                         "releasable_bytes": releasable,
                         "missing_count":
-                            config.ballast.file_count.saturating_sub(inventory.len()),
+                            pool_config.file_count.saturating_sub(inventory.len()),
                         "health": manager.health().as_str(),
                         "files": files,
                         "orphans": orphans
@@ -9522,10 +9578,11 @@ fn run_ballast(cli: &Cli, args: &BallastArgs) -> Result<(), CliError> {
             Ok(())
         }
         Some(BallastCommand::Provision) => {
-            let platform = detect_platform().map_err(|e| CliError::Runtime(e.to_string()))?;
-            let collector = FsStatsCollector::new(platform, std::time::Duration::from_millis(500));
-            #[allow(clippy::redundant_clone)]
-            let ballast_dir = config.paths.ballast_dir.clone();
+            let collector = FsStatsCollector::new(
+                std::sync::Arc::clone(&platform),
+                std::time::Duration::from_millis(500),
+            );
+            let ballast_dir = manager.ballast_dir().to_path_buf();
             #[allow(clippy::cast_precision_loss)]
             let free_check = move || -> f64 {
                 collector.collect(&ballast_dir).map_or(0.0, |s| {
@@ -9648,10 +9705,11 @@ fn run_ballast(cli: &Cli, args: &BallastArgs) -> Result<(), CliError> {
             result
         }
         Some(BallastCommand::Replenish(_)) => {
-            let platform = detect_platform().map_err(|e| CliError::Runtime(e.to_string()))?;
-            let collector = FsStatsCollector::new(platform, std::time::Duration::from_millis(500));
-            #[allow(clippy::redundant_clone)]
-            let ballast_dir = config.paths.ballast_dir.clone();
+            let collector = FsStatsCollector::new(
+                std::sync::Arc::clone(&platform),
+                std::time::Duration::from_millis(500),
+            );
+            let ballast_dir = manager.ballast_dir().to_path_buf();
             #[allow(clippy::cast_precision_loss)]
             let free_check = move || -> f64 {
                 collector.collect(&ballast_dir).map_or(0.0, |s| {
@@ -9716,6 +9774,14 @@ fn run_ballast(cli: &Cli, args: &BallastArgs) -> Result<(), CliError> {
             let report = manager
                 .verify()
                 .map_err(|e| CliError::Runtime(e.to_string()))?;
+            let result = if report.files_corrupted > 0 || report.files_missing > 0 {
+                Err(CliError::Partial(format!(
+                    "ballast verification found {} corrupted and {} missing files",
+                    report.files_corrupted, report.files_missing
+                )))
+            } else {
+                Ok(())
+            };
 
             match output_mode(cli) {
                 OutputMode::Human => {
@@ -9746,19 +9812,14 @@ fn run_ballast(cli: &Cli, args: &BallastArgs) -> Result<(), CliError> {
                         "files_corrupted": report.files_corrupted,
                         "files_missing": report.files_missing,
                         "details": report.details,
+                        "error": result.as_ref().err().map(ToString::to_string),
+                        "exit_code": result.as_ref().err().map_or(0, CliError::exit_code),
                     });
                     write_json_line(&payload)?;
                 }
             }
 
-            if report.files_corrupted > 0 {
-                Err(CliError::Partial(format!(
-                    "{} corrupted ballast files",
-                    report.files_corrupted
-                )))
-            } else {
-                Ok(())
-            }
+            result
         }
     }
 }

@@ -2435,6 +2435,73 @@ pub fn resolve_configured_pool_alias(path: &Path) -> PathBuf {
     }
 }
 
+/// The effective settings for the operator-selected pool on its actual volume.
+///
+/// Resolving these settings is read-only and does not enumerate other pools.
+/// A disabled volume still has readable/releasable reserve; `enabled` only
+/// determines whether a caller may provision or replenish it.
+pub struct ConfiguredPoolSettings {
+    /// The configured directory after binding a final symlink alias.
+    pub ballast_dir: PathBuf,
+    /// Native owner of the pool or its nearest existing ancestor.
+    pub mount: MountPoint,
+    /// Per-volume overrides applied to the global ballast defaults.
+    pub config: BallastConfig,
+    /// Whether the operator enabled growth on this volume.
+    pub enabled: bool,
+    /// The allocation strategy used by the daemon on this filesystem.
+    pub strategy: ProvisionStrategy,
+}
+
+/// Resolve the same native owner and volume overrides used by daemon pools.
+///
+/// Unprovisioned directories are resolved through their nearest existing
+/// ancestor. Permission/identity errors are returned rather than silently
+/// applying global defaults, which could prune another pool's valid reserve.
+pub fn resolve_configured_pool(
+    config: &BallastConfig,
+    configured_dir: &Path,
+    platform: &dyn Platform,
+) -> Result<ConfiguredPoolSettings> {
+    use crate::core::errors::SbhError;
+
+    let ballast_dir = resolve_configured_pool_alias(configured_dir);
+    let ancestor = ballast_dir
+        .ancestors()
+        // A relative path ends at the empty path, whose owner is the current
+        // directory even when every configured component is still absent.
+        .map(|path| {
+            if path.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                path
+            }
+        })
+        .find_map(|path| match std::fs::metadata(path) {
+            Ok(metadata) if metadata.is_dir() => Some(Ok(path)),
+            Ok(_) => Some(Err(SbhError::SafetyVeto {
+                path: path.to_path_buf(),
+                reason: "configured ballast path or ancestor is not a directory".to_owned(),
+            })),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => Some(Err(SbhError::io(path, error))),
+        })
+        .transpose()?
+        .ok_or_else(|| SbhError::FsStats {
+            path: ballast_dir.clone(),
+            details: "configured ballast directory has no existing ancestor".to_owned(),
+        })?;
+    let mount = platform.mount_identity(ancestor)?;
+    let mount_str = mount.path.to_string_lossy();
+    Ok(ConfiguredPoolSettings {
+        ballast_dir,
+        config: per_volume_config(config, &mount_str),
+        enabled: config.is_volume_enabled(&mount_str),
+        strategy: provision_strategy(&mount.fs_type),
+        mount,
+    })
+}
+
 /// Build the per-volume `BallastConfig` for one mount, applying any
 /// per-volume file-count / file-size overrides for that mount.
 fn per_volume_config(config: &BallastConfig, mount_str: &str) -> BallastConfig {
@@ -2945,6 +3012,102 @@ mod tests {
                 BallastManager::new_unfloored(directory.to_path_buf(), tiny_ballast_config())
                     .unwrap();
             assert_eq!(manager.provision(None).unwrap().files_created, 3);
+        }
+
+        #[test]
+        fn configured_settings_resolve_missing_pool_from_native_ancestor_without_writes() {
+            let root = tempfile::tempdir().unwrap();
+            let directory = root.path().join("not-created").join("ballast");
+            // A native owner need not be a lexical ancestor (e.g. APFS
+            // firmlinks). Only its override may size the future pool.
+            let owner = Path::new("/native-volume");
+            let platform = LocalOnlyPlatform::new(owner, root.path());
+            let mut config = tiny_ballast_config();
+            config.overrides.insert(
+                owner.display().to_string(),
+                BallastVolumeOverride {
+                    file_count: Some(7),
+                    file_size_bytes: Some(12_288),
+                    ..BallastVolumeOverride::default()
+                },
+            );
+            let settings = resolve_configured_pool(&config, &directory, &platform).unwrap();
+            assert_eq!(settings.ballast_dir, directory);
+            assert_eq!(settings.mount.path, owner);
+            assert_eq!(settings.config.file_count, 7);
+            assert_eq!(settings.config.file_size_bytes, 12_288);
+            assert!(settings.config.overrides.is_empty());
+            assert!(settings.enabled);
+            assert!(!root.path().join("not-created").exists());
+            assert_eq!(platform.owner_queries.load(Ordering::SeqCst), 1);
+            assert_eq!(platform.observations.load(Ordering::SeqCst), 0);
+        }
+
+        #[test]
+        fn configured_settings_bind_alias_and_preserve_disabled_volume_inventory_settings() {
+            let root = tempfile::tempdir().unwrap();
+            let directory = root.path().join("reserve");
+            fs::create_dir(&directory).unwrap();
+            let alias = root.path().join("selected");
+            symlink(&directory, &alias).unwrap();
+            let mut platform = LocalOnlyPlatform::new(root.path(), &directory);
+            platform.owner.fs_type = "btrfs".into();
+            let mut config = tiny_ballast_config();
+            config.overrides.insert(
+                root.path().display().to_string(),
+                BallastVolumeOverride {
+                    enabled: false,
+                    file_count: Some(5),
+                    file_size_bytes: Some(16_384),
+                },
+            );
+            let settings = resolve_configured_pool(&config, &alias, &platform).unwrap();
+            assert_eq!(settings.ballast_dir, directory);
+            assert_eq!(settings.config.file_count, 5);
+            assert_eq!(settings.config.file_size_bytes, 16_384);
+            assert!(!settings.enabled);
+            assert_eq!(settings.strategy, ProvisionStrategy::RandomData);
+            assert_eq!(fs::read_dir(&directory).unwrap().count(), 0);
+        }
+
+        #[test]
+        fn configured_settings_resolve_missing_relative_pool_from_current_directory() {
+            let unique = tempfile::tempdir().unwrap();
+            let parent = PathBuf::from(format!(
+                "unprovisioned-{}",
+                unique.path().file_name().unwrap().to_string_lossy()
+            ));
+            assert!(!parent.exists());
+            let directory = parent.join("ballast");
+            let platform = LocalOnlyPlatform::new(Path::new("/"), Path::new("."));
+            let mut config = tiny_ballast_config();
+            config.overrides.insert(
+                "/".to_owned(),
+                BallastVolumeOverride {
+                    file_count: Some(7),
+                    ..BallastVolumeOverride::default()
+                },
+            );
+            let settings = resolve_configured_pool(&config, &directory, &platform).unwrap();
+            assert_eq!(settings.ballast_dir, directory);
+            assert_eq!(settings.config.file_count, 7);
+            assert_eq!(platform.owner_queries.load(Ordering::SeqCst), 1);
+            assert_eq!(platform.observations.load(Ordering::SeqCst), 0);
+            assert!(!parent.exists());
+        }
+
+        #[test]
+        fn configured_settings_do_not_fall_back_past_a_nondirectory_ancestor() {
+            let root = tempfile::tempdir().unwrap();
+            let file = root.path().join("file");
+            fs::write(&file, b"unrelated data").unwrap();
+            let platform = LocalOnlyPlatform::new(root.path(), root.path());
+            assert!(
+                resolve_configured_pool(&tiny_ballast_config(), &file.join("ballast"), &platform,)
+                    .is_err()
+            );
+            assert_eq!(platform.owner_queries.load(Ordering::SeqCst), 0);
+            assert_eq!(fs::read(&file).unwrap(), b"unrelated data");
         }
 
         #[test]
