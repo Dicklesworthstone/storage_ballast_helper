@@ -3194,8 +3194,9 @@ pub(crate) fn mutation_reference_paths(
     platform: &dyn crate::platform::pal::Platform,
     roots: &[PathBuf],
     (mut paths, complete): (HashSet<PathBuf>, bool),
+    continue_scan: &dyn Fn() -> bool,
 ) -> (HashSet<PathBuf>, bool) {
-    if !complete {
+    if !complete || !continue_scan() {
         return (paths, false);
     }
     let mut unchecked: Vec<_> = roots
@@ -3208,21 +3209,30 @@ pub(crate) fn mutation_reference_paths(
     }
 
     let normalized = normalized_open_roots(&unchecked);
+    if !continue_scan() {
+        return (paths, false);
+    }
     let Ok(images) = platform.executables_under_roots(&unchecked) else {
         return (paths, false);
     };
     for process in images.processes {
+        if !continue_scan() {
+            return (paths, false);
+        }
         let Some(image) = process.executable.filter(|path| path.is_absolute()) else {
             return (paths, false);
         };
         add_open_path_ancestor_chain(&mut paths, &image, &normalized);
     }
-    if !images.complete {
+    if !images.complete || !continue_scan() {
         return (paths, false);
     }
     unchecked.retain(|root| !is_path_open_by_ancestor(root, &paths));
     if unchecked.is_empty() {
         return (paths, true);
+    }
+    if !continue_scan() {
+        return (paths, false);
     }
     let Ok(regions) = platform.mmap_regions_under_roots_fresh(&unchecked) else {
         return (paths, false);
@@ -3230,12 +3240,15 @@ pub(crate) fn mutation_reference_paths(
     // One shared library can occur in thousands of regions across processes.
     let files: HashSet<_> = regions.into_iter().map(|region| region.path).collect();
     for file in files {
+        if !continue_scan() {
+            return (paths, false);
+        }
         if !file.is_absolute() {
             return (paths, false);
         }
         add_open_path_ancestor_chain(&mut paths, &file, &normalized);
     }
-    (paths, true)
+    (paths, continue_scan())
 }
 
 /// Refresh build declarations independently of a reusable descriptor snapshot.
@@ -3279,6 +3292,20 @@ pub fn collect_open_path_ancestors_with_platform(
     platform: &dyn crate::platform::pal::Platform,
     root_paths: &[PathBuf],
 ) -> (HashSet<PathBuf>, bool) {
+    collect_open_path_ancestors_with_check(platform, root_paths, &|| true)
+}
+
+/// The mutation observer retains its own deadline and cancellation permit.
+/// Check it between native phases; a stopped worker must not begin another
+/// whole-process survey after the caller has already retained the candidates.
+pub(crate) fn collect_open_path_ancestors_with_check(
+    platform: &dyn crate::platform::pal::Platform,
+    root_paths: &[PathBuf],
+    continue_scan: &dyn Fn() -> bool,
+) -> (HashSet<PathBuf>, bool) {
+    if !continue_scan() {
+        return (HashSet::new(), false);
+    }
     let normalized_roots = normalized_open_roots(root_paths);
     if normalized_roots.is_empty() {
         return (HashSet::new(), true);
@@ -3289,6 +3316,9 @@ pub fn collect_open_path_ancestors_with_platform(
     // a later fd query is incomplete. Either missing source revokes coverage.
     let (build_directories, build_complete) = platform.build_directories_in_use_checked();
     build_scopes::add_candidate_scopes(build_directories, &normalized_roots, &mut ancestors);
+    if !continue_scan() {
+        return (ancestors, false);
+    }
     let mut incomplete = !build_complete;
     let probe_roots = common_open_file_probe_root(&normalized_roots).map_or_else(
         || {
@@ -3299,6 +3329,9 @@ pub fn collect_open_path_ancestors_with_platform(
         },
         |root| vec![root],
     );
+    if !continue_scan() {
+        return (ancestors, false);
+    }
     let Ok(result) = platform.open_files_under_roots(&probe_roots) else {
         return (ancestors, false);
     };
@@ -3306,13 +3339,16 @@ pub fn collect_open_path_ancestors_with_platform(
         incomplete = true;
     }
     for open_file in result.files {
+        if !continue_scan() {
+            return (ancestors, false);
+        }
         if own_directory_handle(&open_file) {
             continue;
         }
         add_open_path_ancestor_chain(&mut ancestors, &open_file.path, &normalized_roots);
     }
 
-    (ancestors, !incomplete)
+    (ancestors, !incomplete && continue_scan())
 }
 
 #[cfg(not(target_os = "linux"))]

@@ -288,9 +288,10 @@ fn both_private_mutation_backends_recheck_after_preflight() {
         let executor = executor(dir.path(), policy, mode);
         assert_eq!(executor.explain_preflight(&candidate, None), Ok(()));
         fs::create_dir_all(dir.path().join("nested/.git")).unwrap();
+        let budget = ReferenceBudget::new(executor.config.reference_time_budget);
         let result = match mode {
-            DeletionMode::Unlink => executor.delete_path(&candidate),
-            DeletionMode::Quarantine => executor.quarantine_path(&candidate),
+            DeletionMode::Unlink => executor.delete_path(&candidate, &budget),
+            DeletionMode::Quarantine => executor.quarantine_path(&candidate, &budget),
         };
         assert!(
             matches!(result, Err(SbhError::SafetyVeto { .. })),

@@ -209,6 +209,31 @@ review an explicit manual cleanup, use
 A quarantine refusal does not place the candidate in a repeat-deletion backoff,
 so a later direct pressure pass can reconsider it immediately.
 
+## Bounded process-reference renewal
+
+Mutation admission and every final renewal share a 120-second process-reference
+observation allowance per requested batch. Interactive confirmation carries that
+same remaining allowance across accepted items; human think time and filesystem
+removal do not consume it. Complete but slow observations can exhaust the
+allowance too. Remaining candidates receive `open_scan_incomplete`, while earlier
+completed removals, receipts and reclaimed-byte accounting remain intact. A
+pressure goal already met does not place otherwise valid artifacts in backoff.
+
+The native observation runs on a read-only worker with one admission slot. Its
+caller polls existing stop checks every 100 milliseconds and discards results
+delivered after cancellation or the deadline. A native operation that remains
+blocked retains the slot across executor replacement, so repeated cleanup cannot
+accumulate replacement workers. Once released, a new request collects fresh
+evidence; an earlier absence of references never authorizes a later mutation.
+
+Cancellation and the deadline are checked between descriptor/build, executable
+and mapping phases. This bounds waiting for native process observation, not
+every filesystem operation: caller-provided stop checks, containment scans and
+an already-started removal can themselves block. The polling interval is not a
+universal shutdown latency guarantee. Live authorization is renewed after the
+reference and content checks, followed by source-root, protection, lease and
+identity checks at the mutation boundary.
+
 ## Regression coverage
 
 Unit tests beside the admission helper exercise the public batch and checked

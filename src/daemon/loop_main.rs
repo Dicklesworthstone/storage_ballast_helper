@@ -21630,13 +21630,13 @@ mod tests {
             confirm_mount_recovery(daemon, &mount);
         }
         assert!(daemon.notification_manager.drain(Duration::from_secs(2)));
-        let delivered: Vec<Value> = std::fs::read_to_string(&config.file.path)
+        let delivered = std::fs::read_to_string(&config.file.path)
             .unwrap()
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .filter(|event: &Value| event["code"] == "SBH-2004")
-            .collect();
-        assert_eq!(delivered.len(), 2, "each new recovery episode is reported");
+            .count();
+        assert_eq!(delivered, 2, "each new recovery episode is reported");
     }
 
     #[cfg(unix)]

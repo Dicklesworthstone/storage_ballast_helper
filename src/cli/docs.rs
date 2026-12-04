@@ -1239,6 +1239,13 @@ pub fn constants() -> Vec<ConstantDoc> {
             "src/scanner/deletion.rs",
         ),
         constant(
+            "deletion",
+            "reference_time_budget",
+            fmt_duration(deletion.reference_time_budget),
+            "Cumulative process-reference observation allowance per requested batch",
+            "src/scanner/deletion.rs",
+        ),
+        constant(
             "scanner",
             "max_depth",
             scanner.max_depth,

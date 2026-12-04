@@ -216,7 +216,9 @@ mod tests {
     use std::os::unix::fs::symlink;
     use std::time::Duration;
 
-    use crate::scanner::deletion::{CheckedDeletion, DeletionExecutor, DeletionMode, DeletionPlan};
+    use crate::scanner::deletion::{
+        CheckedDeletion, DeletionExecutor, DeletionMode, DeletionPlan, ReferenceBudget,
+    };
     use crate::scanner::patterns::{ArtifactCategory, ArtifactClassification};
     use crate::scanner::quarantine::QuarantineStore;
     use crate::scanner::scoring::{
@@ -531,8 +533,9 @@ mod tests {
             check(&item, &executor.config),
             Err(SkipReason::SacredStowaway)
         );
-        assert!(executor.delete_path(&item).is_err());
-        assert!(executor.quarantine_path(&item).is_err());
+        let budget = ReferenceBudget::new(executor.config.reference_time_budget);
+        assert!(executor.delete_path(&item, &budget).is_err());
+        assert!(executor.quarantine_path(&item, &budget).is_err());
         assert!(
             fs::symlink_metadata(alias)
                 .unwrap()
@@ -660,8 +663,9 @@ mod tests {
         assert!(executor.explain_preflight(&item, None).is_ok());
         fs::write(dir.path().join(protection::MARKER_FILENAME), b"").unwrap();
         // Deliberately enter after preflight: both mutation helpers recheck.
-        assert!(executor.delete_path(&item).is_err());
-        assert!(executor.quarantine_path(&item).is_err());
+        let budget = ReferenceBudget::new(executor.config.reference_time_budget);
+        assert!(executor.delete_path(&item, &budget).is_err());
+        assert!(executor.quarantine_path(&item, &budget).is_err());
         assert_eq!(fs::read(path).unwrap(), PAYLOAD);
         assert!(!QuarantineStore::under(dir.path()).root().exists());
     }
@@ -758,8 +762,9 @@ mod tests {
         );
         // Direct entry after a previously successful preflight must not
         // avoid the same live evidence requirements in either backend.
-        assert!(executor.delete_path(item).is_err());
-        assert!(executor.quarantine_path(item).is_err());
+        let budget = ReferenceBudget::new(executor.config.reference_time_budget);
+        assert!(executor.delete_path(item, &budget).is_err());
+        assert!(executor.quarantine_path(item, &budget).is_err());
         assert!(item.path.exists());
     }
 
@@ -963,8 +968,9 @@ mod tests {
                 Some(identity_for_path(&item.path, false).unwrap())
             );
             // Exercise the actual boundary, not only a fresh preflight.
-            assert!(executor.delete_path(&item).is_err());
-            assert!(executor.quarantine_path(&item).is_err());
+            let budget = ReferenceBudget::new(executor.config.reference_time_budget);
+            assert!(executor.delete_path(&item, &budget).is_err());
+            assert!(executor.quarantine_path(&item, &budget).is_err());
             assert_checked_refusal(&executor, &item, mode, SkipReason::HardcodedSourceTree);
             assert_eq!(fs::read(git.join("target/artifact.o")).unwrap(), PAYLOAD);
         }
@@ -1003,8 +1009,9 @@ mod tests {
                     item.identity,
                     Some(identity_for_path(&item.path, false).unwrap())
                 );
-                assert!(executor.delete_path(&item).is_err());
-                assert!(executor.quarantine_path(&item).is_err());
+                let budget = ReferenceBudget::new(executor.config.reference_time_budget);
+                assert!(executor.delete_path(&item, &budget).is_err());
+                assert!(executor.quarantine_path(&item, &budget).is_err());
                 assert_checked_refusal(&executor, &item, mode, SkipReason::SacredStowaway);
                 assert_eq!(
                     fs::read(protected.join("target/artifact.o")).unwrap(),
@@ -1087,8 +1094,9 @@ mod tests {
                 );
                 // Enter the mutation helpers FIRST so this proves the
                 // safety check is not merely a new planning filter.
-                assert!(executor.delete_path(&item).is_err());
-                assert!(executor.quarantine_path(&item).is_err());
+                let budget = ReferenceBudget::new(executor.config.reference_time_budget);
+                assert!(executor.delete_path(&item, &budget).is_err());
+                assert!(executor.quarantine_path(&item, &budget).is_err());
                 let report = executor.execute(&plan, None);
                 assert_eq!(report.items_deleted, 0);
                 assert_eq!(report.items_failed, 0);
@@ -1115,8 +1123,9 @@ mod tests {
             let executor = DeletionExecutor::new(config(dir.path(), mode), None);
             assert!(executor.explain_preflight(&item, None).is_ok());
             fs::write(path.join("Cargo.toml"), b"[package]\nname = \"keep-me\"\n").unwrap();
-            assert!(executor.delete_path(&item).is_err());
-            assert!(executor.quarantine_path(&item).is_err());
+            let budget = ReferenceBudget::new(executor.config.reference_time_budget);
+            assert!(executor.delete_path(&item, &budget).is_err());
+            assert!(executor.quarantine_path(&item, &budget).is_err());
             assert_checked_refusal(&executor, &item, mode, SkipReason::ContainsCargoManifest);
             assert!(path.join("Cargo.toml").exists());
             assert_eq!(fs::read(path.join("artifact.o")).unwrap(), PAYLOAD);
@@ -1159,8 +1168,9 @@ mod tests {
                     item.identity,
                     Some(identity_for_path(&path, false).unwrap())
                 );
-                assert!(executor.delete_path(&item).is_err());
-                assert!(executor.quarantine_path(&item).is_err());
+                let budget = ReferenceBudget::new(executor.config.reference_time_budget);
+                assert!(executor.delete_path(&item, &budget).is_err());
+                assert!(executor.quarantine_path(&item, &budget).is_err());
                 assert_checked_refusal(&executor, &item, mode, SkipReason::ContainsGit);
                 assert!(fs::symlink_metadata(&git).is_ok());
                 assert_eq!(fs::read(payload).unwrap(), PAYLOAD);

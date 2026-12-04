@@ -23,10 +23,12 @@
 #![allow(missing_docs)]
 #![allow(clippy::cast_precision_loss)]
 
-use std::collections::{BTreeMap, HashSet};
+use std::cell::Cell;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock, Weak, mpsc};
 use std::time::{Duration, Instant};
 
 use crate::core::errors::{Result, SbhError};
@@ -86,6 +88,11 @@ pub struct DeletionConfig {
     pub circuit_breaker_cooldown: Duration,
     /// Whether to check platform open-file evidence before deleting.
     pub check_open_files: bool,
+    /// Cumulative caller time allowed for fresh process-reference evidence in
+    /// one requested batch, shared by admission, mutation renewals and accepted
+    /// interactive items. Human confirmation and actual removals do not spend
+    /// this allowance. Exhaustion retains the remaining candidates.
+    pub reference_time_budget: Duration,
     /// Whether deletion candidates must carry a scanner-observed filesystem identity.
     pub require_identity: bool,
     /// Emergency escalation: also plan candidates whose decision-theoretic
@@ -142,6 +149,11 @@ impl Default for DeletionConfig {
             circuit_breaker_threshold: 5,
             circuit_breaker_cooldown: Duration::from_secs(30),
             check_open_files: true,
+            // A native survey can require descriptor/build, fresh build-scope,
+            // executable and mapping phases, each with a 30-second allowance.
+            // Bound their aggregate without reverting to the old 5-second
+            // limit that prevented useful work under background CPU quotas.
+            reference_time_budget: crate::platform::types::OPEN_FILES_SCAN_BUDGET * 4,
             require_identity: false,
             include_review: false,
             sacred_paths: cross_platform_sacred_paths().to_vec(),
@@ -267,7 +279,13 @@ static LAST_OPEN_SWEEP: std::sync::Mutex<Option<OpenSweep>> = std::sync::Mutex::
 /// fresh descriptor sweep; cached positives may only keep the entire batch.
 /// Build-scope discovery remains fresh even when all descriptors are vetoes.
 #[cfg(target_os = "linux")]
-fn open_paths_for_batch(roots: &[PathBuf]) -> (HashSet<PathBuf>, bool) {
+fn open_paths_for_batch(
+    roots: &[PathBuf],
+    continue_scan: &dyn Fn() -> bool,
+) -> (HashSet<PathBuf>, bool) {
+    if !continue_scan() {
+        return (HashSet::new(), false);
+    }
     let lock = || {
         LAST_OPEN_SWEEP
             .lock()
@@ -284,6 +302,9 @@ fn open_paths_for_batch(roots: &[PathBuf]) -> (HashSet<PathBuf>, bool) {
     }
     let started = Instant::now();
     let (targets, complete) = walker::collect_open_file_targets_linux();
+    if !continue_scan() {
+        return (HashSet::new(), false);
+    }
     let targets = Arc::new(targets);
     *lock() = complete.then(|| OpenSweep {
         started,
@@ -962,6 +983,208 @@ type UnlinkObserver<'a> = &'a dyn Fn(&CandidacyScore, Instant);
 /// Repeated checks must not consume permission or prompt for confirmation.
 pub type SkipCheck<'a> = &'a dyn Fn(&Path) -> Option<SkipReason>;
 
+type ReferenceStop<'a> = &'a dyn Fn() -> Option<SkipReason>;
+
+/// Process observation is read-only, but a native syscall can block indefinitely.
+/// A caller waits in short intervals and never joins a timed-out worker. Its
+/// private result channel cannot deliver an old observation to another request.
+const REFERENCE_WAIT_POLL: Duration = Duration::from_millis(100);
+
+struct ReferenceBudget {
+    remaining: Cell<Duration>,
+    now: Box<dyn Fn() -> Instant>,
+}
+
+impl ReferenceBudget {
+    fn new(allowance: Duration) -> Self {
+        Self {
+            remaining: Cell::new(allowance),
+            now: Box::new(Instant::now),
+        }
+    }
+
+    fn observe<T>(
+        &self,
+        collect: impl FnOnce(Instant) -> std::result::Result<T, SkipReason>,
+    ) -> std::result::Result<T, SkipReason> {
+        let allowance = self.remaining.get();
+        if allowance.is_zero() {
+            return Err(SkipReason::OpenScanIncomplete);
+        }
+        let started = (self.now)();
+        let deadline = Instant::now()
+            .checked_add(allowance)
+            .ok_or(SkipReason::OpenScanIncomplete)?;
+        let result = collect(deadline);
+        let elapsed = (self.now)().saturating_duration_since(started);
+        self.remaining.set(allowance.saturating_sub(elapsed));
+        result.and_then(|value| {
+            if elapsed >= allowance {
+                Err(SkipReason::OpenScanIncomplete)
+            } else {
+                Ok(value)
+            }
+        })
+    }
+}
+
+struct ReferenceSurvey {
+    deadline: Instant,
+    cancelled: AtomicBool,
+    completed: AtomicBool,
+}
+
+impl ReferenceSurvey {
+    fn allowed(&self) -> bool {
+        !self.cancelled.load(Ordering::Acquire) && Instant::now() < self.deadline
+    }
+}
+
+/// Keep an abandoned worker's slot across executor replacement. A normal peer
+/// may wait for the active request; a timed-out or cancelled native call cannot
+/// accumulate replacement workers while it is still inside the kernel.
+#[derive(Default)]
+struct ReferenceGate {
+    active: parking_lot::Mutex<Weak<ReferenceSurvey>>,
+}
+
+impl ReferenceGate {
+    fn admit(
+        &self,
+        deadline: Instant,
+    ) -> std::result::Result<Option<Arc<ReferenceSurvey>>, SkipReason> {
+        let mut slot = self.active.lock();
+        if let Some(active) = slot.upgrade()
+            && !active.completed.load(Ordering::Acquire)
+        {
+            return if active.allowed() {
+                Ok(None)
+            } else {
+                Err(SkipReason::OpenScanIncomplete)
+            };
+        }
+        let survey = Arc::new(ReferenceSurvey {
+            deadline,
+            cancelled: AtomicBool::new(false),
+            completed: AtomicBool::new(false),
+        });
+        *slot = Arc::downgrade(&survey);
+        drop(slot);
+        Ok(Some(survey))
+    }
+
+    fn collect(
+        self: &Arc<Self>,
+        deadline: Instant,
+        stop: Option<ReferenceStop<'_>>,
+        collect: impl FnOnce(&ReferenceSurvey) -> (HashSet<PathBuf>, bool) + Send + 'static,
+    ) -> std::result::Result<(HashSet<PathBuf>, bool), SkipReason> {
+        let survey = loop {
+            check_reference_wait(deadline, stop)?;
+            if let Some(survey) = self.admit(deadline)? {
+                break survey;
+            }
+            std::thread::sleep(
+                REFERENCE_WAIT_POLL.min(deadline.saturating_duration_since(Instant::now())),
+            );
+        };
+        let waiting = ReferenceWait(Arc::clone(&survey));
+        let retained_gate = Arc::clone(self);
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let worker = std::thread::Builder::new()
+            .name("sbh-mutation-references".to_owned())
+            .spawn(move || {
+                let result = if survey.allowed() {
+                    collect(&survey)
+                } else {
+                    (HashSet::new(), false)
+                };
+                // Native work and its captured data have finished. Release
+                // admission before publishing so the next fresh request need
+                // not wait for this thread's final channel teardown.
+                survey.completed.store(true, Ordering::Release);
+                drop(retained_gate);
+                let _ = sender.send(result);
+            })
+            .map_err(|_| SkipReason::OpenScanIncomplete)?;
+        drop(worker);
+        loop {
+            check_reference_wait(deadline, stop)?;
+            let wait = REFERENCE_WAIT_POLL.min(deadline.saturating_duration_since(Instant::now()));
+            match receiver.recv_timeout(wait) {
+                Ok(result) => {
+                    check_reference_wait(deadline, stop)?;
+                    return if waiting.0.allowed() {
+                        Ok(result)
+                    } else {
+                        Err(SkipReason::OpenScanIncomplete)
+                    };
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(SkipReason::OpenScanIncomplete);
+                }
+            }
+        }
+    }
+}
+
+struct ReferenceWait(Arc<ReferenceSurvey>);
+
+impl Drop for ReferenceWait {
+    fn drop(&mut self) {
+        self.0.cancelled.store(true, Ordering::Release);
+    }
+}
+
+fn check_reference_wait(
+    deadline: Instant,
+    stop: Option<ReferenceStop<'_>>,
+) -> std::result::Result<(), SkipReason> {
+    if let Some(reason) = stop.and_then(|stop| stop()) {
+        return Err(reason);
+    }
+    if Instant::now() >= deadline {
+        return Err(SkipReason::OpenScanIncomplete);
+    }
+    Ok(())
+}
+
+type ReferenceGates = parking_lot::Mutex<HashMap<usize, Weak<ReferenceGate>>>;
+static REFERENCE_GATES: OnceLock<ReferenceGates> = OnceLock::new();
+
+fn reference_gate(platform: Option<&Arc<dyn Platform>>) -> Arc<ReferenceGate> {
+    // Native executors share the zero key. Explicit platform instances have
+    // independent native namespaces/test fixtures, but reusing an Arc retains
+    // the same admission gate even after the old executor is dropped.
+    let key = platform.map_or(0, |platform| Arc::as_ptr(platform).cast::<()>() as usize);
+    let mut gates = REFERENCE_GATES.get_or_init(ReferenceGates::default).lock();
+    gates.retain(|_, gate| gate.strong_count() != 0);
+    if let Some(gate) = gates.get(&key).and_then(Weak::upgrade) {
+        return gate;
+    }
+    let gate = Arc::new(ReferenceGate::default());
+    gates.insert(key, Arc::downgrade(&gate));
+    gate
+}
+
+#[derive(Clone, Copy)]
+struct MutationChecks<'a> {
+    authorize: Option<AuthorizationCheck<'a>>,
+    stop_references: Option<ReferenceStop<'a>>,
+    reference_budget: &'a ReferenceBudget,
+}
+
+impl<'a> MutationChecks<'a> {
+    const fn standalone(reference_budget: &'a ReferenceBudget) -> Self {
+        Self {
+            authorize: None,
+            stop_references: None,
+            reference_budget,
+        }
+    }
+}
+
 type ActivityObserver = Arc<dyn Fn(&ActivityEvent) + Send + Sync>;
 
 /// Auditable boundaries of one irreversible removal attempt.
@@ -987,6 +1210,7 @@ pub struct DeletionExecutor {
     activity_observer: Option<ActivityObserver>,
     unlink_receipt: Option<UnlinkReceipt>,
     platform: Option<Arc<dyn Platform>>,
+    reference_gate: Arc<ReferenceGate>,
 }
 
 /// Activity-log code for a deletion batch aborted because the open-file or
@@ -1028,6 +1252,7 @@ impl DeletionExecutor {
             activity_observer: None,
             unlink_receipt: None,
             platform: None,
+            reference_gate: reference_gate(None),
         }
     }
 
@@ -1093,6 +1318,7 @@ impl DeletionExecutor {
     /// Attach a platform instance to query open files, processes, and sacred paths.
     #[must_use]
     pub fn with_platform(mut self, platform: Arc<dyn Platform>) -> Self {
+        self.reference_gate = reference_gate(Some(&platform));
         self.platform = Some(platform);
         self
     }
@@ -1194,7 +1420,22 @@ impl DeletionExecutor {
         &self,
         plan: &DeletionPlan,
         should_skip: Option<SkipCheck<'_>>,
+        confirm: impl FnMut(usize, &CandidacyScore) -> std::result::Result<DeletionConfirmation, E>,
+    ) -> std::result::Result<DeletionReport, DeletionConfirmationError<E>> {
+        self.execute_confirmed_with_budget(
+            plan,
+            should_skip,
+            confirm,
+            &ReferenceBudget::new(self.config.reference_time_budget),
+        )
+    }
+
+    fn execute_confirmed_with_budget<E>(
+        &self,
+        plan: &DeletionPlan,
+        should_skip: Option<SkipCheck<'_>>,
         mut confirm: impl FnMut(usize, &CandidacyScore) -> std::result::Result<DeletionConfirmation, E>,
+        reference_budget: &ReferenceBudget,
     ) -> std::result::Result<DeletionReport, DeletionConfirmationError<E>> {
         if self.config.dry_run {
             return Ok(self.execute(plan, should_skip));
@@ -1207,7 +1448,7 @@ impl DeletionExecutor {
             mode: plan.mode,
             refused: plan.refused.clone(),
         };
-        let mut report = self.execute(&empty, None);
+        let mut report = self.execute_with_budget(&empty, None, None, None, reference_budget);
         let limit = plan.candidates.len().min(self.config.max_batch_size);
         let vetoes = plan.scope_vetoes();
         let mut consecutive_failures: u32 = 0;
@@ -1273,7 +1514,7 @@ impl DeletionExecutor {
                 mode: plan.mode,
                 refused: Vec::new(),
             };
-            let outcome = self.execute(&one, should_skip);
+            let outcome = self.execute_with_budget(&one, should_skip, None, None, reference_budget);
             // Per-item confirmation still belongs to one requested batch.
             // Lost process visibility must not restart an expensive failing
             // survey for every remaining accepted item.
@@ -1320,13 +1561,30 @@ impl DeletionExecutor {
     ///
     /// Dry-runs, quarantines, refusals, and failed removals never notify the
     /// observer. It cannot change whether a completed removal succeeded.
-    #[allow(clippy::too_many_lines)]
     pub fn execute_with_hooks(
         &self,
         plan: &DeletionPlan,
         should_skip: Option<SkipCheck<'_>>,
         authorize: Option<AuthorizationCheck<'_>>,
         on_unlinked: Option<UnlinkObserver<'_>>,
+    ) -> DeletionReport {
+        self.execute_with_budget(
+            plan,
+            should_skip,
+            authorize,
+            on_unlinked,
+            &ReferenceBudget::new(self.config.reference_time_budget),
+        )
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn execute_with_budget(
+        &self,
+        plan: &DeletionPlan,
+        should_skip: Option<SkipCheck<'_>>,
+        authorize: Option<AuthorizationCheck<'_>>,
+        on_unlinked: Option<UnlinkObserver<'_>>,
+        reference_budget: &ReferenceBudget,
     ) -> DeletionReport {
         let start = Instant::now();
         let mut report = DeletionReport {
@@ -1395,19 +1653,45 @@ impl DeletionExecutor {
         let all_blocked = batch.clone().all(|(index, _)| {
             vetoes.get(index) == Some(&true) || early_skips.get(index).is_some_and(Option::is_some)
         });
+        let early_skips = std::cell::RefCell::new(early_skips);
         let open_paths = if self.config.check_open_files && !self.config.dry_run && !all_blocked {
             let roots = batch
                 .clone()
                 .filter(|(index, _)| {
                     vetoes.get(*index) != Some(&true)
-                        && !early_skips.get(*index).is_some_and(Option::is_some)
+                        && !early_skips
+                            .borrow()
+                            .get(*index)
+                            .is_some_and(Option::is_some)
                 })
                 .map(|(_, candidate)| candidate.path.clone())
                 .collect::<Vec<_>>();
-            let (paths, complete) = self.fresh_references_for_batch(&roots);
-
-            if !complete {
-                self.log_event(incomplete_scan_event(scans_without_root()));
+            let next_needed = Cell::new(0);
+            let stop = || {
+                let skip = should_skip?;
+                // Inspect only until one candidate still needs the survey.
+                // A global shutdown advances through the whole finite batch;
+                // recovery on one mount leaves other mounts eligible.
+                for (index, candidate) in batch.clone().skip(next_needed.get()) {
+                    if vetoes.get(index) == Some(&true) || early_skips.borrow()[index].is_some() {
+                        continue;
+                    }
+                    let Some(reason) = skip(&candidate.path) else {
+                        next_needed.set(index);
+                        return None;
+                    };
+                    early_skips.borrow_mut()[index] = Some(reason);
+                }
+                next_needed.set(limit);
+                Some(SkipReason::OpenScanIncomplete)
+            };
+            let Ok(paths) = self.fresh_references_for_batch(&roots, reference_budget, Some(&stop))
+            else {
+                if batch.clone().any(|(index, _)| {
+                    vetoes.get(index) != Some(&true) && early_skips.borrow()[index].is_none()
+                }) {
+                    self.log_event(incomplete_scan_event(scans_without_root()));
+                }
                 // Fail safe: abort the entire batch because we cannot guarantee
                 // that any candidate is safe to delete. Every candidate is a
                 // skip, not a failure, and is not backed off: the missing
@@ -1419,7 +1703,8 @@ impl DeletionExecutor {
                 for (index, candidate) in batch {
                     if vetoes.get(index) == Some(&true) {
                         report.record_scope_veto(candidate);
-                    } else if let Some(reason) = early_skips.get(index).copied().flatten() {
+                    } else if let Some(reason) = early_skips.borrow().get(index).copied().flatten()
+                    {
                         report.record_skip(reason);
                         if should_backoff_skip(reason) {
                             report.backoff_candidates.push(candidate.clone());
@@ -1429,11 +1714,12 @@ impl DeletionExecutor {
                     }
                 }
                 return report;
-            }
+            };
             Some(paths)
         } else {
             None
         };
+        let early_skips = early_skips.into_inner();
 
         let mut reference_coverage_lost = false;
         for (index, candidate) in batch {
@@ -1584,8 +1870,14 @@ impl DeletionExecutor {
                 } else {
                     None
                 };
+            let stop_references = || should_skip.and_then(|skip| skip(&candidate.path));
+            let checks = MutationChecks {
+                authorize: renewal,
+                stop_references: Some(&stop_references),
+                reference_budget,
+            };
             let (mut metadata, mut incremental_guard) =
-                match self.check_before_mutation(candidate, &mut sacred, renewal) {
+                match self.check_before_mutation(candidate, &mut sacred, checks) {
                     Ok(metadata) => metadata,
                     Err(reason) => {
                         reference_coverage_lost |= reason == SkipReason::OpenScanIncomplete;
@@ -1625,7 +1917,7 @@ impl DeletionExecutor {
                 // object identified by the durable attempt.
                 drop(incremental_guard.take());
                 let renewed = self
-                    .check_before_mutation(candidate, &mut sacred, renewal)
+                    .check_before_mutation(candidate, &mut sacred, checks)
                     .and_then(|checked| {
                         if walker::entry_metadata(&metadata).identity()
                             == walker::entry_metadata(&checked.0).identity()
@@ -1666,7 +1958,7 @@ impl DeletionExecutor {
                         .map(|()| CheckedDeletion::Deleted)
                 }
                 DeletionMode::Quarantine => {
-                    self.quarantine_after_check(candidate, &metadata, &mut sacred, renewal)
+                    self.quarantine_after_check(candidate, &metadata, &mut sacred, checks)
                 }
             };
             let completed_at = Instant::now();
@@ -1791,11 +2083,38 @@ impl DeletionExecutor {
     // The process inventory uses physical paths. Bind each candidate with a
     // fresh filesystem lookup so a scan-time cache of a retargeted ancestor
     // cannot turn a held subtree into a clear one. Pin refusals to both names.
-    fn fresh_references_for_batch(&self, roots: &[PathBuf]) -> (HashSet<PathBuf>, bool) {
+    fn fresh_references_for_batch(
+        &self,
+        roots: &[PathBuf],
+        budget: &ReferenceBudget,
+        stop: Option<ReferenceStop<'_>>,
+    ) -> std::result::Result<HashSet<PathBuf>, SkipReason> {
+        let roots = roots.to_vec();
+        let platform = self.platform.clone();
+        let (paths, complete) = budget.observe(|deadline| {
+            self.reference_gate.collect(deadline, stop, move |survey| {
+                Self::collect_fresh_references(platform.as_deref(), &roots, survey)
+            })
+        })?;
+        if complete {
+            Ok(paths)
+        } else {
+            Err(SkipReason::OpenScanIncomplete)
+        }
+    }
+
+    fn collect_fresh_references(
+        platform: Option<&dyn Platform>,
+        roots: &[PathBuf],
+        survey: &ReferenceSurvey,
+    ) -> (HashSet<PathBuf>, bool) {
         let mut held = HashSet::new();
         let mut bindings = Vec::with_capacity(roots.len());
         let mut physical = Vec::with_capacity(roots.len());
         for root in roots {
+            if !survey.allowed() {
+                return (held, false);
+            }
             match fs::canonicalize(root) {
                 Ok(path) if crate::core::paths::resolve_absolute_path(&path) == path => {
                     physical.push(path);
@@ -1815,30 +2134,39 @@ impl DeletionExecutor {
             }
         }
         if physical.is_empty() {
-            return (held, true);
+            return (held, survey.allowed());
         }
-        let descriptors = self.platform.as_ref().map_or_else(
+        let native = crate::platform::current();
+        let continue_scan = || survey.allowed();
+        let descriptors = platform.map_or_else(
             || {
                 #[cfg(target_os = "linux")]
                 {
-                    open_paths_for_batch(&physical)
+                    open_paths_for_batch(&physical, &continue_scan)
                 }
                 #[cfg(not(target_os = "linux"))]
                 {
-                    walker::collect_open_path_ancestors(&physical)
+                    walker::collect_open_path_ancestors_with_check(
+                        &native,
+                        &physical,
+                        &continue_scan,
+                    )
                 }
             },
             |platform| {
-                walker::collect_open_path_ancestors_with_platform(platform.as_ref(), &physical)
+                walker::collect_open_path_ancestors_with_check(platform, &physical, &continue_scan)
             },
         );
-        let native = crate::platform::current();
         let (mut paths, complete) = walker::mutation_reference_paths(
-            self.platform.as_deref().unwrap_or(&native),
+            platform.unwrap_or(&native),
             &physical,
             descriptors,
+            &continue_scan,
         );
         for (original, physical) in bindings.into_iter().zip(&physical) {
+            if !survey.allowed() {
+                return (held, false);
+            }
             if paths.contains(physical)
                 || !fs::canonicalize(original).is_ok_and(|current| current == *physical)
             {
@@ -1846,7 +2174,7 @@ impl DeletionExecutor {
             }
         }
         paths.extend(held);
-        (paths, complete)
+        (paths, complete && survey.allowed())
     }
 
     /// Delete one candidate through the full batch-mode safety stack: the
@@ -1875,6 +2203,7 @@ impl DeletionExecutor {
                 details: "delete_candidate_checked called on a dry-run executor".to_string(),
             });
         }
+        let reference_budget = ReferenceBudget::new(self.config.reference_time_budget);
         let bound_candidate = incremental::bind(candidate);
         let candidate = bound_candidate.as_ref();
         if let Err(reason) = incremental::check_mode(candidate, self.config.mode) {
@@ -1888,11 +2217,14 @@ impl DeletionExecutor {
             if open_paths.is_none() {
                 return Ok(CheckedDeletion::Skipped(SkipReason::OpenScanIncomplete));
             }
-            let (paths, complete) =
-                self.fresh_references_for_batch(std::slice::from_ref(&candidate.path));
-            if !complete {
-                return Ok(CheckedDeletion::Skipped(SkipReason::OpenScanIncomplete));
-            }
+            let paths = match self.fresh_references_for_batch(
+                std::slice::from_ref(&candidate.path),
+                &reference_budget,
+                None,
+            ) {
+                Ok(paths) => paths,
+                Err(reason) => return Ok(CheckedDeletion::Skipped(reason)),
+            };
             if walker::is_path_open_by_ancestor(&candidate.path, &paths) {
                 return Ok(CheckedDeletion::Skipped(SkipReason::FileOpen));
             }
@@ -1900,11 +2232,11 @@ impl DeletionExecutor {
         let started = Instant::now();
         let quarantined = match self.config.mode {
             DeletionMode::Quarantine => {
-                self.quarantine_path(candidate)?;
+                self.quarantine_path(candidate, &reference_budget)?;
                 true
             }
             DeletionMode::Unlink => {
-                self.delete_path(candidate)?;
+                self.delete_path(candidate, &reference_budget)?;
                 false
             }
         };
@@ -2136,8 +2468,9 @@ impl DeletionExecutor {
         &self,
         candidate: &CandidacyScore,
         sacred: &mut SacredScanStats,
-        renew_authority: Option<AuthorizationCheck<'_>>,
+        checks: MutationChecks<'_>,
     ) -> std::result::Result<(fs::Metadata, Option<incremental::Guard>), SkipReason> {
+        let renew_authority = checks.authorize;
         let path = &candidate.path;
         eligibility::check(candidate, &self.config)?;
         self.config
@@ -2163,10 +2496,11 @@ impl DeletionExecutor {
             // Reopening an existing descendant need not change this root's
             // identity or mtime. Batch admission cannot authorize mutation
             // after a callback, receipt fsync, or quarantine preparation.
-            let (paths, complete) = self.fresh_references_for_batch(std::slice::from_ref(path));
-            if !complete {
-                return Err(SkipReason::OpenScanIncomplete);
-            }
+            let paths = self.fresh_references_for_batch(
+                std::slice::from_ref(path),
+                checks.reference_budget,
+                checks.stop_references,
+            )?;
             if walker::is_path_open_by_ancestor(path, &paths) {
                 return Err(SkipReason::FileOpen);
             }
@@ -2223,21 +2557,35 @@ impl DeletionExecutor {
     fn recheck_before_mutation(
         &self,
         candidate: &CandidacyScore,
+        reference_budget: &ReferenceBudget,
     ) -> Result<(fs::Metadata, Option<incremental::Guard>)> {
-        self.check_before_mutation(candidate, &mut SacredScanStats::default(), None)
-            .map_err(|reason| SbhError::SafetyVeto {
-                path: candidate.path.clone(),
-                reason: reason.explanation().to_string(),
-            })
+        self.check_before_mutation(
+            candidate,
+            &mut SacredScanStats::default(),
+            MutationChecks::standalone(reference_budget),
+        )
+        .map_err(|reason| SbhError::SafetyVeto {
+            path: candidate.path.clone(),
+            reason: reason.explanation().to_string(),
+        })
     }
 
-    fn delete_path(&self, candidate: &CandidacyScore) -> Result<()> {
-        let (mut meta, mut incremental_guard) = self.recheck_before_mutation(candidate)?;
+    fn delete_path(
+        &self,
+        candidate: &CandidacyScore,
+        reference_budget: &ReferenceBudget,
+    ) -> Result<()> {
+        let (mut meta, mut incremental_guard) =
+            self.recheck_before_mutation(candidate, reference_budget)?;
         let attempt_id = self.begin_unlink_receipt(candidate, &meta);
         if attempt_id.is_some() {
             drop(incremental_guard.take());
             let renewed = self
-                .check_before_mutation(candidate, &mut SacredScanStats::default(), None)
+                .check_before_mutation(
+                    candidate,
+                    &mut SacredScanStats::default(),
+                    MutationChecks::standalone(reference_budget),
+                )
                 .and_then(|checked| {
                     if walker::entry_metadata(&meta).identity()
                         == walker::entry_metadata(&checked.0).identity()
@@ -2321,8 +2669,13 @@ impl DeletionExecutor {
     /// lives under (its mount point when no root matches). Failure never
     /// authorizes an unlink: a busy store or failed recovery record must not
     /// silently turn a recoverable cleanup into permanent data loss.
-    fn quarantine_path(&self, candidate: &CandidacyScore) -> Result<()> {
-        let (metadata, incremental_guard) = self.recheck_before_mutation(candidate)?;
+    fn quarantine_path(
+        &self,
+        candidate: &CandidacyScore,
+        reference_budget: &ReferenceBudget,
+    ) -> Result<()> {
+        let (metadata, incremental_guard) =
+            self.recheck_before_mutation(candidate, reference_budget)?;
         if incremental_guard.is_some() {
             return Err(SbhError::SafetyVeto {
                 path: candidate.path.clone(),
@@ -2335,7 +2688,7 @@ impl DeletionExecutor {
             candidate,
             &metadata,
             &mut SacredScanStats::default(),
-            None,
+            MutationChecks::standalone(reference_budget),
         )? {
             CheckedDeletion::Skipped(reason) => Err(SbhError::SafetyVeto {
                 path: candidate.path.clone(),
@@ -2350,7 +2703,7 @@ impl DeletionExecutor {
         candidate: &CandidacyScore,
         metadata: &fs::Metadata,
         sacred: &mut SacredScanStats,
-        authorize: Option<AuthorizationCheck<'_>>,
+        checks: MutationChecks<'_>,
     ) -> Result<CheckedDeletion> {
         // Even private callers arriving after a previously successful
         // preflight cannot rename a newly recognized incremental root.
@@ -2376,7 +2729,7 @@ impl DeletionExecutor {
             // a new ancestor marker, exclusion alias, nested database or
             // source-root restriction is just as binding as a new lease.
             let (_, incremental_guard) =
-                self.check_before_mutation(candidate, &mut sacred.borrow_mut(), authorize)?;
+                self.check_before_mutation(candidate, &mut sacred.borrow_mut(), checks)?;
             if incremental_guard.is_some() {
                 return Err(SkipReason::IncrementalQuarantineUnsupported);
             }
@@ -5255,7 +5608,11 @@ mod tests {
             None,
         );
 
-        assert!(executor.delete_path(&candidate).is_err());
+        assert!(
+            executor
+                .delete_path(&candidate, &ReferenceBudget::new(Duration::from_secs(120)))
+                .is_err()
+        );
         assert!(file_path.exists());
         assert!(moved_path.exists());
     }
@@ -6905,6 +7262,10 @@ mod tests {
         // executor consults it before each candidate and again right before
         // the mutation (bd-h7ya), so key it on state, not on a call count.
         let first = plan.candidates[0].path.clone();
+        let retained: Vec<_> = plan.candidates[1..]
+            .iter()
+            .map(|candidate| (candidate.path.clone(), fs::read(&candidate.path).unwrap()))
+            .collect();
         let report = executor.execute(
             &plan,
             Some(&|_path| (!first.exists()).then_some(SkipReason::TargetFreeReached)),
@@ -6916,7 +7277,12 @@ mod tests {
             report.skipped_by_reason.get("target_free_reached"),
             Some(&4)
         );
-        assert_eq!(report.backoff_candidates.len(), 4);
+        // Recovery is not a defect in these artifacts. They stay available
+        // for a later pressure episode without a per-path failure cooldown.
+        assert!(report.backoff_candidates.is_empty());
+        for (path, contents) in retained {
+            assert_eq!(fs::read(path).unwrap(), contents);
+        }
     }
 
     /// A hook's refusal is recorded under the hook's own reason, and a
@@ -8339,7 +8705,7 @@ mod tests {
             fs::symlink_metadata(&target).unwrap().modified().unwrap(),
             root_mtime
         );
-        let (observed, complete) = open_paths_for_batch(std::slice::from_ref(&target));
+        let (observed, complete) = open_paths_for_batch(std::slice::from_ref(&target), &|| true);
         assert!(
             !complete || walker::is_path_open_by_ancestor(&artifact, &observed),
             "a completed observation must include the reopened descriptor, not reuse its earlier absence"
@@ -8434,6 +8800,8 @@ mod tests {
         incomplete: AtomicBool,
         probes: AtomicUsize,
         incomplete_probes: AtomicUsize,
+        executable_probes: AtomicUsize,
+        mapping_probes: AtomicUsize,
     }
 
     impl LateReferenceState {
@@ -8509,10 +8877,12 @@ mod tests {
         }
 
         fn executables_under(&self, path: &Path) -> Result<ExecutablesResult> {
+            self.state.executable_probes.fetch_add(1, Ordering::SeqCst);
             self.inner.executables_under(path)
         }
 
         fn mmap_regions_under_fresh(&self, path: &Path) -> Result<Vec<MappedRegion>> {
+            self.state.mapping_probes.fetch_add(1, Ordering::SeqCst);
             self.inner.mmap_regions_under_fresh(path)
         }
     }
@@ -8532,6 +8902,8 @@ mod tests {
                 incomplete: AtomicBool::new(false),
                 probes: AtomicUsize::new(0),
                 incomplete_probes: AtomicUsize::new(0),
+                executable_probes: AtomicUsize::new(0),
+                mapping_probes: AtomicUsize::new(0),
             }),
             before_probe: None,
         };
@@ -8935,6 +9307,295 @@ mod tests {
                     .all(|candidate| candidate.path.is_dir())
             );
         }
+    }
+
+    #[test]
+    fn mutation_reference_budget_counts_complete_surveys_across_the_requested_batch() {
+        for mode in [DeletionMode::Unlink, DeletionMode::Quarantine] {
+            for confirmed in [false, true] {
+                let (dir, candidate, platform) = late_reference_fixture();
+                let state = Arc::clone(&platform.state);
+                let elapsed_seconds = Arc::new(AtomicUsize::new(0));
+                let elapsed_probe = Arc::clone(&elapsed_seconds);
+                let platform = platform.on_probe(move |_| {
+                    // Charge a complete native observation without making the
+                    // test depend on scheduler speed or sleeping processes.
+                    elapsed_probe.fetch_add(1, Ordering::SeqCst);
+                });
+                let plan = late_coverage_plan(dir.path(), candidate, mode);
+                let executor = DeletionExecutor::new(
+                    DeletionConfig {
+                        max_batch_size: usize::MAX,
+                        circuit_breaker_threshold: u32::MAX,
+                        check_open_files: true,
+                        require_identity: true,
+                        mode,
+                        quarantine_roots: vec![dir.path().to_path_buf()],
+                        ..offline_config()
+                    },
+                    None,
+                )
+                .with_platform(Arc::new(platform));
+                let successful_surveys = if mode == DeletionMode::Quarantine {
+                    3
+                } else {
+                    2
+                };
+                let mut budget =
+                    ReferenceBudget::new(Duration::from_millis(successful_surveys * 1000 + 500));
+                let epoch = Instant::now();
+                let elapsed_clock = Arc::clone(&elapsed_seconds);
+                budget.now = Box::new(move || {
+                    epoch
+                        + Duration::from_secs(
+                            u64::try_from(elapsed_clock.load(Ordering::SeqCst)).unwrap(),
+                        )
+                });
+                let mut prompts = 0;
+                let report = if confirmed {
+                    executor
+                        .execute_confirmed_with_budget(
+                            &plan,
+                            None,
+                            |_, _| {
+                                prompts += 1;
+                                // Human think time lies outside observations
+                                // and must not exhaust a fresh safety survey.
+                                elapsed_seconds.fetch_add(1000, Ordering::SeqCst);
+                                Ok::<_, ()>(DeletionConfirmation::Accept)
+                            },
+                            &budget,
+                        )
+                        .unwrap()
+                } else {
+                    executor.execute_with_budget(&plan, None, None, None, &budget)
+                };
+                assert_eq!(report.items_deleted, 1, "{mode:?}/{confirmed}: {report:?}");
+                assert_eq!(report.items_failed, 0);
+                assert_eq!(report.items_skipped, 3);
+                assert_eq!(
+                    report.skipped_by_reason.get("open_scan_incomplete"),
+                    Some(&2)
+                );
+                assert_eq!(report.skipped_by_reason.get("vetoed"), Some(&1));
+                assert_eq!(report.backoff_candidates.len(), 1);
+                assert!(!report.circuit_breaker_tripped);
+                assert_eq!(state.incomplete_probes.load(Ordering::SeqCst), 0);
+                assert_eq!(
+                    state.probes.load(Ordering::SeqCst),
+                    usize::try_from(successful_surveys + 1).unwrap(),
+                );
+                assert!(budget.remaining.get().is_zero());
+                assert!(!plan.candidates[0].path.exists());
+                assert!(
+                    plan.candidates[1..]
+                        .iter()
+                        .all(|candidate| candidate.path.is_dir())
+                );
+                if mode == DeletionMode::Quarantine {
+                    assert_eq!(report.items_quarantined, 1);
+                    assert_eq!(report.bytes_quarantined, 20);
+                    assert_eq!(report.bytes_freed, 0);
+                    assert_eq!(
+                        QuarantineStore::under(dir.path()).records().unwrap().len(),
+                        1
+                    );
+                } else {
+                    assert_eq!(report.bytes_freed, 20);
+                    assert_eq!(report.items_quarantined, 0);
+                }
+                if confirmed {
+                    assert_eq!(prompts, 2, "budget exhaustion stops later prompts");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mutation_reference_budget_never_starts_native_work_without_an_allowance() {
+        let (_dir, candidate, platform) = late_reference_fixture();
+        let state = Arc::clone(&platform.state);
+        let executor = DeletionExecutor::new(
+            DeletionConfig {
+                check_open_files: true,
+                reference_time_budget: Duration::ZERO,
+                ..offline_config()
+            },
+            None,
+        )
+        .with_platform(Arc::new(platform));
+        let report = executor.execute(&executor.plan(vec![candidate.clone()]), None);
+        assert_eq!(
+            report.skipped_by_reason.get("open_scan_incomplete"),
+            Some(&1)
+        );
+        assert_eq!(state.probes.load(Ordering::SeqCst), 0);
+        assert_eq!(report.items_failed, 0);
+        assert_eq!(report.bytes_freed, 0);
+        assert!(report.backoff_candidates.is_empty());
+        assert!(candidate.path.is_dir());
+    }
+
+    fn await_reference_worker(gate: &ReferenceGate) {
+        let Some(survey) = gate.active.lock().upgrade() else {
+            return;
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !survey.completed.load(Ordering::Acquire) {
+            assert!(
+                Instant::now() < deadline,
+                "released native worker did not finish"
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn mutation_reference_wait_timeout_retains_worker_and_discards_late_result() {
+        let gate = Arc::new(ReferenceGate::default());
+        let (release, blocked) = mpsc::sync_channel(1);
+        let entered = Arc::new(AtomicBool::new(false));
+        let observed = Arc::clone(&entered);
+        let started = Instant::now();
+        let result = gate.collect(started + Duration::from_secs(1), None, move |_| {
+            observed.store(true, Ordering::SeqCst);
+            // A native call may return a complete observation after its
+            // caller has already timed out. That success has no authority.
+            let _ = blocked.recv_timeout(Duration::from_secs(5));
+            (HashSet::from([PathBuf::from("/old-result")]), true)
+        });
+        assert_eq!(result, Err(SkipReason::OpenScanIncomplete));
+        assert!(entered.load(Ordering::SeqCst));
+        assert!(started.elapsed() < Duration::from_secs(3));
+        let next = gate.collect(Instant::now() + Duration::from_secs(5), None, |_| {
+            panic!("a cancelled native call must retain its worker slot")
+        });
+        assert_eq!(next, Err(SkipReason::OpenScanIncomplete));
+        release.send(()).unwrap();
+        await_reference_worker(&gate);
+        let (paths, complete) = gate
+            .collect(Instant::now() + Duration::from_secs(5), None, |_| {
+                (HashSet::from([PathBuf::from("/new-result")]), true)
+            })
+            .unwrap();
+        assert!(complete);
+        assert_eq!(paths, HashSet::from([PathBuf::from("/new-result")]));
+    }
+
+    #[test]
+    fn mutation_reference_wait_observes_stop_at_each_mutation_boundary() {
+        for (mode, phase) in [
+            (DeletionMode::Unlink, "admission"),
+            (DeletionMode::Unlink, "boundary"),
+            (DeletionMode::Unlink, "receipt"),
+            (DeletionMode::Quarantine, "boundary"),
+            (DeletionMode::Quarantine, "quarantine"),
+        ] {
+            for reason in [SkipReason::ShuttingDown, SkipReason::TargetFreeReached] {
+                assert_native_wait_cancellation(mode, phase, reason);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_lines)] // one blocked native operation through each real mutation route
+    fn assert_native_wait_cancellation(
+        mode: DeletionMode,
+        phase: &'static str,
+        reason: SkipReason,
+    ) {
+        let (dir, candidate, platform) = late_reference_fixture();
+        let state = Arc::clone(&platform.state);
+        let root_mtime = fs::metadata(&candidate.path).unwrap().modified().unwrap();
+        let store = QuarantineStore::under(dir.path());
+        let id = crate::scanner::decision_record::stable_decision_id(
+            &candidate.path,
+            candidate.identity,
+            candidate.size_bytes,
+        );
+        let pending = store.root().join(format!("{id}.pending"));
+        let entered = Arc::new(AtomicBool::new(false));
+        let observed = Arc::clone(&entered);
+        let attempted = Arc::new(AtomicBool::new(false));
+        let receipt_seen = Arc::clone(&attempted);
+        let (release, blocked) = mpsc::sync_channel(1);
+        let blocked = parking_lot::Mutex::new(blocked);
+        let platform: Arc<dyn Platform> = Arc::new(platform.on_probe(move |probe| {
+            let at_boundary = match phase {
+                "admission" => probe == 1,
+                "receipt" => receipt_seen.load(Ordering::SeqCst),
+                "quarantine" => pending.is_file(),
+                _ => probe == 2,
+            };
+            if at_boundary {
+                observed.store(true, Ordering::SeqCst);
+                let _ = blocked.lock().recv_timeout(Duration::from_secs(5));
+            }
+        }));
+        let config = DeletionConfig {
+            check_open_files: true,
+            require_identity: true,
+            mode,
+            quarantine_roots: vec![dir.path().to_path_buf()],
+            ..offline_config()
+        };
+        let mut executor =
+            DeletionExecutor::new(config.clone(), None).with_platform(Arc::clone(&platform));
+        let receipts = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        if phase == "receipt" {
+            let captured = Arc::clone(&receipts);
+            executor = executor.with_unlink_receipt(move |_, _, id, outcome| {
+                let event = match outcome {
+                    UnlinkReceiptOutcome::Attempt => {
+                        attempted.store(true, Ordering::SeqCst);
+                        "attempted"
+                    }
+                    UnlinkReceiptOutcome::Cancelled(actual) if actual == reason => "cancelled",
+                    other => panic!("a stopped observation must cancel its receipt: {other:?}"),
+                };
+                captured.lock().push((id.to_owned(), event));
+            });
+        }
+        let skip = |_: &Path| entered.load(Ordering::SeqCst).then_some(reason);
+        let started = Instant::now();
+        let report = executor.execute(&executor.plan(vec![candidate.clone()]), Some(&skip));
+        assert!(entered.load(Ordering::SeqCst));
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert_eq!(
+            report.skipped_by_reason.get(reason.as_str()),
+            Some(&1),
+            "{report:?}"
+        );
+        assert_eq!(report.items_deleted, 0);
+        assert_eq!(report.items_quarantined, 0);
+        assert_eq!(report.items_failed, 0);
+        assert_eq!(report.quarantine_unavailable, 0);
+        assert_eq!(report.bytes_freed, 0);
+        assert_eq!(report.bytes_quarantined, 0);
+        assert!(report.backoff_candidates.is_empty());
+        assert_late_reference_retained(&candidate, &state, root_mtime);
+        assert!(store.records().unwrap().is_empty());
+        if phase == "receipt" {
+            let receipts = receipts.lock();
+            assert_eq!(receipts.len(), 2);
+            assert_eq!(receipts[0].1, "attempted");
+            assert_eq!(receipts[1].1, "cancelled");
+            assert_eq!(receipts[0].0, receipts[1].0);
+        }
+        let probes = state.probes.load(Ordering::SeqCst);
+        let executable_probes = state.executable_probes.load(Ordering::SeqCst);
+        let mapping_probes = state.mapping_probes.load(Ordering::SeqCst);
+        drop(executor);
+        let replacement = DeletionExecutor::new(config, None).with_platform(platform);
+        let held = replacement.execute(&replacement.plan(vec![candidate]), None);
+        assert_eq!(held.skipped_by_reason.get("open_scan_incomplete"), Some(&1));
+        assert_eq!(state.probes.load(Ordering::SeqCst), probes);
+        release.send(()).unwrap();
+        await_reference_worker(&replacement.reference_gate);
+        assert_eq!(
+            state.executable_probes.load(Ordering::SeqCst),
+            executable_probes
+        );
+        assert_eq!(state.mapping_probes.load(Ordering::SeqCst), mapping_probes);
     }
 
     #[test]

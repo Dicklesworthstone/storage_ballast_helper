@@ -661,6 +661,7 @@ Every tunable default and hard-coded limit the daemon runs with, read from the c
 | deletion | `circuit_breaker_threshold` | `5` | Consecutive failures that halt the batch | `src/scanner/deletion.rs` |
 | deletion | `circuit_breaker_cooldown` | `30 s` | Pause after the breaker trips | `src/scanner/deletion.rs` |
 | deletion | `max_batch_size` | `10` | Executor batch cap before the planner applies | `src/scanner/deletion.rs` |
+| deletion | `reference_time_budget` | `120 s` | Cumulative process-reference observation allowance per requested batch | `src/scanner/deletion.rs` |
 | scanner | `max_depth` | `10` | Walker depth limit | `src/core/config.rs` |
 | scanner | `parallelism` | `half the CPU count, at least 1` | Walker threads (computed on the host) | `src/core/config.rs` |
 | scanner | `min_rescan_interval_secs` | `90` | Shortest gap between scans of one root | `src/core/config.rs` |
