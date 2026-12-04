@@ -924,6 +924,7 @@ fn should_backoff_skip(reason: SkipReason) -> bool {
             | SkipReason::BelowThreshold
             | SkipReason::UserDeclined
             | SkipReason::FilesystemReadOnly
+            | SkipReason::OpenScanIncomplete
             | SkipReason::CategorySuspended
             | SkipReason::SourceRootDenied
             | SkipReason::ShuttingDown
@@ -1209,6 +1210,7 @@ impl DeletionExecutor {
         let limit = plan.candidates.len().min(self.config.max_batch_size);
         let vetoes = plan.scope_vetoes();
         let mut consecutive_failures: u32 = 0;
+        let mut reference_coverage_lost = false;
         for (index, candidate) in plan.candidates.iter().take(limit).enumerate() {
             if consecutive_failures >= self.config.circuit_breaker_threshold {
                 report.circuit_breaker_tripped = true;
@@ -1223,6 +1225,10 @@ impl DeletionExecutor {
             if vetoes.get(index) == Some(&true) {
                 report.record_scope_veto(candidate);
                 consecutive_failures = 0;
+                continue;
+            }
+            if reference_coverage_lost {
+                report.record_skip(SkipReason::OpenScanIncomplete);
                 continue;
             }
             let bound_candidate = incremental::bind(candidate);
@@ -1267,6 +1273,12 @@ impl DeletionExecutor {
                 refused: Vec::new(),
             };
             let outcome = self.execute(&one, should_skip);
+            // Per-item confirmation still belongs to one requested batch.
+            // Lost process visibility must not restart an expensive failing
+            // survey for every remaining accepted item.
+            reference_coverage_lost |= outcome
+                .skipped_by_reason
+                .contains_key("open_scan_incomplete");
             consecutive_failures = if outcome.items_failed > 0 {
                 consecutive_failures.saturating_add(1)
             } else {
@@ -1399,6 +1411,7 @@ impl DeletionExecutor {
             None
         };
 
+        let mut reference_coverage_lost = false;
         for (index, candidate) in batch {
             // Circuit breaker: stop immediately on consecutive failures.
             // The daemon's next scan cycle can retry with fresh candidates.
@@ -1417,6 +1430,13 @@ impl DeletionExecutor {
             if vetoes.get(index) == Some(&true) {
                 report.record_scope_veto(candidate);
                 consecutive_failures = 0;
+                continue;
+            }
+            // A late incomplete survey invalidates the remaining admission
+            // evidence. Preserve those candidates without repeating a native
+            // survey per item, including an unlimited emergency batch.
+            if reference_coverage_lost {
+                report.record_skip(SkipReason::OpenScanIncomplete);
                 continue;
             }
             let bound_candidate = incremental::bind(candidate);
@@ -1537,6 +1557,7 @@ impl DeletionExecutor {
                 match self.check_before_mutation(candidate, &mut sacred, renewal) {
                     Ok(metadata) => metadata,
                     Err(reason) => {
+                        reference_coverage_lost |= reason == SkipReason::OpenScanIncomplete;
                         report.record_skip(reason);
                         consecutive_failures = 0;
                         if should_backoff_skip(reason) {
@@ -1589,6 +1610,7 @@ impl DeletionExecutor {
                         incremental_guard = guard;
                     }
                     Err(reason) => {
+                        reference_coverage_lost |= reason == SkipReason::OpenScanIncomplete;
                         self.finish_unlink_receipt(
                             candidate,
                             &metadata,
@@ -1619,6 +1641,7 @@ impl DeletionExecutor {
             let completed_at = Instant::now();
             match outcome {
                 Ok(CheckedDeletion::Skipped(reason)) => {
+                    reference_coverage_lost |= reason == SkipReason::OpenScanIncomplete;
                     report.record_skip(reason);
                     consecutive_failures = 0;
                     if should_backoff_skip(reason) {
@@ -2103,10 +2126,24 @@ impl DeletionExecutor {
         // below: the renewal itself may also block or change the filesystem.
         if let Some(renew_authority) = renew_authority {
             renew_authority(candidate)?;
-            // Renew every content veto, including the bounded sacred
-            // catalog and tracked Git contents. Rechecking only repository,
-            // protection and lease markers would miss a database or a
-            // configured stowaway glob introduced by this last callback.
+        }
+        let renew_references = self.config.check_open_files && !self.config.dry_run;
+        if renew_references {
+            // Reopening an existing descendant need not change this root's
+            // identity or mtime. Batch admission cannot authorize mutation
+            // after a callback, receipt fsync, or quarantine preparation.
+            let (paths, complete) = self.fresh_references_for_batch(std::slice::from_ref(path));
+            if !complete {
+                return Err(SkipReason::OpenScanIncomplete);
+            }
+            if walker::is_path_open_by_ancestor(path, &paths) {
+                return Err(SkipReason::FileOpen);
+            }
+        }
+        if renew_authority.is_some() || renew_references {
+            // The callback and process probe can both outlive content
+            // evidence. Renew every content veto before the final binding
+            // checks, including databases and configured stowaway globs.
             self.check_contents(candidate, &before, sacred)?;
         }
 
@@ -3645,11 +3682,18 @@ fn factors_to_record(f: &ScoreFactors) -> ScoreFactorsRecord {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::platform::pal::{
+        FsStats, MemoryInfo, MockPlatform, MountPoint, PlatformPaths, ServiceManager,
+    };
+    use crate::platform::types::{
+        ExecutablesResult, MappedRegion, OpenFile, OpenFileKind, OpenFileMode, OpenFilesResult,
+    };
     use crate::scanner::active_lease::{ActiveLease, LeasePolicy};
     use crate::scanner::patterns::is_obvious_build_artifact_basename;
     use crate::scanner::patterns::{ArtifactCategory, ArtifactClassification};
     use crate::scanner::scoring::{DecisionOutcome, EvidenceLedger, ScoreFactors};
     use std::borrow::Cow;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     /// For tests about planning and execution, not live process evidence. The
     /// live sweep reads every process on the machine and holds the batch when
@@ -8346,6 +8390,600 @@ mod tests {
         );
         assert!(second.exists());
         drop(handle);
+    }
+
+    struct LateReferenceState {
+        artifact: PathBuf,
+        held: parking_lot::Mutex<Option<fs::File>>,
+        incomplete: AtomicBool,
+        probes: AtomicUsize,
+        incomplete_probes: AtomicUsize,
+    }
+
+    impl LateReferenceState {
+        fn reopen(&self) {
+            *self.held.lock() = Some(fs::File::open(&self.artifact).unwrap());
+        }
+    }
+
+    /// Supply deterministic process evidence while hooks open a real, existing
+    /// descendant. Native collector behavior is covered by the reopen tests
+    /// above; these tests isolate when the executor renews that evidence.
+    struct LateReferencePlatform {
+        inner: MockPlatform,
+        state: Arc<LateReferenceState>,
+        before_probe: Option<Box<dyn Fn(usize) + Send + Sync>>,
+    }
+
+    impl LateReferencePlatform {
+        fn on_probe(mut self, callback: impl Fn(usize) + Send + Sync + 'static) -> Self {
+            self.before_probe = Some(Box::new(callback));
+            self
+        }
+    }
+
+    impl Platform for LateReferencePlatform {
+        fn fs_stats(&self, path: &Path) -> Result<FsStats> {
+            self.inner.fs_stats(path)
+        }
+
+        fn mount_points(&self) -> Result<Vec<MountPoint>> {
+            self.inner.mount_points()
+        }
+
+        fn is_ram_backed(&self, path: &Path) -> Result<bool> {
+            self.inner.is_ram_backed(path)
+        }
+
+        fn default_paths(&self) -> PlatformPaths {
+            self.inner.default_paths()
+        }
+
+        fn memory_info(&self) -> Result<MemoryInfo> {
+            self.inner.memory_info()
+        }
+
+        fn service_manager(&self) -> Box<dyn ServiceManager> {
+            self.inner.service_manager()
+        }
+
+        fn open_files_under(&self, path: &Path) -> Result<OpenFilesResult> {
+            let probe = self.state.probes.fetch_add(1, Ordering::SeqCst) + 1;
+            if let Some(callback) = &self.before_probe {
+                callback(probe);
+            }
+            let files = if self.state.held.lock().is_some() && self.state.artifact.starts_with(path)
+            {
+                vec![OpenFile {
+                    pid: 42,
+                    path: self.state.artifact.clone(),
+                    fd: None,
+                    kind: OpenFileKind::Regular,
+                    mode: OpenFileMode::Read,
+                }]
+            } else {
+                Vec::new()
+            };
+            Ok(if self.state.incomplete.load(Ordering::SeqCst) {
+                self.state.incomplete_probes.fetch_add(1, Ordering::SeqCst);
+                OpenFilesResult::incomplete(files)
+            } else {
+                OpenFilesResult::complete(files)
+            })
+        }
+
+        fn executables_under(&self, path: &Path) -> Result<ExecutablesResult> {
+            self.inner.executables_under(path)
+        }
+
+        fn mmap_regions_under_fresh(&self, path: &Path) -> Result<Vec<MappedRegion>> {
+            self.inner.mmap_regions_under_fresh(path)
+        }
+    }
+
+    fn late_reference_fixture() -> (tempfile::TempDir, CandidacyScore, LateReferencePlatform) {
+        let dir = scratch_dir();
+        let target = dir.path().join("target");
+        let artifact = target.join("debug/deps/existing.o");
+        fs::create_dir_all(artifact.parent().unwrap()).unwrap();
+        fs::write(&artifact, b"retain live artifact").unwrap();
+        let candidate = make_identity_candidate(&target, 20, 0.95);
+        let platform = LateReferencePlatform {
+            inner: MockPlatform::healthy(),
+            state: Arc::new(LateReferenceState {
+                artifact: fs::canonicalize(artifact).unwrap(),
+                held: parking_lot::Mutex::new(None),
+                incomplete: AtomicBool::new(false),
+                probes: AtomicUsize::new(0),
+                incomplete_probes: AtomicUsize::new(0),
+            }),
+            before_probe: None,
+        };
+        (dir, candidate, platform)
+    }
+
+    fn assert_late_reference_retained(
+        candidate: &CandidacyScore,
+        state: &LateReferenceState,
+        root_mtime: std::time::SystemTime,
+    ) {
+        assert_eq!(fs::read(&state.artifact).unwrap(), b"retain live artifact");
+        assert_eq!(
+            walker::identity_for_path(&candidate.path, false).ok(),
+            candidate.identity,
+        );
+        assert_eq!(
+            fs::symlink_metadata(&candidate.path)
+                .unwrap()
+                .modified()
+                .unwrap(),
+            root_mtime,
+            "reopening a descendant must not rely on a root mtime change",
+        );
+    }
+
+    #[test]
+    fn mutation_reference_renewal_after_authorization_preserves_descendants() {
+        for mode in [DeletionMode::Unlink, DeletionMode::Quarantine] {
+            for incomplete in [false, true] {
+                let (dir, candidate, platform) = late_reference_fixture();
+                let state = Arc::clone(&platform.state);
+                let root_mtime = fs::symlink_metadata(&candidate.path)
+                    .unwrap()
+                    .modified()
+                    .unwrap();
+                let executor = DeletionExecutor::new(
+                    DeletionConfig {
+                        check_open_files: true,
+                        require_identity: true,
+                        mode,
+                        quarantine_roots: vec![dir.path().to_path_buf()],
+                        ..offline_config()
+                    },
+                    None,
+                )
+                .with_platform(Arc::new(platform));
+                let authorizations = std::cell::Cell::new(0);
+                let report = executor.execute_with_guard(
+                    &executor.plan(vec![candidate.clone()]),
+                    None,
+                    Some(&|_| {
+                        authorizations.set(authorizations.get() + 1);
+                        if authorizations.get() > 1 {
+                            if incomplete {
+                                state.incomplete.store(true, Ordering::SeqCst);
+                            } else {
+                                state.reopen();
+                            }
+                        }
+                        Ok(())
+                    }),
+                );
+                let reason = if incomplete {
+                    "open_scan_incomplete"
+                } else {
+                    "file_open"
+                };
+                assert!(authorizations.get() > 1);
+                assert_eq!(report.skipped_by_reason.get(reason), Some(&1), "{report:?}");
+                assert_eq!(report.items_deleted, 0);
+                assert_eq!(report.items_quarantined, 0);
+                assert_eq!(report.items_failed, 0);
+                assert_eq!(report.bytes_freed, 0);
+                assert_eq!(report.bytes_quarantined, 0);
+                assert!(report.errors.is_empty());
+                if incomplete {
+                    assert!(report.backoff_candidates.is_empty());
+                }
+                assert!(!QuarantineStore::under(dir.path()).root().exists());
+                assert_late_reference_retained(&candidate, &state, root_mtime);
+            }
+        }
+    }
+
+    #[test]
+    fn mutation_reference_renewal_rechecks_the_checked_entry() {
+        for mode in [DeletionMode::Unlink, DeletionMode::Quarantine] {
+            let (dir, candidate, platform) = late_reference_fixture();
+            let state = Arc::clone(&platform.state);
+            let reopened = Arc::clone(&state);
+            let platform = platform.on_probe(move |probe| {
+                if probe > 1 {
+                    reopened.reopen();
+                }
+            });
+            let root_mtime = fs::symlink_metadata(&candidate.path)
+                .unwrap()
+                .modified()
+                .unwrap();
+            let executor = DeletionExecutor::new(
+                DeletionConfig {
+                    check_open_files: true,
+                    require_identity: true,
+                    mode,
+                    quarantine_roots: vec![dir.path().to_path_buf()],
+                    ..offline_config()
+                },
+                None,
+            )
+            .with_platform(Arc::new(platform));
+            let error = executor
+                .delete_candidate_checked(&candidate, Some(&HashSet::new()))
+                .unwrap_err();
+            assert!(matches!(error, SbhError::SafetyVeto { reason, .. }
+                if reason == SkipReason::FileOpen.explanation()));
+            assert_late_reference_retained(&candidate, &state, root_mtime);
+            assert!(!QuarantineStore::under(dir.path()).root().exists());
+        }
+    }
+
+    #[test]
+    fn mutation_reference_renewal_cancels_receipts_after_descendants_reopen() {
+        for checked in [false, true] {
+            let (_dir, candidate, platform) = late_reference_fixture();
+            let state = Arc::clone(&platform.state);
+            let reopened = Arc::clone(&state);
+            let root_mtime = fs::symlink_metadata(&candidate.path)
+                .unwrap()
+                .modified()
+                .unwrap();
+            let events = Arc::new(parking_lot::Mutex::new(Vec::new()));
+            let captured = Arc::clone(&events);
+            let executor = DeletionExecutor::new(
+                DeletionConfig {
+                    check_open_files: true,
+                    require_identity: true,
+                    ..offline_config()
+                },
+                None,
+            )
+            .with_platform(Arc::new(platform))
+            .with_unlink_receipt(move |_, _, id, outcome| {
+                let phase = match outcome {
+                    UnlinkReceiptOutcome::Attempt => {
+                        reopened.reopen();
+                        "attempted"
+                    }
+                    UnlinkReceiptOutcome::Cancelled(SkipReason::FileOpen) => "cancelled",
+                    other => panic!("a reopened descendant must cancel the attempt: {other:?}"),
+                };
+                captured.lock().push((id.to_owned(), phase));
+            });
+            if checked {
+                assert!(matches!(
+                    executor.delete_candidate_checked(&candidate, Some(&HashSet::new())),
+                    Err(SbhError::SafetyVeto { reason, .. })
+                        if reason == SkipReason::FileOpen.explanation(),
+                ));
+            } else {
+                let report = executor.execute(&executor.plan(vec![candidate.clone()]), None);
+                assert_eq!(
+                    report.skipped_by_reason.get("file_open"),
+                    Some(&1),
+                    "{report:?}"
+                );
+                assert_eq!(report.items_deleted, 0);
+                assert_eq!(report.items_failed, 0);
+                assert_eq!(report.bytes_freed, 0);
+            }
+            let events = events.lock();
+            assert_eq!(events.len(), 2);
+            assert_eq!(events[0].1, "attempted");
+            assert_eq!(events[1].1, "cancelled");
+            assert_eq!(events[0].0, events[1].0);
+            assert_late_reference_retained(&candidate, &state, root_mtime);
+        }
+    }
+
+    #[test]
+    fn mutation_reference_renewal_after_quarantine_preparation_retains_source() {
+        let (dir, candidate, platform) = late_reference_fixture();
+        let state = Arc::clone(&platform.state);
+        let reopened = Arc::clone(&state);
+        let root_mtime = fs::symlink_metadata(&candidate.path)
+            .unwrap()
+            .modified()
+            .unwrap();
+        let store = QuarantineStore::under(dir.path());
+        let id = crate::scanner::decision_record::stable_decision_id(
+            &candidate.path,
+            candidate.identity,
+            candidate.size_bytes,
+        );
+        let pending = store.root().join(format!("{id}.pending"));
+        let prepared_seen = Arc::new(AtomicBool::new(false));
+        let prepared = Arc::clone(&prepared_seen);
+        let during_preparation = pending.clone();
+        let platform = platform.on_probe(move |_| {
+            if during_preparation.is_file() {
+                prepared.store(true, Ordering::SeqCst);
+                reopened.reopen();
+            }
+        });
+        let executor = DeletionExecutor::new(
+            DeletionConfig {
+                check_open_files: true,
+                require_identity: true,
+                mode: DeletionMode::Quarantine,
+                quarantine_roots: vec![dir.path().to_path_buf()],
+                ..offline_config()
+            },
+            None,
+        )
+        .with_platform(Arc::new(platform));
+        let report = executor.execute(&executor.plan(vec![candidate.clone()]), None);
+        assert!(prepared_seen.load(Ordering::SeqCst));
+        assert_eq!(
+            report.skipped_by_reason.get("file_open"),
+            Some(&1),
+            "{report:?}"
+        );
+        assert_eq!(report.items_deleted, 0);
+        assert_eq!(report.items_quarantined, 0);
+        assert_eq!(report.quarantine_unavailable, 0);
+        assert_eq!(report.items_failed, 0);
+        assert_eq!(report.bytes_freed, 0);
+        assert_eq!(report.bytes_quarantined, 0);
+        assert!(report.errors.is_empty());
+        assert!(store.records().unwrap().is_empty());
+        assert!(!pending.exists());
+        assert_late_reference_retained(&candidate, &state, root_mtime);
+    }
+
+    #[test]
+    fn mutation_reference_renewal_rechecks_content_after_the_probe() {
+        for mode in [DeletionMode::Unlink, DeletionMode::Quarantine] {
+            let (dir, candidate, platform) = late_reference_fixture();
+            let state = Arc::clone(&platform.state);
+            let database = state.artifact.parent().unwrap().join("operator.db");
+            let introduced = database.clone();
+            let platform = platform.on_probe(move |probe| {
+                if probe > 1 {
+                    fs::write(&introduced, b"operator database").unwrap();
+                }
+            });
+            let root_mtime = fs::symlink_metadata(&candidate.path)
+                .unwrap()
+                .modified()
+                .unwrap();
+            let executor = DeletionExecutor::new(
+                DeletionConfig {
+                    check_open_files: true,
+                    require_identity: true,
+                    mode,
+                    quarantine_roots: vec![dir.path().to_path_buf()],
+                    ..offline_config()
+                },
+                None,
+            )
+            .with_platform(Arc::new(platform));
+            let report = executor.execute(&executor.plan(vec![candidate.clone()]), None);
+            assert_eq!(
+                report.skipped_by_reason.get("sacred_stowaway"),
+                Some(&1),
+                "{report:?}"
+            );
+            assert_eq!(report.items_deleted, 0);
+            assert_eq!(report.items_failed, 0);
+            assert_eq!(report.bytes_freed, 0);
+            assert_eq!(fs::read(database).unwrap(), b"operator database");
+            assert_late_reference_retained(&candidate, &state, root_mtime);
+            assert!(!QuarantineStore::under(dir.path()).root().exists());
+        }
+    }
+
+    #[test]
+    fn mutation_reference_renewal_only_probes_enabled_mutations() {
+        for mode in [DeletionMode::Unlink, DeletionMode::Quarantine] {
+            for (check_open_files, dry_run) in [(false, false), (true, false), (true, true)] {
+                let (dir, candidate, platform) = late_reference_fixture();
+                let state = Arc::clone(&platform.state);
+                let executor = DeletionExecutor::new(
+                    DeletionConfig {
+                        check_open_files,
+                        dry_run,
+                        require_identity: true,
+                        mode,
+                        quarantine_roots: vec![dir.path().to_path_buf()],
+                        ..offline_config()
+                    },
+                    None,
+                )
+                .with_platform(Arc::new(platform));
+                let report = executor.execute(&executor.plan(vec![candidate.clone()]), None);
+                assert_eq!(report.items_failed, 0, "{report:?}");
+                assert_eq!(report.items_skipped, 0, "{report:?}");
+                if dry_run {
+                    assert_eq!(report.items_would_delete, 1);
+                    assert_eq!(report.items_deleted, 0);
+                    assert!(candidate.path.is_dir());
+                } else {
+                    assert_eq!(report.items_deleted, 1, "{report:?}");
+                    assert!(!candidate.path.exists());
+                }
+                let probes = state.probes.load(Ordering::SeqCst);
+                if check_open_files && !dry_run {
+                    assert!(probes > 1, "admission must be renewed before mutation");
+                } else {
+                    assert_eq!(
+                        probes, 0,
+                        "disabled checks and previews must not scan processes"
+                    );
+                }
+            }
+        }
+    }
+
+    fn late_coverage_plan(root: &Path, late: CandidacyScore, mode: DeletionMode) -> DeletionPlan {
+        let [first, later, mut vetoed] = ["first", "later", "vetoed"].map(|name| {
+            let target = root.join(name).join("target");
+            let artifact = target.join("debug/deps/existing.o");
+            fs::create_dir_all(artifact.parent().unwrap()).unwrap();
+            fs::write(artifact, b"retain live artifact").unwrap();
+            make_identity_candidate(&target, 20, 0.95)
+        });
+        vetoed.vetoed = true;
+        vetoed.veto_reason = Some("fixture hard veto".into());
+        DeletionPlan {
+            candidates: vec![first, late, later, vetoed],
+            total_reclaimable_bytes: 80,
+            estimated_items: 4,
+            mode,
+            refused: Vec::new(),
+        }
+    }
+
+    fn assert_late_coverage_report(
+        report: &DeletionReport,
+        plan: &DeletionPlan,
+        state: &LateReferenceState,
+    ) {
+        assert_eq!(report.items_deleted, 1, "{report:?}");
+        assert_eq!(report.items_skipped, 3);
+        assert_eq!(report.items_failed, 0);
+        assert_eq!(
+            report.skipped_by_reason.get("open_scan_incomplete"),
+            Some(&2)
+        );
+        assert_eq!(report.skipped_by_reason.get("vetoed"), Some(&1));
+        assert!(report.errors.is_empty());
+        assert!(!report.circuit_breaker_tripped);
+        assert_eq!(report.backoff_candidates.len(), 1);
+        assert_eq!(report.backoff_candidates[0].path, plan.candidates[3].path);
+        assert_eq!(
+            state.incomplete_probes.load(Ordering::SeqCst),
+            1,
+            "the batch must not repeat a native survey after coverage is lost",
+        );
+        assert!(!plan.candidates[0].path.exists());
+        for candidate in &plan.candidates[1..] {
+            assert_eq!(
+                fs::read(candidate.path.join("debug/deps/existing.o")).unwrap(),
+                b"retain live artifact",
+            );
+        }
+        if plan.mode == DeletionMode::Quarantine {
+            assert_eq!(report.items_quarantined, 1);
+            assert_eq!(report.bytes_quarantined, 20);
+            assert_eq!(report.bytes_freed, 0);
+            assert_eq!(report.quarantine_unavailable, 0);
+        } else {
+            assert_eq!(report.bytes_freed, 20);
+            assert_eq!(report.items_quarantined, 0);
+        }
+    }
+
+    fn with_coverage_loss_receipt(
+        executor: DeletionExecutor,
+        state: Arc<LateReferenceState>,
+        path: PathBuf,
+        cancelled: Arc<AtomicBool>,
+    ) -> DeletionExecutor {
+        executor.with_unlink_receipt(move |candidate, _, _, outcome| {
+            if candidate.path == path {
+                match outcome {
+                    UnlinkReceiptOutcome::Attempt => state.incomplete.store(true, Ordering::SeqCst),
+                    UnlinkReceiptOutcome::Cancelled(SkipReason::OpenScanIncomplete) => {
+                        cancelled.store(true, Ordering::SeqCst);
+                    }
+                    other => panic!("coverage loss must cancel this unlink: {other:?}"),
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn mutation_reference_renewal_stops_the_batch_after_late_coverage_loss() {
+        for (phase, confirmed) in [
+            ("authorization", false),
+            ("receipt", false),
+            ("quarantine", false),
+            ("receipt", true),
+            ("quarantine", true),
+        ] {
+            let (dir, candidate, platform) = late_reference_fixture();
+            let state = Arc::clone(&platform.state);
+            let mode = if phase == "quarantine" {
+                DeletionMode::Quarantine
+            } else {
+                DeletionMode::Unlink
+            };
+            let plan = late_coverage_plan(dir.path(), candidate.clone(), mode);
+            let store = QuarantineStore::under(dir.path());
+            let id = crate::scanner::decision_record::stable_decision_id(
+                &candidate.path,
+                candidate.identity,
+                candidate.size_bytes,
+            );
+            let pending = store.root().join(format!("{id}.pending"));
+            let observed_pending = pending.clone();
+            let probe_state = Arc::clone(&state);
+            let platform = platform.on_probe(move |_| {
+                if phase == "quarantine" && observed_pending.is_file() {
+                    probe_state.incomplete.store(true, Ordering::SeqCst);
+                }
+            });
+            let mut executor = DeletionExecutor::new(
+                DeletionConfig {
+                    check_open_files: true,
+                    require_identity: true,
+                    mode,
+                    max_batch_size: usize::MAX,
+                    quarantine_roots: vec![dir.path().to_path_buf()],
+                    ..offline_config()
+                },
+                None,
+            )
+            .with_platform(Arc::new(platform));
+            let cancelled = Arc::new(AtomicBool::new(false));
+            if phase == "receipt" {
+                executor = with_coverage_loss_receipt(
+                    executor,
+                    Arc::clone(&state),
+                    candidate.path.clone(),
+                    Arc::clone(&cancelled),
+                );
+            }
+            let authorizations = std::cell::Cell::new(0);
+            let confirmations = std::cell::Cell::new(0);
+            let report = if confirmed {
+                executor
+                    .execute_confirmed(&plan, None, |_, _| {
+                        confirmations.set(confirmations.get() + 1);
+                        Ok::<_, ()>(DeletionConfirmation::Accept)
+                    })
+                    .unwrap()
+            } else {
+                executor.execute_with_guard(
+                    &plan,
+                    None,
+                    Some(&|current| {
+                        if phase == "authorization" && current.path == candidate.path {
+                            authorizations.set(authorizations.get() + 1);
+                            if authorizations.get() > 1 {
+                                state.incomplete.store(true, Ordering::SeqCst);
+                            }
+                        }
+                        Ok(())
+                    }),
+                )
+            };
+            assert_late_coverage_report(&report, &plan, &state);
+            if confirmed {
+                assert_eq!(
+                    confirmations.get(),
+                    2,
+                    "lost coverage must not prompt for later items"
+                );
+            }
+            if phase == "receipt" {
+                assert!(cancelled.load(Ordering::SeqCst));
+            }
+            if phase == "quarantine" {
+                assert_eq!(store.records().unwrap().len(), 1);
+                assert!(!pending.exists());
+            }
+        }
     }
 
     #[test]
