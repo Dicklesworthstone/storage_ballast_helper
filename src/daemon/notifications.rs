@@ -39,6 +39,9 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 /// Special-location horizons and ordinary disk pressure can cover one mount
 /// but have different transitions, retry receipts and episode lifetimes.
 pub(super) const SPECIAL_LOCATION_ALERT_SCOPE: &str = "special_location_pressure";
+/// Filesystem recovery is an ongoing condition on one mount. Its shared
+/// error code must not combine partial receipts from unrelated filesystems.
+const MOUNT_RECOVERY_ALERT_SCOPE: &str = "mount_recovery";
 
 // ──────────────────── notification level ────────────────────
 
@@ -1425,6 +1428,29 @@ impl NotificationManager {
         event: &NotificationEvent,
     ) -> NotificationDispatchOutcome {
         self.notify_at(event, Instant::now())
+    }
+
+    /// Keep the existing recovery error on the wire while retaining delivery
+    /// receipts and ordinary cooldowns independently for each affected mount.
+    pub(super) fn notify_mount_recovery(
+        &mut self,
+        mount: &Path,
+        event: &NotificationEvent,
+    ) -> NotificationDispatchOutcome {
+        self.dispatch_at(
+            event,
+            Instant::now(),
+            true,
+            (
+                MOUNT_RECOVERY_ALERT_SCOPE,
+                NotificationSubject::Named(mount.to_string_lossy().into_owned()),
+            ),
+        )
+    }
+
+    /// End one recovery episode without bypassing destination cooldowns.
+    pub(super) fn forget_mount_recovery(&mut self, mount: &Path) {
+        self.forget_pending(MOUNT_RECOVERY_ALERT_SCOPE, &mount.to_string_lossy());
     }
 
     /// Keep the display mount on the event while tracking delivery for its
@@ -2981,6 +3007,95 @@ mod tests {
         };
         assert!(!delivery.revoked.load(Ordering::Acquire));
         delivery.event
+    }
+
+    #[test]
+    fn mount_recovery_retries_keep_each_mounts_channel_receipts() {
+        for interval in [0, 300] {
+            let mut config = partial_notification_config();
+            config.urgent_notify_interval_secs = interval;
+            let (mut manager, queues) = queued_notification_manager(&config);
+            occupy_notification_queue(&manager, 1);
+            let incidents = ["/first", "/second"].map(|mount| {
+                (
+                    Path::new(mount),
+                    NotificationEvent::Error {
+                        code: "SBH-2004".into(),
+                        message: format!("mount {mount} refused writes"),
+                    },
+                )
+            });
+
+            for (mount, event) in &incidents {
+                assert_eq!(
+                    manager.notify_mount_recovery(mount, event),
+                    NotificationDispatchOutcome::Unavailable
+                );
+                assert_eq!(take_notification(&queues[0]).summary(), event.summary());
+                assert_eq!(
+                    manager.notify_mount_recovery(mount, event),
+                    NotificationDispatchOutcome::Unavailable
+                );
+                assert!(queues[0].is_empty(), "successful channels are not repeated");
+            }
+            assert!(matches!(queues[1].try_recv().unwrap(), Dispatch::Drain(_)));
+            for (mount, event) in &incidents {
+                assert_eq!(
+                    manager.notify_mount_recovery(mount, event),
+                    NotificationDispatchOutcome::Accepted
+                );
+                assert_eq!(take_notification(&queues[1]).summary(), event.summary());
+                assert!(queues[0].is_empty(), "each mount retains its own receipt");
+            }
+
+            let (mount, event) = &incidents[0];
+            manager.forget_mount_recovery(mount);
+            assert_eq!(
+                manager.notify_mount_recovery(mount, event),
+                if interval == 0 {
+                    NotificationDispatchOutcome::Accepted
+                } else {
+                    NotificationDispatchOutcome::Throttled
+                },
+                "a new recovery episode retains the configured destination cooldown"
+            );
+            for queue in &queues {
+                if interval == 0 {
+                    assert_eq!(take_notification(queue).summary(), event.summary());
+                } else {
+                    assert!(queue.is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mount_recovery_forgets_partial_receipts_when_an_episode_ends() {
+        let (mut manager, queues) = queued_notification_manager(&partial_notification_config());
+        occupy_notification_queue(&manager, 1);
+        let mount = Path::new("/recovering");
+        let event = NotificationEvent::Error {
+            code: "SBH-2004".into(),
+            message: "first incident".into(),
+        };
+        assert_eq!(
+            manager.notify_mount_recovery(mount, &event),
+            NotificationDispatchOutcome::Unavailable
+        );
+        assert_eq!(take_notification(&queues[0]).summary(), event.summary());
+        manager.forget_mount_recovery(mount);
+        assert!(matches!(queues[1].try_recv().unwrap(), Dispatch::Drain(_)));
+        let next = NotificationEvent::Error {
+            code: "SBH-2004".into(),
+            message: "new incident after recovery".into(),
+        };
+        assert_eq!(
+            manager.notify_mount_recovery(mount, &next),
+            NotificationDispatchOutcome::Accepted
+        );
+        for queue in &queues {
+            assert_eq!(take_notification(queue).summary(), next.summary());
+        }
     }
 
     #[test]

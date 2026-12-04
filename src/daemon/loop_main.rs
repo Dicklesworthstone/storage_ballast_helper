@@ -4321,6 +4321,11 @@ impl MountMonitor {
 
 // ──────────────────── main daemon struct ────────────────────
 
+struct MountRecoveryNotification {
+    event: NotificationEvent,
+    accepted: bool,
+}
+
 /// The monitoring daemon: orchestrates all sbh components.
 // Discovery, cleanup, swap pressure, and permission logging have independent lifecycles.
 #[allow(clippy::struct_excessive_bools)]
@@ -4368,6 +4373,10 @@ pub struct MonitoringDaemon {
     deferred_quarantine_recovery_incidents: Vec<RecoveryIncident>,
     /// One retained native recovery probe per mount, with a fixed global cap.
     recovery_probes: BackgroundProbes<RecoveryProbeKey>,
+    /// Recovery incidents stay eligible until every notification queue accepts
+    /// them. Keep accepted episodes for destination reloads, without relogging
+    /// the incident or repeating its reserve-release action.
+    recovery_notifications: HashMap<PathBuf, MountRecoveryNotification>,
     /// Policy transitions already logged as `policy_transition` events
     /// (a cursor into `PolicyEngine::transitions_total`).
     policy_transitions_seen: u64,
@@ -6883,6 +6892,7 @@ impl MonitoringDaemon {
             deferred_worker_report: None,
             deferred_quarantine_recovery_incidents: Vec::new(),
             recovery_probes: BackgroundProbes::default(),
+            recovery_notifications: HashMap::new(),
             policy_transitions_seen: 0,
             floor_limited: HashSet::new(),
             reclaim_alerts: AlertThrottle::default(),
@@ -8269,6 +8279,7 @@ impl MonitoringDaemon {
                         .map_err(|error| error.to_string())
                 }
                 Err(_) => {
+                    self.interrupt_ballast_burst_windows(&completed.pool_mount);
                     self.ballast_coordinator
                         .invalidate_pool_inventory(&completed.pool_mount);
                     self.ballast_reserve_monitor
@@ -9062,6 +9073,7 @@ impl MonitoringDaemon {
                         break;
                     }
                     self.report_pressure_outage_alerts();
+                    self.retry_mount_recovery_notifications();
                     self.sleep_with_memory_pressure_events(
                         &memory_pressure_rx,
                         self.last_pressure_level,
@@ -9973,6 +9985,8 @@ impl MonitoringDaemon {
                 self.ballast_reserve_monitor.invalidate(&pool_mount);
                 self.release_controller.reset_effectiveness(&pool_mount);
                 self.mount_controllers.remove(&mount_path);
+                self.recovery_notifications.remove(&mount_path);
+                self.notification_manager.forget_mount_recovery(&mount_path);
                 self.pending_recovery.remove(&mount_path);
                 self.recovery_probes.cancel_mount(&mount_path);
                 self.catalog_root_cache.remove(&mount_path);
@@ -10291,11 +10305,7 @@ impl MonitoringDaemon {
             // Native sample times, not cache-hit ticks, delimit the measured
             // peak-growth windows used for reserve sizing.
             if fresh {
-                self.burst_stats.observe(
-                    &mount_path,
-                    sample.collected_at,
-                    stats.total_bytes.saturating_sub(stats.available_bytes),
-                );
+                self.observe_burst_sample(&mount_path, &sample);
             }
             self.pressure_observation_recovery
                 .observe_level(&sample, response.level);
@@ -11123,6 +11133,8 @@ impl MonitoringDaemon {
                 self.emergency_mounts.remove(&mount);
             }
         }
+
+        self.retry_mount_recovery_notifications();
 
         // Collect predictive reserve intents at every physical level before
         // starting workers or same-pool cleanup. Yellow's ordinary behavior
@@ -12026,11 +12038,42 @@ impl MonitoringDaemon {
             code: "SBH-2004".to_string(),
             message: message.clone(),
         });
-        self.notification_manager.notify(&NotificationEvent::Error {
-            code: "SBH-2004".to_string(),
-            message,
-        });
+        self.notification_manager.forget_mount_recovery(mount);
+        self.recovery_notifications.insert(
+            mount.to_path_buf(),
+            MountRecoveryNotification {
+                event: NotificationEvent::Error {
+                    code: "SBH-2004".to_string(),
+                    message,
+                },
+                accepted: false,
+            },
+        );
         released
+    }
+
+    /// Missing samples do not prove recovery. The controller's confirmed
+    /// transition retires its episode; retries only enqueue its original alert.
+    fn retry_mount_recovery_notifications(&mut self) {
+        use crate::daemon::notifications::NotificationDispatchOutcome;
+
+        self.recovery_notifications.retain(|mount, notification| {
+            if !self
+                .mount_controllers
+                .get(mount)
+                .is_some_and(|controller| controller.state() == MountState::Recovery)
+            {
+                self.notification_manager.forget_mount_recovery(mount);
+                return false;
+            }
+            if !notification.accepted {
+                notification.accepted = self
+                    .notification_manager
+                    .notify_mount_recovery(mount, &notification.event)
+                    == NotificationDispatchOutcome::Accepted;
+            }
+            true
+        });
     }
 
     /// Recovery may outlive a busy pool lock or an initially empty inventory.
@@ -12148,6 +12191,68 @@ impl MonitoringDaemon {
         }
     }
 
+    /// Learn workload growth only outside our own reserve allocations. Busy
+    /// workers retain their slots even after cancellation; a delayed native
+    /// result must not turn ballast writes into demand for more ballast.
+    fn observe_burst_sample(&mut self, mount: &Path, sample: &FsStatsSample) {
+        let pool = self.pool_mount(mount);
+        if self.ballast_replenisher.busy_mount(&pool) || self.ballast_control.busy_mount(&pool) {
+            // Pause until the receipt says whether any growth happened. A
+            // proved no-op must not erase a window on each full-pool check.
+            return;
+        }
+        self.burst_stats.observe_with_max_gap(
+            mount,
+            sample.collected_at,
+            sample
+                .stats
+                .total_bytes
+                .saturating_sub(sample.stats.available_bytes),
+            Self::filesystem_observation_max_age(&self.config),
+        );
+    }
+
+    /// An allocation can finish entirely between pressure samples. Invalidate
+    /// its unfinished window on every observed alias and require a baseline
+    /// collected after completion, including when the worker failed or panicked.
+    fn interrupt_ballast_burst_windows(&mut self, pool: &Path) {
+        let mounts: Vec<_> = self
+            .burst_stats
+            .mounts()
+            .filter(|(mount, _)| self.pool_mount(mount) == pool)
+            .map(|(mount, _)| mount.to_path_buf())
+            .chain(std::iter::once(pool.to_path_buf()))
+            .collect();
+        let now = Instant::now();
+        for mount in mounts {
+            self.burst_stats.interrupt_window(&mount, now);
+        }
+    }
+
+    /// The configured size remains a minimum. Completed burst windows can
+    /// raise a physical pool's live target, using the largest estimate among
+    /// aliases rather than summing several views of the same filesystem.
+    fn refresh_burst_reserve_target(&mut self, pool: &Path) {
+        let Some(file_size) = self
+            .ballast_coordinator
+            .pool_for_mount(pool)
+            .map(crate::ballast::coordinator::BallastPool::file_size_bytes)
+        else {
+            return;
+        };
+        let target = self
+            .burst_stats
+            .mounts()
+            .filter(|(mount, _)| self.pool_mount(mount) == pool)
+            .filter_map(|(mount, _)| self.burst_stats.automatic_estimate(mount, file_size))
+            .map(|estimate| estimate.bytes)
+            .max();
+        if target.is_some_and(|bytes| self.ballast_coordinator.raise_reserve_target(pool, bytes)) {
+            self.ballast_reserve_monitor.invalidate(pool);
+            self.self_monitor.force_next_write();
+        }
+    }
+
     /// Admit one background reserve validation/refill after the pool's cooldown.
     /// Returns whether the worker started, never speculative creation credit.
     fn maybe_replenish_pool(
@@ -12184,6 +12289,7 @@ impl MonitoringDaemon {
                 .push(BallastRefillBlocker::WorkerBusy);
             return false;
         }
+        self.refresh_burst_reserve_target(&pool_mount);
         let Some(pool) = self.ballast_coordinator.pool_for_mount(&pool_mount) else {
             return false;
         };
@@ -12236,6 +12342,7 @@ impl MonitoringDaemon {
         while let Some((mount, completed)) = self.ballast_replenisher.poll() {
             self.initial_provision.remove(&mount);
             let Ok((task, result)) = completed else {
+                self.interrupt_ballast_burst_windows(&mount);
                 eprintln!(
                     "[SBH-BALLAST] refill worker panicked; the next paced attempt will revalidate the pool"
                 );
@@ -12253,6 +12360,12 @@ impl MonitoringDaemon {
         result: &Result<ProvisionReport>,
     ) {
         let pool_mount = task.mount().to_path_buf();
+        if !result
+            .as_ref()
+            .is_ok_and(|report| report.files_created == 0 && report.errors.is_empty())
+        {
+            self.interrupt_ballast_burst_windows(&pool_mount);
+        }
         let initial = task.is_initial_provision();
         let observation = task.inventory_observation();
         let current = self.ballast_coordinator.finish_replenishment(task);
@@ -13103,6 +13216,9 @@ impl MonitoringDaemon {
         self.pressure_notifications.rearm_notifications();
         self.quota_notifications.rearm_notifications();
         self.last_reclaim_notify.clear();
+        for notification in self.recovery_notifications.values_mut() {
+            notification.accepted = false;
+        }
         for (notified, _) in self.last_special_notify.values_mut() {
             *notified = PressureLevel::Green;
         }
@@ -21356,6 +21472,205 @@ mod tests {
         wait_for_ballast_release_evidence(daemon, &mount);
         daemon.mount_monitors.clear();
         (fixture, mount)
+    }
+
+    #[cfg(unix)]
+    fn mount_recovery_notification_fixture() -> (
+        RegretDaemonFixture,
+        PathBuf,
+        crate::daemon::notifications::NotificationConfig,
+    ) {
+        use crate::daemon::notifications::{FileConfig, NotificationConfig};
+
+        let (mut fixture, mount) = recovery_reserve_fixture();
+        // Recovery reporting is independent of permission to mutate reserve.
+        fixture.daemon.config.scanner.dry_run = true;
+        let config = NotificationConfig {
+            enabled: false,
+            channels: vec!["file".into()],
+            min_notify_interval_secs: 0,
+            urgent_notify_interval_secs: 0,
+            file: FileConfig {
+                path: fixture
+                    .directory
+                    .path()
+                    .join("recovery-notifications.jsonl"),
+            },
+            ..NotificationConfig::default()
+        };
+        fixture.daemon.reload_notification_config(&config);
+        (fixture, mount, config)
+    }
+
+    #[cfg(unix)]
+    fn mount_recovery_notification_tick(
+        daemon: &mut MonitoringDaemon,
+        mount: &Path,
+        new_incident: bool,
+    ) {
+        if new_incident {
+            daemon.pending_recovery.insert(mount.to_path_buf());
+        }
+        let tick = quarantine_tick(PressureLevel::Critical, mount);
+        let (scan_tx, scan_rx) = bounded(4);
+        let (del_tx, _del_rx) = bounded(4);
+        daemon.mount_responses = vec![tick.clone()];
+        daemon.handle_pressure(&tick.response, &scan_tx, &scan_rx, &del_tx);
+        assert_eq!(
+            daemon.mount_controllers[mount].state(),
+            MountState::Recovery
+        );
+        assert!(scan_rx.is_empty(), "an alert retry cannot dispatch cleanup");
+        assert!(!daemon.last_tick_cleanup_ran);
+    }
+
+    #[cfg(unix)]
+    fn confirm_mount_recovery(daemon: &mut MonitoringDaemon, mount: &Path) {
+        let decision = daemon
+            .mount_controllers
+            .get_mut(mount)
+            .unwrap()
+            .observe(MountTickInput {
+                level: PressureLevel::Green,
+                urgency: 0.0,
+                free_pct: 80.0,
+                seconds_to_red: None,
+                prediction_confident: false,
+                surface: MountSurface {
+                    configured_roots: 1,
+                    ..Default::default()
+                },
+                releasable_ballast: false,
+                recovery_needed: false,
+                recovery_probe_ok: Some(true),
+                wake: WakeSignals::default(),
+                now: Instant::now(),
+            });
+        assert_eq!(decision.state, MountState::Maintain);
+        daemon.retry_mount_recovery_notifications();
+        assert!(!daemon.recovery_notifications.contains_key(mount));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mount_recovery_notifications_retry_rejected_delivery_without_relogging() {
+        let (mut fixture, mount, mut config) = mount_recovery_notification_fixture();
+        let daemon = &mut fixture.daemon;
+        for new_incident in [true, false, false] {
+            mount_recovery_notification_tick(daemon, &mount, new_incident);
+            assert!(!daemon.recovery_notifications[&mount].accepted);
+        }
+        assert!(!config.file.path.exists());
+
+        // A failed pressure observation does not prove that the filesystem
+        // recovered. The outage path uses this same native-I/O-free retry.
+        config.enabled = true;
+        daemon.reload_notification_config(&config);
+        daemon.mount_responses.clear();
+        daemon.retry_mount_recovery_notifications();
+        assert!(daemon.recovery_notifications[&mount].accepted);
+        for _ in 0..3 {
+            mount_recovery_notification_tick(daemon, &mount, false);
+        }
+        assert!(daemon.notification_manager.drain(Duration::from_secs(2)));
+        let delivered: Vec<Value> = std::fs::read_to_string(&config.file.path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .filter(|event: &Value| event["type"] == "error")
+            .collect();
+        assert_eq!(delivered.len(), 1, "{delivered:?}");
+        assert_eq!(delivered[0]["code"], "SBH-2004");
+        assert!(
+            delivered[0]["message"]
+                .as_str()
+                .unwrap()
+                .contains(mount.to_string_lossy().as_ref())
+        );
+
+        fixture.flush_logger();
+        let incidents = std::fs::read_to_string(fixture.directory.path().join("activity.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|event| {
+                event["error_code"] == "SBH-2004"
+                    && event["error_message"].as_str().is_some_and(|message| {
+                        message.contains("refused writes (read-only or out of metadata space)")
+                    })
+            })
+            .count();
+        assert_eq!(
+            incidents, 1,
+            "rejected delivery never repeats the incident log"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mount_recovery_notifications_retire_recovered_episodes_and_rearm_reentry() {
+        let (mut fixture, mount, mut config) = mount_recovery_notification_fixture();
+        let daemon = &mut fixture.daemon;
+        mount_recovery_notification_tick(daemon, &mount, true);
+        assert!(!daemon.recovery_notifications[&mount].accepted);
+        confirm_mount_recovery(daemon, &mount);
+
+        config.enabled = true;
+        daemon.reload_notification_config(&config);
+        daemon.retry_mount_recovery_notifications();
+        assert!(
+            !config.file.path.exists(),
+            "an ended incident cannot reappear"
+        );
+
+        for _ in 0..2 {
+            mount_recovery_notification_tick(daemon, &mount, true);
+            assert!(daemon.recovery_notifications[&mount].accepted);
+            mount_recovery_notification_tick(daemon, &mount, false);
+            confirm_mount_recovery(daemon, &mount);
+        }
+        assert!(daemon.notification_manager.drain(Duration::from_secs(2)));
+        let delivered: Vec<Value> = std::fs::read_to_string(&config.file.path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .filter(|event: &Value| event["code"] == "SBH-2004")
+            .collect();
+        assert_eq!(delivered.len(), 2, "each new recovery episode is reported");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mount_recovery_notifications_follow_reloaded_destinations() {
+        let (mut fixture, mount, mut config) = mount_recovery_notification_fixture();
+        let daemon = &mut fixture.daemon;
+        config.enabled = true;
+        daemon.reload_notification_config(&config);
+        mount_recovery_notification_tick(daemon, &mount, true);
+        assert!(daemon.notification_manager.drain(Duration::from_secs(2)));
+        let original = config.file.path.clone();
+        config.file.path = original.with_file_name("replacement-recovery-notifications.jsonl");
+        daemon.reload_notification_config(&config);
+        assert!(!daemon.recovery_notifications[&mount].accepted);
+        mount_recovery_notification_tick(daemon, &mount, false);
+        assert!(daemon.recovery_notifications[&mount].accepted);
+
+        // Equivalent and cooldown-only reloads retain the accepted episode.
+        daemon.reload_notification_config(&config);
+        config.urgent_notify_interval_secs = 300;
+        daemon.reload_notification_config(&config);
+        assert!(daemon.recovery_notifications[&mount].accepted);
+        mount_recovery_notification_tick(daemon, &mount, false);
+        assert!(daemon.notification_manager.drain(Duration::from_secs(2)));
+        for path in [&original, &config.file.path] {
+            let delivered = std::fs::read_to_string(path)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                .filter(|event| event["code"] == "SBH-2004")
+                .count();
+            assert_eq!(delivered, 1, "one recovery alert for {}", path.display());
+        }
     }
 
     #[cfg(unix)]
@@ -36611,6 +36926,235 @@ mod tests {
             .collect();
         assert_eq!(delivered.len(), 1, "{delivered:?}");
         assert_eq!(delivered[0]["to"], "Red");
+    }
+
+    #[cfg(unix)]
+    fn adaptive_reserve_fixture() -> (RegretDaemonFixture, PathBuf) {
+        let (mut fixture, mount) = ballast_release_fixture();
+        let daemon = &mut fixture.daemon;
+        // Pressure routing stays deterministic, but allocation and block-count
+        // verification must use real native evidence. The general pressure
+        // mock intentionally reports zero blocks unless explicitly supplied.
+        let native: Arc<dyn Platform> = Arc::new(crate::platform::current());
+        daemon.ballast_coordinator = BallastPoolCoordinator::discover_inner(
+            &daemon.config.ballast,
+            &daemon.config.scanner.root_paths,
+            daemon.platform.as_ref(),
+            &native,
+            Some(&daemon.config.paths.ballast_dir),
+        )
+        .unwrap();
+        daemon.ballast_coordinator.set_provision_floor(0.0);
+        (fixture, mount)
+    }
+
+    #[cfg(unix)]
+    fn record_adaptive_reserve_windows(daemon: &mut MonitoringDaemon, mount: &Path, growth: u64) {
+        daemon.burst_stats.record_cycle(Duration::from_secs(5));
+        let start = Instant::now();
+        for step in 0..=60 {
+            daemon.burst_stats.observe_with_max_gap(
+                mount,
+                start + Duration::from_secs(step * 6),
+                step * growth,
+                Duration::from_secs(30),
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn adaptive_reserve_daemon_provisions_observed_demand_only_when_enabled() {
+        let (mut fixture, mount) = adaptive_reserve_fixture();
+        let daemon = &mut fixture.daemon;
+        record_adaptive_reserve_windows(daemon, &mount, 5 * 8192);
+        daemon.initial_provision.insert(mount.clone());
+        assert!(!daemon.maybe_replenish_pool(&mount, PressureLevel::Green, Instant::now()));
+        assert_eq!(
+            daemon
+                .ballast_coordinator
+                .pool_for_mount(&mount)
+                .unwrap()
+                .expected_count(),
+            2
+        );
+        daemon.config.ballast.auto_provision = true;
+        assert!(daemon.maybe_replenish_pool(&mount, PressureLevel::Green, Instant::now()));
+        assert_eq!(
+            daemon
+                .ballast_coordinator
+                .pool_for_mount(&mount)
+                .unwrap()
+                .expected_count(),
+            5
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while daemon.ballast_replenisher.busy() {
+            daemon.poll_ballast_replenishment();
+            assert!(
+                Instant::now() < deadline,
+                "learned reserve was not provisioned"
+            );
+            thread::yield_now();
+        }
+        let pool = daemon.ballast_coordinator.pool_for_mount(&mount).unwrap();
+        assert_eq!(pool.available_count(), 5);
+        assert_eq!(pool.releasable_bytes(), 5 * 8192);
+        assert_eq!(
+            daemon.config.ballast.file_count, 2,
+            "operator configuration stays intact"
+        );
+        // The completed worker's active-window reset preserves learned demand.
+        assert_eq!(daemon.burst_stats.mount(&mount).unwrap().windows(), 60);
+        let row = daemon
+            .ballast_coordinator
+            .inventory_cached()
+            .into_iter()
+            .find(|row| row.mount_point == mount)
+            .unwrap();
+        assert_eq!(row.files_total, 5);
+        assert_eq!(row.configured_bytes, 5 * 8192);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn adaptive_reserve_daemon_folds_alias_demand_and_censors_completed_growth() {
+        use crate::platform::pal::MountPoint;
+        use std::os::unix::fs::MetadataExt;
+
+        let (mut fixture, mount) = adaptive_reserve_fixture();
+        let daemon = &mut fixture.daemon;
+        let owner = MountPoint {
+            path: mount.clone(),
+            device: "/dev/reserve-test".into(),
+            fs_type: daemon
+                .ballast_coordinator
+                .pool_for_mount(&mount)
+                .unwrap()
+                .fs_type
+                .clone(),
+            is_ram_backed: false,
+        };
+        let alias = MountPoint {
+            path: mount.join("alias"),
+            ..owner.clone()
+        };
+        assert!(daemon.ballast_coordinator.register_discovered_alias(
+            &owner,
+            &alias,
+            std::fs::metadata(&mount).unwrap().dev(),
+        ));
+        record_adaptive_reserve_windows(daemon, &mount, 3 * 8192);
+        record_adaptive_reserve_windows(daemon, &alias.path, 6 * 8192);
+        daemon.refresh_burst_reserve_target(&mount);
+        assert_eq!(
+            daemon
+                .ballast_coordinator
+                .pool_for_mount(&mount)
+                .unwrap()
+                .expected_count(),
+            6
+        );
+        daemon.burst_stats.record_cycle(Duration::from_secs(5));
+        let t0 = Instant::now();
+        for path in [&mount, &alias.path] {
+            daemon.burst_stats.observe(path, t0, 0);
+        }
+        daemon.interrupt_ballast_burst_windows(&mount);
+        // A delayed pre-completion sample must not become a zero-byte baseline.
+        for path in [&mount, &alias.path] {
+            daemon.observe_burst_sample(
+                path,
+                &native_pressure_sample(path, "disk", 1_000_000, 1_000_000, t0),
+            );
+            daemon.observe_burst_sample(
+                path,
+                &native_pressure_sample(
+                    path,
+                    "disk",
+                    1_000_000,
+                    500_000,
+                    t0 + Duration::from_secs(1),
+                ),
+            );
+            daemon.observe_burst_sample(
+                path,
+                &native_pressure_sample(
+                    path,
+                    "disk",
+                    1_000_000,
+                    500_000,
+                    t0 + Duration::from_secs(7),
+                ),
+            );
+            assert_eq!(daemon.burst_stats.mount(path).unwrap().windows(), 61);
+        }
+        daemon.refresh_burst_reserve_target(&mount);
+        assert_eq!(
+            daemon
+                .ballast_coordinator
+                .pool_for_mount(&mount)
+                .unwrap()
+                .expected_count(),
+            6
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn adaptive_reserve_noop_validation_keeps_completed_workload_windows() {
+        let (mut fixture, mount) = adaptive_reserve_fixture();
+        let daemon = &mut fixture.daemon;
+        let mut initial = daemon
+            .ballast_coordinator
+            .prepare_initial_provision(&mount)
+            .unwrap();
+        let report = initial.run(&|| true);
+        assert_eq!(report.as_ref().unwrap().files_created, 2);
+        daemon.finish_ballast_replenishment(initial, &report);
+        daemon.burst_stats.record_cycle(Duration::from_secs(5));
+        let start = Instant::now() + Duration::from_secs(1);
+        for step in 0..=3 {
+            let sample = native_pressure_sample(
+                &mount,
+                "disk",
+                1_000_000,
+                500_000 - step * 100,
+                start + Duration::from_secs(step * 6),
+            );
+            daemon.observe_burst_sample(&mount, &sample);
+            let task = daemon
+                .ballast_coordinator
+                .prepare_replenishment(&mount)
+                .unwrap();
+            assert!(
+                daemon
+                    .ballast_replenisher
+                    .start(task, daemon.signal_handler.shutdown_token(), Instant::now(),)
+                    .unwrap()
+            );
+            // Even a completed native task stays busy until its receipt is
+            // polled. Sampling pauses without erasing the pre-check window.
+            daemon.observe_burst_sample(&mount, &sample);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while daemon.ballast_replenisher.busy() {
+                daemon.poll_ballast_replenishment();
+                assert!(Instant::now() < deadline);
+                thread::yield_now();
+            }
+        }
+        assert_eq!(daemon.burst_stats.mount(&mount).unwrap().windows(), 3);
+        let estimate = daemon.burst_stats.automatic_estimate(&mount, 8192).unwrap();
+        assert_eq!(estimate.windows, 3);
+        assert_eq!(estimate.bytes, 16_384);
+        assert_eq!(
+            daemon
+                .ballast_coordinator
+                .pool_for_mount(&mount)
+                .unwrap()
+                .available_count(),
+            2
+        );
     }
 
     #[cfg(unix)]

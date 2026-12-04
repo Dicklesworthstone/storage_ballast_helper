@@ -138,9 +138,14 @@ impl BallastPool {
         self.manager.inventory().len()
     }
 
-    /// Number of files this pool is configured to hold.
+    /// Number of files this pool targets, including learned reserve demand.
     pub fn expected_count(&self) -> usize {
         self.manager.config().file_count
+    }
+
+    /// Uniform slot size used by this physical pool's effective configuration.
+    pub(crate) fn file_size_bytes(&self) -> u64 {
+        self.manager.config().file_size_bytes
     }
 }
 
@@ -2062,6 +2067,30 @@ impl BallastPoolCoordinator {
         pool.manager = task.pool.manager;
         pool.stranded = task.pool.stranded;
         let revision = self.pool_revisions.entry(key.clone()).or_default();
+        *revision = revision.wrapping_add(1);
+        true
+    }
+
+    /// Raise the live target from observed demand, preserving the configured
+    /// minimum and every existing file. Bound learned counts to the same
+    /// 100,000-slot ceiling as the global configuration. No native I/O occurs;
+    /// the ordinary worker still applies its per-file headroom floor.
+    pub(crate) fn raise_reserve_target(&mut self, mount: &Path, bytes: u64) -> bool {
+        let key = self.pool_key(mount).to_path_buf();
+        let Some(pool) = self.pools.get_mut(&key) else {
+            return false;
+        };
+        let size = pool.file_size_bytes();
+        if size == 0 {
+            return false;
+        }
+        let count = usize::try_from(bytes.div_ceil(size).min(100_000)).unwrap_or(100_000);
+        if !pool.manager.raise_file_count(count) {
+            return false;
+        }
+        // A previously prepared refill, release or observation cannot restore
+        // the smaller target when it eventually publishes its snapshot.
+        let revision = self.pool_revisions.entry(key).or_default();
         *revision = revision.wrapping_add(1);
         true
     }
@@ -4631,6 +4660,88 @@ mod tests {
             .unwrap();
             coordinator.set_provision_floor(0.0);
             (temp, platform, coordinator)
+        }
+
+        #[test]
+        fn adaptive_reserve_target_grows_one_slot_and_preserves_existing_reserve() {
+            let (temp, platform, mut coordinator) = fixture();
+            let mount = temp.path().join("first");
+            let size = tiny_ballast_config().file_size_bytes;
+            coordinator.provision_all(&platform).unwrap();
+            assert!(coordinator.raise_reserve_target(&mount, size * 5 + 1));
+            let pool = coordinator.pool_for_mount(&mount).unwrap();
+            assert_eq!(pool.expected_count(), 6);
+            assert_eq!(pool.available_count(), 3);
+            let mut task = coordinator.prepare_replenishment(&mount).unwrap();
+            let report = task.run(&|| true).unwrap();
+            assert_eq!(report.files_created, 1, "{report:?}");
+            assert!(coordinator.finish_replenishment(task));
+            assert!(!coordinator.raise_reserve_target(&mount, size * 2));
+            let pool = coordinator.pool_for_mount(&mount).unwrap();
+            assert_eq!(pool.expected_count(), 6);
+            assert_eq!(pool.available_count(), 4);
+            let other = coordinator
+                .pool_for_mount(&temp.path().join("second"))
+                .unwrap();
+            assert_eq!(other.expected_count(), 3);
+            assert_eq!(other.available_count(), 3);
+        }
+
+        #[test]
+        fn adaptive_reserve_target_rejects_old_receipts_and_remains_headroom_limited() {
+            let (temp, _platform, mut coordinator) = fixture();
+            let mount = temp.path().join("first");
+            let size = tiny_ballast_config().file_size_bytes;
+            let mut old = coordinator.prepare_replenishment(&mount).unwrap();
+            assert_eq!(old.run(&|| true).unwrap().files_created, 1);
+            assert!(coordinator.raise_reserve_target(&mount, size * 6));
+            assert!(!coordinator.finish_replenishment(old));
+            assert_eq!(
+                coordinator.pool_for_mount(&mount).unwrap().expected_count(),
+                6
+            );
+            coordinator.set_provision_floor(100.0);
+            let mut task = coordinator.prepare_replenishment(&mount).unwrap();
+            let report = task.run(&|| true).unwrap();
+            assert_eq!(report.files_created, 0);
+            assert!(report.skipped_for_floor > 0, "{report:?}");
+            assert!(coordinator.finish_replenishment(task));
+            assert_eq!(
+                coordinator
+                    .pool_for_mount(&mount)
+                    .unwrap()
+                    .available_count(),
+                1
+            );
+        }
+
+        #[test]
+        fn adaptive_reserve_target_is_bounded_and_does_not_enable_a_disabled_pool() {
+            let (temp, _platform, mut coordinator) = fixture();
+            let mount = temp.path().join("first");
+            assert!(coordinator.raise_reserve_target(&mount, u64::MAX));
+            assert_eq!(
+                coordinator.pool_for_mount(&mount).unwrap().expected_count(),
+                100_000
+            );
+            // This updates memory only: no directory or slots were allocated.
+            assert!(
+                !coordinator
+                    .pool_for_mount(&mount)
+                    .unwrap()
+                    .ballast_dir
+                    .exists()
+            );
+            let disabled = BallastConfig {
+                file_count: 0,
+                ..tiny_ballast_config()
+            };
+            coordinator.update_config(&disabled);
+            assert!(!coordinator.raise_reserve_target(&mount, u64::MAX));
+            assert_eq!(
+                coordinator.pool_for_mount(&mount).unwrap().expected_count(),
+                0
+            );
         }
 
         #[test]

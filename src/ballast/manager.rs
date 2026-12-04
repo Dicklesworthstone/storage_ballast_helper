@@ -687,6 +687,19 @@ impl BallastManager {
         &self.config
     }
 
+    /// Raise the live reserve target without probing storage on the monitor.
+    /// Worker admission still validates inventory, headroom and authority.
+    pub(crate) fn raise_file_count(&mut self, count: usize) -> bool {
+        if self.config.file_count == 0
+            || self.config.file_size_bytes == 0
+            || count <= self.config.file_count
+        {
+            return false;
+        }
+        self.config.file_count = count;
+        true
+    }
+
     /// Current inventory of releasable files, including verified Unix surplus.
     pub fn inventory(&self) -> &[BallastFile] {
         &self.inventory
