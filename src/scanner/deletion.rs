@@ -921,6 +921,7 @@ fn should_backoff_skip(reason: SkipReason) -> bool {
     !matches!(
         reason,
         SkipReason::PathGone
+            | SkipReason::TargetFreeReached
             | SkipReason::BelowThreshold
             | SkipReason::UserDeclined
             | SkipReason::FilesystemReadOnly
@@ -1372,17 +1373,35 @@ impl DeletionExecutor {
         }
         let vetoes = plan.scope_vetoes();
         let batch = plan.candidates.iter().take(limit).enumerate();
+        // A stopped or already-satisfied caller owes no native process work.
+        // Preserve each refusal separately: one recovered filesystem must not
+        // stop candidates on another filesystem that still needs relief.
+        let early_skips: Vec<_> = if self.config.check_open_files && !self.config.dry_run {
+            batch
+                .clone()
+                .map(|(index, candidate)| {
+                    (vetoes.get(index) != Some(&true))
+                        .then(|| should_skip.and_then(|skip| skip(&candidate.path)))
+                        .flatten()
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         // Build an open-path ancestor index once per mutating batch to avoid
         // deep per-candidate inode-tree scans on large artifact directories.
         // Dry-run never mutates, so it must not pay a global process-fd scan
         // or fail a planning report because live process visibility was partial.
-        let all_vetoed = vetoes
-            .get(..limit)
-            .is_some_and(|mask| !mask.contains(&false));
-        let open_paths = if self.config.check_open_files && !self.config.dry_run && !all_vetoed {
+        let all_blocked = batch.clone().all(|(index, _)| {
+            vetoes.get(index) == Some(&true) || early_skips.get(index).is_some_and(Option::is_some)
+        });
+        let open_paths = if self.config.check_open_files && !self.config.dry_run && !all_blocked {
             let roots = batch
                 .clone()
-                .filter(|(index, _)| vetoes.get(*index) != Some(&true))
+                .filter(|(index, _)| {
+                    vetoes.get(*index) != Some(&true)
+                        && !early_skips.get(*index).is_some_and(Option::is_some)
+                })
                 .map(|(_, candidate)| candidate.path.clone())
                 .collect::<Vec<_>>();
             let (paths, complete) = self.fresh_references_for_batch(&roots);
@@ -1400,6 +1419,11 @@ impl DeletionExecutor {
                 for (index, candidate) in batch {
                     if vetoes.get(index) == Some(&true) {
                         report.record_scope_veto(candidate);
+                    } else if let Some(reason) = early_skips.get(index).copied().flatten() {
+                        report.record_skip(reason);
+                        if should_backoff_skip(reason) {
+                            report.backoff_candidates.push(candidate.clone());
+                        }
                     } else {
                         report.record_skip(SkipReason::OpenScanIncomplete);
                     }
@@ -1430,6 +1454,13 @@ impl DeletionExecutor {
             if vetoes.get(index) == Some(&true) {
                 report.record_scope_veto(candidate);
                 consecutive_failures = 0;
+                continue;
+            }
+            if let Some(reason) = early_skips.get(index).copied().flatten() {
+                report.record_skip(reason);
+                if should_backoff_skip(reason) {
+                    report.backoff_candidates.push(candidate.clone());
+                }
                 continue;
             }
             // A late incomplete survey invalidates the remaining admission
@@ -2146,6 +2177,13 @@ impl DeletionExecutor {
             // checks, including databases and configured stowaway globs.
             self.check_contents(candidate, &before, sacred)?;
         }
+        // Native process observation and the renewed containment walk can
+        // outlive shutdown, pressure recovery, or policy demotion. Their
+        // success supplies filesystem evidence, never continuing permission.
+        // Keep the binding checks below after this potentially blocking hook.
+        if let Some(renew_authority) = renew_authority {
+            renew_authority(candidate)?;
+        }
 
         // The shared policy can be replaced while the recursive work runs.
         // Renew scope before the final direct-protection and identity checks.
@@ -2331,16 +2369,14 @@ impl DeletionExecutor {
         );
         let sacred = std::cell::RefCell::new(sacred);
         let renew_authority = || {
-            if let Some(authorize) = authorize {
-                authorize(candidate)?;
-            }
             // Store preparation and fsync can outlive both the open-file
             // sweep and every earlier protection check. Renew the complete
-            // mutation boundary, without calling the authorizer recursively:
+            // mutation boundary, renewing the caller's live permission after
+            // its process and containment observations as well:
             // a new ancestor marker, exclusion alias, nested database or
             // source-root restriction is just as binding as a new lease.
             let (_, incremental_guard) =
-                self.check_before_mutation(candidate, &mut sacred.borrow_mut(), None)?;
+                self.check_before_mutation(candidate, &mut sacred.borrow_mut(), authorize)?;
             if incremental_guard.is_some() {
                 return Err(SkipReason::IncrementalQuarantineUnsupported);
             }
@@ -8728,6 +8764,177 @@ mod tests {
         assert!(store.records().unwrap().is_empty());
         assert!(!pending.exists());
         assert_late_reference_retained(&candidate, &state, root_mtime);
+    }
+
+    #[test]
+    fn mutation_authority_renewal_after_native_observation_preserves_source() {
+        for (mode, phase) in [
+            (DeletionMode::Unlink, "boundary"),
+            (DeletionMode::Quarantine, "boundary"),
+            (DeletionMode::Unlink, "receipt"),
+            (DeletionMode::Quarantine, "quarantine"),
+        ] {
+            for reason in [
+                SkipReason::PolicyChanged,
+                SkipReason::ShuttingDown,
+                SkipReason::TargetFreeReached,
+            ] {
+                assert_authority_withdrawn_during_reference_probe(mode, phase, reason);
+            }
+        }
+    }
+
+    fn assert_authority_withdrawn_during_reference_probe(
+        mode: DeletionMode,
+        phase: &'static str,
+        reason: SkipReason,
+    ) {
+        let (dir, candidate, platform) = late_reference_fixture();
+        let state = Arc::clone(&platform.state);
+        let root_mtime = fs::metadata(&candidate.path).unwrap().modified().unwrap();
+        let store = QuarantineStore::under(dir.path());
+        let id = crate::scanner::decision_record::stable_decision_id(
+            &candidate.path,
+            candidate.identity,
+            candidate.size_bytes,
+        );
+        let pending = store.root().join(format!("{id}.pending"));
+        let revoked = Arc::new(AtomicBool::new(false));
+        let observed = Arc::clone(&revoked);
+        let attempted = Arc::new(AtomicBool::new(false));
+        let attempted_probe = Arc::clone(&attempted);
+        let platform = platform.on_probe(move |probe| {
+            let at_boundary = match phase {
+                "receipt" => attempted_probe.load(Ordering::SeqCst),
+                "quarantine" => pending.is_file(),
+                _ => probe > 1,
+            };
+            if at_boundary {
+                observed.store(true, Ordering::SeqCst);
+            }
+        });
+        let mut executor = DeletionExecutor::new(
+            DeletionConfig {
+                check_open_files: true,
+                require_identity: true,
+                mode,
+                quarantine_roots: vec![dir.path().to_path_buf()],
+                ..offline_config()
+            },
+            None,
+        )
+        .with_platform(Arc::new(platform));
+        let receipts = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        if phase == "receipt" {
+            let captured = Arc::clone(&receipts);
+            executor = executor.with_unlink_receipt(move |_, _, id, outcome| {
+                let event = match outcome {
+                    UnlinkReceiptOutcome::Attempt => {
+                        attempted.store(true, Ordering::SeqCst);
+                        "attempted"
+                    }
+                    UnlinkReceiptOutcome::Cancelled(actual) if actual == reason => "cancelled",
+                    other => panic!("revoked authority must cancel the attempt: {other:?}"),
+                };
+                captured.lock().push((id.to_owned(), event));
+            });
+        }
+        let skip = |_: &Path| {
+            (reason != SkipReason::PolicyChanged && revoked.load(Ordering::SeqCst))
+                .then_some(reason)
+        };
+        let authorize = |_: &CandidacyScore| {
+            if reason == SkipReason::PolicyChanged && revoked.load(Ordering::SeqCst) {
+                Err(reason)
+            } else {
+                Ok(())
+            }
+        };
+        let report = executor.execute_with_guard(
+            &executor.plan(vec![candidate.clone()]),
+            Some(&skip),
+            Some(&authorize),
+        );
+        assert!(revoked.load(Ordering::SeqCst), "{mode:?}/{phase}");
+        assert_eq!(
+            report.skipped_by_reason.get(reason.as_str()),
+            Some(&1),
+            "{report:?}"
+        );
+        assert_eq!(report.items_deleted, 0);
+        assert_eq!(report.items_quarantined, 0);
+        assert_eq!(report.items_failed, 0);
+        assert_eq!(report.quarantine_unavailable, 0);
+        assert_eq!(report.bytes_freed, 0);
+        assert_eq!(report.bytes_quarantined, 0);
+        assert!(report.backoff_candidates.is_empty());
+        assert!(store.records().unwrap().is_empty());
+        assert_late_reference_retained(&candidate, &state, root_mtime);
+        if phase == "receipt" {
+            let receipts = receipts.lock();
+            assert_eq!(receipts.len(), 2);
+            assert_eq!(receipts[0].1, "attempted");
+            assert_eq!(receipts[1].1, "cancelled");
+            assert_eq!(receipts[0].0, receipts[1].0);
+        }
+    }
+
+    #[test]
+    fn mutation_authority_renewal_skips_native_work_for_initial_refusals() {
+        for include_live_candidate in [false, true] {
+            let (dir, candidate, platform) = late_reference_fixture();
+            let state = Arc::clone(&platform.state);
+            state.incomplete.store(true, Ordering::SeqCst);
+            let plan = late_coverage_plan(dir.path(), candidate, DeletionMode::Unlink);
+            let executor = DeletionExecutor::new(
+                DeletionConfig {
+                    check_open_files: true,
+                    require_identity: true,
+                    ..offline_config()
+                },
+                None,
+            )
+            .with_platform(Arc::new(platform));
+            let skip = |path: &Path| {
+                if include_live_candidate && path == plan.candidates[2].path {
+                    None
+                } else {
+                    Some(SkipReason::TargetFreeReached)
+                }
+            };
+            let report = executor.execute(&plan, Some(&skip));
+            assert_eq!(report.items_skipped, 4, "{report:?}");
+            assert_eq!(report.skipped_by_reason.get("vetoed"), Some(&1));
+            assert_eq!(
+                report.skipped_by_reason.get("target_free_reached"),
+                Some(&if include_live_candidate { 2 } else { 3 }),
+            );
+            assert_eq!(
+                report
+                    .skipped_by_reason
+                    .get("open_scan_incomplete")
+                    .copied()
+                    .unwrap_or(0),
+                usize::from(include_live_candidate),
+            );
+            assert_eq!(
+                state.probes.load(Ordering::SeqCst),
+                usize::from(include_live_candidate)
+            );
+            assert_eq!(report.items_deleted, 0);
+            assert_eq!(report.items_failed, 0);
+            assert_eq!(report.bytes_freed, 0);
+            assert_eq!(
+                report.backoff_candidates.len(),
+                1,
+                "only the hard veto backs off"
+            );
+            assert!(
+                plan.candidates
+                    .iter()
+                    .all(|candidate| candidate.path.is_dir())
+            );
+        }
     }
 
     #[test]
