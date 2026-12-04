@@ -14,10 +14,12 @@ use super::{
     HostSpecifier, IntegrityDecision, VerificationMode, resolve_bundle_artifact_contract,
     sigstore_policy_and_probe_for_bundle, verify_artifact_supply_chain,
 };
-use crate::ballast::manager::BallastManager;
+use crate::ballast::coordinator::{ProvisionStrategy, resolve_configured_pool};
+use crate::ballast::manager::{BallastManager, ProvisionReport};
 use crate::core::config::Config;
 #[cfg(test)]
 use crate::core::hex_lower;
+use crate::platform::pal::detect_platform;
 // errors module available but not directly used in this module.
 
 // ---------------------------------------------------------------------------
@@ -292,50 +294,117 @@ fn provision_install_ballast(config: &Config, dry_run: bool, report: &mut Instal
         return;
     }
 
-    let ballast_dir = &config.paths.ballast_dir;
+    let platform = match detect_platform() {
+        Ok(platform) => platform,
+        Err(error) => {
+            report.step_fail("Resolve ballast filesystem", error.to_string());
+            return;
+        }
+    };
+    let settings = match resolve_configured_pool(
+        &config.ballast,
+        &config.paths.ballast_dir,
+        platform.as_ref(),
+    ) {
+        Ok(settings) => settings,
+        Err(error) => {
+            report.step_fail("Resolve ballast filesystem", error.to_string());
+            return;
+        }
+    };
+    let skip_reason = if !settings.enabled {
+        Some("disabled via ballast volume override".to_string())
+    } else if settings.strategy == ProvisionStrategy::Skip {
+        Some(format!(
+            "{} filesystem does not support a ballast reserve",
+            settings.mount.fs_type
+        ))
+    } else {
+        None
+    };
+    if let Some(reason) = skip_reason {
+        let description = format!(
+            "Skip ballast provisioning on {} ({reason})",
+            settings.mount.path.display()
+        );
+        if dry_run {
+            report.step_plan(description);
+        } else {
+            report.step_ok(description);
+        }
+        return;
+    }
+
+    let ballast_dir = &settings.ballast_dir;
     if dry_run {
-        let total_gb = (config.ballast.file_count as u64)
-            .saturating_mul(config.ballast.file_size_bytes)
+        let total_gb = (settings.config.file_count as u64)
+            .saturating_mul(settings.config.file_size_bytes)
             / 1_073_741_824;
         report.step_plan(format!(
             "Provision ballast: {} files x {} MB = {} GB in {}",
-            config.ballast.file_count,
-            config.ballast.file_size_bytes / (1024 * 1024),
+            settings.config.file_count,
+            settings.config.file_size_bytes / (1024 * 1024),
             total_gb,
             ballast_dir.display()
         ));
         return;
     }
 
-    let mut manager = match BallastManager::new(ballast_dir.clone(), config.ballast.clone()) {
-        Ok(manager) => manager,
-        Err(error) => {
-            report.step_fail(
-                format!("Initialize ballast manager in {}", ballast_dir.display()),
-                error.to_string(),
-            );
-            return;
-        }
-    };
+    let mut manager =
+        match BallastManager::with_platform(ballast_dir.clone(), settings.config, platform) {
+            Ok(manager) => manager,
+            Err(error) => {
+                report.step_fail(
+                    format!("Initialize ballast manager in {}", ballast_dir.display()),
+                    error.to_string(),
+                );
+                return;
+            }
+        };
     manager.set_provision_floor_rule(config.ballast_provision_floor());
+    manager.set_skip_fallocate(settings.strategy == ProvisionStrategy::RandomData);
     match manager.provision(None) {
-        Ok(provisioned) => {
-            report.step_ok(format!(
-                "Provisioned ballast: {} files ({} bytes) in {}",
-                provisioned.files_created,
-                provisioned.total_bytes,
-                ballast_dir.display()
-            ));
-            report.ballast_dir = Some(ballast_dir.clone());
-            report.ballast_files_created = provisioned.files_created;
-            report.ballast_bytes = provisioned.total_bytes;
-        }
+        Ok(provisioned) => record_ballast_provision(report, ballast_dir, &provisioned),
         Err(error) => {
             report.step_fail(
                 format!("Provision ballast in {}", ballast_dir.display()),
                 error.to_string(),
             );
         }
+    }
+}
+
+fn record_ballast_provision(
+    report: &mut InstallReport,
+    ballast_dir: &Path,
+    provisioned: &ProvisionReport,
+) {
+    // A batch can preserve successful allocations and still report a failed
+    // slot. Those errors must reach install's success/exit contract;
+    // Ok(report) alone does not establish a usable reserve.
+    report.ballast_dir = Some(ballast_dir.to_path_buf());
+    report.ballast_files_created = provisioned.files_created;
+    report.ballast_bytes = provisioned.total_bytes;
+    let description = format!(
+        "Provisioned ballast: {} new files, {} existing ({} bytes newly allocated) in {}",
+        provisioned.files_created,
+        provisioned.files_skipped,
+        provisioned.total_bytes,
+        ballast_dir.display()
+    );
+    if provisioned.errors.is_empty() {
+        report.step_ok(description);
+    } else {
+        report.step_fail(description, provisioned.errors.join("; "));
+    }
+    if provisioned.skipped_for_floor > 0 {
+        // The coordinator intentionally builds a partial reserve when space is
+        // tight. Report unbuilt slots instead of presenting an empty pool as full.
+        report.step_ok(format!(
+            "Ballast headroom gate: deferred {} files at the {:.1}% free-space floor; \
+             retry with sbh ballast replenish when space is available",
+            provisioned.skipped_for_floor, provisioned.floor_pct
+        ));
     }
 }
 
