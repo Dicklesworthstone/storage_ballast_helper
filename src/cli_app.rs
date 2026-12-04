@@ -19,7 +19,7 @@ use thiserror::Error;
 
 use storage_ballast_helper::ballast::coordinator::{
     BallastRefillBlocker, BallastReserveSnapshot, BallastReserveState, ProvisionStrategy,
-    resolve_configured_pool, resolve_configured_pool_alias,
+    resolve_configured_pool,
 };
 use storage_ballast_helper::ballast::manager::{
     BallastAvailability, BallastHealth, BallastManager, ProvisionReport, ReleaseReport,
@@ -10815,16 +10815,77 @@ fn quarantine_stuck_doctor_check(config: &Config) -> DoctorCheck {
 }
 
 fn ballast_reserve_doctor_check(platform: &dyn Platform, config: &Config) -> DoctorCheck {
-    let pool_dir = resolve_configured_pool_alias(&config.paths.ballast_dir);
-    let availability = BallastAvailability::observe(&pool_dir, &config.ballast);
+    let settings =
+        match resolve_configured_pool(&config.ballast, &config.paths.ballast_dir, platform) {
+            Ok(settings) => settings,
+            Err(error) => {
+                return doctor_check(
+                "ballast.reserve",
+                "Ballast emergency reserve",
+                "WARN",
+                format!(
+                    "could not resolve the configured ballast filesystem for {}: {error}; \
+                     reserve state is unknown",
+                    config.paths.ballast_dir.display(),
+                ),
+                Some(
+                    "Check the configured ballast path, mount availability and access permissions, \
+                     then re-run `sbh ballast status`."
+                        .to_owned(),
+                ),
+            );
+            }
+        };
+    let availability = BallastAvailability::observe(&settings.ballast_dir, &settings.config);
+    let growth_blocker = if !settings.enabled {
+        Some(format!(
+            "ballast growth is disabled for {} by its volume override",
+            settings.mount.path.display(),
+        ))
+    } else if settings.strategy == ProvisionStrategy::Skip {
+        Some(format!(
+            "ballast growth is unsupported on {} ({})",
+            settings.mount.path.display(),
+            settings.mount.fs_type,
+        ))
+    } else {
+        None
+    };
+    if let Some(reason) = growth_blocker
+        && matches!(
+            availability.health,
+            BallastHealth::Empty | BallastHealth::Degraded
+        )
+    {
+        return doctor_check(
+            "ballast.reserve",
+            "Ballast emergency reserve",
+            "WARN",
+            format!(
+                "{} of {} configured files present ({} releasable); {reason}",
+                availability.available_count,
+                availability.configured_count,
+                format_bytes(availability.releasable_bytes),
+            ),
+            None,
+        );
+    }
     // The floor in force on the pool's volume (absolute byte floors lower it on
     // a large volume); the percentage floor if the volume cannot be read.
     let floor_pct = platform
-        .fs_stats(&nearest_existing_ancestor(&pool_dir))
+        .fs_stats(&nearest_existing_ancestor(&settings.ballast_dir))
         .map_or_else(
             |_| config.ballast_provision_floor_pct(),
             |stats| config.ballast_provision_floor().pct_on(stats.total_bytes),
         );
+    ballast_availability_doctor_check(&availability, &config.paths.ballast_dir, floor_pct)
+}
+
+fn ballast_availability_doctor_check(
+    availability: &BallastAvailability,
+    ballast_dir: &Path,
+    floor_pct: f64,
+) -> DoctorCheck {
     match availability.health {
         BallastHealth::Unconfigured => doctor_check(
             "ballast.reserve",
@@ -10890,15 +10951,14 @@ fn ballast_reserve_doctor_check(platform: &dyn Platform, config: &Config) -> Doc
                  is unknown, not necessarily missing",
                 availability.unreadable_count,
                 availability.configured_count,
-                config.paths.ballast_dir.display(),
+                ballast_dir.display(),
             ),
-            Some(format!(
-                "The ballast directory is usually root-owned (mode 700), so an unprivileged \
-                 caller cannot stat it. Re-run as root to get an authoritative answer: \
-                 `sudo sbh ballast status`. The daemon runs as root and is unaffected by \
-                 this — it can still see and release {} files.",
-                availability.configured_count,
-            )),
+            Some(
+                "Check the ballast path, access permissions and filesystem health; run \
+                 `sudo sbh ballast status` if elevated access is required. The unreadable \
+                 files are not confirmed reserve until they can be inspected."
+                    .to_owned(),
+            ),
         ),
     }
 }
@@ -13003,6 +13063,17 @@ fn render_status(
     let config =
         Config::load(cli.config.as_deref()).map_err(|e| CliError::Runtime(e.to_string()))?;
     let platform = detect_platform().map_err(|e| CliError::Runtime(e.to_string()))?;
+    // A missing/unreadable owner makes this pool's target unknown. Keep the
+    // error local so disk, daemon and activity diagnostics remain available.
+    let configured_ballast = resolve_configured_pool(
+        &config.ballast,
+        &config.paths.ballast_dir,
+        platform.as_ref(),
+    )
+    .map(|settings| {
+        let availability = BallastAvailability::observe(&settings.ballast_dir, &settings.config);
+        (settings, availability)
+    });
     let quota_platform = std::sync::Arc::clone(&platform);
     quotas.start(move || {
         quota_platform
@@ -13532,58 +13603,66 @@ fn render_status(
             }
 
             // Ballast info: configured pool vs actually releasable reserve (#16).
-            let ballast = BallastAvailability::observe(
-                &resolve_configured_pool_alias(&config.paths.ballast_dir),
-                &config.ballast,
-            );
             println!("\nBallast (configured directory only):");
-            println!(
-                "  Configured: {} files x {}",
-                config.ballast.file_count,
-                format_bytes(config.ballast.file_size_bytes),
-            );
-            println!(
-                "  Total pool: {}",
-                format_bytes(ballast_total_pool_bytes(
-                    config.ballast.file_count,
-                    config.ballast.file_size_bytes,
-                )),
-            );
-            // Include the unreadable tally when non-zero: without it the line
-            // reads "0 files (0 B), 0 missing" for a 10-file pool, and the
-            // numbers visibly fail to add up to the configured count.
-            if ballast.is_authoritative() {
-                println!(
-                    "  Releasable: {} files ({}), {} missing",
-                    ballast.available_count,
-                    format_bytes(ballast.releasable_bytes),
-                    ballast.missing_count,
-                );
-            } else {
-                println!(
-                    "  Releasable: {} files ({}), {} missing, {} unreadable",
-                    ballast.available_count,
-                    format_bytes(ballast.releasable_bytes),
-                    ballast.missing_count,
-                    ballast.unreadable_count,
-                );
-            }
-            println!("  Health: {}", ballast.health);
-            if ballast.health == BallastHealth::Empty {
-                println!(
-                    "  This directory has 0 bytes releasable of {} configured. See Reserve \
-                     Availability above for per-volume protection and refill conditions.",
-                    format_bytes(ballast.configured_pool_bytes),
-                );
-            }
-            if !ballast.is_authoritative() {
-                println!(
-                    "  NOTE: {} of {} ballast files could not be inspected (permission \
-                     denied or I/O error), so the counts above are not authoritative. \
-                     The ballast dir is normally root-owned mode 700; re-run as \
-                     `sudo sbh ballast status` for the real state.",
-                    ballast.unreadable_count, ballast.configured_count,
-                );
+            match &configured_ballast {
+                Ok((settings, ballast)) => {
+                    println!(
+                        "  Configured: {} files x {}",
+                        ballast.configured_count,
+                        format_bytes(ballast.configured_file_size_bytes),
+                    );
+                    println!(
+                        "  Total pool: {}",
+                        format_bytes(ballast.configured_pool_bytes),
+                    );
+                    if !settings.enabled {
+                        println!("  Growth: disabled by this volume's override");
+                    } else if settings.strategy == ProvisionStrategy::Skip {
+                        println!("  Growth: unsupported on {}", settings.mount.fs_type);
+                    }
+                    // Include unreadable slots so the counts still add up
+                    // when permissions prevent a complete observation.
+                    if ballast.is_authoritative() {
+                        println!(
+                            "  Releasable: {} files ({}), {} missing",
+                            ballast.available_count,
+                            format_bytes(ballast.releasable_bytes),
+                            ballast.missing_count,
+                        );
+                    } else {
+                        println!(
+                            "  Releasable: {} files ({}), {} missing, {} unreadable",
+                            ballast.available_count,
+                            format_bytes(ballast.releasable_bytes),
+                            ballast.missing_count,
+                            ballast.unreadable_count,
+                        );
+                    }
+                    println!("  Health: {}", ballast.health);
+                    if ballast.health == BallastHealth::Empty {
+                        println!(
+                            "  This directory has 0 bytes releasable of {} configured. See Reserve \
+                             Availability above for per-volume protection and refill conditions.",
+                            format_bytes(ballast.configured_pool_bytes),
+                        );
+                    }
+                    if !ballast.is_authoritative() {
+                        println!(
+                            "  NOTE: {} of {} ballast files could not be inspected (permission \
+                             denied or I/O error), so the counts above are not authoritative. \
+                             The ballast dir is normally root-owned mode 700; re-run as \
+                             `sudo sbh ballast status` for the real state.",
+                            ballast.unreadable_count, ballast.configured_count,
+                        );
+                    }
+                }
+                Err(error) => {
+                    println!("  Health: {}", BallastHealth::Indeterminate);
+                    println!(
+                        "  Could not resolve the configured ballast filesystem: {error}. \
+                         Configured and releasable counts are unknown."
+                    );
+                }
             }
 
             // Recent activity from database.
@@ -13611,10 +13690,10 @@ fn render_status(
         }
         OutputMode::Json => {
             // #16: actual ballast availability, not just configured totals.
-            let ballast_availability = BallastAvailability::observe(
-                &resolve_configured_pool_alias(&config.paths.ballast_dir),
-                &config.ballast,
-            );
+            let ballast_availability = configured_ballast
+                .as_ref()
+                .ok()
+                .map(|(_, availability)| availability);
             let mut mounts_json: Vec<Value> = Vec::new();
             let mut overall_level = "green";
 
@@ -13754,24 +13833,25 @@ fn render_status(
             },
                 "ballast": {
                     "inventory_scope": "configured_directory",
-                    "file_count": config.ballast.file_count,
-                    "file_size_bytes": config.ballast.file_size_bytes,
-                    "total_pool_bytes": ballast_total_pool_bytes(
-                        config.ballast.file_count,
-                        config.ballast.file_size_bytes,
-                    ),
+                    "mount_point": configured_ballast.as_ref().ok().map(|(settings, _)| &settings.mount.path),
+                    "enabled": configured_ballast.as_ref().ok().map(|(settings, _)| settings.enabled),
+                    "filesystem": configured_ballast.as_ref().ok().map(|(settings, _)| &settings.mount.fs_type),
+                    "file_count": ballast_availability.map(|ballast| ballast.configured_count),
+                    "file_size_bytes": ballast_availability.map(|ballast| ballast.configured_file_size_bytes),
+                    "total_pool_bytes": ballast_availability.map(|ballast| ballast.configured_pool_bytes),
                     // #16: actual inventory state, so automation can tell a
                     // configured reserve from a releasable one.
-                    "available_count": ballast_availability.available_count,
-                    "releasable_bytes": ballast_availability.releasable_bytes,
-                    "missing_count": ballast_availability.missing_count,
+                    "available_count": ballast_availability.map(|ballast| ballast.available_count),
+                    "releasable_bytes": ballast_availability.map(|ballast| ballast.releasable_bytes),
+                    "missing_count": ballast_availability.map(|ballast| ballast.missing_count),
                     // Non-zero means this snapshot is NOT authoritative — the
                     // usual cause is an unprivileged caller against a root-owned
                     // mode-700 ballast dir. Automation must not read
                     // `missing_count` as a real absence while this is > 0.
-                    "unreadable_count": ballast_availability.unreadable_count,
-                    "authoritative": ballast_availability.is_authoritative(),
-                    "health": ballast_availability.health.as_str(),
+                    "unreadable_count": ballast_availability.map(|ballast| ballast.unreadable_count),
+                    "authoritative": ballast_availability.is_some_and(BallastAvailability::is_authoritative),
+                    "health": ballast_availability.map_or(BallastHealth::Indeterminate, |ballast| ballast.health).as_str(),
+                    "error": configured_ballast.as_ref().err().map(ToString::to_string),
                     "reserves": reserve_status,
                 },
                 "memory": memory_info.as_ref().map(|memory| {
