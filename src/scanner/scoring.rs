@@ -131,6 +131,9 @@ pub fn classify_certainty(
         || (classification.category == ArtifactCategory::RustTarget
             && pattern == crate::scanner::rustc_incremental::PATTERN_NAME
             && classification.structural_confidence >= 0.9)
+        || (classification.category == ArtifactCategory::RustTarget
+            && pattern == crate::scanner::cargo_profile::PATTERN_NAME
+            && classification.structural_confidence >= 0.9)
         || (classification.category == ArtifactCategory::BuildOutput
             && pattern == crate::scanner::patterns::SWIFTPM_BUILD_PRODUCTS
             && classification.structural_confidence >= 0.9)
@@ -3717,6 +3720,70 @@ mod tests {
             classify_certainty(&classification, StructuralSignals::default(), 0.40),
             ArtifactCertainty::Unclear
         );
+    }
+
+    #[test]
+    fn cargo_unit_profile_certainty_enables_default_reclaim_and_preserves_vetoes() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("custom-profile");
+        let unit = root.join("build/example/0123456789abcdef");
+        std::fs::create_dir_all(unit.join("out")).unwrap();
+        std::fs::create_dir_all(unit.join("fingerprint")).unwrap();
+        std::fs::write(root.join(".cargo-build-lock"), "").unwrap();
+        std::fs::write(unit.join("fingerprint/lib-example"), "0123456789abcdef").unwrap();
+        std::fs::write(unit.join("fingerprint/lib-example.json"), "{}").unwrap();
+        let signals = crate::scanner::walker::structural_signals_for_path(&root);
+        let classification =
+            crate::scanner::patterns::ArtifactPatternRegistry::default().classify(&root, signals);
+        let input = CandidateInput {
+            path: root,
+            size_bytes: 4096,
+            age: Duration::from_hours(24),
+            classification,
+            signals,
+            active_references: ActiveReferenceSummary::default(),
+            is_open: false,
+            excluded: false,
+        };
+        for maintenance in [false, true] {
+            let mut engine = default_engine();
+            engine.set_maintenance_pass(maintenance);
+            for urgency in [0.0, 0.99] {
+                let score = engine.score_candidate(&input, urgency);
+                assert!(!score.vetoed, "{:?}", score.veto_reason);
+                assert_eq!(score.decision.certainty, ArtifactCertainty::Definite);
+                assert_eq!(score.decision.action, DecisionAction::Delete);
+            }
+        }
+        let mut fresh = input.clone();
+        fresh.age = Duration::from_mins(5);
+        let mut excluded = input.clone();
+        excluded.excluded = true;
+        let mut incomplete = input.clone();
+        incomplete
+            .active_references
+            .mark_incomplete("other-user processes not visible");
+        let mut active = input.clone();
+        active
+            .active_references
+            .add_mmap_region(7, Some("rustc".into()));
+        for held in [fresh, excluded, incomplete, active] {
+            let score = default_engine().score_candidate(&held, 0.99);
+            assert!(score.vetoed);
+            assert_eq!(score.decision.action, DecisionAction::Keep);
+        }
+        for variant in 0..3 {
+            let mut classification = input.classification.clone();
+            match variant {
+                0 => classification.pattern_name = Cow::Borrowed("build"),
+                1 => classification.structural_confidence = 0.89,
+                _ => classification.category = ArtifactCategory::Unknown,
+            }
+            assert_ne!(
+                classify_certainty(&classification, signals, 0.4),
+                ArtifactCertainty::Definite
+            );
+        }
     }
 
     fn swiftpm_product_candidate(profile: &str) -> (tempfile::TempDir, CandidateInput) {

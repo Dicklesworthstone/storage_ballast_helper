@@ -137,6 +137,14 @@ fn check_path(candidate: &CandidacyScore, config: &DeletionConfig) -> Result<(),
     {
         return Err(SkipReason::Vetoed);
     }
+    // Cargo's unit-layout classification depends on a live profile lock and
+    // completed fingerprint evidence. A queued label cannot retain that
+    // authority after its witnesses disappear or become symlinks.
+    if candidate.classification.pattern_name == crate::scanner::cargo_profile::PATTERN_NAME
+        && !crate::scanner::cargo_profile::is_profile(&normalized)
+    {
+        return Err(SkipReason::Vetoed);
+    }
     // A standalone incremental root needs a current structural proof and
     // idle compiler locks, regardless of a public candidate's supplied label.
     // This also rejects an incremental label forged onto a regular file.
@@ -1035,6 +1043,67 @@ mod tests {
                 symlink(dir.path().join("saved-evidence"), &evidence).unwrap();
                 assert_checked_refusal(&executor, &item, mode, SkipReason::Vetoed);
                 assert_eq!(fs::read(payload).unwrap(), PAYLOAD);
+            }
+        }
+    }
+
+    #[test]
+    fn cargo_profile_evidence_is_renewed_after_final_authorization() {
+        use std::cell::Cell;
+
+        for mode in [DeletionMode::Unlink, DeletionMode::Quarantine] {
+            for witness in [
+                ".cargo-build-lock",
+                "build/example/0123456789abcdef/fingerprint",
+            ] {
+                for replace_with_symlink in [false, true] {
+                    let dir = scratch();
+                    let profile = dir.path().join("debug");
+                    let unit = profile.join("build/example/0123456789abcdef");
+                    fs::create_dir_all(unit.join("out")).unwrap();
+                    fs::create_dir(unit.join("fingerprint")).unwrap();
+                    fs::write(profile.join(".cargo-build-lock"), "").unwrap();
+                    fs::write(unit.join("fingerprint/lib-example"), "0123456789abcdef").unwrap();
+                    fs::write(unit.join("fingerprint/lib-example.json"), "{}").unwrap();
+                    let payload = unit.join("out/example.o");
+                    fs::write(&payload, PAYLOAD).unwrap();
+                    assert!(crate::scanner::cargo_profile::is_profile(&profile));
+                    let mut item = candidate(&profile);
+                    item.classification.pattern_name =
+                        Cow::Borrowed(crate::scanner::cargo_profile::PATTERN_NAME);
+                    let executor = DeletionExecutor::new(config(dir.path(), mode), None);
+                    let plan = executor.plan(vec![item.clone()]);
+                    assert_eq!(plan.candidates.len(), 1);
+                    let calls = Cell::new(0);
+                    let authorize = |_: &CandidacyScore| {
+                        calls.set(calls.get() + 1);
+                        if calls.get() == 3 {
+                            let evidence = profile.join(witness);
+                            let saved = dir.path().join("withdrawn-proof");
+                            fs::rename(&evidence, &saved).unwrap();
+                            if replace_with_symlink {
+                                symlink(saved, evidence).unwrap();
+                            }
+                        }
+                        Ok(())
+                    };
+                    let report = executor.execute_with_guard(&plan, None, Some(&authorize));
+                    assert_eq!(calls.get(), 3);
+                    assert_eq!(
+                        item.identity,
+                        Some(identity_for_path(&profile, false).unwrap())
+                    );
+                    assert_eq!(report.items_deleted, 0, "{mode:?}: {report:?}");
+                    assert_eq!(report.items_quarantined, 0);
+                    assert_eq!(report.items_failed, 0);
+                    assert_eq!(report.items_skipped, 1);
+                    assert_eq!(report.skipped_by_reason.get("vetoed"), Some(&1));
+                    assert_eq!(report.bytes_freed, 0);
+                    assert_eq!(report.bytes_quarantined, 0);
+                    assert!(report.backoff_candidates.is_empty());
+                    assert_eq!(fs::read(payload).unwrap(), PAYLOAD);
+                    assert!(!QuarantineStore::under(dir.path()).root().exists());
+                }
             }
         }
     }
