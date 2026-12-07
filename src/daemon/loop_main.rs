@@ -13899,6 +13899,29 @@ impl MonitoringDaemon {
     #[allow(clippy::too_many_lines)]
     fn apply_config_reload(&mut self, loaded: Result<Config>) {
         let validated = loaded.and_then(|requested| {
+            if !requested.unknown_keys.is_empty() {
+                let keys = requested
+                    .unknown_keys
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                // A typo in strict_config itself must not turn off the running
+                // daemon's protection. A clean reload can still disable it.
+                if self.config.core.strict_config || requested.core.strict_config {
+                    return Err(SbhError::InvalidConfig {
+                        details: format!("strict config reload rejected: {keys}"),
+                    });
+                }
+                // Unknown keys are omitted from stable_hash. Report them even
+                // when every recognized setting is unchanged.
+                let message = format!("config reload ignored {keys}");
+                eprintln!("[SBH-CONFIG] {message}");
+                self.logger_handle.send(ActivityEvent::Warning {
+                    code: "SBH-1001".into(),
+                    message,
+                });
+            }
             self.validate_reload_bindings(&requested)?;
             Ok(requested)
         });
@@ -26434,6 +26457,103 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn strict_reload_rejects_unknown_keys_before_publishing_worker_policy() {
+        for (running_strict, requested_strict) in [(true, false), (false, true)] {
+            let mut fixture = RegretDaemonFixture::new();
+            let daemon = &mut fixture.daemon;
+            let file = daemon.config.paths.config_file.clone();
+            let mut initial = daemon.config.clone();
+            initial.scanner.dry_run = true;
+            initial.core.strict_config = running_strict;
+            let (scan_tx, _scan_rx) = bounded(1);
+            std::fs::write(&file, toml::to_string(&initial).unwrap()).unwrap();
+            daemon.handle_config_reload(&scan_tx);
+            let active = daemon.config.clone();
+            assert!(active.scanner.dry_run);
+
+            let mut requested = active.clone();
+            requested.core.strict_config = requested_strict;
+            let raw = toml::to_string(&requested).unwrap();
+            let typo = raw.replace("dry_run = true", "dry_rnu = true");
+            assert_ne!(typo, raw);
+            std::fs::write(&file, typo).unwrap();
+            daemon.handle_config_reload(&scan_tx);
+            assert_eq!(daemon.config, active);
+            assert!(
+                daemon
+                    .shared_executor_config
+                    .dry_run
+                    .load(Ordering::Acquire)
+            );
+
+            // An explicit, valid edit can still relax the policy.
+            requested.scanner.dry_run = false;
+            std::fs::write(&file, toml::to_string(&requested).unwrap()).unwrap();
+            daemon.handle_config_reload(&scan_tx);
+            assert_eq!(daemon.config.core.strict_config, requested_strict);
+            assert!(
+                !daemon
+                    .shared_executor_config
+                    .dry_run
+                    .load(Ordering::Acquire)
+            );
+            fixture.flush_logger();
+            let log = std::fs::read_to_string(active.paths.jsonl_log).unwrap();
+            assert!(log.lines().any(|line| {
+                let entry: Value = serde_json::from_str(line).unwrap();
+                entry["error_code"] == "SBH-1001"
+                    && entry["error_message"]
+                        .as_str()
+                        .is_some_and(|message| message.contains("scanner.dry_rnu"))
+            }));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lenient_reload_reports_unknown_keys_even_when_policy_is_unchanged() {
+        let mut fixture = RegretDaemonFixture::new();
+        let daemon = &mut fixture.daemon;
+        let file = daemon.config.paths.config_file.clone();
+        let log = daemon.config.paths.jsonl_log.clone();
+        let mut config = daemon.config.clone();
+        config.scanner.dry_run = true;
+        let raw = toml::to_string(&config).unwrap();
+        let (scan_tx, _scan_rx) = bounded(1);
+        std::fs::write(&file, &raw).unwrap();
+        daemon.handle_config_reload(&scan_tx);
+        let typo = raw.replace("[scanner]", "[scanner]\nparalellism = 2");
+        assert_ne!(raw, typo);
+        std::fs::write(file, typo).unwrap();
+        daemon.handle_config_reload(&scan_tx);
+        assert!(
+            daemon
+                .shared_executor_config
+                .dry_run
+                .load(Ordering::Acquire)
+        );
+        fixture.flush_logger();
+        let entries = std::fs::read_to_string(log).unwrap();
+        let entries: Vec<Value> = entries
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|e| e["event"] == "config_reload")
+                .count(),
+            1
+        );
+        assert!(entries.iter().any(|e| {
+            e["details"].as_str().is_some_and(|message| {
+                message.contains("scanner.paralellism") && message.contains("parallelism")
+            })
+        }));
     }
 
     #[cfg(unix)]
