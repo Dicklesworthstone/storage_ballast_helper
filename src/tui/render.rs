@@ -578,15 +578,16 @@ fn styled_pressure_summary_at<'a>(
     if let Some(ref state) = model.daemon_state {
         let mut lines = Vec::new();
         let level_color = theme.palette.pressure_color(&state.pressure.overall);
-        let quota = quota_presentation(model, now);
+        let resources = independent_pressure_presentations(model, now);
 
-        // Keep independent quota pressure first: compact panes may have only
-        // one visible row, even when physical filesystem pressure is green.
+        // Explain the strongest independent resource first: compact panes may
+        // have only one visible row, and free bytes do not prove that new
+        // files or a user's allocations can succeed.
         let mut header = Vec::new();
-        if let Some(ref quota) = quota {
+        for resource in &resources {
             header.push(styled_badge(
-                &quota.label,
-                theme.palette.pressure_color(quota.level),
+                &resource.label,
+                theme.palette.pressure_color(resource.level),
             ));
             header.push(Span::raw(" "));
         }
@@ -610,9 +611,9 @@ fn styled_pressure_summary_at<'a>(
             header.push(progress_indicator(model.tick, level_color));
         }
         lines.push(Line::from_spans(header));
-        if let Some(quota) = quota {
-            let color = theme.palette.pressure_color(quota.level);
-            lines.extend(quota.details.into_iter().map(|detail| {
+        for resource in resources {
+            let color = theme.palette.pressure_color(resource.level);
+            lines.extend(resource.details.into_iter().map(|detail| {
                 Line::from_spans([Span::styled(detail, Style::default().fg(color))])
             }));
         }
@@ -659,10 +660,182 @@ fn styled_pressure_summary_at<'a>(
     }
 }
 
-struct QuotaPresentation {
+struct ResourcePressurePresentation {
     label: String,
     level: &'static str,
     details: Vec<String>,
+}
+
+fn pressure_level_rank(level: &str) -> u8 {
+    match level {
+        "critical" => 4,
+        "red" => 3,
+        "orange" => 2,
+        "yellow" => 1,
+        _ => 0,
+    }
+}
+
+fn independent_pressure_presentations(
+    model: &DashboardModel,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Vec<ResourcePressurePresentation> {
+    let mut resources: Vec<_> = [
+        quota_presentation(model, now),
+        inode_presentation(model, now),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    resources.sort_by_key(|resource| std::cmp::Reverse(pressure_level_rank(resource.level)));
+    resources
+}
+
+/// Finite inode counters share the physical snapshot's lifetime, unlike the
+/// independent quota worker. Never refresh them by rendering, by a quota-only
+/// state write, or by replaying an old controller without its mount reading.
+fn inode_presentation(
+    model: &DashboardModel,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<ResourcePressurePresentation> {
+    use crate::daemon::self_monitor::DAEMON_STATE_STALE_THRESHOLD_SECS;
+    use crate::platform::pal::InodeStats;
+
+    let state = model.daemon_state.as_ref()?;
+    // Older daemons, disabled monitoring and non-finite filesystems have no
+    // inode evidence. Absence must not create a healthy badge or a new alarm.
+    if state
+        .mount_controllers
+        .iter()
+        .all(|record| record.inode_pressure.is_none())
+    {
+        return None;
+    }
+    let sampled_at = chrono::DateTime::parse_from_rfc3339(&state.last_updated).ok();
+    let observation_time = if model.replay.is_some() {
+        sampled_at.map_or(chrono::DateTime::<chrono::Utc>::MAX_UTC, |time| {
+            time.with_timezone(&chrono::Utc)
+        })
+    } else {
+        now
+    };
+    let fresh = sampled_at
+        .and_then(|time| observation_time.signed_duration_since(time).to_std().ok())
+        .is_some_and(|age| age < std::time::Duration::from_secs(DAEMON_STATE_STALE_THRESHOLD_SECS));
+    if !fresh || model.degraded || state.stopped_at.is_some() {
+        return Some(ResourcePressurePresentation {
+            label: "INODES STALE".into(),
+            level: "yellow",
+            details: vec!["  inode counters are historical; current pressure unknown".into()],
+        });
+    }
+
+    let mut rows = Vec::new();
+    let mut unknown = state
+        .pressure
+        .mounts
+        .iter()
+        .filter(|mount| {
+            !state
+                .mount_controllers
+                .iter()
+                .any(|record| record.mount == mount.path)
+        })
+        .count();
+    for record in &state.mount_controllers {
+        let observed = state
+            .pressure
+            .mounts
+            .iter()
+            .any(|mount| mount.path == record.mount)
+            && !state
+                .pressure_observation_gaps
+                .iter()
+                .any(|gap| gap.mount == record.mount);
+        // A current filesystem observation may legitimately have no finite inode counters.
+        if observed && record.inode_pressure.is_none() {
+            continue;
+        }
+        let evidence = record.inode_pressure.as_ref().filter(|evidence| {
+            observed
+                && matches!(
+                    evidence.level.as_str(),
+                    "green" | "yellow" | "orange" | "red" | "critical"
+                )
+                && evidence.target_available <= evidence.total
+        });
+        let valid = evidence.and_then(|evidence| {
+            InodeStats::new(evidence.total, evidence.free, evidence.available)
+                .and_then(|stats| stats.available_pct())
+                .map(|free_pct| (record, evidence, free_pct))
+        });
+        if let Some(row) = valid {
+            rows.push(row);
+        } else {
+            unknown += 1;
+        }
+    }
+    rows.sort_by_key(|(record, evidence, _)| {
+        (
+            std::cmp::Reverse(pressure_level_rank(&evidence.level)),
+            record.mount.as_str(),
+        )
+    });
+    let level = rows
+        .first()
+        .map_or("yellow", |(_, evidence, _)| match evidence.level.as_str() {
+            "critical" => "critical",
+            "red" => "red",
+            "orange" => "orange",
+            "yellow" => "yellow",
+            _ if unknown > 0 => "yellow",
+            _ => "green",
+        });
+    let label = if rows.is_empty() {
+        "INODES UNKNOWN".into()
+    } else if unknown > 0
+        && rows
+            .iter()
+            .all(|(_, evidence, _)| evidence.level == "green")
+    {
+        "INODES PARTIAL".into()
+    } else {
+        format!(
+            "INODES {}{}",
+            level.to_ascii_uppercase(),
+            if unknown > 0 { " PARTIAL" } else { "" },
+        )
+    };
+    let mut details: Vec<_> = rows
+        .iter()
+        .take(3)
+        .map(|(record, evidence, free_pct)| {
+            let mount = record.mount.escape_debug().to_string();
+            format!(
+                "  inodes {} available={}/{} ({free_pct:.1}% free) [{}]",
+                truncate_path(&mount, 20),
+                evidence.available,
+                evidence.total,
+                evidence.level.to_ascii_uppercase(),
+            )
+        })
+        .collect();
+    let omitted = rows.len().saturating_sub(details.len());
+    if omitted > 0 {
+        details.push(format!(
+            "  inodes: {omitted} more observed filesystems; inspect sbh status --json"
+        ));
+    }
+    if unknown > 0 {
+        details.push(format!(
+            "  inodes: {unknown} filesystem(s) unavailable, unreported or invalid"
+        ));
+    }
+    Some(ResourcePressurePresentation {
+        label,
+        level,
+        details,
+    })
 }
 
 /// Quota evidence has its own clock. In particular, degraded physical state
@@ -670,7 +843,7 @@ struct QuotaPresentation {
 fn quota_presentation(
     model: &DashboardModel,
     now: chrono::DateTime<chrono::Utc>,
-) -> Option<QuotaPresentation> {
+) -> Option<ResourcePressurePresentation> {
     let quota = model
         .tmpfs_quotas
         .as_ref()
@@ -790,7 +963,7 @@ fn quota_presentation(
         let escaped = issue.escape_debug().to_string();
         details.push(format!("  quota: {}", truncate_path(&escaped, 96)));
     }
-    Some(QuotaPresentation {
+    Some(ResourcePressurePresentation {
         label,
         level,
         details,
@@ -4371,15 +4544,20 @@ fn render_pressure_summary_at(
     use std::fmt::Write as _;
 
     let physical = render_physical_pressure_summary(model, theme, pane_width);
-    let Some(quota) = quota_presentation(model, now) else {
+    let resources = independent_pressure_presentations(model, now);
+    if resources.is_empty() {
         return physical;
-    };
+    }
     // The label already names severity. A redundant palette prefix would
     // clip CRITICAL in the compact pane and the degraded-state native path.
-    let badge = format!("[{}]", quota.label);
+    let badges = resources
+        .iter()
+        .map(|resource| format!("[{}]", resource.label))
+        .collect::<Vec<_>>()
+        .join(" ");
     let (header, mounts) = physical.split_once('\n').unwrap_or((&physical, ""));
-    let mut out = format!("{badge} {header}");
-    for detail in quota.details {
+    let mut out = format!("{badges} {header}");
+    for detail in resources.into_iter().flat_map(|resource| resource.details) {
         let _ = write!(out, "\n{detail}");
     }
     if !mounts.is_empty() {
@@ -6349,6 +6527,315 @@ mod tests {
         chrono::DateTime::parse_from_rfc3339("2026-12-02T12:00:00Z")
             .unwrap()
             .with_timezone(&chrono::Utc)
+    }
+
+    fn add_inode_mount(model: &mut DashboardModel, mount: &str, available: u64) {
+        use crate::core::config::InodePressureConfig;
+        use crate::daemon::mount_controller::MountController;
+        use crate::monitor::inode_pressure::classify_inode_pressure;
+        use crate::monitor::pid::PressureLevel;
+        use crate::platform::pal::InodeStats;
+
+        let state = model.daemon_state.as_mut().unwrap();
+        let mut controller = MountController::new(PathBuf::from(mount), Default::default())
+            .record(std::time::Instant::now());
+        controller.inode_pressure = classify_inode_pressure(
+            InodeStats::new(10_000, 9_000, available).unwrap(),
+            &InodePressureConfig::default(),
+            PressureLevel::Green,
+        );
+        state.mount_controllers.push(controller);
+        if !state.pressure.mounts.iter().any(|row| row.path == mount) {
+            state.pressure.mounts.push(MountPressure {
+                path: mount.into(),
+                free_pct: 96.0,
+                level: "green".into(),
+                rate_bps: None,
+            });
+        }
+    }
+
+    fn inode_model(now: chrono::DateTime<chrono::Utc>) -> DashboardModel {
+        let mut model = quota_model(now);
+        model.daemon_state.as_mut().unwrap().tmpfs_quotas = Default::default();
+        add_inode_mount(&mut model, "/", 0);
+        model
+    }
+
+    #[test]
+    fn inode_pressure_explains_failed_allocations_beside_free_byte_capacity() {
+        let now = quota_time();
+        let theme = Theme::for_terminal(80, AccessibilityProfile::default());
+        for (available, expected) in [
+            (0, "CRITICAL"),
+            (100, "RED"),
+            (200, "ORANGE"),
+            (500, "YELLOW"),
+            (1_000, "GREEN"),
+        ] {
+            let mut model = quota_model(now);
+            model.daemon_state.as_mut().unwrap().tmpfs_quotas = Default::default();
+            add_inode_mount(&mut model, "/", available);
+            // Render from exact validated counters, not a rounded or damaged
+            // serialized percentage, and do not confuse reserved free inodes
+            // with the caller's available count.
+            model.daemon_state.as_mut().unwrap().mount_controllers[0]
+                .inode_pressure
+                .as_mut()
+                .unwrap()
+                .free_pct = 99.9;
+            let plain = render_pressure_summary_at(&model, &theme, 30, now);
+            let styled = Text::from_lines(styled_pressure_summary_at(&model, &theme, 30, now))
+                .to_plain_text();
+            for text in [&plain, &styled] {
+                let header = text.lines().next().unwrap();
+                assert!(
+                    header
+                        .chars()
+                        .take(20)
+                        .collect::<String>()
+                        .contains(&format!("INODES {expected}")),
+                    "{text}"
+                );
+                assert!(
+                    header.contains("GREEN"),
+                    "byte pressure is unchanged: {text}"
+                );
+                assert!(
+                    text.contains(&format!("available={available}/10000")),
+                    "{text}"
+                );
+                assert!(!text.contains("99.9% free"), "{text}");
+            }
+            assert!(plain.contains("96.0%"), "{plain}");
+        }
+    }
+
+    #[test]
+    fn inode_pressure_needs_fresh_complete_mount_evidence() {
+        let now = quota_time();
+        let theme = Theme::for_terminal(80, AccessibilityProfile::default());
+        for case in ["expired", "future", "stopped", "degraded", "missing_clock"] {
+            let mut model = inode_model(now);
+            let state = model.daemon_state.as_mut().unwrap();
+            match case {
+                "expired" => {
+                    state.last_updated = (now - chrono::Duration::seconds(90)).to_rfc3339()
+                }
+                "future" => state.last_updated = (now + chrono::Duration::seconds(1)).to_rfc3339(),
+                "stopped" => state.stopped_at = Some(now.to_rfc3339()),
+                "degraded" => model.degraded = true,
+                _ => state.last_updated.clear(),
+            }
+            for text in [
+                render_pressure_summary_at(&model, &theme, 80, now),
+                Text::from_lines(styled_pressure_summary_at(&model, &theme, 80, now))
+                    .to_plain_text(),
+            ] {
+                assert!(text.contains("INODES STALE"), "{case}: {text}");
+                assert!(!text.contains("available="), "{case}: {text}");
+                assert!(!text.contains("INODES CRITICAL"), "{case}: {text}");
+            }
+        }
+
+        for case in [
+            "gap",
+            "missing_mount",
+            "invalid_counts",
+            "invalid_level",
+            "invalid_goal",
+        ] {
+            let mut model = inode_model(now);
+            let state = model.daemon_state.as_mut().unwrap();
+            match case {
+                "gap" => state.pressure_observation_gaps.push(
+                    crate::daemon::self_monitor::PressureObservationGap {
+                        mount: "/".into(),
+                        last_known_level: "critical".into(),
+                        observation_age_secs: 30,
+                        query_failures: vec!["pending".into()],
+                    },
+                ),
+                "missing_mount" => state.pressure.mounts.clear(),
+                _ => {
+                    let evidence = state.mount_controllers[0].inode_pressure.as_mut().unwrap();
+                    match case {
+                        "invalid_counts" => evidence.free = evidence.total + 1,
+                        "invalid_level" => evidence.level = "unrecognized".into(),
+                        _ => evidence.target_available = evidence.total + 1,
+                    }
+                }
+            }
+            let presented = inode_presentation(&model, now).unwrap();
+            assert_eq!(presented.label, "INODES UNKNOWN", "{case}");
+            assert!(
+                presented
+                    .details
+                    .iter()
+                    .all(|line| !line.contains("available=")),
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn inode_pressure_omits_current_mounts_without_finite_counters() {
+        let now = quota_time();
+        let mut model = inode_model(now);
+        {
+            let state = model.daemon_state.as_mut().unwrap();
+            state.mount_controllers.clear();
+            state.pressure.mounts.clear();
+        }
+        add_inode_mount(&mut model, "/", 1_000);
+        add_inode_mount(&mut model, "/unsupported", 1_000);
+        model
+            .daemon_state
+            .as_mut()
+            .unwrap()
+            .mount_controllers
+            .last_mut()
+            .unwrap()
+            .inode_pressure = None;
+
+        let presented = inode_presentation(&model, now).unwrap();
+        assert_eq!(presented.label, "INODES GREEN");
+        assert_eq!(presented.level, "green");
+        assert_eq!(presented.details.len(), 1);
+
+        // Missing current observations must still reduce coverage.
+        model
+            .daemon_state
+            .as_mut()
+            .unwrap()
+            .pressure
+            .mounts
+            .retain(|mount| mount.path != "/unsupported");
+        let presented = inode_presentation(&model, now).unwrap();
+        assert_eq!(presented.label, "INODES PARTIAL");
+        assert_eq!(presented.level, "yellow");
+        assert!(
+            presented
+                .details
+                .iter()
+                .any(|line| line.contains("1 filesystem(s) unavailable"))
+        );
+    }
+
+    #[test]
+    fn inode_pressure_orders_severities_bounds_details_and_preserves_partial_coverage() {
+        let now = quota_time();
+        let mut model = inode_model(now);
+        let state = model.daemon_state.as_mut().unwrap();
+        state.mount_controllers.clear();
+        state.pressure.mounts.clear();
+        for index in 0..6 {
+            add_inode_mount(
+                &mut model,
+                &format!("/inode-{index}\ncache"),
+                if index == 5 { 0 } else { 100 },
+            );
+        }
+        add_inode_mount(&mut model, "/unreported", 0);
+        model.daemon_state.as_mut().unwrap().mount_controllers[6].inode_pressure = None;
+        model
+            .daemon_state
+            .as_mut()
+            .unwrap()
+            .pressure
+            .mounts
+            .retain(|mount| mount.path != "/unreported");
+        let presented = inode_presentation(&model, now).unwrap();
+        assert_eq!(presented.label, "INODES CRITICAL PARTIAL");
+        assert!(presented.details[0].contains("/inode-5\\ncache"));
+        assert_eq!(
+            presented
+                .details
+                .iter()
+                .filter(|line| line.contains("available="))
+                .count(),
+            3
+        );
+        assert!(
+            presented
+                .details
+                .iter()
+                .any(|line| line.contains("3 more observed filesystems"))
+        );
+        assert!(
+            presented
+                .details
+                .iter()
+                .any(|line| line.contains("1 filesystem(s) unavailable"))
+        );
+        assert!(presented.details.iter().all(|line| !line.contains('\n')));
+    }
+
+    #[test]
+    fn strongest_inode_or_quota_alarm_leads_the_compact_header() {
+        let now = quota_time();
+        let theme = Theme::for_terminal(80, AccessibilityProfile::default());
+        let mut model = quota_model(now);
+        add_inode_mount(&mut model, "/", 0);
+        for text in [
+            render_pressure_summary_at(&model, &theme, 30, now),
+            Text::from_lines(styled_pressure_summary_at(&model, &theme, 30, now)).to_plain_text(),
+        ] {
+            let header = text.lines().next().unwrap();
+            assert!(
+                header
+                    .chars()
+                    .take(20)
+                    .collect::<String>()
+                    .contains("INODES CRITICAL"),
+                "{text}"
+            );
+            assert!(text.contains("QUOTA RED"), "{text}");
+            assert!(text.contains("available=0/10000"), "{text}");
+            assert!(text.contains("uid=1000"), "{text}");
+        }
+        model
+            .daemon_state
+            .as_mut()
+            .unwrap()
+            .mount_controllers
+            .clear();
+        add_inode_mount(&mut model, "/", 1_000);
+        let resources = independent_pressure_presentations(&model, now);
+        assert_eq!(resources[0].label, "QUOTA RED");
+        assert_eq!(resources[1].label, "INODES GREEN");
+    }
+
+    #[test]
+    fn inode_replay_uses_recorded_time_and_absent_counters_do_not_claim_health() {
+        use crate::tui::replay::{ReplaySpeed, ReplayStatus};
+
+        let now = quota_time();
+        let mut model = inode_model(now);
+        model.replay = Some(ReplayStatus {
+            file: "activity.jsonl".into(),
+            cursor_ts: Some(now.to_rfc3339()),
+            applied: 1,
+            total: 1,
+            paused: true,
+            speed: ReplaySpeed::Max,
+            skipped_lines: 0,
+        });
+        assert_eq!(
+            inode_presentation(&model, now + chrono::Duration::days(1))
+                .unwrap()
+                .label,
+            "INODES CRITICAL"
+        );
+        model.daemon_state.as_mut().unwrap().last_updated.clear();
+        assert_eq!(
+            inode_presentation(&model, now).unwrap().label,
+            "INODES STALE"
+        );
+        model.daemon_state.as_mut().unwrap().mount_controllers[0].inode_pressure = None;
+        assert!(inode_presentation(&model, now).is_none());
+        model.daemon_state = None;
+        assert!(inode_presentation(&model, now).is_none());
     }
 
     #[test]
