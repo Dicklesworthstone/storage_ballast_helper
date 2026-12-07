@@ -81,7 +81,8 @@ use crate::daemon::self_monitor::{
 use crate::daemon::signals::{SignalHandler, WatchdogHeartbeat, resolve_watchdog_sec};
 use crate::daemon::target_tier::TargetTier;
 use crate::logger::dual::{
-    ActivityEvent, ActivityLoggerHandle, DualLoggerConfig, ScanCompletionTelemetry, spawn_logger,
+    ActivityEvent, ActivityLoggerHandle, DualLoggerConfig, LoggerShutdownStatus,
+    ScanCompletionTelemetry, spawn_logger,
 };
 use crate::logger::jsonl::JsonlConfig;
 use crate::logger::sqlite::{HistoryPage, HistoryWatermark, SqliteLogger};
@@ -9101,6 +9102,30 @@ impl MonitoringDaemon {
         }
     }
 
+    /// A stopped audit writer cannot be replaced while its native I/O may
+    /// still be alive. End this daemon run so the service manager can recover
+    /// the whole process; a requested stop always keeps its successful exit.
+    fn pre_pressure_lifecycle_exit(&self) -> Option<DaemonExit> {
+        if self.signal_handler.should_shutdown() {
+            return Some(DaemonExit::Requested);
+        }
+        let status = self.logger_handle.shutdown_status();
+        let supervisor = match self.logger_join.as_ref() {
+            None => "missing",
+            Some(handle) if handle.is_finished() => "finished",
+            Some(_) => "running",
+        };
+        if status == LoggerShutdownStatus::Running && supervisor == "running" {
+            return None;
+        }
+        Some(DaemonExit::WorkerFailure(SbhError::Runtime {
+            details: format!(
+                "activity logger unavailable: lifecycle={status:?}, supervisor={supervisor}; \
+                 stopping because cleanup audit admission is no longer reliable"
+            ),
+        }))
+    }
+
     /// Run the monitoring loop until shutdown is requested.
     ///
     /// This is the main entry point for `sbh daemon`.
@@ -9225,6 +9250,55 @@ impl MonitoringDaemon {
             self.poll_ballast_replenishment();
             self.poll_ballast_releases();
             self.drain_control_commands();
+
+            // Control commands may have requested shutdown after the first
+            // flag check. Check lifecycle before any pressure read: a total
+            // observation outage must not skip worker recovery indefinitely.
+            if let Some(exit) = self.pre_pressure_lifecycle_exit() {
+                // Revoke in-flight mutation before a diagnostic can block.
+                self.signal_handler.request_shutdown();
+                eprintln!("[SBH-DAEMON] {}; stopping", exit.reason());
+                break exit;
+            }
+            if last_health_check.elapsed() >= THREAD_HEALTH_CHECK_INTERVAL {
+                last_health_check = Instant::now();
+                let health_result = scanner_health
+                    .respawn_if_finished("scanner", &mut scanner_join, || {
+                        self.scanner_heartbeat = ThreadHeartbeat::new("sbh-scanner");
+                        self.spawn_scanner_thread(
+                            scan_rx.clone(),
+                            del_tx.clone(),
+                            self.logger_handle.clone(),
+                            Arc::clone(&self.scanner_heartbeat),
+                            report_tx.clone(),
+                            index_feedback_rx.clone(),
+                        )
+                    })
+                    .and_then(|()| {
+                        executor_health.respawn_if_finished("executor", &mut executor_join, || {
+                            self.executor_heartbeat = ThreadHeartbeat::new("sbh-executor");
+                            self.spawn_executor_thread(
+                                del_rx.clone(),
+                                self.logger_handle.clone(),
+                                Arc::clone(&self.executor_heartbeat),
+                                report_tx.clone(),
+                                index_feedback_tx.clone(),
+                            )
+                        })
+                    });
+                if let Err(error) = health_result {
+                    if self.signal_handler.should_shutdown() {
+                        break DaemonExit::Requested;
+                    }
+                    self.signal_handler.request_shutdown();
+                    self.logger_handle.send(ActivityEvent::Error {
+                        code: error.code().to_string(),
+                        message: error.to_string(),
+                    });
+                    eprintln!("[SBH-DAEMON] {error}; shutting down for service-manager recovery");
+                    break DaemonExit::WorkerFailure(error);
+                }
+            }
             self.poll_quota_notifications();
 
             // 2. Check config reload signal.
@@ -9341,46 +9415,6 @@ impl MonitoringDaemon {
             self.queue_signal_scans(signaled, &operator_scan_responses, CONTROL_CHANNEL_CAP);
             self.refresh_operator_scans(&operator_scan_responses);
             self.wake_next_tick.forced_scan |= signaled;
-
-            // 10. Thread health check.
-            if last_health_check.elapsed() >= THREAD_HEALTH_CHECK_INTERVAL
-                && !self.signal_handler.should_shutdown()
-            {
-                last_health_check = Instant::now();
-
-                let health_result = scanner_health
-                    .respawn_if_finished("scanner", &mut scanner_join, || {
-                        self.scanner_heartbeat = ThreadHeartbeat::new("sbh-scanner");
-                        self.spawn_scanner_thread(
-                            scan_rx.clone(),
-                            del_tx.clone(),
-                            self.logger_handle.clone(),
-                            Arc::clone(&self.scanner_heartbeat),
-                            report_tx.clone(),
-                            index_feedback_rx.clone(),
-                        )
-                    })
-                    .and_then(|()| {
-                        executor_health.respawn_if_finished("executor", &mut executor_join, || {
-                            self.executor_heartbeat = ThreadHeartbeat::new("sbh-executor");
-                            self.spawn_executor_thread(
-                                del_rx.clone(),
-                                self.logger_handle.clone(),
-                                Arc::clone(&self.executor_heartbeat),
-                                report_tx.clone(),
-                                index_feedback_tx.clone(),
-                            )
-                        })
-                    });
-                if let Err(error) = health_result {
-                    self.logger_handle.send(ActivityEvent::Error {
-                        code: error.code().to_string(),
-                        message: error.to_string(),
-                    });
-                    eprintln!("[SBH-DAEMON] {error}; shutting down for service-manager recovery");
-                    break DaemonExit::WorkerFailure(error);
-                }
-            }
 
             // 11. Periodic summary report (every 5 minutes).
             if self.last_summary_report.elapsed() >= Duration::from_mins(5) {
@@ -50227,22 +50261,152 @@ mod tests {
     }
 
     #[cfg(unix)]
+    struct LoggerOutagePlatform {
+        inner: Arc<dyn Platform>,
+        unavailable: AtomicBool,
+        failed_reads: std::sync::atomic::AtomicUsize,
+    }
+
+    #[cfg(unix)]
+    impl Platform for LoggerOutagePlatform {
+        fn fs_stats(&self, path: &Path) -> Result<crate::platform::pal::FsStats> {
+            if self.unavailable.load(Ordering::Acquire) {
+                self.failed_reads.fetch_add(1, Ordering::Relaxed);
+                return Err(SbhError::Runtime {
+                    details: "filesystem observations unavailable after startup".to_owned(),
+                });
+            }
+            self.inner.fs_stats(path)
+        }
+
+        fn mount_points(&self) -> Result<Vec<crate::platform::pal::MountPoint>> {
+            self.inner.mount_points()
+        }
+
+        fn is_ram_backed(&self, path: &Path) -> Result<bool> {
+            self.inner.is_ram_backed(path)
+        }
+
+        fn default_paths(&self) -> crate::platform::pal::PlatformPaths {
+            self.inner.default_paths()
+        }
+
+        fn memory_info(&self) -> Result<MemoryInfo> {
+            self.inner.memory_info()
+        }
+
+        fn memory_pressure(&self) -> Result<crate::platform::types::MemoryPressure> {
+            // run() seeds memory after obtaining its first pressure sample.
+            // Every later filesystem read now fails, reproducing the old
+            // early-continue path that skipped worker health checks.
+            self.unavailable.store(true, Ordering::Release);
+            self.inner.memory_pressure()
+        }
+
+        fn service_manager(&self) -> Box<dyn crate::platform::pal::ServiceManager> {
+            self.inner.service_manager()
+        }
+    }
+
+    #[cfg(unix)]
     #[test]
-    fn requested_daemon_stop_remains_successful_after_final_publication() {
+    fn stopped_logger_exits_the_actual_loop_before_an_observation_outage_can_hide_it() {
         let mut fixture = RegretDaemonFixture::new();
         let daemon = &mut fixture.daemon;
-        daemon.self_monitor.force_next_write();
-        daemon.maybe_write_pressure_state(None);
-        // Signals and the control socket share this cancellation token.
-        daemon.signal_handler.request_shutdown();
-        let (scan_tx, _scan_rx) = bounded(SCANNER_CHANNEL_CAP);
-        let (del_tx, _del_rx) = bounded(EXECUTOR_CHANNEL_CAP);
-        daemon
-            .shutdown(scan_tx, del_tx, None, None, DaemonExit::Requested)
-            .unwrap();
+        daemon.config.core.control_socket_enabled = false;
+        let platform = Arc::new(LoggerOutagePlatform {
+            inner: Arc::clone(&daemon.platform),
+            unavailable: AtomicBool::new(false),
+            failed_reads: std::sync::atomic::AtomicUsize::new(0),
+        });
+        daemon.platform = platform.clone();
+        daemon.fs_collector = FsStatsCollector::new(Arc::clone(&daemon.platform), Duration::ZERO);
+        // Exercise the real logger admission transition, not a fabricated
+        // heartbeat. Its I/O worker may still be draining at the checkpoint.
+        daemon.logger_handle.shutdown();
+        let shutdown = daemon.signal_handler.clone();
+        let (finished, wait) = bounded::<()>(1);
+        let watchdog = thread::spawn(move || {
+            if wait.recv_timeout(Duration::from_secs(10)).is_err() {
+                shutdown.request_shutdown();
+            }
+        });
+        let result = daemon.run();
+        let _ = finished.send(());
+        watchdog.join().unwrap();
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("activity logger unavailable"), "{error}");
+        assert!(platform.unavailable.load(Ordering::Acquire));
+        assert_eq!(
+            platform.failed_reads.load(Ordering::Relaxed),
+            0,
+            "logger failure must be checked before the failed pressure read",
+        );
         let state = SelfMonitor::read_state(&daemon.config.paths.state_file).unwrap();
         assert!(state.stopped_at.is_some());
-        assert_eq!(state.exit_reason.as_deref(), Some("clean shutdown"));
+        assert_eq!(state.exit_reason.as_deref(), Some(error.as_str()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn logger_supervisor_loss_is_fatal_even_while_admission_still_appears_running() {
+        for missing in [true, false] {
+            let mut fixture = RegretDaemonFixture::new();
+            let daemon = &mut fixture.daemon;
+            assert!(daemon.pre_pressure_lifecycle_exit().is_none());
+            let real_supervisor = daemon.logger_join.take().unwrap();
+            if !missing {
+                daemon.logger_join = Some(finished_worker_for_health_test());
+            }
+            assert_eq!(
+                daemon.logger_handle.shutdown_status(),
+                LoggerShutdownStatus::Running,
+            );
+            let exit = daemon.pre_pressure_lifecycle_exit().unwrap();
+            let error = exit.into_result().unwrap_err().to_string();
+            assert!(error.contains("activity logger unavailable"));
+            assert!(error.contains(if missing {
+                "supervisor=missing"
+            } else {
+                "supervisor=finished"
+            }));
+            if let Some(finished) = daemon.logger_join.take() {
+                finished.join().unwrap();
+            }
+            // Restore ownership of the real writer for ordinary fixture
+            // cleanup. No replacement audit writer was started.
+            daemon.logger_join = Some(real_supervisor);
+            assert!(daemon.pre_pressure_lifecycle_exit().is_none());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn requested_daemon_stop_remains_successful_after_final_publication() {
+        for via_control in [false, true] {
+            let mut fixture = RegretDaemonFixture::new();
+            let daemon = &mut fixture.daemon;
+            daemon.self_monitor.force_next_write();
+            daemon.maybe_write_pressure_state(None);
+            daemon.logger_handle.shutdown();
+            if via_control {
+                let reply = scan_now_backend(daemon).handle(ControlCommand::Shutdown, None);
+                assert!(reply.ok);
+            } else {
+                daemon.signal_handler.request_shutdown();
+            }
+            // A stop arriving during command handling wins over the closed
+            // logger when the loop reaches its second lifecycle checkpoint.
+            daemon.drain_control_commands();
+            let exit = daemon.pre_pressure_lifecycle_exit().unwrap();
+            assert!(matches!(&exit, DaemonExit::Requested));
+            let (scan_tx, _scan_rx) = bounded(SCANNER_CHANNEL_CAP);
+            let (del_tx, _del_rx) = bounded(EXECUTOR_CHANNEL_CAP);
+            daemon.shutdown(scan_tx, del_tx, None, None, exit).unwrap();
+            let state = SelfMonitor::read_state(&daemon.config.paths.state_file).unwrap();
+            assert!(state.stopped_at.is_some());
+            assert_eq!(state.exit_reason.as_deref(), Some("clean shutdown"));
+        }
     }
 
     #[cfg(unix)]

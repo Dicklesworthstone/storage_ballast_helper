@@ -755,9 +755,11 @@ fn reserve_families(state: &DaemonState) -> Vec<Family> {
         );
         for reason in [
             BallastRefillBlocker::NotEvaluated,
+            BallastRefillBlocker::AutoProvisionDisabled,
             BallastRefillBlocker::PressurePolicy,
             BallastRefillBlocker::Forecast,
             BallastRefillBlocker::RamPressure,
+            BallastRefillBlocker::MemoryPressure,
             BallastRefillBlocker::InodePressure,
             BallastRefillBlocker::MountRecovery,
             BallastRefillBlocker::MountInactive,
@@ -1487,6 +1489,8 @@ mod tests {
         exhausted.available = 4;
         exhausted.releasable_bytes = 16_384;
         exhausted.reserve.as_mut().unwrap().refill_blockers = vec![
+            BallastRefillBlocker::AutoProvisionDisabled,
+            BallastRefillBlocker::MemoryPressure,
             BallastRefillBlocker::PressurePolicy,
             BallastRefillBlocker::SafetyFloor,
         ];
@@ -1509,6 +1513,10 @@ mod tests {
             "sbh_ballast_inventory_authoritative{mount=\"/data\",ballast_dir=\"/data/.sbh/ballast\"} 1\n",
             "sbh_ballast_refill_blocked{mount=\"/data\",ballast_dir=\"/data/.sbh/ballast\",reason=\"pressure_policy\"} 1\n",
             "sbh_ballast_refill_blocked{mount=\"/data\",ballast_dir=\"/data/.sbh/ballast\",reason=\"safety_floor\"} 1\n",
+            "sbh_ballast_refill_blocked{mount=\"/data\",ballast_dir=\"/data/.sbh/ballast\",reason=\"auto_provision_disabled\"} 1\n",
+            "sbh_ballast_refill_blocked{mount=\"/data\",ballast_dir=\"/data/.sbh/ballast\",reason=\"memory_pressure\"} 1\n",
+            "sbh_ballast_refill_blocked{mount=\"/healthy\",ballast_dir=\"/healthy/.sbh/ballast\",reason=\"auto_provision_disabled\"} 0\n",
+            "sbh_ballast_refill_blocked{mount=\"/healthy\",ballast_dir=\"/healthy/.sbh/ballast\",reason=\"memory_pressure\"} 0\n",
             "sbh_ballast_reserve_state{mount=\"/unreadable\",ballast_dir=\"/unreadable/.sbh/ballast\",state=\"unknown\"} 1\n",
             "sbh_ballast_inventory_authoritative{mount=\"/unreadable\",ballast_dir=\"/unreadable/.sbh/ballast\"} 0\n",
             "sbh_ballast_present_bytes{mount=\"/healthy\",ballast_dir=\"/healthy/.sbh/ballast\"} 16384\n",
