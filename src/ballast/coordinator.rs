@@ -2380,6 +2380,18 @@ impl BallastPoolCoordinator {
         self.pools.get(self.pool_key(mount_path))
     }
 
+    /// Current physical-pool routes, without probing native filesystems.
+    pub(crate) fn mount_pool_routes(&self) -> impl Iterator<Item = (&Path, &Path)> {
+        self.pools
+            .keys()
+            .map(|pool| (pool.as_path(), pool.as_path()))
+            .chain(
+                self.aliases
+                    .iter()
+                    .map(|(alias, pool)| (alias.as_path(), pool.as_path())),
+            )
+    }
+
     /// Capture post-actuation inventory for native-action test fixtures.
     #[cfg(test)]
     pub(crate) fn observe_pool_inventory(

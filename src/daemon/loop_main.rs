@@ -3157,6 +3157,9 @@ struct MountMonitor {
     /// not independent evidence that the filesystem has been sampled again.
     last_observation: Option<MountObservation>,
     forecast_needs_refresh: bool,
+    /// Reserve allocations are controlled writes, not workload evidence.
+    ballast_growth: BallastGrowth,
+    forecast_reset_at: Option<Instant>,
     pressure_controller: PidPressureController,
     /// Swap has its own capacity and percentage thresholds. Disk byte floors,
     /// forecasts and filesystem fill-rate observations never apply to it.
@@ -3182,7 +3185,23 @@ struct MountObservation {
 struct MountSampleUpdate {
     observation: MountObservation,
     fresh: bool,
+    forecast_fresh: bool,
     filesystem_changed: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+struct BallastGrowth {
+    active: bool,
+    completed_at: Option<Instant>,
+}
+
+impl BallastGrowth {
+    fn obscures(self, observed_at: Instant) -> bool {
+        self.active
+            || self
+                .completed_at
+                .is_some_and(|completed| observed_at <= completed)
+    }
 }
 
 /// One mount's reading from `check_pressure`, kept so `handle_pressure` can
@@ -4035,6 +4054,8 @@ impl MountMonitor {
             rate_estimator: Self::rate_estimator(config),
             last_observation: None,
             forecast_needs_refresh: false,
+            ballast_growth: BallastGrowth::default(),
+            forecast_reset_at: None,
             pressure_controller,
             swap_pressure_controller: Self::swap_controller(config),
             inode_pressure_level: PressureLevel::Green,
@@ -4125,7 +4146,9 @@ impl MountMonitor {
                 .as_ref()
                 .is_some_and(|last| !sample.same_filesystem_as(&last.sample));
         if filesystem_changed {
+            let ballast_growth = self.ballast_growth;
             *self = Self::new(config);
+            self.ballast_growth = ballast_growth;
         } else if let Some(previous) = &self.last_observation {
             // Even an unchanged mount can resume after an observation outage.
             // Allow two normal collection periods, including throttled ticks.
@@ -4144,12 +4167,93 @@ impl MountMonitor {
             }
         }
 
+        let observed_at = if fresh {
+            sample.collected_at
+        } else {
+            self.last_observation
+                .as_ref()
+                .expect("cached filesystem observation")
+                .sample
+                .collected_at
+        };
+        let forecast_paused = self.prepare_ballast_forecast(observed_at, config);
+        self.refresh_cached_forecast(config, forecast_paused);
+
+        if fresh {
+            let threshold_bytes = Self::red_threshold(config, sample.stats.total_bytes);
+            let rate = if forecast_paused {
+                Self::unobserved_rate(sample.stats.available_bytes, config)
+            } else {
+                let rate = self.rate_estimator.update_with_max_gap(
+                    sample.stats.available_bytes,
+                    sample.collected_at,
+                    threshold_bytes,
+                    max_gap,
+                );
+                self.observe_guard(
+                    sample.collected_at,
+                    sample.stats.available_bytes,
+                    threshold_bytes,
+                    &rate,
+                );
+                rate
+            };
+            self.last_observation = Some(MountObservation {
+                sample,
+                rate,
+                threshold_bytes,
+            });
+        }
+
+        MountSampleUpdate {
+            // The first observation is always fresh and seeds the history.
+            observation: self
+                .last_observation
+                .as_ref()
+                .expect("observed filesystem")
+                .clone(),
+            fresh,
+            forecast_fresh: fresh && !forecast_paused,
+            filesystem_changed,
+        }
+    }
+
+    fn prepare_ballast_forecast(&mut self, observed_at: Instant, config: &Config) -> bool {
+        if let Some(completed) = self.ballast_growth.completed_at
+            && self.forecast_reset_at.is_none_or(|reset| completed > reset)
+        {
+            self.interrupt_forecast(completed, config);
+        }
+        // Keep the cutoff even if discovery retires the pool or changes its
+        // aliases before a delayed native observation is delivered.
+        let growth = BallastGrowth {
+            active: self.ballast_growth.active,
+            completed_at: self.ballast_growth.completed_at.max(self.forecast_reset_at),
+        };
+        let forecast_paused = growth.obscures(observed_at);
+        if forecast_paused {
+            // Keep completed calibration evidence and the pre-job rate
+            // estimator until the receipt distinguishes growth from a no-op.
+            // Pending predictions cannot be labelled across our own writes.
+            self.last_guard_sample = None;
+            self.conformal.discard_pending();
+            self.prediction_scorecard.discard_pending();
+            self.guard.set_forecast(None);
+        }
+        forecast_paused
+    }
+
+    fn refresh_cached_forecast(&mut self, config: &Config, forecast_paused: bool) {
         // Apply the current boundary even when collection returns the same
         // cached sample immediately after reload. This changes a projection,
         // not the amount of calibration evidence supporting that projection.
         if let Some(previous) = self.last_observation.as_mut() {
             let threshold = Self::red_threshold(config, previous.sample.stats.total_bytes);
-            if self.forecast_needs_refresh || previous.threshold_bytes != threshold {
+            if forecast_paused {
+                previous.rate =
+                    Self::unobserved_rate(previous.sample.stats.available_bytes, config);
+                previous.threshold_bytes = threshold;
+            } else if self.forecast_needs_refresh || previous.threshold_bytes != threshold {
                 if previous.threshold_bytes != threshold {
                     self.last_guard_sample = None;
                     self.conformal.discard_pending();
@@ -4177,37 +4281,37 @@ impl MountMonitor {
             }
         }
         self.forecast_needs_refresh = false;
+    }
 
-        if fresh {
-            let threshold_bytes = Self::red_threshold(config, sample.stats.total_bytes);
-            let rate = self.rate_estimator.update_with_max_gap(
-                sample.stats.available_bytes,
-                sample.collected_at,
-                threshold_bytes,
-                max_gap,
-            );
-            self.observe_guard(
-                sample.collected_at,
-                sample.stats.available_bytes,
-                threshold_bytes,
-                &rate,
-            );
-            self.last_observation = Some(MountObservation {
-                sample,
-                rate,
-                threshold_bytes,
-            });
+    fn unobserved_rate(free_bytes: u64, config: &Config) -> RateEstimate {
+        RateEstimate {
+            bytes_per_second: 0.0,
+            forecast_rate_bytes_per_second: None,
+            acceleration: 0.0,
+            seconds_to_exhaustion: f64::INFINITY,
+            seconds_to_threshold: f64::INFINITY,
+            sample_count: 0,
+            confidence: 0.0,
+            trend: crate::monitor::ewma::Trend::Stable,
+            alpha_used: config.telemetry.ewma_base_alpha,
+            fallback_active: true,
+            burst_state: crate::monitor::ewma::BurstState::default(),
+            free_bytes,
         }
+    }
 
-        MountSampleUpdate {
-            // The first observation is always fresh and seeds the history.
-            observation: self
-                .last_observation
-                .as_ref()
-                .expect("observed filesystem")
-                .clone(),
-            fresh,
-            filesystem_changed,
+    /// A completed allocation may fall entirely between native samples. Do
+    /// not bridge that write into the next interval, even when its result was
+    /// an error or panic and the amount written is unknown.
+    fn interrupt_forecast(&mut self, completed_at: Instant, config: &Config) {
+        self.forecast_reset_at = Some(completed_at);
+        self.rate_estimator = Self::rate_estimator(config);
+        self.last_guard_sample = None;
+        self.conformal.discard_pending();
+        self.prediction_scorecard.discard_pending();
+        self.guard.set_forecast(None);
+        if let Some(previous) = self.last_observation.as_mut() {
+            previous.rate = Self::unobserved_rate(previous.sample.stats.available_bytes, config);
         }
     }
 
@@ -4473,6 +4577,12 @@ pub struct MonitoringDaemon {
     ballast_releaser: BallastReleaser,
     /// One retained worker keeps reserve allocation off the pressure monitor.
     ballast_replenisher: BallastReplenisher,
+    /// Last possible reserve write per physical pool. Delayed native samples
+    /// must not seed a workload forecast from before that completion.
+    ballast_growth_completed: HashMap<PathBuf, Instant>,
+    /// Forecast-only routes survive retiring a mount binding until retained
+    /// native growth workers finish and discovery adopts their replacement.
+    ballast_growth_routes: HashMap<PathBuf, PathBuf>,
     /// Explicit operator work shares the pool exclusion and publication rules
     /// while retaining separate, bounded native workers.
     ballast_control: BallastControlWorkers,
@@ -6938,6 +7048,8 @@ impl MonitoringDaemon {
             initial_provision: HashSet::new(),
             ballast_releaser: BallastReleaser::default(),
             ballast_replenisher: BallastReplenisher::default(),
+            ballast_growth_completed: HashMap::new(),
+            ballast_growth_routes: HashMap::new(),
             ballast_control: BallastControlWorkers::default(),
             ballast_reserve_monitor: BallastReserveMonitor::default(),
             ballast_refill_blockers: HashMap::new(),
@@ -7136,6 +7248,7 @@ impl MonitoringDaemon {
             .adopt_discovery_history(snapshot.release_controller);
         self.bootstrap_owner = Some(snapshot.owner);
         self.ballast_coordinator = snapshot.ballast_coordinator;
+        self.reconcile_ballast_growth_completed();
         self.ballast_reserve_monitor.invalidate_all();
         self.prime_filesystem_observations();
         // Keep initial discovery and its allocation hold active. A complete
@@ -7227,6 +7340,7 @@ impl MonitoringDaemon {
                     self.bootstrap_owner = None;
                 }
                 self.ballast_coordinator = snapshot.ballast_coordinator;
+                self.reconcile_ballast_growth_completed();
                 self.replace_special_locations(snapshot.special_locations);
                 self.invalidate_logging_ram_observations();
                 self.logging_placement = snapshot.logging_placement;
@@ -8287,7 +8401,7 @@ impl MonitoringDaemon {
                         .map_err(|error| error.to_string())
                 }
                 Err(_) => {
-                    self.interrupt_ballast_burst_windows(&completed.pool_mount);
+                    self.interrupt_ballast_workload_windows(&completed.pool_mount);
                     self.ballast_coordinator
                         .invalidate_pool_inventory(&completed.pool_mount);
                     self.ballast_reserve_monitor
@@ -9944,17 +10058,27 @@ impl MonitoringDaemon {
             {
                 mounts_changed = true;
             }
+            let previous = self
+                .mount_monitors
+                .get(&mount_path)
+                .and_then(|monitor| monitor.last_observation.as_ref());
+            let binding_changed =
+                previous.is_some_and(|old| !sample.same_mount_binding_as(&old.sample));
+            if binding_changed
+                && previous.is_some_and(|old| sample.collected_at > old.sample.collected_at)
+            {
+                self.retain_ballast_growth_routes(&mount_path);
+            }
+            let ballast_growth = self.ballast_growth_for_mount(&mount_path);
             let monitor = self
                 .mount_monitors
                 .entry(mount_path.clone())
                 .or_insert_with(|| MountMonitor::new(&self.config));
-            let binding_changed = monitor
-                .last_observation
-                .as_ref()
-                .is_some_and(|old| !sample.same_mount_binding_as(&old.sample));
+            monitor.ballast_growth = ballast_growth;
             let MountSampleUpdate {
                 observation,
                 fresh,
+                forecast_fresh,
                 filesystem_changed,
             } = monitor.observe_filesystem(sample, &self.config);
             let MountObservation {
@@ -10106,7 +10230,7 @@ impl MonitoringDaemon {
                 worst_filesystem_level = response.level;
                 worst_filesystem_urgency = response.urgency;
                 worst_guard_diag = Some(guard_diag);
-                worst_guard_fresh = fresh;
+                worst_guard_fresh = forecast_fresh;
             }
             let filesystem_response = response.clone();
 
@@ -10115,7 +10239,7 @@ impl MonitoringDaemon {
             let observation_recent = now
                 .checked_duration_since(sample.collected_at)
                 .is_some_and(|age| age <= prediction_max_gap);
-            if fresh {
+            if forecast_fresh {
                 if observation_recent {
                     monitor.prediction_scorecard.observe(
                         sample.collected_at,
@@ -10275,7 +10399,7 @@ impl MonitoringDaemon {
             }
             let imminent_danger = matches!(pred_action, PredictiveAction::ImminentDanger { .. });
 
-            if fresh && observation_recent && !self.last_tick_cleanup_ran {
+            if forecast_fresh && observation_recent && !self.last_tick_cleanup_ran {
                 // The action's calibrated/burst-adjusted runway is time to
                 // full. The existing success criterion is danger reached
                 // (Red or worse) within that runway, not full exhaustion.
@@ -12174,6 +12298,68 @@ impl MonitoringDaemon {
             .map_or_else(|| mount.to_path_buf(), |pool| pool.mount_point.clone())
     }
 
+    fn ballast_growth_for_mount(&self, mount: &Path) -> BallastGrowth {
+        let pool = self.ballast_workload_pool_mount(mount);
+        BallastGrowth {
+            // A cancelled or finished-but-unpolled native job retains its
+            // slot. It can still have written before returning its receipt.
+            active: self.ballast_replenisher.busy_mount(&pool)
+                || self.ballast_control.busy_mount(&pool),
+            completed_at: self.ballast_growth_completed.get(&pool).copied(),
+        }
+    }
+
+    fn reconcile_ballast_growth_completed(&mut self) {
+        // Discovery can choose another writable alias as a physical pool's
+        // owner. Carry its cutoff to the new key, including for observers
+        // first created after the handoff, and retire absent pools.
+        let retained_routes = std::mem::take(&mut self.ballast_growth_routes);
+        for (previous, completed) in std::mem::take(&mut self.ballast_growth_completed) {
+            let current_pools: HashSet<_> = std::iter::once(previous.as_path())
+                .chain(
+                    retained_routes
+                        .iter()
+                        .filter_map(|(alias, pool)| (pool == &previous).then_some(alias.as_path())),
+                )
+                .filter_map(|mount| self.ballast_coordinator.pool_for_mount(mount))
+                .map(|pool| pool.mount_point.clone())
+                .collect();
+            for pool in current_pools {
+                self.ballast_growth_completed
+                    .entry(pool)
+                    .and_modify(|cutoff| *cutoff = (*cutoff).max(completed))
+                    .or_insert(completed);
+            }
+        }
+    }
+
+    fn ballast_workload_pool_mount(&self, mount: &Path) -> PathBuf {
+        self.ballast_growth_routes
+            .get(mount)
+            .cloned()
+            .unwrap_or_else(|| self.pool_mount(mount))
+    }
+
+    fn retain_ballast_growth_routes(&mut self, mount: &Path) {
+        let pool = self.pool_mount(mount);
+        if !self.ballast_replenisher.busy_mount(&pool)
+            && !self.ballast_control.busy_mount(&pool)
+            && !self.ballast_growth_completed.contains_key(&pool)
+        {
+            return;
+        }
+        // Cancellation cannot stop a syscall already in progress. Preserve
+        // every known alias before retiring its actuator route, including an
+        // alias whose first pressure reading has not arrived yet.
+        for (alias, owner) in self.ballast_coordinator.mount_pool_routes() {
+            if owner == pool.as_path() {
+                self.ballast_growth_routes
+                    .entry(alias.to_path_buf())
+                    .or_insert_with(|| pool.clone());
+            }
+        }
+    }
+
     /// Reuse a current observer's count to notice externally provisioned
     /// reserve without native inventory work on every pressure tick. Keep
     /// cached actuator inventory only when no current observation exists.
@@ -12203,7 +12389,7 @@ impl MonitoringDaemon {
     /// workers retain their slots even after cancellation; a delayed native
     /// result must not turn ballast writes into demand for more ballast.
     fn observe_burst_sample(&mut self, mount: &Path, sample: &FsStatsSample) {
-        let pool = self.pool_mount(mount);
+        let pool = self.ballast_workload_pool_mount(mount);
         if self.ballast_replenisher.busy_mount(&pool) || self.ballast_control.busy_mount(&pool) {
             // Pause until the receipt says whether any growth happened. A
             // proved no-op must not erase a window on each full-pool check.
@@ -12221,19 +12407,38 @@ impl MonitoringDaemon {
     }
 
     /// An allocation can finish entirely between pressure samples. Invalidate
-    /// its unfinished window on every observed alias and require a baseline
-    /// collected after completion, including when the worker failed or panicked.
-    fn interrupt_ballast_burst_windows(&mut self, pool: &Path) {
-        let mounts: Vec<_> = self
+    /// unfinished reserve-sizing and predictive trajectories on every alias,
+    /// then require a baseline collected after completion, including when the
+    /// worker failed or panicked. Completed calibration outcomes survive.
+    fn interrupt_ballast_workload_windows(&mut self, pool: &Path) {
+        let mounts: HashSet<_> = self
             .burst_stats
             .mounts()
-            .filter(|(mount, _)| self.pool_mount(mount) == pool)
-            .map(|(mount, _)| mount.to_path_buf())
+            .map(|(mount, _)| mount)
+            .chain(self.mount_monitors.keys().map(PathBuf::as_path))
+            .chain(self.ballast_growth_routes.keys().map(PathBuf::as_path))
+            .chain(self.last_special_scan.values().filter_map(|scan| {
+                scan.observation
+                    .as_ref()
+                    .map(|sample| sample.stats.mount_point.as_path())
+            }))
+            .filter(|mount| self.ballast_workload_pool_mount(mount) == pool)
+            .map(Path::to_path_buf)
             .chain(std::iter::once(pool.to_path_buf()))
             .collect();
         let now = Instant::now();
+        self.ballast_growth_completed
+            .insert(pool.to_path_buf(), now);
         for mount in mounts {
             self.burst_stats.interrupt_window(&mount, now);
+            if let Some(monitor) = self.mount_monitors.get_mut(&mount) {
+                monitor.interrupt_forecast(now, &self.config);
+            }
+            self.shared_executor_config
+                .predictive_reclaim
+                .write()
+                .revoke_mount(&mount);
+            self.special_rates.interrupt_mount(&mount, now);
         }
     }
 
@@ -12350,7 +12555,7 @@ impl MonitoringDaemon {
         while let Some((mount, completed)) = self.ballast_replenisher.poll() {
             self.initial_provision.remove(&mount);
             let Ok((task, result)) = completed else {
-                self.interrupt_ballast_burst_windows(&mount);
+                self.interrupt_ballast_workload_windows(&mount);
                 eprintln!(
                     "[SBH-BALLAST] refill worker panicked; the next paced attempt will revalidate the pool"
                 );
@@ -12372,7 +12577,7 @@ impl MonitoringDaemon {
             .as_ref()
             .is_ok_and(|report| report.files_created == 0 && report.errors.is_empty())
         {
-            self.interrupt_ballast_burst_windows(&pool_mount);
+            self.interrupt_ballast_workload_windows(&pool_mount);
         }
         let initial = task.is_initial_provision();
         let observation = task.inventory_observation();
@@ -13491,6 +13696,7 @@ impl MonitoringDaemon {
             };
             let stats = &sample.stats;
 
+            let ballast_growth = self.ballast_growth_for_mount(&stats.mount_point);
             let scan = self
                 .last_special_scan
                 .entry(location.path.clone())
@@ -13529,6 +13735,7 @@ impl MonitoringDaemon {
                 Instant::now(),
                 Duration::from_millis(self.config.pressure.poll_interval_ms.max(1)),
                 &self.config.telemetry,
+                ballast_growth.obscures(sample.collected_at),
             ) else {
                 continue;
             };
@@ -14137,6 +14344,7 @@ impl MonitoringDaemon {
                         ) {
                             Ok(coordinator) => {
                                 self.ballast_coordinator = coordinator;
+                                self.reconcile_ballast_growth_completed();
                                 self.ballast_coordinator.set_provision_floor_rule(
                                     self.config.ballast_provision_floor(),
                                 );
@@ -31389,6 +31597,131 @@ mod tests {
         sample
     }
 
+    fn ballast_forecast_config() -> Config {
+        let mut config = Config::default();
+        config.telemetry.ewma_base_alpha = 1.0;
+        config.telemetry.ewma_min_alpha = 1.0;
+        config.telemetry.ewma_max_alpha = 1.0;
+        config.telemetry.ewma_min_samples = 1;
+        config.pressure.green_min_free_bytes = 0;
+        config.pressure.yellow_min_free_bytes = 0;
+        config.pressure.orange_min_free_bytes = 0;
+        config.pressure.red_min_free_bytes = 0;
+        config
+    }
+
+    #[test]
+    fn ballast_growth_censors_cached_and_delayed_forecast_evidence() {
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+        let config = ballast_forecast_config();
+        let mut monitor = MountMonitor::new(&config);
+        let start = Instant::now();
+        let mount = Path::new("/reserve-forecast");
+        let mut sample = native_pressure_sample(mount, "disk-a", 100 * GIB, 50 * GIB, start);
+        for step in 0..=3 {
+            sample.collected_at = start + Duration::from_secs(step);
+            sample.stats.available_bytes = 50 * GIB - step * 64 * MIB;
+            sample.stats.free_bytes = sample.stats.available_bytes;
+            monitor.observe_filesystem(sample.clone(), &config);
+        }
+        let observations = monitor.guard.observation_count();
+        assert_eq!(monitor.rate_estimator.sample_count(), 3);
+        assert!(monitor.conformal.pending() > 0);
+
+        monitor.ballast_growth.active = true;
+        let cached = monitor.observe_filesystem(sample.clone(), &config);
+        assert!(!cached.fresh && !cached.forecast_fresh);
+        assert_eq!(cached.observation.rate.bytes_per_second, 0.0);
+        assert!(cached.observation.rate.seconds_to_threshold.is_infinite());
+        assert_eq!(monitor.rate_estimator.sample_count(), 3);
+        assert_eq!(monitor.conformal.pending(), 0);
+
+        sample.collected_at = start + Duration::from_secs(4);
+        sample.stats.available_bytes = GIB;
+        sample.stats.free_bytes = GIB;
+        let active = monitor.observe_filesystem(sample.clone(), &config);
+        assert!(active.fresh && !active.forecast_fresh);
+        assert_eq!(active.observation.rate.bytes_per_second, 0.0);
+        assert_eq!(monitor.guard.observation_count(), observations);
+        let physical = monitor.pressure_controller.update(
+            PressureReading {
+                free_bytes: GIB,
+                total_bytes: 100 * GIB,
+                mount: mount.to_path_buf(),
+            },
+            None,
+            sample.collected_at,
+        );
+        assert_eq!(physical.level, PressureLevel::Critical);
+
+        let completed_at = start + Duration::from_secs(5);
+        monitor.ballast_growth = BallastGrowth {
+            active: false,
+            completed_at: Some(completed_at),
+        };
+        assert!(
+            !monitor
+                .observe_filesystem(sample.clone(), &config)
+                .forecast_fresh
+        );
+        assert_eq!(monitor.rate_estimator.sample_count(), 0);
+        // Discovery can retire the mapping before the cached collector result
+        // arrives. The monitor must retain its own completion cutoff.
+        monitor.ballast_growth = BallastGrowth::default();
+        sample.collected_at = completed_at;
+        assert!(
+            !monitor
+                .observe_filesystem(sample.clone(), &config)
+                .forecast_fresh
+        );
+        assert_eq!(monitor.rate_estimator.sample_count(), 0);
+
+        sample.collected_at = completed_at + Duration::from_secs(1);
+        sample.stats.available_bytes = 30 * GIB;
+        sample.stats.free_bytes = sample.stats.available_bytes;
+        let baseline = monitor.observe_filesystem(sample.clone(), &config);
+        assert!(baseline.forecast_fresh);
+        assert_eq!(baseline.observation.rate.sample_count, 0);
+        sample.collected_at += Duration::from_secs(1);
+        sample.stats.available_bytes -= 64 * MIB;
+        sample.stats.free_bytes = sample.stats.available_bytes;
+        let writer = monitor.observe_filesystem(sample, &config);
+        assert!(writer.forecast_fresh);
+        assert_eq!(writer.observation.rate.bytes_per_second, 67_108_864.0);
+        assert_eq!(monitor.guard.observation_count(), observations + 1);
+    }
+
+    #[test]
+    fn ballast_noop_preserves_genuine_workload_rate() {
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+        let config = ballast_forecast_config();
+        let mut monitor = MountMonitor::new(&config);
+        let start = Instant::now();
+        for step in 0..=5 {
+            monitor.ballast_growth.active = step == 4;
+            let sample = native_pressure_sample(
+                Path::new("/reserve-noop"),
+                "disk-a",
+                100 * GIB,
+                50 * GIB - step * 64 * MIB,
+                start + Duration::from_secs(step),
+            );
+            let update = monitor.observe_filesystem(sample, &config);
+            if step == 4 {
+                assert!(!update.forecast_fresh);
+                assert_eq!(update.observation.rate.bytes_per_second, 0.0);
+                assert_eq!(monitor.rate_estimator.sample_count(), 3);
+            } else if step == 5 {
+                assert!(update.forecast_fresh);
+                assert_eq!(update.observation.rate.sample_count, 4);
+                assert_eq!(update.observation.rate.bytes_per_second, 67_108_864.0);
+                assert_eq!(monitor.guard.observation_count(), 3);
+            }
+        }
+    }
+
     #[test]
     fn red_runway_and_calibration_follow_entry_to_red_before_critical() {
         const GIB: u64 = 1 << 30;
@@ -37267,6 +37600,476 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn ballast_refill_suspends_only_its_pool_and_keeps_physical_pressure() {
+        use crate::platform::pal::{InodeStats, MountPoint};
+        use std::os::unix::fs::MetadataExt;
+
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+        let (mut fixture, mount) = adaptive_reserve_fixture();
+        let daemon = &mut fixture.daemon;
+        let forecast_config = ballast_forecast_config();
+        daemon.config.telemetry = forecast_config.telemetry;
+        daemon.config.pressure = forecast_config.pressure;
+        daemon.initial_discovery = false;
+        let owner = MountPoint {
+            path: mount.clone(),
+            device: "/dev/reserve-test".into(),
+            fs_type: daemon
+                .ballast_coordinator
+                .pool_for_mount(&mount)
+                .unwrap()
+                .fs_type
+                .clone(),
+            is_ram_backed: false,
+        };
+        let alias = MountPoint {
+            path: mount.join("alias"),
+            ..owner.clone()
+        };
+        std::fs::create_dir(&alias.path).unwrap();
+        assert!(daemon.ballast_coordinator.register_discovered_alias(
+            &owner,
+            &alias,
+            std::fs::metadata(&mount).unwrap().dev()
+        ));
+        let peer = PathBuf::from("/independent-ballast-forecast-test");
+        let samples = |at, pool_free, peer_free| {
+            HashMap::from([
+                (
+                    mount.clone(),
+                    native_pressure_sample(&mount, "pool", 100 * GIB, pool_free, at),
+                ),
+                (
+                    alias.path.clone(),
+                    native_pressure_sample(&alias.path, "pool-alias", 100 * GIB, pool_free, at),
+                ),
+                (
+                    peer.clone(),
+                    native_pressure_sample(&peer, "peer", 100 * GIB, peer_free, at),
+                ),
+            ])
+        };
+        let start = Instant::now() - Duration::from_secs(5);
+        for step in 0..=3 {
+            let at = start + Duration::from_secs(step);
+            let free = 50 * GIB - step * 64 * MIB;
+            daemon
+                .evaluate_pressure_samples(samples(at, free, free), at)
+                .unwrap();
+        }
+        for path in [&mount, &alias.path, &peer] {
+            assert_eq!(daemon.mount_monitors[path].rate_estimator.sample_count(), 3);
+        }
+        let guard_evidence = daemon.mount_monitors[&mount].guard.observation_count();
+        let task = daemon
+            .ballast_coordinator
+            .prepare_initial_provision(&mount)
+            .unwrap();
+        assert!(
+            daemon
+                .ballast_replenisher
+                .start(task, daemon.signal_handler.shutdown_token(), Instant::now())
+                .unwrap()
+        );
+        daemon.platform = Arc::new(ballast_release_platform(&mount).with_inode_stats(
+            HashMap::from([(mount.clone(), InodeStats::new(10_000, 0, 0).unwrap())]),
+        ));
+        // The retained slot covers a native worker that may already have
+        // finished but whose receipt has not reached the monitoring loop.
+        let during = Instant::now();
+        daemon
+            .evaluate_pressure_samples(samples(during, GIB, 50 * GIB - 4 * 64 * MIB), during)
+            .unwrap();
+        for path in [&mount, &alias.path] {
+            let monitor = &daemon.mount_monitors[path];
+            assert_eq!(monitor.rate_estimator.sample_count(), 3);
+            assert_eq!(monitor.guard.observation_count(), guard_evidence);
+            assert_eq!(
+                monitor
+                    .last_observation
+                    .as_ref()
+                    .unwrap()
+                    .rate
+                    .bytes_per_second,
+                0.0
+            );
+            let tick = daemon
+                .mount_responses
+                .iter()
+                .find(|tick| &tick.response.causing_mount == path)
+                .unwrap();
+            assert_eq!(tick.filesystem_response.level, PressureLevel::Critical);
+            assert_eq!(
+                tick.inode_pressure.as_ref().unwrap().pressure_level(),
+                PressureLevel::Critical
+            );
+            assert!(tick.inode_reclaim.is_some());
+            assert!(tick.seconds_to_red.is_none());
+            assert!(matches!(tick.predictive_action, PredictiveAction::Clear));
+        }
+        assert_eq!(
+            daemon.mount_monitors[&peer].rate_estimator.sample_count(),
+            4
+        );
+        assert!(
+            daemon.mount_monitors[&peer]
+                .last_observation
+                .as_ref()
+                .unwrap()
+                .rate
+                .bytes_per_second
+                > 0.0
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while daemon.ballast_replenisher.busy() {
+            daemon.poll_ballast_replenishment();
+            assert!(
+                Instant::now() < deadline,
+                "reserve allocation did not complete"
+            );
+            thread::yield_now();
+        }
+        assert_eq!(
+            daemon
+                .ballast_coordinator
+                .pool_for_mount(&mount)
+                .unwrap()
+                .available_count(),
+            2
+        );
+        for path in [&mount, &alias.path] {
+            assert_eq!(daemon.mount_monitors[path].rate_estimator.sample_count(), 0);
+            assert_eq!(
+                daemon.mount_monitors[path].guard.observation_count(),
+                guard_evidence
+            );
+        }
+        assert_eq!(
+            daemon.mount_monitors[&peer].rate_estimator.sample_count(),
+            4
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ballast_completion_between_samples_resets_growth_but_not_real_noop() {
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+        let (mut fixture, mount) = adaptive_reserve_fixture();
+        let daemon = &mut fixture.daemon;
+        let forecast_config = ballast_forecast_config();
+        daemon.config.telemetry = forecast_config.telemetry;
+        daemon.config.pressure = forecast_config.pressure;
+        let observe = |daemon: &mut MonitoringDaemon, at, free| {
+            let sample = native_pressure_sample(&mount, "pool", 100 * GIB, free, at);
+            daemon
+                .evaluate_pressure_samples(HashMap::from([(mount.clone(), sample)]), at)
+                .unwrap();
+        };
+        let start = Instant::now() - Duration::from_secs(5);
+        for step in 0..=3 {
+            observe(
+                daemon,
+                start + Duration::from_secs(step),
+                50 * GIB - step * 64 * MIB,
+            );
+        }
+        let delayed_at = Instant::now();
+        let mut initial = daemon
+            .ballast_coordinator
+            .prepare_initial_provision(&mount)
+            .unwrap();
+        let report = initial.run(&|| true);
+        assert_eq!(report.as_ref().unwrap().files_created, 2);
+        daemon.finish_ballast_replenishment(initial, &report);
+        let completed = daemon.ballast_growth_completed[&mount];
+        observe(daemon, delayed_at, 30 * GIB);
+        assert_eq!(
+            daemon.mount_monitors[&mount].rate_estimator.sample_count(),
+            0
+        );
+        observe(daemon, completed + Duration::from_secs(1), 30 * GIB);
+        assert_eq!(
+            daemon.mount_monitors[&mount].rate_estimator.sample_count(),
+            0
+        );
+        observe(
+            daemon,
+            completed + Duration::from_secs(2),
+            30 * GIB - 64 * MIB,
+        );
+        assert_eq!(
+            daemon.mount_monitors[&mount].rate_estimator.sample_count(),
+            1
+        );
+        assert_eq!(
+            daemon.mount_monitors[&mount]
+                .last_observation
+                .as_ref()
+                .unwrap()
+                .rate
+                .bytes_per_second,
+            67_108_864.0
+        );
+
+        let mut noop = daemon
+            .ballast_coordinator
+            .prepare_replenishment(&mount)
+            .unwrap();
+        let report = noop.run(&|| true);
+        assert_eq!(report.as_ref().unwrap().files_created, 0);
+        assert!(report.as_ref().unwrap().errors.is_empty());
+        daemon.finish_ballast_replenishment(noop, &report);
+        assert_eq!(daemon.ballast_growth_completed[&mount], completed);
+        observe(
+            daemon,
+            completed + Duration::from_secs(3),
+            30 * GIB - 128 * MIB,
+        );
+        assert_eq!(
+            daemon.mount_monitors[&mount].rate_estimator.sample_count(),
+            2
+        );
+        assert_eq!(
+            daemon.mount_monitors[&mount]
+                .last_observation
+                .as_ref()
+                .unwrap()
+                .rate
+                .bytes_per_second,
+            67_108_864.0
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn retired_keeper_keeps_alias_forecasts_paused_until_native_refill_receipt() {
+        use crate::platform::pal::MountPoint;
+        use std::os::unix::fs::MetadataExt;
+
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+        let (mut fixture, mount) = adaptive_reserve_fixture();
+        let daemon = &mut fixture.daemon;
+        let forecast_config = ballast_forecast_config();
+        daemon.config.telemetry = forecast_config.telemetry;
+        daemon.config.pressure = forecast_config.pressure;
+        daemon.initial_discovery = false;
+        let owner = MountPoint {
+            path: mount.clone(),
+            device: "/dev/reserve-test".into(),
+            fs_type: daemon
+                .ballast_coordinator
+                .pool_for_mount(&mount)
+                .unwrap()
+                .fs_type
+                .clone(),
+            is_ram_backed: false,
+        };
+        let alias = MountPoint {
+            path: mount.join("retained-alias"),
+            ..owner.clone()
+        };
+        std::fs::create_dir(&alias.path).unwrap();
+        assert!(daemon.ballast_coordinator.register_discovered_alias(
+            &owner,
+            &alias,
+            std::fs::metadata(&mount).unwrap().dev()
+        ));
+        let start = Instant::now() - Duration::from_secs(5);
+        for step in 0..=3 {
+            let at = start + Duration::from_secs(step);
+            let samples = [&mount, &alias.path]
+                .into_iter()
+                .map(|path| {
+                    (
+                        path.clone(),
+                        native_pressure_sample(
+                            path,
+                            "pool",
+                            100 * GIB,
+                            50 * GIB - step * 64 * MIB,
+                            at,
+                        ),
+                    )
+                })
+                .collect();
+            daemon.evaluate_pressure_samples(samples, at).unwrap();
+        }
+        let task = daemon
+            .ballast_coordinator
+            .prepare_initial_provision(&mount)
+            .unwrap();
+        assert!(
+            daemon
+                .ballast_replenisher
+                .start(task, daemon.signal_handler.shutdown_token(), Instant::now())
+                .unwrap()
+        );
+        // Confirm native growth without polling its receipt. Even a finished
+        // thread still owns the retained worker slot during binding retirement.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while crate::ballast::manager::stranded_ballast_files(&daemon.config.paths.ballast_dir)
+            .len()
+            < 2
+        {
+            assert!(
+                Instant::now() < deadline,
+                "native reserve files were not created"
+            );
+            thread::yield_now();
+        }
+        let replaced_at = Instant::now();
+        let replacement =
+            native_pressure_sample(&mount, "replacement", 100 * GIB, 50 * GIB, replaced_at);
+        daemon
+            .evaluate_pressure_samples(HashMap::from([(mount.clone(), replacement)]), replaced_at)
+            .unwrap();
+        assert!(
+            daemon
+                .ballast_coordinator
+                .pool_for_mount(&alias.path)
+                .is_none()
+        );
+        assert!(daemon.ballast_growth_for_mount(&alias.path).active);
+
+        let alias_at = Instant::now();
+        let alias_sample =
+            native_pressure_sample(&alias.path, "pool", 100 * GIB, 30 * GIB, alias_at);
+        daemon
+            .evaluate_pressure_samples(
+                HashMap::from([(alias.path.clone(), alias_sample.clone())]),
+                alias_at,
+            )
+            .unwrap();
+        let alias_monitor = &daemon.mount_monitors[&alias.path];
+        assert_eq!(alias_monitor.rate_estimator.sample_count(), 3);
+        assert_eq!(
+            alias_monitor
+                .last_observation
+                .as_ref()
+                .unwrap()
+                .rate
+                .bytes_per_second,
+            0.0
+        );
+
+        while daemon.ballast_replenisher.busy() {
+            daemon.poll_ballast_replenishment();
+            assert!(
+                Instant::now() < deadline,
+                "retired refill receipt was not collected"
+            );
+            thread::yield_now();
+        }
+        let completed = daemon.ballast_growth_completed[&mount];
+        assert!(!daemon.ballast_growth_for_mount(&alias.path).active);
+        assert_eq!(
+            daemon.mount_monitors[&alias.path]
+                .rate_estimator
+                .sample_count(),
+            0
+        );
+        daemon
+            .evaluate_pressure_samples(
+                HashMap::from([(alias.path.clone(), alias_sample)]),
+                completed,
+            )
+            .unwrap();
+        assert_eq!(
+            daemon.mount_monitors[&alias.path]
+                .rate_estimator
+                .sample_count(),
+            0
+        );
+        for step in 1..=2 {
+            let at = completed + Duration::from_secs(step);
+            let sample = native_pressure_sample(
+                &alias.path,
+                "pool",
+                100 * GIB,
+                30 * GIB - (step - 1) * 64 * MIB,
+                at,
+            );
+            daemon
+                .evaluate_pressure_samples(HashMap::from([(alias.path.clone(), sample)]), at)
+                .unwrap();
+        }
+        assert_eq!(
+            daemon.mount_monitors[&alias.path]
+                .rate_estimator
+                .sample_count(),
+            1
+        );
+        assert_eq!(
+            daemon.mount_monitors[&alias.path]
+                .last_observation
+                .as_ref()
+                .unwrap()
+                .rate
+                .bytes_per_second,
+            67_108_864.0
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ballast_growth_cutoffs_follow_discovered_pool_ownership() {
+        use crate::platform::pal::MountPoint;
+        use std::os::unix::fs::MetadataExt;
+
+        let (mut fixture, mount) = adaptive_reserve_fixture();
+        let daemon = &mut fixture.daemon;
+        let owner = MountPoint {
+            path: mount.clone(),
+            device: "/dev/reserve-test".into(),
+            fs_type: daemon
+                .ballast_coordinator
+                .pool_for_mount(&mount)
+                .unwrap()
+                .fs_type
+                .clone(),
+            is_ram_backed: false,
+        };
+        let former_owner = MountPoint {
+            path: mount.join("former-keeper"),
+            ..owner.clone()
+        };
+        assert!(daemon.ballast_coordinator.register_discovered_alias(
+            &owner,
+            &former_owner,
+            std::fs::metadata(&mount).unwrap().dev()
+        ));
+        let older = Instant::now();
+        let newer = older + Duration::from_secs(1);
+        daemon.ballast_growth_completed = HashMap::from([
+            (mount.clone(), older),
+            (former_owner.path.clone(), newer),
+            (PathBuf::from("/retired-ballast-pool"), newer),
+        ]);
+        daemon.reconcile_ballast_growth_completed();
+        assert_eq!(
+            daemon.ballast_growth_completed,
+            HashMap::from([(mount.clone(), newer)])
+        );
+        assert_eq!(
+            daemon
+                .ballast_growth_for_mount(&former_owner.path)
+                .completed_at,
+            Some(newer)
+        );
+        assert_eq!(
+            daemon.ballast_growth_for_mount(&mount).completed_at,
+            Some(newer)
+        );
+    }
+
+    #[cfg(unix)]
     fn record_adaptive_reserve_windows(daemon: &mut MonitoringDaemon, mount: &Path, growth: u64) {
         daemon.burst_stats.record_cycle(Duration::from_secs(5));
         let start = Instant::now();
@@ -37378,7 +38181,7 @@ mod tests {
         for path in [&mount, &alias.path] {
             daemon.burst_stats.observe(path, t0, 0);
         }
-        daemon.interrupt_ballast_burst_windows(&mount);
+        daemon.interrupt_ballast_workload_windows(&mount);
         // A delayed pre-completion sample must not become a zero-byte baseline.
         for path in [&mount, &alias.path] {
             daemon.observe_burst_sample(

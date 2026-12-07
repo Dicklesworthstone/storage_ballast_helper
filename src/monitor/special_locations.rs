@@ -191,6 +191,27 @@ struct LocationRate {
     estimator: DiskRateEstimator,
     rate: Option<f64>,
     allow_prior: bool,
+    interrupted_at: Option<Instant>,
+}
+
+impl LocationRate {
+    fn new(sample: &FsStatsSample, telemetry: &TelemetryConfig) -> Self {
+        let mut estimator = DiskRateEstimator::with_history_cap(
+            telemetry.ewma_base_alpha,
+            telemetry.ewma_min_alpha,
+            telemetry.ewma_max_alpha,
+            telemetry.ewma_min_samples,
+            telemetry.ewma_rate_history_size,
+        );
+        estimator.update(sample.stats.available_bytes, sample.collected_at, 0);
+        Self {
+            sample: sample.clone(),
+            estimator,
+            rate: None,
+            allow_prior: true,
+            interrupted_at: None,
+        }
+    }
 }
 
 impl SpecialLocationRates {
@@ -222,6 +243,22 @@ impl SpecialLocationRates {
         self.locations.remove(path);
     }
 
+    /// A controlled reserve allocation changes free bytes without proving
+    /// workload drain. Every special location on that mount needs a new
+    /// post-allocation baseline, and its old main-monitor prior is retired.
+    pub fn interrupt_mount(&mut self, mount: &Path, completed_at: Instant) {
+        for state in self.locations.values_mut() {
+            if state.sample.stats.mount_point == mount {
+                // Preserve the cutoff locally if discovery subsequently
+                // retires this pool or its alias before a cached delivery.
+                state.interrupted_at = state.interrupted_at.max(Some(completed_at));
+                state.rate = None;
+                state.allow_prior = false;
+            }
+        }
+        self.mount_priors.remove(mount);
+    }
+
     /// Cached observations retain their original timestamp and never train
     /// the estimator twice. Three missed nominal polls break continuity;
     /// invalid, future-dated and stale samples provide no horizon evidence.
@@ -233,6 +270,7 @@ impl SpecialLocationRates {
         now: Instant,
         poll_interval: Duration,
         telemetry: &TelemetryConfig,
+        suspended: bool,
     ) -> Option<f64> {
         let max_gap = location
             .scan_interval
@@ -250,8 +288,32 @@ impl SpecialLocationRates {
             self.forget(&location.path);
             return None;
         }
+        if suspended {
+            // Capacity still drives fullness alerts, while an in-flight
+            // reserve check preserves its old estimator until its receipt
+            // proves whether any bytes were written.
+            self.locations
+                .entry(location.path.clone())
+                .or_insert_with(|| {
+                    let mut state = LocationRate::new(sample, telemetry);
+                    // A first observation may arrive after completion but before
+                    // discovery retires the pool mapping. Remember a local cutoff
+                    // even when the completion handler had no prior state to mark.
+                    state.interrupted_at = Some(now);
+                    state.allow_prior = false;
+                    state
+                });
+            return Some(0.0);
+        }
+        if self.locations.get(&location.path).is_some_and(|old| {
+            old.interrupted_at
+                .is_some_and(|at| sample.collected_at <= at)
+        }) {
+            return Some(0.0);
+        }
         let reset = self.locations.get(&location.path).is_some_and(|old| {
-            !old.sample.same_filesystem_as(sample)
+            old.interrupted_at.is_some()
+                || !old.sample.same_filesystem_as(sample)
                 || sample
                     .collected_at
                     .checked_duration_since(old.sample.collected_at)
@@ -260,35 +322,14 @@ impl SpecialLocationRates {
         if reset {
             self.forget(&location.path);
         }
-        let mount_prior = self
-            .mount_priors
-            .get(&stats.mount_point)
-            .filter(|(prior, _)| {
-                prior.same_filesystem_as(sample)
-                    && sample.collected_at >= prior.collected_at
-                    && now
-                        .checked_duration_since(prior.collected_at)
-                        .is_some_and(|age| age <= max_gap)
-            })
-            .map(|(_, rate)| *rate);
+        let mount_prior = self.current_mount_prior(sample, now, max_gap);
         let rate_state = self
             .locations
             .entry(location.path.clone())
             .or_insert_with(|| {
-                let mut estimator = DiskRateEstimator::with_history_cap(
-                    telemetry.ewma_base_alpha,
-                    telemetry.ewma_min_alpha,
-                    telemetry.ewma_max_alpha,
-                    telemetry.ewma_min_samples,
-                    telemetry.ewma_rate_history_size,
-                );
-                estimator.update(stats.available_bytes, sample.collected_at, 0);
-                LocationRate {
-                    sample: sample.clone(),
-                    estimator,
-                    rate: None,
-                    allow_prior: !reset,
-                }
+                let mut state = LocationRate::new(sample, telemetry);
+                state.allow_prior = !reset;
+                state
             });
         if sample.collected_at > rate_state.sample.collected_at {
             let estimate = rate_state.estimator.update_with_max_gap(
@@ -322,6 +363,24 @@ impl SpecialLocationRates {
             .filter(|rate| rate.is_finite())
             .map(|rate| rate.max(0.0));
         Some(rate_state.rate.or(prior).unwrap_or(0.0))
+    }
+
+    fn current_mount_prior(
+        &self,
+        sample: &FsStatsSample,
+        now: Instant,
+        max_age: Duration,
+    ) -> Option<f64> {
+        self.mount_priors
+            .get(&sample.stats.mount_point)
+            .filter(|(prior, _)| {
+                prior.same_filesystem_as(sample)
+                    && sample.collected_at >= prior.collected_at
+                    && now
+                        .checked_duration_since(prior.collected_at)
+                        .is_some_and(|age| age <= max_age)
+            })
+            .map(|(_, rate)| *rate)
     }
 }
 
@@ -612,6 +671,7 @@ mod rate_tests {
             now,
             Duration::from_secs(5),
             &TelemetryConfig::default(),
+            false,
         )
     }
 
@@ -623,6 +683,172 @@ mod rate_tests {
             observe(rates, &last, at, None).unwrap();
         }
         last
+    }
+
+    #[test]
+    fn ballast_noop_keeps_special_workload_history() {
+        let start = Instant::now();
+        let mut rates = SpecialLocationRates::default();
+        let last = filling_history(&mut rates, start);
+        let count = rates.locations[&location().path].estimator.sample_count();
+        let during = sample("/", "tmpfs-a", 7 * GIB, start + Duration::from_secs(25));
+        for current in [&last, &during] {
+            assert_eq!(
+                rates.observe(
+                    &location(),
+                    current,
+                    during.collected_at,
+                    Duration::from_secs(5),
+                    &TelemetryConfig::default(),
+                    true,
+                ),
+                Some(0.0),
+            );
+            assert_eq!(
+                rates.locations[&location().path].estimator.sample_count(),
+                count
+            );
+        }
+        let after = sample("/", "tmpfs-a", 6 * GIB, start + Duration::from_secs(30));
+        let rate = observe(&mut rates, &after, after.collected_at, None).unwrap();
+        assert!(
+            rate > 0.0,
+            "a no-op reserve validation cannot erase the writer"
+        );
+        assert_eq!(
+            rates.locations[&location().path].estimator.sample_count(),
+            count + 1
+        );
+    }
+
+    #[test]
+    fn ballast_completion_censors_special_history_without_hiding_fullness() {
+        let start = Instant::now();
+        let mut rates = SpecialLocationRates::default();
+        let last = filling_history(&mut rates, start);
+        let peer = SpecialLocation {
+            path: PathBuf::from("/peer-location"),
+            ..location()
+        };
+        for step in 0..=4 {
+            let current = sample(
+                "/peer",
+                "tmpfs-b",
+                (12 - step) * GIB,
+                start + Duration::from_secs(step * 5),
+            );
+            rates
+                .observe(
+                    &peer,
+                    &current,
+                    current.collected_at,
+                    Duration::from_secs(5),
+                    &TelemetryConfig::default(),
+                    false,
+                )
+                .unwrap();
+        }
+        rates.record_mount(&last, 1e12);
+        let completed_at = last.collected_at + Duration::from_secs(2);
+        rates.interrupt_mount(Path::new("/"), completed_at);
+        assert!(!rates.mount_priors.contains_key(Path::new("/")));
+
+        // Even without the daemon's pool mapping, a delayed reading cannot
+        // become a baseline spanning the reserve allocation.
+        assert_eq!(observe(&mut rates, &last, completed_at, None), Some(0.0));
+        let full = sample("/", "tmpfs-a", GIB, completed_at);
+        let rate = observe(&mut rates, &full, completed_at, None).unwrap();
+        assert_eq!(rate, 0.0);
+        assert_eq!(
+            HorizonRule::default()
+                .assess(&location(), &full.stats, rate, true)
+                .alert,
+            SpecialAlert::Critical
+        );
+
+        let baseline = sample(
+            "/",
+            "tmpfs-a",
+            8 * GIB,
+            completed_at + Duration::from_secs(1),
+        );
+        assert_eq!(
+            observe(&mut rates, &baseline, baseline.collected_at, Some(1e12)),
+            Some(0.0)
+        );
+        assert_eq!(
+            rates.locations[&location().path].estimator.sample_count(),
+            0
+        );
+        let peer_sample = sample("/peer", "tmpfs-b", 7 * GIB, start + Duration::from_secs(25));
+        let peer_rate = rates
+            .observe(
+                &peer,
+                &peer_sample,
+                peer_sample.collected_at,
+                Duration::from_secs(5),
+                &TelemetryConfig::default(),
+                false,
+            )
+            .unwrap();
+        assert!(peer_rate > 0.0);
+        assert_eq!(rates.locations[&peer.path].estimator.sample_count(), 5);
+    }
+
+    #[test]
+    fn first_special_observation_during_ballast_growth_keeps_its_cutoff() {
+        for completed_before_reading in [false, true] {
+            let start = Instant::now();
+            let mut rates = SpecialLocationRates::default();
+            let first = sample("/", "tmpfs-a", 12 * GIB, start);
+            let observed_at = start + Duration::from_secs(3);
+            let completed_at =
+                start + Duration::from_secs(if completed_before_reading { 2 } else { 4 });
+            if completed_before_reading {
+                rates.interrupt_mount(Path::new("/"), completed_at);
+            }
+            assert_eq!(
+                rates.observe(
+                    &location(),
+                    &first,
+                    observed_at,
+                    Duration::from_secs(5),
+                    &TelemetryConfig::default(),
+                    true
+                ),
+                Some(0.0)
+            );
+            if !completed_before_reading {
+                rates.interrupt_mount(Path::new("/"), completed_at);
+            }
+            // Discovery has retired the pool; no suspended flag is available.
+            let cutoff = observed_at.max(completed_at);
+            let delayed = sample("/", "tmpfs-a", 10 * GIB, cutoff);
+            assert_eq!(observe(&mut rates, &delayed, cutoff, Some(1e12)), Some(0.0));
+            let baseline = sample("/", "tmpfs-a", 8 * GIB, cutoff + Duration::from_secs(1));
+            assert_eq!(
+                observe(&mut rates, &baseline, baseline.collected_at, Some(1e12)),
+                Some(0.0)
+            );
+            assert_eq!(
+                rates.locations[&location().path].estimator.sample_count(),
+                0
+            );
+            let mut rate = 0.0;
+            for step in 1..=4 {
+                let writer = sample(
+                    "/",
+                    "tmpfs-a",
+                    (8 - step) * GIB,
+                    baseline.collected_at + Duration::from_secs(step * 5),
+                );
+                rate = observe(&mut rates, &writer, writer.collected_at, None).unwrap();
+            }
+            assert!(
+                rate > 0.0,
+                "genuine post-refill writes must resume learning"
+            );
+        }
     }
 
     #[test]
@@ -902,6 +1128,7 @@ mod rate_tests {
                     now,
                     Duration::from_secs(5),
                     &TelemetryConfig::default(),
+                    false,
                 ),
                 Some(if case == "fresh" { 123.0 } else { 0.0 }),
                 "{case}",
