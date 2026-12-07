@@ -1225,7 +1225,6 @@ impl ThreadHealth {
             return Ok(());
         }
 
-        eprintln!("[SBH-DAEMON] {name} thread exited unexpectedly");
         if let Some(handle) = worker.take() {
             let _ = handle.join();
         }
@@ -1235,10 +1234,12 @@ impl ThreadHealth {
             });
         }
 
-        eprintln!("[SBH-DAEMON] respawning {name} thread");
         *worker = Some(spawn().map_err(|error| SbhError::Runtime {
             details: format!("failed to respawn {name} thread: {error}"),
         })?);
+        // A failed restart must reach the daemon's cancellation boundary
+        // before any diagnostic can block on a stalled stderr destination.
+        eprintln!("[SBH-DAEMON] {name} thread exited unexpectedly; replacement started");
         Ok(())
     }
 }
@@ -9165,6 +9166,7 @@ impl MonitoringDaemon {
         let Some(initial_response) = self.first_pressure_response()? else {
             // Workers and channels do not exist yet: only the tail of the
             // shutdown sequence applies.
+            self.begin_shutdown();
             if let Err(error) = self.platform.service_manager().notify_stopping() {
                 eprintln!("[SBH-DAEMON] sd_notify STOPPING=1 failed: {error}");
             }
@@ -9180,6 +9182,7 @@ impl MonitoringDaemon {
         }
         let startup_monitor_tick = self.maybe_write_self_monitor_state(&initial_response);
         if startup_monitor_tick.should_exit_for_rss_hard_limit() {
+            self.begin_shutdown();
             // The state writer is asynchronous, so returning here would exit
             // before the fatal RSS sample reached the state file. Build (and
             // log) the error while the logger is alive, then run the tail of
@@ -9244,13 +9247,14 @@ impl MonitoringDaemon {
         // ──────── main monitoring loop ────────
         let exit = loop {
             let tick_start = Instant::now();
-            self.watchdog.maybe_notify("tick start");
 
             // 1. Check shutdown signal.
             if self.signal_handler.should_shutdown() {
+                self.begin_shutdown();
                 eprintln!("[SBH-DAEMON] shutdown requested");
                 break DaemonExit::Requested;
             }
+            self.watchdog.maybe_notify("tick start");
             self.poll_ballast_replenishment();
             self.poll_ballast_releases();
             self.drain_control_commands();
@@ -9260,7 +9264,7 @@ impl MonitoringDaemon {
             // observation outage must not skip worker recovery indefinitely.
             if let Some(exit) = self.pre_pressure_lifecycle_exit() {
                 // Revoke in-flight mutation before a diagnostic can block.
-                self.signal_handler.request_shutdown();
+                self.begin_shutdown();
                 eprintln!("[SBH-DAEMON] {}; stopping", exit.reason());
                 break exit;
             }
@@ -9291,10 +9295,11 @@ impl MonitoringDaemon {
                         })
                     });
                 if let Err(error) = health_result {
-                    if self.signal_handler.should_shutdown() {
+                    let requested = self.signal_handler.should_shutdown();
+                    self.begin_shutdown();
+                    if requested {
                         break DaemonExit::Requested;
                     }
-                    self.signal_handler.request_shutdown();
                     self.logger_handle.send(ActivityEvent::Error {
                         code: error.code().to_string(),
                         message: error.to_string(),
@@ -9330,6 +9335,9 @@ impl MonitoringDaemon {
                     // authority before any diagnostic or retry can block.
                     self.report_ballast_reserves_without_pressure(Instant::now());
                     let self_monitor_tick = self.maybe_write_pressure_state(None);
+                    if self_monitor_tick.should_exit_for_rss_hard_limit() {
+                        self.begin_shutdown();
+                    }
                     if !self_monitor_tick.state_write_failed {
                         self.flush_state_replies();
                     }
@@ -9378,6 +9386,9 @@ impl MonitoringDaemon {
             // RSS breach should exit promptly for the service manager restart
             // path instead of spending another tick on scans or deletions.
             let self_monitor_tick = self.maybe_write_self_monitor_state(&response);
+            if self_monitor_tick.should_exit_for_rss_hard_limit() {
+                self.begin_shutdown();
+            }
             self.flush_state_replies();
             // Evidence that cannot be persisted must not keep driving
             // deletions: the policy engine decides what a failed state
@@ -14756,6 +14767,24 @@ impl MonitoringDaemon {
 
     // ──────────────────── shutdown ────────────────────
 
+    /// Revoke every native mutation lane before diagnostics or shutdown I/O.
+    /// The shared signal covers scanner/executor work, including queued target
+    /// and operator scans; direct workers retain their own cancellation tokens.
+    /// Cancellation never frees a slot still occupied by a native syscall.
+    fn begin_shutdown(&mut self) {
+        self.signal_handler.request_shutdown();
+        self.cancel_ballast_control("daemon is shutting down");
+        self.recovery_probes.cancel_all();
+        self.process_io_history.stop();
+        self.ballast_replenisher.cancel();
+        self.ballast_releaser.cancel();
+        self.quarantine_sweeper.cancel();
+        self.rch_staging.stop_running_pass();
+        // Compression sets its stop token before a best-effort diagnostic.
+        // Every other lane must already be revoked if that stderr write stalls.
+        self.compress_tier.stop_running_pass();
+    }
+
     fn shutdown(
         &mut self,
         scan_tx: Sender<ScanRequest>,
@@ -14766,11 +14795,10 @@ impl MonitoringDaemon {
     ) -> Result<()> {
         let uptime_secs = self.start_time.elapsed().as_secs();
 
-        // Revoke native operator work before waiting for socket handlers.
+        // Revoke native work before persistence or waiting for socket handlers.
         // Waiting clients receive a bounded failure even if a native call is
         // stuck and must retain its worker slot until process exit.
-        self.signal_handler.request_shutdown();
-        self.cancel_ballast_control("daemon is shutting down");
+        self.begin_shutdown();
         for command in self.pending_ballast_control.drain(..) {
             let _ = command.reply.try_send(ControlResponse::failure(
                 "ballast_failed",
@@ -14794,15 +14822,7 @@ impl MonitoringDaemon {
             eprintln!("[SBH-DAEMON] sd_notify STOPPING=1 failed: {error}");
         }
 
-        // 1. Broadcast cancellation, then drop channel senders to signal worker threads to exit.
-        self.signal_handler.request_shutdown();
-        self.recovery_probes.cancel_all();
-        self.process_io_history.stop();
-        self.ballast_replenisher.cancel();
-        self.ballast_releaser.cancel();
-        self.quarantine_sweeper.cancel();
-        self.compress_tier.stop_running_pass();
-        self.rch_staging.stop_running_pass();
+        // 1. Permission was already revoked at entry; close queued work now.
         drop(scan_tx);
         drop(del_tx);
 
@@ -50509,6 +50529,256 @@ mod tests {
             // cleanup. No replacement audit writer was started.
             daemon.logger_join = Some(real_supervisor);
             assert!(daemon.pre_pressure_lifecycle_exit().is_none());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shutdown_boundary_revokes_staging_probes_and_running_commands() {
+        for fatal in [false, true] {
+            let mut withdraw = |tier: &mut RchStagingTier| {
+                let mut fixture = RegretDaemonFixture::new();
+                let daemon = &mut fixture.daemon;
+                std::mem::swap(&mut daemon.rch_staging, tier);
+                if fatal {
+                    daemon.logger_handle.shutdown();
+                } else {
+                    daemon.signal_handler.request_shutdown();
+                }
+                let exit = daemon.pre_pressure_lifecycle_exit().unwrap();
+                assert_eq!(matches!(&exit, DaemonExit::WorkerFailure(_)), fatal);
+                // No service notification, final publication or worker drain
+                // has run. The actual paused worker must already be revoked.
+                daemon.begin_shutdown();
+                std::mem::swap(&mut daemon.rch_staging, tier);
+            };
+            crate::daemon::rch_staging::tests::assert_monitor_withdraws_probe(&mut withdraw);
+            crate::daemon::rch_staging::tests::assert_monitor_withdraws_pass(&mut withdraw);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shutdown_boundary_revokes_compression_probes_and_running_discovery() {
+        for fatal in [false, true] {
+            let mut withdraw = |tier: &mut CompressTier| {
+                let mut fixture = RegretDaemonFixture::new();
+                let daemon = &mut fixture.daemon;
+                std::mem::swap(&mut daemon.compress_tier, tier);
+                if fatal {
+                    daemon.logger_handle.shutdown();
+                } else {
+                    daemon.signal_handler.request_shutdown();
+                }
+                let exit = daemon.pre_pressure_lifecycle_exit().unwrap();
+                assert_eq!(matches!(&exit, DaemonExit::WorkerFailure(_)), fatal);
+                daemon.begin_shutdown();
+                std::mem::swap(&mut daemon.compress_tier, tier);
+            };
+            crate::daemon::compress_tier::tests::assert_monitor_withdraws_probe(&mut withdraw);
+            #[cfg(all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            crate::daemon::compress_tier::tests::assert_monitor_withdraws_pass(&mut withdraw);
+        }
+    }
+
+    #[cfg(unix)]
+    #[derive(Clone)]
+    struct ShutdownOrderingService {
+        entered: Sender<()>,
+        release: Receiver<()>,
+    }
+
+    #[cfg(unix)]
+    impl crate::platform::pal::ServiceManager for ShutdownOrderingService {
+        fn install(&self) -> Result<()> {
+            Ok(())
+        }
+
+        fn uninstall(&self) -> Result<()> {
+            Ok(())
+        }
+
+        fn status(&self) -> Result<String> {
+            Ok("running".to_owned())
+        }
+
+        fn notify_stopping(&self) -> Result<()> {
+            let _ = self.entered.try_send(());
+            self.release
+                .recv_timeout(Duration::from_secs(10))
+                .map_err(|error| SbhError::Runtime {
+                    details: format!(
+                        "shutdown ordering test did not release notification: {error}"
+                    ),
+                })
+        }
+    }
+
+    #[cfg(unix)]
+    struct ShutdownOrderingPlatform {
+        inner: Arc<dyn Platform>,
+        service: ShutdownOrderingService,
+    }
+
+    #[cfg(unix)]
+    impl Platform for ShutdownOrderingPlatform {
+        fn fs_stats(&self, path: &Path) -> Result<crate::platform::pal::FsStats> {
+            self.inner.fs_stats(path)
+        }
+
+        fn mount_points(&self) -> Result<Vec<crate::platform::pal::MountPoint>> {
+            self.inner.mount_points()
+        }
+
+        fn is_ram_backed(&self, path: &Path) -> Result<bool> {
+            self.inner.is_ram_backed(path)
+        }
+
+        fn default_paths(&self) -> crate::platform::pal::PlatformPaths {
+            self.inner.default_paths()
+        }
+
+        fn memory_info(&self) -> Result<MemoryInfo> {
+            self.inner.memory_info()
+        }
+
+        fn service_manager(&self) -> Box<dyn crate::platform::pal::ServiceManager> {
+            Box::new(self.service.clone())
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn shutdown_kills_a_running_staging_child_before_a_blocked_service_notification() {
+        use nix::errno::Errno;
+        use nix::sys::signal::kill;
+        use nix::unistd::Pid;
+        use std::os::unix::fs::PermissionsExt;
+
+        for fatal in [false, true] {
+            let mut fixture = RegretDaemonFixture::new();
+            let base = fixture.directory.path().join("rch");
+            let tree = base.join("project/tree");
+            std::fs::create_dir_all(tree.join("repo/src")).unwrap();
+            std::fs::write(tree.join("repo/src/lib.rs"), b"pub fn kept() {}\n").unwrap();
+            // The real admission resolver requires a trusted executable and
+            // ancestors. Keep the stand-in under the caller's private home.
+            let test_home = std::env::var_os("HOME").expect("test user's home directory");
+            let runner = tempfile::tempdir_in(test_home).unwrap();
+            std::fs::set_permissions(runner.path(), std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+            let binary = runner.path().join("rch");
+            std::fs::write(
+                &binary,
+                r#"#!/bin/sh
+cd "$(dirname "$0")" || exit 2
+case " $* " in
+  *" --execute "*) echo "$$" > executing.pid; exec sleep 30 ;;
+esac
+cat plan.json
+"#,
+            )
+            .unwrap();
+            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::write(
+                runner.path().join("plan.json"),
+                json!({
+                    "success": true,
+                    "data": { "entries": [{
+                        "path": tree,
+                        "size_bytes": 4096,
+                        "age_secs": 360_000,
+                        "action": "prune"
+                    }] }
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let daemon = &mut fixture.daemon;
+            let mut config = Config::default();
+            config.scanner.rch_staging_bases = vec![base];
+            config.scanner.rch_binary = Some(binary);
+            config.policy.initial_mode = ActiveMode::Enforce;
+            let policy = Mutex::new(PolicyEngine::new(config.policy.clone()));
+            let platform: Arc<dyn Platform> = Arc::new(MockPlatform::healthy());
+            let mounts = HashMap::from([(PathBuf::from("/"), (PressureLevel::Critical, 1.0))]);
+            let pid_file = runner.path().join("executing.pid");
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let pid = loop {
+                daemon.rch_staging.tick_with_policy(
+                    Instant::now(),
+                    &config,
+                    &platform,
+                    &mounts,
+                    &daemon.logger_handle,
+                    &policy,
+                );
+                if let Some(pid) = std::fs::read_to_string(&pid_file)
+                    .ok()
+                    .and_then(|pid| pid.trim().parse::<i32>().ok())
+                {
+                    break Pid::from_raw(pid);
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "staging child never entered --execute"
+                );
+                thread::sleep(Duration::from_millis(5));
+            };
+            assert!(
+                kill(pid, None).is_ok(),
+                "positive control: child is running"
+            );
+
+            let (entered, notification) = bounded(1);
+            let (release, released) = bounded(1);
+            daemon.platform = Arc::new(ShutdownOrderingPlatform {
+                inner: Arc::clone(&daemon.platform),
+                service: ShutdownOrderingService {
+                    entered,
+                    release: released,
+                },
+            });
+            let observed = thread::spawn(move || {
+                let reached = notification.recv_timeout(Duration::from_secs(10)).is_ok();
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while reached && kill(pid, None) != Err(Errno::ESRCH) && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                let stopped_before_notification_returned = kill(pid, None) == Err(Errno::ESRCH);
+                // Always release the gate before reporting a failed assertion.
+                let _ = release.try_send(());
+                (reached, stopped_before_notification_returned)
+            });
+            let exit = if fatal {
+                daemon.logger_handle.shutdown();
+                daemon.pre_pressure_lifecycle_exit().unwrap()
+            } else {
+                daemon.signal_handler.request_shutdown();
+                DaemonExit::Requested
+            };
+            let expected_reason = exit.reason();
+            let (scan_tx, _scan_rx) = bounded(SCANNER_CHANNEL_CAP);
+            let (del_tx, _del_rx) = bounded(EXECUTOR_CHANNEL_CAP);
+            let result = daemon.shutdown(scan_tx, del_tx, None, None, exit);
+            let (reached, stopped) = observed.join().unwrap();
+            assert!(
+                reached,
+                "shutdown must reach the blocked service notification"
+            );
+            assert!(
+                stopped,
+                "the shared shutdown signal alone must not leave direct mutation alive behind service I/O",
+            );
+            assert_eq!(result.is_err(), fatal);
+            if let Err(error) = result {
+                assert_eq!(error.to_string(), expected_reason);
+            }
+            assert!(tree.join("repo/src/lib.rs").is_file());
         }
     }
 
