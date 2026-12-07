@@ -289,9 +289,8 @@ struct SharedExecutorConfig {
     disk_pressure: RwLock<PidConfig>,
     /// Inode relief cannot borrow RAM's exception to a memory/behavior hold.
     inode_cleanup_enabled: AtomicBool,
-    /// Layer 7: Green batches quarantine instead of removing.
-    quarantine_enabled: AtomicBool,
-    quarantine_ttl_secs: AtomicU64,
+    /// Green batches read the quarantine decision and retention as one policy.
+    quarantine_retention: RwLock<Option<Duration>>,
     /// W1 planner: the risk budget table and one false-positive loss.
     planner: RwLock<(RiskBudgetByLevel, f64)>,
     /// A live, bounded first chance for lossless reclaim on a pressured mount.
@@ -338,8 +337,9 @@ impl SharedExecutorConfig {
             inode_pressure: RwLock::new(InodePressureConfig::default()),
             disk_pressure: RwLock::new(PidConfig::default()),
             inode_cleanup_enabled: AtomicBool::new(true),
-            quarantine_enabled: AtomicBool::new(quarantine_enabled),
-            quarantine_ttl_secs: AtomicU64::new(quarantine_ttl_secs),
+            quarantine_retention: RwLock::new(
+                quarantine_enabled.then(|| Duration::from_secs(quarantine_ttl_secs)),
+            ),
             planner: RwLock::new((RiskBudgetByLevel::default(), 50.0)),
             compression_first: Arc::new(CompressionFirst::default()),
             quarantine_first: Arc::new(QuarantineFirst::default()),
@@ -1950,6 +1950,14 @@ pub struct DeletionBatch {
 }
 
 impl DeletionBatch {
+    fn quarantine_retention(&self, shared: &SharedExecutorConfig) -> Option<Duration> {
+        if self.pressure_level == PressureLevel::Green && self.inode_reclaim.is_none() {
+            *shared.quarantine_retention.read()
+        } else {
+            None
+        }
+    }
+
     fn min_score(
         &self,
         shared: &SharedExecutorConfig,
@@ -14006,13 +14014,12 @@ impl MonitoringDaemon {
                         new_config.scanner.repeat_deletion_max_cooldown_secs,
                         Ordering::Relaxed,
                     );
-                    self.shared_executor_config
-                        .quarantine_enabled
-                        .store(new_config.scanner.quarantine_enabled, Ordering::Relaxed);
-                    self.shared_executor_config.quarantine_ttl_secs.store(
-                        new_config.scanner.quarantine_ttl_hours.saturating_mul(3600),
-                        Ordering::Relaxed,
-                    );
+                    *self.shared_executor_config.quarantine_retention.write() =
+                        new_config.scanner.quarantine_enabled.then(|| {
+                            Duration::from_secs(
+                                new_config.scanner.quarantine_ttl_hours.saturating_mul(3600),
+                            )
+                        });
                     self.shared_executor_config.set_planner(
                         new_config.scoring.batch_risk_budget_by_level,
                         new_config.scoring.false_positive_loss,
@@ -19473,6 +19480,7 @@ fn executor_thread_main(
             ));
             catalog
         };
+        let planned_retention = batch.quarantine_retention(shared_config);
         let executor = DeletionExecutor::new(
             DeletionConfig {
                 max_batch_size,
@@ -19492,17 +19500,12 @@ fn executor_thread_main(
                 // Layer 7: at Green there is time to keep the bytes around,
                 // so the batch quarantines; from Yellow up the space is
                 // needed and candidates are removed for good.
-                mode: if shared_config.quarantine_enabled.load(Ordering::Relaxed)
-                    && batch.pressure_level == PressureLevel::Green
-                    && batch.inode_reclaim.is_none()
-                {
+                mode: if planned_retention.is_some() {
                     DeletionMode::Quarantine
                 } else {
                     DeletionMode::Unlink
                 },
-                quarantine_ttl: Duration::from_secs(
-                    shared_config.quarantine_ttl_secs.load(Ordering::Relaxed),
-                ),
+                quarantine_ttl: planned_retention.unwrap_or_default(),
                 quarantine_roots: scanner_snapshot.root_paths.clone(),
                 ..Default::default()
             },
@@ -19715,7 +19718,6 @@ fn executor_thread_main(
                 {
                     return Err(SkipReason::PolicyChanged);
                 }
-                authorize_scanner_mutation_scope(&batch, shared_scanner_config)?;
                 shared_config.dispatch_certainty_for(
                     batch.pressure_level,
                     batch.ram_reclaim.is_some(),
@@ -19747,6 +19749,10 @@ fn executor_thread_main(
                     policy_transitions,
                     &policy_engine.lock(),
                 )?;
+                authorize_scanner_mutation_scope(&batch, shared_scanner_config)?;
+                if batch.quarantine_retention(shared_config) != planned_retention {
+                    return Err(SkipReason::PolicyChanged);
+                }
             }
             Ok(())
         };
@@ -35541,6 +35547,78 @@ mod tests {
             assert!(store.record("held").unwrap().is_none());
             assert_eq!(daemon.quarantine_held.get(&mount), Some(&0));
             assert!(daemon.last_quarantine_sweep.is_some());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn green_executor_stops_unlinking_after_quarantine_is_enabled_mid_batch() {
+        for enable_quarantine in [false, true] {
+            let mut fixture = RegretDaemonFixture::new();
+            let daemon = &mut fixture.daemon;
+            let scratch = temp_root_scratch_dir();
+            let root = scratch.path().to_path_buf();
+            let mut initial = daemon.config.clone();
+            initial.scanner.root_paths = vec![root.clone()];
+            initial.scanner.quarantine_enabled = false;
+            daemon.apply_config_reload(Ok(initial.clone()));
+
+            let paths = [root.join("first.o"), root.join("second.o")];
+            let candidates: Vec<_> = paths
+                .iter()
+                .map(|path| {
+                    std::fs::write(path, b"cache").unwrap();
+                    let mut candidate = test_candidate(&path.to_string_lossy(), 2.0);
+                    candidate.identity =
+                        Some(crate::scanner::walker::identity_for_path(path, false).unwrap());
+                    candidate.classification.category = ArtifactCategory::GoCache;
+                    candidate.decision.posterior_abandoned = 1.0;
+                    candidate.decision.expected_loss_delete = 0.0;
+                    candidate.size_bytes = 5;
+                    candidate
+                })
+                .collect();
+            let mut batch =
+                test_ordinary_scoring_batch(candidates[0].clone(), PressureLevel::Green);
+            batch.candidates = candidates;
+            batch.admitted_scanner = Arc::new(initial.scanner.clone());
+            let (send, receive) = bounded(1);
+            let (reports, _report_rx) = bounded(4);
+            let (feedback, _feedback_rx) = bounded(4);
+            send.send(batch).unwrap();
+            drop(send);
+
+            // Hold the post-unlink Go cache receipt. This leaves the real worker
+            // inside the same plan, between its first and second mutations.
+            let regret = Arc::clone(&daemon.regret);
+            let receipt = regret.cache_deletions.lock();
+            let worker = daemon
+                .spawn_executor_thread(
+                    receive,
+                    daemon.logger_handle.clone(),
+                    Arc::clone(&daemon.executor_heartbeat),
+                    reports,
+                    feedback,
+                )
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while paths.iter().all(|path| path.exists()) {
+                assert!(!worker.is_finished(), "batch ended without an unlink");
+                assert!(Instant::now() < deadline, "first unlink timed out");
+                thread::sleep(Duration::from_millis(5));
+            }
+            // Changing retention alone leaves an unlink plan valid while
+            // quarantine remains disabled.
+            initial.scanner.quarantine_ttl_hours += 1;
+            initial.scanner.quarantine_enabled = enable_quarantine;
+            daemon.apply_config_reload(Ok(initial));
+            drop(receipt);
+            worker.join().unwrap();
+            let retained: Vec<_> = paths.iter().filter(|path| path.exists()).collect();
+            assert_eq!(retained.len(), usize::from(enable_quarantine));
+            for path in retained {
+                assert_eq!(std::fs::read(path).unwrap(), b"cache");
+            }
         }
     }
 
