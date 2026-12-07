@@ -805,10 +805,15 @@ impl EmergencyReceipts {
                 }
             }
         }
-        for (index, dir) in self.directories.iter().enumerate() {
-            if failed == Some(index) {
-                continue;
-            }
+        // Prefer another store after a write or sync error, then try a new
+        // file in the original store. Its writer might have been rotated or
+        // unlinked while the directory itself is still healthy. Never append
+        // to a descriptor that may already contain a partial record.
+        let destinations = (0..self.directories.len())
+            .filter(|&index| Some(index) != failed)
+            .chain(failed);
+        for index in destinations {
+            let dir = &self.directories[index];
             match dir.open(blocked).and_then(|(mut file, path)| {
                 write(&mut file, &path)?;
                 Ok((file, path))
@@ -1146,6 +1151,37 @@ mod tests {
                 "first_error": first_error
             })
         );
+    }
+
+    #[test]
+    fn replaced_writer_recovers_the_same_record_in_the_only_selected_store() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("receipts");
+        let target = tmp.path().join("target");
+        let receipts = EmergencyReceipts::new(Some(dir.clone()));
+        let make_record = |id: &str| {
+            json!({
+                "timestamp": "2026-11-30T00:00:00Z",
+                "event": "emergency_deletion",
+                "decision_id": id,
+            })
+        };
+        receipts.append(make_record("first"), &target, &target);
+        let path = fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
+        fs::rename(&path, dir.join("archive.jsonl")).unwrap();
+        fs::write(&path, b"replacement").unwrap();
+        receipts.append(make_record("second"), &target, &target);
+        assert_eq!(fs::read(&path).unwrap(), b"replacement");
+        let coverage = receipts.coverage();
+        assert_eq!(coverage.records_synced, 2);
+        assert_eq!(coverage.records_unconfirmed, 0);
+        let mut ids = Vec::new();
+        visit_receipt_directory(&dir, |_, _, receipt| {
+            ids.push(receipt["decision_id"].as_str().unwrap().to_owned());
+        })
+        .unwrap();
+        ids.sort();
+        assert_eq!(ids, ["first", "second"]);
     }
 
     #[test]
