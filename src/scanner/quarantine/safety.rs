@@ -18,7 +18,7 @@ use super::budget::PurgeBudget;
 use super::{
     QuarantineAnchor, QuarantineCompletion, QuarantineReceiptObserver, QuarantineReceiptOutcome,
     QuarantineRecord, QuarantineStore, QuarantineUnavailable, RecoveryState, RestoreOutcome,
-    TransferAuthorization, now_secs,
+    TransferAuthorization, TransferRecoveryObserver, now_secs,
 };
 use crate::core::errors::{Result, SbhError};
 
@@ -370,6 +370,7 @@ pub(super) fn quarantine(
     ttl: Duration,
     decision: Option<serde_json::Value>,
     authorize: Option<TransferAuthorization<'_>>,
+    recovery: Option<TransferRecoveryObserver<'_>>,
 ) -> std::result::Result<QuarantineRecord, QuarantineUnavailable> {
     quarantine_with_hook(
         store,
@@ -380,6 +381,7 @@ pub(super) fn quarantine(
         ttl,
         decision,
         authorize,
+        recovery,
         &mut |_| {},
     )
 }
@@ -394,21 +396,35 @@ fn quarantine_with_hook(
     ttl: Duration,
     decision: Option<serde_json::Value>,
     authorize: Option<TransferAuthorization<'_>>,
+    recovery: Option<TransferRecoveryObserver<'_>>,
     hook: &mut impl FnMut(TransactionStep),
 ) -> std::result::Result<QuarantineRecord, QuarantineUnavailable> {
-    let unavailable = |e: io::Error| QuarantineUnavailable::RootUnavailable(e.to_string());
+    let unavailable = |error: io::Error| {
+        QuarantineUnavailable::root_io(store.root(), error, None).observed(recovery)
+    };
+    let source_unavailable =
+        |error: io::Error| QuarantineUnavailable::root_io(path, error, None).observed(recovery);
     validate_id(id).map_err(unavailable)?;
-    let original_path = std::path::absolute(path).map_err(unavailable)?;
-    let source = Payload::open_checked(&original_path, expected).map_err(unavailable)?;
+    let original_path = std::path::absolute(path).map_err(source_unavailable)?;
+    let source = Payload::open_checked(&original_path, expected).map_err(source_unavailable)?;
     hook(TransactionStep::SourcePinned);
-    store.ensure_root()?;
+    store
+        .ensure_root()
+        .map_err(|error| error.observed(recovery))?;
     let lock = lock_store(store.root()).map_err(unavailable)?;
     let root = Directory::from_locked(&lock).map_err(unavailable)?;
-    source.verify().map_err(unavailable)?;
+    source.verify().map_err(source_unavailable)?;
     let store_identity = root.identity().map_err(unavailable)?;
     if source.identity.device != store_identity.device {
         return Err(QuarantineUnavailable::CrossDevice);
     }
+    let unavailable = |error: io::Error| {
+        QuarantineUnavailable::root_io(store.root(), error, Some(store_identity.device))
+            .observed(recovery)
+    };
+    let source_unavailable = |error: io::Error| {
+        QuarantineUnavailable::root_io(path, error, Some(source.identity.device)).observed(recovery)
+    };
     source.parent.require_outside(&root).map_err(unavailable)?;
     hook(TransactionStep::Locked);
     let manifest = format!("{id}.json");
@@ -445,21 +461,35 @@ fn quarantine_with_hook(
     // Reserving the whole decision directory, not just its basename, stops
     // a reused id from orphaning an earlier payload with a different name.
     let entry = root.create_directory(OsStr::new(id)).map_err(unavailable)?;
-    if let Err(e) = root.write_new_json(OsStr::new(&pending), &record) {
+    if let Err(failure) = root.write_new_json(OsStr::new(&pending), &record, unavailable) {
         // The writer cleans only a file it exclusively created. EEXIST must
         // never remove somebody else's recovery record.
         let _ = root.remove_directory(OsStr::new(id));
-        return Err(unavailable(e));
+        return Err(failure);
     }
     // A hard link to the existing manifest proves no purge has begun. Reserve
     // it before moving the payload; revocation later needs no free inode.
     if let Err(e) = root.link_file(OsStr::new(&pending), OsStr::new(&format!("{id}.intact"))) {
+        let failure = unavailable(e);
         discard_unmoved_reservation(&root, &entry, &source, &record);
-        return Err(unavailable(e));
+        return Err(failure);
     }
-    if let Err(e) = entry.sync().and_then(|()| root.sync_ancestors()) {
+    let prepare_sync = || -> std::result::Result<(), QuarantineUnavailable> {
+        #[cfg(test)]
+        if let Some(error) = super::transfer_error(path, super::TransferFailurePoint::PrepareSync) {
+            return Err(unavailable(error));
+        }
+        entry.sync().map_err(unavailable)?;
+        // This traversal reaches parents on other devices. Without the
+        // failing ancestor's descriptor evidence, do not assign its refusal
+        // the verified quarantine device or continue on a guessed peer.
+        root.sync_ancestors().map_err(|error| {
+            QuarantineUnavailable::root_io(store.root(), error, None).observed(recovery)
+        })
+    };
+    if let Err(failure) = prepare_sync() {
         discard_unmoved_reservation(&root, &entry, &source, &record);
-        return Err(unavailable(e));
+        return Err(failure);
     }
     hook(TransactionStep::Prepared);
     if let Some(authorize) = authorize
@@ -484,20 +514,34 @@ fn quarantine_with_hook(
         source.move_to(&entry, &source.name)
     };
     if let Err(e) = transfer() {
+        let failure = QuarantineUnavailable::filesystem_failure(
+            store.root(),
+            &e,
+            Some(store_identity.device),
+            Some(&record.original_path),
+        )
+        .unwrap_or_else(|| QuarantineUnavailable::RenameFailed(e.to_string()))
+        .observed(recovery);
         // An ambiguous filesystem failure is not proof that nothing moved.
         // Discard only when the exact source remains and the target is absent.
         discard_unmoved_reservation(&root, &entry, &source, &record);
-        return Err(QuarantineUnavailable::RenameFailed(e.to_string()));
+        return Err(failure);
     }
     hook(TransactionStep::Moved);
     // After the move, NEVER return a failure that makes the executor unlink
     // a newly recreated original. The durable pending record is sufficient
     // for inventory, undo, and drain even if finalization cannot complete.
-    let finish = || -> io::Result<()> {
-        entry.sync()?;
-        source.parent.sync()?;
-        root.rename_noreplace(OsStr::new(&pending), &root, OsStr::new(&manifest))?;
-        root.sync()
+    let finish = || -> std::result::Result<(), QuarantineUnavailable> {
+        #[cfg(test)]
+        if let Some(error) = super::transfer_error(path, super::TransferFailurePoint::FinalizeSync)
+        {
+            return Err(unavailable(error));
+        }
+        entry.sync().map_err(unavailable)?;
+        source.parent.sync().map_err(source_unavailable)?;
+        root.rename_noreplace(OsStr::new(&pending), &root, OsStr::new(&manifest))
+            .map_err(unavailable)?;
+        root.sync().map_err(unavailable)
     };
     if let Err(e) = finish() {
         eprintln!("[SBH-QUARANTINE] {id} moved; retaining recovery metadata: {e}");

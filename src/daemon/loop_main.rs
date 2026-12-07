@@ -19510,7 +19510,20 @@ fn executor_thread_main(
                 ..Default::default()
             },
             Some(logger.clone()),
-        );
+        )
+        .with_recovery_observer({
+            let shared = Arc::clone(shared_config);
+            move |incident| {
+                // Revoke concurrent cleanup when the native refusal occurs,
+                // before receipt/log I/O or work on a healthy peer can delay
+                // delivery of the completed batch to the monitor.
+                shared.recovery_holds.note_failure(
+                    &incident.path,
+                    incident.device_id,
+                    incident.failed_at,
+                );
+            }
+        });
 
         let mut plan = executor.plan(approved_candidates);
         // Execute in the planner's order (best reclaim per unit of risk
@@ -19777,28 +19790,14 @@ fn executor_thread_main(
         );
         let failure_update = failures.observe(&plan, &report, Instant::now());
         let recovery_incidents: Vec<_> = report
-            .recovery_paths()
-            .map(|path| RecoveryIncident {
-                path: path.clone(),
-                failed_at: Instant::now(),
-                device_id: plan
-                    .candidates
-                    .iter()
-                    .find(|candidate| candidate.path == *path)
-                    .and_then(|candidate| candidate.identity)
-                    .map(|identity| identity.device_id),
+            .recovery_incidents
+            .iter()
+            .map(|incident| RecoveryIncident {
+                path: incident.path.clone(),
+                failed_at: incident.failed_at,
+                device_id: incident.device_id,
             })
             .collect();
-        for incident in &recovery_incidents {
-            // Publish before report delivery, which can block on the bounded
-            // monitor channel. Later batches and concurrent purge workers
-            // cannot depend on the monitor having drained this receipt.
-            shared_config.recovery_holds.note_failure(
-                &incident.path,
-                incident.device_id,
-                incident.failed_at,
-            );
-        }
 
         // The ledger skips repeats of an unchanged verdict (bd-jl92), so a
         // Delete held back for passes would otherwise be explained by its
@@ -27762,6 +27761,127 @@ mod tests {
             failed: 1,
             recovery_incidents: incidents,
             failure_alarms: Vec::new(),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn executor_native_failure_holds_before_delivery_and_cannot_rearm_after_probe() {
+        use crate::scanner::deletion::{DeletionMode, with_native_mutation_error};
+
+        struct CancelOnDrop(Arc<AtomicBool>);
+        impl Drop for CancelOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        for mode in [DeletionMode::Unlink, DeletionMode::Quarantine] {
+            for errno in [libc::EROFS, libc::ENOSPC] {
+                let mut fixture = RegretDaemonFixture::new();
+                let daemon = &mut fixture.daemon;
+                let scratch = temp_root_scratch_dir();
+                let root = scratch.path().to_path_buf();
+                let mut config = daemon.config.clone();
+                config.scanner.root_paths = vec![root.clone()];
+                config.scanner.quarantine_enabled = mode == DeletionMode::Quarantine;
+                daemon.apply_config_reload(Ok(config.clone()));
+                let paths = [root.join("first.o"), root.join("second.o")];
+                let candidates: Vec<_> = paths
+                    .iter()
+                    .enumerate()
+                    .map(|(index, path)| {
+                        std::fs::write(path, b"cache").unwrap();
+                        let mut candidate = test_candidate(
+                            &path.to_string_lossy(),
+                            if index == 0 { 2.0 } else { 1.0 },
+                        );
+                        candidate.identity =
+                            Some(crate::scanner::walker::identity_for_path(path, false).unwrap());
+                        candidate.classification.category = ArtifactCategory::GoCache;
+                        candidate.decision.posterior_abandoned = 1.0;
+                        candidate.decision.expected_loss_delete = 0.0;
+                        candidate.size_bytes = 5;
+                        candidate
+                    })
+                    .collect();
+                let device = candidates[0].identity.unwrap().device_id;
+                let mut batch =
+                    test_ordinary_scoring_batch(candidates[0].clone(), PressureLevel::Green);
+                batch.candidates = candidates;
+                batch.admitted_scanner = Arc::new(config.scanner);
+                let (send, receive) = bounded(1);
+                send.send(batch).unwrap();
+                drop(send);
+                // A rendezvous channel keeps the real executor from delivering
+                // its receipt until the monitor has observed and cleared the hold.
+                let (reports, report_rx) = bounded(0);
+                let (feedback, _feedback_rx) = bounded(4);
+                let shared = Arc::clone(&daemon.shared_executor_config);
+                let shutdown = daemon.signal_handler.shutdown_token();
+                let report = thread::scope(|scope| {
+                    // An assertion must also release a worker waiting to send.
+                    let _cancel = CancelOnDrop(Arc::clone(&shutdown));
+                    let worker = scope.spawn(|| {
+                        with_native_mutation_error(mode, &paths[0], errno, || {
+                            executor_thread_main(
+                                &receive,
+                                &daemon.logger_handle,
+                                &daemon.shared_executor_config,
+                                &daemon.shared_scanner_config,
+                                &daemon.executor_heartbeat,
+                                &reports,
+                                &daemon.policy_engine,
+                                &daemon.shared_guard_diagnostics,
+                                &shutdown,
+                                &feedback,
+                                &daemon.platform.sacred_paths(),
+                                &daemon.regret,
+                                daemon.platform.as_ref(),
+                            );
+                        });
+                    });
+                    let deadline = Instant::now() + Duration::from_secs(10);
+                    while !shared.recovery_holds.device_is_held(device) {
+                        assert!(!worker.is_finished(), "executor omitted native incident");
+                        assert!(
+                            Instant::now() < deadline,
+                            "native incident was not published"
+                        );
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    let generation = shared.recovery_holds.generation(device);
+                    assert!(shared.recovery_holds.release(generation));
+                    let report = report_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                    worker.join().unwrap();
+                    report
+                });
+                match &report {
+                    WorkerReport::DeletionCompleted {
+                        deleted,
+                        failed,
+                        recovery_incidents,
+                        ..
+                    } => {
+                        assert_eq!((*deleted, *failed), (0, 1), "{mode:?} errno={errno}");
+                        assert_eq!(recovery_incidents.len(), 1);
+                        assert_eq!(recovery_incidents[0].device_id, Some(device));
+                    }
+                    _ => panic!("expected deletion receipt"),
+                }
+                let (delayed_tx, delayed_rx) = bounded(1);
+                delayed_tx.send(report).unwrap();
+                daemon.drain_worker_reports(&delayed_rx);
+                assert!(
+                    !shared.recovery_holds.device_is_held(device),
+                    "a delayed report must retain the native failure generation",
+                );
+                assert!(daemon.pending_recovery.is_empty());
+                for path in &paths {
+                    assert_eq!(std::fs::read(path).unwrap(), b"cache");
+                }
+            }
         }
     }
 

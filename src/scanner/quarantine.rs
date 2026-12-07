@@ -64,6 +64,54 @@ const STUCK_EXTENSION: &str = "stuck";
 std::thread_local! {
     static PURGE_SYNC_ERROR: std::cell::RefCell<Option<(PathBuf, i32)>> =
         const { std::cell::RefCell::new(None) };
+    static TRANSFER_ERROR: std::cell::RefCell<Option<(PathBuf, TransferFailurePoint, i32)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TransferFailurePoint {
+    PrepareSync,
+    FinalizeSync,
+}
+
+/// Fail one native transaction boundary without bypassing source admission.
+#[cfg(test)]
+pub(crate) fn with_transfer_error<T>(
+    source: &Path,
+    point: TransferFailurePoint,
+    errno: i32,
+    run: impl FnOnce() -> T,
+) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TRANSFER_ERROR.with(|fault| *fault.borrow_mut() = None);
+        }
+    }
+    TRANSFER_ERROR.with(|fault| {
+        assert!(fault.borrow().is_none(), "nested transfer fault");
+        *fault.borrow_mut() = Some((source.to_path_buf(), point, errno));
+    });
+    let _reset = Reset;
+    run()
+}
+
+#[cfg(test)]
+fn transfer_error(source: &Path, point: TransferFailurePoint) -> Option<io::Error> {
+    TRANSFER_ERROR.with(|fault| {
+        let mut fault = fault.borrow_mut();
+        if fault
+            .as_ref()
+            .is_some_and(|(path, expected_point, _)| path == source && *expected_point == point)
+        {
+            fault
+                .take()
+                .map(|(_, _, errno)| io::Error::from_raw_os_error(errno))
+        } else {
+            None
+        }
+    })
 }
 
 /// Fail one real purge-intent sync on this thread, restoring the hook on panic.
@@ -444,14 +492,84 @@ pub enum QuarantineUnavailable {
     CrossDevice,
     /// The rename itself failed.
     RenameFailed(String),
+    /// Preserve native filesystem failures across the recoverable-transfer
+    /// boundary. Stringifying these used to prevent the executor from pausing
+    /// EROFS/ENOSPC retries or publishing recovery to other workers.
+    FilesystemFailure {
+        /// Path of the failing source or quarantine operation.
+        path: PathBuf,
+        /// Native errno preserved across rollback and reporting.
+        errno: i32,
+        /// Device verified by the transaction, when available.
+        device_id: Option<u64>,
+        /// Original failure time, before cleanup or observer delays.
+        failed_at: Instant,
+        /// Captured before rollback or observers can change the namespace.
+        /// A namespace-only read-only bind preserves errno without a hold.
+        recovery_cause: Option<RecoveryCause>,
+    },
     /// Live authority expired after the store was prepared. The original
     /// remains in place; this is a policy skip, not an unavailable store.
     AuthorizationDenied(crate::scanner::deletion::SkipReason),
 }
 
+impl QuarantineUnavailable {
+    fn root_io(path: &Path, error: io::Error, device_id: Option<u64>) -> Self {
+        Self::filesystem_failure(path, &error, device_id, None)
+            .unwrap_or_else(|| Self::RootUnavailable(error.to_string()))
+    }
+
+    fn filesystem_failure(
+        path: &Path,
+        error: &io::Error,
+        device_id: Option<u64>,
+        source: Option<&Path>,
+    ) -> Option<Self> {
+        let cause = crate::scanner::deletion::io_error_recovery_cause(error)?;
+        let failed_at = Instant::now();
+        // Rename can be refused by a read-only source bind even when its
+        // same-device quarantine is writable. Retain that source attribution
+        // and do not revoke the writable superblock's other mounts.
+        let source_read_only = source
+            .filter(|source| cause == RecoveryCause::ReadOnly && read_only_is_mount_local(source));
+        let namespace_only = source_read_only.is_some()
+            || (cause == RecoveryCause::ReadOnly && read_only_is_mount_local(path));
+        Some(Self::FilesystemFailure {
+            path: source_read_only.unwrap_or(path).to_path_buf(),
+            errno: error.raw_os_error()?,
+            device_id,
+            failed_at,
+            recovery_cause: (!namespace_only).then_some(cause),
+        })
+    }
+
+    fn observed(self, observer: Option<TransferRecoveryObserver<'_>>) -> Self {
+        if let Self::FilesystemFailure {
+            path,
+            device_id,
+            failed_at,
+            recovery_cause: Some(cause),
+            ..
+        } = &self
+            && let Some(observer) = observer
+        {
+            observer(&QuarantineRecoveryFailure {
+                path: path.clone(),
+                device_id: *device_id,
+                failed_at: *failed_at,
+                cause: *cause,
+            });
+        }
+        self
+    }
+}
+
 /// Read-only live permission renewed after durable preparation, before rename.
 pub(crate) type TransferAuthorization<'a> =
     &'a dyn Fn() -> std::result::Result<(), crate::scanner::deletion::SkipReason>;
+
+/// Native-I/O-free revocation before transfer rollback or success reporting.
+pub(crate) type TransferRecoveryObserver<'a> = &'a dyn Fn(&QuarantineRecoveryFailure);
 
 impl std::fmt::Display for QuarantineUnavailable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -459,6 +577,12 @@ impl std::fmt::Display for QuarantineUnavailable {
             Self::RootUnavailable(detail) => write!(f, "quarantine root unavailable: {detail}"),
             Self::CrossDevice => f.write_str("candidate is on a different filesystem"),
             Self::RenameFailed(detail) => write!(f, "rename into quarantine failed: {detail}"),
+            Self::FilesystemFailure { path, errno, .. } => write!(
+                f,
+                "quarantine filesystem failure at {}: {}",
+                path.display(),
+                io::Error::from_raw_os_error(*errno)
+            ),
             Self::AuthorizationDenied(reason) => {
                 write!(
                     f,
@@ -544,15 +668,19 @@ impl QuarantineStore {
     /// scores it) or report why it cannot be used.
     fn ensure_root(&self) -> std::result::Result<(), QuarantineUnavailable> {
         fs::create_dir_all(&self.root)
-            .map_err(|e| QuarantineUnavailable::RootUnavailable(e.to_string()))?;
+            .map_err(|e| QuarantineUnavailable::root_io(&self.root, e, None))?;
         if !fs::symlink_metadata(&self.root).is_ok_and(|metadata| metadata.file_type().is_dir()) {
             return Err(QuarantineUnavailable::RootUnavailable(
                 "not a directory, or is a symlink".to_string(),
             ));
         }
         if !self.root.join(MARKER_FILENAME).exists() {
-            create_marker(&self.root, None)
-                .map_err(|e| QuarantineUnavailable::RootUnavailable(e.to_string()))?;
+            create_marker(&self.root, None).map_err(|error| match error {
+                SbhError::Io { path, source } => {
+                    QuarantineUnavailable::root_io(&path, source, None)
+                }
+                other => QuarantineUnavailable::RootUnavailable(other.to_string()),
+            })?;
         }
         Ok(())
     }
@@ -792,7 +920,7 @@ impl QuarantineStore {
         // to another writer. Neither operation may authorize a replacement
         // object that later appears at the same pathname.
         let expected = fs::symlink_metadata(path)
-            .map_err(|error| QuarantineUnavailable::RootUnavailable(error.to_string()))?;
+            .map_err(|error| QuarantineUnavailable::root_io(path, error, None))?;
         self.quarantine_checked(
             path,
             &expected,
@@ -800,6 +928,7 @@ impl QuarantineStore {
             size_bytes,
             ttl,
             decision,
+            None,
             None,
         )
     }
@@ -819,9 +948,11 @@ impl QuarantineStore {
         ttl: Duration,
         decision: Option<serde_json::Value>,
         authorize: Option<TransferAuthorization<'_>>,
+        recovery: Option<TransferRecoveryObserver<'_>>,
     ) -> std::result::Result<QuarantineRecord, QuarantineUnavailable> {
-        placement::validate(path, self.root())
-            .map_err(|error| QuarantineUnavailable::RootUnavailable(error.to_string()))?;
+        placement::validate(path, self.root()).map_err(|error| {
+            QuarantineUnavailable::root_io(self.root(), error, None).observed(recovery)
+        })?;
         safety::quarantine(
             self,
             path,
@@ -831,6 +962,7 @@ impl QuarantineStore {
             ttl,
             decision,
             authorize,
+            recovery,
         )
     }
 
