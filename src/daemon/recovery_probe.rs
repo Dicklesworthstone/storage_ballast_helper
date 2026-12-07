@@ -5,7 +5,7 @@
 //! to verified directory descriptors. Namespace uncertainty retains the private
 //! workspace rather than risking cleanup of somebody else's replacement.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, sync_channel};
@@ -41,6 +41,9 @@ struct RecoveryStop {
 struct RecoveryHoldState {
     devices: HashMap<u64, RecoveryHold>,
     unresolved: HashMap<PathBuf, RecoveryHold>,
+    /// Only active paths need monitor attention. Resolved records stay in
+    /// `unresolved` to reject delayed receipts without extending this queue.
+    unresolved_order: VecDeque<PathBuf>,
     stops: Vec<RecoveryStop>,
 }
 
@@ -95,6 +98,8 @@ impl RecoveryHolds {
         failed_at: Instant,
     ) -> bool {
         let mut state = self.state.lock();
+        let newly_unresolved =
+            device_id.is_none() && state.unresolved.get(path).is_none_or(|hold| !hold.active);
         let hold = if let Some(device_id) = device_id {
             state.devices.entry(device_id).or_insert(RecoveryHold {
                 failed_at,
@@ -111,6 +116,9 @@ impl RecoveryHolds {
         };
         let active = hold.note(failed_at);
         if active {
+            if newly_unresolved {
+                state.unresolved_order.push_back(path.to_path_buf());
+            }
             state.cancel_stops(path, device_id);
         }
         drop(state);
@@ -138,6 +146,9 @@ impl RecoveryHolds {
             .note(failed_at);
         if let Some(hold) = state.unresolved.get_mut(path) {
             hold.active = false;
+            state
+                .unresolved_order
+                .retain(|queued| queued.as_path() != path);
         }
         if active {
             state.cancel_stops(path, Some(device_id));
@@ -148,6 +159,31 @@ impl RecoveryHolds {
 
     pub(super) fn blocks(&self, path: &Path, device_id: Option<u64>) -> bool {
         self.state.lock().blocks(path, device_id)
+    }
+
+    /// Offer at most `limit` unresolved failures in fair rotation, with their
+    /// original native timestamps. Snapshotting neither consumes a hold nor
+    /// grants permission; only current identity evidence can promote it.
+    /// Work is bounded by the active queue and the caller's limit, without
+    /// repeatedly scanning retained, already-resolved failure generations.
+    pub(super) fn unresolved_failures(&self, limit: usize) -> Vec<(PathBuf, Instant)> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let mut state = self.state.lock();
+        let count = limit.min(state.unresolved_order.len());
+        let mut failures = Vec::with_capacity(count);
+        for _ in 0..count {
+            let Some(path) = state.unresolved_order.pop_front() else {
+                break;
+            };
+            if let Some(hold) = state.unresolved.get(&path).filter(|hold| hold.active) {
+                failures.push((path.clone(), hold.failed_at));
+                state.unresolved_order.push_back(path);
+            }
+        }
+        drop(state);
+        failures
     }
 
     /// Subscribe a worker to native failures while checking current holds in
@@ -430,6 +466,110 @@ mod hold_tests {
         assert!(holds.device_is_held(7));
         assert!(holds.release(holds.generation(7)));
         assert!(!holds.blocks(path, None));
+    }
+
+    #[test]
+    fn unresolved_snapshots_remain_fair_under_a_small_limit_and_repeated_failures() {
+        let holds = RecoveryHolds::default();
+        let first = Instant::now();
+        let mut expected = HashMap::new();
+        for index in 0..5 {
+            let path = PathBuf::from(format!("/unresolved/{index}"));
+            let failed_at = first + Duration::from_millis(index);
+            assert!(holds.note_failure(&path, None, failed_at));
+            expected.insert(path, failed_at);
+        }
+        assert!(holds.note_failure(Path::new("/known/cache"), Some(7), first));
+        assert!(holds.unresolved_failures(0).is_empty());
+        let repeated = PathBuf::from("/unresolved/0");
+        let mut seen = std::collections::HashSet::new();
+        for turn in 1..=5 {
+            // A busy failing path must not take every bounded monitor turn.
+            let latest = first + Duration::from_secs(turn);
+            assert!(holds.note_failure(&repeated, None, latest));
+            expected.insert(repeated.clone(), latest);
+            let batch = holds.unresolved_failures(1);
+            assert_eq!(batch.len(), 1);
+            let (path, failed_at) = &batch[0];
+            assert_eq!(*failed_at, expected[path]);
+            assert!(seen.insert(path.clone()), "a peer was starved by {path:?}");
+        }
+        assert_eq!(seen.len(), expected.len());
+        let all = holds.unresolved_failures(usize::MAX);
+        assert_eq!(all.len(), expected.len(), "one copy per active path");
+        assert_eq!(all.into_iter().collect::<HashMap<_, _>>(), expected);
+    }
+
+    #[test]
+    fn resolved_failure_snapshots_do_not_replay_released_generations() {
+        let holds = RecoveryHolds::default();
+        let first = Instant::now();
+        let affected = PathBuf::from("/affected/cache");
+        let peer = PathBuf::from("/peer/cache");
+        assert!(holds.note_failure(&affected, None, first));
+        assert!(holds.note_failure(&peer, None, first));
+        let old_snapshot = holds.unresolved_failures(2);
+        assert_eq!(old_snapshot.len(), 2);
+        assert!(holds.resolve_path(&affected, first, 7));
+        assert!(holds.release(holds.generation(7)));
+        assert!(!holds.note_failure(&affected, None, first));
+        assert!(!holds.resolve_path(&affected, first, 7));
+        assert!(!holds.note_failure(&affected, Some(7), first));
+        for _ in 0..3 {
+            assert_eq!(holds.unresolved_failures(2), vec![(peer.clone(), first)]);
+        }
+
+        // A genuinely new failure gets one new turn. Repeated publication
+        // of that active generation must not duplicate it in later batches.
+        let latest = first + Duration::from_millis(1);
+        assert!(holds.note_failure(&affected, None, latest));
+        assert!(holds.note_failure(&affected, None, latest));
+        assert!(!holds.resolve_path(&affected, first, 7));
+        let active = holds.unresolved_failures(10);
+        assert_eq!(active.len(), 2);
+        assert_eq!(
+            active.into_iter().collect::<HashMap<_, _>>(),
+            HashMap::from([(affected.clone(), latest), (peer.clone(), first)]),
+        );
+        assert!(holds.resolve_path(&affected, latest, 7));
+        assert!(holds.resolve_path(&peer, first, 8));
+        assert!(holds.release(holds.generation(7)));
+        assert!(holds.release(holds.generation(8)));
+        for (path, failed_at) in old_snapshot {
+            assert!(!holds.note_failure(&path, None, failed_at));
+        }
+        assert!(holds.unresolved_failures(10).is_empty());
+    }
+
+    #[test]
+    fn unresolved_snapshot_copies_preserve_holds_and_original_failure_time() {
+        let holds = RecoveryHolds::default();
+        let path = PathBuf::from("/affected/cache");
+        let failed_at = Instant::now();
+        assert!(holds.note_failure(&path, None, failed_at));
+        let first = holds.unresolved_failures(1);
+        let second = holds.unresolved_failures(1);
+        assert_eq!(first, vec![(path.clone(), failed_at)]);
+        assert_eq!(second, first);
+        drop(second);
+        assert!(holds.blocks(&path, None));
+        let worker = Arc::new(AtomicBool::new(false));
+        assert!(!holds.register_stop(&[(path.clone(), Some(7))], &worker));
+        assert!(worker.load(Ordering::Acquire));
+
+        // Native evidence obtained from an earlier snapshot cannot consume
+        // a failure that arrived while the observer was off-thread.
+        let latest = failed_at + Duration::from_millis(1);
+        assert!(holds.note_failure(&path, None, latest));
+        assert!(!holds.resolve_path(&first[0].0, first[0].1, 7));
+        assert!(holds.blocks(&path, None));
+        assert_eq!(holds.unresolved_failures(1), vec![(path.clone(), latest)]);
+        assert!(holds.resolve_path(&path, latest, 7));
+        assert!(holds.device_is_held(7));
+        assert!(holds.unresolved_failures(1).is_empty());
+        assert!(worker.load(Ordering::Acquire));
+        assert!(holds.release(holds.generation(7)));
+        assert!(!holds.blocks(&path, Some(7)));
     }
 
     #[test]

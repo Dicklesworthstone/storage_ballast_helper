@@ -90,7 +90,7 @@ use crate::monitor::burst::BurstStats;
 use crate::monitor::conformal::{ConformalCalibrator, ConformalConfig, TteInterval};
 use crate::monitor::ewma::{DiskRateEstimator, RateEstimate};
 use crate::monitor::fs_stats::background::BoundedObserver;
-use crate::monitor::fs_stats::{FsStatsCollector, FsStatsSample};
+use crate::monitor::fs_stats::{FsStatsCollector, FsStatsSample, ObservedDirectory};
 use crate::monitor::guardrails::ForecastSnapshot;
 use crate::monitor::guardrails::{
     AdaptiveGuard, CalibrationObservation, DeletionFailureMonitor, GuardDiagnostics, GuardStatus,
@@ -3627,6 +3627,149 @@ struct RecoveryProbeKey {
     roots: Vec<PathBuf>,
     catalog_paths: Vec<PathBuf>,
     cross_device_fallback: bool,
+    compression: CompressionRecoverySurfaces,
+}
+
+/// Compression and its durable journal have their own write authority. These
+/// paths never become ordinary scanner roots or authorize reclaim there.
+#[derive(Clone, Default, PartialEq, Eq)]
+struct CompressionRecoverySurfaces {
+    roots: Vec<PathBuf>,
+    journal: Option<PathBuf>,
+    state_parent: Option<PathBuf>,
+}
+
+impl CompressionRecoverySurfaces {
+    fn from_config(config: &Config) -> Self {
+        if !config.compress.enabled {
+            return Self::default();
+        }
+        let journal = config
+            .paths
+            .state_file
+            .with_file_name("compression-journal");
+        if !journal.is_absolute()
+            || journal
+                .components()
+                .any(|part| matches!(part, std::path::Component::ParentDir))
+        {
+            return Self {
+                roots: config.compress.roots.clone(),
+                ..Self::default()
+            };
+        }
+        Self {
+            roots: config.compress.roots.clone(),
+            state_parent: journal.parent().map(Path::to_path_buf),
+            journal: Some(journal),
+        }
+    }
+
+    fn observation_paths(&self) -> impl Iterator<Item = &PathBuf> {
+        self.roots
+            .iter()
+            .chain(self.journal.iter())
+            .chain(self.state_parent.iter())
+    }
+
+    fn permits_missing_journal_leaf(&self, path: &Path) -> bool {
+        self.journal
+            .as_deref()
+            .is_some_and(|journal| path == journal || path.parent() == Some(journal))
+    }
+
+    fn probe_writable(
+        &self,
+        mount: &Path,
+        scanner: &ScannerConfig,
+        continuing: impl Fn() -> bool,
+    ) -> bool {
+        use crate::daemon::recovery_probe::probe_writable_surface_guarded;
+
+        self.roots.iter().any(|root| {
+            probe_writable_surface_guarded(
+                mount,
+                root,
+                |resolved| recovery_probe_surface_allowed(root, resolved, scanner),
+                &continuing,
+            )
+        }) || self.journal.as_ref().is_some_and(|journal| {
+            probe_writable_surface_guarded(
+                mount,
+                journal,
+                |_| {
+                    self.state_parent
+                        .as_deref()
+                        .is_some_and(|parent| journal_probe_surface_allowed(parent, false))
+                        && journal_probe_surface_allowed(journal, true)
+                },
+                &continuing,
+            )
+        }) || self.state_parent.as_ref().is_some_and(|parent| {
+            probe_writable_surface_guarded(
+                mount,
+                parent,
+                |_| journal_probe_surface_allowed(parent, false),
+                &continuing,
+            )
+        })
+    }
+}
+
+fn journal_probe_surface_allowed(path: &Path, journal_directory: bool) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+
+        std::fs::symlink_metadata(path).is_ok_and(|metadata| {
+            metadata.is_dir()
+                && !metadata.file_type().is_symlink()
+                && (!journal_directory
+                    || (metadata.uid() == nix::unistd::geteuid().as_raw()
+                        && metadata.mode() & 0o077 == 0))
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, journal_directory);
+        false
+    }
+}
+
+type JournalParentObserver = BoundedObserver<PathBuf, ObservedDirectory>;
+
+/// A missing journal leaf can only inherit its own already-existing parent.
+/// An existing journal may be a separate mount; neither it nor a symlink can
+/// be mapped to the state filesystem merely because an exact lookup failed.
+fn missing_journal_parent(path: &Path) -> std::result::Result<ObservedDirectory, String> {
+    let absent = || {
+        std::fs::symlink_metadata(path)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    };
+    let parent_path = path.parent().ok_or("journal leaf has no parent")?;
+    if !journal_probe_surface_allowed(parent_path, false) {
+        return Err("journal parent is not a real directory".to_string());
+    }
+    let parent = ObservedDirectory::collect(parent_path)
+        .ok_or("journal parent has no stable directory identity")?;
+    if !absent()
+        || ObservedDirectory::collect(parent_path).as_ref() != Some(&parent)
+        || !journal_probe_surface_allowed(parent_path, false)
+        || !absent()
+    {
+        return Err("journal leaf exists or its parent changed".to_string());
+    }
+    Ok(parent)
+}
+
+fn journal_parent_observer(max_age: Duration) -> JournalParentObserver {
+    BoundedObserver::new(
+        Arc::new(|path| missing_journal_parent(path)),
+        max_age / 2,
+        max_age,
+        2,
+        32,
+    )
 }
 
 #[derive(Clone)]
@@ -4548,6 +4691,8 @@ pub struct MonitoringDaemon {
     deferred_quarantine_recovery_incidents: Vec<RecoveryIncident>,
     /// One retained native recovery probe per mount, with a fixed global cap.
     recovery_probes: BackgroundProbes<RecoveryProbeKey>,
+    /// Read-only, bounded identity proofs for missing leaves of our journal.
+    journal_parent_observer: JournalParentObserver,
     /// Recovery incidents stay eligible until every notification queue accepts
     /// them. Keep accepted episodes for destination reloads, without relogging
     /// the incident or repeating its reserve-release action.
@@ -6806,6 +6951,9 @@ impl MonitoringDaemon {
         for path in self.target_tier.observation_paths() {
             push_unique_path(&mut paths, path);
         }
+        for path in CompressionRecoverySurfaces::from_config(&self.config).observation_paths() {
+            push_unique_path(&mut paths, path.clone());
+        }
         for path in &paths {
             let _ = self.fs_collector.collect_sample(path);
         }
@@ -7055,6 +7203,8 @@ impl MonitoringDaemon {
             .with_burst_secs(config.telemetry.cpu_budget_burst_secs),
         ));
 
+        let journal_parent_observer =
+            journal_parent_observer(Self::filesystem_observation_max_age(&config));
         let mut daemon = Self {
             config,
             platform,
@@ -7076,6 +7226,7 @@ impl MonitoringDaemon {
             deferred_worker_report: None,
             deferred_quarantine_recovery_incidents: Vec::new(),
             recovery_probes: BackgroundProbes::default(),
+            journal_parent_observer,
             recovery_notifications: HashMap::new(),
             policy_transitions_seen: 0,
             floor_limited: HashSet::new(),
@@ -9569,6 +9720,7 @@ impl MonitoringDaemon {
                             == Some(device)
                     })
             })
+            .or_else(|| self.compression_journal_parent_sample(incident))
             .map_or_else(Vec::new, |sample| {
                 if incident.device_id.is_none() {
                     let Some(device) =
@@ -9586,6 +9738,39 @@ impl MonitoringDaemon {
                 }
                 vec![sample.stats.mount_point]
             })
+    }
+
+    fn compression_journal_parent_sample(
+        &self,
+        incident: &RecoveryIncident,
+    ) -> Option<FsStatsSample> {
+        let surfaces = CompressionRecoverySurfaces::from_config(&self.config);
+        if !surfaces.permits_missing_journal_leaf(&incident.path) {
+            return None;
+        }
+        // The observer only reads native identity on retained workers. The
+        // monitor never canonicalizes/stats an unavailable journal itself.
+        let parent = self
+            .journal_parent_observer
+            .observe(&incident.path, false)
+            .ok()?;
+        if parent.collected_at < incident.failed_at {
+            return None;
+        }
+        let sample = self
+            .fs_collector
+            .collect_admission_sample(&parent.value.original)
+            .ok()?;
+        if sample.collected_at < incident.failed_at
+            || sample.query_directory() != Some(&parent.value)
+            || sample.mount_device_id() != Some(parent.value.identity.device_id)
+            || incident
+                .device_id
+                .is_some_and(|device| device != parent.value.identity.device_id)
+        {
+            return None;
+        }
+        Some(sample)
     }
 
     fn note_recovery_mounts(&mut self, mounts: Vec<PathBuf>) {
@@ -9673,6 +9858,21 @@ impl MonitoringDaemon {
     #[allow(clippy::too_many_lines)]
     fn drain_worker_reports(&mut self, reports: &Receiver<WorkerReport>) {
         self.resolve_pending_recovery_incidents();
+        // Direct tiers publish native failures before any report exists.
+        // Snapshot active unknown holds fairly without consuming them: if
+        // admission is full, the original hold remains available next tick.
+        let mut published: Vec<_> = self
+            .shared_executor_config
+            .recovery_holds
+            .unresolved_failures(MAX_PENDING_RECOVERY_INCIDENTS)
+            .into_iter()
+            .map(|(path, failed_at)| RecoveryIncident {
+                path,
+                device_id: None,
+                failed_at,
+            })
+            .collect();
+        self.admit_recovery_incidents(&mut published);
         while let Some(mut report) = self
             .deferred_worker_report
             .take()
@@ -9859,6 +10059,12 @@ impl MonitoringDaemon {
         // Configured RCH staging bases can live on volumes outside ordinary
         // roots. Observe their own pressure without expanding scanner scope.
         for path in &self.config.scanner.rch_staging_bases {
+            push_unique_path(&mut paths, path.clone());
+        }
+        // These remain observed after Recovery exits. Compression remembers
+        // globally monitored mounts and requires their fresh tick forever;
+        // incident-only seeds would otherwise strand a recovered own volume.
+        for path in CompressionRecoverySurfaces::from_config(&self.config).observation_paths() {
             push_unique_path(&mut paths, path.clone());
         }
         // A failed nested filesystem can be outside the ordinary observation
@@ -10721,6 +10927,7 @@ impl MonitoringDaemon {
         catalog: &[ExpandedCatalogRoot],
         cross_device_fallback: bool,
     ) -> Option<bool> {
+        let compression = CompressionRecoverySurfaces::from_config(&self.config);
         if !self.fs_collector.is_background() {
             let device = crate::scanner::walker::identity_for_path(mount, false)
                 .ok()?
@@ -10736,7 +10943,7 @@ impl MonitoringDaemon {
                 catalog,
                 cross_device_fallback,
                 &self.config.scanner,
-            );
+            ) || compression.probe_writable(mount, &self.config.scanner, || true);
             return Some(
                 success
                     && self
@@ -10768,6 +10975,7 @@ impl MonitoringDaemon {
             roots: roots.to_vec(),
             catalog_paths: catalog.iter().map(|root| root.path.clone()).collect(),
             cross_device_fallback,
+            compression,
         };
         let scanner = self.config.scanner.clone();
         let platform = Arc::clone(&self.platform);
@@ -10775,6 +10983,7 @@ impl MonitoringDaemon {
         let roots = key.roots.clone();
         let catalog = catalog.to_vec();
         let generation = key.generation;
+        let compression = key.compression.clone();
         let result = self.recovery_probes.poll_or_start(
             mount,
             key,
@@ -10782,7 +10991,7 @@ impl MonitoringDaemon {
             self.signal_handler.shutdown_token(),
             move |permit| {
                 catalog_mount_matches(&binding, platform.as_ref())
-                    && probe_mount_writable_guarded(
+                    && (probe_mount_writable_guarded(
                         &binding.mount,
                         ballast_dir.as_deref(),
                         &roots,
@@ -10790,7 +10999,8 @@ impl MonitoringDaemon {
                         cross_device_fallback,
                         &scanner,
                         || permit.allowed(),
-                    )
+                    ) || compression
+                        .probe_writable(&binding.mount, &scanner, || permit.allowed()))
                     && catalog_mount_matches(&binding, platform.as_ref())
             },
         );
@@ -14266,6 +14476,11 @@ impl MonitoringDaemon {
                     // Keep occupied observation workers accounted for, while
                     // rejecting any result started under the old config.
                     self.recovery_probes.cancel_all();
+                    self.journal_parent_observer.invalidate();
+                    let recovery_max_age = Self::filesystem_observation_max_age(&new_config);
+                    self.journal_parent_observer.set_max_age(recovery_max_age);
+                    self.journal_parent_observer
+                        .set_refresh_after(recovery_max_age / 2);
                     self.fs_collector.invalidate_observations();
                     self.invalidate_logging_ram_observations();
                     self.invalidate_catalog_observations(&new_config);
@@ -28249,6 +28464,295 @@ mod tests {
     #[cfg(unix)]
     #[test]
     #[allow(clippy::too_many_lines)]
+    fn compression_only_unknown_failure_recovers_without_a_worker_receipt_or_scan_scope() {
+        let mut fixture = RegretDaemonFixture::new();
+        let mount = fixture.directory.path().join("compression-volume");
+        let root = mount.join("cold");
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("input.bin");
+        std::fs::write(&file, b"retain original input").unwrap();
+        let device = crate::scanner::walker::identity_for_path(&root, false)
+            .unwrap()
+            .device_id;
+        let daemon = &mut fixture.daemon;
+        daemon.config.scanner.root_paths.clear();
+        daemon.config.scanner.target_only_roots.clear();
+        daemon.config.scanner.rch_staging_bases.clear();
+        daemon.config.scanner.excluded_paths.clear();
+        daemon.config.scanner.protected_paths.clear();
+        daemon.config.scanner.catalog_roots_on_pressured_device = false;
+        daemon.config.scanner.quarantine_enabled = false;
+        // This regression exercises admission/recovery, without asking the
+        // host's temporary filesystem to support actual Btrfs rewrites.
+        daemon.config.scanner.dry_run = true;
+        daemon.config.compress.enabled = true;
+        daemon.config.compress.roots = vec![root.clone()];
+        daemon.config.pressure.prediction.enabled = false;
+        daemon.target_tier.update_config(&daemon.config.scanner);
+        daemon.platform = Arc::new(disk_pressure_platform(vec![
+            disk_pressure_sample("/", 1_000_000, 900_000),
+            disk_pressure_sample(&mount.to_string_lossy(), 1_000_000, 1_000),
+        ]));
+        daemon.enable_background_filesystem_observations();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let _ = daemon.check_pressure();
+            if daemon.mount_responses.iter().any(|tick| {
+                tick.filesystem_response.causing_mount == mount
+                    && tick.filesystem_response.level == PressureLevel::Critical
+            }) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "compression volume was not observed"
+            );
+            thread::yield_now();
+        }
+        let holds = Arc::clone(&daemon.shared_executor_config.recovery_holds);
+        assert!(holds.note_failure(&file, None, Instant::now()));
+        let (_report_tx, report_rx) = bounded(1);
+        loop {
+            daemon.drain_worker_reports(&report_rx);
+            if daemon.pending_recovery.contains(&mount) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "direct-tier hold was not promoted"
+            );
+            thread::yield_now();
+        }
+        assert!(holds.unresolved_failures(1).is_empty());
+        assert!(holds.device_is_held(device));
+        assert_eq!(daemon.summary_deleted, 0);
+        let (scan_tx, scan_rx) = bounded(4);
+        let (delete_tx, _delete_rx) = bounded(4);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let response = loop {
+            if let Ok(response) = daemon.check_pressure()
+                && daemon
+                    .mount_responses
+                    .iter()
+                    .any(|tick| tick.filesystem_response.causing_mount == mount)
+            {
+                break response;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "recovery entry needs a fresh target frame"
+            );
+            thread::yield_now();
+        };
+        daemon.handle_pressure(&response, &scan_tx, &scan_rx, &delete_tx);
+        assert_eq!(
+            daemon.mount_controllers[&mount].state(),
+            MountState::Recovery
+        );
+        assert_eq!(
+            daemon.compression_tier_levels(&daemon.mount_responses)[&mount],
+            PressureLevel::Green,
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(response) = daemon.check_pressure()
+                && daemon
+                    .mount_responses
+                    .iter()
+                    .any(|tick| tick.filesystem_response.causing_mount == mount)
+            {
+                daemon.handle_pressure(&response, &scan_tx, &scan_rx, &delete_tx);
+                if daemon.mount_controllers[&mount].state() != MountState::Recovery {
+                    break;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "private compression probe did not recover"
+            );
+            thread::yield_now();
+        }
+        assert!(!holds.device_is_held(device));
+        assert_eq!(
+            daemon.mount_controllers[&mount].state(),
+            MountState::ObserveOnly
+        );
+        // Further ticks still observe this volume after its incident seed
+        // disappears, so the tier can admit a fresh pass on its own mount.
+        // The incident's mount query can be newer than the permanent root
+        // query. Wait for that root's own fresh sample rather than granting
+        // authority to an older cache frame on the same native device.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if daemon.check_pressure().is_ok()
+                && daemon
+                    .compression_tier_levels(&daemon.mount_responses)
+                    .get(&mount)
+                    == Some(&PressureLevel::Critical)
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "permanent compression root did not refresh"
+            );
+            thread::yield_now();
+        }
+        assert!(daemon.config.scanner.root_paths.is_empty());
+        assert!(scan_rx.is_empty());
+        assert_eq!(std::fs::read(&file).unwrap(), b"retain original input");
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+
+        daemon.config.compress.enabled = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while daemon.check_pressure().is_err() {
+            assert!(
+                Instant::now() < deadline,
+                "remaining pressure roots did not refresh"
+            );
+            thread::yield_now();
+        }
+        assert!(
+            !daemon
+                .compression_tier_levels(&daemon.mount_responses)
+                .contains_key(&mount)
+        );
+        assert!(
+            !CompressionRecoverySurfaces::from_config(&daemon.config).probe_writable(
+                &mount,
+                &daemon.config.scanner,
+                || true
+            )
+        );
+        assert!(daemon.config.scanner.root_paths.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn missing_own_journal_failure_promotes_from_fresh_parent_identity() {
+        let mut fixture = RegretDaemonFixture::new();
+        let daemon = &mut fixture.daemon;
+        daemon.config.compress.enabled = true;
+        daemon.platform = detect_platform().unwrap();
+        daemon.enable_background_filesystem_observations();
+        daemon.fs_collector.invalidate_observations();
+        let journal = daemon
+            .config
+            .paths
+            .state_file
+            .with_file_name("compression-journal");
+        let parent = journal.parent().unwrap();
+        assert!(!journal.exists());
+        let device = crate::scanner::walker::identity_for_path(parent, false)
+            .unwrap()
+            .device_id;
+        let failed_at = Instant::now();
+        let holds = Arc::clone(&daemon.shared_executor_config.recovery_holds);
+        assert!(holds.note_failure(&journal, None, failed_at));
+        let (_sender, receiver) = bounded(1);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !holds.unresolved_failures(1).is_empty() {
+            daemon.drain_worker_reports(&receiver);
+            assert!(
+                Instant::now() < deadline,
+                "missing journal hold did not resolve via parent"
+            );
+            thread::yield_now();
+        }
+        assert!(holds.device_is_held(device));
+        assert!(!daemon.pending_recovery.is_empty());
+        assert!(daemon.pending_recovery_incidents.is_empty());
+        assert!(
+            !journal.exists(),
+            "identity resolution must not create the journal"
+        );
+
+        let surfaces = CompressionRecoverySurfaces::from_config(&daemon.config);
+        assert!(!surfaces.permits_missing_journal_leaf(&parent.join("unrelated-missing")));
+        let replacement = fixture.directory.path().join("replacement");
+        std::fs::create_dir(&replacement).unwrap();
+        std::os::unix::fs::symlink(&replacement, &journal).unwrap();
+        assert!(missing_journal_parent(&journal).is_err());
+        assert!(missing_journal_parent(&journal.join("missing.jsonl")).is_err());
+        assert!(!journal_probe_surface_allowed(&journal, true));
+
+        for state_file in ["relative/state.json", "/state/../other/state.json"] {
+            daemon.config.paths.state_file = PathBuf::from(state_file);
+            let surfaces = CompressionRecoverySurfaces::from_config(&daemon.config);
+            assert!(surfaces.journal.is_none());
+            assert!(surfaces.state_parent.is_none());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn withdrawn_compression_scope_revokes_a_pending_private_recovery_probe() {
+        let mut fixture = RegretDaemonFixture::new();
+        let sample = observed_recovery_fixture(&mut fixture);
+        let mount = fixture.directory.path().to_path_buf();
+        let root = mount.join("compression-only");
+        std::fs::create_dir(&root).unwrap();
+        let daemon = &mut fixture.daemon;
+        daemon.config.scanner.root_paths.clear();
+        daemon.config.scanner.excluded_paths.clear();
+        daemon.config.scanner.protected_paths.clear();
+        daemon.config.compress.enabled = true;
+        daemon.config.compress.roots = vec![root.clone()];
+        daemon.config.paths.state_file = mount.join("absent-state/state.json");
+        let compression = CompressionRecoverySurfaces::from_config(&daemon.config);
+        let binding = CatalogObservationKey::from_sample(&mount, &sample).unwrap();
+        let holds = Arc::clone(&daemon.shared_executor_config.recovery_holds);
+        assert!(holds.note_failure(&root, sample.mount_device_id(), Instant::now()));
+        let key = RecoveryProbeKey {
+            mount: binding,
+            generation: holds.generation(sample.mount_device_id().unwrap()),
+            ballast_dir: None,
+            roots: Vec::new(),
+            catalog_paths: Vec::new(),
+            cross_device_fallback: false,
+            compression: compression.clone(),
+        };
+        let (entered_tx, entered_rx) = bounded(1);
+        let (release_tx, release_rx) = bounded(1);
+        let worker_mount = mount.clone();
+        let scanner = daemon.config.scanner.clone();
+        daemon.recovery_probes.poll_or_start(
+            &mount,
+            key,
+            Instant::now() + Duration::from_secs(30),
+            daemon.signal_handler.shutdown_token(),
+            move |permit| {
+                entered_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                compression.probe_writable(&worker_mount, &scanner, || permit.allowed())
+            },
+        );
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        daemon.config.compress.enabled = false;
+        assert_eq!(
+            daemon.recovery_probe_result(&mount, None, &[], &[], false),
+            None
+        );
+        release_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(success) = daemon.recovery_probe_result(&mount, None, &[], &[], false) {
+                assert!(
+                    !success,
+                    "a withdrawn compression surface cannot release recovery"
+                );
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            thread::yield_now();
+        }
+        assert!(holds.device_is_held(sample.mount_device_id().unwrap()));
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::too_many_lines)]
     fn unresolved_recovery_preserves_peer_probe_and_revokes_old_success_after_mapping() {
         let mut fixture = RegretDaemonFixture::new();
         let sample = observed_recovery_fixture(&mut fixture);
@@ -28269,6 +28773,7 @@ mod tests {
             roots: vec![mount.clone()],
             catalog_paths: Vec::new(),
             cross_device_fallback: false,
+            compression: CompressionRecoverySurfaces::default(),
         };
         let (entered_tx, entered_rx) = bounded(1);
         let (release_tx, release_rx) = bounded(1);
@@ -28297,6 +28802,7 @@ mod tests {
             roots: Vec::new(),
             catalog_paths: Vec::new(),
             cross_device_fallback: false,
+            compression: CompressionRecoverySurfaces::default(),
         };
         fixture.daemon.recovery_probes.poll_or_start(
             &peer_mount,
@@ -28622,6 +29128,7 @@ mod tests {
             roots: vec![mount.clone()],
             catalog_paths: Vec::new(),
             cross_device_fallback: false,
+            compression: CompressionRecoverySurfaces::default(),
         };
         let (entered_tx, entered_rx) = bounded(1);
         let (release_tx, release_rx) = bounded(1);

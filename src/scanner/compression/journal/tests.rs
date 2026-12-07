@@ -226,6 +226,344 @@ fn refused_journal_creation_never_modifies_the_selected_file() {
 }
 
 #[test]
+fn native_journal_creation_errors_publish_before_context_and_lock_cleanup() {
+    use std::sync::{Arc, Mutex};
+
+    use crate::scanner::compression::CompressionRecoveryIncident;
+    use crate::scanner::compression::native_recovery::faults;
+
+    for operation in [
+        "journal_parent_open",
+        "journal_directory_create",
+        "journal_directory_sync",
+        "journal_parent_sync",
+    ] {
+        for errno in [libc::ENOSPC, libc::EROFS] {
+            let (temp, session, file, mut item) = fixture();
+            let parent = temp.path().canonicalize().unwrap();
+            let directory = parent.join("compression-journal");
+            let failure_path = if operation.starts_with("journal_parent_") {
+                parent.clone()
+            } else {
+                directory.clone()
+            };
+            let expected_device = if operation == "journal_parent_open" {
+                None
+            } else {
+                Some(fs::metadata(&parent).unwrap().dev())
+            };
+            let incidents = Arc::new(Mutex::new(Vec::<CompressionRecoveryIncident>::new()));
+            let published = Arc::clone(&incidents);
+            let locked_directory = directory.clone();
+            let late_failure = operation.ends_with("_sync");
+            let mut session = session.with_recovery_observer(Some(Arc::new(move |incident| {
+                if late_failure {
+                    // Test-only native probe proves the callback precedes
+                    // Writer/HeldLock unwinding, where the original errno
+                    // would otherwise already have lost its causal ordering.
+                    let other = File::open(&locked_directory).unwrap();
+                    assert!(matches!(
+                        other.try_lock(),
+                        Err(std::fs::TryLockError::WouldBlock)
+                    ));
+                }
+                published.lock().unwrap().push(incident.clone());
+            })));
+            let started = Instant::now();
+            let error = faults::with_error(operation, &failure_path, errno, || {
+                session.prepare(&mut item, &file)
+            })
+            .unwrap_err();
+            assert!(session.failed());
+            assert!(session.recovery().failed());
+            assert!(session.path().is_none());
+            assert!(item.operation_id.is_none());
+            assert!(!item.mutation_attempted);
+            if operation == "journal_parent_open" {
+                assert!(
+                    error
+                        .to_string()
+                        .contains("initialize the SBH state directory")
+                );
+                assert!(
+                    error.raw_os_error().is_none(),
+                    "context replaces the raw error"
+                );
+            } else {
+                assert_eq!(error.raw_os_error(), Some(errno));
+            }
+            assert!(session.finish(2, 1).is_err());
+            let incidents = incidents.lock().unwrap();
+            assert_eq!(
+                incidents.len(),
+                1,
+                "poisoned audit never republishes an old error"
+            );
+            assert_eq!(incidents[0].path, failure_path);
+            assert_eq!(incidents[0].device_id, expected_device);
+            assert_eq!(incidents[0].errno, errno);
+            assert!(incidents[0].failed_at >= started);
+            assert!(incidents[0].failed_at <= Instant::now());
+            if late_failure {
+                let other = File::open(&directory).unwrap();
+                other.try_lock().unwrap();
+                let journal = fs::read_dir(&directory)
+                    .unwrap()
+                    .next()
+                    .unwrap()
+                    .unwrap()
+                    .path();
+                let parsed = parse_records(&fs::read(journal).unwrap()).unwrap();
+                assert!(parsed.operations.is_empty());
+                assert!(parsed.footer.is_none());
+            }
+            assert_eq!(fs::read(&item.path).unwrap(), b"abc");
+        }
+    }
+}
+
+#[test]
+fn native_outcome_failure_uses_the_journal_device_and_does_not_rearm_on_finish() {
+    use std::sync::{Arc, Mutex};
+
+    use crate::scanner::compression::CompressionRecoveryIncident;
+    use crate::scanner::compression::native_recovery::faults;
+
+    for operation in ["journal_write", "journal_sync"] {
+        let (_temp, session, mut file, mut item) = fixture();
+        // When available, keep the input on a different real filesystem from
+        // the journal. Attribution must come from the failing pinned journal.
+        let other_filesystem = tempfile::tempdir_in("/dev/shm").ok();
+        if let Some(other) = &other_filesystem {
+            let path = other.path().canonicalize().unwrap().join("cold.bin");
+            fs::write(&path, b"abc").unwrap();
+            file = File::open(&path).unwrap();
+            item.path = path;
+        }
+        let incidents = Arc::new(Mutex::new(Vec::<CompressionRecoveryIncident>::new()));
+        let published = Arc::clone(&incidents);
+        let mut session = session.with_recovery_observer(Some(Arc::new(move |incident| {
+            published.lock().unwrap().push(incident.clone());
+        })));
+        session.prepare(&mut item, &file).unwrap();
+        let journal = session.path().unwrap().to_path_buf();
+        let device = fs::metadata(&journal).unwrap().dev();
+        let prefix = fs::read(&journal).unwrap();
+        item.mutation_attempted = true;
+        item.content_verified = true;
+        item.sha256_after = Some(ABC.into());
+        item.outcome = "compressed".into();
+        let error = faults::with_error(operation, &journal, libc::ENOSPC, || {
+            session.complete(&item)
+        })
+        .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::ENOSPC));
+        assert!(session.failed());
+        let incident = incidents.lock().unwrap()[0].clone();
+        assert_eq!(incident.path, journal);
+        assert_eq!(incident.device_id, Some(device));
+        if file.metadata().unwrap().dev() != device {
+            assert_ne!(incident.device_id, Some(file.metadata().unwrap().dev()));
+        }
+        assert!(session.finish(4, 0).is_err());
+        assert!(session.complete(&item).is_err());
+        assert_eq!(*incidents.lock().unwrap(), [incident]);
+        let bytes = fs::read(&journal).unwrap();
+        if operation == "journal_write" {
+            assert_eq!(
+                bytes, prefix,
+                "failed append leaves the prepared intent intact"
+            );
+        }
+        let parsed = parse_records(&bytes).unwrap();
+        assert_eq!(parsed.operations.len(), 1);
+        assert!(
+            parsed.footer.is_none(),
+            "failed durability cannot produce a success footer"
+        );
+        if operation == "journal_sync" {
+            assert_eq!(
+                parsed.operations[0].1.as_ref().unwrap().outcome,
+                "compressed"
+            );
+        } else {
+            assert!(parsed.operations[0].1.is_none());
+        }
+        assert_eq!(fs::read(&item.path).unwrap(), b"abc");
+    }
+}
+
+#[test]
+fn pinned_journal_admission_refuses_replacement_after_input_preflight() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use crate::scanner::compression::CompressionJournalAdmission;
+    use crate::scanner::walker::identity_for_path;
+
+    for change in [
+        "parent",
+        "journal",
+        "appeared",
+        "parent-device",
+        "journal-device",
+        "missing",
+    ] {
+        let (temp, _, file, mut item) = fixture();
+        let state = temp.path().canonicalize().unwrap().join("state");
+        fs::create_dir(&state).unwrap();
+        let journal = state.join("compression-journal");
+        let existed = matches!(change, "journal" | "journal-device" | "missing");
+        if existed {
+            fs::create_dir(&journal).unwrap();
+            fs::set_permissions(&journal, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let mut expected = CompressionJournalAdmission {
+            parent: identity_for_path(&state, false).unwrap(),
+            directory: existed.then(|| identity_for_path(&journal, false).unwrap()),
+        };
+        // The daemon captured this evidence before hashing. These changes
+        // occur afterward, so only the native writer's pinned checks can
+        // prevent the old pass from changing its admitted dependency.
+        match change {
+            "parent" => {
+                fs::rename(&state, temp.path().join("retained-state")).unwrap();
+                fs::create_dir(&state).unwrap();
+            }
+            "journal" | "missing" => {
+                fs::rename(&journal, state.join("retained-journal")).unwrap();
+                if change == "journal" {
+                    fs::create_dir(&journal).unwrap();
+                    fs::set_permissions(&journal, fs::Permissions::from_mode(0o700)).unwrap();
+                }
+            }
+            "appeared" => {
+                fs::create_dir(&journal).unwrap();
+                fs::set_permissions(&journal, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            "parent-device" => expected.parent.device_id ^= 1,
+            "journal-device" => expected.directory.as_mut().unwrap().device_id ^= 1,
+            _ => unreachable!(),
+        }
+        let stop = AtomicBool::new(false);
+        let mut session = AuditSession::new(journal.clone(), 1, &CompressionPolicy::default())
+            .with_journal_admission(Some(expected));
+        let error = session
+            .prepare_controlled(&mut item, &file, Some(&stop))
+            .unwrap_err();
+        if change == "missing" {
+            assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        } else {
+            assert_eq!(
+                error.kind(),
+                io::ErrorKind::Interrupted,
+                "{change}: {error}"
+            );
+            assert!(stop.load(Ordering::Acquire));
+        }
+        assert!(session.failed());
+        assert!(
+            !session.recovery().failed(),
+            "identity refusal is not a new filesystem incident"
+        );
+        assert!(session.path().is_none());
+        assert!(item.operation_id.is_none());
+        assert!(!item.mutation_attempted);
+        if existed && change != "missing" || change == "appeared" {
+            assert_eq!(fs::read_dir(&journal).unwrap().count(), 0);
+        } else {
+            assert!(
+                !journal.exists(),
+                "{change}: admission created an unexpected directory"
+            );
+        }
+        assert_eq!(fs::read(&item.path).unwrap(), b"abc");
+    }
+}
+
+#[test]
+fn cancellation_during_pinned_journal_observation_prevents_the_next_creation() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use crate::scanner::compression::CompressionJournalAdmission;
+    use crate::scanner::compression::native_recovery::faults;
+    use crate::scanner::walker::identity_for_path;
+
+    for operation in ["journal_parent_metadata", "journal_directory_metadata"] {
+        let (temp, session, file, mut item) = fixture();
+        let parent = temp.path().canonicalize().unwrap();
+        let journal = parent.join("compression-journal");
+        let mut session = session.with_journal_admission(Some(CompressionJournalAdmission {
+            parent: identity_for_path(&parent, false).unwrap(),
+            directory: None,
+        }));
+        let stop = Arc::new(AtomicBool::new(false));
+        let revoked = Arc::clone(&stop);
+        let path = if operation == "journal_parent_metadata" {
+            &parent
+        } else {
+            &journal
+        };
+        let error = faults::with_before(
+            operation,
+            path,
+            move || {
+                revoked.store(true, Ordering::Release);
+            },
+            || session.prepare_controlled(&mut item, &file, Some(&stop)),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert!(session.failed());
+        assert!(session.path().is_none());
+        assert!(!item.mutation_attempted);
+        if operation == "journal_parent_metadata" {
+            assert!(
+                !journal.exists(),
+                "cancelled parent must not create a journal directory"
+            );
+        } else {
+            assert_eq!(
+                fs::read_dir(&journal).unwrap().count(),
+                0,
+                "cancelled directory must not create a run file"
+            );
+        }
+        assert_eq!(fs::read(&item.path).unwrap(), b"abc");
+    }
+}
+
+#[test]
+fn admitted_journal_finishes_started_work_after_cancellation() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use crate::scanner::compression::CompressionJournalAdmission;
+    use crate::scanner::walker::identity_for_path;
+
+    let (temp, session, file, mut item) = fixture();
+    let mut session = session.with_journal_admission(Some(CompressionJournalAdmission {
+        parent: identity_for_path(&temp.path().canonicalize().unwrap(), false).unwrap(),
+        directory: None,
+    }));
+    let stop = AtomicBool::new(false);
+    session
+        .prepare_controlled(&mut item, &file, Some(&stop))
+        .unwrap();
+    stop.store(true, Ordering::Release);
+    item.mutation_attempted = true;
+    item.content_verified = true;
+    item.sha256_after = Some(ABC.into());
+    item.outcome = "partial".into();
+    session.complete(&item).unwrap();
+    session.finish(4, 0).unwrap();
+    let parsed = parse_records(&fs::read(session.path().unwrap()).unwrap()).unwrap();
+    assert_eq!(parsed.footer, Some((4, 0)));
+    assert_eq!(parsed.operations[0].1.as_ref().unwrap().outcome, "partial");
+    assert!(!session.failed());
+    assert_eq!(fs::read(&item.path).unwrap(), b"abc");
+}
+
+#[test]
 fn store_capacity_reserves_one_full_run_and_one_file_without_overflow() {
     use writer::{MAX_STORE_BYTES, MAX_STORE_FILES, require_store_capacity};
 

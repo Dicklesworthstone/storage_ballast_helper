@@ -8,8 +8,9 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -238,6 +239,50 @@ pub struct CompressionObservation<'a> {
     pub journal_outcome_recorded: bool,
 }
 
+/// A native filesystem refusal, captured before postflight or audit I/O can
+/// delay revocation. This is never authority to rewrite or delete more data.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompressionRecoveryIncident {
+    /// The operation's original path, retained even if its name is replaced.
+    pub path: PathBuf,
+    /// Device verified before the failed operation; absent before a descriptor
+    /// establishes identity. Journal failures name the journal's own device.
+    pub device_id: Option<u64>,
+    /// Native ENOSPC or EROFS. Namespace-only read-only binds are excluded.
+    pub errno: i32,
+    /// The native failure's monotonic time, before any observer is invoked.
+    pub failed_at: Instant,
+}
+
+/// Immediate filesystem-failure observer. It must not perform native I/O:
+/// input descriptors and advisory audit locks can still be held when it runs.
+pub type CompressionRecoveryObserver = Arc<dyn Fn(&CompressionRecoveryIncident) + Send + Sync>;
+
+/// Native directory identities admitted with a daemon pass's recovery holds.
+/// The journal writer checks its pinned descriptors before creating entries;
+/// a pathname rebound during input hashing cannot substitute another device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompressionJournalAdmission {
+    /// The already-existing state parent, before journal-directory creation.
+    pub parent: crate::scanner::walker::FsIdentity,
+    /// The existing journal directory, or absence at admission. An absent
+    /// directory must be created by this writer on the admitted parent device.
+    pub directory: Option<crate::scanner::walker::FsIdentity>,
+}
+
+/// Live revocation and native failure publication for an admitted pass.
+#[derive(Default)]
+pub struct CompressionControl<'a> {
+    /// A raised flag prevents the next file or raw range from starting.
+    pub stop: Option<&'a AtomicBool>,
+    /// Called synchronously before content verification or durable outcome
+    /// recording after a native filesystem refusal. Previews never invoke it.
+    pub recovery_observer: Option<CompressionRecoveryObserver>,
+    /// Optional daemon dependency evidence, checked at the native journal
+    /// mutation boundary. Explicit CLI passes retain their existing checks.
+    pub journal_admission: Option<CompressionJournalAdmission>,
+}
+
 /// Run on explicitly selected regular files.
 ///
 /// No recursive scan, deletion, truncation, service changes, or persistent
@@ -271,7 +316,16 @@ pub fn run_observed(
     platform: &dyn Platform,
     observer: &mut dyn FnMut(CompressionObservation<'_>),
 ) -> io::Result<CompressionReport> {
-    run_checked(paths, None, policy, mode, config, platform, None, observer)
+    run_checked(
+        paths,
+        None,
+        policy,
+        mode,
+        config,
+        platform,
+        CompressionControl::default(),
+        observer,
+    )
 }
 
 /// Execute the same pass on the files a [`discovery::discover`] walk selected.
@@ -294,6 +348,36 @@ pub fn run_discovered(
     stop: Option<&AtomicBool>,
     observer: &mut dyn FnMut(CompressionObservation<'_>),
 ) -> io::Result<CompressionReport> {
+    run_discovered_controlled(
+        selection,
+        policy,
+        mode,
+        config,
+        platform,
+        CompressionControl {
+            stop,
+            recovery_observer: None,
+            journal_admission: None,
+        },
+        observer,
+    )
+}
+
+/// Execute discovered work with immediate native filesystem-failure reporting.
+///
+/// All discovery, admission, and durable-intent rules of [`run_discovered`]
+/// still apply. The recovery observer may withdraw concurrent workers' live
+/// permission; mandatory content verification and truthful outcome recording
+/// still run for a file whose rewrite has already started.
+pub fn run_discovered_controlled(
+    selection: &discovery::Selection,
+    policy: &CompressionPolicy,
+    mode: CompressionMode,
+    config: &Config,
+    platform: &dyn Platform,
+    control: CompressionControl<'_>,
+    observer: &mut dyn FnMut(CompressionObservation<'_>),
+) -> io::Result<CompressionReport> {
     let paths = selection.paths();
     run_checked(
         &paths,
@@ -302,7 +386,7 @@ pub fn run_discovered(
         mode,
         config,
         platform,
-        stop,
+        control,
         observer,
     )
 }
@@ -315,7 +399,7 @@ fn run_checked(
     mode: CompressionMode,
     config: &Config,
     platform: &dyn Platform,
-    stop: Option<&AtomicBool>,
+    control: CompressionControl<'_>,
     observer: &mut dyn FnMut(CompressionObservation<'_>),
 ) -> io::Result<CompressionReport> {
     policy.validate()?;
@@ -339,7 +423,7 @@ fn run_checked(
     ))]
     {
         linux::run(
-            paths, selection, policy, mode, config, platform, stop, observer,
+            paths, selection, policy, mode, config, platform, control, observer,
         )
     }
     #[cfg(not(all(
@@ -347,7 +431,7 @@ fn run_checked(
         any(target_arch = "x86_64", target_arch = "aarch64")
     )))]
     {
-        let _ = (selection, config, platform, stop, observer);
+        let _ = (selection, config, platform, control, observer);
         Ok(CompressionReport {
             schema: "sbh.compression.v1",
             dry_run: !mode.apply,
@@ -392,6 +476,367 @@ fn already_compressed(path: &Path) -> bool {
 fn cold_enough(modified: std::time::SystemTime, now: std::time::SystemTime, minimum: u64) -> bool {
     now.duration_since(modified)
         .is_ok_and(|age| age >= Duration::from_secs(minimum))
+}
+
+#[cfg(any(
+    test,
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+mod native_recovery {
+    use std::fs::File;
+    use std::io;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Instant;
+
+    use super::{CompressionRecoveryIncident, CompressionRecoveryObserver};
+
+    /// Identity belongs to the descriptor used by the failing operation, not
+    /// a pathname resolved after failure or the artifact being audited.
+    pub(super) struct RecoverySurface {
+        path: PathBuf,
+        device_id: Option<u64>,
+        #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+        mount_id: Option<u64>,
+    }
+
+    impl RecoverySurface {
+        pub(super) fn unknown(path: &Path) -> Self {
+            Self {
+                path: path.to_path_buf(),
+                device_id: None,
+                mount_id: None,
+            }
+        }
+
+        pub(super) fn child(&self, path: &Path) -> Self {
+            Self {
+                path: path.to_path_buf(),
+                device_id: self.device_id,
+                mount_id: self.mount_id,
+            }
+        }
+
+        pub(super) fn path(&self) -> &Path {
+            &self.path
+        }
+
+        fn namespace_read_only(&self) -> bool {
+            #[cfg(target_os = "linux")]
+            if let Some(mount_id) = self.mount_id {
+                return std::fs::read_to_string("/proc/thread-self/mountinfo")
+                    .ok()
+                    .and_then(|table| namespace_read_only_in(&table, mount_id))
+                    .unwrap_or(false);
+            }
+            // The path may have moved to another mount since descriptor
+            // admission. Missing pinned mount identity is uncertainty, not a
+            // reason to borrow the replacement's namespace exemption.
+            if self.device_id.is_some() {
+                return false;
+            }
+            crate::scanner::deletion::read_only_is_mount_local(&self.path)
+        }
+    }
+
+    #[derive(Default)]
+    pub(super) struct NativeRecovery {
+        observer: Option<CompressionRecoveryObserver>,
+        failed: AtomicBool,
+    }
+
+    impl NativeRecovery {
+        pub(super) fn new(observer: Option<CompressionRecoveryObserver>) -> Self {
+            Self {
+                observer,
+                failed: AtomicBool::new(false),
+            }
+        }
+
+        pub(super) fn failed(&self) -> bool {
+            self.failed.load(Ordering::Acquire)
+        }
+
+        /// The device was read before mutation. Mount identity is needed only
+        /// for live observers; capturing it now avoids following a replacement
+        /// path while deciding whether a later EROFS is namespace-only.
+        pub(super) fn pinned(&self, path: &Path, file: &File, device_id: u64) -> RecoverySurface {
+            #[cfg(target_os = "linux")]
+            let mount_id = self.observer.as_ref().and_then(|_| {
+                use std::os::fd::AsFd;
+                crate::platform::linux::no_symlinks::mount_id(file.as_fd()).ok()
+            });
+            #[cfg(not(target_os = "linux"))]
+            let mount_id = {
+                let _ = file;
+                None
+            };
+            RecoverySurface {
+                path: path.to_path_buf(),
+                device_id: Some(device_id),
+                mount_id,
+            }
+        }
+
+        /// Observe each native boundary once. Callers propagate the original
+        /// error afterward, without publishing it again at a later timestamp.
+        pub(super) fn observe<T>(
+            &self,
+            surface: &RecoverySurface,
+            operation: &'static str,
+            execute: impl FnOnce() -> io::Result<T>,
+        ) -> io::Result<T> {
+            #[cfg(test)]
+            let result = faults::before(operation, &surface.path).and_then(|()| execute());
+            #[cfg(not(test))]
+            let result = {
+                let _ = operation;
+                execute()
+            };
+            if let Err(error) = &result {
+                let failed_at = Instant::now();
+                if let Some(errno) = error.raw_os_error()
+                    && matches!(errno, libc::ENOSPC | libc::EROFS)
+                    && !(errno == libc::EROFS && surface.namespace_read_only())
+                {
+                    self.failed.store(true, Ordering::Release);
+                    if let Some(observer) = &self.observer {
+                        observer(&CompressionRecoveryIncident {
+                            path: surface.path.clone(),
+                            device_id: surface.device_id,
+                            errno,
+                            failed_at,
+                        });
+                    }
+                }
+            }
+            result
+        }
+    }
+
+    /// Match the pinned mount, including covered aliases. A path lookup after
+    /// mutation cannot establish which namespace view the descriptor used.
+    #[cfg(any(test, target_os = "linux"))]
+    fn namespace_read_only_in(mountinfo: &str, wanted_id: u64) -> Option<bool> {
+        let read_only = |options: &str| {
+            let ro = options.split(',').any(|option| option == "ro");
+            let rw = options.split(',').any(|option| option == "rw");
+            (ro != rw).then_some(ro)
+        };
+        let mut found = None;
+        for line in mountinfo.lines().filter(|line| !line.trim().is_empty()) {
+            let (mount, filesystem) = line.split_once(" - ")?;
+            let mut fields = mount.split_whitespace();
+            let id = fields.next()?.parse::<u64>().ok()?;
+            let mount_ro = read_only(fields.nth(4)?)?;
+            let filesystem_ro = read_only(filesystem.split_whitespace().nth(2)?)?;
+            if id == wanted_id && found.replace(mount_ro && !filesystem_ro).is_some() {
+                return None;
+            }
+        }
+        found
+    }
+
+    #[cfg(test)]
+    pub(super) mod faults {
+        use std::cell::RefCell;
+
+        use super::*;
+
+        struct Fault {
+            operation: &'static str,
+            path: PathBuf,
+            action: Action,
+        }
+
+        enum Action {
+            Error(i32),
+            Before(Box<dyn FnOnce()>),
+        }
+
+        thread_local! {
+            static NEXT: RefCell<Option<Fault>> = const { RefCell::new(None) };
+        }
+
+        pub(in crate::scanner::compression) fn with_error<T>(
+            operation: &'static str,
+            path: &Path,
+            errno: i32,
+            run: impl FnOnce() -> T,
+        ) -> T {
+            with_action(operation, path, Action::Error(errno), run)
+        }
+
+        pub(in crate::scanner::compression) fn with_before<T>(
+            operation: &'static str,
+            path: &Path,
+            before: impl FnOnce() + 'static,
+            run: impl FnOnce() -> T,
+        ) -> T {
+            with_action(operation, path, Action::Before(Box::new(before)), run)
+        }
+
+        fn with_action<T>(
+            operation: &'static str,
+            path: &Path,
+            action: Action,
+            run: impl FnOnce() -> T,
+        ) -> T {
+            struct Restore(Option<Fault>);
+            impl Drop for Restore {
+                fn drop(&mut self) {
+                    NEXT.with(|next| *next.borrow_mut() = self.0.take());
+                }
+            }
+            let _restore = Restore(NEXT.with(|next| {
+                next.replace(Some(Fault {
+                    operation,
+                    path: path.to_path_buf(),
+                    action,
+                }))
+            }));
+            run()
+        }
+
+        pub(super) fn before(operation: &str, path: &Path) -> io::Result<()> {
+            let action = NEXT.with(|next| {
+                let mut next = next.borrow_mut();
+                if next
+                    .as_ref()
+                    .is_some_and(|fault| fault.operation == operation && fault.path == path)
+                {
+                    return next.take().map(|fault| fault.action);
+                }
+                None
+            });
+            match action {
+                Some(Action::Error(errno)) => Err(io::Error::from_raw_os_error(errno)),
+                Some(Action::Before(before)) => {
+                    before();
+                    Ok(())
+                }
+                None => Ok(()),
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::sync::{Arc, Mutex};
+
+        use super::*;
+
+        #[test]
+        fn namespace_exemption_follows_the_exact_pinned_mount() {
+            let table = "10 0 8:1 / / rw - ext4 /dev/root rw\n\
+                         11 10 8:1 / /alias ro - ext4 /dev/root rw\n\
+                         12 10 8:2 / /failed ro - btrfs /dev/data ro\n\
+                         13 10 8:3 / /alias rw - btrfs /dev/other rw\n";
+            assert_eq!(namespace_read_only_in(table, 10), Some(false));
+            assert_eq!(namespace_read_only_in(table, 11), Some(true));
+            assert_eq!(namespace_read_only_in(table, 12), Some(false));
+            assert_eq!(namespace_read_only_in(table, 13), Some(false));
+            assert_eq!(namespace_read_only_in(table, 99), None);
+            assert_eq!(
+                namespace_read_only_in(&(table.to_owned() + table), 11),
+                None
+            );
+            assert_eq!(
+                namespace_read_only_in("11 10 8:1 / /alias ro,rw - ext4 /dev/root rw\n", 11),
+                None
+            );
+        }
+
+        #[cfg(target_os = "linux")]
+        fn namespace_read_only_path() -> Option<PathBuf> {
+            let table = std::fs::read_to_string("/proc/thread-self/mountinfo").ok()?;
+            table.lines().find_map(|line| {
+                let mut fields = line.split_whitespace();
+                let mount_id = fields.next()?.parse().ok()?;
+                let path =
+                    PathBuf::from(crate::relocate::survey::unescape_mountinfo(fields.nth(3)?));
+                (namespace_read_only_in(&table, mount_id) == Some(true)
+                    && crate::scanner::deletion::read_only_is_mount_local(&path))
+                .then_some(path)
+            })
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn pinned_failures_keep_their_device_and_time_when_an_observer_rebinds_the_name() {
+            use std::os::unix::fs::{MetadataExt, symlink};
+
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("input");
+            let retained = temp.path().join("retained");
+            std::fs::write(&path, b"original bytes").unwrap();
+            let file = File::open(&path).unwrap();
+            let device = file.metadata().unwrap().dev();
+            let replacement = namespace_read_only_path().unwrap_or_else(|| PathBuf::from("/proc"));
+            let incidents = Arc::new(Mutex::new(Vec::new()));
+            let published = Arc::clone(&incidents);
+            let moved_path = path.clone();
+            let retained_path = retained.clone();
+            let recovery = NativeRecovery::new(Some(Arc::new(move |incident| {
+                let mut events = published.lock().unwrap();
+                events.push((incident.clone(), Instant::now()));
+                if events.len() == 1 {
+                    // Deliberately replace the display name from the callback
+                    // to test that later descriptor failures cannot borrow
+                    // the replacement's device or namespace-only RO flags.
+                    std::fs::rename(&moved_path, &retained_path).unwrap();
+                    symlink(&replacement, &moved_path).unwrap();
+                }
+            })));
+            let surface = recovery.pinned(&path, &file, device);
+            let before = Instant::now();
+            for errno in [libc::ENOSPC, libc::EROFS] {
+                let result: io::Result<()> = recovery.observe(&surface, "range", || {
+                    Err(io::Error::from_raw_os_error(errno))
+                });
+                assert_eq!(result.unwrap_err().raw_os_error(), Some(errno));
+            }
+            let events = incidents.lock().unwrap();
+            assert_eq!(events.len(), 2);
+            for (event, observed_at) in events.iter() {
+                assert_eq!(event.path, path);
+                assert_eq!(event.device_id, Some(device));
+                assert!(event.failed_at >= before && event.failed_at <= *observed_at);
+            }
+            assert_eq!(events[0].0.errno, libc::ENOSPC);
+            assert_eq!(events[1].0.errno, libc::EROFS);
+            assert!(events[0].0.failed_at <= events[1].0.failed_at);
+            assert!(recovery.failed());
+            assert_eq!(std::fs::read(retained).unwrap(), b"original bytes");
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn missing_pinned_mount_identity_never_borrows_a_pathname_exemption() {
+            let path = namespace_read_only_path().unwrap_or_else(|| PathBuf::from("/sys"));
+            let surface = RecoverySurface {
+                path,
+                device_id: Some(71),
+                mount_id: None,
+            };
+            assert!(!surface.namespace_read_only());
+            let published = Arc::new(AtomicBool::new(false));
+            let observed = Arc::clone(&published);
+            let recovery = NativeRecovery::new(Some(Arc::new(move |incident| {
+                assert_eq!(incident.device_id, Some(71));
+                assert_eq!(incident.errno, libc::EROFS);
+                observed.store(true, Ordering::Release);
+            })));
+            let result: io::Result<()> = recovery.observe(&surface, "range", || {
+                Err(io::Error::from_raw_os_error(libc::EROFS))
+            });
+            assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::EROFS));
+            assert!(published.load(Ordering::Acquire));
+        }
+    }
 }
 
 #[cfg(test)]

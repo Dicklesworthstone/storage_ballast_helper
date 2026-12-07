@@ -34,8 +34,8 @@ use crate::logger::dual::{ActivityEvent, ActivityLoggerHandle};
 use crate::monitor::pid::{PressureLevel, classify_level};
 use crate::platform::pal::{FsStats, Platform};
 use crate::scanner::compression::{
-    self, CompressionMode, CompressionObservation, CompressionPolicy, CompressionReport,
-    ConcurrencyAcknowledgement, discovery,
+    self, CompressionControl, CompressionJournalAdmission, CompressionMode, CompressionObservation,
+    CompressionPolicy, CompressionReport, ConcurrencyAcknowledgement, discovery,
 };
 use crate::scanner::walker::{FsEntryKind, FsIdentity, identity_for_path};
 use crate::tuning::writeback::human_bytes;
@@ -123,8 +123,128 @@ impl RootEvidence {
 #[derive(Debug)]
 struct RootProbe {
     receive: mpsc::Receiver<RootEvidence>,
+    journal_receive: mpsc::Receiver<JournalEvidence>,
     cancelled: Arc<AtomicBool>,
     worker: std::thread::JoinHandle<()>,
+}
+
+/// A journal can live on a different device from its state parent and every
+/// input root. Both directories are mutation dependencies, even when the
+/// journal has not been created yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct JournalAdmission {
+    directory: PathBuf,
+    parent_identity: FsIdentity,
+    directory_identity: Option<FsIdentity>,
+}
+
+impl JournalAdmission {
+    fn read(directory: &Path, cancelled: &AtomicBool) -> Option<Self> {
+        let started = Instant::now();
+        if !directory.is_absolute()
+            || directory
+                .components()
+                .any(|part| matches!(part, Component::ParentDir))
+            || cancelled.load(Ordering::Acquire)
+        {
+            return None;
+        }
+        let parent = directory.parent()?;
+        let parent_identity = directory_identity(parent).ok()?;
+        let observed = optional_directory_identity(directory).ok()?;
+        if cancelled.load(Ordering::Acquire)
+            || directory_identity(parent).ok() != Some(parent_identity)
+            || optional_directory_identity(directory).ok() != Some(observed)
+            || started.elapsed() >= ROOT_PROBE_MAX_AGE
+            || cancelled.load(Ordering::Acquire)
+        {
+            return None;
+        }
+        Some(Self {
+            directory: directory.to_path_buf(),
+            parent_identity,
+            directory_identity: observed,
+        })
+    }
+
+    fn surfaces(&self) -> [(PathBuf, Option<u64>); 2] {
+        [
+            (
+                self.directory
+                    .parent()
+                    .expect("verified journal parent")
+                    .to_path_buf(),
+                Some(self.parent_identity.device_id),
+            ),
+            (
+                self.directory.clone(),
+                Some(
+                    self.directory_identity
+                        .unwrap_or(self.parent_identity)
+                        .device_id,
+                ),
+            ),
+        ]
+    }
+
+    fn unchanged(&self, stop: &AtomicBool) -> bool {
+        Self::read(&self.directory, stop).as_ref() == Some(self)
+    }
+
+    /// The first successful apply can create the previously absent directory.
+    /// Capture that identity before another root runs; a new mount or a changed
+    /// parent is not the directory this pass was allowed to create.
+    fn observe_creation(&mut self, stop: &AtomicBool) -> bool {
+        let Some(current) = Self::read(&self.directory, stop) else {
+            return false;
+        };
+        if current.parent_identity != self.parent_identity
+            || current
+                .directory_identity
+                .is_none_or(|identity| identity.device_id != self.parent_identity.device_id)
+        {
+            return false;
+        }
+        *self = current;
+        true
+    }
+}
+
+fn directory_identity(path: &Path) -> io::Result<FsIdentity> {
+    let identity = identity_for_path(path, false)?;
+    if identity.kind != FsEntryKind::Directory {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a directory",
+        ));
+    }
+    Ok(identity)
+}
+
+fn optional_directory_identity(path: &Path) -> io::Result<Option<FsIdentity>> {
+    match directory_identity(path) {
+        Ok(identity) => Ok(Some(identity)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+#[derive(Debug)]
+struct JournalEvidence {
+    directory: PathBuf,
+    admission: Option<JournalAdmission>,
+    completed_at: Instant,
+}
+
+impl JournalEvidence {
+    fn fresh(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.completed_at) < ROOT_PROBE_MAX_AGE
+    }
+}
+
+struct PassAdmissions {
+    roots: HashMap<PathBuf, FsIdentity>,
+    journal: JournalAdmission,
 }
 
 /// A pass captures its configuration. Revoke it when consent, work limits,
@@ -352,6 +472,7 @@ pub struct CompressTier {
     probe: Option<RootProbe>,
     probe_roots: Vec<PathBuf>,
     evidence: HashMap<PathBuf, RootEvidence>,
+    journal: Option<JournalEvidence>,
     /// An old worker's token stays cancelled even if roots are removed and
     /// re-added, or the same configuration is re-enabled before it returns.
     probes_invalidated: AtomicBool,
@@ -432,6 +553,7 @@ impl CompressTier {
                 probe.cancelled.store(true, Ordering::Release);
             }
             self.evidence.clear();
+            self.journal = None;
             self.next_probe_root = 0;
             self.probe_roots = roots.to_vec();
             if changed && self.running.load(Ordering::Acquire) {
@@ -442,6 +564,11 @@ impl CompressTier {
         }
         if let Some(probe) = &self.probe {
             let accept = !probe.cancelled.load(Ordering::Acquire);
+            for observation in probe.journal_receive.try_iter() {
+                if accept && observation.fresh(now) {
+                    self.journal = Some(observation);
+                }
+            }
             for observation in probe.receive.try_iter() {
                 if accept && observation.fresh(now) && roots.contains(&observation.root) {
                     self.evidence.insert(observation.root.clone(), observation);
@@ -455,6 +582,11 @@ impl CompressTier {
                 if probe.worker.join().is_err() {
                     eprintln!("[SBH-COMPRESS] root probe worker failed");
                 }
+                for observation in probe.journal_receive.try_iter() {
+                    if accept && observation.fresh(now) {
+                        self.journal = Some(observation);
+                    }
+                }
                 // A final observation can arrive between try_iter reporting
                 // empty and is_finished. Joining seals that publication race.
                 for observation in probe.receive.try_iter() {
@@ -466,12 +598,20 @@ impl CompressTier {
         }
         self.evidence
             .retain(|_, observation| observation.fresh(now));
+        if self
+            .journal
+            .as_ref()
+            .is_some_and(|observation| !observation.fresh(now))
+        {
+            self.journal = None;
+        }
     }
 
     fn start_probe(
         &mut self,
         roots: &[PathBuf],
         monitored_roots: &[PathBuf],
+        state_file: &Path,
         platform: &Arc<dyn Platform>,
     ) {
         if self.probe.is_some() || roots.is_empty() {
@@ -482,6 +622,8 @@ impl CompressTier {
         ordered.rotate_left(offset);
         ordered.truncate(ROOT_PROBE_LIMIT);
         let (send, receive) = mpsc::sync_channel(ROOT_PROBE_LIMIT);
+        let (journal_send, journal_receive) = mpsc::sync_channel(1);
+        let journal_directory = state_file.with_file_name("compression-journal");
         let cancelled = Arc::new(AtomicBool::new(false));
         let stop = Arc::clone(&cancelled);
         let platform = Arc::clone(platform);
@@ -489,6 +631,17 @@ impl CompressTier {
         match std::thread::Builder::new()
             .name("sbh-compress-roots".into())
             .spawn(move || {
+                // One shared dependency snapshot always precedes input roots;
+                // it cannot starve behind the bounded or blocked root prefix.
+                let admission = JournalAdmission::read(&journal_directory, &stop);
+                let journal = JournalEvidence {
+                    directory: journal_directory,
+                    admission,
+                    completed_at: Instant::now(),
+                };
+                if stop.load(Ordering::Acquire) || journal_send.try_send(journal).is_err() {
+                    return;
+                }
                 for root in ordered {
                     if stop.load(Ordering::Acquire) {
                         break;
@@ -502,6 +655,7 @@ impl CompressTier {
             Ok(worker) => {
                 self.probe = Some(RootProbe {
                     receive,
+                    journal_receive,
                     cancelled,
                     worker,
                 });
@@ -596,6 +750,35 @@ impl CompressTier {
         if due_start_level(&config.compress, running, self.last_start, now).is_none() {
             return;
         }
+        let journal_directory = config
+            .paths
+            .state_file
+            .with_file_name("compression-journal");
+        let Some(journal) = self
+            .journal
+            .as_ref()
+            .filter(|evidence| evidence.directory == journal_directory)
+        else {
+            self.start_probe(
+                &config.compress.roots,
+                &config.scanner.root_paths,
+                &config.paths.state_file,
+                platform,
+            );
+            return;
+        };
+        let Some(journal) = journal.admission.clone() else {
+            // Unreadable, absent-parent and changed-directory observations
+            // cannot supply authority to create or sync an audit journal.
+            return;
+        };
+        if journal
+            .surfaces()
+            .iter()
+            .any(|(path, device)| self.recovery_holds.blocks(path, *device))
+        {
+            return;
+        }
         let statuses: Vec<_> = config
             .compress
             .roots
@@ -620,7 +803,12 @@ impl CompressTier {
                 .iter()
                 .any(|root| !self.evidence.contains_key(root))
             {
-                self.start_probe(&config.compress.roots, &config.scanner.root_paths, platform);
+                self.start_probe(
+                    &config.compress.roots,
+                    &config.scanner.root_paths,
+                    &config.paths.state_file,
+                    platform,
+                );
             }
             return;
         }
@@ -633,7 +821,7 @@ impl CompressTier {
                     .map(|identity| (root.clone(), identity))
             })
             .collect();
-        let recovery_surfaces: Vec<_> = roots
+        let mut recovery_surfaces: Vec<_> = roots
             .iter()
             .map(|root| {
                 (
@@ -642,6 +830,11 @@ impl CompressTier {
                 )
             })
             .collect();
+        recovery_surfaces.extend(journal.surfaces());
+        let admissions = PassAdmissions {
+            roots: admissions,
+            journal,
+        };
         // The previous worker has exited and production holds the policy
         // lock. Reset once before atomically checking/registering recovery;
         // never clear a refusal that arrives after this registration.
@@ -696,6 +889,7 @@ impl CompressTier {
             logger.send(ActivityEvent::Info { message });
         }
         let stop = Arc::clone(&self.stop);
+        let recovery_holds = Arc::clone(&self.recovery_holds);
         let resume_after = Arc::clone(&self.resume_after);
         let config = config.clone();
         let platform = Arc::clone(platform);
@@ -704,13 +898,24 @@ impl CompressTier {
             .name("sbh-compress".to_string())
             .spawn(move || {
                 let _guard = guard;
+                let control = CompressionControl {
+                    stop: Some(&stop),
+                    journal_admission: None,
+                    recovery_observer: Some(Arc::new(move |incident| {
+                        recovery_holds.note_failure(
+                            &incident.path,
+                            incident.device_id,
+                            incident.failed_at,
+                        );
+                    })),
+                };
                 let message = run_pass(
                     &roots,
                     &admissions,
                     &config,
                     platform.as_ref(),
                     &resume_after,
-                    &stop,
+                    &control,
                     &logger,
                 );
                 eprintln!("[SBH-COMPRESS] {message}");
@@ -1154,17 +1359,20 @@ fn discover_pass(
 /// the configured work limits and execution deadline across every root.
 fn run_pass(
     roots: &[PathBuf],
-    admissions: &HashMap<PathBuf, FsIdentity>,
+    admissions: &PassAdmissions,
     config: &Config,
     platform: &dyn Platform,
     resume_after: &Mutex<PassProgress>,
-    stop: &AtomicBool,
+    control: &CompressionControl<'_>,
     logger: &ActivityLoggerHandle,
 ) -> String {
+    let Some(stop) = control.stop else {
+        return "compression pass refused: no live cancellation token".into();
+    };
     let mut budget = DiscoveryBudget::new(config);
     let (pending, mut messages) = discover_roots(
         roots,
-        admissions,
+        &admissions.roots,
         config,
         platform,
         resume_after,
@@ -1179,20 +1387,47 @@ fn run_pass(
     let mut observer = |observation: CompressionObservation<'_>| {
         record_outcome(observation, logger);
     };
+    let mut journal = admissions.journal.clone();
     messages.extend(execute_pending(
         pending,
         &config.compress.policy,
         stop,
         |selection, policy| {
-            compression::run_discovered(
+            // Discovery may have blocked while the state directory or journal
+            // was rebound. Refuse the old pass before any candidate reaches
+            // native execution; a later pass needs new dependency evidence.
+            if !journal.unchanged(stop) {
+                stop.store(true, Ordering::Release);
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "compression journal admission changed or was cancelled",
+                ));
+            }
+            let result = compression::run_discovered_controlled(
                 selection,
                 policy,
                 mode,
                 config,
                 platform,
-                Some(stop),
+                CompressionControl {
+                    stop: Some(stop),
+                    journal_admission: Some(CompressionJournalAdmission {
+                        parent: journal.parent_identity,
+                        directory: journal.directory_identity,
+                    }),
+                    recovery_observer: control.recovery_observer.clone(),
+                },
                 &mut observer,
-            )
+            );
+            if journal.directory_identity.is_none()
+                && result
+                    .as_ref()
+                    .is_ok_and(|report| report.journal_path.is_some())
+                && !journal.observe_creation(stop)
+            {
+                stop.store(true, Ordering::Release);
+            }
+            result
         },
     ));
     if messages.is_empty() {
@@ -2307,13 +2542,20 @@ pub(super) mod tests {
     }
 
     fn probe_config(roots: &[&str]) -> Config {
-        Config {
+        let mut config = Config {
             compress: CompressConfig {
                 roots: roots.iter().map(PathBuf::from).collect(),
                 ..enabled()
             },
             ..Config::default()
-        }
+        };
+        // Mock root probes still need a real, initialized audit parent. Tests
+        // that execute candidates use their own private state directory.
+        config.paths.state_file = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join("sbh-probe-state.json");
+        config
     }
 
     fn drain_finished_probe(tier: &mut CompressTier, roots: &[PathBuf]) {
@@ -2799,7 +3041,9 @@ pub(super) mod tests {
             let mut config = probe_config(&[held.to_str().unwrap(), peer.to_str().unwrap()]);
             config.compress.policy.min_size_bytes = 1;
             config.compress.policy.max_bytes = 64;
-            config.paths.state_file = base.join("state.json");
+            let state_directory = base.join("state");
+            std::fs::create_dir(&state_directory).unwrap();
+            config.paths.state_file = state_directory.join("state.json");
             config.policy.initial_mode = ActiveMode::Enforce;
             let policy = parking_lot::Mutex::new(PolicyEngine::new(config.policy.clone()));
             let levels = HashMap::from([
@@ -2853,7 +3097,218 @@ pub(super) mod tests {
                     b"unchanged cold payload"
                 );
             }
-            assert!(!base.join("compression-journal").exists());
+            assert!(!state_directory.join("compression-journal").exists());
+        }
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    fn journal_pass_fixture(
+        directory: &Path,
+        state_directory: &Path,
+    ) -> (Config, ProbeFixture, PathBuf, PathBuf) {
+        let root = directory.join("cold-files");
+        std::fs::create_dir(&root).unwrap();
+        let file = root.join("cold.bin");
+        std::fs::write(&file, b"unchanged cold payload").unwrap();
+        filetime::set_file_mtime(&file, filetime::FileTime::from_unix_time(1, 0)).unwrap();
+        let discovery_gate = root.join("discovery-observation");
+        let (send, requests) = mpsc::channel();
+        let gate = Arc::new(ProbeGate::default());
+        let fixture = ProbeFixture {
+            platform: Arc::new(ControlledPlatform {
+                inner: mounted_platform(vec![
+                    volume(root.to_str().unwrap(), "btrfs", 1000, 1),
+                    volume(file.to_str().unwrap(), "ext4", 1000, 1),
+                ]),
+                requests: send,
+                gate: Arc::clone(&gate),
+                discovery_gate: Some(discovery_gate.clone()),
+            }),
+            requests,
+            gate,
+        };
+        let mut config = probe_config(&[root.to_str().unwrap()]);
+        config.compress.policy.min_size_bytes = 1;
+        config.compress.policy.max_bytes = 64;
+        config.paths.state_file = state_directory.join("state.json");
+        config.policy.initial_mode = crate::daemon::policy::ActiveMode::Enforce;
+        (config, fixture, root, discovery_gate)
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn journal_device_holds_refuse_and_revoke_passes_on_a_different_input_device() {
+        let directory = crate::tempdir_outside_git();
+        let base = directory.path().canonicalize().unwrap();
+        let Ok(state) = tempfile::tempdir_in("/dev/shm") else {
+            eprintln!("cross-device journal test needs a writable /dev/shm");
+            return;
+        };
+        let device = directory_identity(state.path()).unwrap().device_id;
+        if device == directory_identity(&base).unwrap().device_id {
+            eprintln!("cross-device journal test needs separate native devices");
+            return;
+        }
+        let (config, fixture, root, discovery_gate) = journal_pass_fixture(&base, state.path());
+        let logger = ProbeLogger::new();
+        let policy = parking_lot::Mutex::new(PolicyEngine::new(config.policy.clone()));
+        let levels = HashMap::from([(root.clone(), PressureLevel::Orange)]);
+        let holds = Arc::new(RecoveryHolds::default());
+        let mut tier = CompressTier::default().with_recovery_holds(Arc::clone(&holds));
+        let tick = |tier: &mut CompressTier| {
+            tier.tick_with_policy(
+                Instant::now(),
+                &config,
+                &fixture.platform,
+                &levels,
+                &logger.handle,
+                &policy,
+            );
+        };
+        let alias = Path::new("/another-alias-of-the-journal-device");
+        assert!(holds.note_failure(alias, Some(device), Instant::now()));
+        fixture.gate.release(&root);
+        tick(&mut tier);
+        fixture.requested(&root);
+        drain_finished_probe(&mut tier, &config.compress.roots);
+        tick(&mut tier);
+        assert!(tier.last_start.is_none());
+        assert!(!tier.running.load(Ordering::Acquire));
+        assert!(fixture.requests.try_recv().is_err());
+
+        let unresolved = state.path().join("compression-journal/failed-run.jsonl");
+        let failed_at = Instant::now();
+        assert!(holds.note_failure(&unresolved, None, failed_at));
+        assert!(holds.release(holds.generation(device)));
+        tick(&mut tier);
+        assert!(
+            tier.last_start.is_none(),
+            "an unresolved journal failure still holds admission"
+        );
+        assert!(!tier.running.load(Ordering::Acquire));
+        assert!(fixture.requests.try_recv().is_err());
+        assert!(holds.resolve_path(&unresolved, failed_at, device));
+        assert!(holds.release(holds.generation(device)));
+        tick(&mut tier);
+        fixture.requested(&discovery_gate);
+        assert!(tier.running.load(Ordering::Acquire));
+        assert!(!tier.stop.load(Ordering::Acquire));
+        assert!(holds.note_failure(alias, Some(device), Instant::now()));
+        assert!(tier.stop.load(Ordering::Acquire));
+        assert!(holds.release(holds.generation(device)));
+        tick(&mut tier);
+        assert!(tier.stop.load(Ordering::Acquire));
+        assert!(tier.running.load(Ordering::Acquire));
+        assert!(fixture.requests.try_recv().is_err());
+        fixture.gate.release_all();
+        wait_for_pass(&tier);
+        assert!(
+            fixture.requests.try_recv().is_err(),
+            "cancelled pass reached file execution"
+        );
+        assert_eq!(
+            std::fs::read(root.join("cold.bin")).unwrap(),
+            b"unchanged cold payload"
+        );
+        assert!(!state.path().join("compression-journal").exists());
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn journal_namespace_changes_during_discovery_require_a_new_pass() {
+        for replacement in ["parent", "journal", "symlink"] {
+            let directory = crate::tempdir_outside_git();
+            let base = directory.path().canonicalize().unwrap();
+            let state = base.join("state");
+            std::fs::create_dir(&state).unwrap();
+            let journal = state.join("compression-journal");
+            std::fs::create_dir(&journal).unwrap();
+            let (config, fixture, root, discovery_gate) = journal_pass_fixture(&base, &state);
+            let logger = ProbeLogger::new();
+            let policy = parking_lot::Mutex::new(PolicyEngine::new(config.policy.clone()));
+            let levels = HashMap::from([(root.clone(), PressureLevel::Orange)]);
+            let mut tier = CompressTier::default();
+            let tick = |tier: &mut CompressTier| {
+                tier.tick_with_policy(
+                    Instant::now(),
+                    &config,
+                    &fixture.platform,
+                    &levels,
+                    &logger.handle,
+                    &policy,
+                );
+            };
+            fixture.gate.release(&root);
+            tick(&mut tier);
+            fixture.requested(&root);
+            drain_finished_probe(&mut tier, &config.compress.roots);
+            tick(&mut tier);
+            fixture.requested(&discovery_gate);
+            assert!(tier.running.load(Ordering::Acquire));
+            if replacement == "parent" {
+                std::fs::rename(&state, base.join("retained-state")).unwrap();
+                std::fs::create_dir(&state).unwrap();
+                std::fs::create_dir(&journal).unwrap();
+            } else {
+                let retained = state.join("retained-journal");
+                std::fs::rename(&journal, &retained).unwrap();
+                if replacement == "symlink" {
+                    std::os::unix::fs::symlink(retained, &journal).unwrap();
+                } else {
+                    std::fs::create_dir(&journal).unwrap();
+                }
+            }
+            fixture.gate.release_all();
+            wait_for_pass(&tier);
+            assert!(tier.stop.load(Ordering::Acquire), "{replacement}");
+            assert!(
+                fixture.requests.try_recv().is_err(),
+                "{replacement}: stale pass reached file execution"
+            );
+            assert_eq!(
+                std::fs::read(root.join("cold.bin")).unwrap(),
+                b"unchanged cold payload"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn journal_admission_distinguishes_absence_from_unavailable_or_redirected_directories() {
+        let directory = crate::tempdir_outside_git();
+        let base = directory.path().canonicalize().unwrap();
+        let stop = AtomicBool::new(false);
+        let journal = base.join("compression-journal");
+        let absent = JournalAdmission::read(&journal, &stop).unwrap();
+        assert!(absent.directory_identity.is_none());
+        assert_eq!(
+            absent.surfaces()[1].1,
+            Some(directory_identity(&base).unwrap().device_id)
+        );
+        assert!(
+            JournalAdmission::read(&base.join("missing-parent/compression-journal"), &stop)
+                .is_none()
+        );
+        std::os::unix::fs::symlink(base.join("missing-target"), &journal).unwrap();
+        assert!(JournalAdmission::read(&journal, &stop).is_none());
+        assert!(!absent.unchanged(&stop));
+
+        // A real mounted directory must retain its own native device instead
+        // of borrowing its parent's identity. This only reads host topology.
+        if let Some(mounted) = JournalAdmission::read(Path::new("/dev/shm"), &stop) {
+            assert_eq!(
+                mounted.surfaces()[1].1,
+                Some(directory_identity(Path::new("/dev/shm")).unwrap().device_id)
+            );
         }
     }
 

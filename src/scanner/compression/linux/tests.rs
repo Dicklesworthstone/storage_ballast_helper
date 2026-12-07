@@ -489,7 +489,11 @@ fn a_raised_stop_ends_the_pass_before_any_file_is_opened() {
         CompressionMode::default(),
         &Config::default(),
         &MockPlatform::healthy(),
-        Some(&stop),
+        CompressionControl {
+            stop: Some(&stop),
+            recovery_observer: None,
+            journal_admission: None,
+        },
         &mut |_| observed += 1,
     )
     .unwrap();
@@ -507,4 +511,146 @@ fn a_raised_stop_ends_the_pass_before_any_file_is_opened() {
     );
     assert!(report.journal_path.is_none());
     assert_eq!(fs::read(&path).unwrap(), b"untouched");
+}
+
+#[test]
+fn native_refusal_is_published_before_the_file_result_and_stops_later_inputs() {
+    use std::sync::Mutex;
+
+    use crate::scanner::compression::native_recovery::faults;
+    use crate::scanner::compression::{CompressionRecoveryIncident, ConcurrencyAcknowledgement};
+
+    for (apply, errno) in [
+        (true, libc::ENOSPC),
+        (true, libc::EROFS),
+        (false, libc::ENOSPC),
+        (true, libc::EACCES),
+        (true, libc::EPERM),
+    ] {
+        let temp = crate::tempdir_outside_git();
+        let first = temp.path().join("first.bin");
+        let second = temp.path().join("second.bin");
+        fs::write(&first, b"first unchanged").unwrap();
+        fs::write(&second, b"second unchanged").unwrap();
+        let mut config = Config::default();
+        config.paths.state_file = temp.path().join("state.json");
+        let incidents = Arc::new(Mutex::new(Vec::<CompressionRecoveryIncident>::new()));
+        let published = Arc::clone(&incidents);
+        let native_refusal = matches!(errno, libc::ENOSPC | libc::EROFS);
+        let expected_incidents = usize::from(apply && native_refusal);
+        let started = Instant::now();
+        let mut completed = 0;
+        let report = faults::with_error("input_metadata", &first, errno, || {
+            run(
+                &[first.clone(), second.clone()],
+                None,
+                &CompressionPolicy::default(),
+                CompressionMode {
+                    apply,
+                    allow_zstd_feature: true,
+                    acknowledgement: ConcurrencyAcknowledgement::Quiescent,
+                },
+                &config,
+                &MockPlatform::healthy(),
+                CompressionControl {
+                    stop: None,
+                    recovery_observer: Some(Arc::new(move |incident| {
+                        published.lock().unwrap().push(incident.clone());
+                    })),
+                    journal_admission: None,
+                },
+                &mut |observation| {
+                    assert_eq!(incidents.lock().unwrap().len(), expected_incidents);
+                    assert!(!observation.file.mutation_attempted);
+                    assert!(!observation.journal_outcome_recorded);
+                    completed += 1;
+                },
+            )
+        })
+        .unwrap();
+        let incidents = incidents.lock().unwrap();
+        assert_eq!(incidents.len(), expected_incidents);
+        if let Some(incident) = incidents.first() {
+            assert_eq!(incident.path, first);
+            assert_eq!(incident.device_id, None, "no descriptor existed at failure");
+            assert_eq!(incident.errno, errno);
+            assert!(incident.failed_at >= started && incident.failed_at <= Instant::now());
+        }
+        let visited = if native_refusal { 1 } else { 2 };
+        assert_eq!(completed, visited);
+        assert_eq!(report.files.len(), visited);
+        assert_eq!(report.unvisited_files, 2 - visited);
+        assert_eq!(report.files[0].outcome, "failed");
+        assert!(report.journal_path.is_none());
+        assert!(!temp.path().join("compression-journal").exists());
+        assert_eq!(fs::read(&first).unwrap(), b"first unchanged");
+        assert_eq!(fs::read(&second).unwrap(), b"second unchanged");
+    }
+}
+
+#[test]
+fn a_native_range_refusal_revokes_the_pass_before_postflight_but_keeps_audit_truthful() {
+    use crate::scanner::compression::native_recovery::NativeRecovery;
+
+    let temp = crate::tempdir_outside_git();
+    let path = temp.path().canonicalize().unwrap().join("cold.bin");
+    fs::write(&path, b"abc").unwrap();
+    let file = File::open(&path).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let revoked = Arc::clone(&stop);
+    let recovery = NativeRecovery::new(Some(Arc::new(move |_| {
+        revoked.store(true, Ordering::Release);
+    })));
+    let surface = recovery.pinned(&path, &file, file.metadata().unwrap().dev());
+    let policy = CompressionPolicy {
+        min_size_bytes: 1,
+        max_bytes: 64,
+        ..Default::default()
+    };
+    let mut audit = AuditSession::new(temp.path().join("journal"), 1, &policy);
+    let mut item = CompressionFileReport::new(&path);
+    item.logical_bytes = 3;
+    item.physical_data_bytes_before = Some(4096);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    item.sha256_before = Some(digest(&file, 3, deadline).unwrap());
+    audit.prepare(&mut item, &file).unwrap();
+    let mut ranges = 0;
+    let error = apply_chunk(
+        &PassControl {
+            deadline,
+            stop: Some(&stop),
+        },
+        deadline,
+        || Ok(vec![(0, 1), (1, 2)]),
+        |_, _| {
+            ranges += 1;
+            item.mutation_attempted = true;
+            recovery.observe(&surface, "compress_range", || {
+                Err(io::Error::from_raw_os_error(libc::ENOSPC))
+            })
+        },
+        Instant::now,
+    )
+    .unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(libc::ENOSPC));
+    assert!(stop.load(Ordering::Acquire));
+    assert_eq!(ranges, 1, "later ranges lost authority immediately");
+    // An already-started rewrite still has to verify and record its outcome.
+    // The test range failed without changing bytes; verification reads the
+    // actual pinned file and the outcome uses the real durable journal.
+    item.sha256_after = Some(digest(&file, 3, deadline).unwrap());
+    item.content_verified = item.sha256_after == item.sha256_before;
+    item.outcome = "partial".into();
+    item.detail = error.to_string();
+    audit.complete(&item).unwrap();
+    audit.finish(4, 0).unwrap();
+    let journal = audit.path().unwrap().to_path_buf();
+    drop(audit);
+    let result = super::super::journal::recover(&journal, 64, 30).unwrap();
+    assert!(result.run_finished);
+    assert_eq!(result.recorded_exit_code, Some(4));
+    let recorded = result.operations[0].recorded_result.as_ref().unwrap();
+    assert_eq!(recorded.outcome, "partial");
+    assert!(recorded.mutation_attempted && recorded.content_verified);
+    assert_eq!(fs::read(&path).unwrap(), b"abc");
 }

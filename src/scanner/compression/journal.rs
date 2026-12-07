@@ -561,13 +561,17 @@ pub(super) use writer::AuditSession;
 mod writer {
     use std::fmt::Write as _;
     use std::io::Write as _;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, mkdirat, openat, statat};
 
+    use super::super::native_recovery::{NativeRecovery, RecoverySurface};
+    use super::super::{CompressionJournalAdmission, CompressionRecoveryObserver};
     #[allow(clippy::wildcard_imports)] // the parent module's journal grammar
     use super::*;
+    use crate::scanner::walker::{FsEntryKind, FsIdentity};
 
     static NEXT: AtomicU64 = AtomicU64::new(0);
 
@@ -583,6 +587,8 @@ mod writer {
         policy: CompressionPolicy,
         writer: Option<Writer>,
         failed: bool,
+        recovery: Arc<NativeRecovery>,
+        admission: Option<CompressionJournalAdmission>,
     }
 
     impl AuditSession {
@@ -599,11 +605,33 @@ mod writer {
                 policy: policy.clone(),
                 writer: None,
                 failed: false,
+                recovery: Arc::new(NativeRecovery::default()),
+                admission: None,
             }
         }
 
+        pub(in crate::scanner::compression) fn with_recovery_observer(
+            mut self,
+            observer: Option<CompressionRecoveryObserver>,
+        ) -> Self {
+            self.recovery = Arc::new(NativeRecovery::new(observer));
+            self
+        }
+
+        pub(in crate::scanner::compression) fn recovery(&self) -> &Arc<NativeRecovery> {
+            &self.recovery
+        }
+
+        pub(in crate::scanner::compression) fn with_journal_admission(
+            mut self,
+            admission: Option<CompressionJournalAdmission>,
+        ) -> Self {
+            self.admission = admission;
+            self
+        }
+
         pub(in crate::scanner::compression) fn path(&self) -> Option<&Path> {
-            self.writer.as_ref().map(|writer| writer.path.as_path())
+            self.writer.as_ref().map(|writer| writer.surface.path())
         }
 
         pub(in crate::scanner::compression) fn failed(&self) -> bool {
@@ -625,12 +653,22 @@ mod writer {
                 .map(|writer| writer.directory.file.try_clone().unwrap())
         }
 
+        #[cfg(test)]
         pub(in crate::scanner::compression) fn prepare(
             &mut self,
             report: &mut CompressionFileReport,
             file: &File,
         ) -> io::Result<()> {
-            let result = self.prepare_inner(report, file);
+            self.prepare_controlled(report, file, None)
+        }
+
+        pub(in crate::scanner::compression) fn prepare_controlled(
+            &mut self,
+            report: &mut CompressionFileReport,
+            file: &File,
+            stop: Option<&AtomicBool>,
+        ) -> io::Result<()> {
+            let result = self.prepare_inner(report, file, stop);
             self.failed |= result.is_err();
             result
         }
@@ -639,12 +677,14 @@ mod writer {
             &mut self,
             report: &mut CompressionFileReport,
             file: &File,
+            stop: Option<&AtomicBool>,
         ) -> io::Result<()> {
             if self.failed {
                 return Err(invalid(
                     "compression journal is unavailable; mutation refused",
                 ));
             }
+            check_intent_stop(stop)?;
             if report.operation_id.is_some() || report.mutation_attempted {
                 return Err(invalid(
                     "compression intent must be prepared once, before mutation",
@@ -673,7 +713,14 @@ mod writer {
             }
             decode_path(&path_hex)?;
             if self.writer.is_none() {
-                self.writer = Some(Writer::create(&self.root, self.input_files, &self.policy)?);
+                self.writer = Some(Writer::create(
+                    &self.root,
+                    self.input_files,
+                    &self.policy,
+                    Arc::clone(&self.recovery),
+                    self.admission,
+                    stop,
+                )?);
             }
             let writer = self
                 .writer
@@ -681,15 +728,18 @@ mod writer {
                 .ok_or_else(|| invalid("journal initialization failed"))?;
             let operation_id = format!("{}:{}", writer.run_id, writer.sequence);
             report.operation_id = Some(operation_id.clone());
-            writer.append(Entry::Prepared {
-                intent: Intent {
-                    operation_id,
-                    path_hex,
-                    identity,
-                    sha256_before,
-                    physical_data_bytes_before,
+            writer.append(
+                Entry::Prepared {
+                    intent: Intent {
+                        operation_id,
+                        path_hex,
+                        identity,
+                        sha256_before,
+                        physical_data_bytes_before,
+                    },
                 },
-            })
+                stop,
+            )
         }
 
         pub(in crate::scanner::compression) fn complete(
@@ -728,7 +778,7 @@ mod writer {
                 .writer
                 .as_mut()
                 .ok_or_else(|| invalid("compression journal is missing"))?
-                .append(entry);
+                .append(entry, None);
             self.failed |= result.is_err();
             result
         }
@@ -767,6 +817,33 @@ mod writer {
             ),
             std::fs::TryLockError::Error(error) => error,
         }
+    }
+
+    fn check_intent_stop(stop: Option<&AtomicBool>) -> io::Result<()> {
+        if stop.is_some_and(|stop| stop.load(Ordering::Acquire)) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "compression journal intent was cancelled before mutation",
+            ));
+        }
+        Ok(())
+    }
+
+    fn admission_changed(stop: Option<&AtomicBool>) -> io::Error {
+        if let Some(stop) = stop {
+            stop.store(true, Ordering::Release);
+        }
+        io::Error::new(
+            io::ErrorKind::Interrupted,
+            "compression journal identity changed after pass admission",
+        )
+    }
+
+    fn matches_admission(metadata: &std::fs::Metadata, expected: FsIdentity) -> bool {
+        expected.kind == FsEntryKind::Directory
+            && metadata.is_dir()
+            && metadata.dev() == expected.device_id
+            && metadata.ino() == expected.inode
     }
 
     pub(super) fn require_store_capacity(files: usize, bytes: u64) -> io::Result<()> {
@@ -858,7 +935,8 @@ mod writer {
 
     struct Writer {
         file: File,
-        path: PathBuf,
+        surface: RecoverySurface,
+        recovery: Arc<NativeRecovery>,
         // Keep the directory pinned and exclusively locked until the pass ends,
         // so another cooperating writer cannot spend this run's reservation.
         directory: HeldLock,
@@ -882,7 +960,15 @@ mod writer {
     }
 
     impl Writer {
-        fn create(root: &Path, input_files: usize, policy: &CompressionPolicy) -> io::Result<Self> {
+        #[allow(clippy::too_many_lines)]
+        fn create(
+            root: &Path,
+            input_files: usize,
+            policy: &CompressionPolicy,
+            recovery: Arc<NativeRecovery>,
+            admission: Option<CompressionJournalAdmission>,
+            stop: Option<&AtomicBool>,
+        ) -> io::Result<Self> {
             if !root.is_absolute()
                 || root
                     .components()
@@ -901,29 +987,84 @@ mod writer {
             // Require an already-initialized state directory. Recursively
             // creating its ancestors here would require syncing every ancestor
             // before an intent could truthfully be called durable.
-            let parent = OpenOptions::new().read(true)
-                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-                .open(parent_path).map_err(|error| io::Error::new(error.kind(), format!(
+            let parent_unknown = RecoverySurface::unknown(parent_path);
+            let parent = recovery
+                .observe(&parent_unknown, "journal_parent_open", || {
+                    OpenOptions::new()
+                        .read(true)
+                        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                        .open(parent_path)
+                })
+                .map_err(|error| io::Error::new(error.kind(), format!(
                     "initialize the SBH state directory {} before applying compression: {error}", parent_path.display()
                 )))?;
-            match mkdirat(&parent, leaf, Mode::RWXU) {
-                Ok(()) => {}
-                Err(error) if error == rustix::io::Errno::EXIST => {}
-                Err(error) => return Err(error.into()),
+            let parent_metadata =
+                recovery.observe(&parent_unknown, "journal_parent_metadata", || {
+                    parent.metadata()
+                })?;
+            if admission
+                .is_some_and(|expected| !matches_admission(&parent_metadata, expected.parent))
+            {
+                return Err(admission_changed(stop));
             }
-            let directory = File::from(openat(
-                &parent,
-                leaf,
-                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                Mode::empty(),
-            )?);
-            let metadata = directory.metadata()?;
+            check_intent_stop(stop)?;
+            let parent_surface = recovery.pinned(parent_path, &parent, parent_metadata.dev());
+            let mut created = false;
+            if admission.is_none_or(|expected| expected.directory.is_none()) {
+                recovery.observe(
+                    &parent_surface.child(root),
+                    "journal_directory_create",
+                    || {
+                        check_intent_stop(stop)?;
+                        match mkdirat(&parent, leaf, Mode::RWXU) {
+                            Ok(()) => {
+                                created = true;
+                                Ok(())
+                            }
+                            Err(error) if error == rustix::io::Errno::EXIST => {
+                                if admission.is_some() {
+                                    return Err(admission_changed(stop));
+                                }
+                                Ok(())
+                            }
+                            Err(error) => Err(error.into()),
+                        }
+                    },
+                )?;
+            }
+            let root_unknown = RecoverySurface::unknown(root);
+            let directory = recovery.observe(&root_unknown, "journal_directory_open", || {
+                openat(
+                    &parent,
+                    leaf,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .map(File::from)
+                .map_err(io::Error::from)
+            })?;
+            let metadata = recovery.observe(&root_unknown, "journal_directory_metadata", || {
+                directory.metadata()
+            })?;
+            if let Some(expected) = admission {
+                let matches = expected.directory.map_or_else(
+                    || created && metadata.dev() == expected.parent.device_id,
+                    |identity| matches_admission(&metadata, identity),
+                );
+                if !matches {
+                    return Err(admission_changed(stop));
+                }
+            }
+            check_intent_stop(stop)?;
             if metadata.uid() != nix::unistd::geteuid().as_raw() || metadata.mode() & 0o077 != 0 {
                 return Err(invalid(
                     "compression journal directory must be private and owned by the current effective user; existing permissions were not changed",
                 ));
             }
-            directory.try_lock().map_err(live_writer)?;
+            let directory_surface = recovery.pinned(root, &directory, metadata.dev());
+            recovery.observe(&directory_surface, "journal_directory_lock", || {
+                directory.try_lock().map_err(live_writer)
+            })?;
             let directory = HeldLock::new(directory);
             reserve_store(&directory.file)?;
             let nanos = SystemTime::now()
@@ -939,16 +1080,35 @@ mod writer {
             // Create relative to the verified directory, exclusively. Never
             // follow a final symlink, overwrite, append to an older run, or
             // rotate/delete an operator's audit history.
-            let file = File::from(openat(
-                &directory.file,
-                name.as_str(),
-                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                Mode::RUSR | Mode::WUSR,
-            )?);
-            file.try_lock()?;
+            let path = root.join(&name);
+            let creation_surface = directory_surface.child(&path);
+            let file = recovery.observe(&creation_surface, "journal_file_create", || {
+                check_intent_stop(stop)?;
+                openat(
+                    &directory.file,
+                    name.as_str(),
+                    OFlags::WRONLY
+                        | OFlags::CREATE
+                        | OFlags::EXCL
+                        | OFlags::NOFOLLOW
+                        | OFlags::CLOEXEC,
+                    Mode::RUSR | Mode::WUSR,
+                )
+                .map(File::from)
+                .map_err(io::Error::from)
+            })?;
+            let file_metadata =
+                recovery.observe(&creation_surface, "journal_file_metadata", || {
+                    file.metadata()
+                })?;
+            let surface = recovery.pinned(&path, &file, file_metadata.dev());
+            recovery.observe(&surface, "journal_file_lock", || {
+                file.try_lock().map_err(io::Error::from)
+            })?;
             let mut writer = Self {
                 file,
-                path: root.join(name),
+                surface,
+                recovery: Arc::clone(&recovery),
                 directory,
                 run_id,
                 sequence: 0,
@@ -956,17 +1116,22 @@ mod writer {
                 poisoned: false,
                 owner_pid: std::process::id(),
             };
-            writer.append(Entry::RunStarted {
-                pid: std::process::id(),
-                input_files,
-                policy: policy.clone(),
+            writer.append(
+                Entry::RunStarted {
+                    pid: std::process::id(),
+                    input_files,
+                    policy: policy.clone(),
+                },
+                stop,
+            )?;
+            recovery.observe(&directory_surface, "journal_directory_sync", || {
+                writer.directory.file.sync_all()
             })?;
-            writer.directory.file.sync_all()?;
-            parent.sync_all()?;
+            recovery.observe(&parent_surface, "journal_parent_sync", || parent.sync_all())?;
             Ok(writer)
         }
 
-        fn append(&mut self, entry: Entry) -> io::Result<()> {
+        fn append(&mut self, entry: Entry, stop: Option<&AtomicBool>) -> io::Result<()> {
             if self.poisoned {
                 return Err(invalid("journal is poisoned by an earlier failed write"));
             }
@@ -990,8 +1155,14 @@ mod writer {
                     .ok_or_else(|| {
                         invalid("compression journal reached its 32 MiB limit; mutation stopped")
                     })?;
-                self.file.write_all(&bytes)?;
-                self.file.sync_all()?;
+                self.recovery.observe(&self.surface, "journal_write", || {
+                    // Only admission/header/intent records carry a stop token.
+                    // Outcomes and the footer must still describe started work.
+                    check_intent_stop(stop)?;
+                    self.file.write_all(&bytes)
+                })?;
+                self.recovery
+                    .observe(&self.surface, "journal_sync", || self.file.sync_all())?;
                 self.bytes = total;
                 self.sequence += 1;
                 Ok(())

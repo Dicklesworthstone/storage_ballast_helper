@@ -7,6 +7,7 @@ use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -16,9 +17,11 @@ use sbh_btrfs::{FileStamp, IdleIoPriority, MAX_CHUNK_BYTES, ZstdConsent};
 
 use super::discovery::Selection;
 use super::journal::{AuditSession, digest};
+use super::native_recovery::RecoverySurface;
 use super::{
-    CompressionFileReport, CompressionMode, CompressionObservation, CompressionPolicy,
-    CompressionReclaimReport, CompressionReport, already_compressed, cold_enough,
+    CompressionControl, CompressionFileReport, CompressionMode, CompressionObservation,
+    CompressionPolicy, CompressionReclaimReport, CompressionReport, already_compressed,
+    cold_enough,
 };
 use crate::core::config::Config;
 use crate::platform::linux::no_symlinks::open_without_symlinks;
@@ -93,12 +96,15 @@ pub(super) fn run(
     mode: CompressionMode,
     config: &Config,
     platform: &dyn Platform,
-    stop: Option<&AtomicBool>,
+    authority: CompressionControl<'_>,
     observer: &mut dyn FnMut(CompressionObservation<'_>),
 ) -> io::Result<CompressionReport> {
     let start = Instant::now();
     let deadline = start + Duration::from_secs(policy.timeout_secs);
-    let control = PassControl { deadline, stop };
+    let control = PassControl {
+        deadline,
+        stop: authority.stop,
+    };
     let mut report = CompressionReport {
         schema: "sbh.compression.v1",
         dry_run: !mode.apply,
@@ -120,7 +126,13 @@ pub(super) fn run(
             .with_file_name("compression-journal"),
         paths.len(),
         policy,
-    );
+    )
+    .with_recovery_observer(if mode.apply {
+        authority.recovery_observer
+    } else {
+        None
+    })
+    .with_journal_admission(authority.journal_admission);
     // Apply passes run all verification and rewrite I/O at idle priority. A
     // failure to lower priority is an error, not permission to run at normal IO.
     let priority = if mode.apply {
@@ -181,8 +193,9 @@ pub(super) fn run(
             .into();
             let _ = write!(item.detail, "; durable outcome recording failed: {error}");
         }
-        let unsafe_to_continue =
-            audit.failed() || (item.mutation_attempted && item.outcome != "compressed");
+        let unsafe_to_continue = audit.failed()
+            || audit.recovery().failed()
+            || (item.mutation_attempted && item.outcome != "compressed");
         // Observability follows the durable outcome attempt, including failures.
         // The callback receives no mutable state or authority to bypass a stop.
         observer(CompressionObservation {
@@ -200,6 +213,8 @@ pub(super) fn run(
         if unsafe_to_continue {
             report.stop_reason = Some(if audit.failed() {
                 "stopped because durable compression auditing failed; inspect the journal and per-file report"
+            } else if audit.recovery().failed() {
+                "stopped because a native filesystem refusal requires recovery; inspect the per-file report"
             } else {
                 "stopped after incomplete or unverified mutation; inspect the per-file report"
             }.into());
@@ -263,7 +278,9 @@ fn process_file(
     identities: &mut BTreeSet<(u64, u64)>,
     audit: &mut AuditSession,
 ) -> io::Result<()> {
-    let metadata = fs::symlink_metadata(path)?;
+    let recovery = Arc::clone(audit.recovery());
+    let unknown = RecoverySurface::unknown(path);
+    let metadata = recovery.observe(&unknown, "input_metadata", || fs::symlink_metadata(path))?;
     if !metadata.file_type().is_file() {
         report.detail = "only explicitly selected regular files are accepted; symlinks and directories are not followed".into();
         return Ok(());
@@ -286,7 +303,7 @@ fn process_file(
             "file exceeds remaining logical-byte budget; no partial-file budget admission".into();
         return Ok(());
     }
-    let canonical = path.canonicalize()?;
+    let canonical = recovery.observe(&unknown, "input_canonicalize", || path.canonicalize())?;
     report.path.clone_from(&canonical);
     // A discovered input is refused before any descriptor is opened for
     // writing once its root was replaced or it gained Git ancestry.
@@ -317,8 +334,11 @@ fn process_file(
     // watchers and sync tools read as a modification.
     let flags =
         OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOATIME | OFlags::RDONLY;
-    let file = File::from(open_without_symlinks(&canonical, flags)?);
-    let stamp = FileStamp::read(&file)?;
+    let unknown = RecoverySurface::unknown(&canonical);
+    let file = recovery.observe(&unknown, "input_open", || {
+        open_without_symlinks(&canonical, flags).map(File::from)
+    })?;
+    let stamp = recovery.observe(&unknown, "input_identity", || FileStamp::read(&file))?;
     if stamp.device != metadata.dev()
         || stamp.inode != metadata.ino()
         || stamp.size != metadata.len()
@@ -334,6 +354,7 @@ fn process_file(
     if let Some(selection) = selection {
         selection.validate_file(&canonical, stamp)?;
     }
+    let surface = recovery.pinned(&canonical, &file, stamp.device);
     if !identities.insert((stamp.device, stamp.inode)) {
         report.detail = "duplicate inode in this pass".into();
         return Ok(());
@@ -341,17 +362,25 @@ fn process_file(
     if mode.apply {
         // Serializes cooperating compression processes. This is NOT a claim
         // that arbitrary writers or snapshot creators honor an advisory lock.
-        file.try_lock()?;
+        recovery.observe(&surface, "input_lock", || {
+            file.try_lock().map_err(io::Error::from)
+        })?;
     }
     check_active(&canonical, file.as_raw_fd(), platform)?;
-    let before = sbh_btrfs::inspect(&file, control.deadline)?;
+    let before = recovery.observe(&surface, "input_inspect", || {
+        sbh_btrfs::inspect(&file, control.deadline)
+    })?;
     report.physical_data_bytes_before = Some(before.physical_data_bytes);
     if let Some(reason) = before.exclusion() {
         report.detail = reason.into();
         return Ok(());
     }
-    check_headroom(&file, policy.min_free_bytes)?;
-    verify_path(&canonical, &file, before.stamp)?;
+    recovery.observe(&surface, "input_headroom", || {
+        check_headroom(&file, policy.min_free_bytes)
+    })?;
+    recovery.observe(&unknown, "input_verify_path", || {
+        verify_path(&canonical, &file, before.stamp)
+    })?;
     *admitted_bytes = admitted_bytes
         .checked_add(before.stamp.size)
         .ok_or_else(|| io::Error::other("compression work budget overflow"))?;
@@ -368,15 +397,21 @@ fn process_file(
     // its raw remainder.
     control.admit()?;
     let file_deadline = Instant::now() + file_allowance(before.stamp.size);
-    let hash_before = digest(&file, before.stamp.size, file_deadline)?;
+    let hash_before = recovery.observe(&surface, "input_preflight_hash", || {
+        digest(&file, before.stamp.size, file_deadline)
+    })?;
     report.sha256_before = Some(hash_before.clone());
-    if FileStamp::read(&file)? != before.stamp {
+    if recovery.observe(&surface, "input_preflight_identity", || {
+        FileStamp::read(&file)
+    })? != before.stamp
+    {
         return Err(io::Error::other("file changed during preflight hashing"));
     }
     // This fsync is an admission gate, not best-effort telemetry. The first
     // ioctl is unreachable until the intent and journal filename are durable.
     // The live safety checks below still run after journal I/O consumes time.
-    audit.prepare(report, &file)?;
+    control.check_stop()?;
+    audit.prepare_controlled(report, &file, control.stop)?;
     let consent = ZstdConsent::acknowledge_filesystem_compatibility_change();
     let mut expected = before.stamp;
     let mut operation_error = None;
@@ -402,35 +437,44 @@ fn process_file(
                     check_active(&canonical, file.as_raw_fd(), platform)?;
                     last_active_check = Some(Instant::now());
                 }
-                check_headroom(&file, policy.min_free_bytes)?;
-                verify_path(&canonical, &file, expected)?;
+                recovery.observe(&surface, "input_headroom", || {
+                    check_headroom(&file, policy.min_free_bytes)
+                })?;
+                recovery.observe(&unknown, "input_verify_path", || {
+                    verify_path(&canonical, &file, expected)
+                })?;
                 budget(file_deadline)?;
                 // Ranges an earlier pass compressed are left as they are: a
                 // resumed file rewrites only its remaining raw ranges.
-                sbh_btrfs::raw_ranges(&file, offset, length, file_deadline)
+                recovery.observe(&surface, "input_raw_ranges", || {
+                    sbh_btrfs::raw_ranges(&file, offset, length, file_deadline)
+                })
             },
             |raw_start, raw_length| {
-                sbh_btrfs::compress_range(
-                    &file,
-                    raw_start,
-                    raw_length,
-                    before.inode_flags,
-                    consent,
-                    file_deadline,
-                    &mut || {
-                        // The native range performs more inode/FIEMAP reads.
-                        // Renew after those too, at its first actual ioctl.
-                        control.check_stop()?;
-                        budget(file_deadline)?;
-                        report.mutation_attempted = true;
-                        Ok(())
-                    },
-                )
+                recovery.observe(&surface, "compress_range", || {
+                    sbh_btrfs::compress_range(
+                        &file,
+                        raw_start,
+                        raw_length,
+                        before.inode_flags,
+                        consent,
+                        file_deadline,
+                        &mut || {
+                            // The native range performs more inode/FIEMAP reads.
+                            // Renew after those too, at its first actual ioctl.
+                            control.check_stop()?;
+                            budget(file_deadline)?;
+                            report.mutation_attempted = true;
+                            Ok(())
+                        },
+                    )
+                })
             },
             Instant::now,
         )
         .and_then(|()| {
-            expected = FileStamp::read(&file)?;
+            expected =
+                recovery.observe(&surface, "input_chunk_identity", || FileStamp::read(&file))?;
             Ok(())
         });
         match result {
@@ -458,16 +502,24 @@ fn process_file(
     // from its cache.
     let verification_deadline = Instant::now() + file_allowance(before.stamp.size);
     let from_disk = check_active(&canonical, file.as_raw_fd(), platform)
-        .and_then(|()| file.sync_all())
+        .and_then(|()| recovery.observe(&surface, "input_postflight_sync", || file.sync_all()))
         .and_then(|()| {
-            rustix::fs::fadvise(&file, 0, None, rustix::fs::Advice::DontNeed)
-                .map_err(io::Error::from)
+            recovery.observe(&surface, "input_drop_cache", || {
+                rustix::fs::fadvise(&file, 0, None, rustix::fs::Advice::DontNeed)
+                    .map_err(io::Error::from)
+            })
         });
-    match from_disk.and_then(|()| digest(&file, before.stamp.size, verification_deadline)) {
+    match from_disk.and_then(|()| {
+        recovery.observe(&surface, "input_postflight_hash", || {
+            digest(&file, before.stamp.size, verification_deadline)
+        })
+    }) {
         Ok(hash_after) => {
-            let stable = before
-                .stamp
-                .same_contents_and_identity(FileStamp::read(&file)?);
+            let stable = before.stamp.same_contents_and_identity(recovery.observe(
+                &surface,
+                "input_postflight_identity",
+                || FileStamp::read(&file),
+            )?);
             report.content_verified = stable && hash_before == hash_after;
             report.sha256_after = Some(hash_after);
             if !report.content_verified {
@@ -483,11 +535,15 @@ fn process_file(
         }
     }
     let accounting_deadline = Instant::now() + Duration::from_secs(30);
-    match sbh_btrfs::inspect(&file, accounting_deadline) {
+    match recovery.observe(&surface, "input_postflight_inspect", || {
+        sbh_btrfs::inspect(&file, accounting_deadline)
+    }) {
         Ok(after) => {
             report.physical_data_bytes_after = Some(after.physical_data_bytes);
             if report.content_verified {
-                match sbh_btrfs::reclaim_evidence(&file, &before, &after, accounting_deadline) {
+                match recovery.observe(&surface, "input_reclaim_evidence", || {
+                    sbh_btrfs::reclaim_evidence(&file, &before, &after, accounting_deadline)
+                }) {
                     Ok(evidence) => {
                         report.reclaim = Some(CompressionReclaimReport {
                             referenced_bytes_saved: evidence.referenced_bytes_saved,
@@ -669,7 +725,7 @@ fn check_headroom(file: &File, reserve: u64) -> io::Result<()> {
     // mount. Keep two chunk allocations beyond the operator's minimum reserve.
     let stats = fstatvfs(file).map_err(io::Error::from)?;
     if stats.flags().contains(FsFlags::ST_RDONLY) {
-        return Err(io::Error::other("filesystem became read-only"));
+        return Err(io::Error::from_raw_os_error(libc::EROFS));
     }
     let available = stats
         .blocks_available()
