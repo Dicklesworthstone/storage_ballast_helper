@@ -1930,6 +1930,11 @@ use the running daemon's independently fresh counters after checking the
 current tmpfs mount and device identity. This fallback retains the local
 observation gap as partial coverage and identifies its source and sample time
 in JSON. It never extends the original 30-second freshness deadline.
+Partial local reports can also borrow missing users from the fresh daemon
+observation while retaining every successful local reading. Native collection
+keeps successful unlimited readings explicitly, so a prior finite-quota alarm
+cannot override them. These rows retain their measured usage in JSON with null
+effective limits and never create a quota warning or finite-limit metric.
 
 Quota collection stops admitting new inventory and quota reads after a
 10-second budget, preserving already verified counters and naming the mounts

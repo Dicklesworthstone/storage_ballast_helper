@@ -13002,14 +13002,14 @@ impl StatusQuotaProbe {
         }
     }
 
-    fn device_observation(&mut self) -> Option<HashMap<PathBuf, u64>> {
+    fn device_observation(&mut self) -> Option<StatusQuotaDeviceSample> {
         use std::sync::mpsc::TryRecvError;
 
         let sample = self.device_pending.as_ref()?.try_recv();
         match sample {
-            Ok((started, devices)) => {
+            Ok(sample) => {
                 self.device_pending = None;
-                (started.elapsed() < Self::MAX_AGE).then_some(devices)
+                (sample.0.elapsed() < Self::MAX_AGE).then_some(sample)
             }
             Err(TryRecvError::Empty) => None,
             Err(TryRecvError::Disconnected) => {
@@ -14548,66 +14548,74 @@ fn current_status_daemon_quotas(
 }
 
 /// Use fresh observations from the daemon when the local quota reader is still
-/// pending or failed, or to supplement its limited UID visibility. Completed
-/// local readings stay authoritative, including an unlimited caller quota with
-/// no user row. Daemon-only rows require current mount and device verification
+/// pending, failed or incomplete. Every successful local row stays authoritative,
+/// including a measured unlimited quota. Missing rows can supplement limited UID
+/// visibility or explicit coverage gaps. Daemon-only mounts require verification
 /// from the retained background reader; this function performs no native I/O.
 fn status_daemon_quotas(
     local: &Result<&TmpfsQuotaReport, StatusQuotaIssue>,
     state: &TmpfsQuotaState,
     now: chrono::DateTime<chrono::Utc>,
     mounts: &[storage_ballast_helper::platform::pal::MountPoint],
-    devices: Option<&HashMap<PathBuf, u64>>,
+    devices: Option<&StatusQuotaDeviceSample>,
 ) -> Option<StatusDaemonQuotas> {
     let daemon = state.fresh_report_at(now)?;
     let sampled_at = state.sampled_at?;
+    // The local observer can spend time revalidating its own mount identities
+    // after this sample was delivered. Check its original clock at actual use.
+    let devices = devices
+        .filter(|(started, _)| started.elapsed() < StatusQuotaProbe::MAX_AGE)
+        .map(|(_, devices)| devices);
     let local = match local {
         Ok(local) => *local,
         Err(issue) => {
-            let devices = devices?;
-            let mut report = daemon.clone();
-            report.mounts.retain(|mount| {
-                if mount.device_id.is_some() {
-                    return true;
-                }
-                report.issues.push(format!(
-                    "{}: daemon quota observation has no verified device identity",
-                    mount.mount_point.display(),
-                ));
-                false
-            });
-            retain_current_quota_mounts(&mut report, mounts, |path| devices.get(path).copied());
-            if report.mounts.is_empty() {
-                return None;
-            }
-            report.issues.push(format!(
-                "local quota observation {}: {issue}; using independently fresh daemon counters",
-                issue.status(),
-            ));
             return Some(StatusDaemonQuotas {
-                report,
+                report: status_daemon_quota_fallback(daemon, issue, mounts, devices?)?,
                 sampled_at,
                 source: "daemon_observation",
             });
         }
     };
-    let native_uid = local.restricted_to_uid?;
+    let inventory_incomplete = !local.issues.is_empty();
     let mut combined = local.clone();
     let mut added = false;
     for mount in &mut combined.mounts {
-        let Some(device_id) = mount.device_id else {
+        let incomplete = inventory_incomplete || !mount.issues.is_empty();
+        if local.restricted_to_uid.is_none() && !incomplete {
             continue;
-        };
+        }
         let Some(remote) = daemon
             .mounts
             .iter()
-            .find(|row| row.mount_point == mount.mount_point && row.device_id == Some(device_id))
+            .find(|row| row.mount_point == mount.mount_point)
         else {
             continue;
         };
+        let Some(remote_device) = remote.device_id else {
+            continue;
+        };
+        match mount.device_id {
+            Some(device) if device != remote_device => continue,
+            None => {
+                if !incomplete
+                    || !mount.users.is_empty()
+                    || devices
+                        .and_then(|rows| rows.get(&mount.mount_point))
+                        .copied()
+                        != Some(remote_device)
+                    || !mounts.iter().any(|current| {
+                        current.fs_type == "tmpfs" && current.path == mount.mount_point
+                    })
+                {
+                    continue;
+                }
+                mount.device_id = Some(remote_device);
+            }
+            Some(_) => {}
+        }
         let mut seen: HashSet<_> = mount.users.iter().map(|user| user.uid).collect();
         for user in &remote.users {
-            if user.uid != native_uid && seen.insert(user.uid) {
+            if seen.insert(user.uid) {
                 mount.users.push(user.clone());
                 added = true;
             }
@@ -14618,6 +14626,34 @@ fn status_daemon_quotas(
         sampled_at,
         source: "native_and_daemon",
     })
+}
+
+fn status_daemon_quota_fallback(
+    daemon: &TmpfsQuotaReport,
+    issue: &StatusQuotaIssue,
+    mounts: &[storage_ballast_helper::platform::pal::MountPoint],
+    devices: &HashMap<PathBuf, u64>,
+) -> Option<TmpfsQuotaReport> {
+    let mut report = daemon.clone();
+    report.mounts.retain(|mount| {
+        if mount.device_id.is_some() {
+            return true;
+        }
+        report.issues.push(format!(
+            "{}: daemon quota observation has no verified device identity",
+            mount.mount_point.display(),
+        ));
+        false
+    });
+    retain_current_quota_mounts(&mut report, mounts, |path| devices.get(path).copied());
+    if report.mounts.is_empty() {
+        return None;
+    }
+    report.issues.push(format!(
+        "local quota observation {}: {issue}; using independently fresh daemon counters",
+        issue.status(),
+    ));
+    Some(report)
 }
 
 fn status_quota_mount<'a>(
@@ -23240,6 +23276,12 @@ mod tests {
             mounts: vec![TmpfsQuotaMount {
                 mount_point: "/dev/shm".into(),
                 device_id: Some(7),
+                users: vec![UserQuotaUsage {
+                    uid: 1000,
+                    user: "1000".into(),
+                    used_bytes: 1000,
+                    ..Default::default()
+                }],
                 ..Default::default()
             }],
             issues: vec!["local probe limited to uid 1000".into()],
@@ -23280,11 +23322,14 @@ mod tests {
         let combined = evidence.report;
         assert_eq!(combined.issues, local.issues);
         // The caller's local unlimited result overrides its older daemon alarm.
-        assert_eq!(combined.mounts[0].users.len(), 1);
-        assert_eq!(combined.mounts[0].users[0].uid, 1001);
+        assert_eq!(combined.mounts[0].users.len(), 2);
+        assert_eq!(combined.mounts[0].users[0], local.mounts[0].users[0]);
+        assert!(!combined.mounts[0].users[0].pressured());
+        assert_eq!(combined.mounts[0].users[1].uid, 1001);
         assert!(combined.mounts[0].pressured());
-        assert!(
-            local.mounts[0].users.is_empty(),
+        assert_eq!(
+            local.mounts[0].users.len(),
+            1,
             "the local cache stays native"
         );
 
@@ -23301,6 +23346,7 @@ mod tests {
         }
         local.mounts[0].device_id = Some(7);
         local.restricted_to_uid = None;
+        local.issues.clear();
         assert!(supplement(&local, &publication, pid, now).is_none());
     }
 
@@ -23403,7 +23449,10 @@ mod tests {
         let now = chrono::Utc::now();
         let (mut publication, mut mounts) = status_daemon_quota_fixture(now);
         let state = current_status_daemon_quotas(&publication, Some(42), now).unwrap();
-        let devices = HashMap::from([(PathBuf::from("/dev/shm"), 7)]);
+        let devices = (
+            std::time::Instant::now(),
+            HashMap::from([(PathBuf::from("/dev/shm"), 7)]),
+        );
         for issue in [
             StatusQuotaIssue::Pending,
             StatusQuotaIssue::RefreshPending,
@@ -23429,6 +23478,7 @@ mod tests {
             HashMap::new(),
             HashMap::from([(PathBuf::from("/dev/shm"), 8)]),
         ] {
+            let devices = (std::time::Instant::now(), devices);
             assert!(status_daemon_quotas(&local, &state, now, &mounts, Some(&devices)).is_none());
         }
         assert!(status_daemon_quotas(&local, &state, now, &[], Some(&devices)).is_none());
@@ -23500,6 +23550,142 @@ mod tests {
             "late identity checks cannot renew old evidence"
         );
         assert!(probe.device_pending.is_none());
+    }
+
+    #[test]
+    fn status_partial_quota_reads_fill_missing_users_and_preserve_native_success() {
+        use storage_ballast_helper::platform::quota::UserQuotaUsage;
+
+        let now = chrono::Utc::now();
+        let (publication, mounts) = status_daemon_quota_fixture(now);
+        let mut state = current_status_daemon_quotas(&publication, Some(42), now).unwrap();
+        let alarm = state.report.mounts[0].users[0].clone();
+        state.report.mounts[0].users = (1000..1004)
+            .map(|uid| UserQuotaUsage {
+                uid,
+                user: uid.to_string(),
+                ..alarm.clone()
+            })
+            .collect();
+        for inventory_gap in [false, true] {
+            let mut local = TmpfsQuotaReport {
+                mounts: vec![TmpfsQuotaMount {
+                    mount_point: "/dev/shm".into(),
+                    device_id: Some(7),
+                    users: vec![
+                        UserQuotaUsage {
+                            uid: 1001,
+                            user: "unlimited".into(),
+                            used_bytes: 9000,
+                            ..Default::default()
+                        },
+                        UserQuotaUsage {
+                            uid: 1002,
+                            user: "healthy".into(),
+                            used_bytes: 10,
+                            block_hard_limit_bytes: 1000,
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            if inventory_gap {
+                local.issues.push("user inventory deadline reached".into());
+            } else {
+                local.mounts[0]
+                    .issues
+                    .push("uid 1000 quota read failed; query budget exhausted".into());
+            }
+            let evidence = status_daemon_quotas(&Ok(&local), &state, now, &mounts, None).unwrap();
+            assert_eq!(evidence.source, "native_and_daemon");
+            let combined = &evidence.report.mounts[0];
+            assert_eq!(combined.users.len(), 4);
+            assert_eq!(combined.users[0], local.mounts[0].users[0]);
+            assert_eq!(combined.users[1], local.mounts[0].users[1]);
+            assert_eq!(combined.users[2].uid, 1000);
+            assert_eq!(combined.users[3].uid, 1003);
+            assert_eq!(local.mounts[0].users.len(), 2);
+            let json = tmpfs_quota_status_json(&Ok(&evidence.report));
+            assert_eq!(json["status"], "partial");
+            assert_eq!(json["mounts"][0]["users"][0]["used_bytes"], 9000);
+            assert!(json["mounts"][0]["users"][0]["block_limit_bytes"].is_null());
+            assert_eq!(json["mounts"][0]["users"][0]["pressured"], false);
+            assert_eq!(json["mounts"][0]["users"][1]["level"], "green");
+            let lines = tmpfs_quota_status_lines(&Ok(&evidence.report));
+            assert!(!lines.iter().any(|line| line.contains("uid 1001")));
+            assert!(!lines.iter().any(|line| line.contains("uid 1002")));
+            assert!(lines.iter().any(|line| line.contains("uid 1000")));
+
+            local.issues.clear();
+            local.mounts[0].issues.clear();
+            assert!(status_daemon_quotas(&Ok(&local), &state, now, &mounts, None).is_none());
+        }
+    }
+
+    #[test]
+    fn status_partial_mount_failure_needs_fresh_device_proof_and_keeps_own_uid_alarm() {
+        use std::time::Instant;
+
+        let now = chrono::Utc::now();
+        let (publication, mut mounts) = status_daemon_quota_fixture(now);
+        let state = current_status_daemon_quotas(&publication, Some(42), now).unwrap();
+        let mut local = TmpfsQuotaReport {
+            restricted_to_uid: Some(1000),
+            mounts: vec![TmpfsQuotaMount {
+                mount_point: "/dev/shm".into(),
+                issues: vec!["quota mount could not be opened".into()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut devices = (
+            Instant::now(),
+            HashMap::from([(PathBuf::from("/dev/shm"), 7)]),
+        );
+        let evidence =
+            status_daemon_quotas(&Ok(&local), &state, now, &mounts, Some(&devices)).unwrap();
+        assert_eq!(evidence.report.mounts[0].device_id, Some(7));
+        assert_eq!(evidence.report.mounts[0].users[0].uid, 1000);
+        assert!(evidence.report.mounts[0].pressured());
+        assert_eq!(evidence.report.mounts[0].issues, local.mounts[0].issues);
+        assert!(local.mounts[0].users.is_empty());
+        assert!(status_daemon_quotas(&Ok(&local), &state, now, &mounts, None).is_none());
+
+        // Delivery cannot freeze the identity sample's age while foreground
+        // native validation waits. Recheck its original Instant at selection.
+        devices.0 = Instant::now()
+            .checked_sub(StatusQuotaProbe::MAX_AGE)
+            .unwrap();
+        assert!(status_daemon_quotas(&Ok(&local), &state, now, &mounts, Some(&devices)).is_none());
+        assert!(
+            status_daemon_quotas(
+                &Err(StatusQuotaIssue::Pending),
+                &state,
+                now,
+                &mounts,
+                Some(&devices)
+            )
+            .is_none()
+        );
+        devices.0 = Instant::now();
+        mounts[0].fs_type = "ext4".into();
+        assert!(status_daemon_quotas(&Ok(&local), &state, now, &mounts, Some(&devices)).is_none());
+        mounts[0].fs_type = "tmpfs".into();
+        local.mounts[0].device_id = Some(8);
+        assert!(status_daemon_quotas(&Ok(&local), &state, now, &mounts, Some(&devices)).is_none());
+
+        // A verified native mount may still fail its caller's quota read.
+        // Its own current device evidence supports that missing user's alarm.
+        local.mounts[0].device_id = Some(7);
+        local.mounts[0].issues = vec!["uid 1000 quota could not be read".into()];
+        let evidence = status_daemon_quotas(&Ok(&local), &state, now, &mounts, None).unwrap();
+        assert_eq!(evidence.report.mounts[0].users[0].uid, 1000);
+        assert!(evidence.report.mounts[0].pressured());
+        local.mounts.clear();
+        local.issues.push("another mount is incomplete".into());
+        assert!(status_daemon_quotas(&Ok(&local), &state, now, &mounts, Some(&devices)).is_none());
     }
 
     #[test]

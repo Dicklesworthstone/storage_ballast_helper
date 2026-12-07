@@ -159,13 +159,10 @@ fn collect_mount_users(
         }
         match read_user(*uid) {
             Ok(usage) => {
-                // Successful unlimited rows neither warn nor prove recovery
-                // of a previously finite quota boundary.
-                if usage.bytes.effective_limit().is_some()
-                    || usage.inodes.effective_limit().is_some()
-                {
-                    mount.users.push(user_usage(usage, user.clone()));
-                }
+                // Preserve success separately from an unreadable/missing UID.
+                // Unlimited rows still produce no pressure or recovery signal,
+                // but stop an older daemon alarm replacing fresh native facts.
+                mount.users.push(user_usage(usage, user.clone()));
             }
             Err(error) => mount
                 .issues
@@ -737,7 +734,7 @@ mod tests {
     }
 
     #[test]
-    fn quota_enumeration_verifies_identity_after_all_users_and_preserves_finite_evidence() {
+    fn quota_enumeration_preserves_finite_and_unlimited_success_after_identity_check() {
         let mut mount = TmpfsQuotaMount {
             mount_point: "/tmp".into(),
             issues: vec!["selected user coverage is partial".into()],
@@ -776,7 +773,7 @@ mod tests {
             },
         );
         assert_eq!(mount.device_id, Some(7));
-        assert_eq!(mount.users.len(), 2);
+        assert_eq!(mount.users.len(), 3);
         assert_eq!(mount.users[0].user, "byte-user");
         assert_eq!(mount.users[0].used_bytes, 970);
         assert_eq!(mount.users[0].block_limit_bytes(), Some(1000));
@@ -785,6 +782,13 @@ mod tests {
         assert_eq!(mount.users[1].used_inodes, 100);
         assert_eq!(mount.users[1].inode_limit(), Some(100));
         assert_eq!(mount.users[1].level(), "critical");
+        assert_eq!(mount.users[2].uid, 1002);
+        assert_eq!(mount.users[2].used_bytes, 1000);
+        assert_eq!(mount.users[2].used_inodes, 100);
+        assert_eq!(mount.users[2].block_limit_bytes(), None);
+        assert_eq!(mount.users[2].inode_limit(), None);
+        assert_eq!(mount.users[2].level(), "unknown");
+        assert!(!mount.users[2].pressured());
         assert_eq!(mount.issues.len(), 2);
         assert!(mount.issues[0].contains("coverage is partial"));
         assert!(mount.issues[1].contains("uid 1003"));

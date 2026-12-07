@@ -181,7 +181,9 @@ pub struct TmpfsQuotaMount {
     pub mount_point: PathBuf,
     /// Device identity captured from the opened mount, when available.
     pub device_id: Option<u64>,
-    /// Healthy finite rows are retained so a later reading can prove recovery.
+    /// Successful native reads, including unlimited users. Explicit successes
+    /// distinguish current counters from users missing through partial coverage.
+    /// Unlimited rows do not prove recovery of a previously finite boundary.
     pub users: Vec<UserQuotaUsage>,
     /// Reads that could not be completed; missing counters never mean no limit.
     pub issues: Vec<String>,
