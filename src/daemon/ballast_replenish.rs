@@ -17,6 +17,7 @@ use parking_lot::Mutex;
 use crate::ballast::coordinator::BallastReplenishment;
 use crate::ballast::manager::ProvisionReport;
 use crate::core::errors::Result;
+use crate::platform::types::MemoryPressureLevel;
 
 /// Expired monitor evidence cannot authorize another allocation chunk.
 const PERMISSION_MAX_AGE: Duration = Duration::from_secs(60);
@@ -55,9 +56,30 @@ struct Worker {
 pub(super) struct BallastReplenisher {
     workers: Vec<Worker>,
     last_started: Option<PathBuf>,
+    memory_suppressed: AtomicBool,
 }
 
 impl BallastReplenisher {
+    /// Reserve writes are optional maintenance during a memory emergency.
+    /// An observed escalation vetoes growth even while behavior hysteresis
+    /// defers its cell; recovery waits until that cell has also recovered.
+    pub(super) fn observe_memory_pressure(
+        &self,
+        applied: MemoryPressureLevel,
+        latest: MemoryPressureLevel,
+    ) {
+        let suppressed =
+            applied == MemoryPressureLevel::Critical || latest == MemoryPressureLevel::Critical;
+        self.memory_suppressed.store(suppressed, Ordering::Release);
+        if suppressed {
+            self.cancel();
+        }
+    }
+
+    pub(super) fn memory_suppressed(&self) -> bool {
+        self.memory_suppressed.load(Ordering::Acquire)
+    }
+
     pub(super) fn busy(&self) -> bool {
         !self.workers.is_empty()
     }
@@ -98,7 +120,11 @@ impl BallastReplenisher {
         now: Instant,
     ) -> std::io::Result<bool> {
         let mount = task.mount();
-        if self.at_capacity() || self.busy_mount(mount) || shutdown.load(Ordering::Acquire) {
+        if self.memory_suppressed()
+            || self.at_capacity()
+            || self.busy_mount(mount)
+            || shutdown.load(Ordering::Acquire)
+        {
             return Ok(false);
         }
         let mount = mount.to_path_buf();
@@ -127,6 +153,10 @@ impl BallastReplenisher {
     /// irreversible even if pressure recovers before a blocked syscall returns.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn observe(&self, eligible: &HashSet<PathBuf>, now: Instant) {
+        if self.memory_suppressed() {
+            self.cancel();
+            return;
+        }
         for worker in &self.workers {
             if eligible.contains(&worker.mount) && worker.permission.allowed() {
                 *worker.permission.observed_at.lock() = now;
@@ -146,6 +176,10 @@ impl BallastReplenisher {
         refused: &HashSet<PathBuf>,
         now: Instant,
     ) {
+        if self.memory_suppressed() {
+            self.cancel();
+            return;
+        }
         for worker in &self.workers {
             if eligible.contains(&worker.mount) && worker.permission.allowed() {
                 *worker.permission.observed_at.lock() = now;
@@ -321,6 +355,114 @@ mod tests {
             assert!(Instant::now() < deadline, "refill worker did not finish");
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn critical_memory_refuses_initial_and_periodic_growth_without_spending_a_slot() {
+        for initial in [false, true] {
+            let mut fixture = Fixture::new();
+            let mount = fixture.directory.path();
+            let task = || {
+                if initial {
+                    fixture
+                        .coordinator
+                        .prepare_initial_provision(mount)
+                        .unwrap()
+                } else {
+                    fixture.task()
+                }
+            };
+            let mut worker = BallastReplenisher::default();
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let before = fixture.platform.calls.load(Ordering::Relaxed);
+            // The observation is already a veto while the behavior cell is
+            // still Warn, and stays one while Critical recovery dwells.
+            for (applied, latest) in [
+                (MemoryPressureLevel::Warn, MemoryPressureLevel::Critical),
+                (MemoryPressureLevel::Critical, MemoryPressureLevel::Normal),
+            ] {
+                worker.observe_memory_pressure(applied, latest);
+                assert!(worker.memory_suppressed());
+                assert!(
+                    !worker
+                        .start(task(), Arc::clone(&shutdown), Instant::now())
+                        .unwrap()
+                );
+                assert!(!worker.busy());
+                assert_eq!(fixture.platform.calls.load(Ordering::Relaxed), before);
+                assert_eq!(fixture.coordinator.total_releasable(), 0);
+            }
+            worker
+                .observe_memory_pressure(MemoryPressureLevel::Normal, MemoryPressureLevel::Normal);
+            assert!(!worker.memory_suppressed());
+            assert!(worker.start(task(), shutdown, Instant::now()).unwrap());
+            let (task, report) = finish(&mut worker);
+            let expected = if initial { 2 } else { 1 };
+            assert_eq!(report.unwrap().files_created, expected);
+            assert!(fixture.coordinator.finish_replenishment(task));
+            assert_eq!(
+                fixture.coordinator.total_releasable(),
+                expected as u64 * 8192
+            );
+        }
+    }
+
+    #[test]
+    fn critical_memory_revokes_all_pools_and_recovery_never_revives_old_permits() {
+        let mut first = Fixture::new();
+        let second = Fixture::new();
+        let waiting = Fixture::new();
+        let mut worker = BallastReplenisher::default();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        for fixture in [&first, &second] {
+            fixture.platform.block_next.store(true, Ordering::Release);
+            assert!(
+                worker
+                    .start(fixture.task(), Arc::clone(&shutdown), Instant::now())
+                    .unwrap()
+            );
+            fixture.wait_for_probe();
+        }
+        let eligible = HashSet::from([
+            first.directory.path().to_path_buf(),
+            second.directory.path().to_path_buf(),
+        ]);
+        worker.observe_memory_pressure(MemoryPressureLevel::Warn, MemoryPressureLevel::Critical);
+        assert!(
+            worker.at_capacity(),
+            "blocked native calls retain their slots"
+        );
+        assert!(worker.active_mounts().next().is_none());
+        worker.observe_with_refusals(&eligible, &HashSet::new(), Instant::now());
+        worker.observe(&eligible, Instant::now());
+        assert!(worker.active_mounts().next().is_none());
+
+        // Recover before the kernel calls return. Cancellation remains final
+        // even if fresh, healthy disk observations arrive in the meantime.
+        worker.observe_memory_pressure(MemoryPressureLevel::Normal, MemoryPressureLevel::Normal);
+        worker.observe_with_refusals(&eligible, &HashSet::new(), Instant::now());
+        assert!(worker.active_mounts().next().is_none());
+        assert!(
+            !worker
+                .start(waiting.task(), Arc::clone(&shutdown), Instant::now())
+                .unwrap()
+        );
+        for fixture in [&first, &second] {
+            fixture.release.send(()).unwrap();
+            let (_, report) = finish(&mut worker);
+            assert_eq!(report.unwrap().files_created, 0);
+            assert_eq!(fixture.coordinator.total_releasable(), 0);
+        }
+        assert!(!worker.busy());
+        assert!(
+            worker
+                .start(first.task(), shutdown, Instant::now())
+                .unwrap()
+        );
+        let (task, report) = finish(&mut worker);
+        assert_eq!(report.unwrap().files_created, 1);
+        assert!(first.coordinator.finish_replenishment(task));
+        assert_eq!(first.coordinator.total_releasable(), 8192);
     }
 
     #[test]

@@ -7698,6 +7698,13 @@ impl MonitoringDaemon {
     }
 
     fn publish_behavior_policy(&self) {
+        // Revoke optional reserve writes at the memory event, including a
+        // Critical observation still waiting on behavior hysteresis. Emergency
+        // reserve release and explicit operator controls keep their own policy.
+        self.ballast_replenisher.observe_memory_pressure(
+            self.behavior_state.memory_level,
+            self.behavior_state.latest_memory_level(),
+        );
         let mode = self.action_behavior_mode();
         let observations = &self.pressure_observation_recovery;
         let gap_blocks_deletion = (observations.holds_recovery()
@@ -11319,6 +11326,10 @@ impl MonitoringDaemon {
                     BallastRefillBlocker::AutoProvisionDisabled,
                 ),
                 (
+                    self.ballast_replenisher.memory_suppressed(),
+                    BallastRefillBlocker::MemoryPressure,
+                ),
+                (
                     self.config.policy.kill_switch,
                     BallastRefillBlocker::KillSwitch,
                 ),
@@ -11334,6 +11345,7 @@ impl MonitoringDaemon {
             }
         }
         let global_refill_blocked = !self.config.ballast.auto_provision
+            || self.ballast_replenisher.memory_suppressed()
             || self.config.policy.kill_switch
             || self.config.scanner.dry_run
             || self.signal_handler.should_shutdown()
@@ -12487,6 +12499,7 @@ impl MonitoringDaemon {
         // the initial startup fill. Explicit operator commands use their own
         // worker and remain available while automatic provisioning is disabled.
         if !self.config.ballast.auto_provision
+            || self.ballast_replenisher.memory_suppressed()
             || self.ballast_replenisher.at_capacity()
             || self.config.policy.kill_switch
             || self.config.scanner.dry_run
@@ -13939,6 +13952,10 @@ impl MonitoringDaemon {
             (
                 !self.config.ballast.auto_provision,
                 BallastRefillBlocker::AutoProvisionDisabled,
+            ),
+            (
+                self.ballast_replenisher.memory_suppressed(),
+                BallastRefillBlocker::MemoryPressure,
             ),
             (
                 self.config.policy.kill_switch,
@@ -38287,6 +38304,129 @@ mod tests {
                 .available_count(),
             2
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn critical_memory_blocks_automatic_growth_but_preserves_explicit_reserve_controls() {
+        let (mut fixture, mount) = ballast_release_fixture();
+        let daemon = &mut fixture.daemon;
+        daemon.config.ballast.auto_provision = true;
+        daemon.config.pressure.behavior_hysteresis_secs = 0;
+        daemon.release_controller = BallastReleaseController::new(0);
+        daemon
+            .release_controller
+            .observe_level(&mount, PressureLevel::Green);
+        daemon.update_behavior_mode(
+            MemoryPressureLevel::Critical,
+            PressureLevel::Green,
+            "memory_pressure",
+            Duration::ZERO,
+        );
+        assert!(daemon.ballast_replenisher.memory_suppressed());
+        assert!(!daemon.maybe_replenish_pool(&mount, PressureLevel::Green, Instant::now()));
+        daemon.initial_provision.insert(mount.clone());
+        assert!(!daemon.maybe_replenish_pool(&mount, PressureLevel::Green, Instant::now()));
+
+        let tick = quarantine_tick(PressureLevel::Green, &mount);
+        daemon.mount_responses = vec![tick.clone()];
+        let (scan_tx, scan_rx) = bounded(4);
+        let (del_tx, _del_rx) = bounded(4);
+        daemon.handle_pressure(&tick.response, &scan_tx, &scan_rx, &del_tx);
+        assert!(!daemon.ballast_replenisher.busy());
+        assert!(!daemon.config.paths.ballast_dir.exists());
+        assert!(
+            daemon.ballast_refill_blockers[&mount].contains(&BallastRefillBlocker::MemoryPressure)
+        );
+        daemon.report_ballast_reserves_without_pressure(Instant::now());
+        assert!(
+            daemon.ballast_refill_blockers[&mount].contains(&BallastRefillBlocker::MemoryPressure)
+        );
+
+        // A refused attempt did not spend the five-minute refill interval.
+        daemon.initial_provision.clear();
+        daemon
+            .release_controller
+            .observe_level(&mount, PressureLevel::Green);
+        daemon.update_behavior_mode(
+            MemoryPressureLevel::Normal,
+            PressureLevel::Green,
+            "memory_pressure",
+            Duration::ZERO,
+        );
+        assert!(!daemon.ballast_replenisher.memory_suppressed());
+        assert!(daemon.maybe_replenish_pool(&mount, PressureLevel::Green, Instant::now()));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while daemon.ballast_replenisher.busy() {
+            daemon.poll_ballast_replenishment();
+            assert!(
+                Instant::now() < deadline,
+                "automatic refill did not finish after memory recovery"
+            );
+            thread::yield_now();
+        }
+        assert_eq!(daemon.ballast_coordinator.total_releasable(), 8192);
+
+        daemon.update_behavior_mode(
+            MemoryPressureLevel::Critical,
+            PressureLevel::Green,
+            "memory_pressure",
+            Duration::ZERO,
+        );
+        assert!(daemon.ballast_replenisher.memory_suppressed());
+        let refill = daemon
+            .execute_ballast_action(&ControlBallastAction::Replenish {
+                mount: Some(mount.clone()),
+            })
+            .unwrap();
+        assert_eq!(refill["pools"][0]["created"], 1, "{refill}");
+        let released = daemon
+            .execute_ballast_action(&ControlBallastAction::Release {
+                mount: Some(mount),
+                count: 2,
+            })
+            .unwrap();
+        assert_eq!(released["pools"][0]["released"], 2, "{released}");
+        assert_eq!(daemon.ballast_coordinator.total_releasable(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pending_critical_memory_observation_blocks_refill_before_behavior_hysteresis() {
+        let (mut fixture, mount) = ballast_release_fixture();
+        let daemon = &mut fixture.daemon;
+        daemon.config.ballast.auto_provision = true;
+        daemon.config.pressure.behavior_hysteresis_secs = 3600;
+        daemon.update_behavior_mode(
+            MemoryPressureLevel::Normal,
+            PressureLevel::Green,
+            "startup",
+            Duration::ZERO,
+        );
+        daemon.update_behavior_mode(
+            MemoryPressureLevel::Warn,
+            PressureLevel::Green,
+            "startup",
+            Duration::ZERO,
+        );
+        assert!(!daemon.ballast_replenisher.memory_suppressed());
+        daemon.update_behavior_mode(
+            MemoryPressureLevel::Critical,
+            PressureLevel::Green,
+            "memory_pressure",
+            Duration::ZERO,
+        );
+        assert_eq!(
+            daemon.behavior_state.memory_level,
+            MemoryPressureLevel::Warn
+        );
+        assert_eq!(
+            daemon.behavior_state.latest_memory_level(),
+            MemoryPressureLevel::Critical
+        );
+        assert!(daemon.ballast_replenisher.memory_suppressed());
+        daemon.initial_provision.insert(mount.clone());
+        assert!(!daemon.maybe_replenish_pool(&mount, PressureLevel::Green, Instant::now()));
     }
 
     #[cfg(unix)]
