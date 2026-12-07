@@ -12932,6 +12932,7 @@ impl StatusQuotaIssue {
 }
 
 type StatusQuotaSample = (std::time::Instant, Result<TmpfsQuotaReport, String>);
+type StatusQuotaDeviceSample = (std::time::Instant, HashMap<PathBuf, u64>);
 
 /// A status session owns one reader, including while a native quota call is
 /// blocked. Other status sections can be assembled while this reader runs.
@@ -12940,6 +12941,7 @@ struct StatusQuotaProbe {
     pending: Option<std::sync::mpsc::Receiver<StatusQuotaSample>>,
     cached: Option<StatusQuotaSample>,
     next_refresh: Option<std::time::Instant>,
+    device_pending: Option<std::sync::mpsc::Receiver<StatusQuotaDeviceSample>>,
 }
 
 /// A mount path may be reused during the cache interval. Keep each row only
@@ -12976,6 +12978,46 @@ fn retain_current_quota_mounts(
 impl StatusQuotaProbe {
     const MAX_AGE: Duration = Duration::from_secs(TMPFS_QUOTA_FRESHNESS_SECS);
     const REFRESH_INTERVAL: Duration = Duration::from_secs(TMPFS_QUOTA_FRESHNESS_SECS / 2);
+
+    /// A stalled native quota query cannot prevent independent verification of
+    /// daemon observations. Keep one additional identity reader across watch
+    /// frames, and never wait for it on the foreground status path.
+    fn start_device_probe(
+        &mut self,
+        read: impl FnOnce() -> HashMap<PathBuf, u64> + Send + 'static,
+    ) {
+        if self.device_pending.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let started = std::time::Instant::now();
+        if std::thread::Builder::new()
+            .name("sbh-status-quota-devices".into())
+            .spawn(move || {
+                let _ = tx.send((started, read()));
+            })
+            .is_ok()
+        {
+            self.device_pending = Some(rx);
+        }
+    }
+
+    fn device_observation(&mut self) -> Option<HashMap<PathBuf, u64>> {
+        use std::sync::mpsc::TryRecvError;
+
+        let sample = self.device_pending.as_ref()?.try_recv();
+        match sample {
+            Ok((started, devices)) => {
+                self.device_pending = None;
+                (started.elapsed() < Self::MAX_AGE).then_some(devices)
+            }
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => {
+                self.device_pending = None;
+                None
+            }
+        }
+    }
 
     fn start(&mut self, read: impl FnOnce() -> Result<TmpfsQuotaReport, String> + Send + 'static) {
         let started = std::time::Instant::now();
@@ -13014,12 +13056,7 @@ impl StatusQuotaProbe {
         self.cached = Some(sample);
     }
 
-    fn observation(
-        &mut self,
-        wait: Duration,
-        mounts: &[storage_ballast_helper::platform::pal::MountPoint],
-    ) -> Result<&TmpfsQuotaReport, StatusQuotaIssue> {
-        use std::os::unix::fs::MetadataExt as _;
+    fn poll(&mut self, wait: Duration) {
         use std::sync::mpsc::RecvTimeoutError;
 
         if let Some(rx) = &self.pending {
@@ -13036,6 +13073,16 @@ impl StatusQuotaProbe {
                 self.pending = None;
             }
         }
+    }
+
+    fn observation(
+        &mut self,
+        wait: Duration,
+        mounts: &[storage_ballast_helper::platform::pal::MountPoint],
+    ) -> Result<&TmpfsQuotaReport, StatusQuotaIssue> {
+        use std::os::unix::fs::MetadataExt as _;
+
+        self.poll(wait);
         let (started, result) = self.cached.as_mut().ok_or(StatusQuotaIssue::Pending)?;
         // Age the report from the start of enumeration. A reader that spent
         // minutes between UIDs cannot establish current pressure on a mount.
@@ -13123,6 +13170,44 @@ fn render_status(
         .ok()
         .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
     let observation_now = chrono::Utc::now();
+    let daemon_quota_state = daemon_state
+        .as_ref()
+        .filter(|_| daemon_running)
+        .and_then(|state| {
+            current_status_daemon_quotas(
+                state,
+                liveness.lock.as_ref().map(|lock| lock.pid),
+                observation_now,
+            )
+        });
+    if let Some(state) = &daemon_quota_state {
+        let paths: Vec<_> = state
+            .report
+            .mounts
+            .iter()
+            .filter(|row| {
+                row.device_id.is_some()
+                    && mounts
+                        .iter()
+                        .any(|mount| mount.fs_type == "tmpfs" && mount.path == row.mount_point)
+            })
+            .map(|row| row.mount_point.clone())
+            .collect();
+        if !paths.is_empty() {
+            quotas.start_device_probe(move || {
+                use std::os::unix::fs::MetadataExt as _;
+
+                paths
+                    .into_iter()
+                    .filter_map(|path| {
+                        std::fs::metadata(&path)
+                            .ok()
+                            .map(|metadata| (path, metadata.dev()))
+                    })
+                    .collect()
+            });
+        }
+    }
     let live_reserve_state =
         read_live_daemon_state(&config.paths.state_file, observation_now, service_active).ok();
     let reserve_status = live_reserve_state
@@ -13164,18 +13249,21 @@ fn render_status(
         .count();
     let memory_info = platform.memory_info().ok();
     let memory_pressure = platform.memory_pressure().ok();
-    let local_quotas = quotas.observation(quota_wait, &mounts);
-    let supplemented = local_quotas.as_ref().ok().and_then(|local| {
-        supplement_status_quota_users(
-            local,
-            daemon_state.as_ref().filter(|_| daemon_running)?,
-            liveness.lock.as_ref().map(|lock| lock.pid),
+    quotas.poll(quota_wait);
+    let quota_devices = quotas.device_observation();
+    let local_quotas = quotas.observation(Duration::ZERO, &mounts);
+    let daemon_quotas = daemon_quota_state.as_ref().and_then(|state| {
+        status_daemon_quotas(
+            &local_quotas,
+            state,
             chrono::Utc::now(),
+            &mounts,
+            quota_devices.as_ref(),
         )
     });
-    let tmpfs_quotas = supplemented
+    let tmpfs_quotas = daemon_quotas
         .as_ref()
-        .map_or(local_quotas, |(report, _)| Ok(report));
+        .map_or(local_quotas, |evidence| Ok(&evidence.report));
     let process_visibility =
         process_attribution_visibility(platform.name(), &config.paths.state_file);
     // Inode limits also apply to tmpfs. Keep their counters explicit and
@@ -13321,8 +13409,11 @@ fn render_status(
             for line in tmpfs_quota_status_lines(&tmpfs_quotas) {
                 println!("{line}");
             }
-            if let Some((_, sampled_at)) = &supplemented {
-                println!("  Other users include daemon quota observations from {sampled_at}.");
+            if let Some(evidence) = &daemon_quotas {
+                println!(
+                    "  Quota counters include fresh daemon observations from {}.",
+                    evidence.sampled_at,
+                );
             }
 
             if !snapshot_warnings.is_empty() {
@@ -13706,8 +13797,9 @@ fn render_status(
         }
         OutputMode::Json => {
             let mut quota_json = tmpfs_quota_status_json(&tmpfs_quotas);
-            if let Some((_, sampled_at)) = &supplemented {
-                quota_json["daemon_sampled_at"] = json!(sampled_at);
+            if let Some(evidence) = &daemon_quotas {
+                quota_json["daemon_sampled_at"] = json!(evidence.sampled_at);
+                quota_json["source"] = json!(evidence.source);
             }
             // #16: actual ballast availability, not just configured totals.
             let ballast_availability = configured_ballast
@@ -14433,25 +14525,73 @@ fn status_mount_json(capacity: &Capacity, level: &str, free_pct: f64) -> Value {
     mount
 }
 
-/// Add observations outside the local reader's known UID scope. The calling
-/// UID stays authoritative even when its native result was an unlimited quota
-/// and therefore has no user row. Both readers must identify the same device.
-fn supplement_status_quota_users(
-    local: &TmpfsQuotaReport,
+struct StatusDaemonQuotas {
+    report: TmpfsQuotaReport,
+    sampled_at: chrono::DateTime<chrono::Utc>,
+    source: &'static str,
+}
+
+fn current_status_daemon_quotas(
     live_state: &Value,
     current_pid: Option<u32>,
     now: chrono::DateTime<chrono::Utc>,
-) -> Option<(TmpfsQuotaReport, chrono::DateTime<chrono::Utc>)> {
-    let native_uid = local.restricted_to_uid?;
+) -> Option<TmpfsQuotaState> {
     // Quota-only publications during a monitor sleep deliberately preserve
-    // last_updated. Only run identity and the quota sample's own age apply.
-    if !daemon_state_matches_run(live_state, current_pid) {
+    // last_updated. Require a live lock identity and the quota sample's own age.
+    if !daemon_state_matches_run(live_state, Some(current_pid?)) {
         return None;
     }
     let state: TmpfsQuotaState =
         serde_json::from_value(live_state.get("tmpfs_quotas")?.clone()).ok()?;
+    state.fresh_report_at(now)?;
+    Some(state)
+}
+
+/// Use fresh observations from the daemon when the local quota reader is still
+/// pending or failed, or to supplement its limited UID visibility. Completed
+/// local readings stay authoritative, including an unlimited caller quota with
+/// no user row. Daemon-only rows require current mount and device verification
+/// from the retained background reader; this function performs no native I/O.
+fn status_daemon_quotas(
+    local: &Result<&TmpfsQuotaReport, StatusQuotaIssue>,
+    state: &TmpfsQuotaState,
+    now: chrono::DateTime<chrono::Utc>,
+    mounts: &[storage_ballast_helper::platform::pal::MountPoint],
+    devices: Option<&HashMap<PathBuf, u64>>,
+) -> Option<StatusDaemonQuotas> {
     let daemon = state.fresh_report_at(now)?;
     let sampled_at = state.sampled_at?;
+    let local = match local {
+        Ok(local) => *local,
+        Err(issue) => {
+            let devices = devices?;
+            let mut report = daemon.clone();
+            report.mounts.retain(|mount| {
+                if mount.device_id.is_some() {
+                    return true;
+                }
+                report.issues.push(format!(
+                    "{}: daemon quota observation has no verified device identity",
+                    mount.mount_point.display(),
+                ));
+                false
+            });
+            retain_current_quota_mounts(&mut report, mounts, |path| devices.get(path).copied());
+            if report.mounts.is_empty() {
+                return None;
+            }
+            report.issues.push(format!(
+                "local quota observation {}: {issue}; using independently fresh daemon counters",
+                issue.status(),
+            ));
+            return Some(StatusDaemonQuotas {
+                report,
+                sampled_at,
+                source: "daemon_observation",
+            });
+        }
+    };
+    let native_uid = local.restricted_to_uid?;
     let mut combined = local.clone();
     let mut added = false;
     for mount in &mut combined.mounts {
@@ -14473,7 +14613,11 @@ fn supplement_status_quota_users(
             }
         }
     }
-    added.then_some((combined, sampled_at))
+    added.then_some(StatusDaemonQuotas {
+        report: combined,
+        sampled_at,
+        source: "native_and_daemon",
+    })
 }
 
 fn status_quota_mount<'a>(
@@ -23126,9 +23270,14 @@ mod tests {
             "tmpfs_quotas": state,
         });
         let pid = Some(42);
-        let (combined, sampled_at) =
-            supplement_status_quota_users(&local, &publication, pid, now).unwrap();
-        assert_eq!(sampled_at, now);
+        let supplement = |local: &TmpfsQuotaReport, publication: &Value, pid, now| {
+            let state = current_status_daemon_quotas(publication, pid, now)?;
+            status_daemon_quotas(&Ok(local), &state, now, &[], None)
+        };
+        let evidence = supplement(&local, &publication, pid, now).unwrap();
+        assert_eq!(evidence.sampled_at, now);
+        assert_eq!(evidence.source, "native_and_daemon");
+        let combined = evidence.report;
         assert_eq!(combined.issues, local.issues);
         // The caller's local unlimited result overrides its older daemon alarm.
         assert_eq!(combined.mounts[0].users.len(), 1);
@@ -23140,18 +23289,217 @@ mod tests {
         );
 
         let expiry = now + chrono::TimeDelta::seconds(30);
-        assert!(supplement_status_quota_users(&local, &publication, pid, expiry).is_none());
-        assert!(supplement_status_quota_users(&local, &publication, Some(43), now).is_none());
+        assert!(supplement(&local, &publication, pid, expiry).is_none());
+        assert!(supplement(&local, &publication, Some(43), now).is_none());
+        assert!(supplement(&local, &publication, None, now).is_none());
         publication["stopped_at"] = json!(now);
-        assert!(supplement_status_quota_users(&local, &publication, pid, now).is_none());
+        assert!(supplement(&local, &publication, pid, now).is_none());
         publication["stopped_at"] = Value::Null;
         for id in [Some(8), None] {
             local.mounts[0].device_id = id;
-            assert!(supplement_status_quota_users(&local, &publication, pid, now).is_none());
+            assert!(supplement(&local, &publication, pid, now).is_none());
         }
         local.mounts[0].device_id = Some(7);
         local.restricted_to_uid = None;
-        assert!(supplement_status_quota_users(&local, &publication, pid, now).is_none());
+        assert!(supplement(&local, &publication, pid, now).is_none());
+    }
+
+    fn status_daemon_quota_fixture(now: chrono::DateTime<chrono::Utc>) -> (Value, Vec<MountPoint>) {
+        let publication = json!({
+            "pid": 42,
+            // Quota-only publications need not refresh physical pressure.
+            "last_updated": now - chrono::TimeDelta::hours(2),
+            "tmpfs_quotas": {
+                "status": "known",
+                "sampled_at": now,
+                "report": {
+                    "mounts": [{
+                        "mount_point": "/dev/shm",
+                        "device_id": 7,
+                        "users": [{
+                            "uid": 1000,
+                            "user": "dev",
+                            "used_bytes": 1000,
+                            "block_hard_limit_bytes": 1000,
+                        }],
+                        "issues": [],
+                    }],
+                    "issues": [],
+                },
+            },
+        });
+        let mounts = vec![MountPoint {
+            path: "/dev/shm".into(),
+            device: "tmpfs".into(),
+            fs_type: "tmpfs".into(),
+            is_ram_backed: true,
+        }];
+        (publication, mounts)
+    }
+
+    #[test]
+    fn status_retains_daemon_quota_alarm_during_blocked_native_collection() {
+        use std::sync::mpsc;
+        use std::time::Instant;
+
+        let now = chrono::Utc::now();
+        let (publication, mounts) = status_daemon_quota_fixture(now);
+        let state = current_status_daemon_quotas(&publication, Some(42), now).unwrap();
+        let mut probe = StatusQuotaProbe::default();
+        let (release, blocked) = mpsc::channel();
+        probe.start(move || {
+            blocked.recv().unwrap();
+            Ok(TmpfsQuotaReport::default())
+        });
+        // The identity reader completed while native quota enumeration is
+        // still blocked. Feed its completed channel through the real consumer.
+        let (tx, rx) = mpsc::channel();
+        probe.device_pending = Some(rx);
+        tx.send((
+            Instant::now(),
+            HashMap::from([(PathBuf::from("/dev/shm"), 7)]),
+        ))
+        .unwrap();
+        probe.poll(Duration::ZERO);
+        let devices = probe.device_observation().unwrap();
+        let local = probe.observation(Duration::ZERO, &mounts);
+        assert!(matches!(&local, Err(StatusQuotaIssue::Pending)));
+        let evidence = status_daemon_quotas(&local, &state, now, &mounts, Some(&devices)).unwrap();
+        assert_eq!(evidence.sampled_at, now);
+        assert_eq!(evidence.source, "daemon_observation");
+        let view = Ok(&evidence.report);
+        let json = tmpfs_quota_status_json(&view);
+        assert_eq!(json["status"], "partial");
+        assert_eq!(json["mounts"][0]["users"][0]["uid"], 1000);
+        assert_eq!(json["mounts"][0]["users"][0]["used_bytes"], 1000);
+        assert!(json["issues"][0].as_str().unwrap().contains("pending"));
+        let quota = status_quota_mount(&view, Path::new("/dev/shm"), "tmpfs").unwrap();
+        let capacity = Capacity::from(FsStats {
+            mount_point: "/dev/shm".into(),
+            fs_type: "tmpfs".into(),
+            total_bytes: 1_000_000,
+            free_bytes: 900_000,
+            available_bytes: 900_000,
+            is_readonly: false,
+        });
+        assert_eq!(
+            status_mount_pressure(&capacity, true, None, Some(quota), &Config::default()),
+            Some(("green", "critical")),
+        );
+        assert!(tmpfs_quota_status_lines(&view).iter().any(|line| {
+            line.contains("/dev/shm") && line.contains("CRITICAL") && line.contains("uid 1000")
+        }));
+
+        // Once native collection completes, an old daemon alarm cannot replace
+        // its successful no-finite-quota observation.
+        release.send(()).unwrap();
+        let local = probe.observation(Duration::from_secs(5), &mounts);
+        assert!(local.as_ref().unwrap().mounts.is_empty());
+        assert!(status_daemon_quotas(&local, &state, now, &mounts, Some(&devices)).is_none());
+    }
+
+    #[test]
+    fn status_daemon_quota_fallback_requires_current_run_sample_and_device() {
+        let now = chrono::Utc::now();
+        let (mut publication, mut mounts) = status_daemon_quota_fixture(now);
+        let state = current_status_daemon_quotas(&publication, Some(42), now).unwrap();
+        let devices = HashMap::from([(PathBuf::from("/dev/shm"), 7)]);
+        for issue in [
+            StatusQuotaIssue::Pending,
+            StatusQuotaIssue::RefreshPending,
+            StatusQuotaIssue::Expired,
+            StatusQuotaIssue::Unavailable("permission denied".into()),
+        ] {
+            let issue_text = issue.to_string();
+            let local = Err(issue);
+            let evidence =
+                status_daemon_quotas(&local, &state, now, &mounts, Some(&devices)).unwrap();
+            assert!(evidence.report.mounts[0].pressured());
+            assert!(
+                evidence
+                    .report
+                    .issues
+                    .iter()
+                    .any(|issue| issue.contains(&issue_text))
+            );
+            assert!(status_daemon_quotas(&local, &state, now, &mounts, None).is_none());
+        }
+        let local = Err(StatusQuotaIssue::Pending);
+        for devices in [
+            HashMap::new(),
+            HashMap::from([(PathBuf::from("/dev/shm"), 8)]),
+        ] {
+            assert!(status_daemon_quotas(&local, &state, now, &mounts, Some(&devices)).is_none());
+        }
+        assert!(status_daemon_quotas(&local, &state, now, &[], Some(&devices)).is_none());
+        mounts[0].fs_type = "ext4".into();
+        assert!(status_daemon_quotas(&local, &state, now, &mounts, Some(&devices)).is_none());
+        mounts[0].fs_type = "tmpfs".into();
+        let mut unverified = state.clone();
+        unverified.report.mounts[0].device_id = None;
+        assert!(status_daemon_quotas(&local, &unverified, now, &mounts, Some(&devices)).is_none());
+
+        for invalid_time in [
+            now - chrono::TimeDelta::milliseconds(1),
+            now + chrono::TimeDelta::seconds(30),
+        ] {
+            assert!(current_status_daemon_quotas(&publication, Some(42), invalid_time).is_none());
+            assert!(
+                status_daemon_quotas(&local, &state, invalid_time, &mounts, Some(&devices))
+                    .is_none()
+            );
+        }
+        for pid in [None, Some(43)] {
+            assert!(current_status_daemon_quotas(&publication, pid, now).is_none());
+        }
+        publication["stopped_at"] = json!(now);
+        assert!(current_status_daemon_quotas(&publication, Some(42), now).is_none());
+        publication["stopped_at"] = Value::Null;
+        for status in ["pending", "unavailable", "stale"] {
+            publication["tmpfs_quotas"]["status"] = json!(status);
+            assert!(current_status_daemon_quotas(&publication, Some(42), now).is_none());
+        }
+    }
+
+    #[test]
+    fn status_quota_device_reader_is_nonblocking_single_slot_and_expires() {
+        use std::sync::mpsc;
+        use std::time::Instant;
+
+        let mut probe = StatusQuotaProbe::default();
+        let (release, blocked) = mpsc::channel();
+        probe.start_device_probe(move || {
+            blocked.recv().unwrap();
+            HashMap::from([(PathBuf::from("/dev/shm"), 7)])
+        });
+        for _ in 0..3 {
+            probe.start_device_probe(|| panic!("a blocked identity reader retains its slot"));
+            assert!(probe.device_observation().is_none());
+            assert!(probe.device_pending.is_some());
+        }
+        release.send(()).unwrap();
+        let (_, devices) = probe
+            .device_pending
+            .take()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(devices.get(Path::new("/dev/shm")), Some(&7));
+
+        let (tx, rx) = mpsc::channel();
+        probe.device_pending = Some(rx);
+        tx.send((
+            Instant::now()
+                .checked_sub(StatusQuotaProbe::MAX_AGE)
+                .unwrap(),
+            devices,
+        ))
+        .unwrap();
+        assert!(
+            probe.device_observation().is_none(),
+            "late identity checks cannot renew old evidence"
+        );
+        assert!(probe.device_pending.is_none());
     }
 
     #[test]

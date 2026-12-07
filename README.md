@@ -1924,7 +1924,12 @@ refresh failure as partial coverage.
 When the local quota probe can read only the calling user's counters,
 `sbh status` also shows other users observed by the running daemon on the
 same tmpfs device. The quota section identifies the daemon sample time.
-The caller's own counters always come from the local probe.
+Completed local counters take precedence, including an unlimited quota for the
+caller. If the local probe is still pending, has expired, or fails, status can
+use the running daemon's independently fresh counters after checking the
+current tmpfs mount and device identity. This fallback retains the local
+observation gap as partial coverage and identifies its source and sample time
+in JSON. It never extends the original 30-second freshness deadline.
 
 Quota collection stops admitting new inventory and quota reads after a
 10-second budget, preserving already verified counters and naming the mounts
