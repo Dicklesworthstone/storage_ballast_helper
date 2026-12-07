@@ -17,6 +17,7 @@ use parking_lot::Mutex;
 use crate::ballast::coordinator::BallastReplenishment;
 use crate::ballast::manager::ProvisionReport;
 use crate::core::errors::Result;
+use crate::daemon::recovery_probe::RecoveryHolds;
 use crate::platform::types::MemoryPressureLevel;
 
 /// Expired monitor evidence cannot authorize another allocation chunk.
@@ -28,7 +29,7 @@ const MAX_REFILL_WORKERS: usize = 2;
 type ReplenishmentResult = (BallastReplenishment, Result<ProvisionReport>);
 
 struct Permission {
-    cancelled: AtomicBool,
+    cancelled: Arc<AtomicBool>,
     observed_at: Mutex<Instant>,
     shutdown: Arc<AtomicBool>,
 }
@@ -57,9 +58,15 @@ pub(super) struct BallastReplenisher {
     workers: Vec<Worker>,
     last_started: Option<PathBuf>,
     memory_suppressed: AtomicBool,
+    recovery_holds: Arc<RecoveryHolds>,
 }
 
 impl BallastReplenisher {
+    pub(super) fn with_recovery_holds(mut self, recovery_holds: Arc<RecoveryHolds>) -> Self {
+        self.recovery_holds = recovery_holds;
+        self
+    }
+
     /// Reserve writes are optional maintenance during a memory emergency.
     /// An observed escalation vetoes growth even while behavior hysteresis
     /// defers its cell; recovery waits until that cell has also recovered.
@@ -129,10 +136,21 @@ impl BallastReplenisher {
         }
         let mount = mount.to_path_buf();
         let permission = Arc::new(Permission {
-            cancelled: AtomicBool::new(false),
+            cancelled: Arc::new(AtomicBool::new(false)),
             observed_at: Mutex::new(now),
             shutdown,
         });
+        let (directory, device_id) = task.allocation_surface();
+        // Register and check existing holds under the same recovery lock.
+        // A native refusal cancels the worker at once, including through a
+        // same-device alias, without waiting for the next monitor tick. The
+        // captured device also covers a pool directory not yet created.
+        if !self.recovery_holds.register_stop(
+            &[(directory.to_path_buf(), device_id)],
+            &permission.cancelled,
+        ) {
+            return Ok(false);
+        }
         let worker_permission = Arc::clone(&permission);
         let handle = std::thread::Builder::new()
             .name("sbh-ballast-refill".into())
@@ -235,7 +253,9 @@ mod tests {
     struct BlockingPlatform {
         inner: MockPlatform,
         block_next: AtomicBool,
+        block_allocation: AtomicBool,
         calls: AtomicUsize,
+        allocations: AtomicUsize,
         entered: crossbeam_channel::Sender<()>,
         release: crossbeam_channel::Receiver<()>,
     }
@@ -268,6 +288,20 @@ mod tests {
 
         fn service_manager(&self) -> Box<dyn ServiceManager> {
             self.inner.service_manager()
+        }
+
+        fn preallocate_open_file(
+            &self,
+            file: &std::fs::File,
+            path: &Path,
+            size: u64,
+        ) -> Result<()> {
+            self.allocations.fetch_add(1, Ordering::Relaxed);
+            if self.block_allocation.swap(false, Ordering::AcqRel) {
+                let _ = self.entered.send(());
+                let _ = self.release.recv();
+            }
+            crate::platform::current().preallocate_open_file(file, path, size)
         }
     }
 
@@ -308,7 +342,9 @@ mod tests {
                     PlatformPaths::default(),
                 ),
                 block_next: AtomicBool::new(false),
+                block_allocation: AtomicBool::new(false),
                 calls: AtomicUsize::new(0),
+                allocations: AtomicUsize::new(0),
                 entered: entered_tx,
                 release: release_rx,
             });
@@ -341,6 +377,16 @@ mod tests {
                 .unwrap()
         }
 
+        fn growth_task(&self, initial: bool) -> BallastReplenishment {
+            if initial {
+                self.coordinator
+                    .prepare_initial_provision(self.directory.path())
+                    .unwrap()
+            } else {
+                self.task()
+            }
+        }
+
         fn wait_for_probe(&self) {
             self.entered.recv_timeout(Duration::from_secs(10)).unwrap();
         }
@@ -355,6 +401,177 @@ mod tests {
             assert!(Instant::now() < deadline, "refill worker did not finish");
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn recovery_refuses_new_growth_before_native_work_or_attempt_accounting() {
+        for initial in [false, true] {
+            for known_device in [false, true] {
+                let mut fixture = Fixture::new();
+                let task = fixture.growth_task(initial);
+                let (directory, device) = task.allocation_surface();
+                let directory = directory.to_path_buf();
+                let device = device.unwrap();
+                assert!(!directory.exists(), "fixture begins with a missing pool");
+                // An unresolved refusal in the parent covers creation of the
+                // absent pool. A known refusal covers other names for its device.
+                let failed_path = if known_device {
+                    fixture.directory.path().join("other-alias/failed-entry")
+                } else {
+                    directory.parent().unwrap().to_path_buf()
+                };
+                let holds = Arc::new(RecoveryHolds::default());
+                let failed_at = Instant::now();
+                assert!(holds.note_failure(
+                    &failed_path,
+                    known_device.then_some(device),
+                    failed_at,
+                ));
+                let mut worker =
+                    BallastReplenisher::default().with_recovery_holds(Arc::clone(&holds));
+                let calls = fixture.platform.calls.load(Ordering::Relaxed);
+                assert!(
+                    !worker
+                        .start(task, Arc::new(AtomicBool::new(false)), Instant::now())
+                        .unwrap()
+                );
+                assert!(!worker.busy());
+                assert!(worker.last_started.is_none());
+                assert_eq!(fixture.platform.calls.load(Ordering::Relaxed), calls);
+                assert_eq!(fixture.platform.allocations.load(Ordering::Relaxed), 0);
+                assert!(!directory.exists());
+
+                if !known_device {
+                    assert!(holds.resolve_path(&failed_path, failed_at, device));
+                }
+                assert!(holds.release(holds.generation(device)));
+                assert!(
+                    worker
+                        .start(
+                            fixture.growth_task(initial),
+                            Arc::new(AtomicBool::new(false)),
+                            Instant::now(),
+                        )
+                        .unwrap()
+                );
+                let (task, report) = finish(&mut worker);
+                assert_eq!(report.unwrap().files_created, if initial { 2 } else { 1 });
+                assert!(fixture.coordinator.finish_replenishment(task));
+            }
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn native_recovery_cancels_paused_growth_without_a_monitor_tick() {
+        for initial in [false, true] {
+            for allocation in [false, true] {
+                for failure in ["device_alias", "ancestor", "descendant", "promoted_alias"] {
+                    let fixture = Fixture::new();
+                    let task = fixture.growth_task(initial);
+                    let (directory, device) = task.allocation_surface();
+                    let directory = directory.to_path_buf();
+                    let device = device.unwrap();
+                    let holds = Arc::new(RecoveryHolds::default());
+                    let mut worker =
+                        BallastReplenisher::default().with_recovery_holds(Arc::clone(&holds));
+                    if allocation {
+                        fixture
+                            .platform
+                            .block_allocation
+                            .store(true, Ordering::Release);
+                    } else {
+                        fixture.platform.block_next.store(true, Ordering::Release);
+                    }
+                    assert!(
+                        worker
+                            .start(task, Arc::new(AtomicBool::new(false)), Instant::now())
+                            .unwrap()
+                    );
+                    fixture.wait_for_probe();
+                    let failed_path = match failure {
+                        "ancestor" => directory.parent().unwrap().to_path_buf(),
+                        "descendant" => directory.join("failed-entry"),
+                        _ => fixture.directory.path().join("other-alias/failed-entry"),
+                    };
+                    let failed_at = Instant::now();
+                    assert!(holds.note_failure(
+                        &failed_path,
+                        (failure == "device_alias").then_some(device),
+                        failed_at,
+                    ));
+                    if failure == "promoted_alias" {
+                        assert!(
+                            worker.active_mounts().next().is_some(),
+                            "an unidentified unrelated path cannot stop this pool",
+                        );
+                        assert!(holds.resolve_path(&failed_path, failed_at, device));
+                    }
+                    assert!(worker.active_mounts().next().is_none(), "{failure}");
+                    assert!(worker.busy(), "native work retains its occupied slot");
+                    assert!(worker.poll().is_none());
+
+                    if matches!(failure, "ancestor" | "descendant") {
+                        assert!(holds.resolve_path(&failed_path, failed_at, device));
+                    }
+                    assert!(holds.release(holds.generation(device)));
+                    worker.observe_with_refusals(
+                        &HashSet::from([fixture.directory.path().to_path_buf()]),
+                        &HashSet::new(),
+                        Instant::now(),
+                    );
+                    assert!(worker.active_mounts().next().is_none());
+                    assert!(
+                        !worker
+                            .start(
+                                fixture.growth_task(initial),
+                                Arc::new(AtomicBool::new(false)),
+                                Instant::now(),
+                            )
+                            .unwrap(),
+                        "successful recovery cannot replace a still-occupied worker",
+                    );
+                    fixture.release.send(()).unwrap();
+                    let (_, report) = finish(&mut worker);
+                    let report = report.unwrap();
+                    assert_eq!(
+                        report.files_created, 0,
+                        "{failure}; allocation={allocation}"
+                    );
+                    assert!(report.created.is_empty());
+                    assert!(!directory.join("SBH_BALLAST_FILE_00001.dat").exists());
+                    assert!(!directory.join("SBH_BALLAST_FILE_00002.dat").exists());
+                    assert_eq!(
+                        fixture.platform.allocations.load(Ordering::Relaxed),
+                        usize::from(allocation),
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn recovery_on_an_independent_device_does_not_stop_reserve_growth() {
+        let fixture = Fixture::new();
+        let task = fixture.task();
+        let device = task.allocation_surface().1.unwrap();
+        let holds = Arc::new(RecoveryHolds::default());
+        let mut worker = BallastReplenisher::default().with_recovery_holds(Arc::clone(&holds));
+        fixture.platform.block_next.store(true, Ordering::Release);
+        assert!(
+            worker
+                .start(task, Arc::new(AtomicBool::new(false)), Instant::now())
+                .unwrap()
+        );
+        fixture.wait_for_probe();
+        holds.note_failure(
+            Path::new("/independent-device/failure"),
+            Some(device ^ 1),
+            Instant::now(),
+        );
+        assert!(worker.active_mounts().next().is_some());
+        fixture.release.send(()).unwrap();
+        assert_eq!(finish(&mut worker).1.unwrap().files_created, 1);
     }
 
     #[test]

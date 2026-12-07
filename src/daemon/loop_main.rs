@@ -7302,10 +7302,12 @@ impl MonitoringDaemon {
             startup_pool_history,
             initial_provision: HashSet::new(),
             ballast_releaser: BallastReleaser::default(),
-            ballast_replenisher: BallastReplenisher::default(),
+            ballast_replenisher: BallastReplenisher::default()
+                .with_recovery_holds(Arc::clone(&shared_executor_config.recovery_holds)),
             ballast_growth_completed: HashMap::new(),
             ballast_growth_routes: HashMap::new(),
-            ballast_control: BallastControlWorkers::default(),
+            ballast_control: BallastControlWorkers::default()
+                .with_recovery_holds(Arc::clone(&shared_executor_config.recovery_holds)),
             ballast_reserve_monitor: BallastReserveMonitor::default(),
             ballast_refill_blockers: HashMap::new(),
             release_controller,

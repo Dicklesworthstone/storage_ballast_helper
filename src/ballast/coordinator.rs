@@ -566,6 +566,13 @@ impl BallastReplenishment {
         &self.pool.mount_point
     }
 
+    /// The captured allocation surface, including the device on which a
+    /// missing pool directory may be created. Reading this performs no I/O;
+    /// the worker still revalidates the native binding before every write.
+    pub(crate) fn allocation_surface(&self) -> (&Path, Option<u64>) {
+        (&self.pool.ballast_dir, self.pool.refill_device)
+    }
+
     pub(crate) fn run(&mut self, still_allowed: &dyn Fn() -> bool) -> Result<ProvisionReport> {
         self.run_with_headroom(still_allowed, None)
     }
