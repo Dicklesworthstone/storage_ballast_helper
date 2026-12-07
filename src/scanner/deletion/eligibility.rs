@@ -9,6 +9,9 @@ use std::io::ErrorKind;
 use std::path::Path;
 
 use super::{CandidacyScore, DecisionAction, DeletionConfig, SkipReason};
+use crate::scanner::patterns::{
+    OpaqueTreeDisposition, SWIFTPM_BUILD_PRODUCTS, classify_swiftpm_tree,
+};
 use crate::scanner::protection;
 
 pub(super) fn check(candidate: &CandidacyScore, config: &DeletionConfig) -> Result<(), SkipReason> {
@@ -109,6 +112,14 @@ fn check_path(candidate: &CandidacyScore, config: &DeletionConfig) -> Result<(),
         {
             check_go_cache(&normalized)?;
         }
+    }
+    // A scored SwiftPM product can outlive its workspace or build plan. Bind
+    // approval to the physical product layout again at the mutation boundary.
+    if candidate.classification.pattern_name == SWIFTPM_BUILD_PRODUCTS
+        && !classify_swiftpm_tree(&normalized)
+            .is_some_and(|tree| tree.disposition == OpaqueTreeDisposition::CandidateOpaque)
+    {
+        return Err(SkipReason::Vetoed);
     }
     // A standalone incremental root needs a current structural proof and
     // idle compiler locks, regardless of a public candidate's supplied label.
@@ -799,6 +810,29 @@ mod tests {
                 );
                 assert!(!QuarantineStore::under(dir.path()).root().exists());
             }
+        }
+    }
+
+    #[test]
+    fn swiftpm_layout_disappearing_after_preflight_blocks_both_mutations() {
+        for mode in [DeletionMode::Unlink, DeletionMode::Quarantine] {
+            let dir = scratch();
+            let workspace = dir.path().join(".build");
+            let products = workspace.join("arm64-apple-macosx/debug");
+            fs::create_dir_all(&products).unwrap();
+            fs::write(dir.path().join("Package.swift"), "// swift-tools-version: 6.0").unwrap();
+            fs::write(workspace.join("debug.yaml"), "").unwrap();
+            fs::write(products.join("description.json"), "{}").unwrap();
+            let payload = products.join("program.o");
+            fs::write(&payload, PAYLOAD).unwrap();
+
+            let mut item = candidate(&products);
+            item.classification = classify_swiftpm_tree(&products).unwrap().classification;
+            let executor = DeletionExecutor::new(config(dir.path(), mode), None);
+            assert!(executor.explain_preflight(&item, None).is_ok());
+            fs::rename(workspace.join("debug.yaml"), workspace.join("saved.yaml")).unwrap();
+            assert_checked_refusal(&executor, &item, mode, SkipReason::Vetoed);
+            assert_eq!(fs::read(payload).unwrap(), PAYLOAD);
         }
     }
 

@@ -379,7 +379,7 @@ fn classify_opaque_tree_with_context(
 /// alongside the compiled products. Only a configuration's products are an
 /// opaque candidate. A plugin-tools.db at the workspace root consequently
 /// cannot masquerade as a database inside a compiled product.
-fn classify_swiftpm_tree(path: &Path) -> Option<OpaqueTreeClassification> {
+pub(super) fn classify_swiftpm_tree(path: &Path) -> Option<OpaqueTreeClassification> {
     let name = path.file_name()?.to_str()?;
     let is_products = matches!(name, "debug" | "release");
     let workspace = match name {
