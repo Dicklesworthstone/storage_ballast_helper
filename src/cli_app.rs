@@ -83,6 +83,7 @@ use storage_ballast_helper::scanner::deletion::{
     DeletionExecutor, DeletionMode, DeletionPlan, DeletionReport, SkipCheck, SkipReason,
 };
 use storage_ballast_helper::scanner::engine::{ScannerEngine, SelectedScannerEngine};
+use storage_ballast_helper::scanner::patterns::SWIFTPM_BUILD_PRODUCTS;
 use storage_ballast_helper::scanner::patterns::{
     ArtifactCategory, ArtifactPatternRegistry, OpaqueTreeDisposition,
 };
@@ -16000,9 +16001,9 @@ fn scan_report_rows(
     };
     for (mut entry, rejection) in entries.into_iter().zip(rejections) {
         if rejection != WalkRejection::Admitted {
-            if is_report_only_scan_entry(&entry) {
-                rows.report_only.push(entry);
-            } else if explain {
+            let report_only = is_report_only_scan_entry(&entry)
+                || entry.score.classification.pattern_name == SWIFTPM_BUILD_PRODUCTS;
+            if report_only || explain {
                 let reason = entry.score.veto_reason.get_or_insert_with(|| {
                     if rejection == WalkRejection::Uncovered {
                         "cleanup scope contains a directory the scan could not cover".into()
@@ -16016,7 +16017,13 @@ fn scan_report_rows(
                 });
                 entry.trace.veto_reason = Some(reason.to_string());
                 entry.trace.final_action = "Keep".to_string();
-                rows.rejected.push(entry);
+                if report_only {
+                    entry.score.decision.action =
+                        storage_ballast_helper::scanner::scoring::DecisionAction::Keep;
+                    rows.report_only.push(entry);
+                } else {
+                    rows.rejected.push(entry);
+                }
             }
         } else if entry.score.total_score >= min_score {
             rows.candidates.push(entry);
@@ -16318,6 +16325,7 @@ fn run_scan(cli: &Cli, args: &ScanArgs) -> Result<(), CliError> {
         })
         .count();
 
+    let visibility_gap = cli_visibility_gap();
     let scored_entries = entries
         .iter()
         .filter_map(|entry| {
@@ -16349,6 +16357,14 @@ fn run_scan(cli: &Cli, args: &ScanArgs) -> Result<(), CliError> {
             } else {
                 false
             };
+
+            // A plain inventory can measure products without a process survey,
+            // but known missing visibility must not turn them into reclaimable bytes.
+            if candidate.classification.pattern_name == SWIFTPM_BUILD_PRODUCTS
+                && let Some(reason) = visibility_gap
+            {
+                candidate.active_references.mark_incomplete(reason);
+            }
 
             let (observation, sacred_overlaps) = score_candidate_with_deferred_sacred_check(
                 entry,
@@ -29541,6 +29557,35 @@ mod tests {
         };
         let trace = build_scan_trace(&input, &score, 0, false, &[]);
         ScoredScanEntry { score, trace }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn swiftpm_held_products_are_reported_separately_from_reclaimable_capacity() {
+        use storage_ballast_helper::scanner::scoring::DecisionAction;
+
+        let mut products =
+            cli_filesystem_candidate("/pkg/.build/arm64-apple-macosx/debug", 1, 7, 900);
+        products.classification.pattern_name = SWIFTPM_BUILD_PRODUCTS.into();
+        // The candidate itself scored well, but the completed walk held its scope.
+        let rows = scan_report_rows(
+            vec![observed_scan_entry(products)],
+            vec![WalkRejection::Veto],
+            0.0,
+            10,
+            false,
+        );
+        assert!(rows.candidates.is_empty());
+        assert_eq!(rows.report_only.len(), 1);
+        let report = &rows.report_only[0].score;
+        assert_eq!(report.size_bytes, 900);
+        assert_eq!(report.decision.action, DecisionAction::Keep);
+        assert!(
+            report
+                .veto_reason
+                .as_deref()
+                .is_some_and(|why| why.contains("overlaps"))
+        );
     }
 
     #[cfg(unix)]

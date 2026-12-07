@@ -9,6 +9,9 @@ use std::time::SystemTime;
 
 use crate::platform::cleanup_catalog::{self, CleanupConfidence, CleanupRule, ReclaimCommand};
 
+/// Pattern used for a verified SwiftPM build configuration.
+pub const SWIFTPM_BUILD_PRODUCTS: &str = "swiftpm-build-products";
+
 /// High-level artifact category used by the scorer and CLI reports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArtifactCategory {
@@ -272,6 +275,10 @@ fn classify_opaque_tree_with_context(
         ));
     }
 
+    if let Some(opaque) = classify_swiftpm_tree(path) {
+        return Some(opaque);
+    }
+
     // A relocated CARGO_INCREMENTAL root has neither Cargo's target markers
     // nor a predictable basename. The complete compiler layout and metadata
     // headers are the evidence; the deletion boundary separately locks it.
@@ -366,6 +373,56 @@ fn classify_opaque_tree_with_context(
     }
 
     None
+}
+
+/// SwiftPM keeps dependency checkouts, repositories and its build databases
+/// alongside the compiled products. Only a configuration's products are an
+/// opaque candidate. A plugin-tools.db at the workspace root consequently
+/// cannot masquerade as a database inside a compiled product.
+fn classify_swiftpm_tree(path: &Path) -> Option<OpaqueTreeClassification> {
+    let name = path.file_name()?.to_str()?;
+    let is_products = matches!(name, "debug" | "release");
+    let workspace = match name {
+        ".build" => path,
+        "checkouts" | "repositories" | "artifacts" | "plugins" => path.parent()?,
+        "debug" | "release" => path.parent()?.parent()?,
+        _ => return None,
+    };
+    if workspace.file_name()? != ".build" {
+        return None;
+    }
+
+    let real_file = |file: &Path| file.symlink_metadata().is_ok_and(|meta| meta.is_file());
+    let real_dir = |dir: &Path| dir.symlink_metadata().is_ok_and(|meta| meta.is_dir());
+    if !real_dir(workspace) || !real_file(&workspace.parent()?.join("Package.swift")) {
+        return None;
+    }
+    if name == ".build" {
+        return Some(OpaqueTreeClassification::signal_only(
+            "SwiftPM workspace contains both build products and dependency state",
+        ));
+    }
+    if !is_products {
+        return Some(OpaqueTreeClassification::protected(
+            "SwiftPM dependency or plugin storage is outside the product directory",
+        ));
+    }
+    let triple = path.parent()?;
+    let triple_name = triple.file_name()?.to_str()?;
+    if triple_name.split('-').count() < 3
+        || !real_dir(triple)
+        || !real_dir(path)
+        || !real_file(&workspace.join(format!("{name}.yaml")))
+        || !real_file(&path.join("description.json"))
+    {
+        return None;
+    }
+    Some(OpaqueTreeClassification::candidate(
+        "SwiftPM build configuration with a package manifest, build plan and product description",
+        SWIFTPM_BUILD_PRODUCTS,
+        ArtifactCategory::BuildOutput,
+        0.93,
+    ))
 }
 
 fn classify_rustc_incremental_cache(path: &Path) -> Option<OpaqueTreeClassification> {
@@ -1217,6 +1274,10 @@ impl ArtifactPatternRegistry {
         let normalized = name_os.to_string_lossy().to_lowercase();
         if is_agent_harness_dir_name(&normalized) {
             return (ArtifactClassification::unknown(), None);
+        }
+
+        if let Some(opaque) = classify_swiftpm_tree(path) {
+            return (opaque.classification, None);
         }
 
         // The legacy walker and direct registry callers need the same
@@ -2412,6 +2473,82 @@ mod tests {
             registry.classify(Path::new("node_modules"), StructuralSignals::default());
         assert_eq!(classification.category, ArtifactCategory::NodeModules);
         assert!(classification.combined_confidence > 0.60);
+    }
+
+    #[test]
+    fn swiftpm_reports_product_directories_apart_from_workspace_databases_and_checkouts() {
+        use std::fs;
+
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join(".build");
+        let triple = workspace.join("arm64-apple-macosx");
+        let products = triple.join("debug");
+        fs::create_dir_all(&products).unwrap();
+        fs::write(
+            temp.path().join("Package.swift"),
+            "// swift-tools-version: 6.0",
+        )
+        .unwrap();
+        fs::write(workspace.join("plugin-tools.db"), "").unwrap();
+        fs::write(workspace.join("debug.yaml"), "").unwrap();
+        fs::write(products.join("description.json"), "{}").unwrap();
+        let classify = |path: &Path| classify_opaque_tree(path, OpaqueTreeContext::default());
+        assert_eq!(
+            classify(&workspace).unwrap().disposition,
+            OpaqueTreeDisposition::SignalOnly
+        );
+        for name in ["checkouts", "repositories", "artifacts", "plugins"] {
+            let store = workspace.join(name);
+            fs::create_dir(&store).unwrap();
+            assert_eq!(
+                classify(&store).unwrap().disposition,
+                OpaqueTreeDisposition::ProtectedOpaque
+            );
+        }
+        let candidate = classify(&products).unwrap();
+        assert_eq!(
+            candidate.disposition,
+            OpaqueTreeDisposition::CandidateOpaque
+        );
+        assert_eq!(
+            candidate.classification.category,
+            ArtifactCategory::BuildOutput
+        );
+        let registry = ArtifactPatternRegistry::default();
+        assert_eq!(
+            registry.classify(&products, StructuralSignals::default()),
+            candidate.classification
+        );
+
+        let catalog = crate::platform::sacred_catalog::cross_platform_sacred_paths();
+        assert!(
+            crate::scanner::protection::find_sacred_overlaps(&products, catalog)
+                .unwrap()
+                .is_empty()
+        );
+        fs::write(products.join("customer.db"), "").unwrap();
+        assert!(
+            !crate::scanner::protection::find_sacred_overlaps(&products, catalog)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            !crate::scanner::protection::find_sacred_overlaps(&workspace, catalog)
+                .unwrap()
+                .is_empty()
+        );
+
+        fs::rename(
+            products.join("description.json"),
+            products.join("other.json"),
+        )
+        .unwrap();
+        assert!(classify(&products).is_none());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("other.json", products.join("description.json")).unwrap();
+            assert!(classify(&products).is_none());
+        }
     }
 
     #[test]

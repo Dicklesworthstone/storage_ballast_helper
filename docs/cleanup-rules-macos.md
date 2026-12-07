@@ -174,3 +174,14 @@ sbh clean /private/tmp --dry-run
 Read `candidates`, `protected_paths`, sacred-overlap reasons, active-reference
 visibility, and dry-run plans before enabling daemon cleanup in enforcing policy
 modes.
+
+## Swift Package Manager build products
+
+Use `sbh scan /path/to/package/.build --explain` to inventory SwiftPM build
+products. The scanner measures each physical `.build/<target-triple>/debug` or
+`release` directory when it finds the package manifest, the matching build
+plan, and the product description. The workspace database, plugin tools,
+dependency repositories and checkouts sit outside these product directories.
+A protected file inside a product still vetoes removal. When the walk holds a
+product or the caller lacks process visibility, the scan lists its size and
+reason under report-only locations.
