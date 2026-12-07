@@ -13,13 +13,16 @@ use std::time::Duration;
 
 use crate::core::config::ScoringConfig;
 use crate::platform::cleanup_catalog::{CleanupConfidence, CleanupRule, ReclaimCommand};
+use crate::platform::types::{SacredPath, SacredPathSource};
 use crate::platform::{linux, macos};
 use crate::scanner::patterns::{
     ArtifactCategory, ArtifactClassification, StructuralSignals, is_cargo_registry_internal_path,
     is_obvious_build_artifact_basename, is_uv_cache_internal_path, within_protected_swiftpm_store,
 };
-use crate::scanner::protection::SacredOverlap;
-use crate::scanner::walker::FsIdentity;
+use crate::scanner::protection::{
+    SacredOverlap, SacredOverlapKind, StowawayScanConfig, find_sacred_overlaps_with_config,
+};
+use crate::scanner::walker::{FsEntryKind, FsIdentity, identity_for_path};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ScoringWeights {
@@ -564,20 +567,98 @@ impl ScoringEngine {
         sacred_overlaps: &[SacredOverlap],
     ) -> WalkScore {
         let markers = entry.source_container_markers(&input.classification);
+        self.score_walked_source_container_with_markers(
+            entry,
+            input,
+            urgency,
+            sacred_overlaps,
+            markers,
+        )
+    }
+
+    /// Inspect the supplied protection catalog before scoring a walked entry.
+    /// A verified SwiftPM workspace database can have a narrower boundary only
+    /// after a full bounded probe retains all independent protection rules.
+    /// The overlap-only API cannot establish that evidence and stays conservative.
+    pub fn score_walked_with_sacred_catalog(
+        &self,
+        entry: &crate::scanner::walker::WalkEntry,
+        input: &CandidateInput,
+        urgency: f64,
+        sacred_paths: &[SacredPath],
+        containment_config: StowawayScanConfig,
+    ) -> crate::core::errors::Result<(WalkScore, Vec<SacredOverlap>)> {
+        let mut overlaps =
+            find_sacred_overlaps_with_config(&input.path, sacred_paths, containment_config)?;
+        let mut markers = entry.source_container_markers(&input.classification);
+        if entry.path == input.path && !markers.is_empty() {
+            let workspace = input.path.join(".build");
+            let manifest = input.path.join("Package.swift");
+            let databases = ["build.db", "plugin-tools.db"].map(|name| workspace.join(name));
+            let workspace_database_match = overlaps.iter().any(|overlap| {
+                overlap.kind == SacredOverlapKind::ContainsSacred
+                    && overlap.source == SacredPathSource::Builtin
+                    && overlap.pattern == "*.db"
+                    && databases.contains(&overlap.matched_path)
+            });
+            if workspace_database_match
+                && crate::scanner::patterns::classify_swiftpm_tree(&workspace).is_some()
+                && let Ok(manifest_id) = identity_for_path(&manifest, false)
+                && manifest_id.kind == FsEntryKind::File
+            {
+                // The initial first-match result may hide customer databases,
+                // operator rules on the same path, or a truncated remainder.
+                // Keep the original entry/directory budgets and fail closed on
+                // every independent match from this complete bounded probe.
+                overlaps = find_sacred_overlaps_with_config(
+                    &input.path,
+                    sacred_paths,
+                    StowawayScanConfig {
+                        stop_after_first: false,
+                        ..containment_config
+                    },
+                )?;
+                // Only these two SwiftPM-owned databases have a known sibling
+                // boundary. A symlink, unreadable file, or any other database
+                // remains an independent veto of the entire source container.
+                for database in databases {
+                    if let Ok(identity) = identity_for_path(&database, false)
+                        && identity.kind == FsEntryKind::File
+                    {
+                        markers.push((database, identity));
+                    }
+                }
+                markers.push((manifest, manifest_id));
+            }
+        }
+        let score = self
+            .score_walked_source_container_with_markers(entry, input, urgency, &overlaps, markers);
+        Ok((score, overlaps))
+    }
+
+    fn score_walked_source_container_with_markers(
+        &self,
+        entry: &crate::scanner::walker::WalkEntry,
+        input: &CandidateInput,
+        urgency: f64,
+        sacred_overlaps: &[SacredOverlap],
+        markers: Vec<(PathBuf, FsIdentity)>,
+    ) -> WalkScore {
         if entry.path != input.path || markers.is_empty() {
             return WalkScore::new(
                 self.score_candidate_with_sacred_overlaps(input, urgency, sacred_overlaps),
                 entry,
             );
         }
-        // A built-in match on the directly observed marker has the identical
-        // boundary. All other sacred matches, including truncated scans and
-        // protected ancestors, retain their recursive protection.
+        // A built-in match on a directly observed marker, or a workspace file
+        // witnessed after the full catalog probe, has the identical boundary.
+        // All other sacred matches, including truncated scans and protected
+        // ancestors, retain their recursive protection.
         let independent = sacred_overlaps
             .iter()
             .filter(|overlap| {
-                !(overlap.kind == crate::scanner::protection::SacredOverlapKind::ContainsSacred
-                    && overlap.source == crate::platform::types::SacredPathSource::Builtin
+                !(overlap.kind == SacredOverlapKind::ContainsSacred
+                    && overlap.source == SacredPathSource::Builtin
                     && markers
                         .iter()
                         .any(|(path, _)| path == &overlap.matched_path))

@@ -1227,7 +1227,9 @@ pub fn scan_stowaways_bounded(
                         source: rule.source,
                         reason: rule.reason.clone(),
                     });
-                    return config.stop_after_first;
+                    if config.stop_after_first {
+                        return true;
+                    }
                 }
             }
             false

@@ -16148,11 +16148,14 @@ where
         return (WalkScore::new(base_score, entry), Vec::new());
     }
 
-    match protection::find_sacred_overlaps(&input.path, sacred_paths) {
-        Ok(overlaps) => {
-            let score = engine.score_walked_source_container(entry, input, urgency, &overlaps);
-            (score, overlaps)
-        }
+    match engine.score_walked_with_sacred_catalog(
+        entry,
+        input,
+        urgency,
+        sacred_paths,
+        protection::StowawayScanConfig::default(),
+    ) {
+        Ok(result) => result,
         Err(err) => (
             WalkScore::new(
                 engine.hard_veto(input, format!("sacred overlap check failed: {err}")),
