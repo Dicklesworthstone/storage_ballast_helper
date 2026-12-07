@@ -637,8 +637,11 @@ pub fn run_update_sequence(opts: &UpdateOptions) -> UpdateReport {
     // Step 3b: Resolve which published asset layout this release actually
     // uses (versioned tarball, legacy tarball, or raw binary + SHA256SUMS).
     // Guessing one name is how every v0.5.x updater 404'd.
-    let resolved_asset = if matches!(target.source, TargetMetadataSource::OfflineBundle) {
-        None
+    let (resolved_asset, online_signature) = if matches!(
+        target.source,
+        TargetMetadataSource::OfflineBundle
+    ) {
+        (None, OnlineSignature::Absent)
     } else {
         match fetch_release_asset_names(&contract, &target.target_tag) {
             Ok(names) => {
@@ -661,14 +664,19 @@ pub fn run_update_sequence(opts: &UpdateOptions) -> UpdateReport {
                     "Resolved release asset {} ({:?} layout, checksum from {})",
                     asset.asset_name, asset.layout, asset.checksum_name
                 ));
-                Some(asset)
+                let signature = if names.contains(&asset.sigstore_bundle_name()) {
+                    OnlineSignature::Published
+                } else {
+                    OnlineSignature::Absent
+                };
+                (Some(asset), signature)
             }
             Err(e) => {
                 report.step_ok(format!(
                     "Release asset list unavailable ({e}); assuming {}",
                     contract.asset_name_for_tag(&target.target_tag)
                 ));
-                None
+                (None, OnlineSignature::Unknown)
             }
         }
     };
@@ -844,6 +852,37 @@ pub fn run_update_sequence(opts: &UpdateOptions) -> UpdateReport {
         }
     }
 
+    // A listed sidecar is a required part of the selected release, including
+    // raw and legacy layouts. API failure is not evidence that it is absent:
+    // probe the exact sidecar and accept only an authoritative 404 as absence.
+    let signature_path = if opts.no_verify {
+        None
+    } else if matches!(target.source, TargetMetadataSource::OfflineBundle) {
+        target.bundle_sigstore_path.clone()
+    } else {
+        match download_release_signature(
+            &contract,
+            &target.target_tag,
+            &asset,
+            online_signature,
+            &tmp_dir,
+        ) {
+            Ok(Some(path)) => {
+                report.step_ok(format!(
+                    "Downloaded {}; signature verification is required",
+                    asset.sigstore_bundle_name()
+                ));
+                Some(path)
+            }
+            Ok(None) => None,
+            Err(error) => {
+                report.step_fail("Download required signature", error);
+                let _ = std::fs::remove_dir_all(&tmp_dir);
+                return report;
+            }
+        }
+    };
+
     // Step 7: Verify integrity (shared code path with installer).
     let verification_mode = if opts.no_verify {
         VerificationMode::BypassNoVerify
@@ -860,7 +899,7 @@ pub fn run_update_sequence(opts: &UpdateOptions) -> UpdateReport {
         }
     };
     let (sigstore_policy, sigstore_probe) = if verification_mode == VerificationMode::Enforce {
-        sigstore_policy_and_probe_for_bundle(&archive_path, target.bundle_sigstore_path.as_deref())
+        sigstore_policy_and_probe_for_bundle(&archive_path, signature_path.as_deref())
     } else {
         (SigstorePolicy::Disabled, None)
     };
@@ -1120,6 +1159,65 @@ struct TargetMetadata {
     bundle_sigstore_path: Option<PathBuf>,
 }
 
+/// Only a successful complete asset inventory proves a sidecar absent. A
+/// failed inventory must be resolved by the download endpoint before install.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OnlineSignature {
+    Absent,
+    Published,
+    Unknown,
+}
+
+fn download_release_signature(
+    contract: &ReleaseArtifactContract,
+    tag: &str,
+    asset: &ResolvedReleaseAsset,
+    availability: OnlineSignature,
+    directory: &Path,
+) -> std::result::Result<Option<PathBuf>, String> {
+    if availability == OnlineSignature::Absent {
+        return Ok(None);
+    }
+    let name = asset.sigstore_bundle_name();
+    let path = directory.join(&name);
+    let url = contract.asset_url_for_tag_and_name(tag, &name);
+    let output = Command::new("curl")
+        .args([
+            "-sSL",
+            "--connect-timeout",
+            "10",
+            "--max-time",
+            "60",
+            "-A",
+            crate::core::HTTP_USER_AGENT,
+            "--write-out",
+            "%{http_code}",
+            "-o",
+        ])
+        .arg(&path)
+        .arg(&url)
+        .output()
+        .map_err(|error| format!("could not fetch signature {name}: {error}"))?;
+    // A partial response, TLS failure, timeout, or unsupported protocol cannot
+    // become checksum-only verification, even if curl printed an HTTP status.
+    if !output.status.success() {
+        return Err(format!(
+            "signature download failed for {name} (status {}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim(),
+        ));
+    }
+    let status = String::from_utf8_lossy(&output.stdout);
+    match status.trim() {
+        "200" => Ok(Some(path)),
+        "404" if availability == OnlineSignature::Unknown => Ok(None),
+        code => Err(format!(
+            "signature download failed for {name} (HTTP {code}); \
+             a published or unverified signature cannot be silently skipped"
+        )),
+    }
+}
+
 fn resolve_target_metadata_with_cache<F>(
     contract: &ReleaseArtifactContract,
     pinned: Option<&str>,
@@ -1281,17 +1379,22 @@ pub fn fetch_release_asset_names(
         .get("assets")
         .and_then(|v| v.as_array())
         .ok_or_else(|| "no assets array in GitHub API response".to_string())?;
-    Ok(assets
+    assets
         .iter()
-        .filter_map(|asset| asset.get("name").and_then(|n| n.as_str()))
-        .map(str::to_string)
-        .collect())
+        .map(|asset| {
+            asset
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+                .ok_or_else(|| "release asset inventory contains an unnamed asset".to_string())
+        })
+        .collect()
 }
 
 fn github_api_json(api_url: &str) -> std::result::Result<serde_json::Value, String> {
     let output = Command::new("curl")
         .args([
-            "-sL",
+            "-fsSL",
             "-A",
             crate::core::HTTP_USER_AGENT,
             "-H",

@@ -1859,15 +1859,43 @@ struct FakeReleaseServer {
 impl FakeReleaseServer {
     /// `None` when `python3` cannot be spawned; the caller skips loudly.
     fn start(root: &Path) -> Option<Self> {
+        Self::start_with_responses(root, &[])
+    }
+
+    /// Override exact request paths with HTTP errors (zero closes the socket).
+    fn start_with_responses(root: &Path, responses: &[(&str, u16)]) -> Option<Self> {
         let port = std::net::TcpListener::bind(("127.0.0.1", 0))
             .ok()?
             .local_addr()
             .ok()?
             .port();
         let mut child = std::process::Command::new("python3")
-            .args(["-m", "http.server", &port.to_string()])
-            .args(["--bind", "127.0.0.1", "--directory"])
+            .args([
+                "-c",
+                r#"import functools, http.server, json, pathlib, sys
+root = pathlib.Path(sys.argv[2])
+responses = dict(json.loads(sys.argv[3]))
+class Handler(http.server.SimpleHTTPRequestHandler):
+    def do_GET(self):
+        with (root / 'requests.log').open('a') as log:
+            log.write(self.path + '\n')
+        if self.path in responses:
+            status = responses[self.path]
+            if status == 0:
+                self.connection.close()
+            else:
+                self.send_error(status)
+            return
+        super().do_GET()
+http.server.ThreadingHTTPServer(
+    ('127.0.0.1', int(sys.argv[1])),
+    functools.partial(Handler, directory=str(root)),
+).serve_forever()
+"#,
+                &port.to_string(),
+            ])
             .arg(root)
+            .arg(serde_json::to_string(responses).unwrap())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()
@@ -2171,6 +2199,15 @@ impl FakeUpdateRun {
 /// the running executable) and run `sbh update --user --version <tag>`
 /// against the fake server, with HOME and the metadata cache isolated.
 fn run_fake_update(tmp: &Path, server: &FakeReleaseServer, release: &FakeRelease) -> FakeUpdateRun {
+    run_fake_update_with(tmp, server, release, |_| {})
+}
+
+fn run_fake_update_with(
+    tmp: &Path,
+    server: &FakeReleaseServer,
+    release: &FakeRelease,
+    configure: impl FnOnce(&mut std::process::Command),
+) -> FakeUpdateRun {
     let case_dir = tmp.join("case").join(&release.tag);
     let bin_dir = case_dir.join("bin");
     let home = case_dir.join("home");
@@ -2196,7 +2233,8 @@ fn run_fake_update(tmp: &Path, server: &FakeReleaseServer, release: &FakeRelease
     .unwrap();
 
     let started = Instant::now();
-    let output = std::process::Command::new(&installed)
+    let mut command = std::process::Command::new(&installed);
+    command
         .arg("--config")
         .arg(&config_path)
         .args(["--json", "update", "--user", "--version", &release.tag])
@@ -2204,9 +2242,9 @@ fn run_fake_update(tmp: &Path, server: &FakeReleaseServer, release: &FakeRelease
         .env("SBH_TEST_MODE", "1")
         .env_remove("XPC_SERVICE_NAME")
         .env("SBH_RELEASE_API_BASE", &server.base_url)
-        .env("SBH_RELEASE_DOWNLOAD_BASE", &server.base_url)
-        .output()
-        .expect("spawn sbh update");
+        .env("SBH_RELEASE_DOWNLOAD_BASE", &server.base_url);
+    configure(&mut command);
+    let output = command.output().expect("spawn sbh update");
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
     eprintln!(
@@ -2329,6 +2367,280 @@ fn e2e_update_resolves_every_release_layout_against_a_fake_release_server() {
     ghost.finish();
     let run = run_fake_update(tmp.path(), &server, &ghost);
     run.assert_denied(&ghost, "Download artifact", "download failed");
+}
+
+/// Keep the real downloader/extractor available while making the absence of
+/// cosign deterministic. No test verifier can authorize a fake signature.
+fn update_download_tools(root: &Path) -> PathBuf {
+    let directory = root.join("download-tools");
+    std::fs::create_dir(&directory).unwrap();
+    let search = std::env::var_os("PATH").unwrap();
+    for name in ["curl", "tar", "xz"] {
+        let executable = std::env::split_paths(&search)
+            .map(|path| path.join(name))
+            .find(|path| {
+                std::fs::metadata(path)
+                    .is_ok_and(|metadata| metadata.is_file() && metadata.mode() & 0o111 != 0)
+            })
+            .unwrap_or_else(|| panic!("{name} is required for updater tests"));
+        std::os::unix::fs::symlink(executable, directory.join(name)).unwrap();
+    }
+    directory
+}
+
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "fake release lacks Developer ID signature"
+)]
+fn e2e_update_requires_published_signature_for_each_selected_asset_layout() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("www");
+    std::fs::create_dir(&root).unwrap();
+    let server = FakeReleaseServer::start(&root).expect("python3 is required for updater tests");
+    let tools = update_download_tools(tmp.path());
+    let contract = resolve_updater_artifact_contract(
+        HostSpecifier::detect().unwrap(),
+        ReleaseChannel::Stable,
+        Some("v9.10.0"),
+    )
+    .unwrap();
+
+    for index in 0..3 {
+        let tag = format!("v9.10.{}", index + 1);
+        let asset = contract.release_asset_candidates(&tag)[index].clone();
+        let mut release = FakeRelease::new(&root, &tag);
+        if asset.is_archive {
+            release.publish_archive(&asset.asset_name, true);
+        } else {
+            release.publish_raw(&asset.asset_name, true);
+        }
+        let signature = asset.sigstore_bundle_name();
+        release.publish(&signature, b"{\"invalid\":true}\n");
+        release.finish();
+        let run = run_fake_update_with(tmp.path(), &server, &release, |command| {
+            command.env("PATH", &tools);
+        });
+        run.assert_denied(
+            &release,
+            "Integrity verification",
+            "sigstore_required_unavailable",
+        );
+        assert!(
+            run.step_mentioning("signature verification is required")
+                .is_some_and(|(step, _)| step.contains(&signature))
+        );
+        let requests = std::fs::read_to_string(root.join("requests.log")).unwrap();
+        assert!(
+            requests
+                .lines()
+                .any(|path| path.ends_with(&format!("/{tag}/{signature}")))
+        );
+    }
+}
+
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "fake release lacks Developer ID signature"
+)]
+fn e2e_update_never_skips_an_advertised_missing_signature_without_explicit_bypass() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("www");
+    std::fs::create_dir(&root).unwrap();
+    let server = FakeReleaseServer::start(&root).expect("python3 is required for updater tests");
+    let tools = update_download_tools(tmp.path());
+    let contract = resolve_updater_artifact_contract(
+        HostSpecifier::detect().unwrap(),
+        ReleaseChannel::Stable,
+        Some("v9.11.0"),
+    )
+    .unwrap();
+    let raw = contract.raw_binary_name().unwrap();
+    let signature = format!("{raw}.sigstore.json");
+
+    let mut missing = FakeRelease::new(&root, "v9.11.1");
+    missing.publish_raw(&raw, true);
+    missing.announce_only(&signature);
+    missing.finish();
+    let run = run_fake_update_with(tmp.path(), &server, &missing, |command| {
+        command.env("PATH", &tools);
+    });
+    run.assert_denied(&missing, "Download required signature", "HTTP 404");
+
+    let mut bypassed = FakeRelease::new(&root, "v9.11.2");
+    bypassed.publish_raw(&raw, true);
+    bypassed.announce_only(&signature);
+    bypassed.finish();
+    let run = run_fake_update_with(tmp.path(), &server, &bypassed, |command| {
+        command.arg("--no-verify").env("PATH", &tools);
+    });
+    run.assert_applied(&bypassed, &raw, "RawBinary");
+    let requests = std::fs::read_to_string(root.join("requests.log")).unwrap();
+    assert!(
+        !requests
+            .lines()
+            .any(|path| path.ends_with(&format!("/v9.11.2/{signature}")))
+    );
+}
+
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "fake release lacks Developer ID signature"
+)]
+fn e2e_update_does_not_require_a_different_layouts_signature() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("www");
+    std::fs::create_dir(&root).unwrap();
+    let server = FakeReleaseServer::start(&root).expect("python3 is required for updater tests");
+    let tools = update_download_tools(tmp.path());
+    let contract = resolve_updater_artifact_contract(
+        HostSpecifier::detect().unwrap(),
+        ReleaseChannel::Stable,
+        Some("v9.12.0"),
+    )
+    .unwrap();
+    let raw = contract.raw_binary_name().unwrap();
+    let archive = contract.asset_name_for_tag("v9.12.1");
+    let mut release = FakeRelease::new(&root, "v9.12.1");
+    release.publish_archive(&archive, true);
+    release.publish_raw(&raw, true);
+    release.announce_only(&format!("{raw}.sigstore.json"));
+    release.finish();
+    let run = run_fake_update_with(tmp.path(), &server, &release, |command| {
+        command.env("PATH", &tools);
+    });
+    run.assert_applied(&release, &archive, "VersionedArchive");
+    let requests = std::fs::read_to_string(root.join("requests.log")).unwrap();
+    assert!(
+        !requests.contains(".sigstore.json"),
+        "an authoritative inventory already proves this artifact unsigned"
+    );
+}
+
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "fake release lacks Developer ID signature"
+)]
+fn e2e_update_incomplete_asset_inventory_still_checks_the_signature_endpoint() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("www");
+    std::fs::create_dir(&root).unwrap();
+    let server = FakeReleaseServer::start(&root).expect("python3 is required for updater tests");
+    let tools = update_download_tools(tmp.path());
+    let contract = resolve_updater_artifact_contract(
+        HostSpecifier::detect().unwrap(),
+        ReleaseChannel::Stable,
+        Some("v9.13.0"),
+    )
+    .unwrap();
+
+    for (index, has_signature, malformed_inventory) in
+        [(1, false, false), (2, true, false), (3, true, true)]
+    {
+        let tag = format!("v9.13.{index}");
+        let archive = contract.asset_name_for_tag(&tag);
+        let signature = format!("{archive}.sigstore.json");
+        let mut release = FakeRelease::new(&root, &tag);
+        release.publish_archive(&archive, true);
+        if has_signature {
+            release.publish(&signature, b"{\"invalid\":true}\n");
+        }
+        // No API file gives a real 404. An unnamed entry makes an otherwise
+        // useful-looking inventory incomplete instead of proving absence.
+        if malformed_inventory {
+            let mut names: Vec<_> = release
+                .assets
+                .iter()
+                .filter(|name| !name.ends_with(".sigstore.json"))
+                .map(|name| serde_json::json!({"name": name}))
+                .collect();
+            names.push(serde_json::json!({"id": 123}));
+            std::fs::write(
+                &release.api_file,
+                serde_json::to_vec(&serde_json::json!({"assets": names})).unwrap(),
+            )
+            .unwrap();
+        }
+        let run = run_fake_update_with(tmp.path(), &server, &release, |command| {
+            command.env("PATH", &tools);
+        });
+        assert!(
+            run.step_mentioning("Release asset list unavailable")
+                .is_some()
+        );
+        if has_signature {
+            run.assert_denied(
+                &release,
+                "Integrity verification",
+                "sigstore_required_unavailable",
+            );
+        } else {
+            assert_eq!(run.report["applied"], true, "{:?}", run.steps());
+            assert!(run.failed_step().is_none());
+            assert_eq!(
+                std::fs::read(&run.installed).unwrap(),
+                release.fake_binary()
+            );
+        }
+        let requests = std::fs::read_to_string(root.join("requests.log")).unwrap();
+        assert!(
+            requests
+                .lines()
+                .any(|path| path.ends_with(&format!("/{tag}/{signature}")))
+        );
+    }
+}
+
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "fake release lacks Developer ID signature"
+)]
+fn e2e_update_signature_server_failure_never_becomes_checksum_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("www");
+    std::fs::create_dir(&root).unwrap();
+    let tools = update_download_tools(tmp.path());
+    let contract = resolve_updater_artifact_contract(
+        HostSpecifier::detect().unwrap(),
+        ReleaseChannel::Stable,
+        Some("v9.14.0"),
+    )
+    .unwrap();
+    let responses: Vec<_> = [(1, 503), (2, 0)]
+        .into_iter()
+        .map(|(index, status)| {
+            let tag = format!("v9.14.{index}");
+            (
+                format!(
+                    "/{RELEASE_REPOSITORY}/releases/download/{tag}/{}.sigstore.json",
+                    contract.asset_name_for_tag(&tag)
+                ),
+                status,
+            )
+        })
+        .collect();
+    let borrowed: Vec<_> = responses
+        .iter()
+        .map(|(path, status)| (path.as_str(), *status))
+        .collect();
+    let server = FakeReleaseServer::start_with_responses(&root, &borrowed)
+        .expect("python3 is required for updater tests");
+
+    for (index, error) in [(1, "HTTP 503"), (2, "signature download failed")] {
+        let tag = format!("v9.14.{index}");
+        let mut release = FakeRelease::new(&root, &tag);
+        release.publish_archive(&contract.asset_name_for_tag(&tag), true);
+        // Leave the API unavailable; a transient error on the required probe
+        // must not be confused with an authoritative missing-sidecar response.
+        let run = run_fake_update_with(tmp.path(), &server, &release, |command| {
+            command.env("PATH", &tools);
+        });
+        run.assert_denied(&release, "Download required signature", error);
+    }
 }
 
 /// Without `SBH_TEST_MODE=1` the base-URL variables are inert, so a stray
