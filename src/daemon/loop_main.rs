@@ -1205,6 +1205,66 @@ impl ThreadHealth {
         self.panic_times.push(now);
         self.panic_times.len() <= MAX_RESPAWNS as usize
     }
+
+    /// A live worker keeps its slot. A confirmed exit is reaped before any
+    /// replacement is started; exhausted restart credit and failed spawning
+    /// are fatal daemon errors so the service manager can restore protection.
+    fn respawn_if_finished(
+        &mut self,
+        name: &str,
+        worker: &mut Option<thread::JoinHandle<()>>,
+        spawn: impl FnOnce() -> Result<thread::JoinHandle<()>>,
+    ) -> Result<()> {
+        let Some(handle) = worker.as_ref() else {
+            return Err(SbhError::Runtime {
+                details: format!("{name} thread handle is missing"),
+            });
+        };
+        if !handle.is_finished() {
+            return Ok(());
+        }
+
+        eprintln!("[SBH-DAEMON] {name} thread exited unexpectedly");
+        if let Some(handle) = worker.take() {
+            let _ = handle.join();
+        }
+        if !self.record_panic() {
+            return Err(SbhError::Runtime {
+                details: format!("{name} thread exceeded respawn limit"),
+            });
+        }
+
+        eprintln!("[SBH-DAEMON] respawning {name} thread");
+        *worker = Some(spawn().map_err(|error| SbhError::Runtime {
+            details: format!("failed to respawn {name} thread: {error}"),
+        })?);
+        Ok(())
+    }
+}
+
+/// Carry the exit class through bounded worker draining and final publication.
+/// A graceful drain does not turn a failed protection worker into a clean stop.
+enum DaemonExit {
+    Requested,
+    RssHardLimit(SbhError),
+    WorkerFailure(SbhError),
+}
+
+impl DaemonExit {
+    fn reason(&self) -> String {
+        match self {
+            Self::Requested => "clean shutdown".to_owned(),
+            Self::RssHardLimit(_) => "rss hard limit exceeded".to_owned(),
+            Self::WorkerFailure(error) => error.to_string(),
+        }
+    }
+
+    fn into_result(self) -> Result<()> {
+        match self {
+            Self::Requested => Ok(()),
+            Self::RssHardLimit(error) | Self::WorkerFailure(error) => Err(error),
+        }
+    }
 }
 
 // ──────────────────── daemon tick self-throttle ────────────────────
@@ -9144,17 +9204,16 @@ impl MonitoringDaemon {
         self.watchdog.notify_now("startup complete");
 
         let mut last_health_check = Instant::now();
-        let mut shutdown_result = Ok(());
 
         // ──────── main monitoring loop ────────
-        loop {
+        let exit = loop {
             let tick_start = Instant::now();
             self.watchdog.maybe_notify("tick start");
 
             // 1. Check shutdown signal.
             if self.signal_handler.should_shutdown() {
                 eprintln!("[SBH-DAEMON] shutdown requested");
-                break;
+                break DaemonExit::Requested;
             }
             self.poll_ballast_replenishment();
             self.poll_ballast_releases();
@@ -9191,8 +9250,9 @@ impl MonitoringDaemon {
                     }
                     self.note_state_write_failure(self_monitor_tick);
                     if self_monitor_tick.should_exit_for_rss_hard_limit() {
-                        shutdown_result = Err(self.rss_hard_limit_error(self_monitor_tick));
-                        break;
+                        break DaemonExit::RssHardLimit(
+                            self.rss_hard_limit_error(self_monitor_tick),
+                        );
                     }
                     self.report_pressure_outage_alerts();
                     self.retry_mount_recovery_notifications();
@@ -9239,8 +9299,7 @@ impl MonitoringDaemon {
             // write means (`policy.serialization_failure_action`).
             self.note_state_write_failure(self_monitor_tick);
             if self_monitor_tick.should_exit_for_rss_hard_limit() {
-                shutdown_result = Err(self.rss_hard_limit_error(self_monitor_tick));
-                break;
+                break DaemonExit::RssHardLimit(self.rss_hard_limit_error(self_monitor_tick));
             }
             self.watchdog.maybe_notify("io and state sampled");
 
@@ -9282,81 +9341,37 @@ impl MonitoringDaemon {
             {
                 last_health_check = Instant::now();
 
-                let scanner_dead = scanner_join
-                    .as_ref()
-                    .is_some_and(std::thread::JoinHandle::is_finished);
-                if scanner_dead {
-                    eprintln!("[SBH-DAEMON] scanner thread exited unexpectedly");
-                    if let Some(handle) = scanner_join.take() {
-                        let _ = handle.join();
-                    }
-                    if scanner_health.record_panic() {
-                        eprintln!("[SBH-DAEMON] respawning scanner thread");
+                let health_result = scanner_health
+                    .respawn_if_finished("scanner", &mut scanner_join, || {
                         self.scanner_heartbeat = ThreadHeartbeat::new("sbh-scanner");
-                        match self.spawn_scanner_thread(
+                        self.spawn_scanner_thread(
                             scan_rx.clone(),
                             del_tx.clone(),
                             self.logger_handle.clone(),
                             Arc::clone(&self.scanner_heartbeat),
                             report_tx.clone(),
                             index_feedback_rx.clone(),
-                        ) {
-                            Ok(handle) => scanner_join = Some(handle),
-                            Err(err) => {
-                                self.logger_handle.send(ActivityEvent::Error {
-                                    code: err.code().to_string(),
-                                    message: format!("failed to respawn scanner thread: {err}"),
-                                });
-                                eprintln!("[SBH-DAEMON] scanner respawn failed: {err}");
-                                break;
-                            }
-                        }
-                    } else {
-                        self.logger_handle.send(ActivityEvent::Error {
-                            code: "SBH-3900".to_string(),
-                            message: "scanner thread exceeded respawn limit".to_string(),
-                        });
-                        eprintln!("[SBH-DAEMON] scanner exceeded respawn limit, shutting down");
-                        break;
-                    }
-                }
-
-                let executor_dead = executor_join
-                    .as_ref()
-                    .is_some_and(std::thread::JoinHandle::is_finished);
-                if executor_dead {
-                    eprintln!("[SBH-DAEMON] executor thread exited unexpectedly");
-                    if let Some(handle) = executor_join.take() {
-                        let _ = handle.join();
-                    }
-                    if executor_health.record_panic() {
-                        eprintln!("[SBH-DAEMON] respawning executor thread");
-                        self.executor_heartbeat = ThreadHeartbeat::new("sbh-executor");
-                        match self.spawn_executor_thread(
-                            del_rx.clone(),
-                            self.logger_handle.clone(),
-                            Arc::clone(&self.executor_heartbeat),
-                            report_tx.clone(),
-                            index_feedback_tx.clone(),
-                        ) {
-                            Ok(handle) => executor_join = Some(handle),
-                            Err(err) => {
-                                self.logger_handle.send(ActivityEvent::Error {
-                                    code: err.code().to_string(),
-                                    message: format!("failed to respawn executor thread: {err}"),
-                                });
-                                eprintln!("[SBH-DAEMON] executor respawn failed: {err}");
-                                break;
-                            }
-                        }
-                    } else {
-                        self.logger_handle.send(ActivityEvent::Error {
-                            code: "SBH-3900".to_string(),
-                            message: "executor thread exceeded respawn limit".to_string(),
-                        });
-                        eprintln!("[SBH-DAEMON] executor exceeded respawn limit, shutting down");
-                        break;
-                    }
+                        )
+                    })
+                    .and_then(|()| {
+                        executor_health.respawn_if_finished("executor", &mut executor_join, || {
+                            self.executor_heartbeat = ThreadHeartbeat::new("sbh-executor");
+                            self.spawn_executor_thread(
+                                del_rx.clone(),
+                                self.logger_handle.clone(),
+                                Arc::clone(&self.executor_heartbeat),
+                                report_tx.clone(),
+                                index_feedback_tx.clone(),
+                            )
+                        })
+                    });
+                if let Err(error) = health_result {
+                    self.logger_handle.send(ActivityEvent::Error {
+                        code: error.code().to_string(),
+                        message: error.to_string(),
+                    });
+                    eprintln!("[SBH-DAEMON] {error}; shutting down for service-manager recovery");
+                    break DaemonExit::WorkerFailure(error);
                 }
             }
 
@@ -9451,16 +9466,10 @@ impl MonitoringDaemon {
                 response.level,
                 throttle_decision.interval + budget_yield,
             );
-        }
+        };
 
         // ──────── shutdown sequence ────────
-        let exit_reason = if shutdown_result.is_err() {
-            "rss hard limit exceeded"
-        } else {
-            "clean shutdown"
-        };
-        self.shutdown(scan_tx, del_tx, scanner_join, executor_join, exit_reason);
-        shutdown_result
+        self.shutdown(scan_tx, del_tx, scanner_join, executor_join, exit)
     }
 
     // ──────────────────── helpers ────────────────────
@@ -14660,8 +14669,8 @@ impl MonitoringDaemon {
         del_tx: Sender<DeletionBatch>,
         scanner_join: Option<thread::JoinHandle<()>>,
         executor_join: Option<thread::JoinHandle<()>>,
-        exit_reason: &str,
-    ) {
+        exit: DaemonExit,
+    ) -> Result<()> {
         let uptime_secs = self.start_time.elapsed().as_secs();
 
         // Revoke native operator work before waiting for socket handlers.
@@ -14685,8 +14694,9 @@ impl MonitoringDaemon {
             server.stop();
         }
 
-        // 0. Tell the service manager an orderly stop has begun so it does not
-        // count the exit against Restart=on-failure while workers drain.
+        // 0. Tell the service manager that draining has begun. The eventual
+        // exit status still distinguishes an operator stop from failed workers
+        // and resource limits, allowing Restart=on-failure to restore service.
         if let Err(error) = self.platform.service_manager().notify_stopping() {
             eprintln!("[SBH-DAEMON] sd_notify STOPPING=1 failed: {error}");
         }
@@ -14724,7 +14734,8 @@ impl MonitoringDaemon {
             );
         }
 
-        self.finish_shutdown(exit_reason, uptime_secs);
+        self.finish_shutdown(&exit.reason(), uptime_secs);
+        exit.into_result()
     }
 
     /// Steps 3-4 of the shutdown sequence, which also end a stop requested
@@ -49975,6 +49986,123 @@ mod tests {
         assert!(health.record_panic());
         assert!(health.record_panic());
         assert!(!health.record_panic()); // 4th panic exceeds limit
+    }
+
+    fn finished_worker_for_health_test() -> thread::JoinHandle<()> {
+        let worker = thread::spawn(|| {});
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !worker.is_finished() {
+            assert!(Instant::now() < deadline, "worker did not finish");
+            thread::yield_now();
+        }
+        worker
+    }
+
+    #[test]
+    fn worker_health_preserves_live_slots_and_respawn_credit() {
+        let (release, wait) = bounded::<()>(1);
+        let mut worker = Some(thread::spawn(move || wait.recv().unwrap()));
+        let original_id = worker.as_ref().unwrap().thread().id();
+        let mut health = ThreadHealth::new();
+        for _ in 0..=MAX_RESPAWNS {
+            health
+                .respawn_if_finished("scanner", &mut worker, || {
+                    panic!("a live worker must never be replaced")
+                })
+                .unwrap();
+        }
+        assert!(health.panic_times.is_empty());
+        assert_eq!(worker.as_ref().unwrap().thread().id(), original_id);
+        release.send(()).unwrap();
+        worker.take().unwrap().join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worker_restart_failures_remain_fatal_after_draining_and_final_publication() {
+        for name in ["scanner", "executor"] {
+            for spawn_fails in [false, true] {
+                let mut health = ThreadHealth::new();
+                let mut worker = Some(finished_worker_for_health_test());
+                if !spawn_fails {
+                    for _ in 0..MAX_RESPAWNS {
+                        health
+                            .respawn_if_finished(name, &mut worker, || {
+                                Ok(finished_worker_for_health_test())
+                            })
+                            .unwrap();
+                    }
+                }
+                let error = health
+                    .respawn_if_finished(name, &mut worker, || {
+                        assert!(spawn_fails, "restart limit must prevent another spawn");
+                        Err(SbhError::Runtime {
+                            details: "native thread allocation refused".to_owned(),
+                        })
+                    })
+                    .unwrap_err();
+                let expected = error.to_string();
+                assert!(expected.contains(name));
+                assert!(expected.contains(if spawn_fails {
+                    "native thread allocation refused"
+                } else {
+                    "exceeded respawn limit"
+                }));
+                assert!(worker.is_none());
+
+                let mut fixture = RegretDaemonFixture::new();
+                let daemon = &mut fixture.daemon;
+                daemon.self_monitor.force_next_write();
+                daemon.maybe_write_pressure_state(None);
+                let shutdown = daemon.signal_handler.shutdown_token();
+                let stopped = Arc::new(AtomicBool::new(false));
+                let peer_stopped = Arc::clone(&stopped);
+                let peer = thread::spawn(move || {
+                    while !shutdown.load(Ordering::Acquire) {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    peer_stopped.store(true, Ordering::Release);
+                });
+                let (scanner, executor) = if name == "scanner" {
+                    (None, Some(peer))
+                } else {
+                    (Some(peer), None)
+                };
+                let (scan_tx, _scan_rx) = bounded(SCANNER_CHANNEL_CAP);
+                let (del_tx, _del_rx) = bounded(EXECUTOR_CHANNEL_CAP);
+                let result = daemon.shutdown(
+                    scan_tx,
+                    del_tx,
+                    scanner,
+                    executor,
+                    DaemonExit::WorkerFailure(error),
+                );
+                assert_eq!(result.unwrap_err().to_string(), expected);
+                assert!(stopped.load(Ordering::Acquire));
+                let state = SelfMonitor::read_state(&daemon.config.paths.state_file).unwrap();
+                assert!(state.stopped_at.is_some());
+                assert_eq!(state.exit_reason.as_deref(), Some(expected.as_str()));
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn requested_daemon_stop_remains_successful_after_final_publication() {
+        let mut fixture = RegretDaemonFixture::new();
+        let daemon = &mut fixture.daemon;
+        daemon.self_monitor.force_next_write();
+        daemon.maybe_write_pressure_state(None);
+        // Signals and the control socket share this cancellation token.
+        daemon.signal_handler.request_shutdown();
+        let (scan_tx, _scan_rx) = bounded(SCANNER_CHANNEL_CAP);
+        let (del_tx, _del_rx) = bounded(EXECUTOR_CHANNEL_CAP);
+        daemon
+            .shutdown(scan_tx, del_tx, None, None, DaemonExit::Requested)
+            .unwrap();
+        let state = SelfMonitor::read_state(&daemon.config.paths.state_file).unwrap();
+        assert!(state.stopped_at.is_some());
+        assert_eq!(state.exit_reason.as_deref(), Some("clean shutdown"));
     }
 
     #[cfg(unix)]
