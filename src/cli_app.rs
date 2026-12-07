@@ -14458,9 +14458,11 @@ fn supplement_status_quota_users(
         let Some(device_id) = mount.device_id else {
             continue;
         };
-        let Some(remote) = daemon.mounts.iter().find(|row| {
-            row.mount_point == mount.mount_point && row.device_id == Some(device_id)
-        }) else {
+        let Some(remote) = daemon
+            .mounts
+            .iter()
+            .find(|row| row.mount_point == mount.mount_point && row.device_id == Some(device_id))
+        else {
             continue;
         };
         let mut seen: HashSet<_> = mount.users.iter().map(|user| user.uid).collect();
@@ -23121,7 +23123,10 @@ mod tests {
         assert_eq!(combined.mounts[0].users.len(), 1);
         assert_eq!(combined.mounts[0].users[0].uid, 1001);
         assert!(combined.mounts[0].pressured());
-        assert!(local.mounts[0].users.is_empty(), "the local cache stays native");
+        assert!(
+            local.mounts[0].users.is_empty(),
+            "the local cache stays native"
+        );
 
         let expiry = now + chrono::TimeDelta::seconds(30);
         assert!(supplement_status_quota_users(&local, &publication, pid, expiry).is_none());

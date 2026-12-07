@@ -816,23 +816,36 @@ mod tests {
     #[test]
     fn swiftpm_layout_disappearing_after_preflight_blocks_both_mutations() {
         for mode in [DeletionMode::Unlink, DeletionMode::Quarantine] {
-            let dir = scratch();
-            let workspace = dir.path().join(".build");
-            let products = workspace.join("arm64-apple-macosx/debug");
-            fs::create_dir_all(&products).unwrap();
-            fs::write(dir.path().join("Package.swift"), "// swift-tools-version: 6.0").unwrap();
-            fs::write(workspace.join("debug.yaml"), "").unwrap();
-            fs::write(products.join("description.json"), "{}").unwrap();
-            let payload = products.join("program.o");
-            fs::write(&payload, PAYLOAD).unwrap();
+            for marker in [
+                "Package.swift",
+                ".build/debug.yaml",
+                ".build/arm64-apple-macosx/debug/description.json",
+            ] {
+                let dir = scratch();
+                let workspace = dir.path().join(".build");
+                let products = workspace.join("arm64-apple-macosx/debug");
+                fs::create_dir_all(&products).unwrap();
+                fs::write(
+                    dir.path().join("Package.swift"),
+                    "// swift-tools-version: 6.0",
+                )
+                .unwrap();
+                fs::write(workspace.join("debug.yaml"), "").unwrap();
+                fs::write(products.join("description.json"), "{}").unwrap();
+                let payload = products.join("program.o");
+                fs::write(&payload, PAYLOAD).unwrap();
 
-            let mut item = candidate(&products);
-            item.classification = classify_swiftpm_tree(&products).unwrap().classification;
-            let executor = DeletionExecutor::new(config(dir.path(), mode), None);
-            assert!(executor.explain_preflight(&item, None).is_ok());
-            fs::rename(workspace.join("debug.yaml"), workspace.join("saved.yaml")).unwrap();
-            assert_checked_refusal(&executor, &item, mode, SkipReason::Vetoed);
-            assert_eq!(fs::read(payload).unwrap(), PAYLOAD);
+                let mut item = candidate(&products);
+                item.classification = classify_swiftpm_tree(&products).unwrap().classification;
+                let executor = DeletionExecutor::new(config(dir.path(), mode), None);
+                assert!(executor.explain_preflight(&item, None).is_ok());
+                let evidence = dir.path().join(marker);
+                fs::rename(&evidence, dir.path().join("saved-evidence")).unwrap();
+                assert_checked_refusal(&executor, &item, mode, SkipReason::Vetoed);
+                symlink(dir.path().join("saved-evidence"), &evidence).unwrap();
+                assert_checked_refusal(&executor, &item, mode, SkipReason::Vetoed);
+                assert_eq!(fs::read(payload).unwrap(), PAYLOAD);
+            }
         }
     }
 
