@@ -13920,7 +13920,11 @@ fn run_log(cli: &Cli, args: &LogArgs) -> Result<(), CliError> {
     // Read-side command on a system install: the daemon's log usually lives
     // in the system data dir and belongs to another user. Say so instead of
     // failing with a bare "not found"/EACCES.
-    let reader = ActivityLogReader::open(log_path, args.r#type.as_deref());
+    let reader = if args.emergency_receipt.is_some() {
+        ActivityLogReader::open_receipt(log_path, args.r#type.as_deref())
+    } else {
+        ActivityLogReader::open(log_path, args.r#type.as_deref())
+    };
     if args.emergency_receipt.is_some()
         && let Err(error) = &reader
     {
@@ -14017,7 +14021,7 @@ fn run_log(cli: &Cli, args: &LogArgs) -> Result<(), CliError> {
 
 fn emit_emergency_snapshot(cli: &Cli, args: &LogArgs, path: &Path) -> Result<(), CliError> {
     use storage_ballast_helper::cli::emergency_receipt::{
-        is_emergency_completion, visit_audit_receipt_directory, visit_imported_audit_receipts,
+        matches_audit_filter, visit_audit_receipt_directory, visit_imported_audit_receipts,
     };
 
     if args.follow {
@@ -14029,15 +14033,7 @@ fn emit_emergency_snapshot(cli: &Cli, args: &LogArgs, path: &Path) -> Result<(),
     let filter = args.r#type.as_deref().map(str::to_ascii_lowercase);
     let mut recent = RecentDeletionEntries::new(args.tail);
     let mut insert = |time, record: Value| {
-        if filter.as_deref().is_none_or(|kind| {
-            if kind == "deletion" {
-                is_emergency_completion(&record)
-            } else {
-                record["event"]
-                    .as_str()
-                    .is_some_and(|event| event.to_ascii_lowercase().contains(kind))
-            }
-        }) {
+        if matches_audit_filter(&record, filter.as_deref()) {
             recent.insert_receipt(time, &record);
         }
     };

@@ -249,6 +249,19 @@ pub fn is_emergency_receipt(record: &Value) -> bool {
             .is_none_or(|ok| ok.as_bool() == Some(false))
 }
 
+/// Apply the log's normalized event-name filter to a validated audit phase.
+pub fn matches_audit_filter(record: &Value, filter: Option<&str>) -> bool {
+    if filter == Some("deletion") {
+        return is_emergency_completion(record);
+    }
+    is_emergency_receipt(record)
+        && filter.is_none_or(|kind| {
+            record["event"]
+                .as_str()
+                .is_some_and(|event| event.to_ascii_lowercase().contains(kind))
+        })
+}
+
 /// Read one file up to its observed EOF. A short write, an oversized line
 /// or malformed JSON is never completion evidence. Resume at the next
 /// newline so damage to one record cannot hide later intact receipts.
