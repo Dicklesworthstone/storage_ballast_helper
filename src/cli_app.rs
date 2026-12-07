@@ -21302,11 +21302,17 @@ fn finish_emergency_report(
                 "  Emergency audit records synced: {}; unconfirmed: {}.",
                 coverage.records_synced, coverage.records_unconfirmed
             );
+            if coverage.records_unconfirmed > 0 {
+                println!(
+                    "    Unsynced records retained in memory: {}; dropped at retry limits: {}.",
+                    coverage.records_buffered, coverage.records_dropped
+                );
+            }
             for directory in &coverage.directories {
                 println!("    Receipt directory: {}", directory.display());
             }
             if let Some(error) = &coverage.first_error {
-                println!("    First unconfirmed receipt: {error}");
+                println!("    First receipt write failure: {error}");
             }
             if !quarantine.removals.is_empty() {
                 println!(
@@ -21559,8 +21565,13 @@ fn run_emergency(cli: &Cli, args: &EmergencyArgs) -> Result<(), CliError> {
             Some((root.requested.clone(), *identity))
         }),
     ));
-    let recovery_goals =
-        || emergency_recovery_goals(&recovery_roots, args, &collector, platform.as_ref());
+    let recovery_goals = || {
+        // Recovery may have restored audit storage after an earlier ENOSPC.
+        // Retry even without a later mutation, then observe capacity: persisting
+        // retained receipts can consume part of the newly recovered headroom.
+        receipts.flush_pending();
+        emergency_recovery_goals(&recovery_roots, args, &collector, platform.as_ref())
+    };
     let finish_before_plan = |quarantine: &EmergencyQuarantineReport,
                               ballast: &EmergencyBallastReport,
                               goals: &[RecoveryGoal],

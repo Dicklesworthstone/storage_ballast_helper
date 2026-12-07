@@ -1716,6 +1716,7 @@ fn verified_emergency_skips_quarantine_and_walk_on_an_already_recovered_filesyst
         report["receipt_coverage"],
         serde_json::json!({
             "records_synced": 0, "records_unconfirmed": 0,
+            "records_buffered": 0, "records_dropped": 0,
             "directories": [], "first_error": null
         })
     );
@@ -2675,6 +2676,8 @@ fn emergency_quarantine_only_recovery_reports_completed_items_and_estimates() {
         if blocked_store {
             assert_eq!(coverage["records_synced"], 0);
             assert_eq!(coverage["records_unconfirmed"], 2);
+            assert_eq!(coverage["records_buffered"], 2);
+            assert_eq!(coverage["records_dropped"], 0);
             assert_eq!(coverage["directories"], serde_json::json!([]));
             assert!(coverage["first_error"].is_string());
         } else {
@@ -2682,6 +2685,7 @@ fn emergency_quarantine_only_recovery_reports_completed_items_and_estimates() {
                 coverage,
                 &serde_json::json!({
                     "records_synced": 2, "records_unconfirmed": 0,
+                    "records_buffered": 0, "records_dropped": 0,
                     "directories": [{"path": receipts}], "first_error": null
                 })
             );

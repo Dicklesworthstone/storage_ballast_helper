@@ -4,7 +4,7 @@
 //! Verified ballast release records completion after unlinking, without a
 //! prerequisite write. Recording failures never prevent recovery on a full disk.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -29,6 +29,8 @@ use crate::scanner::walker::{FsEntryKind, FsIdentity};
 
 const MAX_RECEIPT_LINE: u64 = 1024 * 1024;
 const MAX_ARGV_BYTES: usize = 32 * 1024;
+const MAX_PENDING_RECEIPTS: usize = 256;
+const MAX_PENDING_RECEIPT_BYTES: usize = 4 * 1024 * 1024;
 
 fn directories() -> Vec<PathBuf> {
     let mut paths = Vec::new();
@@ -481,13 +483,18 @@ enum Destination {
 }
 
 impl Destination {
-    fn open(&self, blocked: &[&Path]) -> io::Result<(File, PathBuf)> {
-        let directory = match self {
+    fn directory(&self) -> PathBuf {
+        match self {
             Self::State(path) => path.clone(),
             Self::Target(path, _) => {
                 path.join(format!(".sbh-emergency-{}", Uid::effective().as_raw()))
             }
-        };
+        }
+    }
+
+    fn open(&self, blocked: &[&Path], expected: &Path) -> io::Result<(File, PathBuf)> {
+        let directory = self.directory();
+        validate_destination_binding(&directory, expected)?;
         receipt_destination_outside(&directory, blocked)?;
         match self {
             Self::State(path) => open_run(path),
@@ -523,28 +530,53 @@ fn resolved_with_missing_suffix(path: &Path) -> io::Result<PathBuf> {
     }
 }
 
+fn validate_destination_binding(directory: &Path, expected: &Path) -> io::Result<()> {
+    if resolved_with_missing_suffix(directory)? != expected {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "receipt destination changed its resolved location during recovery",
+        ));
+    }
+    Ok(())
+}
+
 fn receipt_destination_outside(destination: &Path, blocked: &[&Path]) -> io::Result<()> {
     let lexical = std::path::absolute(destination)?;
+    let excluded = || {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "receipt destination is inside the artifact being removed",
+        )
+    };
+    // Lexical containment is already conclusive, including when a missing or
+    // inaccessible ancestor prevents resolving the destination's aliases.
+    for path in blocked {
+        if lexical.starts_with(std::path::absolute(path)?) {
+            return Err(excluded());
+        }
+    }
+    let is_quarantine = |path: &Path| {
+        path.ancestors()
+            .any(|ancestor| ancestor.ends_with(".sbh/quarantine"))
+    };
+    if is_quarantine(&lexical) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "receipt destination is inside a managed quarantine",
+        ));
+    }
     let destination = resolved_with_missing_suffix(destination)?;
     // A later quarantine drain can purge an entirely different held payload
     // without performing a scanner sacred-path check on its contents.
-    if destination
-        .ancestors()
-        .any(|ancestor| ancestor.ends_with(".sbh/quarantine"))
-    {
+    if is_quarantine(&destination) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "receipt destination is inside a managed quarantine",
         ));
     }
     for path in blocked {
-        if lexical.starts_with(std::path::absolute(path)?)
-            || destination.starts_with(resolved_with_missing_suffix(path)?)
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "receipt destination is inside the artifact being removed",
-            ));
+        if destination.starts_with(resolved_with_missing_suffix(path)?) {
+            return Err(excluded());
         }
     }
     Ok(())
@@ -661,8 +693,12 @@ fn annotate_audit_record(
 pub struct EmergencyReceiptCoverage {
     /// Records for which at least one destination confirmed the sync.
     pub records_synced: u64,
-    /// Records for which all permitted destinations failed.
+    /// Records still without a confirmed sync, including buffered and dropped records.
     pub records_unconfirmed: u64,
+    /// Unconfirmed records retained for another bounded retry in this run.
+    pub records_buffered: u64,
+    /// Unconfirmed records exceeding the bounded retry storage or line limit.
+    pub records_dropped: u64,
     /// Private directories in which this run successfully synced records.
     pub directories: Vec<PathBuf>,
     /// First exhausted write, retained even if recording subsequently resumes.
@@ -687,15 +723,36 @@ impl EmergencyReceiptCoverage {
         json!({
             "records_synced": self.records_synced,
             "records_unconfirmed": self.records_unconfirmed,
+            "records_buffered": self.records_buffered,
+            "records_dropped": self.records_dropped,
             "directories": directories,
             "first_error": self.first_error,
         })
     }
 }
 
+struct PendingReceipt {
+    line: Box<[u8]>,
+    mutation_root: Box<Path>,
+}
+
+impl PendingReceipt {
+    fn retained_bytes(&self) -> usize {
+        self.line
+            .len()
+            .saturating_add(self.mutation_root.as_os_str().as_bytes().len())
+    }
+}
+
 #[derive(Default)]
 struct Output {
     file: Option<(usize, File, PathBuf)>,
+    pending: VecDeque<PendingReceipt>,
+    pending_bytes: usize,
+    // A destination inside an earlier mutation must never be recreated by a
+    // later receipt, including when the earlier record exceeded retry limits.
+    excluded_destinations: HashSet<usize>,
+    destination_bindings: HashMap<usize, PathBuf>,
     warned: bool,
     coverage: EmergencyReceiptCoverage,
 }
@@ -741,7 +798,10 @@ impl EmergencyReceipts {
     /// Report per-record results without opening or revalidating any stores.
     #[must_use]
     pub fn coverage(&self) -> EmergencyReceiptCoverage {
-        self.output.lock().coverage.clone()
+        let output = self.output.lock();
+        let mut coverage = output.coverage.clone();
+        coverage.records_buffered = output.pending.len() as u64;
+        coverage
     }
 
     fn append(&self, mut record: Value, path: &Path, mutation_root: &Path) {
@@ -751,39 +811,140 @@ impl EmergencyReceipts {
         }
         record["invocation"] = self.invocation.get_or_init(invocation).clone();
         let mut output = self.output.lock();
-        let result = self.write_record(&mut output, &record, &[mutation_root]);
-        if let Err(error) = result {
-            output.coverage.records_unconfirmed =
-                output.coverage.records_unconfirmed.saturating_add(1);
-            output
-                .coverage
-                .first_error
-                .get_or_insert_with(|| error.to_string());
-            if !output.warned {
-                let _ = writeln!(
-                    io::stderr().lock(),
-                    "[SBH-EMERGENCY] deletion receipt unavailable: {error}; recovery continues"
+        self.exclude_mutation_destinations(&mut output, mutation_root);
+        output.coverage.records_unconfirmed = output.coverage.records_unconfirmed.saturating_add(1);
+        let encoded = serde_json::to_vec(&record).map(|mut line| {
+            line.push(b'\n');
+            line
+        });
+        let pending = match encoded {
+            Ok(line) if line.len() as u64 <= MAX_RECEIPT_LINE => PendingReceipt {
+                line: line.into_boxed_slice(),
+                mutation_root: mutation_root.into(),
+            },
+            result => {
+                let error = result.err().map_or_else(
+                    || io::Error::other("emergency receipt exceeds the readable line limit"),
+                    io::Error::other,
                 );
-                output.warned = true;
+                Self::drop_unbuffered(&mut output, &error);
+                return;
             }
-        } else {
+        };
+        let bytes = pending.retained_bytes();
+        let fits = |output: &Output| {
+            output.pending.len() < MAX_PENDING_RECEIPTS
+                && output.pending_bytes.saturating_add(bytes) <= MAX_PENDING_RECEIPT_BYTES
+        };
+        if !fits(&output) {
+            // Capacity may have recovered since the preceding failed append.
+            // Try old records before dropping the new one, retaining order.
+            self.flush_output(&mut output, &[mutation_root]);
+        }
+        if !fits(&output) {
+            Self::drop_unbuffered(
+                &mut output,
+                &io::Error::other("emergency receipt retry buffer is full"),
+            );
+            return;
+        }
+        output.pending_bytes = output.pending_bytes.saturating_add(bytes);
+        output.pending.push_back(pending);
+        self.flush_output(&mut output, &[mutation_root]);
+    }
+
+    /// Retry earlier failed records after the final recovery operation. This
+    /// performs no work when all records are durable and stops on the first
+    /// exhausted write, without changing cleanup success or reclaim accounting.
+    pub fn flush_pending(&self) {
+        self.flush_output(&mut self.output.lock(), &[]);
+    }
+
+    fn flush_output(&self, output: &mut Output, blocked: &[&Path]) {
+        // All queued scopes remain protected throughout this pass. Replaying
+        // an old attempt must not put its receipt inside a later queued removal.
+        let scopes: Vec<_> = output
+            .pending
+            .iter()
+            .map(|pending| pending.mutation_root.clone())
+            .collect();
+        let blocked: Vec<_> = blocked
+            .iter()
+            .copied()
+            .chain(scopes.iter().map(AsRef::as_ref))
+            .collect();
+        while let Some(pending) = output.pending.pop_front() {
+            if let Err(error) = self.write_record(output, &pending.line, &blocked) {
+                output.pending.push_front(pending);
+                Self::warn_failure(output, &error);
+                break;
+            }
+            output.pending_bytes = output
+                .pending_bytes
+                .saturating_sub(pending.retained_bytes());
+            output.coverage.records_unconfirmed =
+                output.coverage.records_unconfirmed.saturating_sub(1);
             output.coverage.records_synced = output.coverage.records_synced.saturating_add(1);
             output.warned = false;
         }
     }
 
-    fn write_record(
-        &self,
-        output: &mut Output,
-        record: &Value,
-        blocked: &[&Path],
-    ) -> io::Result<()> {
-        let mut line = serde_json::to_vec(record)?;
-        line.push(b'\n');
-        let write = |file: &mut File, path: &Path| -> io::Result<()> {
+    fn exclude_mutation_destinations(&self, output: &mut Output, mutation_root: &Path) {
+        // Check every store, including unused fallbacks, before this mutation
+        // can disappear from the retry queue. A later failover must not recreate
+        // a removed artifact. Unresolvable aliases cannot prove containment and
+        // stay excluded too. Storage is bounded by the supplied destination list.
+        for (index, destination) in self.directories.iter().enumerate() {
+            if output.excluded_destinations.contains(&index) {
+                continue;
+            }
+            let directory = destination.directory();
+            let resolved = receipt_destination_outside(&directory, &[mutation_root])
+                .and_then(|()| resolved_with_missing_suffix(&directory));
+            let Ok(resolved) = resolved else {
+                output.excluded_destinations.insert(index);
+                continue;
+            };
+            if output
+                .destination_bindings
+                .get(&index)
+                .is_some_and(|expected| *expected != resolved)
+            {
+                output.excluded_destinations.insert(index);
+                continue;
+            }
+            output.destination_bindings.entry(index).or_insert(resolved);
+        }
+    }
+
+    fn drop_unbuffered(output: &mut Output, error: &io::Error) {
+        output.coverage.records_dropped = output.coverage.records_dropped.saturating_add(1);
+        Self::warn_failure(output, error);
+    }
+
+    fn warn_failure(output: &mut Output, error: &io::Error) {
+        output
+            .coverage
+            .first_error
+            .get_or_insert_with(|| error.to_string());
+        if !output.warned {
+            let _ = writeln!(
+                io::stderr().lock(),
+                "[SBH-EMERGENCY] deletion receipt unavailable: {error}; recovery continues"
+            );
+            output.warned = true;
+        }
+    }
+
+    fn write_record(&self, output: &mut Output, line: &[u8], blocked: &[&Path]) -> io::Result<()> {
+        let write = |file: &mut File, path: &Path, expected: &Path| -> io::Result<()> {
+            let directory = path
+                .parent()
+                .ok_or_else(|| io::Error::other("receipt writer has no parent directory"))?;
+            validate_destination_binding(directory, expected)?;
             receipt_destination_outside(path, blocked)?;
             validate_named_writer(file, path)?;
-            file.write_all(&line)?;
+            file.write_all(line)?;
             file.sync_all()
         };
         let mut error = io::Error::new(
@@ -791,8 +952,11 @@ impl EmergencyReceipts {
             "no emergency receipt directory available",
         );
         let mut failed = None;
-        if let Some((index, mut file, path)) = output.file.take() {
-            match write(&mut file, &path) {
+        if let Some((index, mut file, path)) = output.file.take()
+            && !output.excluded_destinations.contains(&index)
+            && let Some(expected) = output.destination_bindings.get(&index)
+        {
+            match write(&mut file, &path, expected) {
                 Ok(()) => {
                     output.file = Some((index, file, path));
                     return Ok(());
@@ -801,6 +965,9 @@ impl EmergencyReceipts {
                     // A short write may leave a fragment. Never append another
                     // record to that file; try the same receipt elsewhere.
                     failed = Some(index);
+                    if e.kind() == io::ErrorKind::InvalidInput {
+                        output.excluded_destinations.insert(index);
+                    }
                     error = e;
                 }
             }
@@ -813,9 +980,15 @@ impl EmergencyReceipts {
             .filter(|&index| Some(index) != failed)
             .chain(failed);
         for index in destinations {
+            if output.excluded_destinations.contains(&index) {
+                continue;
+            }
+            let Some(expected) = output.destination_bindings.get(&index) else {
+                continue;
+            };
             let dir = &self.directories[index];
-            match dir.open(blocked).and_then(|(mut file, path)| {
-                write(&mut file, &path)?;
+            match dir.open(blocked, expected).and_then(|(mut file, path)| {
+                write(&mut file, &path, expected)?;
                 Ok((file, path))
             }) {
                 Ok((file, path)) => {
@@ -832,7 +1005,12 @@ impl EmergencyReceipts {
                     output.file = Some((index, file, path));
                     return Ok(());
                 }
-                Err(e) => error = e,
+                Err(e) => {
+                    if e.kind() == io::ErrorKind::InvalidInput {
+                        output.excluded_destinations.insert(index);
+                    }
+                    error = e;
+                }
             }
         }
         Err(error)
@@ -1123,7 +1301,7 @@ mod tests {
     }
 
     #[test]
-    fn coverage_preserves_an_unconfirmed_record_when_a_private_store_recovers() {
+    fn recovered_store_replays_earlier_records_before_the_next_append() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join(OsStr::from_bytes(b"receipts-\xff"));
         let receipts = EmergencyReceipts::new(Some(dir.clone()));
@@ -1132,25 +1310,176 @@ mod tests {
             receipts.coverage().payload(),
             json!({
                 "records_synced": 0, "records_unconfirmed": 0,
+                "records_buffered": 0, "records_dropped": 0,
                 "directories": [], "first_error": null
             })
         );
         assert!(!dir.exists());
         fs::write(&dir, b"not a directory").unwrap();
-        receipts.append(json!({}), &target, &target);
+        let record = |id: &str| {
+            json!({
+                "timestamp": "2026-11-30T00:00:00Z",
+                "event": "emergency_deletion",
+                "decision_id": id,
+            })
+        };
+        receipts.append(record("first"), &target, &target);
         let first_error = receipts.coverage().first_error.unwrap();
         assert!(!first_error.is_empty());
         assert!(receipts.coverage().directories.is_empty());
         fs::rename(&dir, tmp.path().join("previous")).unwrap();
-        receipts.append(json!({}), &target, &target);
+        receipts.append(record("second"), &target, &target);
         assert_eq!(
             receipts.coverage().payload(),
             json!({
-                "records_synced": 1, "records_unconfirmed": 1,
+                "records_synced": 2, "records_unconfirmed": 0,
+                "records_buffered": 0, "records_dropped": 0,
                 "directories": [{"path": dir.to_string_lossy(), "path_bytes": dir.as_os_str().as_bytes()}],
                 "first_error": first_error
             })
         );
+        let rows = read_store(&dir, is_emergency_completion);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["decision_id"], "first");
+        assert_eq!(rows[1]["decision_id"], "second");
+    }
+
+    #[test]
+    fn final_flush_recovers_failed_attempt_and_completion_without_another_mutation() {
+        use crate::scanner::quarantine::QuarantineCompletion;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("receipts");
+        fs::write(&dir, b"temporarily unavailable store").unwrap();
+        let receipts = EmergencyReceipts::new(Some(dir.clone()));
+        let record = audit_quarantine_record(tmp.path());
+        receipts.purge(
+            &record,
+            "retained-attempt",
+            QuarantineReceiptOutcome::Attempt,
+        );
+        receipts.purge(
+            &record,
+            "retained-attempt",
+            QuarantineReceiptOutcome::Completed(&QuarantineCompletion {
+                record: record.clone(),
+                completed_at: SystemTime::UNIX_EPOCH,
+            }),
+        );
+        let coverage = receipts.coverage();
+        assert_eq!(coverage.records_synced, 0);
+        assert_eq!(coverage.records_unconfirmed, 2);
+        assert_eq!(coverage.records_buffered, 2);
+        assert_eq!(coverage.records_dropped, 0);
+        let original: Vec<Value> = receipts
+            .output
+            .lock()
+            .pending
+            .iter()
+            .map(|pending| serde_json::from_slice(&pending.line).unwrap())
+            .collect();
+
+        fs::rename(&dir, tmp.path().join("previous")).unwrap();
+        receipts.flush_pending();
+        assert_eq!(read_store(&dir, is_emergency_receipt), original);
+        let completed = read_store(&dir, is_emergency_completion);
+        assert_eq!(completed.len(), 1);
+        assert_eq!(completed[0]["attempt_id"], "retained-attempt");
+        let coverage = receipts.coverage();
+        assert_eq!(coverage.records_synced, 2);
+        assert_eq!(coverage.records_unconfirmed, 0);
+        assert_eq!(coverage.records_buffered, 0);
+        assert_eq!(coverage.records_dropped, 0);
+        assert!(coverage.first_error.is_some());
+
+        // Finalization can run again without duplicate records or new files.
+        receipts.flush_pending();
+        assert_eq!(read_store(&dir, is_emergency_receipt), original);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn receipt_retry_storage_is_bounded_and_overflow_remains_unconfirmed() {
+        for payload_bytes in [0, 512 * 1024] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path().join("receipts");
+            let target = tmp.path().join("target");
+            fs::write(&dir, b"unavailable store").unwrap();
+            let receipts = EmergencyReceipts::new(Some(dir.clone()));
+            receipts.invocation.set(json!({})).unwrap();
+            let records = if payload_bytes == 0 {
+                MAX_PENDING_RECEIPTS + 3
+            } else {
+                12
+            };
+            for sequence in 0..records {
+                receipts.append(
+                    json!({
+                        "timestamp": "2026-11-30T00:00:00Z",
+                        "event": "emergency_deletion",
+                        "decision_id": format!("record-{sequence}"),
+                        "reason": "x".repeat(payload_bytes),
+                    }),
+                    &target,
+                    &target,
+                );
+            }
+            let coverage = receipts.coverage();
+            assert_eq!(coverage.records_synced, 0);
+            assert_eq!(coverage.records_unconfirmed, records as u64);
+            assert_eq!(
+                coverage.records_buffered + coverage.records_dropped,
+                records as u64
+            );
+            assert!(coverage.records_dropped > 0);
+            let buffered = coverage.records_buffered;
+            if payload_bytes == 0 {
+                assert_eq!(buffered, MAX_PENDING_RECEIPTS as u64);
+            } else {
+                assert!(buffered < MAX_PENDING_RECEIPTS as u64);
+            }
+            {
+                let output = receipts.output.lock();
+                assert!(output.pending_bytes <= MAX_PENDING_RECEIPT_BYTES);
+                assert_eq!(
+                    output.pending_bytes,
+                    output
+                        .pending
+                        .iter()
+                        .map(PendingReceipt::retained_bytes)
+                        .sum::<usize>()
+                );
+            }
+            fs::rename(&dir, tmp.path().join("previous")).unwrap();
+            receipts.flush_pending();
+            let rows = read_store(&dir, is_emergency_completion);
+            assert_eq!(rows.len() as u64, buffered);
+            for (sequence, row) in rows.iter().enumerate() {
+                assert_eq!(row["decision_id"], format!("record-{sequence}"));
+            }
+            let final_coverage = receipts.coverage();
+            assert_eq!(final_coverage.records_synced, buffered);
+            assert_eq!(final_coverage.records_buffered, 0);
+            assert_eq!(final_coverage.records_unconfirmed, coverage.records_dropped);
+            assert_eq!(final_coverage.records_dropped, coverage.records_dropped);
+            assert_eq!(receipts.output.lock().pending_bytes, 0);
+        }
+    }
+
+    #[test]
+    fn an_unreadably_large_receipt_is_dropped_without_claiming_durability() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("receipts");
+        let target = tmp.path().join("target");
+        let receipts = EmergencyReceipts::new(Some(dir.clone()));
+        receipts.append(json!({"reason": "x".repeat(1024 * 1024)}), &target, &target);
+        receipts.flush_pending();
+        let coverage = receipts.coverage();
+        assert_eq!(coverage.records_synced, 0);
+        assert_eq!(coverage.records_unconfirmed, 1);
+        assert_eq!(coverage.records_buffered, 0);
+        assert_eq!(coverage.records_dropped, 1);
+        assert!(!dir.exists());
     }
 
     #[test]
@@ -1246,6 +1575,7 @@ mod tests {
             receipts.coverage().payload(),
             json!({
                 "records_synced": 2, "records_unconfirmed": 0,
+                "records_buffered": 0, "records_dropped": 0,
                 "directories": [{"path": dir}], "first_error": null
             })
         );
@@ -1546,7 +1876,128 @@ mod tests {
                 !target.exists(),
                 "a completion cannot recreate its removed artifact"
             );
+            let later = tmp.path().join("later-target");
+            history.append(json!({}), &later, &later);
+            history.flush_pending();
+            assert!(
+                !target.exists(),
+                "later receipt recovery cannot recreate an earlier removal"
+            );
         }
+    }
+
+    #[test]
+    fn unused_fallback_inside_an_earlier_removal_cannot_recreate_it_after_failover() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let target = root.join("target");
+        fs::create_dir(&target).unwrap();
+        let primary = root.join("primary");
+        let fallback = target.join("receipts");
+        let history = EmergencyReceipts {
+            directories: vec![
+                Destination::State(primary.clone()),
+                Destination::State(fallback),
+            ],
+            output: Mutex::default(),
+            invocation: OnceLock::new(),
+        };
+        let record = json!({
+            "timestamp": "2026-11-30T00:00:00Z",
+            "event": "emergency_deletion",
+            "decision_id": "first",
+        });
+        history.append(record.clone(), &target, &target);
+        assert_eq!(history.coverage().records_synced, 1);
+        assert_eq!(history.coverage().records_buffered, 0);
+        assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
+        fs::rename(&target, root.join("removed-target")).unwrap();
+        let archived = root.join("archived-primary");
+        fs::rename(&primary, &archived).unwrap();
+        fs::write(&primary, b"store unavailable").unwrap();
+
+        let next = root.join("next-target");
+        history.append(record, &next, &next);
+        history.flush_pending();
+        assert!(
+            !target.exists(),
+            "unused fallback must not recreate a removal"
+        );
+        assert_eq!(read_store(&archived, is_emergency_completion).len(), 1);
+        let coverage = history.coverage();
+        assert_eq!(coverage.records_synced, 1);
+        assert_eq!(coverage.records_unconfirmed, 1);
+        assert_eq!(coverage.records_buffered, 1);
+    }
+
+    #[test]
+    fn unresolved_unused_fallback_stays_excluded_after_its_alias_recovers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let primary = root.join("primary");
+        let alias = root.join("unresolved");
+        symlink(&alias, &alias).unwrap();
+        let history = EmergencyReceipts {
+            directories: vec![
+                Destination::State(primary.clone()),
+                Destination::State(alias.join("receipts")),
+            ],
+            output: Mutex::default(),
+            invocation: OnceLock::new(),
+        };
+        let target = root.join("target");
+        history.append(json!({}), &target, &target);
+        assert_eq!(history.coverage().records_synced, 1);
+        fs::rename(&alias, root.join("old-alias")).unwrap();
+        let recovered = root.join("resolved");
+        fs::create_dir(&recovered).unwrap();
+        symlink(&recovered, &alias).unwrap();
+        fs::rename(&primary, root.join("archived-primary")).unwrap();
+        fs::write(&primary, b"store unavailable").unwrap();
+
+        let next = root.join("next-target");
+        history.append(json!({}), &next, &next);
+        history.flush_pending();
+        assert_eq!(fs::read_dir(&recovered).unwrap().count(), 0);
+        assert_eq!(history.coverage().records_unconfirmed, 1);
+    }
+
+    #[test]
+    fn retargeted_store_alias_cannot_recreate_a_previously_completed_removal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let target = root.join("target");
+        fs::create_dir(&target).unwrap();
+        let outside = root.join("outside");
+        fs::create_dir(&outside).unwrap();
+        let alias = root.join("alias");
+        symlink(&outside, &alias).unwrap();
+        let history = EmergencyReceipts::new(Some(alias.join("target/receipts")));
+        let record = json!({
+            "timestamp": "2026-11-30T00:00:00Z",
+            "event": "emergency_deletion",
+            "decision_id": "first",
+        });
+        history.append(record.clone(), &target, &target);
+        assert_eq!(history.coverage().records_synced, 1);
+        assert_eq!(history.coverage().records_buffered, 0);
+        fs::rename(&target, root.join("removed-target")).unwrap();
+        fs::rename(&alias, root.join("old-alias")).unwrap();
+        symlink(&root, &alias).unwrap();
+
+        let next = root.join("next-target");
+        history.append(record, &next, &next);
+        history.flush_pending();
+        assert!(
+            !target.exists(),
+            "retargeted alias must not recreate a removal"
+        );
+        assert_eq!(
+            read_store(&outside.join("target/receipts"), is_emergency_completion).len(),
+            1
+        );
+        assert_eq!(history.coverage().records_synced, 1);
+        assert_eq!(history.coverage().records_unconfirmed, 1);
     }
 
     #[test]
