@@ -9,9 +9,10 @@ use std::io;
 use std::path::PathBuf;
 
 use super::{Limits, ProcessAccess};
-use crate::platform::build_environment::CacheLayout;
+use crate::platform::build_environment::{CacheLayout, Tool};
 use crate::platform::build_invocation;
 use crate::platform::process_arguments::darwin_arguments;
+use crate::platform::swiftpm;
 
 fn gone(error: &io::Error) -> bool {
     // Only the native process-exit errno certifies disappearance. Permission,
@@ -41,6 +42,7 @@ pub(super) fn collect_with(
     let mut directories = BTreeSet::new();
     let mut path_bytes = 0_usize;
     let mut complete = true;
+    let mut swift_packages = swiftpm::Resolver::default();
     'processes: for (seen, pid) in pids.into_iter().enumerate() {
         if seen >= limits.pids || !in_budget() {
             complete = false;
@@ -110,13 +112,35 @@ pub(super) fn collect_with(
         }
         // The final identity read may itself finish late. Keep its verified
         // positives, but the final deadline check below still revokes coverage.
-        for directory in build_invocation::references(
+        let mut paths = build_invocation::references(
             CacheLayout::MacOs,
             tool,
             arguments.argv,
             arguments.environment,
             cwd.as_deref(),
-        ) {
+        );
+        if matches!(tool, Tool::Swift | Tool::SwiftPm) {
+            let evidence = swift_packages.observe(
+                tool,
+                arguments.argv,
+                arguments.environment,
+                cwd.as_deref(),
+                |path| {
+                    if in_budget() {
+                        swiftpm::manifest_exists(path)
+                    } else {
+                        Err(io::ErrorKind::TimedOut.into())
+                    }
+                },
+            );
+            complete &= evidence.complete;
+            for directory in evidence.directories {
+                if !paths.contains(&directory) {
+                    paths.push(directory);
+                }
+            }
+        }
+        for directory in paths {
             let key = (pid, directory);
             if directories.contains(&key) {
                 continue;
@@ -252,6 +276,63 @@ mod tests {
         assert_eq!(fixture.collect(Limits::default()), (Vec::new(), true));
         fixture.fault = Some((0, "pids", 0, libc::EACCES));
         assert_eq!(fixture.collect(Limits::default()), (Vec::new(), false));
+    }
+
+    #[test]
+    fn swiftpm_native_arguments_preserve_scopes_and_checked_coverage() {
+        let temp = tempfile::tempdir().unwrap();
+        let package = std::fs::canonicalize(temp.path()).unwrap();
+        let cwd = package.join("Sources/Example");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::write(package.join("Package.swift"), "// swift-tools-version: 6.0").unwrap();
+        for (name, args, env, expected, complete) in [
+            (
+                "swift-build",
+                vec!["swift-build"],
+                b"".as_slice(),
+                vec![(41, package.join(".build"))],
+                true,
+            ),
+            (
+                "swift-build",
+                vec![
+                    "swift-build",
+                    "--package-path=/selected",
+                    "--scratch-path=relative",
+                ],
+                b"SWIFTPM_BUILD_DIR=/kept\0",
+                vec![(41, PathBuf::from("/kept"))],
+                false,
+            ),
+            (
+                "swift-build",
+                vec!["unknown-entrypoint"],
+                b"SWIFTPM_BUILD_DIR=/kept\0",
+                vec![(41, PathBuf::from("/kept"))],
+                false,
+            ),
+            (
+                "swift",
+                vec!["swift", "script.swift", "--scratch-path=/decoy"],
+                b"SWIFTPM_BUILD_DIR=/not-a-build\0",
+                Vec::new(),
+                true,
+            ),
+        ] {
+            let mut fixture = Fixture::default();
+            fixture.add(41, name, env);
+            let mut raw = i32::try_from(args.len()).unwrap().to_ne_bytes().to_vec();
+            raw.extend_from_slice(b"/usr/bin/swift-build\0\0");
+            for arg in args {
+                raw.extend_from_slice(arg.as_bytes());
+                raw.push(0);
+            }
+            raw.extend_from_slice(env);
+            let process = fixture.processes.get_mut(&41).unwrap();
+            process.raw = raw;
+            process.cwd = Some(cwd.clone());
+            assert_eq!(fixture.collect(Limits::default()), (expected, complete));
+        }
     }
 
     #[test]

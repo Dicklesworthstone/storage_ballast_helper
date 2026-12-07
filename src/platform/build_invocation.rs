@@ -78,6 +78,182 @@ fn basename(path: &[u8]) -> &[u8] {
     path.rsplit(|byte| *byte == b'/').next().unwrap_or(path)
 }
 
+/// SwiftPM parses paths before --package-path changes cwd. The filesystem
+/// observer resolves defaults and reports ambiguity separately from positives.
+pub(super) struct SwiftPmRequest<'a> {
+    pub package_path: Option<&'a [u8]>,
+    pub scratch_path: Option<&'a [u8]>,
+    pub build_path: Option<&'a [u8]>,
+    pub complete: bool,
+}
+
+pub(super) fn swiftpm_request(argv: &[u8]) -> Option<SwiftPmRequest<'_>> {
+    let (program, mut args) = arguments(argv)?;
+    let command = match basename(program) {
+        b"swift-build" => b"build".as_slice(),
+        b"swift-test" => b"test",
+        b"swift-run" => b"run",
+        b"swift-package" => b"package",
+        b"swift" | b"swift-package-manager" => args.next()?,
+        _ => return None,
+    };
+    if !matches!(command, b"build" | b"test" | b"run" | b"package") {
+        return None;
+    }
+    let mut request = SwiftPmRequest {
+        package_path: None,
+        scratch_path: None,
+        build_path: None,
+        complete: true,
+    };
+    let mut package_command = command == b"package";
+    while let Some(arg) = args.next() {
+        if arg == b"--" {
+            break;
+        }
+        let (flag, inline) = arg
+            .iter()
+            .position(|byte| *byte == b'=')
+            .map_or((arg, None), |index| {
+                (&arg[..index], Some(&arg[index + 1..]))
+            });
+        let destination = match flag {
+            b"--package-path" => Some(&mut request.package_path),
+            b"--scratch-path" => Some(&mut request.scratch_path),
+            b"--build-path" => Some(&mut request.build_path),
+            _ => None,
+        };
+        if let Some(destination) = destination {
+            let value = inline.or_else(|| args.next());
+            if value.is_none_or(|value| {
+                value.is_empty() || (inline.is_none() && value.starts_with(b"-"))
+            }) {
+                *destination = Some(&[]);
+                request.complete = false;
+                break;
+            }
+            *destination = value;
+        } else if swiftpm_value_option(flag) {
+            // Compiler arguments are data even when they resemble a path flag.
+            if inline.is_none() && args.next().is_none() {
+                request.complete = false;
+                break;
+            }
+        } else if swiftpm_switch(arg) {
+        } else if !arg.starts_with(b"-") {
+            if package_command {
+                package_command = false;
+            } else {
+                // swift run's executable and package plugin's command start
+                // forwarding without requiring a literal '--'.
+                break;
+            }
+        } else {
+            // Unknown options may consume operands. Keep earlier positives,
+            // but never reinterpret an unknown operand as an output option.
+            request.complete = false;
+            break;
+        }
+    }
+    Some(request)
+}
+
+fn swiftpm_value_option(flag: &[u8]) -> bool {
+    matches!(
+        flag,
+        b"--cache-path"
+            | b"--config-path"
+            | b"--security-path"
+            | b"--swift-sdks-path"
+            | b"--experimental-swift-sdks-path"
+            | b"--toolset"
+            | b"--pkg-config-path"
+            | b"--manifest-cache"
+            | b"--netrc-file"
+            | b"--resolver-fingerprint-checking"
+            | b"--resolver-signing-entity-checking"
+            | b"--configuration"
+            | b"-c"
+            | b"--build-system"
+            | b"--triple"
+            | b"--sdk"
+            | b"--toolchain"
+            | b"--arch"
+            | b"--destination"
+            | b"--swift-sdk"
+            | b"--jobs"
+            | b"-j"
+            | b"--product"
+            | b"--target"
+            | b"--sanitize"
+            | b"--traits"
+            | b"--filter"
+            | b"--skip"
+            | b"--num-workers"
+            | b"--xunit-output"
+            | b"--package"
+            | b"--allow-writing-to-directory"
+            | b"--allow-network-connections"
+            | b"-Xcc"
+            | b"-Xcxx"
+            | b"-Xswiftc"
+            | b"-Xlinker"
+            | b"-Xmanifest"
+    )
+}
+
+fn swiftpm_switch(arg: &[u8]) -> bool {
+    matches!(
+        arg,
+        b"-v"
+            | b"--verbose"
+            | b"-vv"
+            | b"--very-verbose"
+            | b"-q"
+            | b"--quiet"
+            | b"-h"
+            | b"--help"
+            | b"--version"
+            | b"--disable-sandbox"
+            | b"--enable-dependency-cache"
+            | b"--disable-dependency-cache"
+            | b"--enable-build-manifest-caching"
+            | b"--disable-build-manifest-caching"
+            | b"--enable-prefetching"
+            | b"--disable-prefetching"
+            | b"--enable-xctest"
+            | b"--disable-xctest"
+            | b"--enable-swift-testing"
+            | b"--disable-swift-testing"
+            | b"--enable-test-discovery"
+            | b"--enable-code-coverage"
+            | b"--disable-code-coverage"
+            | b"--parallel"
+            | b"--skip-build"
+            | b"--build-tests"
+            | b"--show-bin-path"
+            | b"--enable-all-traits"
+            | b"--disable-default-traits"
+            | b"--color-diagnostics"
+            | b"--no-color-diagnostics"
+            | b"--enable-keychain"
+            | b"--disable-keychain"
+            | b"--netrc"
+            | b"--enable-netrc"
+            | b"--disable-netrc"
+            | b"--force-resolved-versions"
+            | b"--disable-automatic-resolution"
+            | b"--enable-index-store"
+            | b"--disable-index-store"
+            | b"--enable-dead-strip"
+            | b"--disable-dead-strip"
+            | b"--disable-local-rpath"
+            | b"--allow-writing-to-package-directory"
+            | b"--ignore-lock"
+            | b"--experimental-skip-acquiring-lock"
+    )
+}
+
 struct Invocation<'a> {
     tool: Tool,
     program: &'a [u8],

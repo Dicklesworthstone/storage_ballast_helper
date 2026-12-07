@@ -12,6 +12,7 @@ pub mod pal;
 pub(crate) mod process_arguments;
 pub mod quota;
 pub mod sacred_catalog;
+pub(crate) mod swiftpm;
 pub mod test_overlay;
 pub mod types;
 

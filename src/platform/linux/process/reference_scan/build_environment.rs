@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use super::{BUILD_ENVIRON_LIMIT, Limits, ProcAccess, Sweep, UnreadableProcess, disappeared};
 use crate::platform::build_environment::{self, CacheLayout, Tool};
-use crate::platform::{build_invocation, cargo_config};
+use crate::platform::{build_invocation, cargo_config, swiftpm};
 
 const BUILD_ARGV_LIMIT: usize = 512 * 1024;
 /// `/proc/PID/status` is about 1.5 KiB; unlike `cmdline` and `environ`, its
@@ -74,6 +74,7 @@ pub(super) fn sweep(proc: &impl ProcAccess, proc_root: &Path, limits: Limits) ->
     // A shared workspace/home is read once during this sweep, not once per
     // compiler or process. Discard the cache when the observation finishes.
     let mut configurations = cargo_config::Resolver::default();
+    let mut swift_packages = swiftpm::Resolver::default();
     'processes: for pid in pids {
         if sweep.expired() {
             break;
@@ -134,6 +135,30 @@ pub(super) fn sweep(proc: &impl ProcAccess, proc_root: &Path, limits: Limits) ->
                 );
                 if !evidence.complete {
                     result.missing(pid, "cargo config", incomplete_configuration(&evidence));
+                }
+                for directory in evidence.directories {
+                    if !paths.contains(&directory) {
+                        paths.push(directory);
+                    }
+                }
+            }
+            if matches!(tool, Tool::Swift | Tool::SwiftPm) {
+                let evidence =
+                    swift_packages.observe(tool, &argv, &environ, cwd.as_deref(), |path| {
+                        if sweep.expired() {
+                            Err(io::ErrorKind::TimedOut.into())
+                        } else {
+                            swiftpm::manifest_exists(path)
+                        }
+                    });
+                if !evidence.complete {
+                    result.missing(
+                        pid,
+                        "SwiftPM outputs",
+                        io::Error::other(evidence.incomplete.unwrap_or_else(|| {
+                            "SwiftPM output observation was incomplete".to_owned()
+                        })),
+                    );
                 }
                 for directory in evidence.directories {
                     if !paths.contains(&directory) {
@@ -411,6 +436,63 @@ mod tests {
             assert_eq!(fs::read_dir(process.join("fd")).unwrap().count(), 0);
             assert_eq!(fs::read(target.join("keep")).unwrap(), b"active");
         }
+    }
+
+    #[test]
+    fn swiftpm_default_output_is_held_without_open_descriptors() {
+        let fixture = Fixture::new();
+        let package = fixture.root.join("package");
+        let cwd = package.join("Sources/Example");
+        let output = package.join(".build");
+        fs::create_dir_all(&cwd).unwrap();
+        fs::create_dir_all(output.join("arm64-apple-macosx/debug")).unwrap();
+        fs::write(package.join("Package.swift"), "// swift-tools-version: 6.0").unwrap();
+        let process = fixture.install(fixture.pid, "swift-build", b"", b"swift-build\0");
+        symlink(&cwd, process.join("cwd")).unwrap();
+        let evidence = fixture.collect(&NativeProc);
+        assert!(evidence.complete);
+        assert_eq!(evidence.directories, vec![(fixture.pid, output.clone())]);
+        let (targets, complete) =
+            open_targets_with(&NativeProc, &fixture.proc_root, Limits::default()).unwrap();
+        assert!(complete);
+        assert!(targets.contains(&output));
+        assert_eq!(fs::read_dir(process.join("fd")).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn swiftpm_unreadable_argv_keeps_absolute_environment_and_revokes_coverage() {
+        let fixture = Fixture::new();
+        fixture.install(
+            fixture.pid,
+            "swift-build",
+            b"SWIFTPM_BUILD_DIR=/kept\0",
+            b"swift-build\0--scratch-path=/unobserved\0",
+        );
+        let access = Fault::new("cmdline", libc::EACCES);
+        let evidence = fixture.collect(&access);
+        assert!(!evidence.complete);
+        assert_eq!(
+            evidence.directories,
+            vec![(fixture.pid, PathBuf::from("/kept"))]
+        );
+    }
+
+    #[test]
+    fn swiftpm_ambiguous_cwd_holds_batch_but_keeps_absolute_output() {
+        let fixture = Fixture::new();
+        fixture.install(
+            fixture.pid,
+            "swift-package-m",
+            b"SWIFTPM_BUILD_DIR=/kept\0",
+            b"swift-build\0--package-path=/selected\0--scratch-path=relative\0",
+        );
+        let evidence = fixture.collect(&NativeProc);
+        assert!(!evidence.complete);
+        assert_eq!(
+            evidence.directories,
+            vec![(fixture.pid, PathBuf::from("/kept"))]
+        );
+        assert_eq!(evidence.denied.unwrap().file, "SwiftPM outputs");
     }
 
     /// rch jobs that load env files carry 590 KB environments. Holding the batch
