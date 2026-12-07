@@ -262,9 +262,23 @@ pub fn classify_opaque_tree(
 /// enumerating siblings. Most rules need no parent manifest. Looking it up
 /// eagerly for every candidate in a wide root can make replay quadratic.
 pub(crate) fn classify_opaque_tree_at(path: &Path) -> Option<OpaqueTreeClassification> {
-    classify_opaque_tree_with_context(path, || {
+    let opaque = classify_opaque_tree_with_context(path, || {
         crate::scanner::walker::opaque_context_for_path(path)
-    })
+    });
+    // A pre-scan or replay nomination can hide its store ancestry behind a
+    // parent alias. Resolve only a positive opaque nomination; ordinary
+    // registry/scoring observations keep their metadata-free name fast path.
+    if opaque
+        .as_ref()
+        .is_some_and(|tree| tree.disposition == OpaqueTreeDisposition::CandidateOpaque)
+        && std::fs::canonicalize(path)
+            .is_ok_and(|resolved| within_protected_swiftpm_store(&resolved))
+    {
+        return Some(OpaqueTreeClassification::protected(
+            "SwiftPM dependency storage is outside the product directory",
+        ));
+    }
+    opaque
 }
 
 fn classify_opaque_tree_with_context(
@@ -301,6 +315,11 @@ fn classify_opaque_tree_with_context(
     if is_uv_cache_internal_path(path) {
         return Some(OpaqueTreeClassification::protected(
             "uv cache entry content is installed packages, managed by uv",
+        ));
+    }
+    if within_protected_swiftpm_store(path) {
+        return Some(OpaqueTreeClassification::protected(
+            "SwiftPM dependency storage is outside the product directory",
         ));
     }
 
@@ -488,6 +507,23 @@ pub(super) fn classify_swiftpm_tree(path: &Path) -> Option<OpaqueTreeClassificat
         ArtifactCategory::BuildOutput,
         0.93,
     ))
+}
+
+/// A narrow source-store boundary, independent of the configured scan root.
+/// Ordinary ancestor names require no filesystem probes; only a SwiftPM
+/// dependency directory immediately under `.build` needs its manifest proof.
+pub(crate) fn within_protected_swiftpm_store(path: &Path) -> bool {
+    path.ancestors().any(|ancestor| {
+        matches!(
+            ancestor.file_name().and_then(|name| name.to_str()),
+            Some("checkouts" | "repositories" | "artifacts" | "plugins")
+        ) && ancestor
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|name| name == ".build")
+            && classify_swiftpm_tree(ancestor)
+                .is_some_and(|tree| tree.disposition == OpaqueTreeDisposition::ProtectedOpaque)
+    })
 }
 
 fn classify_rustc_incremental_cache(path: &Path) -> Option<OpaqueTreeClassification> {
@@ -795,6 +831,16 @@ pub(crate) fn is_obvious_build_artifact_basename_given(path: &Path, cargo_eviden
 
     if is_obvious_artifact_name(name) {
         return cargo_evidence || is_corroborated_artifact_dir(path, name);
+    }
+
+    // SwiftPM's workspace mixes compiled products with dependency sources and
+    // databases. Only a product leaf whose manifest, plan and description still
+    // verify can cross this floor; the executor repeats the live proof.
+    if matches!(name, "debug" | "release")
+        && classify_swiftpm_tree(path)
+            .is_some_and(|tree| tree.disposition == OpaqueTreeDisposition::CandidateOpaque)
+    {
+        return true;
     }
 
     // Build-profile, output, and target-triple subdirectories produced by cargo or
@@ -1333,7 +1379,10 @@ impl ArtifactPatternRegistry {
         // Crate source unpacked under a cargo store is never an artifact,
         // whatever its basename looks like (`target-triple-1.0.0`), and
         // neither is a package uv unpacked or installed in its cache.
-        if is_cargo_registry_internal_path(path) || is_uv_cache_internal_path(path) {
+        if is_cargo_registry_internal_path(path)
+            || is_uv_cache_internal_path(path)
+            || within_protected_swiftpm_store(path)
+        {
             return (ArtifactClassification::unknown(), None);
         }
         let normalized = name_os.to_string_lossy().to_lowercase();
@@ -2734,6 +2783,164 @@ mod tests {
             std::os::unix::fs::symlink("other.json", products.join("description.json")).unwrap();
             assert!(classify(&products).is_none());
         }
+    }
+
+    #[test]
+    fn swiftpm_source_floor_requires_live_product_evidence() {
+        use std::fs;
+
+        for (target, profile) in [
+            ("arm64-apple-macosx", "debug"),
+            ("x86_64-unknown-linux-gnu", "release"),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let workspace = temp.path().join(".build");
+            let triple = workspace.join(target);
+            let products = triple.join(profile);
+            let manifest = temp.path().join("Package.swift");
+            let plan = workspace.join(format!("{profile}.yaml"));
+            let description = products.join("description.json");
+            fs::create_dir_all(&products).unwrap();
+            fs::write(&plan, "").unwrap();
+            fs::write(&description, "{}").unwrap();
+            for cargo_evidence in [false, true] {
+                assert!(!is_obvious_build_artifact_basename_given(
+                    &products,
+                    cargo_evidence
+                ));
+            }
+            fs::write(&manifest, "// swift-tools-version: 6.0").unwrap();
+            assert!(is_obvious_build_artifact_basename(&products));
+
+            // Permission belongs only to the proved configuration leaf.
+            for protected in [
+                workspace.clone(),
+                triple,
+                workspace.join("checkouts"),
+                workspace.join("repositories"),
+                workspace.join("artifacts"),
+                workspace.join("plugins"),
+            ] {
+                for cargo_evidence in [false, true] {
+                    assert!(
+                        !is_obvious_build_artifact_basename_given(&protected, cargo_evidence),
+                        "{} must retain its source-root floor",
+                        protected.display(),
+                    );
+                }
+            }
+            for marker in [manifest, plan, description] {
+                let saved = marker.with_extension("saved");
+                fs::rename(&marker, &saved).unwrap();
+                assert!(!is_obvious_build_artifact_basename(&products));
+                assert!(!is_obvious_build_artifact_basename_given(&products, true));
+                fs::rename(saved, marker).unwrap();
+                assert!(is_obvious_build_artifact_basename(&products));
+            }
+        }
+    }
+
+    #[test]
+    fn swiftpm_dependency_ancestry_overrides_nested_product_proofs() {
+        use std::fs;
+
+        for name in ["checkouts", "repositories", "artifacts", "plugins"] {
+            let temp = tempfile::tempdir().unwrap();
+            let store = temp.path().join(".build").join(name);
+            let dependency = store.join("Dependency");
+            let workspace = dependency.join(".build");
+            let products = workspace.join("arm64-apple-macosx/debug");
+            fs::create_dir_all(&products).unwrap();
+            fs::write(dependency.join("Package.swift"), "// nested package").unwrap();
+            fs::write(workspace.join("debug.yaml"), "").unwrap();
+            fs::write(products.join("description.json"), "{}").unwrap();
+            let registry = ArtifactPatternRegistry::default();
+            assert_eq!(
+                registry
+                    .classify(&products, StructuralSignals::default())
+                    .category,
+                ArtifactCategory::BuildOutput,
+            );
+
+            // Discovering the outer package changes the same nested product
+            // into dependency storage. Its own valid proof cannot override it.
+            fs::write(temp.path().join("Package.swift"), "// outer package").unwrap();
+            for path in [&store, &dependency, &products] {
+                assert!(super::within_protected_swiftpm_store(path));
+                assert_eq!(
+                    classify_opaque_tree(path, OpaqueTreeContext::default())
+                        .unwrap()
+                        .disposition,
+                    OpaqueTreeDisposition::ProtectedOpaque,
+                );
+                assert_eq!(
+                    registry
+                        .classify(path, StructuralSignals::default())
+                        .category,
+                    ArtifactCategory::Unknown,
+                );
+                assert!(
+                    crate::scanner::walker::classify_dir_as_walked(
+                        &registry,
+                        path,
+                        StructuralSignals::default(),
+                    )
+                    .is_none()
+                );
+            }
+            #[cfg(unix)]
+            {
+                let alias = temp.path().join("alias");
+                std::os::unix::fs::symlink(&dependency, &alias).unwrap();
+                let aliased_products = alias.join(".build/arm64-apple-macosx/debug");
+                assert_eq!(
+                    super::classify_opaque_tree_at(&aliased_products)
+                        .unwrap()
+                        .disposition,
+                    OpaqueTreeDisposition::ProtectedOpaque,
+                );
+                assert!(
+                    crate::scanner::walker::classify_dir_as_walked(
+                        &registry,
+                        &aliased_products,
+                        StructuralSignals::default(),
+                    )
+                    .is_none()
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn swiftpm_source_floor_rejects_replaced_product_leaves() {
+        use std::fs;
+
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join(".build");
+        let triple = workspace.join("arm64-apple-macosx");
+        let products = triple.join("debug");
+        fs::create_dir_all(&products).unwrap();
+        fs::write(
+            temp.path().join("Package.swift"),
+            "// swift-tools-version: 6.0",
+        )
+        .unwrap();
+        fs::write(workspace.join("debug.yaml"), "").unwrap();
+        fs::write(products.join("description.json"), "{}").unwrap();
+        assert!(is_obvious_build_artifact_basename(&products));
+
+        fs::rename(&products, triple.join("previous-products")).unwrap();
+        fs::create_dir(&products).unwrap();
+        fs::write(products.join("Customer.swift"), "struct Customer {}").unwrap();
+        assert!(!is_obvious_build_artifact_basename(&products));
+        assert!(!is_obvious_build_artifact_basename_given(&products, true));
+
+        fs::rename(&products, triple.join("replacement-source")).unwrap();
+        std::os::unix::fs::symlink("previous-products", &products).unwrap();
+        assert!(products.join("description.json").is_file());
+        assert!(!is_obvious_build_artifact_basename(&products));
+        assert!(!is_obvious_build_artifact_basename_given(&products, true));
     }
 
     #[test]

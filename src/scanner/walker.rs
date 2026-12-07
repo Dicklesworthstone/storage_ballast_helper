@@ -25,6 +25,7 @@ use crate::platform::pal::Platform;
 use crate::scanner::patterns::{
     ArtifactClassification, ArtifactPatternRegistry, OpaqueTreeClassification, OpaqueTreeContext,
     OpaqueTreeDisposition, StructuralSignals, classify_opaque_tree, classify_opaque_tree_at,
+    classify_swiftpm_tree, within_protected_swiftpm_store,
 };
 use crate::scanner::protection::ProtectionRegistry;
 use crate::scanner::scoring::ActiveReferenceSummary;
@@ -1195,7 +1196,21 @@ impl WalkEntry {
         registry: &ArtifactPatternRegistry,
     ) -> Option<(ArtifactClassification, Option<SystemTime>)> {
         self.opaque_tree.as_ref().map_or_else(
-            || Some(registry.classify_with_freshness(&self.path, self.structural_signals)),
+            || {
+                // Legacy traversal still needs SwiftPM's workspace boundary.
+                // Scoring its mixed .build container as Unknown can make a
+                // workspace database veto otherwise separate product leaves.
+                // Retain registry classification for products and other paths,
+                // including its independent registry/source-store protections.
+                if self.metadata.is_dir
+                    && classify_swiftpm_tree(&self.path).is_some_and(|tree| {
+                        tree.disposition != OpaqueTreeDisposition::CandidateOpaque
+                    })
+                {
+                    return None;
+                }
+                Some(registry.classify_with_freshness(&self.path, self.structural_signals))
+            },
             |opaque| {
                 (opaque.disposition == OpaqueTreeDisposition::CandidateOpaque).then(|| {
                     opaque.classify_with_registry(registry, &self.path, self.structural_signals)
@@ -1726,6 +1741,26 @@ fn process_directory(
     {
         windows.reads.lock().forget(dir_path);
         results.mark_unfinished(dir_path);
+        return;
+    }
+
+    // Dependency storage stays outside both walkers' candidate discovery.
+    // A configured root can start below the protected boundary, and root
+    // aliases (or explicitly followed child links) can hide that ancestry.
+    // Record the omission rather than letting coverage certify this subtree.
+    let protected_swiftpm_store = if depth == 0 || config.follow_symlinks {
+        let Ok(resolved) = fs::canonicalize(dir_path) else {
+            windows.reads.lock().forget(dir_path);
+            results.mark_unfinished(dir_path);
+            return;
+        };
+        within_protected_swiftpm_store(dir_path) || within_protected_swiftpm_store(&resolved)
+    } else {
+        within_protected_swiftpm_store(dir_path)
+    };
+    if protected_swiftpm_store {
+        windows.omit(dir_path);
+        windows.reads.lock().forget(dir_path);
         return;
     }
     let dir_meta = Some(meta);
@@ -2433,10 +2468,14 @@ fn child_work_item(
         windows.omit(&path);
         return None;
     }
-    let mut opaque_tree = config
-        .opaque_pruning
-        .then(|| classify_opaque_tree(&path, context))
-        .flatten();
+    let mut opaque_tree = if config.opaque_pruning {
+        classify_opaque_tree(&path, context)
+    } else {
+        // V1 recursively measures products, but dependency storage is a
+        // protection boundary rather than an optional traversal shortcut.
+        classify_swiftpm_tree(&path)
+            .filter(|tree| tree.disposition == OpaqueTreeDisposition::ProtectedOpaque)
+    };
     if opaque_tree
         .as_ref()
         .is_some_and(|opaque| opaque.disposition == OpaqueTreeDisposition::ProtectedOpaque)
@@ -6340,6 +6379,92 @@ mod tests {
         let project_entry = entries.iter().find(|entry| entry.path == project).unwrap();
         assert!(project_entry.structural_signals.has_git);
         assert!(!entries.iter().any(|entry| entry.path.starts_with(&git_dir)));
+    }
+
+    #[test]
+    fn swiftpm_store_omissions_preserve_legacy_product_traversal() {
+        let tmp = TempDir::new().unwrap();
+        fs::write(tmp.path().join("Package.swift"), "// package").unwrap();
+        let workspace = tmp.path().join(".build");
+        let products = workspace.join("arm64-apple-macosx/debug");
+        fs::create_dir_all(products.join("Modules")).unwrap();
+        fs::write(workspace.join("debug.yaml"), "").unwrap();
+        fs::write(products.join("description.json"), "{}").unwrap();
+        let stores: Vec<_> = ["checkouts", "repositories", "artifacts", "plugins"]
+            .into_iter()
+            .map(|name| workspace.join(name))
+            .collect();
+        for store in &stores {
+            fs::create_dir_all(store.join("nested/node_modules/generated")).unwrap();
+        }
+        // A similarly named tree without its own package manifest is not
+        // SwiftPM dependency storage and keeps its prior traversal behavior.
+        let lookalike = tmp.path().join("ordinary/.build/artifacts");
+        fs::create_dir_all(lookalike.join("nested")).unwrap();
+
+        for opaque_pruning in [false, true] {
+            let mut config = test_config(tmp.path());
+            config.opaque_pruning = opaque_pruning;
+            let walker = DirectoryWalker::new(config, ProtectionRegistry::marker_only());
+            let mut stream = walker.stream().unwrap();
+            let omissions = stream.omitted_scopes();
+            let entries: Vec<_> = stream.by_ref().collect();
+            for store in &stores {
+                assert!(!entries.iter().any(|entry| entry.path.starts_with(store)));
+                assert!(omissions.lock().as_ref().unwrap().contains(store));
+            }
+            assert!(entries.iter().any(|entry| entry.path == lookalike));
+            let product = entries.iter().find(|entry| entry.path == products).unwrap();
+            assert_eq!(product.opaque_tree.is_some(), opaque_pruning);
+            assert_eq!(
+                entries
+                    .iter()
+                    .any(|entry| entry.path == products.join("Modules")),
+                !opaque_pruning,
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn swiftpm_store_alias_roots_and_followed_children_are_omitted() {
+        let tmp = TempDir::new().unwrap();
+        let package = tmp.path().join("package");
+        fs::create_dir(&package).unwrap();
+        fs::write(package.join("Package.swift"), "// package").unwrap();
+        let links = tmp.path().join("links");
+        fs::create_dir(&links).unwrap();
+        let mut aliases = Vec::new();
+        for name in ["checkouts", "repositories", "artifacts", "plugins"] {
+            let nested = package.join(".build").join(name).join("nested");
+            fs::create_dir_all(nested.join("node_modules/generated")).unwrap();
+            let alias = links.join(name);
+            std::os::unix::fs::symlink(&nested, &alias).unwrap();
+            aliases.push(alias);
+        }
+
+        for opaque_pruning in [false, true] {
+            for root in &aliases {
+                let mut config = test_config(root);
+                config.opaque_pruning = opaque_pruning;
+                let walker = DirectoryWalker::new(config, ProtectionRegistry::marker_only());
+                let mut stream = walker.stream().unwrap();
+                let omissions = stream.omitted_scopes();
+                assert!(stream.next().is_none());
+                assert!(omissions.lock().as_ref().unwrap().contains(root));
+            }
+
+            let mut config = test_config(&links);
+            config.opaque_pruning = opaque_pruning;
+            config.follow_symlinks = true;
+            let walker = DirectoryWalker::new(config, ProtectionRegistry::marker_only());
+            let mut stream = walker.stream().unwrap();
+            let omissions = stream.omitted_scopes();
+            assert!(stream.next().is_none());
+            for alias in &aliases {
+                assert!(omissions.lock().as_ref().unwrap().contains(alias));
+            }
+        }
     }
 
     #[test]

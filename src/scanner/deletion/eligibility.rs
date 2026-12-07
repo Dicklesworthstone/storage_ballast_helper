@@ -11,6 +11,7 @@ use std::path::Path;
 use super::{CandidacyScore, DecisionAction, DeletionConfig, SkipReason};
 use crate::scanner::patterns::{
     OpaqueTreeDisposition, SWIFTPM_BUILD_PRODUCTS, classify_swiftpm_tree,
+    within_protected_swiftpm_store,
 };
 use crate::scanner::protection;
 
@@ -83,6 +84,12 @@ fn check_path(candidate: &CandidacyScore, config: &DeletionConfig) -> Result<(),
     // hide the protected ancestors of the actual object. Failure to resolve
     // is missing safety evidence, never proof that the object is unprotected.
     let normalized = fs::canonicalize(path).map_err(|_| SkipReason::SacredStowaway)?;
+    // Direct/public plans and queued scores cannot bypass the walk's source
+    // store boundary. Renew both spellings after preflight and callbacks:
+    // the package manifest or a parent alias may have changed meanwhile.
+    if within_protected_swiftpm_store(path) || within_protected_swiftpm_store(&normalized) {
+        return Err(SkipReason::Vetoed);
+    }
     // The immutable source-tree floor applies to the actual object, too.
     // A relative path or a parent symlink must not hide .git or a protected
     // project location. Re-resolve on every call: a parent alias can move
@@ -1028,6 +1035,61 @@ mod tests {
                 symlink(dir.path().join("saved-evidence"), &evidence).unwrap();
                 assert_checked_refusal(&executor, &item, mode, SkipReason::Vetoed);
                 assert_eq!(fs::read(payload).unwrap(), PAYLOAD);
+            }
+        }
+    }
+
+    #[test]
+    fn swiftpm_store_protection_appearing_at_final_authorization_blocks_mutation() {
+        use std::cell::Cell;
+
+        for mode in [DeletionMode::Unlink, DeletionMode::Quarantine] {
+            for name in ["checkouts", "repositories", "artifacts", "plugins"] {
+                for through_alias in [false, true] {
+                    let dir = scratch();
+                    let package = dir.path().join("package");
+                    let dependency = package.join(".build").join(name).join("Dependency");
+                    let target = dependency.join("target");
+                    fs::create_dir_all(&target).unwrap();
+                    fs::write(target.join("artifact.bin"), PAYLOAD).unwrap();
+                    let path = if through_alias {
+                        let alias = dir.path().join("alias");
+                        symlink(&dependency, &alias).unwrap();
+                        alias.join("target")
+                    } else {
+                        target.clone()
+                    };
+                    let item = candidate(&path);
+                    let executor = DeletionExecutor::new(config(dir.path(), mode), None);
+                    let plan = executor.plan(vec![item.clone()]);
+                    assert_eq!(plan.candidates.len(), 1);
+                    let calls = Cell::new(0);
+                    let authorize = |_: &CandidacyScore| {
+                        calls.set(calls.get() + 1);
+                        if calls.get() == 3 {
+                            // This evidence appears after the recursive final
+                            // inspection; the candidate inode stays unchanged.
+                            fs::write(package.join("Package.swift"), "// package").unwrap();
+                        }
+                        Ok(())
+                    };
+                    let report = executor.execute_with_guard(&plan, None, Some(&authorize));
+                    assert_eq!(calls.get(), 3);
+                    assert_eq!(
+                        item.identity,
+                        Some(identity_for_path(&path, false).unwrap())
+                    );
+                    assert_eq!(report.items_deleted, 0, "{mode:?} {name}: {report:?}");
+                    assert_eq!(report.items_quarantined, 0);
+                    assert_eq!(report.items_failed, 0);
+                    assert_eq!(report.items_skipped, 1);
+                    assert_eq!(report.skipped_by_reason.get("vetoed"), Some(&1));
+                    assert_eq!(report.bytes_freed, 0);
+                    assert_eq!(report.bytes_quarantined, 0);
+                    assert!(report.backoff_candidates.is_empty());
+                    assert_eq!(fs::read(target.join("artifact.bin")).unwrap(), PAYLOAD);
+                    assert!(!QuarantineStore::under(dir.path()).root().exists());
+                }
             }
         }
     }

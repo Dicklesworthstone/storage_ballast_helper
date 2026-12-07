@@ -50161,10 +50161,12 @@ mod tests {
                 .with_platform(Arc::new(MockPlatform::healthy()));
                 let plan = executor.plan(batch.candidates.clone());
                 assert_eq!(plan.estimated_items, 1);
+                // Admission calls once; the final inspection renews twice.
+                // Quarantine repeats both renewals after store preparation.
                 let final_call = if mode == DeletionMode::Quarantine {
-                    3
+                    5
                 } else {
-                    2
+                    3
                 };
                 let calls = Cell::new(0);
                 let authorize = |item: &CandidacyScore| {

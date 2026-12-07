@@ -16,7 +16,7 @@ use crate::platform::cleanup_catalog::{CleanupConfidence, CleanupRule, ReclaimCo
 use crate::platform::{linux, macos};
 use crate::scanner::patterns::{
     ArtifactCategory, ArtifactClassification, StructuralSignals, is_cargo_registry_internal_path,
-    is_obvious_build_artifact_basename, is_uv_cache_internal_path,
+    is_obvious_build_artifact_basename, is_uv_cache_internal_path, within_protected_swiftpm_store,
 };
 use crate::scanner::protection::SacredOverlap;
 use crate::scanner::walker::FsIdentity;
@@ -65,8 +65,9 @@ pub enum ArtifactCertainty {
     /// recognized artifact category inside a temporary root.
     Likely,
     /// A validated `CACHEDIR.TAG`, two or more Rust build markers, a Go build
-    /// cache layout, `node_modules` under a temporary root, or a macOS
-    /// regenerable-cache catalog rule (DerivedData, Electron caches).
+    /// cache layout, verified SwiftPM build products, `node_modules` under a
+    /// temporary root, or a macOS regenerable-cache catalog rule (DerivedData,
+    /// Electron caches).
     Definite,
 }
 
@@ -129,6 +130,9 @@ pub fn classify_certainty(
             && classification.structural_confidence >= 0.9)
         || (classification.category == ArtifactCategory::RustTarget
             && pattern == crate::scanner::rustc_incremental::PATTERN_NAME
+            && classification.structural_confidence >= 0.9)
+        || (classification.category == ArtifactCategory::BuildOutput
+            && pattern == crate::scanner::patterns::SWIFTPM_BUILD_PRODUCTS
             && classification.structural_confidence >= 0.9)
         || (classification.category == ArtifactCategory::NodeModules && in_temp_root)
         || pattern == "xcode-derived-data"
@@ -829,6 +833,11 @@ impl ScoringEngine {
         if is_uv_cache_internal_path(&input.path) {
             return Some(Cow::Borrowed(
                 "inside a uv cache entry: installed packages, managed by uv",
+            ));
+        }
+        if within_protected_swiftpm_store(&input.path) {
+            return Some(Cow::Borrowed(
+                "inside SwiftPM dependency storage, outside the product directory",
             ));
         }
         let earlier_deletions = self
@@ -3708,6 +3717,178 @@ mod tests {
             classify_certainty(&classification, StructuralSignals::default(), 0.40),
             ArtifactCertainty::Unclear
         );
+    }
+
+    fn swiftpm_product_candidate(profile: &str) -> (tempfile::TempDir, CandidateInput) {
+        use std::fs;
+
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let workspace = temp.path().join(".build");
+        let products = workspace.join("arm64-apple-macosx").join(profile);
+        fs::create_dir_all(products.join("Modules")).unwrap();
+        fs::write(
+            temp.path().join("Package.swift"),
+            "// swift-tools-version: 6.0",
+        )
+        .unwrap();
+        fs::write(workspace.join(format!("{profile}.yaml")), "").unwrap();
+        fs::write(workspace.join("plugin-tools.db"), "workspace state").unwrap();
+        fs::write(products.join("description.json"), "{}").unwrap();
+        fs::write(
+            products.join("Modules/Example.swiftmodule"),
+            "compiled module",
+        )
+        .unwrap();
+        let signals = crate::scanner::walker::structural_signals_for_path(&products);
+        let (classification, _) = crate::scanner::walker::classify_dir_as_walked(
+            &crate::scanner::patterns::ArtifactPatternRegistry::default(),
+            &products,
+            signals,
+        )
+        .expect("verified SwiftPM products must be a walker candidate");
+        let input = CandidateInput {
+            path: products,
+            size_bytes: 4096,
+            age: Duration::from_hours(24),
+            classification,
+            signals,
+            active_references: ActiveReferenceSummary::default(),
+            is_open: false,
+            excluded: false,
+        };
+        (temp, input)
+    }
+
+    #[test]
+    fn verified_swiftpm_products_are_actionable_with_default_policy() {
+        for profile in ["debug", "release"] {
+            let (_temp, input) = swiftpm_product_candidate(profile);
+            for location in [0.40, 0.95] {
+                assert_eq!(
+                    classify_certainty(&input.classification, input.signals, location),
+                    ArtifactCertainty::Definite,
+                );
+            }
+            for maintenance in [false, true] {
+                let mut engine = default_engine();
+                engine.set_maintenance_pass(maintenance);
+                for urgency in [0.0, 0.05, 0.55, 0.93] {
+                    let score = engine.score_candidate(&input, urgency);
+                    assert!(!score.vetoed, "{profile}: {:?}", score.veto_reason);
+                    assert_eq!(score.decision.certainty, ArtifactCertainty::Definite);
+                    assert_eq!(
+                        score.decision.action,
+                        DecisionAction::Delete,
+                        "{profile}, maintenance={maintenance}, urgency={urgency}: {}",
+                        score.ledger.summary,
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn swiftpm_definite_certainty_requires_specific_structural_proof() {
+        let (_temp, input) = swiftpm_product_candidate("debug");
+        for location in [0.40, 0.95] {
+            for confidence in [0.0, 0.89] {
+                let mut classification = input.classification.clone();
+                classification.structural_confidence = confidence;
+                assert_ne!(
+                    classify_certainty(&classification, input.signals, location),
+                    ArtifactCertainty::Definite,
+                );
+            }
+            for category in [ArtifactCategory::Unknown, ArtifactCategory::CacheDir] {
+                let mut classification = input.classification.clone();
+                classification.category = category;
+                assert_ne!(
+                    classify_certainty(&classification, input.signals, location),
+                    ArtifactCertainty::Definite,
+                );
+            }
+            let mut classification = input.classification.clone();
+            classification.pattern_name = Cow::Borrowed("build");
+            assert_ne!(
+                classify_certainty(&classification, input.signals, location),
+                ArtifactCertainty::Definite,
+            );
+        }
+    }
+
+    #[test]
+    fn swiftpm_dependency_storage_vetoes_stale_product_scores() {
+        let (_temp, input) = swiftpm_product_candidate("debug");
+        let engine = default_engine();
+        assert_eq!(
+            engine.score_candidate(&input, 0.99).decision.action,
+            DecisionAction::Delete
+        );
+        let workspace = input.path.parent().unwrap().parent().unwrap();
+        for name in ["checkouts", "repositories", "artifacts", "plugins"] {
+            let mut stale = input.clone();
+            stale.path = workspace.join(name).join("Dependency/target");
+            std::fs::create_dir_all(&stale.path).unwrap();
+            // Keep all previously definite evidence: storage ancestry wins
+            // before any posterior floor, score or pressure policy.
+            let score = engine.score_candidate(&stale, 0.99);
+            assert!(score.vetoed);
+            assert_eq!(score.decision.action, DecisionAction::Keep);
+            assert!(!score.decision.posterior_floor_applied);
+            assert!(
+                score
+                    .veto_reason
+                    .unwrap()
+                    .contains("SwiftPM dependency storage")
+            );
+        }
+    }
+
+    #[test]
+    fn swiftpm_product_certainty_preserves_independent_safety_vetoes() {
+        let (_temp, input) = swiftpm_product_candidate("debug");
+        let engine = default_engine();
+        let mut fresh = input.clone();
+        fresh.age = Duration::from_mins(5);
+        let mut excluded = input.clone();
+        excluded.excluded = true;
+        let mut incomplete = input.clone();
+        incomplete
+            .active_references
+            .mark_incomplete("other-user processes are not visible");
+        let mut in_use = input.clone();
+        in_use
+            .active_references
+            .add_mmap_region(7, Some("swift-frontend".into()));
+        for held in [fresh, excluded, incomplete, in_use] {
+            let score = engine.score_candidate(&held, 0.99);
+            assert!(score.vetoed, "{}", score.ledger.summary);
+            assert_eq!(score.decision.action, DecisionAction::Keep);
+            assert!(!score.decision.posterior_floor_applied);
+        }
+        let mut maintenance = default_engine();
+        maintenance.set_maintenance_pass(true);
+        let mut recent = input.clone();
+        recent.age = Duration::from_hours(2);
+        assert_eq!(
+            maintenance.score_candidate(&recent, 0.99).decision.action,
+            DecisionAction::Review,
+        );
+
+        let catalog = crate::platform::sacred_catalog::cross_platform_sacred_paths();
+        assert!(
+            crate::scanner::protection::find_sacred_overlaps(&input.path, catalog)
+                .unwrap()
+                .is_empty(),
+        );
+        std::fs::write(input.path.join("customer.db"), "user database").unwrap();
+        let overlaps =
+            crate::scanner::protection::find_sacred_overlaps(&input.path, catalog).unwrap();
+        let score = engine.score_candidate_with_sacred_overlaps(&input, 0.99, &overlaps);
+        assert!(score.vetoed);
+        assert_eq!(score.decision.action, DecisionAction::Keep);
+        std::fs::write(input.path.join("Customer.swift"), "struct Customer {}").unwrap();
+        assert!(engine.score_candidate(&input, 0.99).vetoed);
     }
 
     fn cachedir_tagged_candidate(path: &str, is_open: bool, age: Duration) -> CandidateInput {
