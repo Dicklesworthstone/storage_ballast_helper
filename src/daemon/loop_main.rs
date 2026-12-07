@@ -300,7 +300,7 @@ struct SharedExecutorConfig {
     quarantine_first: Arc<QuarantineFirst>,
     /// Filesystem failures revoke already queued work before the monitor can
     /// consume their receipts. Only a current write probe releases a hold.
-    recovery_holds: RecoveryHolds,
+    recovery_holds: Arc<RecoveryHolds>,
 }
 
 impl SharedExecutorConfig {
@@ -344,7 +344,7 @@ impl SharedExecutorConfig {
             planner: RwLock::new((RiskBudgetByLevel::default(), 50.0)),
             compression_first: Arc::new(CompressionFirst::default()),
             quarantine_first: Arc::new(QuarantineFirst::default()),
-            recovery_holds: RecoveryHolds::default(),
+            recovery_holds: Arc::new(RecoveryHolds::default()),
         }
     }
 
@@ -6975,7 +6975,10 @@ impl MonitoringDaemon {
         *shared_executor_config.inode_pressure.write() = config.pressure.inodes.clone();
         *shared_executor_config.disk_pressure.write() = PidConfig::from(&config.pressure);
         let compress_tier =
-            CompressTier::with_first(Arc::clone(&shared_executor_config.compression_first));
+            CompressTier::with_first(Arc::clone(&shared_executor_config.compression_first))
+                .with_recovery_holds(Arc::clone(&shared_executor_config.recovery_holds));
+        let rch_staging = RchStagingTier::default()
+            .with_recovery_holds(Arc::clone(&shared_executor_config.recovery_holds));
 
         let shared_scoring_config = Arc::new(RwLock::new(config.scoring.clone()));
         let shared_scanner_config = Arc::new(RwLock::new(config.scanner.clone()));
@@ -7152,7 +7155,7 @@ impl MonitoringDaemon {
             attribution_pressured_since: HashMap::new(),
             compress_tier,
             target_tier,
-            rch_staging: RchStagingTier::default(),
+            rch_staging,
             last_summary_report: Instant::now(),
             summary_scans: 0,
             summary_scan_timeouts: 0,
@@ -11425,15 +11428,7 @@ impl MonitoringDaemon {
         // Ballast workers have a finite first chance before new same-pool
         // scans. Refresh compression holds even when that tier is stopping,
         // so live emergencies release older batches scored at a lower level.
-        let mount_levels: HashMap<PathBuf, PressureLevel> = responses
-            .iter()
-            .map(|tick| {
-                (
-                    tick.filesystem_response.causing_mount.clone(),
-                    tick.filesystem_response.level,
-                )
-            })
-            .collect();
+        let mount_levels = self.compression_tier_levels(&responses);
         self.shared_executor_config
             .compression_first
             .update_levels(&mount_levels);
@@ -11833,6 +11828,50 @@ impl MonitoringDaemon {
             .cloned()
     }
 
+    /// Native recovery holds can arrive before the worker's receipt, and a
+    /// controller may retain Recovery after its original path is no longer
+    /// sampled. All aliases of its reserve must retain that restriction.
+    fn filesystem_in_recovery(&self, tick: &MountTickResponse) -> bool {
+        let mount = &tick.filesystem_response.causing_mount;
+        if self
+            .shared_executor_config
+            .recovery_holds
+            .blocks(mount, tick.device_id)
+        {
+            return true;
+        }
+        let pool = self.pool_mount(mount);
+        self.pending_recovery
+            .iter()
+            .any(|pending| self.pool_mount(pending) == pool)
+            || self.mount_controllers.iter().any(|(observed, controller)| {
+                controller.state() == MountState::Recovery && self.pool_mount(observed) == pool
+            })
+    }
+
+    /// Keep recovering mounts in the compression monitor's observed scope,
+    /// but withdraw their rewrite authority. Omitting them could let a first
+    /// root probe mistake one for an independently monitored compression root.
+    /// This local scheduling view never changes the reported physical pressure.
+    fn compression_tier_levels(
+        &self,
+        responses: &[MountTickResponse],
+    ) -> HashMap<PathBuf, PressureLevel> {
+        responses
+            .iter()
+            .map(|tick| {
+                (
+                    tick.filesystem_response.causing_mount.clone(),
+                    if self.filesystem_in_recovery(tick) {
+                        PressureLevel::Green
+                    } else {
+                        tick.filesystem_response.level
+                    },
+                )
+            })
+            .collect()
+    }
+
     /// Dedicated cleanup tiers do not carry RAM relief's finite allowance or
     /// live swap checks. Admit them only from this tick's filesystem pressure,
     /// preserving its level and urgency even when backing pressure raises the
@@ -11847,9 +11886,11 @@ impl MonitoringDaemon {
             .filter(|tick| {
                 // These tiers have no RAM/inode exception. A pressured peer
                 // cannot authorize direct pruning through a held local cell.
-                self.shared_executor_config
-                    .dispatch_certainty_for(tick.filesystem_response.level, false, false)
-                    .is_ok()
+                !self.filesystem_in_recovery(tick)
+                    && self
+                        .shared_executor_config
+                        .dispatch_certainty_for(tick.filesystem_response.level, false, false)
+                        .is_ok()
                     && !self.shared_executor_config.compression_first.defers_mount(
                         &tick.filesystem_response.causing_mount,
                         tick.filesystem_response.level,
@@ -34104,6 +34145,95 @@ mod tests {
             daemon
                 .filesystem_tier_mounts(&[], Instant::now())
                 .is_empty()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recovery_withdraws_dedicated_tier_authority_before_and_after_receipt() {
+        let mut fixture = RegretDaemonFixture::new();
+        let mount = fixture.directory.path().join("recovering");
+        let peer = fixture.directory.path().join("healthy");
+        let daemon = &mut fixture.daemon;
+        let mut affected = quarantine_tick(PressureLevel::Critical, &mount);
+        affected.device_id = Some(71);
+        let mut healthy = quarantine_tick(PressureLevel::Orange, &peer);
+        healthy.device_id = Some(72);
+        let responses = vec![affected, healthy];
+        let now = Instant::now();
+        let holds = Arc::clone(&daemon.shared_executor_config.recovery_holds);
+
+        assert_eq!(daemon.filesystem_tier_mounts(&responses, now).len(), 2);
+        // The receipt and controller transition have not arrived. The native
+        // device alone must revoke every alias, without touching its peer.
+        holds.note_failure(Path::new("/other-view/cache"), Some(71), now);
+        let mounts = daemon.filesystem_tier_mounts(&responses, now);
+        assert!(!mounts.contains_key(&mount));
+        assert_eq!(mounts[&peer].0, PressureLevel::Orange);
+        let levels = daemon.compression_tier_levels(&responses);
+        assert_eq!(levels[&mount], PressureLevel::Green);
+        assert_eq!(levels[&peer], PressureLevel::Orange);
+        assert_eq!(
+            responses[0].filesystem_response.level,
+            PressureLevel::Critical
+        );
+        assert!(daemon.mount_controllers.is_empty());
+        assert!(daemon.pending_recovery.is_empty());
+
+        assert!(holds.release(holds.generation(71)));
+        assert_eq!(daemon.filesystem_tier_mounts(&responses, now).len(), 2);
+        assert_eq!(
+            daemon.compression_tier_levels(&responses)[&mount],
+            PressureLevel::Critical
+        );
+
+        // Pending delivery and the controller's recovery state independently
+        // retain the hold, even when no current native device alarm remains.
+        daemon.pending_recovery.insert(mount.clone());
+        assert!(daemon.filesystem_in_recovery(&responses[0]));
+        assert!(!daemon.filesystem_in_recovery(&responses[1]));
+        let input = MountTickInput {
+            level: PressureLevel::Critical,
+            urgency: 0.7,
+            free_pct: 2.0,
+            seconds_to_red: None,
+            prediction_confident: false,
+            surface: MountSurface {
+                configured_roots: 1,
+                ..MountSurface::default()
+            },
+            releasable_ballast: false,
+            recovery_needed: true,
+            recovery_probe_ok: None,
+            wake: WakeSignals::default(),
+            now,
+        };
+        let mut controller = MountController::new(mount.clone(), MountControllerConfig::default());
+        assert_eq!(controller.observe(input).state, MountState::Recovery);
+        daemon.mount_controllers.insert(mount.clone(), controller);
+        daemon.pending_recovery.clear();
+        assert!(
+            !daemon
+                .filesystem_tier_mounts(&responses, now)
+                .contains_key(&mount)
+        );
+        assert_eq!(
+            daemon.compression_tier_levels(&responses)[&mount],
+            PressureLevel::Green
+        );
+        daemon
+            .mount_controllers
+            .get_mut(&mount)
+            .unwrap()
+            .observe(MountTickInput {
+                recovery_needed: false,
+                recovery_probe_ok: Some(true),
+                ..input
+            });
+        assert_eq!(daemon.filesystem_tier_mounts(&responses, now).len(), 2);
+        assert_eq!(
+            daemon.compression_tier_levels(&responses)[&mount],
+            PressureLevel::Critical
         );
     }
 

@@ -28,6 +28,7 @@ use std::time::{Duration, Instant};
 
 use crate::core::config::{CompressConfig, Config, PressureConfig};
 use crate::daemon::policy::PolicyEngine;
+use crate::daemon::recovery_probe::RecoveryHolds;
 use crate::logger::compression::CompressionActivity;
 use crate::logger::dual::{ActivityEvent, ActivityLoggerHandle};
 use crate::monitor::pid::{PressureLevel, classify_level};
@@ -345,6 +346,9 @@ pub struct CompressTier {
     /// Replacing this state on scope changes isolates late worker publication.
     resume_after: Arc<Mutex<PassProgress>>,
     first: Arc<CompressionFirst>,
+    /// Native failures revoke this pass across every alias of its admitted
+    /// devices, including volumes configured only for compression.
+    recovery_holds: Arc<RecoveryHolds>,
     probe: Option<RootProbe>,
     probe_roots: Vec<PathBuf>,
     evidence: HashMap<PathBuf, RootEvidence>,
@@ -377,6 +381,11 @@ impl CompressTier {
             first,
             ..Self::default()
         }
+    }
+
+    pub(super) fn with_recovery_holds(mut self, recovery_holds: Arc<RecoveryHolds>) -> Self {
+        self.recovery_holds = recovery_holds;
+        self
     }
 
     /// Revoke captured authority before a reload performs any native I/O.
@@ -414,6 +423,9 @@ impl CompressTier {
     /// Drain completed observations without waiting on a worker or touching
     /// the filesystem. Even cancelled workers keep their slot until they exit.
     fn poll_probes(&mut self, roots: &[PathBuf], now: Instant) {
+        // A tick can wait behind other work after capturing its timestamp.
+        // Its old clock must not extend a native observation's authority.
+        let now = now.max(Instant::now());
         let changed = self.probe_roots != roots;
         if self.probes_invalidated.swap(false, Ordering::AcqRel) || changed {
             if let Some(probe) = &self.probe {
@@ -565,6 +577,13 @@ impl CompressTier {
         logger: &ActivityLoggerHandle,
     ) {
         self.update_config(config);
+        if self.stop.load(Ordering::Acquire) && !self.admitted_mounts.is_empty() {
+            // A native failure can cancel the worker without a monitor tick.
+            // Retire that pass's observations once, including when the worker
+            // has already exited. A later pass needs a fresh root probe.
+            self.stop_running_pass();
+            self.admitted_mounts.clear();
+        }
         self.first.update_levels(mount_levels);
         self.poll_probes(&config.compress.roots, now);
         if !self.renew_monitored_pressure(&config.compress, mount_levels)
@@ -586,7 +605,14 @@ impl CompressTier {
                 observation.status(mount_levels, &config.pressure, &self.monitored_mounts)
             })
             .collect();
-        let roots = due_roots(&config.compress, &statuses, running, self.last_start, now);
+        let mut roots = due_roots(&config.compress, &statuses, running, self.last_start, now);
+        roots.retain(|root| {
+            let device = self
+                .evidence
+                .get(root)
+                .and_then(|evidence| evidence.device_id);
+            !self.recovery_holds.blocks(root, device)
+        });
         if roots.is_empty() {
             if config
                 .compress
@@ -598,13 +624,6 @@ impl CompressTier {
             }
             return;
         }
-        self.rotate_probe_start(&config.compress.roots, &roots);
-        self.last_start = Some(now);
-        self.admitted_mounts = statuses
-            .iter()
-            .filter(|status| roots.contains(&status.root))
-            .filter_map(|status| status.mount_point.clone())
-            .collect();
         let admissions: HashMap<_, _> = roots
             .iter()
             .filter_map(|root| {
@@ -614,8 +633,32 @@ impl CompressTier {
                     .map(|identity| (root.clone(), identity))
             })
             .collect();
-        // No pass is running (due_roots checked), so no stop is pending.
+        let recovery_surfaces: Vec<_> = roots
+            .iter()
+            .map(|root| {
+                (
+                    root.clone(),
+                    admissions.get(root).map(|identity| identity.device_id),
+                )
+            })
+            .collect();
+        // The previous worker has exited and production holds the policy
+        // lock. Reset once before atomically checking/registering recovery;
+        // never clear a refusal that arrives after this registration.
         self.stop.store(false, Ordering::Release);
+        if !self
+            .recovery_holds
+            .register_stop(&recovery_surfaces, &self.stop)
+        {
+            return;
+        }
+        self.rotate_probe_start(&config.compress.roots, &roots);
+        self.last_start = Some(now);
+        self.admitted_mounts = statuses
+            .iter()
+            .filter(|status| roots.contains(&status.root))
+            .filter_map(|status| status.mount_point.clone())
+            .collect();
         self.forecast_intervention_started = true;
         self.running.store(true, Ordering::Release);
         // Only controllers can maintain a cleanup hold across ticks. A root
@@ -2573,19 +2616,23 @@ pub(super) mod tests {
         config.compress.policy.min_size_bytes = 1;
         config.compress.policy.max_bytes = 64;
         config.paths.state_file = directory.path().join("state.json");
+        config.policy.initial_mode = crate::daemon::policy::ActiveMode::Enforce;
+        let policy = parking_lot::Mutex::new(PolicyEngine::new(config.policy.clone()));
         let levels = if monitored {
             HashMap::from([(root.clone(), PressureLevel::Orange)])
         } else {
             HashMap::from([(PathBuf::from("/other-mount"), PressureLevel::Critical)])
         };
-        let mut tier = CompressTier::default();
+        let mut tier =
+            CompressTier::default().with_recovery_holds(Arc::new(RecoveryHolds::default()));
         let tick = |tier: &mut CompressTier| {
-            tier.tick(
+            tier.tick_with_policy(
                 Instant::now(),
                 &config,
                 &fixture.platform,
                 &levels,
                 &logger.handle,
+                &policy,
             );
         };
         fixture.gate.release(&root);
@@ -2654,6 +2701,160 @@ pub(super) mod tests {
         wait_for_pass(&tier);
         assert_eq!(std::fs::read(&file).unwrap(), b"unchanged cold payload");
         assert!(!directory.path().join("compression-journal").exists());
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn recovery_failures_revoke_paused_compression_without_another_monitor_tick() {
+        for monitored in [true, false] {
+            for failure in [
+                "device_alias",
+                "unresolved_parent",
+                "unresolved_child",
+                "peer",
+            ] {
+                let cancelled = failure != "peer";
+                assert_paused_pass_control(
+                    monitored,
+                    cancelled,
+                    &mut |tier, _, fixture, _, root| {
+                        let device = identity_for_path(root, false).unwrap().device_id;
+                        let (path, observed_device) = match failure {
+                            "device_alias" => (root.with_file_name("other-alias"), Some(device)),
+                            "unresolved_parent" => (root.parent().unwrap().to_path_buf(), None),
+                            "unresolved_child" => (root.join("failed-rewrite"), None),
+                            "peer" => (
+                                root.with_file_name("unrelated-volume"),
+                                Some(device.checked_add(1).unwrap()),
+                            ),
+                            _ => unreachable!(),
+                        };
+                        let holds = Arc::clone(&tier.recovery_holds);
+                        let failed_at = Instant::now();
+                        assert!(holds.note_failure(&path, observed_device, failed_at));
+                        assert_eq!(
+                            tier.stop.load(Ordering::Acquire),
+                            cancelled,
+                            "{failure}: native refusal must revoke the registered pass immediately",
+                        );
+                        assert!(tier.running.load(Ordering::Acquire));
+                        assert!(fixture.requests.try_recv().is_err());
+
+                        // Recovery can complete before the next monitor tick.
+                        // It authorizes a later pass, never the blocked worker.
+                        if observed_device.is_none() {
+                            assert!(holds.resolve_path(&path, failed_at, device));
+                        }
+                        let recovered_device = observed_device.unwrap_or(device);
+                        assert!(holds.release(holds.generation(recovered_device)));
+                        assert_eq!(tier.stop.load(Ordering::Acquire), cancelled);
+                    },
+                );
+            }
+        }
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn recovery_admission_holds_device_aliases_but_keeps_unaffected_roots_eligible() {
+        use crate::daemon::policy::ActiveMode;
+
+        for known_device in [true, false] {
+            let directory = crate::tempdir_outside_git();
+            let base = directory.path().canonicalize().unwrap();
+            let held = base.join("held-files");
+            let peer = base.join("peer-files");
+            let mut stats = Vec::new();
+            for root in [&held, &peer] {
+                std::fs::create_dir(root).unwrap();
+                let file = root.join("cold.bin");
+                std::fs::write(&file, b"unchanged cold payload").unwrap();
+                filetime::set_file_mtime(&file, filetime::FileTime::from_unix_time(1, 0)).unwrap();
+                stats.push(volume(root.to_str().unwrap(), "btrfs", 1000, 1));
+                stats.push(volume(file.to_str().unwrap(), "ext4", 1000, 1));
+            }
+            let device = identity_for_path(&held, false).unwrap().device_id;
+            assert_eq!(identity_for_path(&peer, false).unwrap().device_id, device);
+            let discovery_gate = peer.join("discovery-observation");
+            let (send, requests) = mpsc::channel();
+            let gate = Arc::new(ProbeGate::default());
+            let fixture = ProbeFixture {
+                platform: Arc::new(ControlledPlatform {
+                    inner: mounted_platform(stats),
+                    requests: send,
+                    gate: Arc::clone(&gate),
+                    discovery_gate: Some(discovery_gate.clone()),
+                }),
+                requests,
+                gate,
+            };
+            let logger = ProbeLogger::new();
+            let mut config = probe_config(&[held.to_str().unwrap(), peer.to_str().unwrap()]);
+            config.compress.policy.min_size_bytes = 1;
+            config.compress.policy.max_bytes = 64;
+            config.paths.state_file = base.join("state.json");
+            config.policy.initial_mode = ActiveMode::Enforce;
+            let policy = parking_lot::Mutex::new(PolicyEngine::new(config.policy.clone()));
+            let levels = HashMap::from([
+                (held.clone(), PressureLevel::Orange),
+                (peer.clone(), PressureLevel::Orange),
+            ]);
+            let recovery = Arc::new(RecoveryHolds::default());
+            assert!(recovery.note_failure(&held, known_device.then_some(device), Instant::now(),));
+            let mut tier = CompressTier::default().with_recovery_holds(Arc::clone(&recovery));
+            let tick = |tier: &mut CompressTier| {
+                tier.tick_with_policy(
+                    Instant::now(),
+                    &config,
+                    &fixture.platform,
+                    &levels,
+                    &logger.handle,
+                    &policy,
+                );
+            };
+            fixture.gate.release(&held);
+            fixture.gate.release(&peer);
+            tick(&mut tier);
+            fixture.requested(&held);
+            fixture.requested(&peer);
+            drain_finished_probe(&mut tier, &config.compress.roots);
+            tick(&mut tier);
+            if known_device {
+                assert!(
+                    tier.last_start.is_none(),
+                    "all aliases share the device hold"
+                );
+                assert!(!tier.running.load(Ordering::Acquire));
+                assert!(fixture.requests.try_recv().is_err());
+                continue;
+            }
+
+            fixture.requested(&discovery_gate);
+            assert!(tier.running.load(Ordering::Acquire));
+            assert_eq!(tier.admitted_mounts, HashSet::from([peer.clone()]));
+            assert!(!tier.stop.load(Ordering::Acquire));
+            // The previously unresolved root's native identity connects its
+            // failure to the running peer without waiting for another tick.
+            assert!(recovery.note_failure(&held, Some(device), Instant::now()));
+            assert!(tier.stop.load(Ordering::Acquire));
+            fixture.gate.release_all();
+            wait_for_pass(&tier);
+            assert!(fixture.requests.try_recv().is_err());
+            for root in [&held, &peer] {
+                assert_eq!(
+                    std::fs::read(root.join("cold.bin")).unwrap(),
+                    b"unchanged cold payload"
+                );
+            }
+            assert!(!base.join("compression-journal").exists());
+        }
     }
 
     #[cfg(all(
@@ -3361,7 +3562,7 @@ pub(super) mod tests {
 
     #[test]
     fn expired_and_disabled_completed_snapshots_need_new_admission_evidence() {
-        for disable in [false, true] {
+        for (disable, delayed_tick) in [(false, false), (false, true), (true, false)] {
             let root = PathBuf::from("/sbh-test-expiring-root/scratch");
             let fixture =
                 ProbeFixture::new(vec![volume("/sbh-test-expiring-root", "btrfs", 1000, 500)]);
@@ -3378,10 +3579,20 @@ pub(super) mod tests {
             fixture.requested(&root);
             fixture.gate.release_all();
             drain_finished_probe(&mut tier, &config.compress.roots);
-            let completed = tier.evidence[&root].completed_at;
+            let completed = if delayed_tick {
+                let expired = Instant::now() - ROOT_PROBE_MAX_AGE;
+                tier.evidence.get_mut(&root).unwrap().completed_at = expired;
+                expired
+            } else {
+                tier.evidence[&root].completed_at
+            };
             let now = if disable {
                 tier.stop_running_pass();
                 Instant::now()
+            } else if delayed_tick {
+                // The observation was fresh at tick start but has expired
+                // by consumption. Scheduling must use the latter instant.
+                completed + Duration::from_secs(1)
             } else {
                 completed + ROOT_PROBE_MAX_AGE
             };

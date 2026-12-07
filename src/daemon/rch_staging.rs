@@ -30,6 +30,8 @@
 //! The pass runs only in Enforce mode and never under `scanner.dry_run`. A
 //! policy transition, configuration change or pressure recovery revokes an
 //! in-flight pass; cancellation is checked again before any rch command starts.
+//! Filesystem recovery cancels work on the same native device immediately,
+//! including an rch child already running between pressure observations.
 //! The `rch` it runs must be owned, together with every directory above it, by
 //! root or the daemon's user and be writable by no one else.
 
@@ -49,13 +51,16 @@ use serde::de::DeserializeOwned;
 
 use crate::core::config::{Config, PressureConfig, ScannerConfig};
 use crate::daemon::policy::{ActiveMode, BehaviorConfig, PolicyConfig, PolicyEngine};
+use crate::daemon::recovery_probe::RecoveryHolds;
 use crate::logger::dual::{ActivityEvent, ActivityLoggerHandle};
 use crate::monitor::pid::PressureLevel;
 use crate::platform::pal::Platform;
 use crate::scanner::protection::{
     self, MARKER_FILENAME, StowawayScanConfig, TRUNCATED_OVERLAP_PATTERN,
 };
-use crate::scanner::walker::collect_active_reference_index;
+use crate::scanner::walker::{
+    FsEntryKind, FsIdentity, collect_active_reference_index, identity_for_path,
+};
 use crate::tuning::writeback::human_bytes;
 
 /// Shortest gap between two passes over one base.
@@ -540,6 +545,7 @@ impl BaseReport {
 /// One pass over one base. `stop` ends it between projects.
 fn run_base(
     base: &Path,
+    identity: FsIdentity,
     min_idle: Duration,
     config: &Config,
     platform: &dyn Platform,
@@ -548,6 +554,10 @@ fn run_base(
 ) -> BaseReport {
     let deadline = Instant::now() + PASS_BUDGET;
     let mut report = BaseReport::default();
+    if identity_for_path(base, true).ok() != Some(identity) {
+        report.leave("base_changed");
+        return report;
+    }
     let plan = match runner
         .run(&clean_args(base, min_idle, &[]), stop)
         .and_then(|stdout| parse::<Plan>(&stdout))
@@ -608,6 +618,13 @@ fn run_base(
             report.leave(reason);
             continue;
         }
+        // Recovery permission belongs to the device observed by admission.
+        // A replaced base must not borrow that old subscription, even when
+        // the replacement's pressure and project names happen to match.
+        if identity_for_path(base, true).ok() != Some(identity) {
+            report.leave("base_changed");
+            break;
+        }
         // The process/marker checks may have blocked across a reload or a
         // pressure recovery. Their old snapshot does not retain permission
         // to launch a destructive command after the pass was revoked.
@@ -664,6 +681,7 @@ impl PassScope {
 struct DueBase {
     base: PathBuf,
     mount: PathBuf,
+    identity: FsIdentity,
     level: PressureLevel,
     min_idle: Duration,
 }
@@ -672,7 +690,7 @@ struct DueBase {
 /// deliberately absent: the monitor must authorize them from its current tick.
 #[derive(Debug)]
 struct Admission {
-    bases: Vec<(PathBuf, PathBuf)>,
+    bases: Vec<(PathBuf, PathBuf, FsIdentity)>,
     runner: Result<RchRunner, String>,
 }
 
@@ -699,7 +717,10 @@ fn probe_admission(
         if stop.load(Ordering::Acquire) {
             return None;
         }
-        if !base.is_dir() {
+        let Ok(identity) = identity_for_path(&base, true) else {
+            continue;
+        };
+        if identity.kind != FsEntryKind::Directory {
             continue;
         }
         if stop.load(Ordering::Acquire) {
@@ -708,7 +729,10 @@ fn probe_admission(
         let Ok(stats) = platform.fs_stats(&base) else {
             continue;
         };
-        probed.push((base, stats.mount_point));
+        if identity_for_path(&base, true).ok() != Some(identity) {
+            continue;
+        }
+        probed.push((base, stats.mount_point, identity));
     }
     if probed.is_empty() || stop.load(Ordering::Acquire) {
         return None;
@@ -724,6 +748,9 @@ fn probe_admission(
 #[derive(Debug, Default)]
 pub struct RchStagingTier {
     running: Arc<AtomicBool>,
+    /// Shared with every cleanup executor. Native device subscriptions stop
+    /// a running child without waiting for another monitor observation.
+    recovery_holds: Arc<RecoveryHolds>,
     /// Retain a pass that starts and finishes between native observations.
     forecast_intervention_started: bool,
     /// Cover a native sample collected just before the worker finishes.
@@ -740,6 +767,11 @@ pub struct RchStagingTier {
 }
 
 impl RchStagingTier {
+    pub(super) fn with_recovery_holds(mut self, recovery_holds: Arc<RecoveryHolds>) -> Self {
+        self.recovery_holds = recovery_holds;
+        self
+    }
+
     /// A pass started, remains active, or finished since its last observation.
     /// Read-only admission probes do not interrupt a filesystem forecast.
     pub(super) fn take_forecast_intervention(&mut self) -> bool {
@@ -934,11 +966,15 @@ impl RchStagingTier {
         let due: Vec<DueBase> = admission
             .bases
             .into_iter()
-            .filter_map(|(base, mount)| {
+            .filter_map(|(base, mount, identity)| {
                 let &(level, _) = mounts.get(&mount)?;
+                if self.recovery_holds.blocks(&base, Some(identity.device_id)) {
+                    return None;
+                }
                 Some(DueBase {
                     base,
                     mount,
+                    identity,
                     level,
                     min_idle: min_idle_for(level)?,
                 })
@@ -975,10 +1011,35 @@ impl RchStagingTier {
         now: Instant,
         config: &Config,
         platform: &Arc<dyn Platform>,
-        due: Vec<DueBase>,
+        mut due: Vec<DueBase>,
         runner: RchRunner,
         logger: &ActivityLoggerHandle,
     ) {
+        if self.running.load(Ordering::Acquire) || self.probe.is_some() {
+            return;
+        }
+        // This is also checked here for callers with already completed
+        // admission: a recovery hold may arrive after the probe was read.
+        due.retain(|entry| {
+            !self
+                .recovery_holds
+                .blocks(&entry.base, Some(entry.identity.device_id))
+        });
+        if due.is_empty() {
+            return;
+        }
+        let surfaces: Vec<_> = due
+            .iter()
+            .map(|entry| (entry.base.clone(), Some(entry.identity.device_id)))
+            .collect();
+        // The admission probe has been joined and no pass is running. The
+        // caller still holds the policy lock protecting this reset. Register
+        // after resetting, so a failure published in either interval cannot
+        // be cleared while the worker retains permission to prune.
+        self.stop.store(false, Ordering::Release);
+        if !self.recovery_holds.register_stop(&surfaces, &self.stop) {
+            return;
+        }
         self.admitted_mounts = due
             .iter()
             .map(|entry| (entry.mount.clone(), entry.min_idle))
@@ -986,9 +1047,6 @@ impl RchStagingTier {
         for entry in &due {
             self.last_run.insert(entry.base.clone(), now);
         }
-        // The admission probe has been joined and no pass is running. The
-        // caller still holds the policy lock protecting this reset.
-        self.stop.store(false, Ordering::Release);
         self.forecast_intervention_started = true;
         self.running.store(true, Ordering::Release);
         let guard = RunningGuard(Arc::clone(&self.running));
@@ -1006,6 +1064,7 @@ impl RchStagingTier {
                     }
                     let report = run_base(
                         &entry.base,
+                        entry.identity,
                         entry.min_idle,
                         &config,
                         platform.as_ref(),
@@ -1288,6 +1347,7 @@ pub(super) mod tests {
                 &config,
                 &worker_platform,
                 vec![DueBase {
+                    identity: identity_for_path(&base, true).unwrap(),
                     base,
                     mount: PathBuf::from("/"),
                     level,
@@ -1604,6 +1664,7 @@ pub(super) mod tests {
             &config,
             &platform,
             vec![DueBase {
+                identity: identity_for_path(&pass.root.join("rch"), true).unwrap(),
                 base: pass.root.join("rch"),
                 mount: PathBuf::from("/"),
                 level: PressureLevel::Critical,
@@ -1660,6 +1721,211 @@ pub(super) mod tests {
             );
             assert!(!pass.tier.take_forecast_intervention());
         }
+    }
+
+    #[test]
+    fn filesystem_recovery_revokes_a_paused_pass_without_another_tick() {
+        for failure in ["device_alias", "unresolved_descendant", "healthy_peer"] {
+            let mut pass = PausedPass::new(PressureLevel::Red);
+            let base = pass.root.join("rch");
+            let device = identity_for_path(&base, true).unwrap().device_id;
+            let recovery = Arc::clone(&pass.tier.recovery_holds);
+            let stop = Arc::clone(&pass.tier.stop);
+            let failed_at = Instant::now();
+            let (failed_path, failed_device) = match failure {
+                "device_alias" => (pass.root.join("another-alias"), Some(device)),
+                "unresolved_descendant" => (base.join("clean/tree"), None),
+                "healthy_peer" => (pass.root.join("other-filesystem"), Some(device ^ 1)),
+                _ => unreachable!(),
+            };
+            assert!(recovery.note_failure(&failed_path, failed_device, failed_at));
+            let cancelled = failure != "healthy_peer";
+            assert_eq!(stop.load(Ordering::Acquire), cancelled, "{failure}");
+            if cancelled {
+                if failed_device.is_none() {
+                    assert!(recovery.resolve_path(&failed_path, failed_at, device));
+                }
+                assert!(recovery.release(recovery.generation(device)));
+                assert!(
+                    stop.load(Ordering::Acquire),
+                    "recovery must not revive a worker holding old evidence"
+                );
+            }
+            pass.release();
+            pass.wait_for_exit();
+            assert!(!pass.tier.running.load(Ordering::Acquire));
+            assert_eq!(
+                calls(&pass.root)
+                    .iter()
+                    .any(|call| call.contains("--execute")),
+                !cancelled,
+                "{failure}",
+            );
+
+            if cancelled {
+                let platform: Arc<dyn Platform> = Arc::new(MockPlatform::healthy());
+                pass.tier.start_pass(
+                    Instant::now(),
+                    &pass.config,
+                    &platform,
+                    vec![DueBase {
+                        identity: identity_for_path(&base, true).unwrap(),
+                        base,
+                        mount: PathBuf::from("/"),
+                        level: PressureLevel::Red,
+                        min_idle: min_idle_for(PressureLevel::Red).unwrap(),
+                    }],
+                    fake_rch(&pass.root),
+                    &pass.logger.handle,
+                );
+                pass.wait_for_exit();
+                assert!(!pass.tier.running.load(Ordering::Acquire));
+                assert!(
+                    calls(&pass.root)
+                        .iter()
+                        .any(|call| call.ends_with("--project=clean --execute")),
+                    "successful recovery must permit a newly admitted pass: {failure}",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn filesystem_recovery_cancels_an_executing_rch_child_without_a_tick() {
+        let mut pass = PausedPass::new(PressureLevel::Red);
+        // Both dry runs have finished. The next invocation is the actual
+        // --execute; replacing the stand-in here lets it announce that entry
+        // and then block as one child, with no grandchildren holding pipes.
+        script_runner(
+            &pass.root,
+            &format!(
+                "#!/bin/sh\necho \"$*\" >> '{root}/calls.log'\n: > '{root}/executing'\nexec sleep 30\n",
+                root = pass.root.display(),
+            ),
+        );
+        pass.release();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !pass.root.join("executing").exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(pass.root.join("executing").exists());
+        assert!(pass.tier.running.load(Ordering::Acquire));
+        let device = identity_for_path(&pass.root.join("rch"), true)
+            .unwrap()
+            .device_id;
+        assert!(pass.tier.recovery_holds.note_failure(
+            &pass.root.join("different-alias"),
+            Some(device),
+            Instant::now(),
+        ));
+        assert!(pass.tier.stop.load(Ordering::Acquire));
+        // The runner's own timeout is ten seconds. Exit before that timeout
+        // proves the child saw recovery, rather than eventually timing out.
+        let cancelled_by = Instant::now() + Duration::from_secs(5);
+        while pass.tier.running.load(Ordering::Acquire) && Instant::now() < cancelled_by {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            !pass.tier.running.load(Ordering::Acquire),
+            "native recovery must kill the child before its 30-second sleep ends",
+        );
+        assert_eq!(calls(&pass.root).len(), 3);
+    }
+
+    #[test]
+    fn recovery_arriving_during_admission_defers_without_spending_a_pass() {
+        let mut probe = BlockedAdmission::new();
+        let recovery = Arc::clone(&probe.tier.recovery_holds);
+        let device = identity_for_path(&probe.base, true).unwrap().device_id;
+        recovery.note_failure(
+            &probe.base.with_extension("alias"),
+            Some(device),
+            Instant::now(),
+        );
+        probe.finish_probe();
+        probe.tick(
+            probe.started + Duration::from_secs(1),
+            &mount_at(PressureLevel::Critical),
+        );
+        assert!(probe.tier.probe.is_none());
+        assert!(!probe.tier.running.load(Ordering::Acquire));
+        assert!(probe.tier.last_run.is_empty());
+        assert!(recovery.release(recovery.generation(device)));
+
+        let retry = probe.started + PROBE_INTERVAL + Duration::from_secs(2);
+        probe.tick(retry, &mount_at(PressureLevel::Red));
+        probe.finish_probe();
+        probe.tick(
+            retry + Duration::from_secs(1),
+            &mount_at(PressureLevel::Red),
+        );
+        assert!(probe.tier.started_since(&probe.base, retry));
+        assert_eq!(probe.platform.fs_probes.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn base_replacement_during_admission_cannot_borrow_its_old_device() {
+        let mut probe = BlockedAdmission::new();
+        let admitted = identity_for_path(&probe.base, true).unwrap();
+        fs::rename(&probe.base, probe.base.with_extension("retained")).unwrap();
+        fs::create_dir(&probe.base).unwrap();
+        assert_ne!(identity_for_path(&probe.base, true).unwrap(), admitted);
+        probe.finish_probe();
+        probe.tick(
+            probe.started + Duration::from_secs(1),
+            &mount_at(PressureLevel::Critical),
+        );
+        assert!(probe.tier.probe.is_none());
+        assert!(probe.tier.last_run.is_empty());
+        assert!(!probe.tier.running.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn held_admission_leaves_a_healthy_base_available_without_spending_its_cooldown() {
+        let (_dir, root) = scratch();
+        let held = root.join("held");
+        let healthy = root.join("healthy");
+        fs::create_dir(&held).unwrap();
+        fs::create_dir(&healthy).unwrap();
+        fs::write(root.join("plan.json"), plan(&[])).unwrap();
+        let recovery = Arc::new(RecoveryHolds::default());
+        recovery.note_failure(&held.join("unresolved/tree"), None, Instant::now());
+        let mut tier = RchStagingTier::default().with_recovery_holds(recovery);
+        let config = Config::default();
+        let platform: Arc<dyn Platform> = Arc::new(MockPlatform::healthy());
+        let logger = Logger::new();
+        let started = Instant::now();
+        tier.start_pass(
+            started,
+            &config,
+            &platform,
+            [&held, &healthy]
+                .into_iter()
+                .map(|base| DueBase {
+                    identity: identity_for_path(base, true).unwrap(),
+                    base: base.clone(),
+                    mount: PathBuf::from("/"),
+                    level: PressureLevel::Red,
+                    min_idle: min_idle_for(PressureLevel::Red).unwrap(),
+                })
+                .collect(),
+            fake_rch(&root),
+            &logger.handle,
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while tier.running.load(Ordering::Acquire) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!tier.running.load(Ordering::Acquire));
+        assert!(!tier.last_run.contains_key(&held));
+        assert!(tier.started_since(&healthy, started));
+        assert_eq!(
+            calls(&root),
+            [format!(
+                "--json cache clean --older=48h --base={}",
+                healthy.display(),
+            )],
+        );
     }
 
     #[test]
@@ -2259,6 +2525,7 @@ pub(super) mod tests {
 
         let report = run_base(
             &base,
+            identity_for_path(&base, true).unwrap(),
             min_idle,
             &config,
             &platform,
@@ -2310,6 +2577,7 @@ pub(super) mod tests {
         let run = |runner: &RchRunner| {
             run_base(
                 &base,
+                identity_for_path(&base, true).unwrap(),
                 Duration::from_hours(24),
                 &Config::default(),
                 &MockPlatform::healthy(),
