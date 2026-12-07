@@ -416,6 +416,7 @@ impl Platform for TestOverlayPlatform {
             self.inner
                 .tmpfs_user_quotas()
                 .unwrap_or_else(|error| TmpfsQuotaReport {
+                    restricted_to_uid: None,
                     mounts: Vec::new(),
                     issues: vec![error.to_string()],
                 })

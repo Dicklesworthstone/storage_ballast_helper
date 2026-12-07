@@ -284,6 +284,7 @@ mod tests {
 
     fn report(used_bytes: u64) -> TmpfsQuotaReport {
         TmpfsQuotaReport {
+            restricted_to_uid: None,
             mounts: vec![TmpfsQuotaMount {
                 mount_point: "/dev/shm".into(),
                 device_id: Some(7),

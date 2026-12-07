@@ -1921,6 +1921,11 @@ deadline. A blocked refresh never extends that deadline or starts a second
 reader. A failed status refresh preserves an unexpired warning and reports the
 refresh failure as partial coverage.
 
+When the local quota probe can read only the calling user's counters,
+`sbh status` also shows other users observed by the running daemon on the
+same tmpfs device. The quota section identifies the daemon sample time.
+The caller's own counters always come from the local probe.
+
 Quota collection stops admitting new inventory and quota reads after a
 10-second budget, preserving already verified counters and naming the mounts
 or users left unobserved. Process inventory uses only the first third of that

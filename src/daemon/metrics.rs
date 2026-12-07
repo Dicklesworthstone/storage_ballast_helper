@@ -1196,6 +1196,7 @@ mod tests {
             status: TmpfsQuotaStatus::Known,
             sampled_at: Some(now),
             report: TmpfsQuotaReport {
+                restricted_to_uid: None,
                 mounts: vec![TmpfsQuotaMount {
                     mount_point: PathBuf::from("/data"),
                     device_id: Some(7),

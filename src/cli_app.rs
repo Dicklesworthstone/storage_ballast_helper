@@ -64,7 +64,7 @@ use storage_ballast_helper::platform::pal::{
     BlockDeviceInfo, FsStats, InodeStats, MemoryInfo, Platform, ServiceManager, detect_platform,
 };
 use storage_ballast_helper::platform::quota::{
-    TMPFS_QUOTA_FRESHNESS_SECS, TmpfsQuotaMount, TmpfsQuotaReport, quota_level,
+    TMPFS_QUOTA_FRESHNESS_SECS, TmpfsQuotaMount, TmpfsQuotaReport, TmpfsQuotaState, quota_level,
 };
 use storage_ballast_helper::platform::types::{
     Capacity, DELETED_OPEN_DEFAULT_TIMEOUT_SECS, DELETED_OPEN_MAX_TIMEOUT_SECS,
@@ -12584,12 +12584,7 @@ fn daemon_reserve_state_is_current(
     now: chrono::DateTime<chrono::Utc>,
     current_pid: Option<u32>,
 ) -> bool {
-    if state
-        .get("stopped_at")
-        .is_some_and(|value| !value.is_null())
-        || current_pid
-            .is_some_and(|pid| state.get("pid").and_then(Value::as_u64) != Some(u64::from(pid)))
-    {
+    if !daemon_state_matches_run(state, current_pid) {
         return false;
     }
     state
@@ -12598,6 +12593,12 @@ fn daemon_reserve_state_is_current(
         .and_then(|updated| chrono::DateTime::parse_from_rfc3339(updated).ok())
         .and_then(|updated| now.signed_duration_since(updated).to_std().ok())
         .is_some_and(|age| age < Duration::from_secs(DAEMON_STATE_STALE_THRESHOLD_SECS))
+}
+
+fn daemon_state_matches_run(state: &Value, current_pid: Option<u32>) -> bool {
+    state.get("stopped_at").is_none_or(Value::is_null)
+        && current_pid
+            .is_none_or(|pid| state.get("pid").and_then(Value::as_u64) == Some(u64::from(pid)))
 }
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -13163,7 +13164,18 @@ fn render_status(
         .count();
     let memory_info = platform.memory_info().ok();
     let memory_pressure = platform.memory_pressure().ok();
-    let tmpfs_quotas = quotas.observation(quota_wait, &mounts);
+    let local_quotas = quotas.observation(quota_wait, &mounts);
+    let supplemented = local_quotas.as_ref().ok().and_then(|local| {
+        supplement_status_quota_users(
+            local,
+            daemon_state.as_ref().filter(|_| daemon_running)?,
+            liveness.lock.as_ref().map(|lock| lock.pid),
+            chrono::Utc::now(),
+        )
+    });
+    let tmpfs_quotas = supplemented
+        .as_ref()
+        .map_or(local_quotas, |(report, _)| Ok(report));
     let process_visibility =
         process_attribution_visibility(platform.name(), &config.paths.state_file);
     // Inode limits also apply to tmpfs. Keep their counters explicit and
@@ -13308,6 +13320,9 @@ fn render_status(
 
             for line in tmpfs_quota_status_lines(&tmpfs_quotas) {
                 println!("{line}");
+            }
+            if let Some((_, sampled_at)) = &supplemented {
+                println!("  Other users include daemon quota observations from {sampled_at}.");
             }
 
             if !snapshot_warnings.is_empty() {
@@ -13690,6 +13705,10 @@ fn render_status(
             }
         }
         OutputMode::Json => {
+            let mut quota_json = tmpfs_quota_status_json(&tmpfs_quotas);
+            if let Some((_, sampled_at)) = &supplemented {
+                quota_json["daemon_sampled_at"] = json!(sampled_at);
+            }
             // #16: actual ballast availability, not just configured totals.
             let ballast_availability = configured_ballast
                 .as_ref()
@@ -13814,7 +13833,7 @@ fn render_status(
             "pressure": {
                 "mounts": mounts_json,
                 "overall": overall_level,
-                "tmpfs_quotas": tmpfs_quota_status_json(&tmpfs_quotas),
+                "tmpfs_quotas": quota_json,
                 "inode_mounts": inode_mounts.iter().map(|(path, inodes)| json!({
                     "path": path,
                     "inodes": inodes,
@@ -14412,6 +14431,47 @@ fn status_mount_json(capacity: &Capacity, level: &str, free_pct: f64) -> Value {
         );
     }
     mount
+}
+
+/// Add observations outside the local reader's known UID scope. The calling
+/// UID stays authoritative even when its native result was an unlimited quota
+/// and therefore has no user row. Both readers must identify the same device.
+fn supplement_status_quota_users(
+    local: &TmpfsQuotaReport,
+    live_state: &Value,
+    current_pid: Option<u32>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<(TmpfsQuotaReport, chrono::DateTime<chrono::Utc>)> {
+    let native_uid = local.restricted_to_uid?;
+    // Quota-only publications during a monitor sleep deliberately preserve
+    // last_updated. Only run identity and the quota sample's own age apply.
+    if !daemon_state_matches_run(live_state, current_pid) {
+        return None;
+    }
+    let state: TmpfsQuotaState =
+        serde_json::from_value(live_state.get("tmpfs_quotas")?.clone()).ok()?;
+    let daemon = state.fresh_report_at(now)?;
+    let sampled_at = state.sampled_at?;
+    let mut combined = local.clone();
+    let mut added = false;
+    for mount in &mut combined.mounts {
+        let Some(device_id) = mount.device_id else {
+            continue;
+        };
+        let Some(remote) = daemon.mounts.iter().find(|row| {
+            row.mount_point == mount.mount_point && row.device_id == Some(device_id)
+        }) else {
+            continue;
+        };
+        let mut seen: HashSet<_> = mount.users.iter().map(|user| user.uid).collect();
+        for user in &remote.users {
+            if user.uid != native_uid && seen.insert(user.uid) {
+                mount.users.push(user.clone());
+                added = true;
+            }
+        }
+    }
+    added.then_some((combined, sampled_at))
 }
 
 fn status_quota_mount<'a>(
@@ -23011,6 +23071,71 @@ mod tests {
         }
         release.send(()).unwrap();
         assert!(probe.observation(wait, &mounts).unwrap().mounts.is_empty());
+    }
+
+    #[test]
+    fn status_supplements_only_other_users_on_a_current_matching_tmpfs() {
+        use storage_ballast_helper::platform::quota::{TmpfsQuotaStatus, UserQuotaUsage};
+
+        let now = chrono::Utc::now();
+        let mut local = TmpfsQuotaReport {
+            restricted_to_uid: Some(1000),
+            mounts: vec![TmpfsQuotaMount {
+                mount_point: "/dev/shm".into(),
+                device_id: Some(7),
+                ..Default::default()
+            }],
+            issues: vec!["local probe limited to uid 1000".into()],
+        };
+        let state = TmpfsQuotaState {
+            status: TmpfsQuotaStatus::Known,
+            sampled_at: Some(now),
+            report: TmpfsQuotaReport {
+                mounts: vec![TmpfsQuotaMount {
+                    users: [1000, 1001]
+                        .map(|uid| UserQuotaUsage {
+                            uid,
+                            user: uid.to_string(),
+                            used_bytes: 1_000,
+                            block_hard_limit_bytes: 1_000,
+                            ..Default::default()
+                        })
+                        .to_vec(),
+                    ..local.mounts[0].clone()
+                }],
+                ..Default::default()
+            },
+            observation_issue: None,
+        };
+        let mut publication = json!({
+            "pid": 42,
+            "last_updated": now - chrono::TimeDelta::hours(2),
+            "tmpfs_quotas": state,
+        });
+        let pid = Some(42);
+        let (combined, sampled_at) =
+            supplement_status_quota_users(&local, &publication, pid, now).unwrap();
+        assert_eq!(sampled_at, now);
+        assert_eq!(combined.issues, local.issues);
+        // The caller's local unlimited result overrides its older daemon alarm.
+        assert_eq!(combined.mounts[0].users.len(), 1);
+        assert_eq!(combined.mounts[0].users[0].uid, 1001);
+        assert!(combined.mounts[0].pressured());
+        assert!(local.mounts[0].users.is_empty(), "the local cache stays native");
+
+        let expiry = now + chrono::TimeDelta::seconds(30);
+        assert!(supplement_status_quota_users(&local, &publication, pid, expiry).is_none());
+        assert!(supplement_status_quota_users(&local, &publication, Some(43), now).is_none());
+        publication["stopped_at"] = json!(now);
+        assert!(supplement_status_quota_users(&local, &publication, pid, now).is_none());
+        publication["stopped_at"] = Value::Null;
+        for id in [Some(8), None] {
+            local.mounts[0].device_id = id;
+            assert!(supplement_status_quota_users(&local, &publication, pid, now).is_none());
+        }
+        local.mounts[0].device_id = Some(7);
+        local.restricted_to_uid = None;
+        assert!(supplement_status_quota_users(&local, &publication, pid, now).is_none());
     }
 
     #[test]

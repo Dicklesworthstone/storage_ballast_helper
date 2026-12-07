@@ -1327,6 +1327,7 @@ mod tests {
             status: TmpfsQuotaStatus::Known,
             sampled_at: Some(sampled_at),
             report: TmpfsQuotaReport {
+                restricted_to_uid: None,
                 mounts: vec![TmpfsQuotaMount {
                     mount_point: "/dev/shm".into(),
                     device_id: Some(7),

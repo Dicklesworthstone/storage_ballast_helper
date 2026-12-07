@@ -208,6 +208,9 @@ impl TmpfsQuotaMount {
 /// Read-only, reporting-only inventory of tmpfs user quota observations.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TmpfsQuotaReport {
+    /// Native enumeration was restricted to this UID by the reader's privileges.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restricted_to_uid: Option<u32>,
     /// Only mounts with user quota accounting enabled are included.
     pub mounts: Vec<TmpfsQuotaMount>,
     /// Inventory/visibility gaps that are not specific to a single mount.
@@ -337,6 +340,7 @@ mod tests {
         let state = TmpfsQuotaState {
             status: TmpfsQuotaStatus::Partial,
             report: TmpfsQuotaReport {
+                restricted_to_uid: None,
                 mounts: vec![TmpfsQuotaMount {
                     mount_point: mount.clone(),
                     device_id: Some(7),
