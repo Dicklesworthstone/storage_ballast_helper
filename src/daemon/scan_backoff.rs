@@ -360,8 +360,23 @@ impl ScanBackoff {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::config::InodePressureConfig;
+    use crate::core::config::{InodePressureConfig, ScoringConfig};
     use crate::daemon::inode_reclaim::InodeReclaimRequest;
+
+    fn test_executor_config() -> SharedExecutorConfig {
+        SharedExecutorConfig::new(
+            false,
+            10,
+            &ScoringConfig {
+                min_score: 0.0,
+                ..ScoringConfig::default()
+            },
+            60,
+            3600,
+            false,
+            0,
+        )
+    }
 
     fn request(path: &str, level: PressureLevel) -> ScanRequest {
         let paths = vec![PathBuf::from(path)];
@@ -567,7 +582,7 @@ mod tests {
     #[test]
     fn shrinking_ram_goals_wait_for_the_original_executor_result() {
         let now = Instant::now();
-        let shared = SharedExecutorConfig::new(false, 10, 0.0, 60, 3600, false, 0);
+        let shared = test_executor_config();
         for reclaimed in [false, true] {
             let mut backoffs = ScanBackoffs::default();
             let original = ram_request(8192);
@@ -605,7 +620,7 @@ mod tests {
     #[test]
     fn broader_pending_ram_pass_and_its_result_take_precedence_over_an_older_scope() {
         let now = Instant::now();
-        let shared = SharedExecutorConfig::new(false, 10, 0.0, 60, 3600, false, 0);
+        let shared = test_executor_config();
         for reclaimed in [false, true] {
             let mut backoffs = ScanBackoffs::default();
             let original = ram_request(4096);
@@ -774,7 +789,7 @@ mod tests {
     fn failed_dispatch_is_charged_to_its_original_scope() {
         let now = Instant::now();
         let mut backoffs = ScanBackoffs::default();
-        let shared = SharedExecutorConfig::new(false, 10, 0.0, 60, 3600, false, 0);
+        let shared = test_executor_config();
         let original = request("/a", PressureLevel::Orange);
         let peer = request("/b", PressureLevel::Orange);
         for expected_empty in 1..=2 {
@@ -810,7 +825,7 @@ mod tests {
     #[test]
     fn successful_peer_cannot_confirm_a_delayed_or_empty_scope() {
         let now = Instant::now();
-        let shared = SharedExecutorConfig::new(false, 10, 0.0, 60, 3600, false, 0);
+        let shared = test_executor_config();
         let mut backoffs = ScanBackoffs::default();
         let empty = request("/empty", PressureLevel::Critical);
         let peer = request("/peer", PressureLevel::Critical);
@@ -854,7 +869,7 @@ mod tests {
     #[test]
     fn every_queued_batch_and_clone_must_finish_before_confirming_the_pass() {
         let now = Instant::now();
-        let shared = SharedExecutorConfig::new(false, 10, 0.0, 60, 3600, false, 0);
+        let shared = test_executor_config();
         let mut state = ScanBackoff::default();
         state.record_empty(false, PressureLevel::Orange, now);
         let progress = Arc::new(ScanDispatchProgress::default());
@@ -880,7 +895,7 @@ mod tests {
     #[test]
     fn a_forced_replacement_cannot_inherit_its_predecessors_late_success() {
         let now = Instant::now();
-        let shared = SharedExecutorConfig::new(false, 10, 0.0, 60, 3600, false, 0);
+        let shared = test_executor_config();
         let mut state = ScanBackoff::default();
         let original = request("/root", PressureLevel::Orange);
         let progress = Arc::new(ScanDispatchProgress::default());

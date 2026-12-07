@@ -1965,6 +1965,7 @@ fn run_root_with_continuation(
         candidates: selection.candidates,
         reclaim_progress: None,
         admitted_scanner: Arc::new(config.scanner.clone()),
+        admitted_scoring: Arc::new(config.scoring.clone()),
         filesystem_reclaim: None,
         predictive_reclaim: None,
         pressure_level: current.level,

@@ -261,6 +261,9 @@ struct SharedExecutorConfig {
     max_batch_size: AtomicUsize,
     /// f64 stored as u64 bits (to_bits/from_bits).
     min_score_bits: AtomicU64,
+    /// Scores and posterior verdicts authorize deletion only under the model
+    /// that produced them. A scalar floor alone cannot renew an old verdict.
+    scoring_config: RwLock<ScoringConfig>,
     /// Forecast permissions retain their exact scoring policy and can be
     /// withdrawn from queued requests without changing the shared score floor.
     predictive_reclaim: RwLock<PredictiveReclaimPolicy>,
@@ -307,7 +310,7 @@ impl SharedExecutorConfig {
     fn new(
         dry_run: bool,
         max_batch_size: usize,
-        min_score: f64,
+        scoring: &ScoringConfig,
         repeat_base_cooldown: u64,
         repeat_max_cooldown: u64,
         quarantine_enabled: bool,
@@ -316,13 +319,11 @@ impl SharedExecutorConfig {
         Self {
             dry_run: AtomicBool::new(dry_run),
             max_batch_size: AtomicUsize::new(max_batch_size),
-            min_score_bits: AtomicU64::new(min_score.to_bits()),
+            min_score_bits: AtomicU64::new(scoring.min_score.to_bits()),
+            scoring_config: RwLock::new(scoring.clone()),
             predictive_reclaim: RwLock::new(PredictiveReclaimPolicy::new(
                 &PredictionConfig::default(),
-                &ScoringConfig {
-                    min_score,
-                    ..ScoringConfig::default()
-                },
+                scoring,
             )),
             repeat_base_cooldown_secs: AtomicU64::new(repeat_base_cooldown),
             repeat_max_cooldown_secs: AtomicU64::new(repeat_max_cooldown),
@@ -490,6 +491,22 @@ impl SharedExecutorConfig {
 
     fn set_min_score(&self, val: f64) {
         self.min_score_bits.store(val.to_bits(), Ordering::Relaxed);
+    }
+
+    fn set_scoring_config(&self, scoring: &ScoringConfig) {
+        *self.scoring_config.write() = scoring.clone();
+        self.set_min_score(scoring.min_score);
+    }
+
+    fn authorize_scoring_config(
+        &self,
+        admitted: &ScoringConfig,
+    ) -> std::result::Result<(), SkipReason> {
+        if *admitted == *self.scoring_config.read() {
+            Ok(())
+        } else {
+            Err(SkipReason::PolicyChanged)
+        }
     }
 
     fn authorize_mutation(
@@ -1985,6 +2002,9 @@ pub struct DeletionBatch {
     /// The scanner admission that produced these candidates, shared by every
     /// batch from the pass and checked before policy and each mutation.
     pub admitted_scanner: Arc<ScannerConfig>,
+    /// Original configured model captured before scoring. Predictive passes
+    /// retain this base model separately from their locally relaxed floor.
+    pub admitted_scoring: Arc<ScoringConfig>,
     /// Filesystem and root identities captured before the pass was admitted.
     pub filesystem_reclaim: Option<Arc<FilesystemReclaimScope>>,
     /// The original forecast permission, renewed before policy and mutation.
@@ -2025,6 +2045,7 @@ impl DeletionBatch {
         shared: &SharedExecutorConfig,
         now: Instant,
     ) -> std::result::Result<f64, SkipReason> {
+        shared.authorize_scoring_config(&self.admitted_scoring)?;
         let Some(admission) = &self.predictive_reclaim else {
             return Ok(shared.min_score());
         };
@@ -2085,7 +2106,9 @@ impl DeletionBatch {
         {
             return Err(SkipReason::PolicyChanged);
         }
-        Ok(())
+        // Certainty renewal may have waited behind a behavior-policy writer.
+        // A model replaced during that wait must not preserve this verdict.
+        shared.authorize_scoring_config(&self.admitted_scoring)
     }
 
     /// Both dispatch selection and execution use the same objective and live
@@ -5801,7 +5824,7 @@ enum PassStop {
     Wall,
     /// A live scan posture leaves broader discovery for a later pass.
     ScanPosture,
-    /// The forecast that admitted this pass expired or was withdrawn.
+    /// The scoring model changed or the pass's forecast permission expired.
     PolicyChanged,
     /// The daemon's measured CPU allowance for this pass (Q7).
     Cpu,
@@ -5815,7 +5838,7 @@ impl PassStop {
             Self::PrescanCpuShare => "prescan cpu share",
             Self::Wall => "scan wall budget",
             Self::ScanPosture => "restricted scan posture",
-            Self::PolicyChanged => "withdrawn predictive permission",
+            Self::PolicyChanged => "changed scoring or predictive policy",
             Self::Cpu => "daemon cpu budget",
         }
     }
@@ -5913,6 +5936,7 @@ struct PassLimits {
     cpu: PassCpuGuard,
     history: Option<Arc<SharedRegret>>,
     history_poll_at: Instant,
+    scoring_authority: Option<(ScoringConfig, Arc<SharedExecutorConfig>)>,
     predictive_authority: Option<(ScanRequest, Arc<SharedExecutorConfig>)>,
     policy_changed: bool,
     pace: Option<PaceControls>,
@@ -5938,6 +5962,7 @@ impl PassLimits {
             cpu,
             history: None,
             history_poll_at: scan_start,
+            scoring_authority: None,
             predictive_authority: None,
             policy_changed: false,
             pace: None,
@@ -6019,6 +6044,15 @@ impl PassLimits {
         self
     }
 
+    fn with_scoring_authority(
+        mut self,
+        scoring: &ScoringConfig,
+        config: &Arc<SharedExecutorConfig>,
+    ) -> Self {
+        self.scoring_authority = Some((scoring.clone(), Arc::clone(config)));
+        self
+    }
+
     fn with_predictive_authority(
         mut self,
         request: &ScanRequest,
@@ -6033,6 +6067,10 @@ impl PassLimits {
     /// Withdrawal stays latched for this pass. A fresh forecast belongs to a
     /// later request; it cannot turn interrupted work into a complete survey.
     fn policy_changed_at(&mut self, now: Instant) -> bool {
+        self.policy_changed |= self
+            .scoring_authority
+            .as_ref()
+            .is_some_and(|(scoring, config)| config.authorize_scoring_config(scoring).is_err());
         self.policy_changed |= self
             .predictive_authority
             .as_ref()
@@ -7107,7 +7145,7 @@ impl MonitoringDaemon {
         let shared_executor_config = Arc::new(SharedExecutorConfig::new(
             config.scanner.dry_run,
             config.scanner.max_delete_batch,
-            config.scoring.min_score,
+            &config.scoring,
             config.scanner.repeat_deletion_base_cooldown_secs,
             config.scanner.repeat_deletion_max_cooldown_secs,
             config.scanner.quarantine_enabled,
@@ -14471,6 +14509,10 @@ impl MonitoringDaemon {
                 if old_hash == new_hash {
                     eprintln!("[SBH-DAEMON] config unchanged, skipping reload");
                 } else {
+                    // Revoke verdicts from a replaced model before reload
+                    // waits on worker locks or filesystem rediscovery.
+                    self.shared_executor_config
+                        .set_scoring_config(&new_config.scoring);
                     // A rewritten root or new protection takes effect before
                     // ballast rediscovery can block in native filesystem I/O.
                     // Keep occupied observation workers accounted for, while
@@ -14535,8 +14577,6 @@ impl MonitoringDaemon {
                     self.shared_executor_config
                         .max_batch_size
                         .store(new_config.scanner.max_delete_batch, Ordering::Relaxed);
-                    self.shared_executor_config
-                        .set_min_score(new_config.scoring.min_score);
                     self.shared_executor_config
                         .predictive_reclaim
                         .write()
@@ -15159,8 +15199,10 @@ fn join_worker_with_timeout(name: &str, handle: thread::JoinHandle<()>, timeout:
 // ──────────────────── scanner thread ────────────────────
 
 /// What one scan pass has handed to the executor.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct PassDispatch {
+    /// Captured before scoring, never refreshed while publishing a slow pass.
+    admitted_scoring: Arc<ScoringConfig>,
     /// Candidates handed to the executor, not a claim of actual reclaim.
     count: usize,
     /// Receipts are exposed to backoff only after the last dispatch.
@@ -15178,6 +15220,19 @@ struct PassDispatch {
     /// Estimated bytes actually accepted by the executor queue. This is not
     /// successful reclaim and does not spend any resource allowance.
     bytes: u64,
+}
+
+impl PassDispatch {
+    fn new(admitted_scoring: &ScoringConfig) -> Self {
+        Self {
+            admitted_scoring: Arc::new(admitted_scoring.clone()),
+            count: 0,
+            progress: Arc::new(ScanDispatchProgress::default()),
+            paths: HashSet::new(),
+            identities: HashSet::new(),
+            bytes: 0,
+        }
+    }
 }
 
 /// Safety observations outlive ranking windows, queue retries and the transition
@@ -15400,12 +15455,15 @@ fn dispatch_top_candidates(
     dispatched: &mut PassDispatch,
     executor_config: &SharedExecutorConfig,
 ) -> bool {
-    if request
-        .authorize_predictive(executor_config, Instant::now())
+    if executor_config
+        .authorize_scoring_config(&dispatched.admitted_scoring)
         .is_err()
+        || request
+            .authorize_predictive(executor_config, Instant::now())
+            .is_err()
     {
-        // An expired/withdrawn forecast contributes neither queue work nor
-        // reclaimed-byte progress. A fresh pass must score these artifacts.
+        // Changed policy contributes neither queue work nor reclaim progress.
+        // A fresh pass must score these artifacts under the current model.
         scored.clear();
         return true;
     }
@@ -15450,6 +15508,7 @@ fn dispatch_top_candidates(
         candidates: Vec::new(),
         reclaim_progress: None,
         admitted_scanner: Arc::clone(&request.admitted_scanner),
+        admitted_scoring: Arc::clone(&dispatched.admitted_scoring),
         filesystem_reclaim: request.filesystem_reclaim.clone(),
         predictive_reclaim: request.predictive_reclaim.clone(),
         pressure_level: request.pressure_level,
@@ -15480,6 +15539,11 @@ fn dispatch_top_candidates(
     *scored = deferred;
     batch.candidates = selected;
     if batch.candidates.is_empty() {
+        return true;
+    }
+    // Write-access preflight and planner locks may have waited on a reload.
+    if batch.min_score(executor_config, Instant::now()).is_err() {
+        scored.clear();
         return true;
     }
     let batch_len = batch.candidates.len();
@@ -16586,6 +16650,13 @@ fn scanner_thread_main(
 
         // Read latest config at the start of each scan.
         let configured_scoring = shared_scoring_config.read().clone();
+        if executor_config
+            .authorize_scoring_config(&configured_scoring)
+            .is_err()
+        {
+            heartbeat.beat();
+            continue;
+        }
         let Ok(current_scoring_config) =
             request.scoring_config(&configured_scoring, executor_config, Instant::now())
         else {
@@ -17118,6 +17189,7 @@ fn scanner_thread_main(
             Arc::clone(&walk_pause_token),
         )
         .with_history(Arc::clone(regret))
+        .with_scoring_authority(&configured_scoring, executor_config)
         .with_predictive_authority(&request, executor_config);
 
         // Track total candidates found (priority pre-scan + general walker).
@@ -17127,7 +17199,7 @@ fn scanner_thread_main(
         // the B6 empty-pass cooldown). A pass can surface many candidates yet
         // dispatch zero when they are all protected/dampened.
         backoff.begin_pass();
-        let mut dispatched_this_pass = PassDispatch::default();
+        let mut dispatched_this_pass = PassDispatch::new(&configured_scoring);
         let mut scan_safety = ScanSafety::new(
             &active_scan_paths,
             current_scanner_config.follow_symlinks && !request.has_resource_reclaim(),
@@ -19693,6 +19765,18 @@ fn executor_thread_main(
             continue;
         }
         let scanner_snapshot = shared_scanner_config.read().clone();
+        if shared_config
+            .authorize_scoring_config(&batch.admitted_scoring)
+            .is_err()
+        {
+            logger.send(ActivityEvent::Info {
+                message: format!(
+                    "dropped {} queued candidate(s): scoring model changed; a fresh scan must rescore them",
+                    batch.candidates.len(),
+                ),
+            });
+            continue;
+        }
         if !scanner_mutation_scope_matches(
             &batch.admitted_scanner,
             &scanner_snapshot,
@@ -19849,13 +19933,12 @@ fn executor_thread_main(
             }
         }
 
-        // Forecast permission can expire or be withdrawn while filesystem
-        // checks run. Refuse it before policy evaluation consumes a Canary
-        // slot or records a new approval for this queued batch.
+        // Scoring and forecast permissions can change while filesystem checks
+        // run. Renew them before consuming a Canary slot or logging approval.
         if batch.min_score(shared_config, Instant::now()).is_err() {
             logger.send(ActivityEvent::Info {
                 message: format!(
-                    "dropped {} queued candidate(s): predictive cleanup permission is no longer current",
+                    "dropped {} queued candidate(s): scoring model or predictive cleanup permission is no longer current",
                     batch.candidates.len(),
                 ),
             });
@@ -19870,6 +19953,9 @@ fn executor_thread_main(
                 .as_ref()
                 .filter(|diag| diag.status != GuardStatus::Unknown);
             let mut policy = policy_engine.lock();
+            if batch.min_score(shared_config, Instant::now()).is_err() {
+                continue;
+            }
             let decision = policy.evaluate(&batch.candidates, guard_for_policy);
             // Evaluation can itself enter fallback. Bind its final state
             // atomically so no concurrent transition can renew old consent.
@@ -20314,6 +20400,9 @@ fn executor_thread_main(
                 if batch.quarantine_retention(shared_config) != planned_retention {
                     return Err(SkipReason::PolicyChanged);
                 }
+                // The policy and scanner locks above may have waited behind
+                // reload after authorize_scoring checked this verdict.
+                shared_config.authorize_scoring_config(&batch.admitted_scoring)?;
             }
             Ok(())
         };
@@ -27535,7 +27624,8 @@ mod tests {
                 _ => unreachable!(),
             }
             let live = RwLock::new(changed);
-            let executor = SharedExecutorConfig::new(false, 10, 0.0, 60, 3600, false, 0);
+            let executor =
+                SharedExecutorConfig::new(false, 10, &test_scoring_config(0.0), 60, 3600, false, 0);
             let policy = Mutex::new(PolicyEngine::new(PolicyConfig::default()));
             let shutdown = AtomicBool::new(change == "shutdown");
             let report = truncate_daemon_logs(&scanner, &live, &executor, &policy, &shutdown);
@@ -27868,6 +27958,10 @@ mod tests {
         fixture.daemon.config.scoring.min_score = 0.0;
         *fixture.daemon.shared_scanner_config.write() = fixture.daemon.config.scanner.clone();
         *fixture.daemon.shared_scoring_config.write() = fixture.daemon.config.scoring.clone();
+        fixture
+            .daemon
+            .shared_executor_config
+            .set_scoring_config(&fixture.daemon.config.scoring);
         let reply = submit_operator_scan(&mut fixture.daemon, vec![selected.clone()], true);
         assert!(reply.ok, "{reply:?}");
         fixture.daemon.check_pressure().unwrap();
@@ -28355,8 +28449,11 @@ mod tests {
                     })
                     .collect();
                 let device = candidates[0].identity.unwrap().device_id;
-                let mut batch =
-                    test_ordinary_scoring_batch(candidates[0].clone(), PressureLevel::Green);
+                let mut batch = test_ordinary_scoring_batch(
+                    &config.scoring,
+                    candidates[0].clone(),
+                    PressureLevel::Green,
+                );
                 batch.candidates = candidates;
                 batch.admitted_scanner = Arc::new(config.scanner);
                 let (send, receive) = bounded(1);
@@ -33938,7 +34035,7 @@ mod tests {
             &mut vec![candidate],
             &request,
             &del_tx,
-            &mut PassDispatch::default(),
+            &mut PassDispatch::new(&daemon.config.scoring),
             shared
         ));
         let batch = del_rx
@@ -33953,7 +34050,7 @@ mod tests {
             &mut vec![test_candidate(&other.join("target").to_string_lossy(), 0.9)],
             &ordinary,
             &del_tx,
-            &mut PassDispatch::default(),
+            &mut PassDispatch::new(&daemon.config.scoring),
             shared,
         ));
         assert!(del_rx.try_recv().is_err());
@@ -34095,7 +34192,7 @@ mod tests {
                 &mut vec![candidate],
                 &request,
                 &del_tx,
-                &mut PassDispatch::default(),
+                &mut PassDispatch::new(&daemon.config.scoring),
                 &daemon.shared_executor_config,
             ));
             let mut batch = del_rx
@@ -35201,7 +35298,7 @@ mod tests {
             ordinary.paths = vec![disk.clone()];
             ordinary.ram_reclaim = None;
             let mut scored = vec![test_candidate(&disk.join("target").to_string_lossy(), 0.9)];
-            let mut dispatched = PassDispatch::default();
+            let mut dispatched = PassDispatch::new(&daemon.config.scoring);
             let shared = &daemon.shared_executor_config;
             assert!(dispatch_with_behavior_gate(
                 &mut scored,
@@ -36619,7 +36716,15 @@ mod tests {
 
     #[test]
     fn quarantine_pressure_cannot_borrow_another_mounts_shortage() {
-        let shared = SharedExecutorConfig::new(false, 10, 0.5, 300, 3600, true, 86_400);
+        let shared = SharedExecutorConfig::new(
+            false,
+            10,
+            &test_scoring_config(0.5),
+            300,
+            3600,
+            true,
+            86_400,
+        );
         let platform = disk_pressure_platform(vec![
             disk_pressure_sample("/selected", 100_000, 1_000),
             disk_pressure_sample("/other", 100_000, 1_000),
@@ -36752,8 +36857,11 @@ mod tests {
                     candidate
                 })
                 .collect();
-            let mut batch =
-                test_ordinary_scoring_batch(candidates[0].clone(), PressureLevel::Green);
+            let mut batch = test_ordinary_scoring_batch(
+                &initial.scoring,
+                candidates[0].clone(),
+                PressureLevel::Green,
+            );
             batch.candidates = candidates;
             batch.admitted_scanner = Arc::new(initial.scanner.clone());
             let (send, receive) = bounded(1);
@@ -40838,7 +40946,13 @@ mod tests {
             &feedback_rx,
             &Arc::new(Mutex::new(CpuBudget::new(0, Instant::now(), 0.0))),
             &Arc::new(SharedExecutorConfig::new(
-                false, 10, 0.0, 60, 3600, false, 0,
+                false,
+                10,
+                &test_scoring_snapshot(&scoring),
+                60,
+                3600,
+                false,
+                0,
             )),
             &Arc::new(SharedRegret::new(&Config::default())),
             None,
@@ -40972,7 +41086,13 @@ mod tests {
                 &feedback_rx,
                 &Arc::new(Mutex::new(CpuBudget::new(0, Instant::now(), 0.0))),
                 &Arc::new(SharedExecutorConfig::new(
-                    false, 10, 0.0, 60, 3600, false, 0,
+                    false,
+                    10,
+                    &config.scoring,
+                    60,
+                    3600,
+                    false,
+                    0,
                 )),
                 &Arc::new(SharedRegret::new(&Config::default())),
                 None,
@@ -41688,8 +41808,27 @@ mod tests {
         }
     }
 
+    fn test_scoring_config(min_score: f64) -> ScoringConfig {
+        ScoringConfig {
+            min_score,
+            ..ScoringConfig::default()
+        }
+    }
+
+    fn test_scoring_snapshot(scoring: &RwLock<ScoringConfig>) -> ScoringConfig {
+        scoring.read().clone()
+    }
+
     fn test_dispatch_config() -> SharedExecutorConfig {
-        SharedExecutorConfig::new(false, usize::MAX, 0.0, 60, 3600, false, 0)
+        SharedExecutorConfig::new(
+            false,
+            usize::MAX,
+            &test_scoring_config(0.0),
+            60,
+            3600,
+            false,
+            0,
+        )
     }
 
     const fn test_self_monitor_tick(rss_bytes: u64, rss_warning_bytes: u64) -> SelfMonitorTick {
@@ -42863,6 +43002,7 @@ mod tests {
             candidates: vec![candidate],
             reclaim_progress: None,
             admitted_scanner: Arc::new(scanner.clone()),
+            admitted_scoring: Arc::new(test_scoring_config(0.0)),
             pressure_level: PressureLevel::Red,
             urgency: 0.8,
             target_bytes: None,
@@ -43021,6 +43161,7 @@ mod tests {
             candidates,
             reclaim_progress: None,
             admitted_scanner: Arc::new(scanner.clone()),
+            admitted_scoring: Arc::new(test_scoring_config(0.0)),
             pressure_level: PressureLevel::Critical,
             urgency: 0.9,
             target_bytes: None,
@@ -43129,8 +43270,8 @@ mod tests {
                 &mut vec![candidate],
                 &request,
                 &send,
-                &mut PassDispatch::default(),
-                &test_dispatch_config(),
+                &mut PassDispatch::new(&fixture.daemon.config.scoring),
+                &fixture.daemon.shared_executor_config,
             ));
             assert_eq!(receive.len(), 1, "{case}: enqueue before the reload");
             {
@@ -43227,7 +43368,7 @@ mod tests {
                 &mut vec![candidate],
                 &request,
                 &send,
-                &mut PassDispatch::default(),
+                &mut PassDispatch::new(&test_scoring_config(0.0)),
                 &test_dispatch_config(),
             ));
             let mut batch = receive.try_recv().unwrap();
@@ -43312,6 +43453,7 @@ mod tests {
                 candidates: vec![candidate],
                 reclaim_progress: None,
                 admitted_scanner: Arc::new(scanner.clone()),
+                admitted_scoring: Arc::new(fixture.daemon.config.scoring.clone()),
                 pressure_level: PressureLevel::Critical,
                 urgency: 0.9,
                 target_bytes: None,
@@ -43438,6 +43580,7 @@ mod tests {
             let mut batch = DeletionBatch {
                 reclaim_progress: None,
                 admitted_scanner: Arc::new(scanner.clone()),
+                admitted_scoring: Arc::new(test_scoring_config(0.0)),
                 candidates: paths
                     .iter()
                     .map(|path| {
@@ -43842,6 +43985,7 @@ mod tests {
             candidates,
             reclaim_progress: None,
             admitted_scanner: Arc::new(scanner.clone()),
+            admitted_scoring: Arc::new(test_scoring_config(0.0)),
             pressure_level: PressureLevel::Critical,
             urgency: 0.9,
             target_bytes: None,
@@ -43956,6 +44100,7 @@ mod tests {
             candidates: candidates(),
             reclaim_progress: None,
             admitted_scanner: Arc::new(scanner.clone()),
+            admitted_scoring: Arc::new(test_scoring_config(0.0)),
             pressure_level: PressureLevel::Critical,
             urgency: 0.9,
             target_bytes: None,
@@ -44046,6 +44191,7 @@ mod tests {
                 candidates,
                 reclaim_progress: None,
                 admitted_scanner: Arc::new(fixture.daemon.shared_scanner_config.read().clone()),
+                admitted_scoring: Arc::new(fixture.daemon.config.scoring.clone()),
                 pressure_level: PressureLevel::Critical,
                 urgency: 0.9,
                 target_bytes: None,
@@ -44118,6 +44264,7 @@ mod tests {
                 candidates,
                 reclaim_progress: None,
                 admitted_scanner: Arc::new(fixture.daemon.shared_scanner_config.read().clone()),
+                admitted_scoring: Arc::new(fixture.daemon.config.scoring.clone()),
                 pressure_level: PressureLevel::Critical,
                 urgency: 0.9,
                 target_bytes: None,
@@ -44155,6 +44302,7 @@ mod tests {
         let mut batch = DeletionBatch {
             reclaim_progress: None,
             admitted_scanner: test_scanner_admission(&[PathBuf::from("/data/tmp")]),
+            admitted_scoring: Arc::new(test_scoring_config(0.0)),
             candidates: vec![
                 test_candidate("/data/tmp/a/node_modules", 2.0),
                 test_candidate("/data/tmp/b/target", 2.5),
@@ -44256,6 +44404,7 @@ mod tests {
                 candidates: candidates.clone(),
                 reclaim_progress: None,
                 admitted_scanner: Arc::new(scanner.clone()),
+                admitted_scoring: Arc::new(test_scoring_config(0.0)),
                 pressure_level: request.pressure_level,
                 urgency: request.urgency,
                 target_bytes: None,
@@ -44279,7 +44428,7 @@ mod tests {
                 &mut scored,
                 &request,
                 &send,
-                &mut PassDispatch::default(),
+                &mut PassDispatch::new(&test_scoring_config(0.0)),
                 &test_dispatch_config(),
             ));
             if mode == "inode" {
@@ -44401,7 +44550,7 @@ mod tests {
             &mut scored,
             &request,
             &send,
-            &mut PassDispatch::default(),
+            &mut PassDispatch::new(&test_scoring_config(0.0)),
             &test_dispatch_config(),
         ));
         let mut batch = receive.try_recv().unwrap();
@@ -44805,7 +44954,8 @@ mod tests {
         let mut config = Config::default();
         config.scanner.root_paths = vec![root.clone()];
         let identity = crate::scanner::walker::identity_for_path(&root, true).unwrap();
-        let shared = SharedExecutorConfig::new(false, 10, 0.0, 60, 3600, false, 0);
+        let shared =
+            SharedExecutorConfig::new(false, 10, &test_scoring_config(0.0), 60, 3600, false, 0);
 
         for posture in [ScanAggressiveness::DefiniteOnly, ScanAggressiveness::Skip] {
             shared.set_scan_posture(posture);
@@ -44940,7 +45090,13 @@ mod tests {
         let scanner = Arc::new(RwLock::new(config.scanner.clone()));
         let platform: Arc<dyn Platform> = Arc::new(MockPlatform::healthy());
         let executor_config = Arc::new(SharedExecutorConfig::new(
-            false, 10, 0.0, 60, 3600, false, 0,
+            false,
+            10,
+            &config.scoring,
+            60,
+            3600,
+            false,
+            0,
         ));
         executor_config.set_min_certainty(ArtifactCertainty::Definite);
         executor_config.set_scan_posture(ScanAggressiveness::DefiniteOnly);
@@ -45196,7 +45352,13 @@ mod tests {
         config.scoring.min_score = 0.0;
 
         let executor_config = Arc::new(SharedExecutorConfig::new(
-            false, 10, 0.0, 60, 3600, false, 0,
+            false,
+            10,
+            &config.scoring,
+            60,
+            3600,
+            false,
+            0,
         ));
         executor_config.set_min_certainty(ArtifactCertainty::Definite);
         executor_config.set_scan_posture(ScanAggressiveness::Normal);
@@ -45335,7 +45497,13 @@ mod tests {
         let shutdown = Arc::new(AtomicBool::new(false));
         let (scanner_index_path, prescan_cursor_path) = scanner_state_paths(temp.path());
         let executor_config = Arc::new(SharedExecutorConfig::new(
-            false, 10, 0.0, 60, 3600, false, 0,
+            false,
+            10,
+            &test_scoring_snapshot(&shared_scoring_config),
+            60,
+            3600,
+            false,
+            0,
         ));
         let regret = Arc::new(SharedRegret::new(&Config::default()));
         let policy = Mutex::new(PolicyEngine::new(PolicyConfig::default()));
@@ -45493,7 +45661,13 @@ mod tests {
             &index_feedback_rx,
             &cpu_budget,
             &Arc::new(SharedExecutorConfig::new(
-                false, 10, 0.0, 60, 3600, false, 0,
+                false,
+                10,
+                &test_scoring_snapshot(&shared_scoring_config),
+                60,
+                3600,
+                false,
+                0,
             )),
             &Arc::new(SharedRegret::new(&Config::default())),
             None,
@@ -45566,7 +45740,13 @@ mod tests {
             &feedback_rx,
             &Arc::new(Mutex::new(CpuBudget::new(0, Instant::now(), 0.0))),
             &Arc::new(SharedExecutorConfig::new(
-                false, 10, 0.0, 60, 3600, false, 0,
+                false,
+                10,
+                &config.scoring,
+                60,
+                3600,
+                false,
+                0,
             )),
             regret,
             None,
@@ -45762,7 +45942,13 @@ mod tests {
         config.scoring.min_score = 0.0;
 
         let executor_config = Arc::new(SharedExecutorConfig::new(
-            false, 10, 0.0, 60, 3600, false, 0,
+            false,
+            10,
+            &config.scoring,
+            60,
+            3600,
+            false,
+            0,
         ));
         let platform: Arc<dyn Platform> = Arc::new(MockPlatform::healthy());
         let (logger, logger_join) = spawn_logger(DualLoggerConfig {
@@ -45869,7 +46055,13 @@ mod tests {
             config.scoring.definite_floor_maintenance_idle_hours = idle_hours;
 
             let executor_config = Arc::new(SharedExecutorConfig::new(
-                false, 10, 0.0, 60, 3600, false, 0,
+                false,
+                10,
+                &config.scoring,
+                60,
+                3600,
+                false,
+                0,
             ));
             let platform: Arc<dyn Platform> = Arc::new(MockPlatform::healthy());
             let (logger, logger_join) = spawn_logger(DualLoggerConfig {
@@ -46151,7 +46343,13 @@ mod tests {
         request.urgency = 0.9;
         request.free_pct = Some(9.0);
         let executor_config = Arc::new(SharedExecutorConfig::new(
-            false, 10, 0.0, 60, 3600, false, 0,
+            false,
+            10,
+            &config.scoring,
+            60,
+            3600,
+            false,
+            0,
         ));
         executor_config.set_min_certainty(ArtifactCertainty::Definite);
         executor_config.set_scan_posture(ScanAggressiveness::DefiniteOnly);
@@ -46870,7 +47068,13 @@ mod tests {
             let (report_tx, report_rx) = bounded::<WorkerReport>(2);
             let (_feedback_tx, feedback_rx) = bounded::<ScannerIndexFeedback>(1);
             let executor_config = Arc::new(SharedExecutorConfig::new(
-                false, 10, 0.0, 60, 3600, false, 0,
+                false,
+                10,
+                &config.scoring,
+                60,
+                3600,
+                false,
+                0,
             ));
             executor_config.set_min_certainty(ArtifactCertainty::Definite);
             executor_config.set_scan_posture(ScanAggressiveness::DefiniteOnly);
@@ -47026,7 +47230,13 @@ mod tests {
             &index_feedback_rx,
             &cpu_budget,
             &Arc::new(SharedExecutorConfig::new(
-                false, 10, 0.0, 60, 3600, false, 0,
+                false,
+                10,
+                &test_scoring_snapshot(&shared_scoring_config),
+                60,
+                3600,
+                false,
+                0,
             )),
             &Arc::new(SharedRegret::new(&Config::default())),
             None,
@@ -47165,7 +47375,13 @@ mod tests {
                 &feedback_rx,
                 &Arc::new(Mutex::new(CpuBudget::new(0, Instant::now(), 0.0))),
                 &Arc::new(SharedExecutorConfig::new(
-                    false, 10, 0.0, 60, 3600, false, 0,
+                    false,
+                    10,
+                    &test_scoring_snapshot(&scoring),
+                    60,
+                    3600,
+                    false,
+                    0,
                 )),
                 &Arc::new(SharedRegret::new(&Config::default())),
                 None,
@@ -47421,7 +47637,13 @@ mod tests {
             &index_feedback_rx,
             &cpu_budget,
             &Arc::new(SharedExecutorConfig::new(
-                false, 10, 0.0, 60, 3600, false, 0,
+                false,
+                10,
+                &test_scoring_snapshot(&shared_scoring_config),
+                60,
+                3600,
+                false,
+                0,
             )),
             &Arc::new(SharedRegret::new(&Config::default())),
             None,
@@ -47757,7 +47979,13 @@ mod tests {
             &index_feedback_rx,
             &cpu_budget,
             &Arc::new(SharedExecutorConfig::new(
-                false, 10, 0.0, 60, 3600, false, 0,
+                false,
+                10,
+                &test_scoring_snapshot(&shared_scoring_config),
+                60,
+                3600,
+                false,
+                0,
             )),
             &Arc::new(SharedRegret::new(&Config::default())),
             None,
@@ -47965,7 +48193,13 @@ mod tests {
                 index_feedback_tx.send(feedback).unwrap();
             }
             let executor_config = Arc::new(SharedExecutorConfig::new(
-                false, 10, 0.0, 60, 3600, false, 0,
+                false,
+                10,
+                &config.scoring,
+                60,
+                3600,
+                false,
+                0,
             ));
             executor_config.set_min_certainty(ArtifactCertainty::Likely);
             scan_tx
@@ -48117,7 +48351,13 @@ mod tests {
         let (report_tx, report_rx) = bounded::<WorkerReport>(8);
         let (_feedback_tx, feedback_rx) = bounded::<ScannerIndexFeedback>(1);
         let executor_config = Arc::new(SharedExecutorConfig::new(
-            false, 10, 0.0, 60, 3600, false, 0,
+            false,
+            10,
+            &config.scoring,
+            60,
+            3600,
+            false,
+            0,
         ));
         executor_config.set_min_certainty(ArtifactCertainty::Definite);
 
@@ -48252,7 +48492,13 @@ mod tests {
             let scanner_index_path = temp.join(index_name);
             let prescan_cursor_path = temp.join("prescan-cursor.json");
             let executor_config = Arc::new(SharedExecutorConfig::new(
-                false, 10, 0.0, 60, 3600, false, 0,
+                false,
+                10,
+                &test_scoring_snapshot(&shared_scoring_config),
+                60,
+                3600,
+                false,
+                0,
             ));
             executor_config.set_min_certainty(min_certainty);
 
@@ -48574,7 +48820,13 @@ mod tests {
             &index_feedback_rx,
             &cpu_budget,
             &Arc::new(SharedExecutorConfig::new(
-                false, 10, 0.0, 60, 3600, false, 0,
+                false,
+                10,
+                &test_scoring_snapshot(&shared_scoring_config),
+                60,
+                3600,
+                false,
+                0,
             )),
             &Arc::new(SharedRegret::new(&Config::default())),
             None,
@@ -49685,7 +49937,15 @@ mod tests {
         }
 
         // The shared config carries the gate to the executor thread.
-        let shared = SharedExecutorConfig::new(false, 10, 0.5, 300, 3600, true, 86_400);
+        let shared = SharedExecutorConfig::new(
+            false,
+            10,
+            &test_scoring_config(0.5),
+            300,
+            3600,
+            true,
+            86_400,
+        );
         assert_eq!(shared.min_certainty(), ArtifactCertainty::Unclear);
         shared.set_min_certainty(ArtifactCertainty::Likely);
         assert_eq!(shared.min_certainty(), ArtifactCertainty::Likely);
@@ -49719,6 +49979,7 @@ mod tests {
     }
 
     fn test_ordinary_scoring_batch(
+        scoring: &ScoringConfig,
         candidate: CandidacyScore,
         pressure_level: PressureLevel,
     ) -> DeletionBatch {
@@ -49726,6 +49987,7 @@ mod tests {
             candidates: vec![candidate],
             reclaim_progress: None,
             admitted_scanner: Arc::new(ScannerConfig::default()),
+            admitted_scoring: Arc::new(scoring.clone()),
             filesystem_reclaim: None,
             predictive_reclaim: None,
             pressure_level,
@@ -49737,6 +49999,279 @@ mod tests {
             target_only_root: None,
             target_only_consent: None,
         }
+    }
+
+    fn change_scoring_model(scoring: &mut ScoringConfig, change: &str) {
+        match change {
+            "weights" => {
+                scoring.name_weight += 0.1;
+                scoring.age_weight -= 0.1;
+            }
+            "false_positive_loss" => scoring.false_positive_loss *= 2.0,
+            "false_negative_loss" => scoring.false_negative_loss *= 2.0,
+            "calibration" => scoring.calibration_floor = (scoring.calibration_floor + 1.0) / 2.0,
+            "posterior" => {
+                scoring.posterior_floor_definite = (scoring.posterior_floor_definite + 1.0) / 2.0;
+            }
+            "idle" => scoring.definite_floor_maintenance_idle_hours += 12,
+            "unchanged" | "telemetry" => {}
+            _ => panic!("unknown scoring change: {change}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn scoring_reload_rejects_queued_verdicts_before_policy() {
+        for source in ["ordinary", "maintenance", "target-only"] {
+            for change in [
+                "weights",
+                "false_positive_loss",
+                "false_negative_loss",
+                "calibration",
+                "posterior",
+                "idle",
+                "unchanged",
+                "telemetry",
+            ] {
+                let mut fixture = RegretDaemonFixture::new();
+                let root = fixture.daemon.config.scanner.root_paths[0].clone();
+                let candidate = target_mutation_candidate(&root, "session/target", 3.0);
+                let path = candidate.path.clone();
+                let mut initial = fixture.daemon.config.clone();
+                if source == "target-only" {
+                    initial.scanner.target_only_roots = vec![root.clone()];
+                    initial
+                        .scanner
+                        .protected_paths
+                        .push(root.to_string_lossy().into_owned());
+                }
+                fixture.daemon.apply_config_reload(Ok(initial.clone()));
+                let mut batch = test_ordinary_scoring_batch(
+                    &initial.scoring,
+                    candidate,
+                    if source == "maintenance" {
+                        PressureLevel::Green
+                    } else {
+                        PressureLevel::Critical
+                    },
+                );
+                batch.admitted_scanner = Arc::new(initial.scanner.clone());
+                if source == "target-only" {
+                    batch.target_only_consent =
+                        Some(test_target_only_consent(&root, &initial.scanner));
+                    batch.target_only_root = Some(root);
+                }
+                let (send, receive) = bounded(1);
+                send.send(batch).unwrap();
+                drop(send);
+
+                let mut reloaded = initial;
+                change_scoring_model(&mut reloaded.scoring, change);
+                if change == "telemetry" {
+                    reloaded.telemetry.fs_cache_ttl_ms += 1;
+                }
+                reloaded.validate().unwrap();
+                fixture.daemon.apply_config_reload(Ok(reloaded));
+                let (reports, _report_rx) = bounded(8);
+                let (feedback, _feedback_rx) = bounded(8);
+                fixture
+                    .daemon
+                    .spawn_executor_thread(
+                        receive,
+                        fixture.daemon.logger_handle.clone(),
+                        ThreadHeartbeat::new("queued-scoring-reload-test"),
+                        reports,
+                        feedback,
+                    )
+                    .unwrap()
+                    .join()
+                    .unwrap();
+                fixture.flush_logger();
+
+                let allowed = matches!(change, "unchanged" | "telemetry");
+                let ledger = crate::logger::sqlite::SqliteLogger::open_read_only(
+                    &fixture.daemon.config.paths.sqlite_db,
+                )
+                .unwrap();
+                assert_eq!(
+                    ledger
+                        .decisions_for_path(&path.to_string_lossy(), 10)
+                        .unwrap()
+                        .len(),
+                    usize::from(allowed),
+                    "{source}: {change}: stale scores must not spend a policy decision",
+                );
+                let log = std::fs::read_to_string(&fixture.daemon.config.paths.jsonl_log).unwrap();
+                assert_eq!(
+                    log.contains("queued candidate(s): scoring model changed"),
+                    !allowed,
+                    "{source}: {change}: {log}",
+                );
+                if !allowed {
+                    assert_eq!(
+                        std::fs::read(path.join("debug/deps/libdemo.rlib")).unwrap(),
+                        [7_u8; 64],
+                        "{source}: {change}",
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn scoring_reload_at_final_preflight_preserves_unlink_and_quarantine() {
+        use std::cell::Cell;
+
+        for mode in [DeletionMode::Unlink, DeletionMode::Quarantine] {
+            for change in [
+                "weights",
+                "false_positive_loss",
+                "false_negative_loss",
+                "calibration",
+                "posterior",
+                "idle",
+                "unchanged",
+            ] {
+                let scratch = temp_root_scratch_dir();
+                let candidate = target_mutation_candidate(scratch.path(), "target", 0.8);
+                let identity = candidate.identity.unwrap();
+                let original = test_scoring_config(0.0);
+                let mut reloaded = original.clone();
+                change_scoring_model(&mut reloaded, change);
+                let shared = SharedExecutorConfig::new(false, 10, &original, 60, 3600, false, 0);
+                let batch = test_ordinary_scoring_batch(
+                    &original,
+                    candidate.clone(),
+                    PressureLevel::Critical,
+                );
+                let executor = DeletionExecutor::new(
+                    DeletionConfig {
+                        mode,
+                        min_score: original.min_score,
+                        check_open_files: false,
+                        require_identity: true,
+                        quarantine_roots: vec![scratch.path().to_path_buf()],
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .with_platform(Arc::new(MockPlatform::healthy()));
+                let plan = executor.plan(batch.candidates.clone());
+                assert_eq!(plan.estimated_items, 1);
+                let final_call = if mode == DeletionMode::Quarantine {
+                    3
+                } else {
+                    2
+                };
+                let calls = Cell::new(0);
+                let authorize = |item: &CandidacyScore| {
+                    calls.set(calls.get() + 1);
+                    if calls.get() == final_call {
+                        // Native preflight and quarantine-store preparation
+                        // have finished; renew the original verdict now.
+                        shared.set_scoring_config(&reloaded);
+                    }
+                    batch.authorize_scoring(item, &shared, Instant::now())
+                };
+                let report = executor.execute_with_guard(&plan, None, Some(&authorize));
+                let allowed = change == "unchanged";
+                assert_eq!(calls.get(), final_call, "{mode:?}: {change}");
+                assert_eq!(
+                    report.items_deleted,
+                    usize::from(allowed),
+                    "{mode:?}: {change}: {report:?}"
+                );
+                assert_eq!(report.items_failed, 0);
+                assert!(report.backoff_candidates.is_empty());
+                if allowed {
+                    assert!(!candidate.path.exists());
+                } else {
+                    assert_eq!(report.skipped_by_reason.get("policy_changed"), Some(&1));
+                    assert_eq!(report.bytes_freed, 0);
+                    assert_eq!(report.bytes_quarantined, 0);
+                    assert_eq!(
+                        crate::scanner::walker::identity_for_path(&candidate.path, false).unwrap(),
+                        identity,
+                    );
+                    assert_eq!(
+                        std::fs::read(candidate.path.join("debug/deps/libdemo.rlib")).unwrap(),
+                        [7_u8; 64],
+                    );
+                    let store = QuarantineStore::under(scratch.path());
+                    if store.root().exists() {
+                        assert!(store.records().unwrap().is_empty());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn scoring_reload_stops_slow_scans_without_rebinding_their_verdicts() {
+        let original = test_scoring_config(0.0);
+        let shared = Arc::new(SharedExecutorConfig::new(
+            false, 10, &original, 60, 3600, false, 0,
+        ));
+        let now = Instant::now();
+        let mut limits = PassLimits::new(
+            now,
+            now + Duration::from_secs(120),
+            Duration::ZERO,
+            PassCpuGuard::unlimited(now),
+        )
+        .with_scoring_authority(&original, &shared);
+        let mut dispatched = PassDispatch::new(&original);
+        let request = event_test_request(vec![PathBuf::from("/tmp")]);
+        let (send, receive) = bounded(2);
+        let first = test_candidate("/tmp/first-scoring-model", 0.9);
+        assert!(dispatch_top_candidates(
+            &mut vec![first],
+            &request,
+            &send,
+            &mut dispatched,
+            &shared,
+        ));
+        let queued = receive.try_recv().unwrap();
+        assert_eq!(*queued.admitted_scoring, original);
+        assert_eq!(dispatched.count, 1);
+        shared.set_scoring_config(&original);
+        assert_eq!(
+            limits.walk_stop(),
+            None,
+            "an unchanged model keeps its pass"
+        );
+
+        let mut reloaded = original.clone();
+        change_scoring_model(&mut reloaded, "weights");
+        shared.set_scoring_config(&reloaded);
+        assert_eq!(
+            queued.min_score(&shared, Instant::now()),
+            Err(SkipReason::PolicyChanged)
+        );
+        let mut remaining = vec![test_candidate("/tmp/later-scoring-model", 0.9)];
+        assert!(dispatch_top_candidates(
+            &mut remaining,
+            &request,
+            &send,
+            &mut dispatched,
+            &shared,
+        ));
+        assert!(
+            receive.try_recv().is_err(),
+            "dispatch cannot stamp old scores with the new model"
+        );
+        assert_eq!(dispatched.count, 1);
+        assert_eq!(limits.prescan_stop(), Some(PassStop::PolicyChanged));
+        assert_eq!(limits.walk_stop(), Some(PassStop::PolicyChanged));
+        shared.set_scoring_config(&original);
+        assert_eq!(
+            limits.walk_stop(),
+            Some(PassStop::PolicyChanged),
+            "restoring policy cannot certify an interrupted pass as complete",
+        );
     }
 
     #[cfg(unix)]
@@ -49775,7 +50310,11 @@ mod tests {
         // One critical filesystem keeps the global floor permissive while
         // ordinary work on each peer retains that peer's cleanup policy.
         let mut candidate = test_candidate("/tmp/peer/target", 0.8);
-        let mut batch = test_ordinary_scoring_batch(candidate.clone(), PressureLevel::Critical);
+        let mut batch = test_ordinary_scoring_batch(
+            &test_scoring_config(0.0),
+            candidate.clone(),
+            PressureLevel::Critical,
+        );
         for (level, floor) in [
             (PressureLevel::Green, ArtifactCertainty::Definite),
             (PressureLevel::Yellow, ArtifactCertainty::Definite),
@@ -49855,7 +50394,11 @@ mod tests {
         );
         let mut candidate = test_candidate("/tmp/peer/target", 0.8);
         candidate.decision.certainty = ArtifactCertainty::Likely;
-        let batch = test_ordinary_scoring_batch(candidate.clone(), PressureLevel::Yellow);
+        let batch = test_ordinary_scoring_batch(
+            &daemon.config.scoring,
+            candidate.clone(),
+            PressureLevel::Yellow,
+        );
         assert!(
             batch
                 .authorize_scoring(&candidate, &daemon.shared_executor_config, Instant::now())
@@ -49924,7 +50467,7 @@ mod tests {
             request.pressure_level = PressureLevel::Yellow;
             let (send, receive) = bounded(1);
             let mut scored = vec![candidate.clone()];
-            let mut dispatched = PassDispatch::default();
+            let mut dispatched = PassDispatch::new(&daemon.config.scoring);
             assert!(dispatch_with_behavior_gate(
                 &mut scored,
                 &request,
@@ -49963,6 +50506,7 @@ mod tests {
                     candidates: vec![candidate.clone()],
                     reclaim_progress: None,
                     admitted_scanner: Arc::new(ScannerConfig::default()),
+                    admitted_scoring: Arc::new(test_scoring_config(0.0)),
                     filesystem_reclaim: None,
                     predictive_reclaim: None,
                     pressure_level: if peer_change {
@@ -50133,7 +50677,7 @@ mod tests {
             &mut scored,
             &request,
             &del_tx,
-            &mut PassDispatch::default(),
+            &mut PassDispatch::new(&test_scoring_config(0.0)),
             &test_dispatch_config(),
         ));
         assert!(
@@ -50184,7 +50728,7 @@ mod tests {
         uncertain.path = PathBuf::from("/tmp/uncertain");
         uncertain.decision.certainty = ArtifactCertainty::Likely;
         let mut scored = vec![foreign, uncertain, first.clone(), second];
-        let mut dispatch = PassDispatch::default();
+        let mut dispatch = PassDispatch::new(&test_scoring_config(0.0));
         assert!(dispatch_top_candidates(
             &mut scored,
             &request,
@@ -50386,7 +50930,15 @@ mod tests {
 
     #[test]
     fn ordinary_disk_pressure_is_renewed_on_each_candidates_filesystem() {
-        let shared = SharedExecutorConfig::new(false, 10, 0.5, 300, 3600, true, 86_400);
+        let shared = SharedExecutorConfig::new(
+            false,
+            10,
+            &test_scoring_config(0.5),
+            300,
+            3600,
+            true,
+            86_400,
+        );
         let platform = disk_pressure_platform(vec![
             disk_pressure_sample("/pressured", 1_000_000, 1_000),
             disk_pressure_sample("/healthy", 1_000_000, 500_000),
@@ -50451,7 +51003,15 @@ mod tests {
 
     #[test]
     fn ordinary_disk_reclaim_continues_until_the_effective_green_target() {
-        let shared = SharedExecutorConfig::new(false, 10, 0.5, 300, 3600, true, 86_400);
+        let shared = SharedExecutorConfig::new(
+            false,
+            10,
+            &test_scoring_config(0.5),
+            300,
+            3600,
+            true,
+            86_400,
+        );
         let candidate = test_candidate("/tmp/target", 2.0);
 
         for planned in [
@@ -50486,7 +51046,15 @@ mod tests {
 
     #[test]
     fn ordinary_disk_pressure_refuses_invalid_and_readonly_samples() {
-        let shared = SharedExecutorConfig::new(false, 10, 0.5, 300, 3600, true, 86_400);
+        let shared = SharedExecutorConfig::new(
+            false,
+            10,
+            &test_scoring_config(0.5),
+            300,
+            3600,
+            true,
+            86_400,
+        );
         let candidate = test_candidate("/tmp/target", 2.0);
         let valid = disk_pressure_sample("/", 1_000_000, 1_000);
 
@@ -50520,7 +51088,15 @@ mod tests {
 
     #[test]
     fn ordinary_disk_pressure_uses_live_absolute_byte_floors() {
-        let shared = SharedExecutorConfig::new(false, 10, 0.5, 300, 3600, true, 86_400);
+        let shared = SharedExecutorConfig::new(
+            false,
+            10,
+            &test_scoring_config(0.5),
+            300,
+            3600,
+            true,
+            86_400,
+        );
         let candidate = test_candidate("/tmp/target", 2.0);
         let total = 2_u64 << 40;
         let platform = disk_pressure_platform(vec![disk_pressure_sample("/", total, 90_u64 << 30)]);
@@ -50572,6 +51148,7 @@ mod tests {
             candidates: vec![candidate],
             reclaim_progress: Some(progress.receipt()),
             admitted_scanner: Arc::new(fixture.daemon.shared_scanner_config.read().clone()),
+            admitted_scoring: Arc::new(fixture.daemon.config.scoring.clone()),
             pressure_level: PressureLevel::Critical,
             urgency: 1.0,
             scan_now: None,
@@ -50655,7 +51232,15 @@ mod tests {
             .with_platform(Arc::new(MockPlatform::healthy()));
             let plan = executor.plan(candidates);
             assert_eq!(plan.candidates.len(), 2);
-            let shared = SharedExecutorConfig::new(false, 10, 0.0, 300, 3600, true, 86_400);
+            let shared = SharedExecutorConfig::new(
+                false,
+                10,
+                &test_scoring_config(0.0),
+                300,
+                3600,
+                true,
+                86_400,
+            );
             let pressured =
                 disk_pressure_platform(vec![disk_pressure_sample("/", 1_000_000, 1_000)]);
             let recovered = MockPlatform::healthy();
@@ -50703,7 +51288,15 @@ mod tests {
 
     #[test]
     fn backing_pressure_cannot_lower_unrelated_disk_certainty() {
-        let shared = SharedExecutorConfig::new(false, 10, 0.5, 300, 3600, true, 86_400);
+        let shared = SharedExecutorConfig::new(
+            false,
+            10,
+            &test_scoring_config(0.5),
+            300,
+            3600,
+            true,
+            86_400,
+        );
         shared.set_min_certainty(ArtifactCertainty::Unclear);
         shared.set_ram_reclaim_certainty_floor(ArtifactCertainty::Definite);
         assert_eq!(
@@ -50752,7 +51345,7 @@ mod tests {
             &mut scored,
             &request,
             &del_tx,
-            &mut PassDispatch::default(),
+            &mut PassDispatch::new(&test_scoring_config(0.0)),
             &test_dispatch_config(),
         ));
         assert!(scored.is_empty());
@@ -50766,7 +51359,7 @@ mod tests {
             &mut scored,
             &request,
             &del_tx,
-            &mut PassDispatch::default(),
+            &mut PassDispatch::new(&test_scoring_config(0.0)),
             &test_dispatch_config(),
         ));
         let batch = del_rx.try_recv().expect("the non-empty candidate is sent");
@@ -51939,6 +52532,7 @@ cat plan.json
             candidates: Vec::new(),
             reclaim_progress: None,
             admitted_scanner: Arc::clone(&received.admitted_scanner),
+            admitted_scoring: Arc::new(test_scoring_config(0.0)),
             pressure_level: PressureLevel::Orange,
             urgency: 0.5,
             target_bytes: None,
@@ -53125,7 +53719,13 @@ cat plan.json
                     &feedback_rx,
                     &Arc::new(Mutex::new(CpuBudget::new(0, Instant::now(), 0.0))),
                     &Arc::new(SharedExecutorConfig::new(
-                        false, 10, 0.0, 60, 3600, false, 0,
+                        false,
+                        10,
+                        &test_scoring_snapshot(&scoring),
+                        60,
+                        3600,
+                        false,
+                        0,
                     )),
                     &Arc::new(SharedRegret::new(&Config::default())),
                     None,
@@ -54683,7 +55283,7 @@ cat plan.json
             &mut scored,
             &request,
             &send,
-            &mut PassDispatch::default(),
+            &mut PassDispatch::new(&test_scoring_config(0.0)),
             &config
         ));
         assert_eq!(
@@ -54722,6 +55322,9 @@ cat plan.json
         daemon.config.scanner.min_file_age_minutes = 0;
         daemon.config.scanner.active_reference_min_size_bytes = 0;
         daemon.config.scoring.min_score = 0.0;
+        daemon
+            .shared_executor_config
+            .set_scoring_config(&daemon.config.scoring);
         let response = daemon.check_pressure().unwrap();
         assert_eq!(response.level, PressureLevel::Critical);
         assert!(
@@ -54879,7 +55482,7 @@ cat plan.json
             &mut vec![score],
             &request,
             &send,
-            &mut PassDispatch::default(),
+            &mut PassDispatch::new(&daemon.config.scoring),
             config,
         ));
         let batch = receive
@@ -55198,7 +55801,7 @@ cat plan.json
                     &mut previous,
                     &request,
                     &send,
-                    &mut PassDispatch::default(),
+                    &mut PassDispatch::new(&test_scoring_config(0.0)),
                     &config,
                 ));
             } else {
@@ -55213,7 +55816,7 @@ cat plan.json
             let mut scored: Vec<_> = (0..4)
                 .map(|index| test_candidate(&format!("/tmp/small-{index}"), 0.99))
                 .collect();
-            let mut dispatched = PassDispatch::default();
+            let mut dispatched = PassDispatch::new(&test_scoring_config(0.0));
             let started = Instant::now();
             let mut pacer = ScannerDispatchPacer::new(request.max_delete_batch, started);
             assert!(pacer.should_attempt(scored.len(), started));
@@ -55283,7 +55886,7 @@ cat plan.json
         let mut scored = vec![small.clone(), child, large.clone()];
         let config = test_dispatch_config();
         let (send, receive) = bounded(4);
-        let mut dispatched = PassDispatch::default();
+        let mut dispatched = PassDispatch::new(&test_scoring_config(0.0));
 
         assert!(flush_scanner_candidates(
             &mut scored,
@@ -55349,7 +55952,7 @@ cat plan.json
             safe.clone(),
         ];
         let (send, receive) = bounded(4);
-        let mut dispatched = PassDispatch::default();
+        let mut dispatched = PassDispatch::new(&test_scoring_config(0.0));
 
         assert!(dispatch_top_candidates(
             &mut scored,
@@ -55445,7 +56048,7 @@ cat plan.json
         let mut scored = vec![large, small.clone()];
         let (send, receive) = bounded(4);
         let config = test_dispatch_config();
-        let mut dispatched = PassDispatch::default();
+        let mut dispatched = PassDispatch::new(&test_scoring_config(0.0));
 
         assert!(dispatch_top_candidates(
             &mut scored,
@@ -55514,7 +56117,7 @@ cat plan.json
         let mut scored = vec![large, empty.clone()];
         let config = test_dispatch_config();
         let (send, receive) = bounded(4);
-        let mut dispatched = PassDispatch::default();
+        let mut dispatched = PassDispatch::new(&test_scoring_config(0.0));
 
         assert!(dispatch_top_candidates(
             &mut scored,
@@ -55566,7 +56169,7 @@ cat plan.json
         let mut scored = vec![original, alias];
         let config = test_dispatch_config();
         let (send, receive) = bounded(4);
-        let mut dispatched = PassDispatch::default();
+        let mut dispatched = PassDispatch::new(&test_scoring_config(0.0));
 
         assert!(dispatch_top_candidates(
             &mut scored,
@@ -55620,7 +56223,7 @@ cat plan.json
             test_candidate("/tmp/mid", 0.5),
         ];
 
-        let mut dispatched = PassDispatch::default();
+        let mut dispatched = PassDispatch::new(&test_scoring_config(0.0));
         assert!(dispatch_top_candidates(
             &mut scored,
             &request,
@@ -55667,6 +56270,7 @@ cat plan.json
                 candidates: vec![test_candidate("/tmp/already-queued", 0.2)],
                 reclaim_progress: None,
                 admitted_scanner: Arc::clone(&request.admitted_scanner),
+                admitted_scoring: Arc::new(test_scoring_config(0.0)),
                 pressure_level: PressureLevel::Critical,
                 urgency: 0.5,
                 target_bytes: None,
@@ -55682,7 +56286,7 @@ cat plan.json
 
         let mut scored = vec![test_candidate("/tmp/a", 0.4), test_candidate("/tmp/b", 0.6)];
         let before = scored.len();
-        let mut dispatched = PassDispatch::default();
+        let mut dispatched = PassDispatch::new(&test_scoring_config(0.0));
         assert!(dispatch_top_candidates(
             &mut scored,
             &request,
@@ -55743,7 +56347,7 @@ cat plan.json
             ram_reclaim: None,
         };
         let (del_tx, del_rx) = bounded::<DeletionBatch>(4);
-        let mut pass = PassDispatch::default();
+        let mut pass = PassDispatch::new(&test_scoring_config(0.0));
 
         let mut prescan = vec![test_candidate("/tmp/proj/target", 0.9)];
         assert!(dispatch_top_candidates(
