@@ -113,6 +113,15 @@ fn check_path(candidate: &CandidacyScore, config: &DeletionConfig) -> Result<(),
             check_go_cache(&normalized)?;
         }
     }
+    // This name-independent label derives its authority from the live tag,
+    // not the directory's basename. Removing or replacing the tag does not
+    // change the directory inode; queued scores must renew that proof too.
+    if candidate.classification.pattern_name == "cachedir-tagged-cache" {
+        if !metadata.is_dir() {
+            return Err(SkipReason::Vetoed);
+        }
+        check_tagged_cache(&normalized)?;
+    }
     // A scored SwiftPM product can outlive its workspace or build plan. Bind
     // approval to the physical product layout again at the mutation boundary.
     if candidate.classification.pattern_name == SWIFTPM_BUILD_PRODUCTS
@@ -207,6 +216,29 @@ fn check_go_cache(path: &Path) -> Result<(), SkipReason> {
         _ => false,
     };
     if !marker_verified {
+        return Err(SkipReason::Vetoed);
+    }
+    Ok(())
+}
+
+/// Renew the evidence behind an arbitrary cache name. A complete bounded
+/// root listing also keeps a newly-created uv venv or source marker from
+/// borrowing the old cache tag. Named artifact patterns keep their own rules.
+fn check_tagged_cache(path: &Path) -> Result<(), SkipReason> {
+    let mut remaining = 4096usize;
+    let signals = crate::scanner::walker::read_structural_signals_while(path, || {
+        let permitted = remaining > 0;
+        remaining = remaining.saturating_sub(1);
+        permitted
+    })
+    .map_err(|_| SkipReason::Vetoed)?;
+    if !signals.regenerable_cache_tag()
+        || signals.has_git
+        || signals.has_cargo_toml
+        // The listing may itself be slow. Renew the no-follow signature
+        // check after it, rather than retaining its earlier tag observation.
+        || !crate::scanner::walker::is_valid_cachedir_tag(&path.join("CACHEDIR.TAG"))
+    {
         return Err(SkipReason::Vetoed);
     }
     Ok(())
@@ -777,6 +809,157 @@ mod tests {
         assert!(executor.delete_path(item, &budget).is_err());
         assert!(executor.quarantine_path(item, &budget).is_err());
         assert!(item.path.exists());
+    }
+
+    fn tagged_cache(path: &Path) -> CandidacyScore {
+        fs::create_dir(path).unwrap();
+        fs::write(
+            path.join("CACHEDIR.TAG"),
+            b"Signature: 8a477f597d28d172789f06886806bc55\n",
+        )
+        .unwrap();
+        fs::write(path.join("artifact.bin"), PAYLOAD).unwrap();
+        let mut item = candidate(path);
+        item.classification = crate::scanner::patterns::ArtifactPatternRegistry::default()
+            .classify(
+                path,
+                crate::scanner::walker::structural_signals_for_path(path),
+            );
+        assert_eq!(item.classification.pattern_name, "cachedir-tagged-cache");
+        item
+    }
+
+    fn change_tagged_cache(path: &Path, change: &str) {
+        let tag = path.join("CACHEDIR.TAG");
+        match change {
+            "removed" => fs::rename(tag, path.join("saved-tag")).unwrap(),
+            "invalid" => fs::write(tag, b"this directory is no longer a cache\n").unwrap(),
+            "symlink" => {
+                let saved = path.join("saved-tag");
+                fs::rename(&tag, &saved).unwrap();
+                // Even a link to a valid signature cannot renew authority.
+                symlink(saved, tag).unwrap();
+            }
+            "venv" => fs::write(path.join("PYVENV.CFG"), b"home = /usr/bin\n").unwrap(),
+            _ => panic!("unknown cache change"),
+        }
+    }
+
+    #[test]
+    fn tagged_cache_evidence_changes_after_preflight_block_both_mutations() {
+        for mode in [DeletionMode::Unlink, DeletionMode::Quarantine] {
+            for change in ["removed", "invalid", "symlink", "venv"] {
+                let dir = scratch();
+                let path = dir.path().join("arbitrary-store");
+                let item = tagged_cache(&path);
+                let executor = DeletionExecutor::new(config(dir.path(), mode), None);
+                assert!(executor.explain_preflight(&item, None).is_ok());
+                change_tagged_cache(&path, change);
+                assert_eq!(
+                    item.identity,
+                    Some(identity_for_path(&path, false).unwrap())
+                );
+
+                // Enter the actual mutation boundary before replanning. An
+                // unchanged directory inode cannot preserve a revoked tag.
+                let budget = ReferenceBudget::new(executor.config.reference_time_budget);
+                assert!(executor.delete_path(&item, &budget).is_err());
+                assert!(executor.quarantine_path(&item, &budget).is_err());
+                assert_checked_refusal(&executor, &item, mode, SkipReason::Vetoed);
+                assert_eq!(fs::read(path.join("artifact.bin")).unwrap(), PAYLOAD);
+                assert!(!QuarantineStore::under(dir.path()).root().exists());
+            }
+        }
+    }
+
+    #[test]
+    fn tagged_cache_evidence_is_renewed_after_live_authorization_callbacks() {
+        use std::cell::Cell;
+
+        for mode in [DeletionMode::Unlink, DeletionMode::Quarantine] {
+            for change in ["removed", "invalid", "symlink", "venv"] {
+                for change_on_call in [1, 3] {
+                    let dir = scratch();
+                    let path = dir.path().join("arbitrary-store");
+                    let item = tagged_cache(&path);
+                    let executor = DeletionExecutor::new(config(dir.path(), mode), None);
+                    let plan = executor.plan(vec![item.clone()]);
+                    assert_eq!(plan.candidates.len(), 1);
+                    let calls = Cell::new(0);
+                    let authorize = |_: &CandidacyScore| {
+                        calls.set(calls.get() + 1);
+                        if calls.get() == change_on_call {
+                            change_tagged_cache(&path, change);
+                        }
+                        Ok(())
+                    };
+                    let report = executor.execute_with_guard(&plan, None, Some(&authorize));
+                    assert_eq!(calls.get(), change_on_call);
+                    assert_eq!(
+                        item.identity,
+                        Some(identity_for_path(&path, false).unwrap())
+                    );
+                    assert_eq!(report.items_deleted, 0, "{mode:?} {change}: {report:?}");
+                    assert_eq!(report.items_failed, 0);
+                    assert_eq!(report.items_skipped, 1);
+                    assert_eq!(report.skipped_by_reason.get("vetoed"), Some(&1));
+                    assert_eq!(report.bytes_freed, 0);
+                    assert_eq!(report.bytes_quarantined, 0);
+                    assert_eq!(fs::read(path.join("artifact.bin")).unwrap(), PAYLOAD);
+                    assert!(!QuarantineStore::under(dir.path()).root().exists());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn valid_tagged_caches_and_independently_named_caches_keep_their_cleanup_rules() {
+        for mode in [DeletionMode::Unlink, DeletionMode::Quarantine] {
+            for tagged in [false, true] {
+                let dir = scratch();
+                let path = dir.path().join(if tagged {
+                    "arbitrary-store"
+                } else {
+                    ".pytest_cache"
+                });
+                let item = if tagged {
+                    tagged_cache(&path)
+                } else {
+                    fs::create_dir(&path).unwrap();
+                    fs::write(path.join("artifact.bin"), PAYLOAD).unwrap();
+                    let mut item = candidate(&path);
+                    item.classification =
+                        crate::scanner::patterns::ArtifactPatternRegistry::default().classify(
+                            &path,
+                            crate::scanner::patterns::StructuralSignals::default(),
+                        );
+                    assert_ne!(item.classification.pattern_name, "cachedir-tagged-cache");
+                    assert_eq!(item.classification.category, ArtifactCategory::PythonCache);
+                    item
+                };
+                let executor = DeletionExecutor::new(config(dir.path(), mode), None);
+                let plan = executor.plan(vec![item.clone()]);
+                assert_eq!(plan.candidates.len(), 1);
+                let report = executor.execute(&plan, None);
+                assert_eq!(report.items_deleted, 1, "{mode:?}: {report:?}");
+                assert_eq!(report.items_failed, 0);
+                assert_eq!(report.items_skipped, 0);
+                assert!(!path.exists());
+                if mode == DeletionMode::Quarantine {
+                    assert_eq!(report.bytes_freed, 0);
+                    assert_eq!(report.items_quarantined, 1);
+                    let id = crate::scanner::decision_record::stable_decision_id(
+                        &path,
+                        item.identity,
+                        item.size_bytes,
+                    );
+                    QuarantineStore::under(dir.path())
+                        .restore(&id, false)
+                        .unwrap();
+                    assert_eq!(fs::read(path.join("artifact.bin")).unwrap(), PAYLOAD);
+                }
+            }
+        }
     }
 
     #[test]

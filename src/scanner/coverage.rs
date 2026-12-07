@@ -445,6 +445,166 @@ mod tests {
     use crate::platform::pal::{MockPlatform, MountPoint, PlatformPaths};
 
     #[test]
+    fn bounded_walk_can_reclaim_one_arbitrarily_named_tagged_cache() {
+        use crate::core::config::ScoringConfig;
+        use crate::scanner::deletion::{DeletionConfig, DeletionExecutor};
+        use crate::scanner::patterns::{
+            ArtifactCategory, ArtifactPatternRegistry, CustomPattern, OpaqueTreeDisposition,
+        };
+        use crate::scanner::scoring::{
+            ActiveReferenceSummary, CandidateInput, DecisionAction, ScoringEngine,
+        };
+        use crate::scanner::walker::{classify_dir_as_walked, structural_signals_for_path};
+        use std::fs;
+
+        // Neither the basename nor the descendants are build-name patterns.
+        // The existing tag proof must make the entire tree one reclaim unit,
+        // including when a small pass cannot enumerate every descendant.
+        for late_marker in [None, Some(".sbh-protect"), Some(".git")] {
+            let tmp = tempfile::tempdir_in("/tmp").unwrap();
+            let cache = tmp.path().join("unfamiliar-store");
+            for index in 0..24 {
+                let leaf = cache.join(format!("bucket-{index:02}"));
+                fs::create_dir_all(&leaf).unwrap();
+                fs::write(leaf.join("payload.bin"), vec![7u8; 4096]).unwrap();
+            }
+            fs::write(
+                cache.join("CACHEDIR.TAG"),
+                "Signature: 8a477f597d28d172789f06886806bc55\n",
+            )
+            .unwrap();
+            let config = WalkerConfig {
+                root_paths: vec![tmp.path().to_path_buf()],
+                max_depth: 8,
+                follow_symlinks: false,
+                cross_devices: false,
+                parallelism: 1,
+                excluded_paths: HashSet::new(),
+                opaque_pruning: true,
+            };
+            let limits = CleanupWalkLimits {
+                max_entries: 2,
+                time_budget: Duration::from_secs(30),
+            };
+            let walk = CleanupWalk::collect_bounded(
+                config.clone(),
+                ProtectionRegistry::marker_only(),
+                limits,
+            )
+            .unwrap();
+            assert_eq!(walk.budget_stop, None);
+            assert_eq!(walk.entries.len(), 1);
+            let entry = &walk.entries[0];
+            assert_eq!(entry.path, cache);
+            assert_eq!(
+                entry.opaque_tree.as_ref().unwrap().disposition,
+                OpaqueTreeDisposition::CandidateOpaque
+            );
+            assert!(entry.metadata.content_size_bytes >= 24 * 4096);
+            let registry = ArtifactPatternRegistry::default();
+            let (classification, _) = entry.walk_classification(&registry).unwrap();
+            assert_eq!(
+                classify_dir_as_walked(&registry, &cache, structural_signals_for_path(&cache))
+                    .unwrap()
+                    .0,
+                classification,
+                "index replay and a live walk must retain the same classification"
+            );
+            let input = CandidateInput {
+                path: cache.clone(),
+                size_bytes: entry.metadata.content_size_bytes,
+                age: Duration::from_hours(48),
+                classification,
+                signals: entry.structural_signals,
+                active_references: ActiveReferenceSummary::default(),
+                is_open: false,
+                excluded: false,
+            };
+            let engine = ScoringEngine::from_config(&ScoringConfig::default(), 30);
+            let mut score = engine.score_candidate(&input, 0.9);
+            score.identity = Some(entry.metadata.identity());
+            assert!(!score.vetoed, "{:?}", score.veto_reason);
+            assert_eq!(score.decision.action, DecisionAction::Delete);
+            assert_eq!(walk.rejections([&score]), [WalkRejection::Admitted]);
+
+            let custom_registry = registry.clone().with_custom(vec![CustomPattern {
+                name: "operator-cache-policy".into(),
+                needle: "unfamiliar-store".into(),
+                confidence: 0.99,
+                category: ArtifactCategory::AgentWorkspace,
+            }]);
+            let custom_classification = entry.walk_classification(&custom_registry).unwrap().0;
+            assert_eq!(
+                custom_classification.category,
+                ArtifactCategory::AgentWorkspace
+            );
+            assert_eq!(
+                classify_dir_as_walked(
+                    &custom_registry,
+                    &cache,
+                    structural_signals_for_path(&cache),
+                )
+                .unwrap()
+                .0,
+                custom_classification,
+            );
+            let custom_input = CandidateInput {
+                classification: custom_classification,
+                ..input.clone()
+            };
+            let mut calibrated = ScoringEngine::from_config(&ScoringConfig::default(), 30);
+            calibrated.set_regret(
+                HashMap::new(),
+                HashSet::from(["AgentWorkspace".to_string()]),
+            );
+            let suspended = calibrated.score_candidate(&custom_input, 0.9);
+            assert!(suspended.decision.category_suspended);
+            assert_ne!(suspended.decision.action, DecisionAction::Delete);
+
+            // This same finite slice cannot authorize the root when the tag
+            // only influences scoring after ordinary recursive discovery.
+            let ordinary = CleanupWalk::collect_bounded(
+                WalkerConfig {
+                    opaque_pruning: false,
+                    ..config
+                },
+                ProtectionRegistry::marker_only(),
+                limits,
+            )
+            .unwrap();
+            assert_eq!(ordinary.budget_stop, Some(CleanupWalkStop::EntryLimit));
+            assert_eq!(ordinary.rejections([&score]), [WalkRejection::Uncovered]);
+
+            let executor = DeletionExecutor::new(
+                DeletionConfig {
+                    check_open_files: false,
+                    require_identity: true,
+                    quarantine_roots: vec![tmp.path().to_path_buf()],
+                    ..DeletionConfig::default()
+                },
+                None,
+            );
+            let plan = executor.plan(walk.admit(vec![score]));
+            assert_eq!(plan.candidates.len(), 1);
+            if let Some(marker) = late_marker {
+                fs::write(cache.join("bucket-23").join(marker), "preserve").unwrap();
+            }
+            let report = executor.execute(&plan, None);
+            if late_marker.is_some() {
+                assert_eq!(report.items_deleted, 0);
+                assert_eq!(report.items_skipped, 1);
+                assert_eq!(report.bytes_freed, 0);
+                assert!(cache.join("bucket-23/payload.bin").is_file());
+            } else {
+                assert_eq!(report.items_deleted, 1, "{report:?}");
+                assert_eq!(report.items_failed, 0);
+                assert!(report.bytes_freed >= 24 * 4096);
+                assert!(!cache.exists());
+            }
+        }
+    }
+
+    #[test]
     fn nested_unreadable_mount_does_not_invalidate_unrelated_volume_isolation() {
         let temp = tempfile::tempdir().unwrap();
         let root_a = temp.path().join("root-a");

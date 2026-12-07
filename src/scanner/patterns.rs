@@ -168,6 +168,9 @@ pub struct OpaqueTreeClassification {
     pub disposition: OpaqueTreeDisposition,
     pub reason: Cow<'static, str>,
     pub classification: ArtifactClassification,
+    /// A generic cache tag changes traversal, while the caller's registry
+    /// still owns classification, including custom categories and policies.
+    pub registry_classification: bool,
     /// Newest tree mtime from the same complete inspection that classified it.
     /// A bounded follow-up sample must never replace this freshness evidence.
     pub tree_last_modified: Option<SystemTime>,
@@ -190,6 +193,7 @@ impl OpaqueTreeClassification {
                 structural_confidence: 1.0,
                 combined_confidence: confidence,
             },
+            registry_classification: false,
             tree_last_modified: None,
         }
     }
@@ -199,6 +203,7 @@ impl OpaqueTreeClassification {
             disposition: OpaqueTreeDisposition::ProtectedOpaque,
             reason: Cow::Borrowed(reason),
             classification: ArtifactClassification::unknown(),
+            registry_classification: false,
             tree_last_modified: None,
         }
     }
@@ -208,7 +213,31 @@ impl OpaqueTreeClassification {
             disposition: OpaqueTreeDisposition::SignalOnly,
             reason: Cow::Borrowed(reason),
             classification: ArtifactClassification::unknown(),
+            registry_classification: false,
             tree_last_modified: None,
+        }
+    }
+
+    /// Resolve a traversal-only cache hint using the same registry as ordinary
+    /// discovery. Explicit tool/layout classifications retain their authority.
+    #[must_use]
+    pub fn classify_with_registry(
+        &self,
+        registry: &ArtifactPatternRegistry,
+        path: &Path,
+        mut signals: StructuralSignals,
+    ) -> (ArtifactClassification, Option<SystemTime>) {
+        if self.registry_classification {
+            // Classification already verified this root tag and its complete
+            // immediate marker listing. A bounded size probe may stop before
+            // seeing the tag again; it must not discard that positive proof.
+            // Later veto evidence in `signals` still wins, and generic-tag
+            // authority is renewed at the final mutation boundary.
+            signals.has_cachedir_tag = true;
+            let (classification, modified) = registry.classify_with_freshness(path, signals);
+            (classification, modified.max(self.tree_last_modified))
+        } else {
+            (self.classification.clone(), self.tree_last_modified)
         }
     }
 }
@@ -372,7 +401,43 @@ fn classify_opaque_tree_with_context(
         }
     }
 
-    None
+    classify_tagged_cache_tree(path)
+}
+
+/// A tagged cache with an arbitrary name is the same reclaim unit as a named
+/// target. Ordinary descent leaves unfinished descendants behind in bounded
+/// passes, which prevents admitting the tagged root even after discovering it.
+/// Keep the registry's category and confidence; only the traversal changes.
+/// Explicit protected/signal-only rules above still take precedence.
+fn classify_tagged_cache_tree(path: &Path) -> Option<OpaqueTreeClassification> {
+    if !crate::scanner::walker::is_valid_cachedir_tag(&path.join("CACHEDIR.TAG")) {
+        return None;
+    }
+    // A tag may coexist with a real source tree or a uv virtual environment.
+    // Read every immediate name before pruning, with a bounded allowance and
+    // the same conservative marker spelling as replay. An incomplete listing
+    // keeps ordinary traversal; it cannot prove those markers absent.
+    let mut remaining = 4096usize;
+    let signals = crate::scanner::walker::read_structural_signals_while(path, || {
+        let permitted = remaining > 0;
+        remaining = remaining.saturating_sub(1);
+        permitted
+    })
+    .ok()?;
+    if !signals.regenerable_cache_tag() || signals.has_git || signals.has_cargo_toml {
+        return None;
+    }
+    let classification = ArtifactPatternRegistry::default().classify(path, signals);
+    if classification.category == ArtifactCategory::Unknown {
+        return None;
+    }
+    Some(OpaqueTreeClassification {
+        disposition: OpaqueTreeDisposition::CandidateOpaque,
+        reason: "validated cache tag without source or virtual-environment markers".into(),
+        classification,
+        registry_classification: true,
+        tree_last_modified: None,
+    })
 }
 
 /// SwiftPM keeps dependency checkouts, repositories and its build databases
@@ -2448,6 +2513,126 @@ mod tests {
             ),
             0.0
         );
+    }
+
+    #[test]
+    fn opaque_tagged_caches_keep_registry_categories_and_prior_boundaries() {
+        use std::fs;
+        const TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n";
+        let tmp = tempfile::tempdir_in("/tmp").unwrap();
+        let registry = ArtifactPatternRegistry::default();
+        for (name, category) in [
+            ("unfamiliar-store", ArtifactCategory::CacheDir),
+            (".pytest_cache", ArtifactCategory::PythonCache),
+        ] {
+            let path = tmp.path().join(name);
+            fs::create_dir(&path).unwrap();
+            fs::write(path.join("CACHEDIR.TAG"), TAG).unwrap();
+            let expected = registry.classify(
+                &path,
+                StructuralSignals {
+                    has_cachedir_tag: true,
+                    ..StructuralSignals::default()
+                },
+            );
+            let opaque = classify_opaque_tree(&path, OpaqueTreeContext::default()).unwrap();
+            assert_eq!(opaque.disposition, OpaqueTreeDisposition::CandidateOpaque);
+            assert_eq!(opaque.classification, expected);
+            assert_eq!(opaque.classification.category, category);
+            assert!(opaque.registry_classification);
+            let custom = registry.clone().with_custom(vec![CustomPattern {
+                name: "operator-cache-policy".into(),
+                needle: name.into(),
+                confidence: 0.99,
+                category: ArtifactCategory::AgentWorkspace,
+            }]);
+            let signals = StructuralSignals {
+                has_cachedir_tag: true,
+                ..StructuralSignals::default()
+            };
+            let resolved = opaque.classify_with_registry(&custom, &path, signals).0;
+            assert_eq!(resolved, custom.classify(&path, signals));
+            assert_eq!(resolved.category, ArtifactCategory::AgentWorkspace);
+        }
+        let target = tmp.path().join("target");
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("CACHEDIR.TAG"), TAG).unwrap();
+        let opaque = classify_opaque_tree(&target, OpaqueTreeContext::default()).unwrap();
+        assert!(!opaque.registry_classification);
+        let custom = registry.clone().with_custom(vec![CustomPattern {
+            name: "operator-target-pattern".into(),
+            needle: "target".into(),
+            confidence: 0.99,
+            category: ArtifactCategory::AgentWorkspace,
+        }]);
+        assert_eq!(
+            opaque
+                .classify_with_registry(&custom, &target, StructuralSignals::default())
+                .0,
+            opaque.classification,
+            "existing explicit opaque layout rules retain their classification"
+        );
+        for name in [".venv", "vendor", ".cargo"] {
+            let path = tmp.path().join(name);
+            fs::create_dir(&path).unwrap();
+            fs::write(path.join("CACHEDIR.TAG"), TAG).unwrap();
+            assert_eq!(
+                classify_opaque_tree(&path, OpaqueTreeContext::default())
+                    .unwrap()
+                    .disposition,
+                OpaqueTreeDisposition::SignalOnly,
+                "a tag must not override the existing boundary for {name}"
+            );
+        }
+        let internal = tmp.path().join(".cargo/registry/src/unfamiliar-store");
+        fs::create_dir_all(&internal).unwrap();
+        fs::write(internal.join("CACHEDIR.TAG"), TAG).unwrap();
+        assert_eq!(
+            classify_opaque_tree(&internal, OpaqueTreeContext::default())
+                .unwrap()
+                .disposition,
+            OpaqueTreeDisposition::ProtectedOpaque
+        );
+    }
+
+    #[test]
+    fn opaque_cache_tag_never_hides_a_source_root_venv_or_incomplete_listing() {
+        use std::fs;
+        const TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n";
+        let tmp = tempfile::tempdir_in("/tmp").unwrap();
+        for (index, marker) in [".git", "Cargo.toml", "pyvenv.cfg", "PYVENV.CFG"]
+            .into_iter()
+            .enumerate()
+        {
+            let path = tmp.path().join(format!("unfamiliar-{index}"));
+            fs::create_dir(&path).unwrap();
+            fs::write(path.join("CACHEDIR.TAG"), TAG).unwrap();
+            fs::write(path.join(marker), "present").unwrap();
+            assert!(
+                classify_opaque_tree(&path, OpaqueTreeContext::default()).is_none(),
+                "{marker} must retain ordinary discovery of safe descendants"
+            );
+        }
+        let wide = tmp.path().join("unfamiliar-wide");
+        fs::create_dir(&wide).unwrap();
+        fs::write(wide.join("CACHEDIR.TAG"), TAG).unwrap();
+        for index in 0..4096 {
+            fs::write(wide.join(format!("entry-{index:04}")), []).unwrap();
+        }
+        assert!(classify_opaque_tree(&wide, OpaqueTreeContext::default()).is_none());
+
+        let invalid = tmp.path().join("unfamiliar-invalid");
+        fs::create_dir(&invalid).unwrap();
+        fs::write(invalid.join("CACHEDIR.TAG"), "not a cache tag").unwrap();
+        assert!(classify_opaque_tree(&invalid, OpaqueTreeContext::default()).is_none());
+        #[cfg(unix)]
+        {
+            let linked = tmp.path().join("unfamiliar-linked");
+            fs::create_dir(&linked).unwrap();
+            std::os::unix::fs::symlink(wide.join("CACHEDIR.TAG"), linked.join("CACHEDIR.TAG"))
+                .unwrap();
+            assert!(classify_opaque_tree(&linked, OpaqueTreeContext::default()).is_none());
+        }
     }
 
     #[test]

@@ -3770,6 +3770,7 @@ fn catalog_walk_entries(roots: &[ExpandedCatalogRoot]) -> (Vec<WalkEntry>, usize
                 disposition: OpaqueTreeDisposition::CandidateOpaque,
                 reason: Cow::Owned(format!("catalog root ({})", root.rule)),
                 classification,
+                registry_classification: false,
                 tree_last_modified: None,
             }),
         });
@@ -15569,7 +15570,7 @@ fn replay_indexed_record(
     let renew_structure = opaque.is_some();
     let (classification, classified_tree_modified) = match opaque {
         Some(opaque) if opaque.disposition == OpaqueTreeDisposition::CandidateOpaque => {
-            (opaque.classification, opaque.tree_last_modified)
+            opaque.classify_with_registry(registry, path, signals)
         }
         // As the walk would classify it now (bd-10yj): a tree it only
         // descends into or protects is not replayed on its name.
@@ -18059,9 +18060,10 @@ fn scanner_thread_main(
                                     entry.path.display()
                                 ),
                             });
-                            (
-                                opaque_tree.classification.clone(),
-                                opaque_tree.tree_last_modified,
+                            opaque_tree.classify_with_registry(
+                                &pattern_registry,
+                                &entry.path,
+                                entry.structural_signals,
                             )
                         }
                         OpaqueTreeDisposition::ProtectedOpaque => {

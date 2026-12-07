@@ -1953,6 +1953,7 @@ mod tests {
             disposition: OpaqueTreeDisposition::CandidateOpaque,
             reason: "test".into(),
             classification: score.classification.clone(),
+            registry_classification: false,
             tree_last_modified: None,
         };
         let record = CandidateIndexRecord::from_candidate_score(

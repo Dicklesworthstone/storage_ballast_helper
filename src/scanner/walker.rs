@@ -1197,8 +1197,9 @@ impl WalkEntry {
         self.opaque_tree.as_ref().map_or_else(
             || Some(registry.classify_with_freshness(&self.path, self.structural_signals)),
             |opaque| {
-                (opaque.disposition == OpaqueTreeDisposition::CandidateOpaque)
-                    .then(|| (opaque.classification.clone(), opaque.tree_last_modified))
+                (opaque.disposition == OpaqueTreeDisposition::CandidateOpaque).then(|| {
+                    opaque.classify_with_registry(registry, &self.path, self.structural_signals)
+                })
             },
         )
     }
@@ -1221,7 +1222,7 @@ pub fn classify_dir_as_walked(
 ) -> Option<(ArtifactClassification, Option<SystemTime>)> {
     match classify_opaque_tree_at(path) {
         Some(opaque) => (opaque.disposition == OpaqueTreeDisposition::CandidateOpaque)
-            .then_some((opaque.classification, opaque.tree_last_modified)),
+            .then(|| opaque.classify_with_registry(registry, path, signals)),
         None => Some(registry.classify_with_freshness(path, signals)),
     }
 }
@@ -2480,6 +2481,7 @@ fn excluded_descendant_signal() -> OpaqueTreeClassification {
         disposition: OpaqueTreeDisposition::SignalOnly,
         reason: "contains an excluded path".into(),
         classification: ArtifactClassification::unknown(),
+        registry_classification: false,
         tree_last_modified: None,
     }
 }
