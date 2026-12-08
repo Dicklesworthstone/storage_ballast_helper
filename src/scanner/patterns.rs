@@ -83,6 +83,10 @@ pub struct StructuralSignals {
     pub has_fingerprint: bool,
     pub has_git: bool,
     pub has_cargo_toml: bool,
+    /// A direct Swift package manifest is source evidence, never affirmative
+    /// cache evidence. Walk admission must bind a physical regular manifest
+    /// before narrowing this container's protection to its source marker.
+    pub has_package_swift: bool,
     pub mostly_object_files: bool,
     /// A validated `CACHEDIR.TAG` file (per the Cache Directory Tagging
     /// Standard, <https://bford.info/cachedir/>) sits at this directory's root.
@@ -107,7 +111,7 @@ impl StructuralSignals {
     /// failed with `ModuleNotFoundError`.
     #[must_use]
     pub fn regenerable_cache_tag(&self) -> bool {
-        self.has_cachedir_tag && !self.has_pyvenv_cfg
+        self.has_cachedir_tag && !self.has_pyvenv_cfg && !self.has_package_swift
     }
 
     /// Returns true if the signals strongly indicate a build artifact directory
@@ -447,7 +451,11 @@ fn classify_tagged_cache_tree(path: &Path) -> Option<OpaqueTreeClassification> {
         permitted
     })
     .ok()?;
-    if !signals.regenerable_cache_tag() || signals.has_git || signals.has_cargo_toml {
+    if !signals.regenerable_cache_tag()
+        || signals.has_git
+        || signals.has_cargo_toml
+        || signals.has_package_swift
+    {
         return None;
     }
     let classification = ArtifactPatternRegistry::default().classify(path, signals);
@@ -1421,6 +1429,7 @@ impl ArtifactPatternRegistry {
 
         if !signals.has_git
             && !signals.has_cargo_toml
+            && !signals.has_package_swift
             && signals.has_build
             && let Some(opaque) = classify_cargo_unit_profile(path)
         {
@@ -1432,6 +1441,7 @@ impl ArtifactPatternRegistry {
         // veto even if a caller supplies signals from an earlier observation.
         if !signals.has_git
             && !signals.has_cargo_toml
+            && !signals.has_package_swift
             && let Some(opaque) = classify_rustc_incremental_cache(path)
         {
             return (opaque.classification, opaque.tree_last_modified);
@@ -1715,7 +1725,7 @@ fn cleanup_rule_category(rule: &CleanupRule) -> ArtifactCategory {
 }
 
 fn structural_score(category: ArtifactCategory, signals: StructuralSignals) -> f64 {
-    if signals.has_git {
+    if signals.has_git || signals.has_package_swift {
         return 0.0;
     }
     // A validated CACHEDIR.TAG at the root is a definitive, name-independent
@@ -2652,6 +2662,37 @@ mod tests {
         );
         assert_eq!(classification.category, ArtifactCategory::Unknown);
         assert_ne!(classification.pattern_name, "cachedir-tagged-cache");
+    }
+
+    #[test]
+    fn swift_package_source_signal_survives_serialization_and_defeats_cache_tags() {
+        let legacy: StructuralSignals =
+            serde_json::from_str(r#"{"has_cachedir_tag":true}"#).unwrap();
+        assert!(!legacy.has_package_swift);
+        assert!(legacy.regenerable_cache_tag());
+        let source = StructuralSignals {
+            has_package_swift: true,
+            ..legacy
+        };
+        assert!(!source.regenerable_cache_tag());
+        assert!(!source.has_strong_signal());
+        assert_eq!(structural_score(ArtifactCategory::CacheDir, source), 0.0);
+        let encoded = serde_json::to_string(&source).unwrap();
+        assert_eq!(
+            serde_json::from_str::<StructuralSignals>(&encoded).unwrap(),
+            source
+        );
+
+        let temporary = tempfile::tempdir().unwrap();
+        let package = temporary.path().join("package");
+        std::fs::create_dir(&package).unwrap();
+        std::fs::write(package.join("Package.swift"), "// package\n").unwrap();
+        std::fs::write(
+            package.join("CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        )
+        .unwrap();
+        assert!(super::classify_tagged_cache_tree(&package).is_none());
     }
 
     #[test]

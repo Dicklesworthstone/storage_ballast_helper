@@ -558,6 +558,19 @@ mod tests {
     }
 
     #[test]
+    fn checkpoint_without_swift_source_evidence_requires_rediscovery() {
+        let temporary = tempfile::tempdir().unwrap();
+        let path = temporary.path().join("old.json");
+        let index = fixture("old");
+        let mut old = legacy(&index);
+        old.version = 3;
+        fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
+        let (loaded, status) = load(&path, index.context);
+        assert!(matches!(status, ScannerIndexLoadStatus::Stale(_)));
+        assert!(loaded.is_empty());
+    }
+
+    #[test]
     fn streaming_bytes_match_independent_encoder_and_preserve_failure_cooldowns_after_restart() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("checkpoint.json");

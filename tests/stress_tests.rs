@@ -108,6 +108,7 @@ fn make_candidate(idx: usize, age_hours: u64, size_gib: u64) -> CandidateInput {
             has_fingerprint: true,
             has_git: false,
             has_cargo_toml: false,
+            has_package_swift: false,
             mostly_object_files: true,
             has_cachedir_tag: false,
             has_pyvenv_cfg: false,

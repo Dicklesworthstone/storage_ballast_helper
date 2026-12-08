@@ -33,9 +33,9 @@ mod replay;
 
 pub(crate) use replay::ReplayObjective;
 
-/// Older checkpoints could discard an alias's veto or encode a suspended
-/// category as safe. Rediscover once before trusting their replay hints.
-const CHECKPOINT_VERSION: u32 = 3;
+/// Older checkpoints did not retain Swift package source markers (and earlier
+/// formats could discard alias/suspension vetoes). Rediscover their hints once.
+const CHECKPOINT_VERSION: u32 = 4;
 
 /// Native identity checks per completed scanner pass. This bounds maintenance
 /// work, not the size of the live index or a blocking filesystem syscall.

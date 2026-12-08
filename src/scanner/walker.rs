@@ -756,6 +756,9 @@ fn note_opaque_signal(
             }
             "pyvenv.cfg" => signals.has_pyvenv_cfg = true,
             "Cargo.toml" => signals.has_cargo_toml = true,
+            name if name.eq_ignore_ascii_case("Package.swift") => {
+                signals.has_package_swift = true;
+            }
             _ => {}
         }
     }
@@ -948,6 +951,7 @@ pub(crate) fn measure_directory_nomination_while(
     input.size_bytes = metadata.size_bytes.saturating_add(probe.allocated_bytes);
     input.signals.has_git |= probe.signals.has_git;
     input.signals.has_cargo_toml |= probe.signals.has_cargo_toml;
+    input.signals.has_package_swift |= probe.signals.has_package_swift;
     input.signals.has_pyvenv_cfg |= probe.signals.has_pyvenv_cfg;
     probe
 }
@@ -1095,7 +1099,9 @@ impl WalkEntry {
         self.metadata.is_dir
             && self.opaque_tree.is_none()
             && classification.category == crate::scanner::patterns::ArtifactCategory::Unknown
-            && (self.structural_signals.has_git || self.structural_signals.has_cargo_toml)
+            && (self.structural_signals.has_git
+                || self.structural_signals.has_cargo_toml
+                || self.structural_signals.has_package_swift)
     }
 
     /// Direct source markers of an ordinary, unclassified project directory.
@@ -1131,6 +1137,16 @@ impl WalkEntry {
             if markers.len() == count {
                 return Vec::new();
             }
+        }
+        if self.structural_signals.has_package_swift {
+            let manifest = self.path.join("Package.swift");
+            let Ok(identity) = identity_for_path(&manifest, false) else {
+                return Vec::new();
+            };
+            if identity.kind != FsEntryKind::File {
+                return Vec::new();
+            }
+            markers.push((manifest, identity));
         }
         markers
     }
@@ -1983,6 +1999,9 @@ fn process_directory(
             }
             "pyvenv.cfg" => read.signals.has_pyvenv_cfg = true,
             "cargo.toml" | "Cargo.toml" => read.signals.has_cargo_toml = true,
+            name if name.eq_ignore_ascii_case("Package.swift") => {
+                read.signals.has_package_swift = true;
+            }
             "package.json"
             | "package-lock.json"
             | "npm-shrinkwrap.json"
@@ -2716,6 +2735,8 @@ fn try_signals_from_children<E>(
             signals.has_git = true;
         } else if spelling.eq_ignore_ascii_case("cargo.toml") {
             signals.has_cargo_toml = true;
+        } else if spelling.eq_ignore_ascii_case("Package.swift") {
+            signals.has_package_swift = true;
         } else if spelling.eq_ignore_ascii_case("pyvenv.cfg") {
             signals.has_pyvenv_cfg = true;
         } else if spelling == "CACHEDIR.TAG" {
@@ -8162,6 +8183,80 @@ mod tests {
             proj_entry.structural_signals.has_git,
             "should detect symlinked .git"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn swift_package_source_markers_survive_all_observers_and_require_regular_files() {
+        for opaque_pruning in [false, true] {
+            let temporary = TempDir::new().unwrap();
+            let package = temporary.path().join("package");
+            fs::create_dir(&package).unwrap();
+            let manifest = package.join("Package.swift");
+            fs::write(&manifest, "// package\n").unwrap();
+            let mut config = test_config(temporary.path());
+            config.opaque_pruning = opaque_pruning;
+            let entries = DirectoryWalker::new(config, ProtectionRegistry::marker_only())
+                .walk()
+                .unwrap();
+            let entry = entries.iter().find(|entry| entry.path == package).unwrap();
+            let classification = ArtifactClassification::unknown();
+            assert!(entry.structural_signals.has_package_swift);
+            assert!(entry.is_source_container(&classification));
+            assert_eq!(entry.source_container_markers(&classification).len(), 1);
+            assert!(structural_signals_for_path(&package).has_package_swift);
+            assert!(
+                read_structural_signals_while(&package, || true)
+                    .unwrap()
+                    .has_package_swift
+            );
+            let metadata = fs::metadata(&package).unwrap();
+            assert!(
+                replay_opaque_tree_probe(&package, &metadata, false)
+                    .signals
+                    .has_package_swift
+            );
+            let mut input = CandidateInput {
+                path: package.clone(),
+                size_bytes: 0,
+                age: Duration::from_hours(48),
+                classification,
+                signals: StructuralSignals::default(),
+                active_references: ActiveReferenceSummary::default(),
+                is_open: false,
+                excluded: false,
+            };
+            measure_directory_nomination_while(&mut input, &entry.metadata, false, || true);
+            assert!(input.signals.has_package_swift);
+            let engine = ScoringEngine::from_config(&ScoringConfig::default(), 0);
+            assert!(engine.score_candidate(&input, 1.0).vetoed);
+
+            let saved = temporary.path().join("saved-manifest");
+            fs::rename(&manifest, &saved).unwrap();
+            for kind in ["absent", "symlink", "directory"] {
+                match kind {
+                    "symlink" => std::os::unix::fs::symlink(&saved, &manifest).unwrap(),
+                    "directory" => fs::create_dir(&manifest).unwrap(),
+                    _ => {}
+                }
+                assert!(
+                    entry
+                        .source_container_markers(&input.classification)
+                        .is_empty()
+                );
+                let observation = engine.score_walked_source_container(entry, &input, 1.0, &[]);
+                assert!(observation.score().vetoed, "{kind}");
+                assert_eq!(
+                    observation.score().veto_reason.as_deref(),
+                    Some("contains Package.swift")
+                );
+                match kind {
+                    "symlink" => fs::remove_file(&manifest).unwrap(),
+                    "directory" => fs::remove_dir(&manifest).unwrap(),
+                    _ => {}
+                }
+            }
+        }
     }
 
     #[test]

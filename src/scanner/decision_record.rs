@@ -1377,6 +1377,7 @@ mod tests {
                 has_fingerprint: false,
                 has_git: false,
                 has_cargo_toml: false,
+                has_package_swift: false,
                 mostly_object_files: true,
                 has_cachedir_tag: false,
                 has_pyvenv_cfg: false,

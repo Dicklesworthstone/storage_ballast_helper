@@ -250,6 +250,7 @@ fn check_tagged_cache(path: &Path) -> Result<(), SkipReason> {
     if !signals.regenerable_cache_tag()
         || signals.has_git
         || signals.has_cargo_toml
+        || signals.has_package_swift
         // The listing may itself be slow. Renew the no-follow signature
         // check after it, rather than retaining its earlier tag observation.
         || !crate::scanner::walker::is_valid_cachedir_tag(&path.join("CACHEDIR.TAG"))
@@ -857,6 +858,37 @@ mod tests {
             }
             "venv" => fs::write(path.join("PYVENV.CFG"), b"home = /usr/bin\n").unwrap(),
             _ => panic!("unknown cache change"),
+        }
+    }
+
+    #[test]
+    fn swift_manifest_entries_revoke_tagged_cache_authority_after_preflight() {
+        for mode in [DeletionMode::Unlink, DeletionMode::Quarantine] {
+            for kind in ["file", "symlink", "directory"] {
+                let directory = scratch();
+                let path = directory.path().join("arbitrary-store");
+                let item = tagged_cache(&path);
+                let executor = DeletionExecutor::new(config(directory.path(), mode), None);
+                assert!(executor.explain_preflight(&item, None).is_ok());
+                let manifest = path.join("Package.swift");
+                match kind {
+                    "file" => fs::write(&manifest, "// package\n").unwrap(),
+                    "symlink" => {
+                        let saved = directory.path().join("saved-manifest");
+                        fs::write(&saved, "// package\n").unwrap();
+                        symlink(saved, &manifest).unwrap();
+                    }
+                    "directory" => fs::create_dir(&manifest).unwrap(),
+                    _ => unreachable!(),
+                }
+                assert_eq!(
+                    item.identity,
+                    Some(identity_for_path(&path, false).unwrap())
+                );
+                assert_checked_refusal(&executor, &item, mode, SkipReason::LooksLikeSourceCode);
+                assert_eq!(fs::read(path.join("artifact.bin")).unwrap(), PAYLOAD);
+                assert!(!QuarantineStore::under(directory.path()).root().exists());
+            }
         }
     }
 

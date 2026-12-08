@@ -102,6 +102,7 @@ fn make_candidate(
             has_fingerprint: rng.next_f64() > 0.5,
             has_git: false,
             has_cargo_toml: false,
+            has_package_swift: false,
             mostly_object_files: rng.next_f64() > 0.4,
             has_cachedir_tag: false,
             has_pyvenv_cfg: false,

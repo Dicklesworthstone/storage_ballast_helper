@@ -679,8 +679,10 @@ impl ScoringEngine {
         }
         let reason = if entry.structural_signals.has_git {
             "path contains .git"
-        } else {
+        } else if entry.structural_signals.has_cargo_toml {
             "contains Cargo.toml without build-artifact markers"
+        } else {
+            "contains Package.swift"
         };
         let mut observation = WalkScore::new(self.hard_veto(input, reason), entry);
         observation.source_markers = markers;
@@ -902,6 +904,9 @@ impl ScoringEngine {
     ) -> Option<Cow<'static, str>> {
         if has_git_component(&input.path) || (!source_container && input.signals.has_git) {
             return Some(Cow::Borrowed("path contains .git"));
+        }
+        if !source_container && input.signals.has_package_swift {
+            return Some(Cow::Borrowed("contains Package.swift"));
         }
         if let Some(reason) = report_only_cleanup_rule_veto_reason(input) {
             return Some(reason);
@@ -1729,7 +1734,7 @@ fn factor_size(size_bytes: u64) -> f64 {
 }
 
 fn factor_structure(signals: StructuralSignals) -> f64 {
-    if signals.has_git {
+    if signals.has_git || signals.has_package_swift {
         return 0.0;
     }
     // A validated CACHEDIR.TAG root marker is a definitive regenerable-cache
@@ -3292,6 +3297,7 @@ mod tests {
                     has_fingerprint: true,
                     has_git: false,
                     has_cargo_toml: false,
+                    has_package_swift: false,
                     mostly_object_files: true,
                     has_cachedir_tag: false,
                     has_pyvenv_cfg: false,
@@ -4306,6 +4312,7 @@ mod tests {
                 has_fingerprint: false,
                 has_git: false,
                 has_cargo_toml: false,
+                has_package_swift: false,
                 mostly_object_files: true,
                 has_cachedir_tag: false,
                 has_pyvenv_cfg: false,
@@ -4350,6 +4357,7 @@ mod tests {
                 has_fingerprint: true,
                 has_git: false,
                 has_cargo_toml: false,
+                has_package_swift: false,
                 mostly_object_files: false,
                 has_cachedir_tag: false,
                 has_pyvenv_cfg: false,
@@ -4497,6 +4505,7 @@ mod tests {
                 has_fingerprint: true,
                 has_git: false,
                 has_cargo_toml: false,
+                has_package_swift: false,
                 mostly_object_files: false,
                 has_cachedir_tag: false,
                 has_pyvenv_cfg: false,
@@ -4677,6 +4686,7 @@ mod tests {
                     has_fingerprint: true,
                     has_git: false,
                     has_cargo_toml: false,
+                    has_package_swift: false,
                     mostly_object_files: false,
                     has_cachedir_tag: false,
                     has_pyvenv_cfg: false,

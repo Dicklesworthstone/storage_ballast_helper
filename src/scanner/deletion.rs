@@ -4245,6 +4245,7 @@ pub(crate) fn source_marker_within(path: &Path, max_entries: usize) -> bool {
     // Manifest filenames — any one is a hard veto.
     const MANIFEST_FILES: &[&str] = &[
         "Cargo.toml",
+        "Package.swift",
         "package.json",
         "pyproject.toml",
         "setup.py",

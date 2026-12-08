@@ -6,6 +6,7 @@
 
 use std::collections::HashSet;
 use std::fs;
+use std::path::PathBuf;
 use std::process::Command;
 use std::time::Duration;
 
@@ -470,6 +471,327 @@ fn swiftpm_gitfile_source_scope_preserves_independent_protections() {
                     fs::read_to_string(checkout.join("Package.swift")).unwrap(),
                     "dependency source"
                 );
+            }
+        }
+    }
+}
+
+struct ExportedSwiftPackage {
+    temporary: tempfile::TempDir,
+    scan_root: PathBuf,
+    root: PathBuf,
+    workspace: PathBuf,
+    products: PathBuf,
+    with_databases: bool,
+}
+
+impl ExportedSwiftPackage {
+    fn new(with_databases: bool) -> Self {
+        let temporary = tempfile::tempdir_in("/tmp").unwrap();
+        let scan_root = temporary.path().canonicalize().unwrap().join("scan");
+        let root = scan_root.join("exported-package");
+        let workspace = root.join(".build");
+        let products = workspace.join("x86_64-unknown-linux-gnu/debug");
+        fs::create_dir_all(&products).unwrap();
+        fs::create_dir_all(root.join("Sources/App")).unwrap();
+        fs::create_dir_all(workspace.join("checkouts/Dependency/node_modules")).unwrap();
+        fs::write(root.join("Package.swift"), "// swift-tools-version: 6.0\n").unwrap();
+        fs::write(root.join("Sources/App/main.swift"), "print(\"exported\")\n").unwrap();
+        fs::write(
+            workspace.join("checkouts/Dependency/Package.swift"),
+            "dependency source",
+        )
+        .unwrap();
+        fs::write(
+            workspace.join("checkouts/Dependency/node_modules/index.js"),
+            "dependency artifact",
+        )
+        .unwrap();
+        fs::write(workspace.join("debug.yaml"), "client: basic\n").unwrap();
+        fs::write(products.join("description.json"), "{}").unwrap();
+        fs::write(products.join("application.o"), vec![7_u8; 256 * 1024]).unwrap();
+        if with_databases {
+            for name in ["build.db", "plugin-tools.db"] {
+                fs::write(workspace.join(name), "workspace state").unwrap();
+            }
+        }
+        assert!(!root.join(".git").exists());
+        assert!(!root.join("Cargo.toml").exists());
+        Self {
+            temporary,
+            scan_root,
+            root,
+            workspace,
+            products,
+            with_databases,
+        }
+    }
+
+    fn collect(&self, scan_from_parent: bool, opaque_pruning: bool) -> CleanupWalk {
+        CleanupWalk::collect(
+            WalkerConfig {
+                root_paths: vec![if scan_from_parent {
+                    self.scan_root.clone()
+                } else {
+                    self.root.clone()
+                }],
+                max_depth: 12,
+                follow_symlinks: false,
+                cross_devices: false,
+                parallelism: 1,
+                excluded_paths: HashSet::new(),
+                opaque_pruning,
+            },
+            ProtectionRegistry::marker_only(),
+        )
+        .unwrap()
+    }
+
+    fn executor(&self, mode: DeletionMode) -> DeletionExecutor {
+        DeletionExecutor::new(
+            DeletionConfig {
+                mode,
+                check_open_files: false,
+                require_identity: true,
+                quarantine_roots: vec![self.root.clone()],
+                ..DeletionConfig::default()
+            },
+            None,
+        )
+    }
+
+    fn assert_source_and_dependencies_survive(&self) {
+        assert_eq!(
+            fs::read_to_string(self.root.join("Sources/App/main.swift")).unwrap(),
+            "print(\"exported\")\n",
+        );
+        assert_eq!(
+            fs::read_to_string(self.workspace.join("checkouts/Dependency/Package.swift")).unwrap(),
+            "dependency source",
+        );
+        assert_eq!(
+            fs::read_to_string(
+                self.workspace
+                    .join("checkouts/Dependency/node_modules/index.js")
+            )
+            .unwrap(),
+            "dependency artifact",
+        );
+        assert!(self.workspace.join("debug.yaml").is_file());
+        for name in ["build.db", "plugin-tools.db"] {
+            if self.with_databases {
+                assert_eq!(
+                    fs::read_to_string(self.workspace.join(name)).unwrap(),
+                    "workspace state",
+                );
+            } else {
+                assert!(!self.workspace.join(name).exists());
+            }
+        }
+    }
+}
+
+fn score_exported_swift_walk(walk: &CleanupWalk, sacred: &[SacredPath]) -> Vec<WalkScore> {
+    let registry = ArtifactPatternRegistry::default();
+    let scoring = ScoringConfig::default();
+    let engine = ScoringEngine::from_config(&scoring, 30);
+    walk.entries
+        .iter()
+        .filter_map(|entry| {
+            let (classification, _) = entry.walk_classification(&registry)?;
+            let input = CandidateInput {
+                path: entry.path.clone(),
+                size_bytes: entry.metadata.content_size_bytes,
+                age: Duration::from_hours(48),
+                classification,
+                signals: entry.structural_signals,
+                active_references: ActiveReferenceSummary::default(),
+                is_open: false,
+                excluded: false,
+            };
+            let score = engine.score_candidate(&input, 0.9);
+            if entry.is_source_container(&input.classification)
+                || (!score.vetoed && score.total_score >= scoring.min_score)
+            {
+                Some(
+                    engine
+                        .score_walked_with_sacred_catalog(
+                            entry,
+                            &input,
+                            0.9,
+                            sacred,
+                            StowawayScanConfig::default(),
+                        )
+                        .unwrap()
+                        .0,
+                )
+            } else {
+                Some(WalkScore::new(score, entry))
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn exported_swiftpm_products_reach_cleanup_from_package_or_parent() {
+    for scan_from_parent in [false, true] {
+        for with_databases in [false, true] {
+            for opaque_pruning in [false, true] {
+                for mode in [DeletionMode::Unlink, DeletionMode::Quarantine] {
+                    let fixture = ExportedSwiftPackage::new(with_databases);
+                    let walk = fixture.collect(scan_from_parent, opaque_pruning);
+                    let scores = score_exported_swift_walk(&walk, cross_platform_sacred_paths());
+                    let product = scores
+                        .iter()
+                        .find(|score| score.score().path == fixture.products)
+                        .expect("the walk must discover physical SwiftPM products")
+                        .score();
+                    assert_eq!(product.decision.certainty, ArtifactCertainty::Definite);
+                    assert_eq!(product.decision.action, DecisionAction::Delete);
+                    if scan_from_parent {
+                        let package = walk
+                            .entries
+                            .iter()
+                            .find(|entry| entry.path == fixture.root)
+                            .unwrap();
+                        let classification = package
+                            .walk_classification(&ArtifactPatternRegistry::default())
+                            .unwrap()
+                            .0;
+                        assert!(package.is_source_container(&classification));
+                        let markers = package.source_container_markers(&classification);
+                        assert_eq!(markers.len(), 1);
+                        assert_eq!(markers[0].0, fixture.root.join("Package.swift"));
+                    }
+                    let executor = fixture.executor(mode);
+                    let plan = executor.plan(walk.admit_walk_scores(scores));
+                    assert_eq!(
+                        plan.candidates.len(),
+                        1,
+                        "parent={scan_from_parent}, db={with_databases}, opaque={opaque_pruning}, mode={mode:?}: {plan:?}",
+                    );
+                    assert_eq!(plan.candidates[0].path, fixture.products);
+                    let report = executor.execute(&plan, None);
+                    assert_eq!(report.items_deleted, 1, "{report:?}");
+                    assert_eq!(report.items_failed, 0, "{report:?}");
+                    assert!(!fixture.products.exists());
+                    assert_eq!(
+                        fs::read_to_string(fixture.root.join("Package.swift")).unwrap(),
+                        "// swift-tools-version: 6.0\n",
+                    );
+                    fixture.assert_source_and_dependencies_survive();
+                }
+            }
+        }
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn exported_swiftpm_source_scope_requires_current_manifest_and_independent_clearance() {
+    for opaque_pruning in [false, true] {
+        for mode in [DeletionMode::Unlink, DeletionMode::Quarantine] {
+            for case in [
+                "manifest_absent",
+                "manifest_replaced",
+                "manifest_symlink",
+                "manifest_directory",
+                "customer_db",
+                "custom_manifest",
+                "late_workspace_marker",
+                "late_product_source",
+            ] {
+                // No workspace database can lend its existing manifest witness
+                // to this exported package: Package.swift alone establishes it.
+                let fixture = ExportedSwiftPackage::new(false);
+                let manifest = fixture.root.join("Package.swift");
+                if case == "customer_db" {
+                    fs::write(fixture.workspace.join("customer.db"), "customer state").unwrap();
+                }
+                let mut sacred = cross_platform_sacred_paths().to_vec();
+                if case == "custom_manifest" {
+                    sacred.push(SacredPath {
+                        pattern: "Package.swift".into(),
+                        kind: SacredPathKind::StowawayMarker,
+                        source: SacredPathSource::UserConfig,
+                        reason: "Operator protects the whole containing package".into(),
+                    });
+                }
+                let walk = fixture.collect(true, opaque_pruning);
+                let held_manifest = fixture.temporary.path().join("previous-Package.swift");
+                if case == "manifest_absent" {
+                    // The walk observed a source marker but scoring can no
+                    // longer bind it. Its negative signal must keep the full
+                    // package held even before an admission witness exists.
+                    fs::rename(&manifest, &held_manifest).unwrap();
+                }
+                let scores = score_exported_swift_walk(&walk, &sacred);
+                if case == "manifest_absent" {
+                    let source = scores
+                        .iter()
+                        .find(|score| score.score().path == fixture.root)
+                        .unwrap()
+                        .score();
+                    assert!(source.vetoed);
+                    assert!(
+                        source
+                            .veto_reason
+                            .as_deref()
+                            .is_some_and(|reason| reason.contains("Package.swift"))
+                    );
+                } else if case.starts_with("manifest_") {
+                    // Preserve the old inode so replacement cannot accidentally
+                    // reuse the exact identity held by the source observation.
+                    fs::rename(&manifest, &held_manifest).unwrap();
+                    match case {
+                        "manifest_replaced" => {
+                            fs::write(&manifest, "// swift-tools-version: 6.0\n").unwrap();
+                        }
+                        "manifest_symlink" => {
+                            std::os::unix::fs::symlink(&held_manifest, &manifest).unwrap();
+                        }
+                        "manifest_directory" => fs::create_dir(&manifest).unwrap(),
+                        _ => unreachable!(),
+                    }
+                }
+                let executor = fixture.executor(mode);
+                let plan = executor.plan(walk.admit_walk_scores(scores));
+                let held_at_execution = case.starts_with("late_");
+                assert_eq!(
+                    plan.candidates.len(),
+                    usize::from(held_at_execution),
+                    "case={case}, opaque={opaque_pruning}, mode={mode:?}: {plan:?}",
+                );
+                if held_at_execution {
+                    assert_eq!(plan.candidates[0].path, fixture.products);
+                    let marker = if case == "late_workspace_marker" {
+                        fixture.workspace.join(".sbh-protect")
+                    } else {
+                        fixture.products.join("Package.swift")
+                    };
+                    fs::write(marker, "preserve source").unwrap();
+                }
+                let report = executor.execute(&plan, None);
+                assert_eq!(report.items_deleted, 0, "{report:?}");
+                assert_eq!(report.items_failed, 0, "{report:?}");
+                assert_eq!(report.bytes_freed, 0, "{report:?}");
+                assert!(fixture.products.join("application.o").is_file());
+                let preserved_manifest = if case.starts_with("manifest_") {
+                    &held_manifest
+                } else {
+                    &manifest
+                };
+                assert_eq!(
+                    fs::read_to_string(preserved_manifest).unwrap(),
+                    "// swift-tools-version: 6.0\n",
+                );
+                if case == "customer_db" {
+                    assert_eq!(
+                        fs::read_to_string(fixture.workspace.join("customer.db")).unwrap(),
+                        "customer state",
+                    );
+                }
+                fixture.assert_source_and_dependencies_survive();
             }
         }
     }

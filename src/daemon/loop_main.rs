@@ -15903,8 +15903,10 @@ fn replay_indexed_record(
     // walk. Keep recorded source vetoes until a new walk replaces them.
     if signals.has_git
         || signals.has_cargo_toml
+        || signals.has_package_swift
         || record.structural_signals.has_git
         || record.structural_signals.has_cargo_toml
+        || record.structural_signals.has_package_swift
     {
         return Err(ReplayDrop::Vetoed("source tree markers".to_string()));
     }
@@ -15947,7 +15949,8 @@ fn replay_indexed_record(
     let mut reference_size = size_estimate;
     if meta.is_dir() {
         let probe = replay_opaque_tree_probe(path, &meta, cross_devices);
-        if probe.signals.has_git || probe.signals.has_cargo_toml {
+        if probe.signals.has_git || probe.signals.has_cargo_toml || probe.signals.has_package_swift
+        {
             return Err(ReplayDrop::Vetoed("source tree markers".to_string()));
         }
         if !renew_structure && !probe.complete {
