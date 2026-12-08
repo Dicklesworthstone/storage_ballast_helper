@@ -2072,6 +2072,112 @@ fn undo_fixture_command(directory: &Path, config: &Path, args: &[&str]) -> Outpu
         .expect("run fixture quarantine restore")
 }
 
+/// A damaged peer must stay visible as incomplete coverage while the user can
+/// discover and restore a healthy payload without repairing unrelated metadata.
+#[cfg(unix)]
+#[test]
+fn undo_partial_inventory_lists_healthy_entries_and_blocks_bulk_restore_before_mutation() {
+    use storage_ballast_helper::scanner::quarantine::QuarantineStore;
+
+    for (separate_store, missing_manifest) in [(false, false), (true, false), (true, true)] {
+        let directory = tempfile::tempdir().unwrap();
+        let (root, healthy) = quarantined_emergency_fixture(directory.path(), 3);
+        let damaged_root = if separate_store {
+            directory.path().join("damaged-root")
+        } else {
+            root.clone()
+        };
+        let source = damaged_root.join("damaged-artifact");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("keep.o"), b"retained damaged payload").unwrap();
+        let store = QuarantineStore::under(&damaged_root);
+        let damaged = store
+            .quarantine(
+                &source,
+                "damaged-held",
+                23,
+                std::time::Duration::from_hours(24),
+                None,
+            )
+            .unwrap();
+        let manifest = store.root().join("damaged-held.json");
+        if missing_manifest {
+            fs::rename(&manifest, directory.path().join("saved-manifest.json")).unwrap();
+        } else {
+            fs::write(&manifest, b"{damaged manifest").unwrap();
+        }
+        let config = directory.path().join("missing.toml");
+        let roots = [
+            "--root",
+            root.to_str().unwrap(),
+            "--root",
+            damaged_root.to_str().unwrap(),
+        ];
+        let mut listing_args = vec!["--list"];
+        listing_args.extend_from_slice(&roots);
+        let listing = undo_fixture_command(directory.path(), &config, &listing_args);
+        assert_eq!(listing.status.code(), Some(4), "{listing:?}");
+        let report: serde_json::Value = serde_json::from_slice(&listing.stdout).unwrap();
+        assert_eq!(report["inventory_complete"], false);
+        assert_eq!(report["exit_code"], 4);
+        assert!(report["held_bytes"].is_null());
+        assert_eq!(report["intact_estimated_bytes"], 3);
+        assert_eq!(report["held"].as_array().unwrap().len(), 1);
+        assert_eq!(report["held"][0]["decision_id"], healthy.decision_id);
+        assert!(!report["inventory_errors"].as_array().unwrap().is_empty());
+        assert!(stderr(&listing).contains("quarantine search incomplete"));
+
+        let mut bulk_args = vec!["--all-since", "1h"];
+        bulk_args.extend_from_slice(&roots);
+        let bulk = undo_fixture_command(directory.path(), &config, &bulk_args);
+        assert_eq!(bulk.status.code(), Some(2), "{bulk:?}");
+        assert!(stderr(&bulk).contains("quarantine search incomplete"));
+        assert!(
+            bulk.stdout.is_empty(),
+            "bulk selection must fail before a restore report"
+        );
+        assert!(!healthy.original_path.exists());
+        assert!(!damaged.original_path.exists());
+        assert_eq!(
+            fs::read(healthy.quarantine_path.join("a.o")).unwrap(),
+            b"obj"
+        );
+
+        let mut restore_args = if missing_manifest {
+            vec!["--path", healthy.original_path.to_str().unwrap()]
+        } else {
+            vec![healthy.decision_id.as_str()]
+        };
+        restore_args.extend_from_slice(&roots);
+        let restored = undo_fixture_command(directory.path(), &config, &restore_args);
+        assert_eq!(restored.status.code(), Some(0), "{restored:?}");
+        assert_eq!(fs::read(healthy.original_path.join("a.o")).unwrap(), b"obj");
+        assert_eq!(
+            fs::read(damaged.quarantine_path.join("keep.o")).unwrap(),
+            b"retained damaged payload"
+        );
+        assert!(!damaged.original_path.exists());
+
+        let remaining = undo_fixture_command(directory.path(), &config, &listing_args);
+        assert_eq!(remaining.status.code(), Some(4), "{remaining:?}");
+        let remaining: serde_json::Value = serde_json::from_slice(&remaining.stdout).unwrap();
+        assert!(remaining["held"].as_array().unwrap().is_empty());
+        assert_eq!(remaining["inventory_complete"], false);
+        assert!(remaining["held_bytes"].is_null());
+        if separate_store {
+            let scoped = undo_fixture_command(
+                directory.path(),
+                &config,
+                &["--list", "--root", root.to_str().unwrap()],
+            );
+            assert_eq!(scoped.status.code(), Some(0), "{scoped:?}");
+            let scoped: serde_json::Value = serde_json::from_slice(&scoped.stdout).unwrap();
+            assert_eq!(scoped["inventory_complete"], true);
+            assert_eq!(scoped["held_bytes"], 0);
+        }
+    }
+}
+
 /// Bulk undo must return the original parent object before restoring a child
 /// that was held separately, including paths selected through root aliases.
 #[cfg(unix)]

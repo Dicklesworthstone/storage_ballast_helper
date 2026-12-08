@@ -482,6 +482,32 @@ impl QuarantineRecord {
     }
 }
 
+/// Recoverable entries found without hiding gaps in the store inspection.
+#[derive(Debug, Default)]
+pub struct QuarantineInventory {
+    /// Valid held records, ordered by quarantine time and then decision id.
+    pub records: Vec<QuarantineRecord>,
+    /// Retained entries or metadata that could not be accounted for.
+    pub issues: Vec<QuarantineInventoryIssue>,
+}
+
+impl QuarantineInventory {
+    /// Whether inspection found no unreadable or unrecognized entries.
+    #[must_use]
+    pub fn is_complete(&self) -> bool {
+        self.issues.is_empty()
+    }
+}
+
+/// A coverage gap; it never supplies authority to remove the affected entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuarantineInventoryIssue {
+    /// Manifest, retained entry, or store whose inspection failed.
+    pub path: PathBuf,
+    /// Read or validation failure, suitable for recovery diagnostics.
+    pub error: String,
+}
+
 /// Why a recoverable move was refused. This does not authorize an unlink.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QuarantineUnavailable {
@@ -966,37 +992,115 @@ impl QuarantineStore {
         )
     }
 
-    /// Every valid record in the store, oldest first. Completed moves with
-    /// a write-ahead `.pending` record are included after an interruption.
+    /// Every readable, valid record in the store, oldest first. Completed
+    /// moves with a write-ahead `.pending` record are included after an
+    /// interruption. Use [`Self::inventory`] when complete coverage matters.
+    /// Record-specific recovery can still proceed despite a damaged peer.
     pub fn records(&self) -> Result<Vec<QuarantineRecord>> {
-        let mut records = Vec::new();
+        Ok(self.inventory()?.records)
+    }
+
+    /// Inspect recovery records without dropping unreadable or invalid entries.
+    ///
+    /// This is read-only and does not recurse through held payloads. Empty
+    /// pre-move reservations are not held data; a nonempty entry directory
+    /// without a valid record leaves coverage incomplete. Concurrent changes
+    /// can also leave gaps, so mutations must still revalidate each record.
+    pub fn inventory(&self) -> Result<QuarantineInventory> {
+        let mut inventory = QuarantineInventory::default();
         let entries = match fs::read_dir(&self.root) {
             Ok(entries) => entries,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(records),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(inventory),
             Err(e) => return Err(SbhError::io(&self.root, e)),
         };
         let mut seen = std::collections::BTreeSet::new();
-        for entry in entries.flatten() {
+        let mut directories = Vec::new();
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    inventory.issues.push(QuarantineInventoryIssue {
+                        path: self.root.clone(),
+                        error: error.to_string(),
+                    });
+                    continue;
+                }
+            };
             let path = entry.path();
-            if !matches!(
+            if matches!(
                 path.extension().and_then(|e| e.to_str()),
                 Some("json" | "pending")
             ) {
+                let Some(id) = path.file_stem().and_then(|s| s.to_str()) else {
+                    inventory.issues.push(QuarantineInventoryIssue {
+                        path,
+                        error: "quarantine manifest has an invalid decision id".into(),
+                    });
+                    continue;
+                };
+                if seen.insert(id.to_string()) {
+                    match self.record(id) {
+                        Ok(Some(record)) => inventory.records.push(record),
+                        Ok(None) => {}
+                        Err(error) => inventory.issues.push(QuarantineInventoryIssue {
+                            path,
+                            error: error.to_string(),
+                        }),
+                    }
+                }
                 continue;
             }
-            if let Some(id) = path.file_stem().and_then(|s| s.to_str())
-                && seen.insert(id.to_string())
-                && let Ok(Some(record)) = self.record(id)
-            {
-                records.push(record);
+            match entry.file_type() {
+                Ok(kind) if kind.is_dir() => directories.push(path),
+                Ok(kind)
+                    if kind.is_file()
+                        && (entry.file_name() == MARKER_FILENAME
+                            || matches!(
+                                path.extension().and_then(|e| e.to_str()),
+                                Some("intact" | "stuck" | "tmp")
+                            )) => {}
+                result => inventory.issues.push(QuarantineInventoryIssue {
+                    path,
+                    error: result.map_or_else(
+                        |error| error.to_string(),
+                        |_| "unrecognized quarantine store entry".into(),
+                    ),
+                }),
             }
         }
-        records.sort_by(|a, b| {
+        let held_ids: std::collections::BTreeSet<_> = inventory
+            .records
+            .iter()
+            .map(|record| record.decision_id.as_str())
+            .collect();
+        for path in directories {
+            if path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|id| held_ids.contains(id))
+            {
+                continue;
+            }
+            match fs::read_dir(&path).and_then(|mut entries| entries.next().transpose()) {
+                Ok(None) => {}
+                result => inventory.issues.push(QuarantineInventoryIssue {
+                    path,
+                    error: result.map_or_else(
+                        |error| error.to_string(),
+                        |_| "retained quarantine entry has no readable recovery record".into(),
+                    ),
+                }),
+            }
+        }
+        inventory.records.sort_by(|a, b| {
             a.quarantined_at
                 .cmp(&b.quarantined_at)
                 .then_with(|| a.decision_id.cmp(&b.decision_id))
         });
-        Ok(records)
+        inventory
+            .issues
+            .sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.error.cmp(&b.error)));
+        Ok(inventory)
     }
 
     /// The record for `decision_id`, if held.
@@ -1524,6 +1628,109 @@ mod tests {
             fs::write(root.join("deep").join(format!("f{i}")), vec![b'x'; 100 + i]).unwrap();
         }
         root
+    }
+
+    #[test]
+    fn inventory_reports_damaged_and_unmanifested_payloads_without_hiding_healthy_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = QuarantineStore::at(dir.path().join("q"));
+        let healthy = store
+            .quarantine(
+                &tree(dir.path(), "healthy", 1),
+                "healthy",
+                100,
+                Duration::ZERO,
+                None,
+            )
+            .unwrap();
+        let damaged = store
+            .quarantine(
+                &tree(dir.path(), "damaged", 1),
+                "damaged",
+                100,
+                Duration::ZERO,
+                None,
+            )
+            .unwrap();
+        fs::write(store.record_path("damaged"), b"{broken").unwrap();
+        let orphan = tree(store.root(), "lost-record/payload", 1);
+        let empty = store.entry_dir("empty-reservation");
+        fs::create_dir(&empty).unwrap();
+
+        let inventory = store.inventory().unwrap();
+        assert!(!inventory.is_complete());
+        assert_eq!(inventory.records, vec![healthy.clone()]);
+        assert!(
+            inventory
+                .issues
+                .iter()
+                .any(|issue| issue.path == store.record_path("damaged"))
+        );
+        assert!(
+            inventory
+                .issues
+                .iter()
+                .any(|issue| issue.path == store.entry_dir("lost-record"))
+        );
+        assert!(!inventory.issues.iter().any(|issue| issue.path == empty));
+        assert_eq!(store.records().unwrap(), vec![healthy.clone()]);
+
+        store.restore("healthy", false).unwrap();
+        assert!(healthy.original_path.join("deep/f0").exists());
+        assert!(damaged.quarantine_path.join("deep/f0").exists());
+        assert!(orphan.join("deep/f0").exists());
+        let remaining = store.inventory().unwrap();
+        assert!(remaining.records.is_empty());
+        assert!(
+            !remaining.is_complete(),
+            "retained payloads are not an empty store"
+        );
+    }
+
+    #[test]
+    fn inventory_preserves_pending_moves_and_ignores_empty_unmoved_reservations() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = QuarantineStore::at(dir.path().join("q"));
+        let mut held = Vec::new();
+        for id in ["complete", "pending", "unmoved"] {
+            let record = store
+                .quarantine(&tree(dir.path(), id, 1), id, 100, Duration::ZERO, None)
+                .unwrap();
+            if id == "complete" {
+                fs::hard_link(
+                    store.record_path(id),
+                    store.root().join(format!("{id}.pending")),
+                )
+                .unwrap();
+            } else {
+                fs::rename(
+                    store.record_path(id),
+                    store.root().join(format!("{id}.pending")),
+                )
+                .unwrap();
+            }
+            if id == "unmoved" {
+                fs::rename(&record.quarantine_path, &record.original_path).unwrap();
+            } else {
+                held.push(record);
+            }
+        }
+        let inventory = store.inventory().unwrap();
+        assert!(inventory.is_complete(), "{:?}", inventory.issues);
+        assert_eq!(inventory.records, held);
+        assert!(store.record("unmoved").unwrap().is_none());
+        assert!(dir.path().join("unmoved/deep/f0").exists());
+
+        fs::write(store.root().join("invalid id.json"), b"{}").unwrap();
+        let invalid = store.inventory().unwrap();
+        assert!(!invalid.is_complete());
+        assert_eq!(invalid.records, held);
+        assert!(
+            invalid
+                .issues
+                .iter()
+                .any(|issue| issue.path == store.root().join("invalid id.json"))
+        );
     }
 
     #[test]

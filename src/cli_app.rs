@@ -17423,7 +17423,11 @@ fn undo_recovery_totals(
     })
 }
 
-fn undo_list_report(roots: &[PathBuf], held: &[(QuarantineStore, QuarantineRecord)]) -> Value {
+fn undo_list_report(
+    roots: &[PathBuf],
+    held: &[(QuarantineStore, QuarantineRecord)],
+    inventory_errors: &[(PathBuf, String)],
+) -> Value {
     let (intact_estimated_bytes, uncertain_entries) = undo_recovery_totals(
         held.iter()
             .map(|(_, record)| (record.recovery_state, Some(record.size_bytes))),
@@ -17431,9 +17435,14 @@ fn undo_list_report(roots: &[PathBuf], held: &[(QuarantineStore, QuarantineRecor
     json!({
         "command": "undo",
         "roots": roots,
-        "held_bytes": (uncertain_entries == 0).then_some(intact_estimated_bytes),
+        "held_bytes": (uncertain_entries == 0 && inventory_errors.is_empty()).then_some(intact_estimated_bytes),
         "intact_estimated_bytes": intact_estimated_bytes,
         "uncertain_entries": uncertain_entries,
+        "inventory_complete": inventory_errors.is_empty(),
+        "inventory_errors": inventory_errors.iter().map(|(path, error)| json!({
+            "path": path,
+            "error": error,
+        })).collect::<Vec<_>>(),
         "held": held.iter().map(|(store, record)| json!({
             "decision_id": record.decision_id,
             "original_path": record.original_path,
@@ -17446,7 +17455,7 @@ fn undo_list_report(roots: &[PathBuf], held: &[(QuarantineStore, QuarantineRecor
             "expires_at": record.expires_at,
             "store": store.root(),
         })).collect::<Vec<_>>(),
-        "exit_code": 0,
+        "exit_code": if inventory_errors.is_empty() { 0 } else { 4 },
     })
 }
 
@@ -17567,14 +17576,18 @@ impl UndoInventory {
         if self.errors.is_empty() {
             return Ok(());
         }
-        Err(CliError::Runtime(format!(
-            "quarantine search incomplete: {}; use --root to select an accessible store scope",
+        Err(CliError::Runtime(self.incomplete_description()))
+    }
+
+    fn incomplete_description(&self) -> String {
+        format!(
+            "quarantine search incomplete: {}; inspect the reported entries or use --root to narrow the store scope",
             self.errors
                 .iter()
                 .map(|(path, error)| format!("{}: {error}", path.display()))
                 .collect::<Vec<_>>()
                 .join("; ")
-        )))
+        )
     }
 }
 
@@ -17657,20 +17670,26 @@ fn discover_undo_entries(roots: &[PathBuf], exact_hint: Option<&Path>) -> UndoIn
             }
         }
         let store = QuarantineStore::at(path.clone());
-        let records = match store.records() {
-            Ok(records) => records,
+        let inspected = match store.inventory() {
+            Ok(inspected) => inspected,
             Err(error) => {
                 inventory.errors.push((path, error.to_string()));
                 continue;
             }
         };
+        inventory.errors.extend(
+            inspected
+                .issues
+                .into_iter()
+                .map(|issue| (issue.path, issue.error)),
+        );
         let Ok(canonical_store) = store.root().canonicalize() else {
             inventory
                 .errors
                 .push((path, "quarantine location changed during search".into()));
             continue;
         };
-        for record in records {
+        for record in inspected.records {
             let original = match resolve_undo_origin(&record.original_path) {
                 Ok(original) => original,
                 Err(error) => {
@@ -17865,11 +17884,14 @@ fn run_undo(cli: &Cli, args: &UndoArgs) -> Result<(), CliError> {
         .map_or(0, |d| d.as_secs());
 
     if args.list {
-        inventory.require_complete()?;
         match output_mode(cli) {
-            OutputMode::Json => write_json_line(&undo_list_report(&roots, held))?,
+            OutputMode::Json => {
+                write_json_line(&undo_list_report(&roots, held, &inventory.errors))?;
+            }
             OutputMode::Human => {
-                if held.is_empty() {
+                if held.is_empty() && !inventory.errors.is_empty() {
+                    println!("No readable quarantine entries found; the search is incomplete.");
+                } else if held.is_empty() {
                     println!(
                         "Quarantine is empty ({} root{} checked).",
                         roots.len(),
@@ -17893,6 +17915,9 @@ fn run_undo(cli: &Cli, args: &UndoArgs) -> Result<(), CliError> {
                     }
                 }
             }
+        }
+        if !inventory.errors.is_empty() {
+            return Err(CliError::Partial(inventory.incomplete_description()));
         }
         return Ok(());
     }
@@ -24172,6 +24197,15 @@ mod tests {
         let inventory = discover_undo_entries(std::slice::from_ref(&known), None);
         assert_eq!(inventory.held.len(), 1);
         assert!(inventory.require_complete().is_err());
+        let listing = undo_list_report(
+            std::slice::from_ref(&known),
+            &inventory.held,
+            &inventory.errors,
+        );
+        assert_eq!(listing["inventory_complete"], false);
+        assert_eq!(listing["held"][0]["decision_id"], "known-entry");
+        assert!(listing["held_bytes"].is_null());
+        assert_eq!(listing["exit_code"], 4);
         let (_, config) = undo_test_config(&root, vec![known]);
         let absent = Cli::try_parse_from([
             "sbh",
@@ -24270,9 +24304,9 @@ mod tests {
                 selector,
             ])
             .unwrap();
-            assert!(
-                matches!(run(&cli), Err(CliError::Runtime(message)) if message.contains("quarantine search incomplete"))
-            );
+            let error = run(&cli).unwrap_err();
+            assert_eq!(error.exit_code(), if selector == "--list" { 4 } else { 2 });
+            assert!(error.to_string().contains("quarantine search incomplete"));
         }
         assert!(store.record("aliased-entry").unwrap().is_some());
         assert!(store.record("sibling-entry").unwrap().is_some());
@@ -24336,7 +24370,7 @@ mod tests {
             .into_iter()
             .map(|record| (store.clone(), record))
             .collect();
-        let list = undo_list_report(std::slice::from_ref(&root), &held);
+        let list = undo_list_report(std::slice::from_ref(&root), &held, &[]);
         assert_eq!(list["exit_code"], 0);
         assert!(list["held_bytes"].is_null());
         assert_eq!(list["intact_estimated_bytes"], 3);
@@ -24353,7 +24387,7 @@ mod tests {
             .cloned()
             .collect();
         assert_eq!(
-            undo_list_report(std::slice::from_ref(&root), &intact_only)["held_bytes"],
+            undo_list_report(std::slice::from_ref(&root), &intact_only, &[])["held_bytes"],
             3
         );
 
