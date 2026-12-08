@@ -12728,6 +12728,7 @@ struct ControllerReserveView {
     target_bytes: Option<u64>,
     horizon_minutes: Option<f64>,
     floor_limited: Option<bool>,
+    quarantined_bytes: Option<u64>,
 }
 
 fn controller_reserve_view(
@@ -12772,6 +12773,31 @@ fn controller_reserve_view(
         .as_ref()
         .filter(|reserve| reserve.inventory_authoritative)
         .map(|reserve| reserve.releasable_bytes);
+    let quarantined_bytes = state.and_then(|state| {
+        // The caller may retain an older controller for its configuration.
+        // Read inventory only from this live document's matching row.
+        let mount = mount?;
+        let mut matches = state
+            .get("mount_controllers")?
+            .as_array()?
+            .iter()
+            .filter(|record| record.get("mount").and_then(Value::as_str) == Some(mount));
+        let current = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        storage_ballast_helper::daemon::self_monitor::published_quarantine_bytes(
+            current
+                .get("reserve_state")?
+                .get("quarantined_bytes")?
+                .as_u64(),
+            state.get("last_updated")?.as_str()?,
+            state
+                .get("stopped_at")
+                .is_some_and(|value| !value.is_null()),
+            now,
+        )
+    });
     let horizon_minutes = present_bytes.filter(|bytes| *bytes > 0).and_then(|bytes| {
         let rate = state?
             .get("rates")?
@@ -12804,6 +12830,7 @@ fn controller_reserve_view(
         target_bytes,
         horizon_minutes,
         floor_limited,
+        quarantined_bytes,
     }
 }
 
@@ -12822,6 +12849,11 @@ impl ControllerReserveView {
             text.push_str(" floor");
         }
         if let Some(history) = controller.get("reserve_state") {
+            text = match self.quarantined_bytes {
+                Some(0) => format!("{text} quarantine empty"),
+                Some(bytes) => format!("{text} quarantine {} held", format_bytes(bytes)),
+                None => format!("{text} quarantine unknown"),
+            };
             if let Some(eta) = history.get("release_efficiency").and_then(Value::as_f64) {
                 text = format!("{text} (eta {eta:.2})");
             }
@@ -12860,6 +12892,7 @@ impl ControllerReserveView {
             ("target_bytes", json!(self.target_bytes)),
             ("horizon_minutes", json!(self.horizon_minutes)),
             ("floor_limited", json!(self.floor_limited)),
+            ("quarantined_bytes", json!(self.quarantined_bytes)),
         ] {
             reserve.insert(field.into(), value);
         }
@@ -35625,6 +35658,95 @@ mod tests {
                     .is_none()
             );
         }
+    }
+
+    #[test]
+    fn controller_quarantine_inventory_never_reuses_old_or_unrelated_totals() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-11-12T12:06:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let controller = reserve_controller_fixture("/data");
+        let healthy = reserve_controller_fixture("/healthy");
+        let mut state = json!({
+            "pid": 42,
+            "last_updated": now.to_rfc3339(),
+            "mount_controllers": [controller, healthy],
+        });
+        for held in [Value::Null, json!(0), json!(123)] {
+            state["mount_controllers"][0]["reserve_state"]["quarantined_bytes"] = held.clone();
+            let view = controller_reserve_view(&controller, Some(&state), now, Some(42));
+            assert_eq!(view.quarantined_bytes, held.as_u64());
+            let output = view.to_controller_json(&controller);
+            assert_eq!(output["reserve_state"]["quarantined_bytes"], held);
+            assert!(output["reserve_state"]["burst"]["horizon_minutes"].is_null());
+            assert_eq!(output["reserve_state"]["burst"]["recommended_bytes"], 2048);
+            let expected = match held.as_u64() {
+                None => "quarantine unknown",
+                Some(0) => "quarantine empty",
+                Some(_) => "quarantine 123 B held",
+            };
+            assert!(view.summary(&controller).contains(expected));
+            assert_eq!(
+                controller_reserve_view(&healthy, Some(&state), now, Some(42)).quarantined_bytes,
+                Some(456),
+                "an incomplete mount cannot erase the healthy peer's last complete inventory"
+            );
+        }
+        let complete = state.clone();
+        for invalid in [
+            "stale",
+            "stopped",
+            "future",
+            "malformed",
+            "restarted",
+            "missing",
+            "duplicate",
+        ] {
+            let mut state = complete.clone();
+            match invalid {
+                "stale" => {
+                    state["last_updated"] = json!((now - chrono::Duration::hours(1)).to_rfc3339())
+                }
+                "stopped" => state["stopped_at"] = json!(now.to_rfc3339()),
+                "future" => {
+                    state["last_updated"] = json!((now + chrono::Duration::hours(1)).to_rfc3339())
+                }
+                "malformed" => state["last_updated"] = json!("unreadable"),
+                "restarted" => state["pid"] = json!(99),
+                "missing" => {
+                    state["mount_controllers"].as_array_mut().unwrap().remove(0);
+                }
+                "duplicate" => state["mount_controllers"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(controller.clone()),
+                _ => unreachable!(),
+            }
+            let view = controller_reserve_view(&controller, Some(&state), now, Some(42));
+            assert_eq!(view.quarantined_bytes, None, "{invalid}");
+            assert!(
+                view.to_controller_json(&controller)["reserve_state"]["quarantined_bytes"]
+                    .is_null(),
+                "{invalid}"
+            );
+            assert!(
+                view.summary(&controller).contains("quarantine unknown"),
+                "{invalid}"
+            );
+        }
+        let mut malformed = controller.clone();
+        malformed.as_object_mut().unwrap().remove("mount");
+        state["mount_controllers"] = json!([malformed]);
+        assert!(
+            controller_reserve_view(&malformed, Some(&state), now, Some(42))
+                .quarantined_bytes
+                .is_none()
+        );
+        assert!(
+            controller_reserve_view(&controller, None, now, Some(42))
+                .quarantined_bytes
+                .is_none()
+        );
     }
 
     #[test]

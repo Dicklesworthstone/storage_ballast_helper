@@ -113,7 +113,7 @@ fn resolve_destination(path: &Path) -> io::Result<PathBuf> {
 }
 
 #[cfg(any(test, feature = "daemon"))]
-pub(crate) use scope::QuarantineScope;
+pub use scope::QuarantineScope;
 
 /// Native scope observations belong to the retained quarantine worker, never
 /// the pressure monitor. Discovering a shared mount store is only inventory
@@ -216,7 +216,7 @@ mod scope {
                         "quarantine placement ancestor changed",
                     ));
                 }
-                let mut base = ancestor.to_path_buf();
+                let mut base = ancestor.clone();
                 while let Some(parent) = base.parent() {
                     if directory_identity(parent)?.0 != self.identity.0 {
                         break;
@@ -245,19 +245,19 @@ mod scope {
     }
 
     #[derive(Debug, Clone)]
-    pub(crate) struct QuarantineScope {
+    pub struct QuarantineScope {
         roots: Vec<RootBinding>,
         issues: Vec<QuarantineInventoryIssue>,
         cross_devices: bool,
     }
 
     #[derive(Debug, Default)]
-    pub(crate) struct QuarantineDiscovery {
+    pub struct QuarantineDiscovery {
         pub(crate) stores: Vec<QuarantineStore>,
         pub(crate) issues: Vec<QuarantineInventoryIssue>,
     }
 
-    fn issue(path: &Path, error: impl ToString) -> QuarantineInventoryIssue {
+    fn issue(path: &Path, error: &(impl ToString + ?Sized)) -> QuarantineInventoryIssue {
         QuarantineInventoryIssue {
             path: path.to_path_buf(),
             error: error.to_string(),
@@ -275,7 +275,7 @@ mod scope {
         }
         match fs::symlink_metadata(store.root()) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => discovery.issues.push(issue(store.root(), error)),
+            Err(error) => discovery.issues.push(issue(store.root(), &error)),
             Ok(metadata) if !metadata.file_type().is_dir() => discovery.issues.push(issue(
                 store.root(),
                 "quarantine store is not an ordinary directory",
@@ -285,7 +285,7 @@ mod scope {
                 // A known peer filesystem is outside this inventory, not an
                 // unreadable portion of the target filesystem.
                 Ok(_) => {}
-                Err(error) => discovery.issues.push(issue(store.root(), error)),
+                Err(error) => discovery.issues.push(issue(store.root(), &error)),
             },
         }
     }
@@ -302,7 +302,7 @@ mod scope {
             for root in roots {
                 match RootBinding::capture(root) {
                     Ok(binding) => scope.roots.push(binding),
-                    Err(error) => scope.issues.push(issue(root, error)),
+                    Err(error) => scope.issues.push(issue(root, &error)),
                 }
             }
             scope
@@ -327,7 +327,7 @@ mod scope {
                     return discovered;
                 }
                 Err(error) => {
-                    discovered.issues.push(issue(mount, error));
+                    discovered.issues.push(issue(mount, &error));
                     return discovered;
                 }
             };
@@ -372,7 +372,7 @@ mod scope {
                                 append_store(&mut discovered, &base, device);
                             }
                         }
-                        Err(error) => discovered.issues.push(issue(&root.configured, error)),
+                        Err(error) => discovered.issues.push(issue(&root.configured, &error)),
                     }
                     fallback |= root.resolved.starts_with(&binding.resolved);
                 }

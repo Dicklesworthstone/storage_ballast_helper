@@ -334,11 +334,11 @@ fn render_at(state: &DaemonState, git_sha: &str, now: chrono::DateTime<chrono::U
         if let Some(bytes) = held {
             quarantined.sample(&[("mount", &record.mount)], bytes);
         }
-        if let Some(reserve) = &record.reserve_state {
-            if let Some(burst) = &reserve.burst {
-                reserve_recommended.sample(&[("mount", &record.mount)], burst.recommended_bytes);
-                burst_q99.sample(&[("mount", &record.mount)], burst.q99_bytes);
-            }
+        if let Some(reserve) = &record.reserve_state
+            && let Some(burst) = &reserve.burst
+        {
+            reserve_recommended.sample(&[("mount", &record.mount)], burst.recommended_bytes);
+            burst_q99.sample(&[("mount", &record.mount)], burst.q99_bytes);
         }
     }
     families.push(capability);
@@ -1494,6 +1494,65 @@ mod tests {
             "sbh_thread_up{thread=\"scanner\"} 1\n",
         ] {
             assert!(text.contains(needle), "missing {needle:?} in\n{text}");
+        }
+    }
+
+    #[test]
+    fn quarantine_metrics_distinguish_unknown_empty_and_live_held_inventory() {
+        let mut state = sample_state();
+        let now = chrono::DateTime::parse_from_rfc3339(&state.last_updated)
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let mut unknown = state.mount_controllers[0].clone();
+        unknown.mount = "/unknown".into();
+        unknown.reserve_state.as_mut().unwrap().quarantined_bytes = None;
+        let mut unobserved = unknown.clone();
+        unobserved.mount = "/unobserved".into();
+        unobserved.reserve_state = None;
+        let mut healthy = state.mount_controllers[0].clone();
+        healthy.mount = "/healthy".into();
+        healthy.reserve_state.as_mut().unwrap().quarantined_bytes = Some(4096);
+        state
+            .mount_controllers
+            .extend([unknown, unobserved, healthy]);
+        let text = render_at(&state, "fixture", now);
+        validate_exposition(&text).unwrap();
+        for expected in [
+            "sbh_quarantine_inventory_known{mount=\"/data\"} 1\n",
+            "sbh_quarantine_bytes{mount=\"/data\"} 0\n",
+            "sbh_quarantine_inventory_known{mount=\"/healthy\"} 1\n",
+            "sbh_quarantine_bytes{mount=\"/healthy\"} 4096\n",
+            "sbh_quarantine_inventory_known{mount=\"/unknown\"} 0\n",
+            "sbh_quarantine_inventory_known{mount=\"/unobserved\"} 0\n",
+        ] {
+            assert!(text.contains(expected), "missing {expected:?}\n{text}");
+        }
+        assert!(!text.contains("sbh_quarantine_bytes{mount=\"/unknown\"}"));
+        assert!(!text.contains("sbh_quarantine_bytes{mount=\"/unobserved\"}"));
+
+        for invalid in ["stale", "stopped", "future", "malformed"] {
+            let mut state = state.clone();
+            match invalid {
+                "stale" => state.last_updated = (now - chrono::Duration::hours(1)).to_rfc3339(),
+                "stopped" => state.stopped_at = Some(now.to_rfc3339()),
+                "future" => state.last_updated = (now + chrono::Duration::hours(1)).to_rfc3339(),
+                "malformed" => state.last_updated = "unreadable".into(),
+                _ => unreachable!(),
+            }
+            let text = render_at(&state, "fixture", now);
+            validate_exposition(&text).unwrap();
+            assert!(
+                !text.contains("sbh_quarantine_bytes{mount="),
+                "{invalid}\n{text}"
+            );
+            for mount in ["/data", "/unknown", "/unobserved", "/healthy"] {
+                assert!(
+                    text.contains(&format!(
+                        "sbh_quarantine_inventory_known{{mount=\"{mount}\"}} 0\n"
+                    )),
+                    "{invalid}: {mount}\n{text}"
+                );
+            }
         }
     }
 

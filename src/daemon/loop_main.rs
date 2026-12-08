@@ -25916,6 +25916,215 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[allow(clippy::too_many_lines)]
+    fn quarantine_worker_poll_publishes_unknown_and_recovers_each_mount_inventory() {
+        let mut fixture = RegretDaemonFixture::new();
+        let mounts = [
+            fixture.directory.path().join("a-held"),
+            fixture.directory.path().join("b-held"),
+        ];
+        let mut stores = Vec::new();
+        for (mount, content) in mounts
+            .iter()
+            .zip([b"held".as_slice(), b"healthy".as_slice()])
+        {
+            std::fs::create_dir(mount).unwrap();
+            let source = mount.join("held.o");
+            std::fs::write(&source, content).unwrap();
+            let store = QuarantineStore::under(mount);
+            store
+                .quarantine(
+                    &source,
+                    "held",
+                    u64::try_from(content.len()).unwrap(),
+                    Duration::from_hours(24),
+                    None,
+                )
+                .unwrap();
+            stores.push(store);
+        }
+        let manifest = stores[0].root().join("held.json");
+        let intact_manifest = std::fs::read(&manifest).unwrap();
+        let daemon = &mut fixture.daemon;
+        daemon.platform = Arc::new(disk_pressure_platform(
+            mounts
+                .iter()
+                .map(|mount| disk_pressure_sample(&mount.to_string_lossy(), 1_000_000, 500_000))
+                .collect(),
+        ));
+        daemon.config.scanner.root_paths = mounts.to_vec();
+        daemon.config.scanner.excluded_paths.clear();
+        daemon.config.scanner.protected_paths.clear();
+        daemon.config.scanner.catalog_roots_on_pressured_device = false;
+        *daemon.shared_scanner_config.write() = daemon.config.scanner.clone();
+        *daemon.policy_engine.lock() = PolicyEngine::new(PolicyConfig {
+            initial_mode: ActiveMode::Enforce,
+            ..PolicyConfig::default()
+        });
+        let ticks: Vec<_> = mounts
+            .iter()
+            .map(|mount| {
+                let mut tick = quarantine_tick(PressureLevel::Green, mount);
+                tick.device_id = Some(
+                    crate::scanner::walker::identity_for_path(mount, true)
+                        .unwrap()
+                        .device_id,
+                );
+                tick
+            })
+            .collect();
+        let roots: Vec<_> = mounts
+            .iter()
+            .map(|mount| (mount.clone(), Some(mount.clone())))
+            .collect();
+        daemon.mount_responses = ticks.clone();
+        let unrelated = fixture.directory.path().join("unrelated");
+        daemon.quarantine_held.insert(unrelated.clone(), 13);
+        let start = Instant::now();
+        for mount in &mounts {
+            daemon.mount_controllers.insert(
+                mount.clone(),
+                MountController::new(mount.clone(), mount_controller_config(&daemon.config)),
+            );
+            // Enough real window observations for a nonzero burst rate:
+            // unknown inventory must suppress a previously usable horizon.
+            for step in 0..=60_u64 {
+                daemon.burst_stats.mount_mut(mount).observe(
+                    start + Duration::from_secs(step),
+                    step * 100,
+                    1.0,
+                );
+            }
+        }
+        for phase in ["complete", "damaged", "repaired", "empty"] {
+            match phase {
+                "damaged" => std::fs::write(&manifest, b"{broken").unwrap(),
+                "repaired" => std::fs::write(&manifest, &intact_manifest).unwrap(),
+                "empty" => {
+                    for store in &stores {
+                        store.restore("held", false).unwrap();
+                    }
+                }
+                _ => {}
+            }
+            // Retire the previous scheduling interval, then admit a real
+            // grouped worker pass and exercise the production completion drain.
+            daemon.quarantine_sweeper.cancel();
+            let now = Instant::now();
+            let policy = {
+                let policy = daemon.policy_engine.lock();
+                (policy.mode(), policy.transitions_total())
+            };
+            daemon.quarantine_sweeper.observe(
+                &ticks,
+                &roots,
+                &HashSet::new(),
+                &daemon.config,
+                policy,
+                now,
+            );
+            daemon
+                .quarantine_sweeper
+                .start(QuarantineSweepContext::new(daemon), now, false);
+            assert!(daemon.quarantine_sweeper.busy(), "{phase}");
+            finish_quarantine_worker(daemon);
+            assert_eq!(daemon.quarantine_held.get(&unrelated), Some(&13));
+            daemon.self_monitor.force_next_write();
+            let sequence = daemon.self_monitor.next_state_write_sequence();
+            daemon.maybe_write_self_monitor_state(&ticks[0].response);
+            wait_for_state_publication(&mut daemon.self_monitor, sequence);
+            let state = SelfMonitor::read_state(&daemon.config.paths.state_file).unwrap();
+            for (mount, bytes) in mounts.iter().zip([4, 7]) {
+                let expected = match phase {
+                    "damaged" => None,
+                    "empty" => Some(0),
+                    _ => Some(bytes),
+                };
+                assert_eq!(
+                    daemon.quarantine_held.get(mount).copied(),
+                    expected,
+                    "{phase}: {}",
+                    mount.display()
+                );
+                let record = state
+                    .mount_controllers
+                    .iter()
+                    .find(|record| record.mount == mount.to_string_lossy())
+                    .unwrap();
+                let reserve = record.reserve_state.unwrap();
+                assert_eq!(
+                    reserve.quarantined_bytes,
+                    expected,
+                    "{phase}: {}",
+                    mount.display()
+                );
+                let encoded = serde_json::to_value(reserve).unwrap();
+                assert_eq!(encoded["quarantined_bytes"], serde_json::json!(expected));
+                let burst = reserve.burst.unwrap();
+                assert!(burst.q99_bytes > 0);
+                assert!(burst.recommended_bytes > 0);
+                assert_eq!(
+                    burst.horizon_minutes.is_some(),
+                    expected.is_some(),
+                    "{phase}"
+                );
+            }
+        }
+
+        // A native replacement after the worker finishes but before its poll
+        // cannot restore even the old filesystem's verified-empty total.
+        let before = Instant::now();
+        let sample = native_pressure_sample(&mounts[0], "disk-before", 1_000_000, 500_000, before);
+        daemon
+            .evaluate_pressure_samples(HashMap::from([(mounts[0].clone(), sample)]), before)
+            .unwrap();
+        daemon.quarantine_sweeper.cancel();
+        let now = Instant::now();
+        let policy = {
+            let policy = daemon.policy_engine.lock();
+            (policy.mode(), policy.transitions_total())
+        };
+        daemon.quarantine_sweeper.observe(
+            &ticks,
+            &roots,
+            &HashSet::new(),
+            &daemon.config,
+            policy,
+            now,
+        );
+        daemon
+            .quarantine_sweeper
+            .start(QuarantineSweepContext::new(daemon), now, false);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !daemon.quarantine_sweeper.finished() {
+            assert!(
+                Instant::now() < deadline,
+                "late-poll fixture did not finish"
+            );
+            thread::yield_now();
+        }
+        let after = Instant::now();
+        let replacement =
+            native_pressure_sample(&mounts[0], "disk-after", 1_000_000, 500_000, after);
+        daemon
+            .evaluate_pressure_samples(HashMap::from([(mounts[0].clone(), replacement)]), after)
+            .unwrap();
+        assert!(!daemon.quarantine_held.contains_key(&mounts[0]));
+        daemon.poll_quarantine_worker();
+        assert!(!daemon.quarantine_sweeper.busy());
+        assert!(
+            !daemon.quarantine_held.contains_key(&mounts[0]),
+            "a late old worker resurrected replaced inventory"
+        );
+        assert!(
+            !daemon.quarantine_held.contains_key(&mounts[1]),
+            "the canceled group's peer was still published"
+        );
+        assert_eq!(daemon.quarantine_held.get(&unrelated), Some(&13));
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn quarantine_worker_rotates_mounts_and_preserves_a_timely_result_polled_late() {
         let mut fixture = RegretDaemonFixture::new();
         let mounts = [
@@ -27441,6 +27650,9 @@ mod tests {
             let mut fixture = RegretDaemonFixture::new();
             let daemon = &mut fixture.daemon;
             let original = daemon.config.clone();
+            daemon
+                .quarantine_held
+                .insert(PathBuf::from("/known-quarantine"), 4096);
             let scope = ScanNowScope::capture(&[], false, &original.scanner).unwrap();
             daemon
                 .scan_now_queue
@@ -27485,6 +27697,11 @@ mod tests {
                 daemon.handle_config_reload(&scan_tx);
             }
             assert_eq!(daemon.config, original, "{key}");
+            assert_eq!(
+                daemon.quarantine_held.get(Path::new("/known-quarantine")),
+                Some(&4096),
+                "{key}"
+            );
             assert_eq!(
                 *daemon.shared_scanner_config.read(),
                 original.scanner,
@@ -27552,6 +27769,9 @@ mod tests {
         // supported without moving telemetry writers or the run lease.
         daemon.discovery = Some(RetainedDiscovery::default());
         for enabled in [true, false, true] {
+            daemon
+                .quarantine_held
+                .insert(PathBuf::from("/known-quarantine"), 4096);
             let previous_publication = daemon.self_monitor.published_sequence();
             let mut requested = daemon.config.clone();
             requested.telemetry.metrics_enabled = enabled;
@@ -27564,6 +27784,10 @@ mod tests {
             let (scan_tx, _scan_rx) = bounded(1);
             daemon.handle_config_reload(&scan_tx);
             assert_eq!(daemon.config.telemetry.metrics_enabled, enabled);
+            assert!(
+                daemon.quarantine_held.is_empty(),
+                "new scope must re-inventory quarantine"
+            );
             assert_eq!(daemon.config.paths.ballast_dir, requested.paths.ballast_dir);
             let tick = daemon.self_monitor.maybe_write_state(
                 PressureLevel::Green,
@@ -33723,6 +33947,10 @@ mod tests {
 
         // A replacement under the same path must not retain old controller
         // backoff, reserve windows or a release comparison across devices.
+        daemon.quarantine_held.insert(mount.clone(), GIB);
+        daemon
+            .quarantine_held
+            .insert(healthy_mount.clone(), 2 * GIB);
         daemon.mount_controllers.insert(
             mount.clone(),
             MountController::new(mount.clone(), mount_controller_config(&daemon.config)),
@@ -33755,6 +33983,8 @@ mod tests {
             .unwrap();
         assert_eq!(response.level, PressureLevel::Critical);
         assert!(!daemon.mount_controllers.contains_key(&mount));
+        assert!(!daemon.quarantine_held.contains_key(&mount));
+        assert_eq!(daemon.quarantine_held.get(&healthy_mount), Some(&(2 * GIB)));
         assert!(!daemon.pending_recovery.contains(&mount));
         assert!(!daemon.catalog_epochs.contains_key(&mount));
         assert_eq!(

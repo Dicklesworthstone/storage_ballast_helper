@@ -1750,7 +1750,7 @@ Quarantined space is reclaimable on demand:
 
 | Condition | What happens |
 | --- | --- |
-| Green or Yellow | Background sweeps are due once a minute. They remove entries older than `scanner.quarantine_ttl_hours`, then apply one `scanner.quarantine_max_bytes_pct` limit across the configured stores on the monitored mount (oldest first across stores). |
+| Green or Yellow | Background sweeps are due once a minute. They remove entries older than `scanner.quarantine_ttl_hours`, then apply one `scanner.quarantine_max_bytes_pct` limit across discovered stores on the same filesystem, including stores reached through different mount paths (oldest first across stores). |
 | Orange, Red, Critical | A bounded background sweep gives existing quarantine the first opportunity to reclaim space on its filesystem. Fresh cleanup resumes when that opportunity ends; new candidates are removed for good (`Unlink`). |
 | `sbh emergency` | Drains selected quarantined artifacts before scanning, including matching entries in same-filesystem ancestor stores. |
 
@@ -1759,6 +1759,14 @@ Observe, FallbackSafe, and dry-run retain quarantined payloads while still
 reporting their held bytes. Normal TTL/cap and pressure-driven purges require
 Enforce mode.
 
+The daemon also checks same-filesystem ancestor stores. An entire configured
+scan root held in a fallback store remains discoverable even though its
+original directory is gone. Discovery retains both the supplied source alias
+and its resolved path, so entries placed through an alias remain reachable.
+Purges remain limited to recorded original paths
+within the current configured scope; sharing a store does not authorize
+removing an unselected sibling.
+
 Aliases of the same physical quarantine store count once; distinct nested
 stores contribute separately. Expiry and capacity cleanup share one traversal
 budget, and successive sweeps rotate the first store considered for expiry.
@@ -1766,6 +1774,9 @@ Unreadable or damaged inventory leaves the total unknown and defers capacity
 cleanup, while independently verified expired entries remain eligible. Each
 capacity purge renews the peer inventory before admission, so a concurrent
 restore cannot authorize the next purge using stale retained-byte estimates.
+The shared cap applies to ordinary Green/Yellow maintenance. If another mount
+path on that filesystem has byte, RAM or inode pressure, or its observation
+is missing, capacity cleanup is deferred; verified expiry remains independent.
 
 Automatic inventory and purge use one retained worker. Only its admitted
 filesystem receives a cleanup hold; queued sweeps cannot hold other disks.
@@ -1774,8 +1785,10 @@ The hold expires after `QUARANTINE_FIRST_CHANCE_SECS` (see
 proceeds. Reload, failed pressure sampling, policy revocation, recovery and
 shutdown can cancel it sooner. A blocked native operation keeps its worker
 slot without blocking pressure monitoring or creating replacement threads.
-Completed observations update held inventory; unavailable observations retain
-the last measured value. See [quarantine recovery](docs/quarantine-recovery.md)
+Complete observations update held inventory; incomplete or unavailable
+observations invalidate its previous total. Reload and filesystem replacement
+also require a new inventory before held bytes are reported again. See
+[quarantine recovery](docs/quarantine-recovery.md)
 for the cancellation and shared resource-allowance rules.
 
 Queued deletion batches also recheck policy and dry-run before each candidate
@@ -1875,9 +1888,12 @@ does not overwrite an older partial annotation.
 
 A candidate that cannot be quarantined (different filesystem from the root,
 unusable store) is retained, and `quarantine_unavailable` records the reason.
-That refusal does not authorize permanent deletion. `status` shows the bytes
-held per mount in the Reserve column; `stats` reports `quarantined_count` and
-`quarantined_bytes` and excludes held bytes from `total_bytes_freed`.
+That refusal does not authorize permanent deletion. `status` shows each
+mount's last complete estimated quarantine total in the Reserve column.
+Unknown inventory is shown as `quarantine unknown`; a verified empty inventory
+is shown as `quarantine empty`. Dashboard volume details make the same
+distinction. `stats` reports `quarantined_count` and `quarantined_bytes` and
+excludes held bytes from `total_bytes_freed`.
 
 | Parameter | Config Key | Default |
 | --- | --- | --- |
@@ -2980,6 +2996,14 @@ configured total to distinguish intentionally unconfigured ballast from missing
 observations; do not replace an absent availability sample with zero or a saved
 positive value.
 
+Quarantine has separate per-mount metrics:
+`sbh_quarantine_inventory_known` is `1` for a known inventory and `0` when it
+is unobserved or incomplete. `sbh_quarantine_bytes` reports the last complete
+estimated total, including a real zero, and omits the sample when unknown.
+Rendering a stale or stopped daemon publication also withholds those bytes.
+These are inventory estimates, not bytes already freed; textfile consumers
+must still check the publication timestamp.
+
 Inode metrics remain independent: `sbh_mount_inode_accounting_known` distinguishes
 available evidence from unavailable or disabled accounting;
 `sbh_mount_inodes_total`, `sbh_mount_inodes_available`,
@@ -3068,7 +3092,13 @@ In `sbh status --json`,
 fill rate, and `floor_limited` is `null` when the current floor result is
 unknown. Consumers must accept these nullable presentation fields. Burst
 sizing history remains available, but its cached `horizon_minutes` is cleared.
-The daemon's internal `state.json` controller schema remains unchanged.
+
+`quarantined_bytes` is independent of the ballast inventory: a number,
+including zero, means the last complete estimated total; `null` means the
+inventory is unknown or the daemon publication is no longer current. The
+same field in the daemon's `state.json` is now nullable. Unknown quarantine
+inventory also suppresses the daemon's combined ballast/quarantine burst
+horizon while preserving its sizing recommendation and history.
 
 For mounts under pressure, doctor reports confirmed exhausted or critically
 depleted reserves as `FAIL`, and partial depletion or unknown availability as

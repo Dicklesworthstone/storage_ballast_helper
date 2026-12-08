@@ -857,6 +857,7 @@ pub struct DaemonState {
 }
 
 /// Project a complete quarantine inventory through a live daemon publication.
+///
 /// A stale, stopped, malformed or future-dated document cannot restore old
 /// capacity claims. This validates the publication, not a new inventory probe.
 #[must_use]

@@ -2893,10 +2893,13 @@ fn frame_ballast_list_text(model: &DashboardModel, theme: &Theme, rows: usize) -
 
 #[allow(dead_code)]
 fn frame_ballast_detail_text(model: &DashboardModel, theme: &Theme) -> String {
+    use std::fmt::Write as _;
+
     let mut out = String::new();
     if let Some(vol) = model.ballast_selected_volume() {
+        let quarantine = quarantine_inventory_label(model, &vol.mount_point);
         if model.ballast_detail {
-            render_volume_detail(vol, theme, &mut out);
+            render_volume_detail(vol, theme, quarantine.as_deref(), &mut out);
         } else {
             out = format!(
                 "mount={}\nstatus={}\nfiles={}\nreleasable={}\nEnter/Space for full detail",
@@ -2905,11 +2908,51 @@ fn frame_ballast_detail_text(model: &DashboardModel, theme: &Theme) -> String {
                 vol.files_label(),
                 vol.bytes_label(),
             );
+            if let Some(quarantine) = quarantine {
+                let _ = writeln!(out, "\nquarantine={quarantine}");
+            }
         }
     } else {
         out.push_str("No selected volume.");
     }
     out
+}
+
+/// Quarantine and ballast have independent inventories. Read this mount's
+/// complete quarantine total from the same live publication as its controller;
+/// an unreadable store or old document must not look empty or reclaimable.
+fn quarantine_inventory_label(model: &DashboardModel, mount: &str) -> Option<String> {
+    let state = model.daemon_state.as_ref()?;
+    let mut matches = state
+        .mount_controllers
+        .iter()
+        .filter(|record| record.mount == mount);
+    let reserve = matches.next()?.reserve_state?;
+    let bytes = matches
+        .next()
+        .is_none()
+        .then_some(reserve.quarantined_bytes)
+        .flatten();
+    let now = if model.replay.is_some() {
+        chrono::DateTime::parse_from_rfc3339(&state.last_updated)
+            .map_or(chrono::DateTime::<chrono::Utc>::MAX_UTC, |time| {
+                time.with_timezone(&chrono::Utc)
+            })
+    } else {
+        chrono::Utc::now()
+    };
+    Some(
+        match crate::daemon::self_monitor::published_quarantine_bytes(
+            bytes,
+            &state.last_updated,
+            state.stopped_at.is_some() || model.degraded,
+            now,
+        ) {
+            Some(0) => "empty (0 B)".into(),
+            Some(bytes) => format!("{} held", human_bytes(bytes)),
+            None => "unknown (not observed or incomplete)".into(),
+        },
+    )
 }
 
 fn frame_ballast_list_styled<'a>(
@@ -2969,12 +3012,13 @@ fn frame_ballast_detail_styled<'a>(model: &'a DashboardModel, theme: &'a Theme) 
     let primary = theme.palette.text_primary();
     let secondary = theme.palette.text_secondary();
     if let Some(vol) = model.ballast_selected_volume() {
+        let quarantine = quarantine_inventory_label(model, &vol.mount_point);
         if model.ballast_detail {
-            styled_volume_detail(vol, theme)
+            styled_volume_detail(vol, theme, quarantine)
         } else {
             let status = vol.status_level();
             let status_color = ballast_status_color(status, &theme.palette);
-            let lines = vec![
+            let mut lines = vec![
                 Line::from_spans([
                     Span::styled("  mount       ", Style::default().fg(muted)),
                     Span::styled(&*vol.mount_point, Style::default().fg(primary)),
@@ -2999,6 +3043,12 @@ fn frame_ballast_detail_styled<'a>(model: &'a DashboardModel, theme: &'a Theme) 
                     Style::default().fg(muted),
                 )),
             ];
+            if let Some(quarantine) = quarantine {
+                lines.push(Line::from_spans([
+                    Span::styled("  quarantine  ", Style::default().fg(muted)),
+                    Span::styled(quarantine, Style::default().fg(secondary)),
+                ]));
+            }
             Text::from_lines(lines)
         }
     } else {
@@ -3010,7 +3060,11 @@ fn frame_ballast_detail_styled<'a>(model: &'a DashboardModel, theme: &'a Theme) 
 }
 
 #[allow(clippy::cast_precision_loss)]
-fn styled_volume_detail<'a>(vol: &'a BallastVolume, theme: &'a Theme) -> Text<'a> {
+fn styled_volume_detail<'a>(
+    vol: &'a BallastVolume,
+    theme: &'a Theme,
+    quarantine: Option<String>,
+) -> Text<'a> {
     let muted = theme.palette.muted_color();
     let primary = theme.palette.text_primary();
     let secondary = theme.palette.text_secondary();
@@ -3050,6 +3104,12 @@ fn styled_volume_detail<'a>(vol: &'a BallastVolume, theme: &'a Theme) -> Text<'a
             styled_badge(status, status_color),
         ]),
     ];
+    if let Some(quarantine) = quarantine {
+        lines.push(Line::from_spans([
+            Span::styled("  quarantine  ", Style::default().fg(muted)),
+            Span::styled(quarantine, Style::default().fg(secondary)),
+        ]));
+    }
     if vol.skipped
         && let Some(ref reason) = vol.skip_reason
     {
@@ -6094,7 +6154,8 @@ fn render_ballast(model: &DashboardModel, theme: &Theme, out: &mut String) {
         if let Some(vol) = model.ballast_selected_volume() {
             let _ = writeln!(out);
             let _ = writeln!(out, "{}", section_header("Volume Detail", width));
-            render_volume_detail(vol, theme, out);
+            let quarantine = quarantine_inventory_label(model, &vol.mount_point);
+            render_volume_detail(vol, theme, quarantine.as_deref(), out);
         }
     } else {
         let _ = writeln!(out);
@@ -6112,7 +6173,12 @@ fn render_ballast(model: &DashboardModel, theme: &Theme, out: &mut String) {
     );
 }
 
-fn render_volume_detail(vol: &BallastVolume, theme: &Theme, out: &mut String) {
+fn render_volume_detail(
+    vol: &BallastVolume,
+    theme: &Theme,
+    quarantine: Option<&str>,
+    out: &mut String,
+) {
     use std::fmt::Write as _;
 
     let _ = writeln!(out, "  mount:      {}", vol.mount_point);
@@ -6121,6 +6187,9 @@ fn render_volume_detail(vol: &BallastVolume, theme: &Theme, out: &mut String) {
     let _ = writeln!(out, "  strategy:   {}", vol.strategy);
     let _ = writeln!(out, "  files:      {}", vol.files_label());
     let _ = writeln!(out, "  releasable: {}", vol.bytes_label());
+    if let Some(quarantine) = quarantine {
+        let _ = writeln!(out, "  quarantine: {quarantine}");
+    }
 
     // Status badge.
     let status = vol.status_level();
@@ -8554,10 +8623,110 @@ mod tests {
             assert!(!text.contains("10.0 GB"), "{text}");
         }
         assert!(
-            styled_volume_detail(&model.ballast_volumes[0], &theme)
+            styled_volume_detail(&model.ballast_volumes[0], &theme, None)
                 .to_plain_text()
                 .contains("observation is stale")
         );
+    }
+
+    #[test]
+    fn quarantine_detail_renderers_distinguish_unknown_empty_and_held() {
+        use crate::daemon::mount_controller::MountStateRecord;
+
+        let mut model = DashboardModel::new(
+            PathBuf::from("/tmp/state.json"),
+            vec![],
+            Duration::from_secs(1),
+            (160, 45),
+        );
+        model.screen = Screen::Ballast;
+        model.ballast_detail = true;
+        model.degraded = false;
+        model.ballast_volumes = vec![
+            sample_ballast_volume("/data", 0, 0, 0, false),
+            sample_ballast_volume("/healthy", 0, 0, 0, false),
+        ];
+        let theme = Theme::for_terminal(160, AccessibilityProfile::default());
+        let mut state = sample_state("yellow", 15.1);
+        state.last_updated = chrono::Utc::now().to_rfc3339();
+        let record: MountStateRecord = serde_json::from_value(serde_json::json!({
+            "mount": "/data", "state": "reclaim", "surface": "configured",
+            "level": "yellow", "urgency": 0.3,
+            "reserve_state": {
+                "present_bytes": 0, "target_bytes": 0, "horizon_minutes": null,
+                "floor_limited": false, "quarantined_bytes": 123,
+            },
+        }))
+        .unwrap();
+        let mut healthy = record.clone();
+        healthy.mount = "/healthy".into();
+        healthy.reserve_state.as_mut().unwrap().quarantined_bytes = Some(789);
+        state.mount_controllers = vec![record, healthy];
+        for (held, expected) in [
+            (None, "unknown (not observed or incomplete)"),
+            (Some(0), "empty (0 B)"),
+            (Some(123), "123 B held"),
+        ] {
+            state.mount_controllers[0]
+                .reserve_state
+                .as_mut()
+                .unwrap()
+                .quarantined_bytes = held;
+            model.daemon_state = Some(state.clone());
+            for text in [
+                render(&model),
+                frame_ballast_detail_text(&model, &theme),
+                frame_ballast_detail_styled(&model, &theme).to_plain_text(),
+            ] {
+                assert!(text.contains(expected), "{text}");
+                assert!(
+                    !text.contains("789 B held"),
+                    "another mount's retained bytes leaked: {text}"
+                );
+            }
+            model.ballast_selected = 1;
+            assert!(
+                frame_ballast_detail_styled(&model, &theme)
+                    .to_plain_text()
+                    .contains("789 B held")
+            );
+            model.ballast_selected = 0;
+        }
+        for invalid in ["stale", "stopped", "future", "degraded", "duplicate"] {
+            let mut state = state.clone();
+            match invalid {
+                "stale" => {
+                    state.last_updated =
+                        (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339()
+                }
+                "stopped" => state.stopped_at = Some(chrono::Utc::now().to_rfc3339()),
+                "future" => {
+                    state.last_updated =
+                        (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339()
+                }
+                "degraded" => model.degraded = true,
+                "duplicate" => state
+                    .mount_controllers
+                    .push(state.mount_controllers[0].clone()),
+                _ => unreachable!(),
+            }
+            model.daemon_state = Some(state);
+            for text in [
+                render(&model),
+                frame_ballast_detail_styled(&model, &theme).to_plain_text(),
+            ] {
+                assert!(
+                    text.contains("unknown (not observed or incomplete)"),
+                    "{invalid}: {text}"
+                );
+                assert!(!text.contains("123 B held"), "{invalid}: {text}");
+            }
+            model.degraded = false;
+        }
+        // Legacy/no-controller documents have no quarantine observation;
+        // preserve their layout instead of inventing an empty inventory.
+        model.daemon_state = Some(sample_state("green", 80.0));
+        assert!(quarantine_inventory_label(&model, "/data").is_none());
     }
 
     #[test]
