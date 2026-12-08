@@ -2182,6 +2182,10 @@ const STATE_FIELD_MEANINGS: &[(&str, &str)] = &[
     ("last_updated", "RFC 3339 time of this write"),
     ("pressure", "Per-mount pressure levels and free space"),
     (
+        "tmpfs_quotas",
+        "Per-user tmpfs quota evidence with its own probe time (reporting only)",
+    ),
+    (
         "ballast",
         "Ballast summary: provisioned and released counts",
     ),
