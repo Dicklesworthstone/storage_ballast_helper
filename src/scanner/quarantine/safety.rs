@@ -441,6 +441,7 @@ fn quarantine_with_hook(
     recover_reservation(store, &root, id, &original_path, &source).map_err(unavailable)?;
     let dir = store.entry_dir(id);
     let timestamp = now_secs();
+    let original_parent = source.parent.identity().map_err(source_unavailable)?;
     let record = QuarantineRecord {
         decision_id: id.to_string(),
         original_path,
@@ -449,6 +450,8 @@ fn quarantine_with_hook(
         identity_anchor: Some(QuarantineAnchor {
             store_inode: store_identity.inode,
             is_directory: source.identity.kind == Kind::Directory,
+            original_parent_inode: (original_parent.device == source.identity.device)
+                .then_some(original_parent.inode),
         }),
         inode: source.identity.inode,
         size_bytes,

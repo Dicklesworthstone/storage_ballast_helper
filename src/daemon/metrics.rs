@@ -243,7 +243,12 @@ fn render_at(state: &DaemonState, git_sha: &str, now: chrono::DateTime<chrono::U
     );
     let mut quarantined = Family::new(
         "sbh_quarantine_bytes",
-        "Bytes held in quarantine on the mount.",
+        "Estimated bytes held in the mount's last complete quarantine inventory; absent when unknown.",
+        "gauge",
+    );
+    let mut quarantine_known = Family::new(
+        "sbh_quarantine_inventory_known",
+        "1 when a live daemon publication has a complete quarantine inventory for this mount; 0 when unobserved or incomplete.",
         "gauge",
     );
     let mut reserve_recommended = Family::new(
@@ -317,8 +322,19 @@ fn render_at(state: &DaemonState, git_sha: &str, now: chrono::DateTime<chrono::U
                 u8::from(state_name == name),
             );
         }
+        let held = super::self_monitor::published_quarantine_bytes(
+            record
+                .reserve_state
+                .and_then(|reserve| reserve.quarantined_bytes),
+            &state.last_updated,
+            state.stopped_at.is_some(),
+            now,
+        );
+        quarantine_known.sample(&[("mount", &record.mount)], u8::from(held.is_some()));
+        if let Some(bytes) = held {
+            quarantined.sample(&[("mount", &record.mount)], bytes);
+        }
         if let Some(reserve) = &record.reserve_state {
-            quarantined.sample(&[("mount", &record.mount)], reserve.quarantined_bytes);
             if let Some(burst) = &reserve.burst {
                 reserve_recommended.sample(&[("mount", &record.mount)], burst.recommended_bytes);
                 burst_q99.sample(&[("mount", &record.mount)], burst.q99_bytes);
@@ -327,6 +343,7 @@ fn render_at(state: &DaemonState, git_sha: &str, now: chrono::DateTime<chrono::U
     }
     families.push(capability);
     families.push(controller_state);
+    families.push(quarantine_known);
     families.push(quarantined);
     families.push(reserve_recommended);
     families.push(burst_q99);
@@ -1132,7 +1149,7 @@ mod tests {
                     target_bytes: 1 << 30,
                     horizon_minutes: Some(30.0),
                     floor_limited: false,
-                    quarantined_bytes: 0,
+                    quarantined_bytes: Some(0),
                     burst: Some(ReserveBurst {
                         recommended_bytes: 2 << 30,
                         q99_bytes: 1_500_000_000,

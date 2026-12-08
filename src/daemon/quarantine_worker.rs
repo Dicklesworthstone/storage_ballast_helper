@@ -49,7 +49,7 @@ impl SweepLease {
 
 #[derive(Clone)]
 struct FirstChance {
-    mount: PathBuf,
+    mounts: Vec<PathBuf>,
     lease: SweepLease,
 }
 
@@ -63,10 +63,9 @@ pub(super) struct QuarantineFirst {
 impl QuarantineFirst {
     #[cfg(test)]
     pub(super) fn holds_mount(&self, mount: &Path) -> bool {
-        self.active
-            .read()
-            .as_ref()
-            .is_some_and(|hold| hold.mount == mount && hold.lease.current())
+        self.active.read().as_ref().is_some_and(|hold| {
+            hold.mounts.iter().any(|held| held == mount) && hold.lease.current()
+        })
     }
 
     pub(super) fn authorize(
@@ -85,15 +84,15 @@ impl QuarantineFirst {
             .map_err(|_| SkipReason::PolicyChanged)?;
         // The probe itself may block. An expired first chance is irrevocably
         // cancelled, so it cannot stop this separate, freshly admitted work.
-        if hold.lease.current() && stats.mount_point == hold.mount {
+        if hold.lease.current() && hold.mounts.contains(&stats.mount_point) {
             Err(SkipReason::PolicyChanged)
         } else {
             Ok(())
         }
     }
 
-    fn install(&self, mount: PathBuf, lease: SweepLease) {
-        *self.active.write() = Some(FirstChance { mount, lease });
+    fn install(&self, mounts: Vec<PathBuf>, lease: SweepLease) {
+        *self.active.write() = Some(FirstChance { mounts, lease });
     }
 
     fn finish(&self, lease: &SweepLease) {
@@ -107,11 +106,41 @@ impl QuarantineFirst {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum SweepKey {
+    MaintenanceDevice(u64),
+    Mount(PathBuf),
+}
+
+impl SweepKey {
+    fn of(tick: &MountTickResponse) -> Self {
+        if ordinary_maintenance(tick)
+            && let Some(device) = tick.device_id
+        {
+            Self::MaintenanceDevice(device)
+        } else {
+            Self::Mount(tick.response.causing_mount.clone())
+        }
+    }
+}
+
+fn ordinary_maintenance(tick: &MountTickResponse) -> bool {
+    tick.response.level < PressureLevel::Orange
+        && tick.ram_reclaim.is_none()
+        && tick.inode_reclaim.is_none()
+}
+
 #[derive(Clone)]
 struct SweepTask {
     tick: MountTickResponse,
+    /// Only ordinary maintenance shares volume accounting. Pressure and
+    /// resource requests retain one exact mount and their own allowances.
+    maintenance_peers: Vec<MountTickResponse>,
     roots: Vec<PathBuf>,
     cap_pct: u8,
+    /// An unresolved or separately pressured peer cannot supply a complete
+    /// per-device inventory. Verified expiry remains independently usable.
+    cap_complete: bool,
     allow_mutation: bool,
     observed_at: Instant,
     first_root: usize,
@@ -119,6 +148,14 @@ struct SweepTask {
 }
 
 impl SweepTask {
+    fn key(&self) -> SweepKey {
+        SweepKey::of(&self.tick)
+    }
+
+    fn ticks(&self) -> impl Iterator<Item = &MountTickResponse> {
+        std::iter::once(&self.tick).chain(self.maintenance_peers.iter())
+    }
+
     fn mount(&self) -> &Path {
         &self.tick.response.causing_mount
     }
@@ -130,11 +167,36 @@ impl SweepTask {
     fn resource_scoped(&self) -> bool {
         self.tick.ram_reclaim.is_some() || self.tick.inode_reclaim.is_some()
     }
+
+    fn same_admission(&self, current: &Self) -> bool {
+        self.key() == current.key()
+            && self.roots.len() == current.roots.len()
+            && self.roots.iter().all(|root| current.roots.contains(root))
+            && self.cap_pct == current.cap_pct
+            && self.cap_complete == current.cap_complete
+            && self.maintenance_peers.len() == current.maintenance_peers.len()
+            && self.ticks().all(|admitted| {
+                current.ticks().any(|renewed| {
+                    admitted.response.causing_mount == renewed.response.causing_mount
+                        && admitted.device_id == renewed.device_id
+                        && admitted.ram_reclaim.is_some() == renewed.ram_reclaim.is_some()
+                        && admitted.inode_reclaim.is_some() == renewed.inode_reclaim.is_some()
+                        && if ordinary_maintenance(admitted) {
+                            ordinary_maintenance(renewed)
+                                && admitted.response.level == renewed.response.level
+                        } else {
+                            admitted.response.level < PressureLevel::Orange
+                                || renewed.response.level >= PressureLevel::Orange
+                        }
+                })
+            })
+    }
 }
 
 #[derive(Default)]
 struct SweepResult {
     held_bytes: Option<u64>,
+    peer_held_bytes: Vec<(PathBuf, Option<u64>)>,
     attempted: bool,
     next_root_advance: usize,
     finished_at: Option<Instant>,
@@ -153,20 +215,22 @@ struct RunningSweep {
 pub(super) struct QuarantineSweepCompletion {
     pub(super) mount: PathBuf,
     pub(super) held_bytes: Option<u64>,
+    pub(super) peer_held_bytes: Vec<(PathBuf, Option<u64>)>,
     pub(super) attempted: bool,
     /// Native failure facts survive cancellation and late receipt delivery.
     pub(super) recovery_incidents: Vec<RecoveryIncident>,
 }
 
-/// One running worker, one pending task per current mount, and fair turns.
+/// One running worker, one maintenance task per known device, and separate
+/// pressure/resource tasks per mount. Pending work retains fair turns.
 /// A cancelled native operation retains its handle until it really exits.
 #[derive(Default)]
 pub(super) struct QuarantineSweeper {
     generation: Arc<AtomicU64>,
     running: Option<RunningSweep>,
     pending: VecDeque<SweepTask>,
-    last_finished: HashMap<PathBuf, Instant>,
-    next_root: HashMap<PathBuf, usize>,
+    last_finished: HashMap<SweepKey, Instant>,
+    next_root: HashMap<SweepKey, usize>,
     completed_relief: HashMap<PathBuf, (MountTickResponse, SweepLease, Instant, u64)>,
 }
 
@@ -220,13 +284,14 @@ impl QuarantineSweeper {
         let running = self.running.take()?;
         first.finish(&running.lease);
         let mount = running.task.mount().to_path_buf();
+        let key = running.task.key();
         let result = running.worker.join().unwrap_or_default();
         let same_generation =
             running.lease.generation.load(Ordering::Acquire) == running.lease.admitted_generation;
         if same_generation {
-            self.last_finished.insert(mount.clone(), now);
+            self.last_finished.insert(key.clone(), now);
             self.next_root.insert(
-                mount.clone(),
+                key,
                 running
                     .task
                     .first_root
@@ -236,8 +301,30 @@ impl QuarantineSweeper {
         if !result.recovery_incidents.is_empty() {
             self.completed_relief.remove(&mount);
         }
-        let current =
-            same_generation && result.authorized_at_finish && result.recovery_incidents.is_empty();
+        let current = same_generation
+            && result.authorized_at_finish
+            && !running.lease.cancelled.load(Ordering::Acquire)
+            && result.recovery_incidents.is_empty();
+        // Every admitted peer gets a result, including failed or cancelled
+        // workers whose default result contains no inventory partitions.
+        let peer_held_bytes = running
+            .task
+            .maintenance_peers
+            .iter()
+            .map(|tick| {
+                let mount = tick.response.causing_mount.clone();
+                let held = current
+                    .then(|| {
+                        result
+                            .peer_held_bytes
+                            .iter()
+                            .find(|(peer, _)| peer == &mount)
+                            .and_then(|(_, held)| *held)
+                    })
+                    .flatten();
+                (mount, held)
+            })
+            .collect();
         if current
             && running.task.resource_scoped()
             && !running.lease.cancelled.load(Ordering::Acquire)
@@ -256,6 +343,7 @@ impl QuarantineSweeper {
         Some(QuarantineSweepCompletion {
             mount,
             held_bytes: current.then_some(result.held_bytes).flatten(),
+            peer_held_bytes,
             attempted: result.attempted,
             recovery_incidents: result.recovery_incidents,
         })
@@ -311,37 +399,37 @@ impl QuarantineSweeper {
         now: Instant,
     ) {
         let (mode, policy_transitions) = policy;
+        let tasks = self.tasks_for_observation(
+            responses,
+            root_mounts,
+            recovering_mounts,
+            config,
+            policy,
+            now,
+        );
         if let Some(running) = &self.running {
             running.lease.current_at(now);
-            let current = responses.iter().find(|tick| {
-                tick.response.causing_mount == running.task.tick.response.causing_mount
-            });
-            if current.is_none()
+            let current = tasks.iter().find(|task| task.key() == running.task.key());
+            if current.is_none_or(|task| !running.task.same_admission(task))
                 || running.task.policy_transitions != policy_transitions
                 || (running.task.allow_mutation
                     && (config.scanner.dry_run
                         || mode != ActiveMode::Enforce
-                        || recovering_mounts.contains(running.task.mount())))
-                || current.is_some_and(|tick| {
-                    (running.task.tick.ram_reclaim.is_some() && tick.ram_reclaim.is_none())
-                        || (running.task.tick.inode_reclaim.is_some()
-                            && tick.inode_reclaim.is_none())
-                        || (running.task.pressured() && tick.response.level < PressureLevel::Orange)
-                })
+                        || current.is_some_and(|task| !task.allow_mutation)))
             {
                 running.lease.cancel();
             }
         }
+        let current_keys: HashSet<_> = tasks.iter().map(SweepTask::key).collect();
         let current_mounts: HashSet<_> = responses
             .iter()
             .map(|tick| tick.response.causing_mount.clone())
             .collect();
         self.pending
-            .retain(|task| current_mounts.contains(task.mount()));
+            .retain(|task| current_keys.contains(&task.key()));
         self.last_finished
-            .retain(|mount, _| current_mounts.contains(mount));
-        self.next_root
-            .retain(|mount, _| current_mounts.contains(mount));
+            .retain(|key, _| current_keys.contains(key));
+        self.next_root.retain(|key, _| current_keys.contains(key));
         self.completed_relief
             .retain(|mount, (_, lease, finished_at, admitted_policy)| {
                 current_mounts.contains(mount)
@@ -351,6 +439,58 @@ impl QuarantineSweeper {
                     && now.saturating_duration_since(*finished_at) < QUARANTINE_SWEEP_INTERVAL
             });
 
+        for task in tasks {
+            let key = task.key();
+            let interval = if task.pressured() {
+                Duration::from_secs(QUARANTINE_PRESSURE_RETRY_SECS)
+            } else {
+                QUARANTINE_SWEEP_INTERVAL
+            };
+            if task.roots.is_empty()
+                || self
+                    .running
+                    .as_ref()
+                    .is_some_and(|running| running.task.key() == key)
+                || self
+                    .last_finished
+                    .get(&key)
+                    .is_some_and(|last| now.saturating_duration_since(*last) < interval)
+            {
+                self.pending.retain(|pending| pending.key() != key);
+                continue;
+            }
+            if let Some(pending) = self.pending.iter_mut().find(|pending| pending.key() == key) {
+                // Fresh observation, same queue position: a busy mount cannot
+                // continually reinsert itself ahead of its waiting peers.
+                *pending = task;
+            } else {
+                self.pending.push_back(task);
+            }
+        }
+    }
+
+    fn tasks_for_observation(
+        &self,
+        responses: &[MountTickResponse],
+        root_mounts: &[(PathBuf, Option<PathBuf>)],
+        recovering_mounts: &HashSet<PathBuf>,
+        config: &Config,
+        policy: (ActiveMode, u64),
+        now: Instant,
+    ) -> Vec<SweepTask> {
+        let (mode, policy_transitions) = policy;
+        let observed_mounts: HashSet<_> = responses
+            .iter()
+            .map(|tick| &tick.response.causing_mount)
+            .collect();
+        let observations_complete = responses.iter().all(|tick| tick.device_id.is_some())
+            && root_mounts.iter().all(|(_, mount)| {
+                // A moved whole root has no current root sample. Its mount
+                // fallback store can still be proved by the retained worker.
+                mount
+                    .as_ref()
+                    .is_none_or(|mount| observed_mounts.contains(mount))
+            });
         let mut ordered: Vec<_> = responses.iter().collect();
         ordered.sort_by(|left, right| {
             right
@@ -363,54 +503,72 @@ impl QuarantineSweeper {
                         .cmp(&right.response.causing_mount)
                 })
         });
+        let mut admitted_keys = HashSet::new();
+        let mut tasks = Vec::new();
         for tick in ordered {
-            let mount = &tick.response.causing_mount;
+            let key = SweepKey::of(tick);
+            if !admitted_keys.insert(key.clone()) {
+                continue;
+            }
+            let mut members: Vec<_> = responses
+                .iter()
+                .filter(|member| SweepKey::of(member) == key)
+                .cloned()
+                .collect();
+            // A member's pressure tier may move between Green and Yellow.
+            // Keep the representative stable while each member retains its
+            // own behavior cell at the worker's mutation boundary.
+            members.sort_by(|left, right| {
+                left.response
+                    .causing_mount
+                    .cmp(&right.response.causing_mount)
+            });
+            let representative = members.remove(0);
+            let member_mounts: HashSet<_> = std::iter::once(&representative)
+                .chain(members.iter())
+                .map(|member| &member.response.causing_mount)
+                .collect();
+            let ordinary = ordinary_maintenance(&representative);
             let mut roots: Vec<_> = root_mounts
                 .iter()
-                .filter(|(_, root_mount)| root_mount.as_ref() == Some(mount))
+                .filter(|(_, mount)| {
+                    mount.as_ref().is_none_or(|mount| {
+                        member_mounts.contains(mount) || !observed_mounts.contains(mount)
+                    })
+                        // Alias ancestry cannot be proved by pathname on the
+                        // monitor. The retained worker narrows these hints by
+                        // fresh native owner and current original-path scope.
+                        || (representative.ram_reclaim.is_none()
+                            && representative.inode_reclaim.is_none()
+                            && config.scanner.cross_devices)
+                })
                 .map(|(root, _)| root.clone())
                 .collect();
             roots.sort();
             roots.dedup();
-            let pressured = tick.response.level >= PressureLevel::Orange;
-            let interval = if pressured {
-                Duration::from_secs(QUARANTINE_PRESSURE_RETRY_SECS)
-            } else {
-                QUARANTINE_SWEEP_INTERVAL
-            };
-            if roots.is_empty()
-                || self
-                    .running
-                    .as_ref()
-                    .is_some_and(|running| running.task.mount() == mount)
-                || self
-                    .last_finished
-                    .get(mount)
-                    .is_some_and(|last| now.saturating_duration_since(*last) < interval)
-            {
-                self.pending.retain(|task| task.mount() != mount);
-                continue;
-            }
-            let task = SweepTask {
-                tick: tick.clone(),
+            let cap_complete = observations_complete
+                && matches!(key, SweepKey::MaintenanceDevice(device) if responses.iter().all(
+                    |member| member.device_id != Some(device) || ordinary_maintenance(member)
+                ));
+            let allow_mutation = !config.scanner.dry_run
+                && mode == ActiveMode::Enforce
+                && member_mounts
+                    .iter()
+                    .all(|mount| !recovering_mounts.contains(*mount))
+                && (ordinary || representative.response.level >= PressureLevel::Orange);
+            tasks.push(SweepTask {
+                tick: representative,
+                maintenance_peers: members,
                 roots,
                 cap_pct: config.scanner.quarantine_max_bytes_pct,
-                allow_mutation: !recovering_mounts.contains(mount)
-                    && !config.scanner.dry_run
-                    && mode == ActiveMode::Enforce
-                    && (!(tick.ram_reclaim.is_some() || tick.inode_reclaim.is_some()) || pressured),
+                cap_complete,
+                allow_mutation,
                 observed_at: now,
-                first_root: self.next_root.get(mount).copied().unwrap_or(0),
+                first_root: self.next_root.get(&key).copied().unwrap_or(0),
                 policy_transitions,
-            };
-            if let Some(pending) = self.pending.iter_mut().find(|task| task.mount() == mount) {
-                // Fresh observation, same queue position: a busy mount cannot
-                // continually reinsert itself ahead of its waiting peers.
-                *pending = task;
-            } else {
-                self.pending.push_back(task);
-            }
+            });
         }
+        tasks
     }
 
     pub(super) fn start(
@@ -429,15 +587,13 @@ impl QuarantineSweeper {
         else {
             return;
         };
-        let Some(mut task) = self.pending.remove(index) else {
+        let Some(task) = self.pending.remove(index) else {
             return;
         };
         let deadline = task.observed_at + Duration::from_secs(QUARANTINE_FIRST_CHANCE_SECS);
         if now >= deadline {
             return;
         }
-        let offset = task.first_root % task.roots.len();
-        task.roots.rotate_left(offset);
         context.admitted_policy_transitions = task.policy_transitions;
         let lease = SweepLease {
             generation: Arc::clone(&self.generation),
@@ -459,7 +615,12 @@ impl QuarantineSweeper {
             }) {
             Ok(worker) => {
                 if task.allow_mutation {
-                    first.install(task.mount().to_path_buf(), lease.clone());
+                    first.install(
+                        task.ticks()
+                            .map(|tick| tick.response.causing_mount.clone())
+                            .collect(),
+                        lease.clone(),
+                    );
                 }
                 let _ = begin_tx.send(());
                 self.running = Some(RunningSweep {
@@ -470,7 +631,7 @@ impl QuarantineSweeper {
             }
             Err(error) => {
                 lease.cancel();
-                self.last_finished.insert(task.mount().to_path_buf(), now);
+                self.last_finished.insert(task.key(), now);
                 eprintln!("[SBH-QUARANTINE] worker could not start: {error}");
             }
         }
@@ -495,6 +656,109 @@ pub(super) struct QuarantineSweepContext {
     regret: Arc<SharedRegret>,
     logger: ActivityLoggerHandle,
     shutdown: Arc<AtomicBool>,
+}
+
+/// Native observations are captured on the retained worker. A shared byte
+/// allowance never turns one mount label's policy into another label's grant.
+struct SweepMountBinding {
+    directory: crate::monitor::fs_stats::ObservedDirectory,
+    owner: crate::platform::pal::MountPoint,
+    lookup: PathBuf,
+    capacity: u64,
+}
+
+impl SweepMountBinding {
+    fn capture(tick: &MountTickResponse, platform: &dyn Platform) -> Option<Self> {
+        use crate::monitor::fs_stats::ObservedDirectory;
+
+        let mount = &tick.response.causing_mount;
+        let directory = ObservedDirectory::collect(mount)?;
+        if tick
+            .device_id
+            .is_some_and(|device| device != directory.identity.device_id)
+            || (cfg!(target_os = "linux") && directory.kernel_mount_id.is_none())
+        {
+            return None;
+        }
+        let owner = platform.mount_identity(mount).ok()?;
+        if owner.path != *mount {
+            return None;
+        }
+        let lookup = platform.observe_mount_lookup_path(mount).ok()?;
+        let mut binding = Self {
+            directory,
+            owner,
+            lookup,
+            capacity: 0,
+        };
+        binding.capacity = binding.current(platform)?.total_bytes;
+        Some(binding)
+    }
+
+    fn current(&self, platform: &dyn Platform) -> Option<crate::platform::pal::FsStats> {
+        use crate::monitor::fs_stats::ObservedDirectory;
+
+        let bound = || {
+            ObservedDirectory::collect(&self.owner.path).as_ref() == Some(&self.directory)
+                && platform.mount_identity(&self.owner.path).ok().as_ref() == Some(&self.owner)
+                && platform
+                    .observe_mount_lookup_path(&self.owner.path)
+                    .ok()
+                    .as_ref()
+                    == Some(&self.lookup)
+        };
+        if !bound() {
+            return None;
+        }
+        let stats = platform.fs_stats(&self.owner.path).ok()?;
+        (stats.mount_point == self.owner.path
+            && stats.fs_type == self.owner.fs_type
+            && stats.total_bytes > 0
+            && stats.free_bytes <= stats.total_bytes
+            && stats.available_bytes <= stats.free_bytes
+            && bound())
+        .then_some(stats)
+    }
+
+    fn contains_store(&self, store: &QuarantineStore, platform: &dyn Platform) -> bool {
+        use crate::monitor::fs_stats::ObservedDirectory;
+
+        let Some(directory) = ObservedDirectory::collect(store.root()) else {
+            return false;
+        };
+        directory.identity.device_id == self.directory.identity.device_id
+            && directory.kernel_mount_id == self.directory.kernel_mount_id
+            && platform.mount_identity(store.root()).ok().as_ref() == Some(&self.owner)
+    }
+}
+
+struct SweepStores {
+    stores: Vec<QuarantineStore>,
+    owners: HashMap<PathBuf, PathBuf>,
+    mounts: HashMap<PathBuf, SweepMountBinding>,
+    scope: Option<crate::scanner::quarantine::QuarantineScope>,
+    issues: Vec<crate::scanner::quarantine::QuarantineInventoryIssue>,
+    cap_bytes: Option<u64>,
+}
+
+impl SweepStores {
+    fn binding(&self, store: &QuarantineStore) -> Option<&SweepMountBinding> {
+        self.mounts.get(self.owners.get(store.root())?)
+    }
+
+    fn capacity_current(&self, platform: &dyn Platform) -> bool {
+        self.mounts.values().all(|binding| {
+            binding
+                .current(platform)
+                .is_some_and(|stats| !stats.is_readonly && stats.total_bytes == binding.capacity)
+        })
+    }
+
+    fn current(&self, platform: &dyn Platform) -> bool {
+        self.mounts
+            .values()
+            .all(|binding| binding.current(platform).is_some())
+    }
 }
 
 /// The original namespace remains the operator's protection boundary after a
@@ -728,12 +992,152 @@ impl QuarantineSweepContext {
         Ok(())
     }
 
-    fn record_drain(&self, task: &SweepTask, root: &Path, why: &str, mut drained: DrainOutcome) {
+    fn prepare_stores(&self, task: &SweepTask, lease: Option<&SweepLease>) -> SweepStores {
+        use crate::scanner::quarantine::{QuarantineInventoryIssue, QuarantineScope};
+
+        let mut prepared = SweepStores {
+            stores: Vec::new(),
+            owners: HashMap::new(),
+            mounts: HashMap::new(),
+            scope: (!task.resource_scoped()).then(|| {
+                QuarantineScope::capture(&task.roots, self.admitted_scanner.cross_devices)
+            }),
+            issues: Vec::new(),
+            cap_bytes: None,
+        };
+        for tick in task.ticks() {
+            let mount = &tick.response.causing_mount;
+            if !self.current(lease) {
+                break;
+            }
+            match SweepMountBinding::capture(tick, self.platform.as_ref()) {
+                Some(binding) => {
+                    prepared.mounts.insert(mount.clone(), binding);
+                }
+                None => prepared.issues.push(QuarantineInventoryIssue {
+                    path: mount.clone(),
+                    error: "quarantine mount identity or capacity could not be verified".into(),
+                }),
+            }
+        }
+        let mut candidates = Vec::new();
+        if let Some(scope) = &prepared.scope {
+            for tick in task.ticks() {
+                if !self.current(lease) {
+                    break;
+                }
+                let Some(binding) = prepared.mounts.get(&tick.response.causing_mount) else {
+                    continue;
+                };
+                let discovery = scope.stores_for_mount(
+                    &binding.owner.path,
+                    Some(binding.directory.identity.device_id),
+                );
+                candidates.extend(discovery.stores);
+                prepared.issues.extend(discovery.issues);
+            }
+        } else {
+            // RAM/inode requests retain their exact admitted root set and
+            // resource allowance; ordinary fallback discovery cannot widen it.
+            candidates.extend(task.roots.iter().map(|root| QuarantineStore::under(root)));
+        }
+        for store in candidates {
+            if !self.current(lease) || prepared.owners.contains_key(store.root()) {
+                continue;
+            }
+            match std::fs::symlink_metadata(store.root()) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    prepared.issues.push(QuarantineInventoryIssue {
+                        path: store.root().to_path_buf(),
+                        error: error.to_string(),
+                    });
+                    continue;
+                }
+                Ok(_) => {}
+            }
+            let owner = prepared.mounts.values().find(|binding| {
+                binding.contains_store(&store, self.platform.as_ref())
+                    && binding.current(self.platform.as_ref()).is_some()
+            });
+            if let Some(binding) = owner {
+                prepared
+                    .owners
+                    .insert(store.root().to_path_buf(), binding.owner.path.clone());
+                prepared.stores.push(store);
+            } else {
+                prepared.issues.push(QuarantineInventoryIssue {
+                    path: store.root().to_path_buf(),
+                    error: "quarantine store no longer belongs to an admitted mount".into(),
+                });
+            }
+        }
+        if task.cap_complete
+            && prepared.issues.is_empty()
+            && prepared.mounts.len() == task.ticks().count()
+            && let Some(first) = prepared.mounts.values().next()
+            && prepared.mounts.values().all(|binding| {
+                binding.capacity == first.capacity
+                    && binding.directory.identity.device_id == first.directory.identity.device_id
+            })
+            && prepared.capacity_current(self.platform.as_ref())
+        {
+            prepared.cap_bytes =
+                Some((first.capacity / 100).saturating_mul(u64::from(task.cap_pct)));
+        }
+        if !prepared.stores.is_empty() {
+            let offset = task.first_root % prepared.stores.len();
+            prepared.stores.rotate_left(offset);
+        }
+        prepared
+    }
+
+    fn authorize_scoped_record(
+        &self,
+        prepared: &SweepStores,
+        store: &QuarantineStore,
+        record: &QuarantineRecord,
+    ) -> std::result::Result<(), SkipReason> {
+        if let Some(scope) = &prepared.scope {
+            let scanner = self.scanner.read().clone();
+            scope.authorize_record(store, record, &scanner.root_paths, scanner.cross_devices)?;
+            if !scanner_mutation_scope_matches(&scanner, &self.scanner.read(), false) {
+                return Err(SkipReason::PolicyChanged);
+            }
+        }
+        self.authorize_record_policy(record)
+    }
+
+    fn authorize_store(
+        &self,
+        prepared: &SweepStores,
+        store: &QuarantineStore,
+        record: &QuarantineRecord,
+    ) -> std::result::Result<(), SkipReason> {
+        let binding = prepared.binding(store).ok_or(SkipReason::PolicyChanged)?;
+        if record.device_id != binding.directory.identity.device_id
+            || !binding.contains_store(store, self.platform.as_ref())
+            || binding
+                .current(self.platform.as_ref())
+                .is_none_or(|stats| stats.is_readonly)
+        {
+            return Err(SkipReason::PolicyChanged);
+        }
+        self.authorize_scoped_record(prepared, store, record)
+    }
+
+    fn record_drain(
+        &self,
+        tick: &MountTickResponse,
+        root: &Path,
+        why: &str,
+        mut drained: DrainOutcome,
+    ) {
         for completion in drained.completed.drain(..) {
-            if let Some(relief) = &task.tick.ram_reclaim {
+            if let Some(relief) = &tick.ram_reclaim {
                 relief.record_unlinked_bytes(completion.record.size_bytes);
             }
-            if let Some(relief) = &task.tick.inode_reclaim {
+            if let Some(relief) = &tick.inode_reclaim {
                 relief.record_unlinked();
             }
             self.regret.note_quarantine_purged(&completion);
@@ -747,7 +1151,7 @@ impl QuarantineSweepContext {
                 drained.entries,
                 if drained.entries == 1 { "y" } else { "ies" },
                 drained.bytes,
-                task.tick.response.level,
+                tick.response.level,
             );
             eprintln!("[SBH-QUARANTINE] {message}");
             self.logger.send(ActivityEvent::Info { message });
@@ -768,25 +1172,21 @@ impl QuarantineSweepContext {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn run_maintenance(
         &self,
         task: &SweepTask,
+        prepared: &SweepStores,
         lease: Option<&SweepLease>,
         now_unix: u64,
-        cap_bytes: Option<u64>,
         allow_mutation: bool,
     ) -> SweepResult {
-        let stores: Vec<_> = task
-            .roots
-            .iter()
-            .map(|root| QuarantineStore::under(root))
-            .collect();
         let approved_mode = self.policy.lock().mode();
         let mut recovery_incidents = Vec::new();
         let swept = sweep_maintenance_stores(
-            &stores,
+            &prepared.stores,
             now_unix,
-            cap_bytes,
+            prepared.cap_bytes,
             task.tick.device_id,
             if allow_mutation {
                 DEFAULT_DRAIN_WORK
@@ -794,18 +1194,51 @@ impl QuarantineSweepContext {
                 0
             },
             &|| self.current(lease),
-            &mut |_, record| {
+            &mut |store, record| {
+                let Some(owner) = prepared.owners.get(store.root()) else {
+                    return false;
+                };
+                let Some(tick) = task
+                    .ticks()
+                    .find(|tick| &tick.response.causing_mount == owner)
+                else {
+                    return false;
+                };
                 self.current(lease)
-                    && self.authorize_record_policy(record).is_ok()
-                    && self.current(lease)
-            },
-            &mut |store, _| {
-                self.current(lease)
+                    && self.authorize_store(prepared, store, record).is_ok()
                     && self
                         .authorize_maintenance(
-                            task.mount(),
+                            owner,
                             store.root(),
-                            task.tick.response.level,
+                            tick.response.level,
+                            approved_mode,
+                        )
+                        .is_ok()
+                    && self.current(lease)
+            },
+            &mut |store, record| {
+                let Some(owner) = prepared.owners.get(store.root()) else {
+                    return false;
+                };
+                let Some(tick) = task
+                    .ticks()
+                    .find(|tick| &tick.response.causing_mount == owner)
+                else {
+                    return false;
+                };
+                self.current(lease)
+                    && self.authorize_store(prepared, store, record).is_ok()
+                    // Expiry has independent authority. Still-recoverable
+                    // entries require the complete, unchanged volume capacity
+                    // that justified their admission to this shared cap.
+                    && (record.expires_at <= now_unix
+                        || (prepared.cap_bytes.is_some()
+                            && prepared.capacity_current(self.platform.as_ref())))
+                    && self
+                        .authorize_maintenance(
+                            owner,
+                            store.root(),
+                            tick.response.level,
                             approved_mode,
                         )
                         .is_ok()
@@ -815,14 +1248,37 @@ impl QuarantineSweepContext {
                 recovery_incidents.push(self.publish_recovery_failure(failure));
             },
         );
+        let mut complete = prepared.issues.is_empty()
+            && swept.held_bytes.is_some()
+            && self.current(lease)
+            && prepared.current(self.platform.as_ref());
+        let mut totals: HashMap<_, Option<u64>> = task
+            .ticks()
+            .map(|tick| (tick.response.causing_mount.clone(), Some(0)))
+            .collect();
         for store in swept.stores {
-            self.record_drain(task, &store.root, store.reason, store.drained);
+            let Some(owner) = prepared.owners.get(&store.root) else {
+                complete = false;
+                continue;
+            };
+            if let Some(total) = totals.get_mut(owner) {
+                *total = total
+                    .zip(store.held_bytes)
+                    .map(|(sum, bytes)| sum.saturating_add(bytes));
+                complete &= total.is_some();
+            }
+            if let Some(tick) = task
+                .ticks()
+                .find(|tick| &tick.response.causing_mount == owner)
+            {
+                self.record_drain(tick, &store.root, store.reason, store.drained);
+            }
         }
-        if let Some(issue) = swept.issues.first() {
+        if let Some(issue) = prepared.issues.first().or_else(|| swept.issues.first()) {
             let message = format!(
                 "quarantine inventory on {} is incomplete ({} issue(s)); first issue at {}: {}; total held bytes are unknown and size-cap purges are deferred",
                 task.mount().display(),
-                swept.issues.len(),
+                prepared.issues.len() + swept.issues.len(),
                 issue.path.display(),
                 issue.error,
             );
@@ -830,14 +1286,27 @@ impl QuarantineSweepContext {
             self.logger.send(ActivityEvent::Info { message });
         }
         SweepResult {
-            held_bytes: swept.held_bytes,
-            attempted: allow_mutation && !stores.is_empty(),
+            held_bytes: complete
+                .then(|| totals.get(task.mount()).copied().flatten())
+                .flatten(),
+            peer_held_bytes: task
+                .maintenance_peers
+                .iter()
+                .map(|tick| {
+                    let mount = tick.response.causing_mount.clone();
+                    let held = complete
+                        .then(|| totals.get(&mount).copied().flatten())
+                        .flatten();
+                    (mount, held)
+                })
+                .collect(),
+            attempted: allow_mutation && !prepared.stores.is_empty(),
             // Reading every store does not mean the shared work budget reached
             // every store's expired payloads. Rotate one root so a large first
             // store cannot starve its peers on every maintenance pass.
             next_root_advance: 1,
             finished_at: Some(Instant::now()),
-            authorized_at_finish: self.current(lease),
+            authorized_at_finish: self.current(lease) && prepared.current(self.platform.as_ref()),
             recovery_incidents,
         }
     }
@@ -851,23 +1320,13 @@ impl QuarantineSweepContext {
         let now_unix = SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |duration| duration.as_secs());
-        let cap_bytes = self
-            .platform
-            .fs_stats(task.mount())
-            .ok()
-            .filter(|stats| {
-                stats.mount_point == task.mount()
-                    && !stats.is_readonly
-                    && stats.total_bytes > 0
-                    && stats.free_bytes <= stats.total_bytes
-                    && stats.available_bytes <= stats.free_bytes
-            })
-            .map(|stats| (stats.total_bytes / 100).saturating_mul(u64::from(task.cap_pct)));
+        let prepared = self.prepare_stores(task, lease);
         let approved_mode = self.policy.lock().mode();
         let allow_mutation = task.allow_mutation
             && approved_mode == ActiveMode::Enforce
             && !self.scanner.read().dry_run
-            && (task.tick.inode_reclaim.is_some()
+            && (!task.pressured()
+                || task.tick.inode_reclaim.is_some()
                 || !self.executor.compression_first.defers_mount(
                     task.mount(),
                     task.tick.response.level,
@@ -877,16 +1336,16 @@ impl QuarantineSweepContext {
             // The configured cap belongs to this monitored filesystem, not
             // independently to each root. The same aggregate inventory also
             // keeps observation-only totals honest and deduplicates aliases.
-            return self.run_maintenance(task, lease, now_unix, cap_bytes, allow_mutation);
+            return self.run_maintenance(task, &prepared, lease, now_unix, allow_mutation);
         }
-        let mut held = Some(0_u64);
-        for root in &task.roots {
+        let mut held = prepared.issues.is_empty().then_some(0_u64);
+        for store in &prepared.stores {
             if !self.current(lease) {
                 held = None;
                 break;
             }
             result.next_root_advance += 1;
-            let store = QuarantineStore::under(root);
+            let root = store.root();
             let approved_mode = self.policy.lock().mode();
             if !task.allow_mutation
                 || approved_mode != ActiveMode::Enforce
@@ -928,6 +1387,9 @@ impl QuarantineSweepContext {
             let mut bytes_before_active = 0u64;
             let select = |record: &QuarantineRecord| {
                 self.current(lease)
+                    && self
+                        .authorize_scoped_record(&prepared, store, record)
+                        .is_ok()
                     && self.authorize_resource_record(&task.tick, record).is_ok()
                     && self.current(lease)
             };
@@ -954,8 +1416,10 @@ impl QuarantineSweepContext {
                 {
                     return false;
                 }
-                self.authorize_pressure(&task.tick, &store, record, approved_mode)
-                    .is_ok()
+                self.authorize_store(&prepared, store, record).is_ok()
+                    && self
+                        .authorize_pressure(&task.tick, store, record, approved_mode)
+                        .is_ok()
                     && self.current(lease)
             };
             let mut recovery_incident = None;
@@ -972,7 +1436,7 @@ impl QuarantineSweepContext {
             ) {
                 Ok(swept) => {
                     held = held.map(|sum| sum.saturating_add(swept.held_bytes));
-                    self.record_drain(task, root, swept.reason, swept.drained);
+                    self.record_drain(&task.tick, root, swept.reason, swept.drained);
                 }
                 Err(error) => {
                     held = None;
@@ -991,20 +1455,21 @@ impl QuarantineSweepContext {
                 break;
             }
         }
-        if held.is_some() && self.current(lease) {
+        if self.current(lease) {
             // Pressure selection deliberately retains its record-specific
             // recovery authority. Its best-effort record projection cannot
             // prove the remaining total when damaged metadata exists, so
             // publish a fresh complete, alias-deduplicated inventory instead.
-            let inventory = self.run_maintenance(task, lease, now_unix, None, false);
-            held = inventory.held_bytes;
+            let inventory = self.run_maintenance(task, &prepared, lease, now_unix, false);
+            held = held.and(inventory.held_bytes);
             result
                 .recovery_incidents
                 .extend(inventory.recovery_incidents);
         }
         result.held_bytes = held;
         result.finished_at = Some(Instant::now());
-        result.authorized_at_finish = self.current(lease);
+        result.authorized_at_finish =
+            self.current(lease) && prepared.current(self.platform.as_ref());
         result
     }
 
@@ -1019,8 +1484,10 @@ impl QuarantineSweepContext {
     ) -> QuarantineSweepCompletion {
         let task = SweepTask {
             tick: tick.clone(),
+            maintenance_peers: Vec::new(),
             roots,
             cap_pct: config.scanner.quarantine_max_bytes_pct,
+            cap_complete: true,
             allow_mutation: !config.scanner.dry_run
                 && self.policy.lock().mode() == ActiveMode::Enforce
                 && (!(tick.ram_reclaim.is_some() || tick.inode_reclaim.is_some())
@@ -1033,6 +1500,7 @@ impl QuarantineSweepContext {
         QuarantineSweepCompletion {
             mount: task.mount().to_path_buf(),
             held_bytes: result.held_bytes,
+            peer_held_bytes: result.peer_held_bytes,
             attempted: result.attempted,
             recovery_incidents: result.recovery_incidents,
         }
@@ -1091,19 +1559,19 @@ mod tests {
             config.policy.initial_mode = ActiveMode::Enforce;
             let platform = MockPlatform::new(
                 vec![MountPoint {
-                    path: PathBuf::from("/"),
+                    path: base.to_path_buf(),
                     device: "mock".to_string(),
                     fs_type: "mockfs".to_string(),
                     is_ram_backed: false,
                 }],
                 HashMap::from([(
-                    PathBuf::from("/"),
+                    base.to_path_buf(),
                     FsStats {
                         total_bytes: 100 << 30,
                         free_bytes: available,
                         available_bytes: available,
                         fs_type: "mockfs".to_string(),
-                        mount_point: PathBuf::from("/"),
+                        mount_point: base.to_path_buf(),
                         is_readonly: false,
                     },
                 )]),
@@ -1192,7 +1660,7 @@ mod tests {
         }
 
         fn sweep_at(&self, level: PressureLevel) -> QuarantineSweepCompletion {
-            let tick = self.tick(level, Path::new("/"));
+            let tick = self.tick(level, self.directory.path());
             QuarantineSweepContext::new(&self.daemon).run_inline(
                 &tick,
                 vec![self.root.clone()],
@@ -1245,7 +1713,7 @@ mod tests {
                 None,
             )
             .unwrap();
-        let tick = fixture.tick(PressureLevel::Green, Path::new("/"));
+        let tick = fixture.tick(PressureLevel::Green, fixture.directory.path());
         let completion = QuarantineSweepContext::new(&fixture.daemon).run_inline(
             &tick,
             vec![fixture.root.clone(), peer],
@@ -1256,6 +1724,247 @@ mod tests {
         assert!(completion.recovery_incidents.is_empty());
         assert!(!old.quarantine_path.exists());
         assert_eq!(fs::read(&new.quarantine_path).unwrap(), b"new");
+    }
+
+    fn volume_platform(mounts: &[(PathBuf, u64)]) -> MockPlatform {
+        MockPlatform::new(
+            mounts
+                .iter()
+                .map(|(path, _)| MountPoint {
+                    path: path.clone(),
+                    device: "shared-device".into(),
+                    fs_type: "mockfs".into(),
+                    is_ram_backed: false,
+                })
+                .collect(),
+            mounts
+                .iter()
+                .map(|(path, capacity)| {
+                    (
+                        path.clone(),
+                        FsStats {
+                            total_bytes: *capacity,
+                            free_bytes: capacity * 9 / 10,
+                            available_bytes: capacity * 9 / 10,
+                            fs_type: "mockfs".into(),
+                            mount_point: path.clone(),
+                            is_readonly: false,
+                        },
+                    )
+                })
+                .collect(),
+            MemoryInfo {
+                total_bytes: 64 << 30,
+                available_bytes: 32 << 30,
+                swap_total_bytes: 8 << 30,
+                swap_free_bytes: 8 << 30,
+            },
+            PlatformPaths::default(),
+        )
+        .with_temp_dirs(Vec::new())
+        .with_cache_roots(Vec::new())
+    }
+
+    fn observed_task(
+        fixture: &Fixture,
+        ticks: &[MountTickResponse],
+        roots: &[(PathBuf, Option<PathBuf>)],
+    ) -> SweepTask {
+        let mut sweeper = QuarantineSweeper::default();
+        let policy = fixture.daemon.policy_engine.lock();
+        sweeper.observe(
+            ticks,
+            roots,
+            &HashSet::new(),
+            &fixture.daemon.config,
+            (policy.mode(), policy.transitions_total()),
+            Instant::now(),
+        );
+        assert_eq!(sweeper.pending.len(), 1);
+        sweeper.pending.pop_front().unwrap()
+    }
+
+    fn grouped_fixture() -> (Fixture, SweepTask, QuarantineRecord, QuarantineRecord) {
+        let mut fixture = Fixture::new(false);
+        let mount = fixture.directory.path().to_path_buf();
+        let peer_mount = mount.join("peer-mount");
+        let peer_root = peer_mount.join("scan");
+        fs::create_dir_all(&peer_root).unwrap();
+        fixture.daemon.platform = Arc::new(volume_platform(&[
+            (mount.clone(), 100_000),
+            (peer_mount.clone(), 100_000),
+        ]));
+        let mut config = fixture.daemon.config.clone();
+        config.scanner.root_paths.push(peer_root.clone());
+        config.scanner.quarantine_max_bytes_pct = 5;
+        fixture.daemon.apply_config_reload(Ok(config));
+        let older_source = peer_root.join("old.o");
+        let newer_source = fixture.root.join("new.o");
+        fs::write(&older_source, b"old").unwrap();
+        fs::write(&newer_source, b"new").unwrap();
+        let older = QuarantineStore::under(&peer_root)
+            .quarantine(
+                &older_source,
+                "a-old",
+                4_000,
+                Duration::from_hours(24),
+                None,
+            )
+            .unwrap();
+        let newer = QuarantineStore::under(&fixture.root)
+            .quarantine(
+                &newer_source,
+                "z-new",
+                4_000,
+                Duration::from_hours(24),
+                None,
+            )
+            .unwrap();
+        let mut ticks = vec![
+            fixture.tick(PressureLevel::Green, &mount),
+            fixture.tick(PressureLevel::Green, &peer_mount),
+        ];
+        for tick in &mut ticks {
+            tick.device_id = Some(older.device_id);
+        }
+        let task = observed_task(
+            &fixture,
+            &ticks,
+            &[
+                (fixture.root.clone(), Some(mount)),
+                (peer_root, Some(peer_mount)),
+            ],
+        );
+        (fixture, task, older, newer)
+    }
+
+    #[test]
+    fn fallback_sweeps_reach_a_missing_whole_root_without_purging_unrelated_records() {
+        for mode in ["ttl", "cap", "pressure"] {
+            let fixture = Fixture::new(mode == "pressure");
+            let base = fixture.directory.path();
+            fs::write(fixture.root.join("payload.bin"), b"retained").unwrap();
+            let unrelated_source = base.join("unselected.o");
+            fs::write(&unrelated_source, b"other").unwrap();
+            let store = QuarantineStore::under(base);
+            let unrelated = store
+                .quarantine(
+                    &unrelated_source,
+                    "a-unrelated",
+                    5,
+                    Duration::from_hours(24),
+                    None,
+                )
+                .unwrap();
+            let selected = store
+                .quarantine(
+                    &fixture.root,
+                    "b-selected",
+                    8,
+                    if mode == "ttl" {
+                        Duration::ZERO
+                    } else {
+                        Duration::from_hours(24)
+                    },
+                    None,
+                )
+                .unwrap();
+            assert!(!fixture.root.exists());
+            let mut tick = fixture.tick(
+                if mode == "pressure" {
+                    PressureLevel::Critical
+                } else {
+                    PressureLevel::Green
+                },
+                base,
+            );
+            tick.device_id = Some(selected.device_id);
+            let task = observed_task(&fixture, &[tick], &[(fixture.root.clone(), None)]);
+            let result = QuarantineSweepContext::new(&fixture.daemon).run(&task, None);
+            assert!(result.attempted && result.authorized_at_finish, "{mode}");
+            assert_eq!(result.held_bytes, Some(5), "{mode}");
+            assert!(!selected.quarantine_path.exists(), "{mode}");
+            assert_eq!(
+                fs::read(&unrelated.quarantine_path).unwrap(),
+                b"other",
+                "{mode}"
+            );
+        }
+    }
+
+    #[test]
+    fn grouped_mount_labels_apply_one_cap_and_publish_each_store_once() {
+        let (fixture, task, older, newer) = grouped_fixture();
+        assert!(task.cap_complete);
+        assert_eq!(task.maintenance_peers.len(), 1);
+        let result = QuarantineSweepContext::new(&fixture.daemon).run(&task, None);
+        assert!(result.authorized_at_finish);
+        assert_eq!(result.held_bytes, Some(4_000));
+        assert_eq!(
+            result.peer_held_bytes,
+            vec![(
+                task.maintenance_peers[0].response.causing_mount.clone(),
+                Some(0),
+            )]
+        );
+        assert!(!older.quarantine_path.exists());
+        assert_eq!(fs::read(&newer.quarantine_path).unwrap(), b"new");
+    }
+
+    #[test]
+    fn grouped_capacity_mismatch_or_resize_retains_unexpired_payloads() {
+        for resized in [false, true] {
+            let (mut fixture, task, older, newer) = grouped_fixture();
+            let mount = task.mount().to_path_buf();
+            let peer = task.maintenance_peers[0].response.causing_mount.clone();
+            if !resized {
+                fixture.daemon.platform = Arc::new(volume_platform(&[
+                    (mount.clone(), 100_000),
+                    (peer.clone(), 200_000),
+                ]));
+            }
+            let mut context = QuarantineSweepContext::new(&fixture.daemon);
+            let prepared = context.prepare_stores(&task, None);
+            assert_eq!(prepared.cap_bytes.is_some(), resized);
+            if resized {
+                context.platform = Arc::new(volume_platform(&[
+                    (mount, 200_000),
+                    (peer.clone(), 200_000),
+                ]));
+            }
+            let now = SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            let result = context.run_maintenance(&task, &prepared, None, now, true);
+            assert_eq!(result.held_bytes, Some(4_000));
+            assert_eq!(result.peer_held_bytes, vec![(peer, Some(4_000))]);
+            assert!(older.quarantine_path.exists());
+            assert!(newer.quarantine_path.exists());
+        }
+    }
+
+    #[test]
+    fn grouped_maintenance_keeps_a_peers_policy_without_starving_an_allowed_store() {
+        let (mut fixture, mut task, older, newer) = grouped_fixture();
+        let mut config = fixture.daemon.config.clone();
+        config.behavior = peer_behavior(PressureLevel::Yellow, CleanupAction::IdentifyOnly);
+        fixture.daemon.apply_config_reload(Ok(config));
+        task.maintenance_peers[0].response.level = PressureLevel::Yellow;
+        task.maintenance_peers[0].filesystem_response.level = PressureLevel::Yellow;
+        let context = QuarantineSweepContext::new(&fixture.daemon);
+        task.policy_transitions = context.admitted_policy_transitions;
+        let result = context.run(&task, None);
+        assert_eq!(result.held_bytes, Some(0));
+        assert_eq!(
+            result.peer_held_bytes,
+            vec![(
+                task.maintenance_peers[0].response.causing_mount.clone(),
+                Some(4_000),
+            )]
+        );
+        assert_eq!(fs::read(&older.quarantine_path).unwrap(), b"old");
+        assert!(!newer.quarantine_path.exists());
     }
 
     #[test]
@@ -1354,9 +2063,11 @@ mod tests {
         let context = QuarantineSweepContext::new(&fixture.daemon);
         let now = Instant::now();
         let task = SweepTask {
-            tick: fixture.tick(PressureLevel::Critical, Path::new("/")),
+            tick: fixture.tick(PressureLevel::Critical, fixture.directory.path()),
+            maintenance_peers: Vec::new(),
             roots: vec![fixture.root.clone()],
             cap_pct: 0,
+            cap_complete: true,
             allow_mutation: true,
             observed_at: now,
             first_root: 0,
@@ -1389,7 +2100,7 @@ mod tests {
             .daemon
             .shared_executor_config
             .quarantine_first
-            .install(PathBuf::from("/"), lease.clone());
+            .install(vec![fixture.directory.path().to_path_buf()], lease.clone());
         fixture.daemon.quarantine_sweeper.running = Some(RunningSweep {
             task,
             lease,
@@ -1468,8 +2179,9 @@ mod tests {
         };
         let key = match level {
             PressureLevel::Green => "normal_green",
+            PressureLevel::Yellow => "normal_yellow",
             PressureLevel::Orange => "normal_orange",
-            _ => panic!("fixture uses only Green and Orange peers"),
+            _ => panic!("fixture uses only Green, Yellow and Orange peers"),
         };
         let mode = BehaviorDispatchTable::default().mode_for(MemoryPressureLevel::Normal, level);
         config.cells.insert(
@@ -1617,7 +2329,7 @@ mod tests {
                 );
                 let global_mode = fixture.daemon.behavior_state.mode;
                 let context = QuarantineSweepContext::new(&fixture.daemon);
-                let tick = fixture.tick(level, Path::new("/"));
+                let tick = fixture.tick(level, fixture.directory.path());
                 let mut calls = 0usize;
                 let gate = |record: &QuarantineRecord| {
                     calls += 1;
@@ -1640,7 +2352,7 @@ mod tests {
                     } else {
                         context
                             .authorize_maintenance(
-                                Path::new("/"),
+                                fixture.directory.path(),
                                 store.root(),
                                 level,
                                 ActiveMode::Enforce,
@@ -1895,5 +2607,445 @@ mod tests {
         );
         assert_eq!(fixture.sweep(true).held_bytes, Some(0));
         assert!(!missing.quarantine_path.exists());
+    }
+
+    fn scheduler_fixture() -> (
+        Fixture,
+        Vec<MountTickResponse>,
+        Vec<(PathBuf, Option<PathBuf>)>,
+        Config,
+    ) {
+        let fixture = Fixture::new(false);
+        let device = crate::scanner::walker::device_id(&fs::metadata(&fixture.root).unwrap());
+        let mut ticks = Vec::new();
+        let mut roots = Vec::new();
+        for name in ["a-mount", "b-mount"] {
+            let mount = fixture.directory.path().join(name);
+            let root = mount.join("scan");
+            fs::create_dir_all(&root).unwrap();
+            let mut tick = fixture.tick(PressureLevel::Green, &mount);
+            tick.device_id = Some(device);
+            ticks.push(tick);
+            roots.push((root, Some(mount)));
+        }
+        let mut config = fixture.daemon.config.clone();
+        config.scanner.cross_devices = false;
+        config.scanner.root_paths = roots.iter().map(|(root, _)| root.clone()).collect();
+        (fixture, ticks, roots, config)
+    }
+
+    #[test]
+    fn maintenance_scheduler_groups_native_device_labels_and_keeps_missing_root_hints() {
+        let (fixture, mut ticks, mut roots, mut config) = scheduler_fixture();
+        let device = ticks[0].device_id.unwrap();
+        ticks[1].response.level = PressureLevel::Yellow;
+        let absent = fixture.directory.path().join("moved-whole-root");
+        roots.push((absent.clone(), None));
+        config.scanner.root_paths.push(absent.clone());
+        let unrelated = fixture.directory.path().join("other-device");
+        let unrelated_root = unrelated.join("scan");
+        let mut other = fixture.tick(PressureLevel::Green, &unrelated);
+        other.device_id = Some(device.wrapping_add(1));
+        ticks.push(other);
+        roots.push((unrelated_root.clone(), Some(unrelated.clone())));
+        config.scanner.root_paths.push(unrelated_root.clone());
+        let mut sweeper = QuarantineSweeper::default();
+        let now = Instant::now();
+        sweeper.observe(
+            &ticks,
+            &roots,
+            &HashSet::new(),
+            &config,
+            (ActiveMode::Enforce, 0),
+            now,
+        );
+        assert_eq!(sweeper.pending.len(), 2);
+        let group = sweeper.pending.front().unwrap();
+        assert_eq!(group.key(), SweepKey::MaintenanceDevice(device));
+        assert_eq!(group.mount(), ticks[0].response.causing_mount);
+        assert_eq!(group.maintenance_peers.len(), 1);
+        assert_eq!(
+            group.maintenance_peers[0].response.level,
+            PressureLevel::Yellow
+        );
+        assert!(
+            group.cap_complete,
+            "the worker can prove a moved root's fallback store"
+        );
+        assert!(group.roots.contains(&absent));
+        assert!(!group.roots.contains(&unrelated_root));
+        let order: Vec<_> = sweeper.pending.iter().map(SweepTask::key).collect();
+
+        ticks.reverse();
+        sweeper.observe(
+            &ticks,
+            &roots,
+            &HashSet::new(),
+            &config,
+            (ActiveMode::Enforce, 0),
+            now,
+        );
+        assert_eq!(
+            sweeper
+                .pending
+                .iter()
+                .map(SweepTask::key)
+                .collect::<Vec<_>>(),
+            order
+        );
+        assert_eq!(sweeper.pending.front().unwrap().roots.len(), 3);
+
+        // A sampled root whose owner stopped responding may hide a same-device
+        // store. Keep the discovery hint, while withholding cap-only removal.
+        roots.last_mut().unwrap().1 = Some(fixture.directory.path().join("unobserved-mount"));
+        sweeper.observe(
+            &ticks,
+            &roots,
+            &HashSet::new(),
+            &config,
+            (ActiveMode::Enforce, 0),
+            now,
+        );
+        let group = sweeper
+            .pending
+            .iter()
+            .find(|task| task.key() == order[0])
+            .unwrap();
+        assert!(!group.cap_complete);
+        assert!(group.roots.contains(&unrelated_root));
+    }
+
+    #[test]
+    fn maintenance_scheduler_never_groups_pressure_or_resource_allowances() {
+        let (fixture, mut ticks, mut roots, mut config) = scheduler_fixture();
+        let device = ticks[0].device_id.unwrap();
+        for kind in ["disk", "ram", "inode"] {
+            let mount = fixture.directory.path().join(kind);
+            let root = mount.join("scan");
+            fs::create_dir_all(&root).unwrap();
+            let mut tick = fixture.tick(PressureLevel::Orange, &mount);
+            tick.device_id = Some(device);
+            if kind == "ram" {
+                tick.ram_reclaim = Some(RamReclaimRequest::new(
+                    mount.clone(),
+                    device,
+                    64,
+                    std::slice::from_ref(&root),
+                ));
+            } else if kind == "inode" {
+                let mut policy = config.pressure.inodes.clone();
+                policy.enabled = true;
+                tick.inode_reclaim = Some(InodeReclaimRequest::new(
+                    mount.clone(),
+                    device,
+                    10_000,
+                    2_000,
+                    3,
+                    &policy,
+                    std::slice::from_ref(&root),
+                ));
+            }
+            ticks.push(tick);
+            config.scanner.root_paths.push(root.clone());
+            roots.push((root, Some(mount)));
+        }
+        let mut sweeper = QuarantineSweeper::default();
+        sweeper.observe(
+            &ticks,
+            &roots,
+            &HashSet::new(),
+            &config,
+            (ActiveMode::Enforce, 0),
+            Instant::now(),
+        );
+        assert_eq!(sweeper.pending.len(), 4);
+        let maintenance = sweeper
+            .pending
+            .iter()
+            .find(|task| task.key() == SweepKey::MaintenanceDevice(device))
+            .unwrap();
+        assert_eq!(maintenance.maintenance_peers.len(), 1);
+        assert!(
+            !maintenance.cap_complete,
+            "separate pressure stores are not a complete cap view"
+        );
+        for tick in &ticks[2..] {
+            let task = sweeper
+                .pending
+                .iter()
+                .find(|task| task.mount() == tick.response.causing_mount)
+                .unwrap();
+            assert_eq!(
+                task.key(),
+                SweepKey::Mount(tick.response.causing_mount.clone())
+            );
+            assert!(task.maintenance_peers.is_empty());
+            assert_eq!(task.roots.len(), 1);
+            assert!(!task.cap_complete);
+            if let Some(relief) = &task.tick.ram_reclaim {
+                assert_eq!(relief.remaining_bytes(), 64);
+            }
+            if let Some(relief) = &task.tick.inode_reclaim {
+                assert_eq!(relief.remaining_artifacts(), 3);
+            }
+            assert!(!sweeper.resource_scan_waits(&tick.response.causing_mount));
+        }
+
+        // Byte-pressure passes need native discovery of a configured ancestor
+        // across devices too. A bounded RAM/inode pass cannot borrow it.
+        config.scanner.cross_devices = true;
+        sweeper.observe(
+            &ticks,
+            &roots,
+            &HashSet::new(),
+            &config,
+            (ActiveMode::Enforce, 0),
+            Instant::now(),
+        );
+        for tick in &ticks[2..] {
+            let task = sweeper
+                .pending
+                .iter()
+                .find(|task| task.mount() == tick.response.causing_mount)
+                .unwrap();
+            assert_eq!(
+                task.roots.len(),
+                if task.resource_scoped() {
+                    1
+                } else {
+                    roots.len()
+                }
+            );
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn maintenance_group_revokes_all_members_when_admission_changes() {
+        let (fixture, ticks, roots, config) = scheduler_fixture();
+        for change in [
+            "missing-peer",
+            "device",
+            "pressure",
+            "cell",
+            "new-peer",
+            "unknown",
+            "recovery",
+            "root",
+        ] {
+            let mut sweeper = QuarantineSweeper::default();
+            let now = Instant::now();
+            sweeper.observe(
+                &ticks,
+                &roots,
+                &HashSet::new(),
+                &config,
+                (ActiveMode::Enforce, 0),
+                now,
+            );
+            let mut task = sweeper.pending.pop_front().unwrap();
+            // Rotation must not make an otherwise identical observation
+            // revoke the worker's own shared-budget turn.
+            task.roots.rotate_left(1);
+            let lease = SweepLease {
+                generation: Arc::clone(&sweeper.generation),
+                admitted_generation: sweeper.generation.load(Ordering::Acquire),
+                cancelled: Arc::new(AtomicBool::new(false)),
+                deadline: now + Duration::from_secs(30),
+            };
+            let first = QuarantineFirst::default();
+            first.install(
+                task.ticks()
+                    .map(|tick| tick.response.causing_mount.clone())
+                    .collect(),
+                lease.clone(),
+            );
+            let (finish_tx, finish_rx) = bounded(1);
+            let peer = ticks[1].response.causing_mount.clone();
+            let worker = thread::spawn(move || {
+                finish_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                SweepResult {
+                    held_bytes: Some(11),
+                    peer_held_bytes: vec![(peer, Some(22))],
+                    authorized_at_finish: true,
+                    finished_at: Some(Instant::now()),
+                    ..SweepResult::default()
+                }
+            });
+            sweeper.running = Some(RunningSweep {
+                task,
+                lease: lease.clone(),
+                worker,
+            });
+            sweeper.observe(
+                &ticks,
+                &roots,
+                &HashSet::new(),
+                &config,
+                (ActiveMode::Enforce, 0),
+                now,
+            );
+            assert!(
+                lease.current(),
+                "rotation is not a namespace change: {change}"
+            );
+            for tick in &ticks {
+                assert!(first.holds_mount(&tick.response.causing_mount));
+            }
+            assert!(!first.holds_mount(&fixture.root));
+
+            let mut renewed = ticks.clone();
+            let mut updated_roots = roots.clone();
+            let mut recovering = HashSet::new();
+            match change {
+                "missing-peer" => {
+                    renewed.pop();
+                }
+                "device" => {
+                    renewed[1].device_id = Some(ticks[1].device_id.unwrap().wrapping_add(1));
+                }
+                "pressure" => {
+                    renewed[1].response.level = PressureLevel::Orange;
+                }
+                "cell" => {
+                    renewed[1].response.level = PressureLevel::Yellow;
+                }
+                "new-peer" => {
+                    let mut peer = ticks[1].clone();
+                    peer.response.causing_mount = fixture.directory.path().join("new-peer");
+                    renewed.push(peer);
+                }
+                "unknown" => {
+                    renewed[1].device_id = None;
+                }
+                "recovery" => {
+                    recovering.insert(ticks[1].response.causing_mount.clone());
+                }
+                "root" => {
+                    updated_roots[1].0 = fixture.directory.path().join("replacement-root");
+                }
+                _ => unreachable!(),
+            }
+            sweeper.observe(
+                &renewed,
+                &updated_roots,
+                &recovering,
+                &config,
+                (ActiveMode::Enforce, 0),
+                now,
+            );
+            assert!(!lease.current(), "{change}");
+            for tick in &ticks {
+                assert!(!first.holds_mount(&tick.response.causing_mount), "{change}");
+            }
+            // A recovered sample never revives a worker that lost authority.
+            sweeper.observe(
+                &ticks,
+                &roots,
+                &HashSet::new(),
+                &config,
+                (ActiveMode::Enforce, 0),
+                now,
+            );
+            assert!(!lease.current(), "{change}");
+            finish_tx.send(()).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !sweeper.finished() {
+                assert!(Instant::now() < deadline, "worker did not finish: {change}");
+                thread::yield_now();
+            }
+            let completion = sweeper.poll(&first, Instant::now()).unwrap();
+            assert_eq!(completion.held_bytes, None, "{change}");
+            assert_eq!(
+                completion.peer_held_bytes,
+                vec![(ticks[1].response.causing_mount.clone(), None)],
+                "{change}"
+            );
+            assert!(sweeper.completed_relief.is_empty());
+        }
+    }
+
+    #[test]
+    fn maintenance_group_publishes_partitions_once_and_shares_its_cooldown_and_rotation() {
+        let (_fixture, ticks, roots, config) = scheduler_fixture();
+        let mut sweeper = QuarantineSweeper::default();
+        let now = Instant::now();
+        sweeper.observe(
+            &ticks,
+            &roots,
+            &HashSet::new(),
+            &config,
+            (ActiveMode::Enforce, 0),
+            now,
+        );
+        let task = sweeper.pending.pop_front().unwrap();
+        let key = task.key();
+        let lease = SweepLease {
+            generation: Arc::clone(&sweeper.generation),
+            admitted_generation: sweeper.generation.load(Ordering::Acquire),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            deadline: now + Duration::from_secs(QUARANTINE_FIRST_CHANCE_SECS),
+        };
+        let first = QuarantineFirst::default();
+        first.install(
+            task.ticks()
+                .map(|tick| tick.response.causing_mount.clone())
+                .collect(),
+            lease.clone(),
+        );
+        let peer = ticks[1].response.causing_mount.clone();
+        let worker = thread::spawn(move || SweepResult {
+            held_bytes: Some(11),
+            peer_held_bytes: vec![(peer, Some(22))],
+            next_root_advance: 1,
+            authorized_at_finish: true,
+            finished_at: Some(Instant::now()),
+            ..SweepResult::default()
+        });
+        sweeper.running = Some(RunningSweep {
+            task,
+            lease,
+            worker,
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !sweeper.finished() {
+            assert!(Instant::now() < deadline, "worker did not finish");
+            thread::yield_now();
+        }
+        // A late poll does not expire already-finished native work. Both
+        // labels keep their own deduplicated totals, not two copies of 33.
+        let polled_at = now + Duration::from_secs(QUARANTINE_FIRST_CHANCE_SECS * 2);
+        let completion = sweeper.poll(&first, polled_at).unwrap();
+        assert_eq!(completion.mount, ticks[0].response.causing_mount);
+        assert_eq!(completion.held_bytes, Some(11));
+        assert_eq!(
+            completion.peer_held_bytes,
+            vec![(ticks[1].response.causing_mount.clone(), Some(22))]
+        );
+        assert_eq!(sweeper.last_finished.len(), 1);
+        assert_eq!(sweeper.next_root.get(&key), Some(&1));
+        assert!(sweeper.completed_relief.is_empty());
+        for tick in &ticks {
+            assert!(!first.holds_mount(&tick.response.causing_mount));
+        }
+        sweeper.observe(
+            &ticks,
+            &roots,
+            &HashSet::new(),
+            &config,
+            (ActiveMode::Enforce, 0),
+            polled_at,
+        );
+        assert!(sweeper.pending.is_empty());
+        sweeper.observe(
+            &ticks,
+            &roots,
+            &HashSet::new(),
+            &config,
+            (ActiveMode::Enforce, 0),
+            polled_at + QUARANTINE_SWEEP_INTERVAL,
+        );
+        assert_eq!(sweeper.pending.len(), 1);
+        assert_eq!(sweeper.pending.front().unwrap().first_root, 1);
     }
 }

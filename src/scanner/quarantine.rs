@@ -37,6 +37,8 @@ pub use budget::DEFAULT_DRAIN_WORK;
 use budget::PurgeBudget;
 #[cfg(feature = "daemon")]
 pub(crate) use budget::sweep_maintenance_stores;
+#[cfg(feature = "daemon")]
+pub(crate) use placement::QuarantineScope;
 #[cfg(all(target_os = "linux", any(test, feature = "daemon")))]
 pub(crate) use safety::mount_id as descriptor_mount_id;
 #[cfg(unix)]
@@ -418,6 +420,11 @@ pub struct QuarantineAnchor {
     pub store_inode: u64,
     /// Whether the admitted payload was a directory.
     pub is_directory: bool,
+    /// Source-parent inode captured from its pinned descriptor before rename.
+    /// Its device is the payload's filesystem, refreshed from the opened store.
+    /// Older manifests cannot prove an aliased fallback origin this way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_parent_inode: Option<u64>,
 }
 
 /// The record kept next to a quarantined entry.

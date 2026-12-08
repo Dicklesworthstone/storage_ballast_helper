@@ -856,6 +856,25 @@ pub struct DaemonState {
     pub exit_reason: Option<String>,
 }
 
+/// Project a complete quarantine inventory through a live daemon publication.
+/// A stale, stopped, malformed or future-dated document cannot restore old
+/// capacity claims. This validates the publication, not a new inventory probe.
+#[must_use]
+pub fn published_quarantine_bytes(
+    bytes: Option<u64>,
+    last_updated: &str,
+    stopped: bool,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<u64> {
+    let bytes = bytes?;
+    if stopped {
+        return None;
+    }
+    let updated = chrono::DateTime::parse_from_rfc3339(last_updated).ok()?;
+    let age = now.signed_duration_since(updated).to_std().ok()?;
+    (age < Duration::from_secs(DAEMON_STATE_STALE_THRESHOLD_SECS)).then_some(bytes)
+}
+
 /// Current state file schema version.
 /// One ballast pool as the daemon sees it: what the dashboard's Ballast
 /// screen lists and what a confirmed release or replenish is scoped to.

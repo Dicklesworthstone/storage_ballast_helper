@@ -4822,7 +4822,8 @@ pub struct MonitoringDaemon {
     quarantine_sweeper: QuarantineSweeper,
     /// When each mount's `[SBH-FORECAST]` calibration line was last logged.
     last_forecast_log: HashMap<PathBuf, Instant>,
-    /// Bytes held in quarantine per mount, from the last sweep
+    /// Last complete quarantine inventory per mount. Missing entries are
+    /// unknown; an incomplete sweep invalidates an earlier known total.
     /// (`state.json` `reserve_state.quarantined_bytes`).
     quarantine_held: HashMap<PathBuf, u64>,
     special_locations: SpecialLocationRegistry,
@@ -9225,36 +9226,50 @@ impl MonitoringDaemon {
                 .iter()
                 .find(|tick| tick.response.causing_mount == mount)
                 .and_then(|tick| tick.inode_pressure.clone());
-            let quarantined_bytes = self.quarantine_held.get(&mount).copied().unwrap_or(0);
+            let quarantined_bytes = self.quarantine_held.get(&mount).copied();
             let Some(pool) = inventory
                 .iter()
                 .find(|item| item.mount_point == mount && !item.skipped)
             else {
-                // No ballast pool here; the quarantine is still reserve.
-                let burst = self.burst_reserve(&mount, quarantined_bytes);
-                if quarantined_bytes > 0 || burst.is_some() {
-                    record.reserve_state = Some(ReserveState {
-                        present_bytes: 0,
-                        target_bytes: 0,
-                        horizon_minutes: None,
-                        floor_limited: false,
-                        quarantined_bytes,
-                        burst,
-                        release_efficiency: None,
-                    });
+                // Absence of a ballast pool says nothing about quarantine.
+                // Keep unknown inventory explicit instead of manufacturing 0.
+                let mut burst = self.burst_reserve(&mount, quarantined_bytes.unwrap_or(0));
+                if quarantined_bytes.is_none()
+                    && let Some(burst) = &mut burst
+                {
+                    burst.horizon_minutes = None;
                 }
+                record.reserve_state = Some(ReserveState {
+                    present_bytes: 0,
+                    target_bytes: 0,
+                    horizon_minutes: None,
+                    floor_limited: false,
+                    quarantined_bytes,
+                    burst,
+                    release_efficiency: None,
+                });
                 continue;
             };
             let rate = self.mount_rates.get(&mount).copied().unwrap_or(0.0);
             #[allow(clippy::cast_precision_loss)]
             let horizon_minutes = (rate > 0.0).then(|| pool.releasable_bytes as f64 / rate / 60.0);
+            let mut burst = self.burst_reserve(
+                &mount,
+                pool.releasable_bytes
+                    .saturating_add(quarantined_bytes.unwrap_or(0)),
+            );
+            if quarantined_bytes.is_none()
+                && let Some(burst) = &mut burst
+            {
+                burst.horizon_minutes = None;
+            }
             record.reserve_state = Some(ReserveState {
                 present_bytes: pool.releasable_bytes,
                 target_bytes: pool.configured_bytes,
                 horizon_minutes,
                 floor_limited: self.floor_limited.contains(&mount),
                 quarantined_bytes,
-                burst: self.burst_reserve(&mount, pool.releasable_bytes + quarantined_bytes),
+                burst,
                 release_efficiency: Some(self.release_controller.release_efficiency(&mount)),
             });
         }
@@ -10436,6 +10451,10 @@ impl MonitoringDaemon {
             } = observation;
             let stats = &sample.stats;
             if filesystem_changed {
+                // A finished worker may still be waiting for its poll. Retire
+                // its generation before it can republish the old inventory.
+                self.quarantine_sweeper.cancel();
+                self.quarantine_held.remove(&mount_path);
                 self.shared_executor_config
                     .predictive_reclaim
                     .write()
@@ -14601,6 +14620,7 @@ impl MonitoringDaemon {
                             SpecialLocationRegistry::from_mounts(Vec::new(), &[]);
                     }
                     self.quarantine_sweeper.cancel();
+                    self.quarantine_held.clear();
                     self.compress_tier.update_config(&new_config);
                     // Update components that can be reconfigured at runtime.
                     self.scoring_engine = ScoringEngine::from_config(
@@ -14929,8 +14949,14 @@ impl MonitoringDaemon {
             // over delayed delivery of the same incident.
             self.admit_recovery_incidents(&mut completed.recovery_incidents);
             self.deferred_quarantine_recovery_incidents = completed.recovery_incidents;
-            if let Some(bytes) = completed.held_bytes {
-                self.quarantine_held.insert(completed.mount, bytes);
+            for (mount, held) in std::iter::once((completed.mount, completed.held_bytes))
+                .chain(completed.peer_held_bytes)
+            {
+                if let Some(bytes) = held {
+                    self.quarantine_held.insert(mount, bytes);
+                } else {
+                    self.quarantine_held.remove(&mount);
+                }
             }
             if completed.attempted {
                 self.last_quarantine_sweep = Some(now);
@@ -15027,8 +15053,14 @@ impl MonitoringDaemon {
             let completion =
                 QuarantineSweepContext::new(self).run_inline(tick, roots, &self.config);
             attempted_sweep |= completion.attempted;
-            if let Some(held) = completion.held_bytes {
-                self.quarantine_held.insert(mount.clone(), held);
+            for (mount, held) in std::iter::once((completion.mount, completion.held_bytes))
+                .chain(completion.peer_held_bytes)
+            {
+                if let Some(bytes) = held {
+                    self.quarantine_held.insert(mount, bytes);
+                } else {
+                    self.quarantine_held.remove(&mount);
+                }
             }
         }
         attempted_sweep

@@ -71,6 +71,9 @@ impl PurgeBudget {
 #[cfg(any(test, feature = "daemon"))]
 pub(crate) struct StoreMaintenanceOutcome {
     pub(crate) root: PathBuf,
+    /// Remaining decision-time estimates for this deduplicated store. Unknown
+    /// aggregate coverage makes every store's attribution unknown as well.
+    pub(crate) held_bytes: Option<u64>,
     pub(crate) reason: &'static str,
     pub(crate) drained: DrainOutcome,
 }
@@ -315,6 +318,7 @@ pub(crate) fn sweep_maintenance_stores(
         .iter()
         .map(|inventory| StoreMaintenanceOutcome {
             root: inventory.store.root().to_path_buf(),
+            held_bytes: None,
             reason: "ttl",
             drained: DrainOutcome::default(),
         })
@@ -504,11 +508,29 @@ pub(crate) fn sweep_maintenance_stores(
             }
         }
     }
+    let held_bytes = if complete && !recovering.get() && current() {
+        let mut total = 0u64;
+        for (index, inventory) in inventories.iter().enumerate() {
+            let remaining = inventory
+                .records
+                .iter()
+                .enumerate()
+                .filter(|(entry, _)| !completed.contains(&(index, *entry)))
+                .fold(0u64, |sum, (_, record)| {
+                    sum.saturating_add(record.size_bytes)
+                });
+            outcomes[index].held_bytes = Some(remaining);
+            total = total.saturating_add(remaining);
+        }
+        Some(total)
+    } else {
+        None
+    };
     for inventory in inventories {
         issues.extend(inventory.issues);
     }
     MaintenanceSweepOutcome {
-        held_bytes: (complete && !recovering.get() && current()).then_some(held),
+        held_bytes,
         stores: outcomes,
         issues,
     }
@@ -578,6 +600,14 @@ mod tests {
 
         let swept = maintain_stores(&[younger_store, older_store], Some(50), DEFAULT_DRAIN_WORK);
         assert_eq!(swept.held_bytes, Some(40));
+        assert_eq!(
+            swept
+                .stores
+                .iter()
+                .map(|store| store.held_bytes)
+                .collect::<Vec<_>>(),
+            [Some(40), Some(0)],
+        );
         assert!(swept.issues.is_empty());
         let completed: Vec<_> = swept
             .stores
@@ -612,6 +642,7 @@ mod tests {
             let swept = maintain_stores(&stores, Some(50), DEFAULT_DRAIN_WORK);
             assert_eq!(swept.held_bytes, Some(40));
             assert_eq!(swept.stores.len(), 1);
+            assert_eq!(swept.stores[0].held_bytes, Some(40));
             assert!(swept.issues.is_empty());
             assert_eq!(swept.stores[0].drained.counts(), (0, 0));
             assert_eq!(remaining_files(&record), 1);
@@ -637,11 +668,18 @@ mod tests {
 
         let observed = maintain_stores(&stores, Some(0), 0);
         assert_eq!(observed.held_bytes, None);
+        assert!(
+            observed
+                .stores
+                .iter()
+                .all(|store| store.held_bytes.is_none())
+        );
         assert!(!observed.issues.is_empty());
         assert!(expired.quarantine_path.exists());
 
         let swept = maintain_stores(&stores, Some(0), DEFAULT_DRAIN_WORK);
         assert_eq!(swept.held_bytes, None);
+        assert!(swept.stores.iter().all(|store| store.held_bytes.is_none()));
         assert!(!swept.issues.is_empty());
         assert!(!expired.quarantine_path.exists());
         assert_eq!(remaining_files(&held), 1);
