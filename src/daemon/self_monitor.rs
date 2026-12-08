@@ -269,7 +269,7 @@ impl DaemonLock {
                 }
                 Err(source) => {
                     return Err(SbhError::Io {
-                        path: path.clone(),
+                        path,
                         source,
                     });
                 }

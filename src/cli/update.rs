@@ -858,7 +858,7 @@ pub fn run_update_sequence(opts: &UpdateOptions) -> UpdateReport {
     let signature_path = if opts.no_verify {
         None
     } else if matches!(target.source, TargetMetadataSource::OfflineBundle) {
-        target.bundle_sigstore_path.clone()
+        target.bundle_sigstore_path
     } else {
         match download_release_signature(
             &contract,
