@@ -259,6 +259,7 @@ pub struct CompressionRecoveryIncident {
 pub type CompressionRecoveryObserver = Arc<dyn Fn(&CompressionRecoveryIncident) + Send + Sync>;
 
 /// Native directory identities admitted with a daemon pass's recovery holds.
+///
 /// The journal writer checks its pinned descriptors before creating entries;
 /// a pathname rebound during input hashing cannot substitute another device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
