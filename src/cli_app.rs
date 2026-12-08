@@ -1595,33 +1595,95 @@ fn open_explain_source(cli: &Cli, config: &Config) -> Result<ExplainSource, CliE
 }
 
 fn audit_receipt_for_id(id: &str, location: Option<&Path>) -> Result<Option<Value>, CliError> {
-    use storage_ballast_helper::cli::emergency_receipt::{
-        visit_audit_receipt_directory, visit_default_audit_receipts, visit_imported_audit_receipts,
-    };
     use storage_ballast_helper::scanner::decision_record::is_decision_id;
 
     let id = id.trim();
     let modern = is_decision_id(&id.to_ascii_lowercase());
-    let mut latest = None;
-    let mut select = |time: Option<chrono::DateTime<chrono::Utc>>, record: Value| {
-        if record["decision_id"]
+    let matches_id = |record: &Value| {
+        record["decision_id"]
             .as_str()
             .is_some_and(|found| found == id || (modern && found.eq_ignore_ascii_case(id)))
+    };
+    let mut latest = None;
+    visit_emergency_audit_receipts(location, |time, record| {
+        if matches_id(&record)
             && latest
                 .as_ref()
                 .is_none_or(|(previous, _)| time >= *previous)
         {
             latest = Some((time, record));
         }
+    })?;
+    let Some((_, selected)) = latest else {
+        return Ok(None);
+    };
+    if selected["outcome"].as_str() != Some("attempted") {
+        return Ok(Some(selected));
+    }
+    let Some(attempt_id) = selected["attempt_id"].as_str() else {
+        return Ok(Some(selected));
+    };
+    let terminal_events = match selected["event"]
+        .as_str()
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("emergency_deletion_attempt") => [
+            "emergency_deletion",
+            "emergency_deletion_failed",
+            "emergency_deletion_cancelled",
+        ],
+        Some("emergency_quarantine_deletion_attempt") => [
+            "emergency_quarantine_deletion",
+            "emergency_quarantine_deletion_failed",
+            "emergency_quarantine_deletion_cancelled",
+        ],
+        _ => return Ok(Some(selected)),
+    };
+
+    // Wall time still orders distinct attempts, but cannot order an attempt
+    // against its own outcome: the clock can move backwards during removal,
+    // and failover stores can enumerate equal-time phases in either order.
+    // Resolve only this attempt, so an earlier success never hides a newer
+    // unfinished retry. A second streaming pass bounds memory independently
+    // of the number of receipts and also finds outcomes visited before the
+    // winning attempt in the first pass.
+    let mut outcome = None;
+    visit_emergency_audit_receipts(location, |time, record| {
+        if matches_id(&record)
+            && record["attempt_id"].as_str() == Some(attempt_id)
+            && record.get("invocation") == selected.get("invocation")
+            && record["event"].as_str().is_some_and(|event| {
+                terminal_events
+                    .iter()
+                    .any(|terminal| event.eq_ignore_ascii_case(terminal))
+            })
+            && record["outcome"].as_str() != Some("attempted")
+            && outcome
+                .as_ref()
+                .is_none_or(|(previous, _)| time >= *previous)
+        {
+            outcome = Some((time, record));
+        }
+    })?;
+    Ok(Some(outcome.map_or(selected, |(_, record)| record)))
+}
+
+fn visit_emergency_audit_receipts(
+    location: Option<&Path>,
+    mut visit: impl FnMut(Option<chrono::DateTime<chrono::Utc>>, Value),
+) -> Result<(), CliError> {
+    use storage_ballast_helper::cli::emergency_receipt::{
+        visit_audit_receipt_directory, visit_default_audit_receipts, visit_imported_audit_receipts,
     };
 
     if let Some(path) = location {
         let result = if path.is_dir() {
-            visit_audit_receipt_directory(path, |_, time, record| select(Some(time), record))
+            visit_audit_receipt_directory(path, |_, time, record| visit(Some(time), record))
         } else {
             visit_imported_audit_receipts(path, |record| {
                 let time = record["timestamp"].as_str().and_then(|s| s.parse().ok());
-                select(time, record);
+                visit(time, record);
             })
         };
         result.map_err(|error| {
@@ -1631,11 +1693,11 @@ fn audit_receipt_for_id(id: &str, location: Option<&Path>) -> Result<Option<Valu
             ))
         })?;
     } else if let Err(error) = visit_default_audit_receipts(|_, time, record| {
-        select(Some(time), record);
+        visit(Some(time), record);
     }) {
         eprintln!("[SBH-EXPLAIN] could not read all emergency receipts: {error}");
     }
-    Ok(latest.map(|(_, record)| record))
+    Ok(())
 }
 
 fn print_emergency_explanation(cli: &Cli, receipt: &Value) -> Result<(), CliError> {
