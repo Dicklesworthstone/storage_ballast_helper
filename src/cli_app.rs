@@ -18363,6 +18363,7 @@ fn run_clean(cli: &Cli, args: &CleanArgs) -> Result<(), CliError> {
                 error,
                 report.items_deleted,
                 report.items_failed,
+                report.interrupted_paths.len(),
             ))
         },
     );
@@ -18922,20 +18923,26 @@ fn clean_mount_goal_roots<'a>(
 /// C-EXIT applies equally to --yes and per-item confirmation. Emit the full
 /// report before returning the partial-success error to the CLI dispatcher.
 fn clean_completion_result(report: &DeletionReport) -> Result<(), CliError> {
-    if report.items_failed > 0 {
+    if report.items_failed > 0 || !report.interrupted_paths.is_empty() {
         return Err(CliError::Partial(format!(
-            "{} of {} deletion(s) failed",
+            "{} deletion(s) failed and {} were interrupted; {} completed",
             report.items_failed,
-            report.items_failed.saturating_add(report.items_deleted)
+            report.interrupted_paths.len(),
+            report.items_deleted,
         )));
     }
     Ok(())
 }
 
-fn cleanup_confirmation_error(error: CliError, completed: usize, failed: usize) -> CliError {
-    if completed > 0 || failed > 0 {
+fn cleanup_confirmation_error(
+    error: CliError,
+    completed: usize,
+    failed: usize,
+    interrupted: usize,
+) -> CliError {
+    if completed > 0 || failed > 0 || interrupted > 0 {
         CliError::Partial(format!(
-            "cleanup confirmation stopped after {completed} completed and {failed} failed item(s): {error}"
+            "cleanup confirmation stopped after {completed} completed, {failed} failed and {interrupted} interrupted item(s): {error}"
         ))
     } else {
         error
@@ -19052,7 +19059,11 @@ fn print_clean_summary(report: &storage_ballast_helper::scanner::deletion::Delet
             format_bytes(report.bytes_would_free),
         );
     } else {
-        println!("Cleanup complete:");
+        if report.interrupted_paths.is_empty() {
+            println!("Cleanup complete:");
+        } else {
+            println!("Cleanup interrupted:");
+        }
         println!(
             "  Deleted: {} items, {} freed in {:.1}s",
             report
@@ -19075,7 +19086,11 @@ fn print_clean_summary(report: &storage_ballast_helper::scanner::deletion::Delet
             );
         }
         if report.items_skipped > 0 {
-            println!("  Skipped: {} items", report.items_skipped);
+            if report.interrupted_paths.is_empty() {
+                println!("  Skipped: {} items", report.items_skipped);
+            } else {
+                println!("  Skipped or interrupted: {} items", report.items_skipped);
+            }
             // Always attribute skips. An unexplained skip count on a full disk
             // is indistinguishable from a malfunction, even when every skip was
             // a deliberate safety refusal.
@@ -19084,6 +19099,15 @@ fn print_clean_summary(report: &storage_ballast_helper::scanner::deletion::Delet
                     "    {count:>6}  {reason}  ({})",
                     skip_reason_explanation(reason)
                 );
+            }
+        }
+        if !report.interrupted_paths.is_empty() {
+            println!(
+                "  Interrupted: {} item(s); some contents were removed and the remaining contents were retained. No full-tree reclaimed bytes are credited.",
+                report.interrupted_paths.len(),
+            );
+            for path in &report.interrupted_paths {
+                println!("    {}", path.display());
             }
         }
         if report.stalled() {
@@ -19184,6 +19208,9 @@ fn clean_report_payload(
         "items_would_delete": report.items_would_delete,
         "items_skipped": report.items_skipped,
         "items_failed": report.items_failed,
+        "items_interrupted": report.interrupted_paths.len(),
+        "interrupted_paths": report.interrupted_paths.iter()
+            .map(|path| path.to_string_lossy()).collect::<Vec<_>>(),
         "bytes_freed": report.bytes_freed,
         "items_quarantined": report.items_quarantined,
         "bytes_quarantined": report.bytes_quarantined,
@@ -21512,11 +21539,15 @@ fn finish_emergency_report(
             if report.items_deleted > 0
                 || ballast.files_released > 0
                 || report.items_failed > 0
+                || !report.interrupted_paths.is_empty()
                 || quarantine.metadata_only_entries > 0 =>
         {
             Err(CliError::Partial(format!(
-                "emergency recovery stopped during {stage} after {} completed artifact removals, {} reserve releases and {} failed removal(s): {error}",
-                report.items_deleted, ballast.files_released, report.items_failed
+                "emergency recovery stopped during {stage} after {} completed artifact removals, {} reserve releases, {} failed and {} interrupted removal(s): {error}",
+                report.items_deleted,
+                ballast.files_released,
+                report.items_failed,
+                report.interrupted_paths.len(),
             )))
         }
         Some((_, error)) => Err(error),
@@ -21700,10 +21731,12 @@ fn emergency_completion_result(
     quarantine: &EmergencyQuarantineReport,
     goals: &[RecoveryGoal],
 ) -> Result<(), CliError> {
-    if report.items_failed > 0 {
+    if report.items_failed > 0 || !report.interrupted_paths.is_empty() {
         return Err(CliError::Partial(format!(
-            "{} emergency removal(s) failed; {} completed",
-            report.items_failed, report.items_deleted,
+            "{} emergency removal(s) failed and {} were interrupted; {} completed",
+            report.items_failed,
+            report.interrupted_paths.len(),
+            report.items_deleted,
         )));
     }
     if quarantine.unfinished {
@@ -29314,6 +29347,46 @@ mod tests {
         );
     }
 
+    #[test]
+    fn interrupted_native_cleanup_is_partial_even_without_completed_candidates() {
+        let (plan, mut report) = empty_cleanup_batch(DeletionMode::Unlink);
+        let path = PathBuf::from("/tmp/interrupted-target");
+        report.interrupted_paths.push(path.clone());
+        report.items_skipped = 1;
+        report.skipped_by_reason.insert("policy_changed", 1);
+
+        assert_eq!(clean_completion_result(&report).unwrap_err().exit_code(), 4);
+        assert_eq!(
+            emergency_completion_result(&report, &EmergencyQuarantineReport::default(), &[])
+                .unwrap_err()
+                .exit_code(),
+            4,
+        );
+        assert_eq!(
+            cleanup_confirmation_error(
+                CliError::Io(io::Error::other("input disconnected")),
+                report.items_deleted,
+                report.items_failed,
+                report.interrupted_paths.len(),
+            )
+            .exit_code(),
+            4,
+            "confirmation failure after partial mutation must retain partial-success status",
+        );
+
+        for command in ["clean", "emergency"] {
+            let payload = clean_report_payload(&plan, &report, 1, Duration::ZERO, 0, command, None);
+            assert_eq!(payload["items_interrupted"], 1);
+            assert_eq!(payload["interrupted_paths"], json!([path]));
+            assert_eq!(payload["items_deleted"], 0);
+            assert_eq!(payload["items_failed"], 0);
+            assert_eq!(payload["items_skipped"], 1);
+            assert_eq!(payload["skipped_by_reason"]["policy_changed"], 1);
+            assert_eq!(payload["bytes_freed"], 0);
+            assert_eq!(payload["stalled"], false);
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn interactive_cleanup_keeps_completed_work_after_input_disconnects() {
@@ -29359,10 +29432,11 @@ mod tests {
             failure.error,
             failure.report.items_deleted,
             failure.report.items_failed,
+            failure.report.interrupted_paths.len(),
         );
         assert_eq!(error.exit_code(), 4);
         assert!(error.to_string().contains("input disconnected"));
-        let error = cleanup_confirmation_error(CliError::Io(io::Error::other("input")), 0, 0);
+        let error = cleanup_confirmation_error(CliError::Io(io::Error::other("input")), 0, 0, 0);
         assert_eq!(error.exit_code(), 2, "no work completed is an I/O failure");
     }
 

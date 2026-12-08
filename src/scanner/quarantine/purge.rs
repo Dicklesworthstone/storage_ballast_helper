@@ -25,6 +25,44 @@ use std::path::Path;
 
 use super::{PurgeBudget, QuarantineRecord};
 
+/// A cooperative stop is distinct from a completed root or an I/O failure.
+/// Count only successful native unlinks, never attempted or disappeared entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirectRemovalOutcome {
+    pub completed: bool,
+    pub unlinked_entries: usize,
+}
+
+type DirectEntryGuard<'a> = dyn Fn(&Path, u64, u64, bool) -> io::Result<()> + 'a;
+
+/// Remove a checked artifact while renewing its caller's live authority.
+///
+/// The gate runs at traversal and mutation checkpoints. Callers may bound costly
+/// renewals inside it, but must retain a refusal for the rest of this operation.
+/// A stopped operation leaves the remaining tree in place and reports exactly
+/// how many entries this attempt unlinked. The optional inventory guard remains
+/// independent: ordinary trees can still contain symlinks and special files.
+pub fn remove_direct_with_authority(
+    path: &Path,
+    expected: &std::fs::Metadata,
+    allow_permission_changes: bool,
+    guard: Option<&DirectEntryGuard<'_>>,
+    gate: &mut impl FnMut() -> bool,
+) -> io::Result<DirectRemovalOutcome> {
+    #[cfg(unix)]
+    {
+        unix::remove_direct_with_authority(path, expected, allow_permission_changes, guard, gate)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, expected, allow_permission_changes, guard, gate);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "confined artifact removal requires Unix directory descriptors",
+        ))
+    }
+}
+
 /// Remove exactly the artifact observed by the executor's final safety check.
 pub fn remove_direct(
     path: &Path,
@@ -54,6 +92,7 @@ pub fn remove_direct(
 /// A concurrent addition is not admitted merely because its parent was.
 /// Guarded removal accepts only regular files and directories; a symlink or
 /// special file cannot inherit a regular file's permission through the boolean.
+#[cfg(test)]
 pub fn remove_direct_guarded(
     path: &Path,
     expected: &std::fs::Metadata,
@@ -122,7 +161,7 @@ mod unix {
     use rustix::fs::{AtFlags, Dir, FileType, Stat, fstat, statat, unlinkat};
     use rustix::io::Errno;
 
-    use super::{PurgeBudget, QuarantineRecord};
+    use super::{DirectRemovalOutcome, PurgeBudget, QuarantineRecord};
 
     // Each level owns a directory descriptor and a directory stream. Bound
     // stack/fd consumption independently of adversarial tree depth. A wide
@@ -130,6 +169,20 @@ mod unix {
     const MAX_DIRECTORY_DEPTH: usize = 64;
 
     type EntryGuard<'a> = dyn Fn(&Path, u64, u64, bool) -> io::Result<()> + 'a;
+
+    struct RemovalControl<'a, G> {
+        budget: &'a mut PurgeBudget,
+        gate: &'a mut G,
+        guard: Option<&'a EntryGuard<'a>>,
+        renew_traversal: bool,
+        unlinked_entries: usize,
+    }
+
+    impl<G: FnMut() -> bool> RemovalControl<'_, G> {
+        fn step(&mut self) -> bool {
+            self.budget.take() && (!self.renew_traversal || (self.gate)())
+        }
+    }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     struct Identity {
@@ -221,6 +274,7 @@ mod unix {
         remove_direct_with_hook(path, expected, allow_permission_changes, &mut |_, _| {})
     }
 
+    #[cfg(test)]
     pub(super) fn remove_direct_guarded(
         path: &Path,
         expected: &Metadata,
@@ -236,6 +290,33 @@ mod unix {
         )
     }
 
+    pub(super) fn remove_direct_with_authority(
+        path: &Path,
+        expected: &Metadata,
+        allow_permission_changes: bool,
+        guard: Option<&EntryGuard<'_>>,
+        gate: &mut impl FnMut() -> bool,
+    ) -> io::Result<DirectRemovalOutcome> {
+        remove_direct_with_optional_guard_and_hook(
+            path,
+            expected,
+            allow_permission_changes,
+            guard,
+            gate,
+            &mut |_, _| {},
+        )
+    }
+
+    fn require_complete(outcome: DirectRemovalOutcome) -> io::Result<()> {
+        if outcome.completed {
+            Ok(())
+        } else {
+            Err(io::Error::other(
+                "ungated artifact removal unexpectedly paused",
+            ))
+        }
+    }
+
     fn remove_direct_with_hook(
         path: &Path,
         expected: &Metadata,
@@ -247,10 +328,13 @@ mod unix {
             expected,
             allow_permission_changes,
             None,
+            &mut || true,
             hook,
         )
+        .and_then(require_complete)
     }
 
+    #[cfg(test)]
     fn remove_direct_with_guard_and_hook(
         path: &Path,
         expected: &Metadata,
@@ -263,8 +347,10 @@ mod unix {
             expected,
             allow_permission_changes,
             Some(guard),
+            &mut || true,
             hook,
         )
+        .and_then(require_complete)
     }
 
     fn remove_direct_with_optional_guard_and_hook(
@@ -272,8 +358,9 @@ mod unix {
         expected: &Metadata,
         allow_permission_changes: bool,
         guard: Option<&EntryGuard<'_>>,
+        gate: &mut impl FnMut() -> bool,
         hook: &mut impl FnMut(&OsStr, Step),
-    ) -> io::Result<()> {
+    ) -> io::Result<DirectRemovalOutcome> {
         let expected = Identity::from_metadata(expected)?;
         let absolute = std::path::absolute(path)?;
         let name = absolute
@@ -308,27 +395,37 @@ mod unix {
                 "artifact root disappeared",
             ));
         }
-        match remove_child(
+        let mut budget = PurgeBudget::unlimited();
+        let mut control = RemovalControl {
+            budget: &mut budget,
+            gate,
+            guard,
+            renew_traversal: true,
+            unlinked_entries: 0,
+        };
+        let completed = match remove_child(
             &parent,
             name,
             expected,
             &mut PathBuf::new(),
             0,
             allow_permission_changes,
-            &mut PurgeBudget::unlimited(),
-            &mut || true,
-            guard,
+            &mut control,
             hook,
         )? {
-            Some(true) => Ok(()),
-            Some(false) => Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                "artifact root disappeared during removal",
-            )),
-            None => Err(io::Error::other(
-                "unlimited artifact removal unexpectedly paused",
-            )),
-        }
+            Some(true) => true,
+            Some(false) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "artifact root disappeared during removal",
+                ));
+            }
+            None => false,
+        };
+        Ok(DirectRemovalOutcome {
+            completed,
+            unlinked_entries: control.unlinked_entries,
+        })
     }
 
     pub(super) fn remove_payload(store: &File, record: &QuarantineRecord) -> io::Result<bool> {
@@ -404,6 +501,13 @@ mod unix {
                 "quarantine payload identity changed; refusing purge",
             ));
         }
+        let mut control = RemovalControl {
+            budget,
+            gate,
+            guard: None,
+            renew_traversal: false,
+            unlinked_entries: 0,
+        };
         let Some(removed) = remove_child(
             &entry,
             name,
@@ -411,9 +515,7 @@ mod unix {
             &mut PathBuf::new(),
             0,
             false,
-            budget,
-            gate,
-            None,
+            &mut control,
             hook,
         )?
         else {
@@ -457,16 +559,14 @@ mod unix {
         relative: &mut PathBuf,
         depth: usize,
         allow_permission_changes: bool,
-        budget: &mut PurgeBudget,
-        gate: &mut impl FnMut() -> bool,
-        guard: Option<&EntryGuard<'_>>,
+        control: &mut RemovalControl<'_, impl FnMut() -> bool>,
         hook: &mut impl FnMut(&OsStr, Step),
     ) -> io::Result<Option<bool>> {
-        if !budget.take() {
+        if !control.step() {
             return Ok(None);
         }
         hook(name, Step::Inspected);
-        authorize_entry(guard, relative, expected)?;
+        authorize_entry(control.guard, relative, expected)?;
         if expected.kind == FileType::Directory {
             if depth >= MAX_DIRECTORY_DEPTH {
                 return Err(invalid("quarantine purge directory depth limit reached"));
@@ -483,6 +583,14 @@ mod unix {
                 let mut permissions = directory.metadata()?.permissions();
                 let mode = permissions.mode();
                 if mode & 0o700 != 0o700 {
+                    if !(control.gate)() {
+                        return Ok(None);
+                    }
+                    if !same_child(parent, name, expected)? {
+                        return Err(invalid(
+                            "artifact directory disappeared before permission change",
+                        ));
+                    }
                     permissions.set_mode(mode | 0o700);
                     directory.set_permissions(permissions)?;
                 }
@@ -492,7 +600,7 @@ mod unix {
                 // Check before advancing the stream, including empty/missing
                 // entries. A wide or concurrently changing tree cannot bypass
                 // the work allowance by avoiding successful unlinks.
-                if !budget.take() {
+                if !control.step() {
                     return Ok(None);
                 }
                 let Some(child) = children.next() else {
@@ -511,8 +619,8 @@ mod unix {
                     return Err(invalid("quarantine purge refuses a nested filesystem"));
                 }
                 // Ordinary direct removals and recovery purges do not need a
-                // relative inventory path or an indirect policy call per entry.
-                if guard.is_some() {
+                // relative inventory path or a per-entry inventory callback.
+                if control.guard.is_some() {
                     relative.push(child_name);
                 }
                 let removed = remove_child(
@@ -522,12 +630,10 @@ mod unix {
                     relative,
                     depth + 1,
                     allow_permission_changes,
-                    budget,
-                    gate,
-                    guard,
+                    control,
                     hook,
                 );
-                if guard.is_some() {
+                if control.guard.is_some() {
                     relative.pop();
                 }
                 if removed?.is_none() {
@@ -535,14 +641,14 @@ mod unix {
                 }
             }
         }
-        if !budget.take() {
+        if !control.budget.take() {
             return Ok(None);
         }
         hook(name, Step::BeforeUnlink);
-        if !gate() {
+        if !(control.gate)() {
             return Ok(None);
         }
-        authorize_entry(guard, relative, expected)?;
+        authorize_entry(control.guard, relative, expected)?;
         // Capacity and policy checks may block. Revalidate the admitted child
         // after that boundary so a replacement cannot inherit this unlink.
         if !same_child(parent, name, expected)? {
@@ -557,7 +663,10 @@ mod unix {
             AtFlags::empty()
         };
         match unlinkat(parent, name, flags) {
-            Ok(()) => Ok(Some(true)),
+            Ok(()) => {
+                control.unlinked_entries = control.unlinked_entries.saturating_add(1);
+                Ok(Some(true))
+            }
             Err(Errno::NOENT) => Ok(Some(false)),
             Err(error) => Err(error.into()),
         }
@@ -887,6 +996,178 @@ mod unix {
             assert_eq!(fs::read(&leaf).unwrap(), b"replacement");
             assert_eq!(fs::read(&saved).unwrap(), b"held bytes");
             assert!(store.record_path("pressure-swap").exists());
+        }
+
+        #[test]
+        fn direct_authority_stop_reports_only_successful_native_unlinks() {
+            for allow_one in [false, true] {
+                let temp = tempfile::tempdir().unwrap();
+                let root = temp.path().join("artifact");
+                fs::create_dir(&root).unwrap();
+                for name in ["first", "second", "third"] {
+                    fs::write(root.join(name), b"keep remaining bytes").unwrap();
+                }
+                let expected = fs::symlink_metadata(&root).unwrap();
+                let outcome =
+                    remove_direct_with_authority(&root, &expected, false, None, &mut || {
+                        allow_one && fs::read_dir(&root).unwrap().count() == 3
+                    })
+                    .unwrap();
+
+                assert!(!outcome.completed);
+                let removed = usize::from(allow_one);
+                assert_eq!(outcome.unlinked_entries, removed);
+                assert_eq!(fs::read_dir(&root).unwrap().count(), 3 - removed);
+                for entry in fs::read_dir(&root).unwrap() {
+                    assert_eq!(
+                        fs::read(entry.unwrap().path()).unwrap(),
+                        b"keep remaining bytes"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn direct_authority_does_not_weaken_the_post_gate_identity_check() {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().join("artifact");
+            fs::create_dir(&root).unwrap();
+            let leaf = root.join("leaf");
+            let saved = temp.path().join("saved-leaf");
+            fs::write(&leaf, b"original").unwrap();
+            let at_unlink = std::cell::Cell::new(false);
+            let swapped = std::cell::Cell::new(false);
+            let result = remove_direct_with_optional_guard_and_hook(
+                &root,
+                &fs::symlink_metadata(&root).unwrap(),
+                false,
+                None,
+                &mut || {
+                    if at_unlink.get() && !swapped.replace(true) {
+                        fs::rename(&leaf, &saved).unwrap();
+                        fs::write(&leaf, b"replacement").unwrap();
+                    }
+                    true
+                },
+                &mut |name, step| {
+                    if name == "leaf" && step == Step::BeforeUnlink {
+                        at_unlink.set(true);
+                    }
+                },
+            );
+
+            assert!(swapped.get());
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+            assert_eq!(fs::read(saved).unwrap(), b"original");
+            assert_eq!(fs::read(leaf).unwrap(), b"replacement");
+        }
+
+        #[test]
+        fn direct_authority_refusal_precedes_cache_permission_changes() {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().join("cache");
+            fs::create_dir(&root).unwrap();
+            fs::write(root.join("leaf"), b"keep readonly cache").unwrap();
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o555)).unwrap();
+            let opened = std::cell::Cell::new(false);
+            let outcome = remove_direct_with_optional_guard_and_hook(
+                &root,
+                &fs::symlink_metadata(&root).unwrap(),
+                true,
+                None,
+                &mut || !opened.get(),
+                &mut |name, step| {
+                    if name == "cache" && step == Step::Opened {
+                        opened.set(true);
+                    }
+                },
+            )
+            .unwrap();
+
+            assert!(opened.get());
+            assert!(!outcome.completed);
+            assert_eq!(outcome.unlinked_entries, 0);
+            assert_eq!(
+                fs::metadata(&root).unwrap().permissions().mode() & 0o777,
+                0o555
+            );
+            assert_eq!(fs::read(root.join("leaf")).unwrap(), b"keep readonly cache");
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        #[test]
+        fn direct_authority_rechecks_cache_identity_before_permission_changes() {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().join("cache");
+            let saved = temp.path().join("saved");
+            let outside = temp.path().join("outside");
+            fs::create_dir(&root).unwrap();
+            fs::create_dir(&outside).unwrap();
+            fs::write(root.join("leaf"), b"original").unwrap();
+            fs::write(outside.join("precious"), b"outside bytes").unwrap();
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o555)).unwrap();
+            fs::set_permissions(&outside, fs::Permissions::from_mode(0o555)).unwrap();
+            let opened = std::cell::Cell::new(false);
+            let swapped = std::cell::Cell::new(false);
+            let result = remove_direct_with_optional_guard_and_hook(
+                &root,
+                &fs::symlink_metadata(&root).unwrap(),
+                true,
+                None,
+                &mut || {
+                    if opened.get() && !swapped.replace(true) {
+                        fs::rename(&root, &saved).unwrap();
+                        symlink(&outside, &root).unwrap();
+                    }
+                    true
+                },
+                &mut |name, step| {
+                    if name == "cache" && step == Step::Opened {
+                        opened.set(true);
+                    }
+                },
+            );
+
+            assert!(swapped.get());
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+            assert_eq!(fs::read(saved.join("leaf")).unwrap(), b"original");
+            assert_eq!(
+                fs::read(outside.join("precious")).unwrap(),
+                b"outside bytes"
+            );
+            for retained in [&saved, &outside] {
+                assert_eq!(
+                    fs::metadata(retained).unwrap().permissions().mode() & 0o777,
+                    0o555
+                );
+                fs::set_permissions(retained, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            assert!(fs::symlink_metadata(root).unwrap().file_type().is_symlink());
+        }
+
+        #[test]
+        fn ordinary_live_removal_unlinks_special_entries_without_following_them() {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().join("artifact");
+            fs::create_dir(&root).unwrap();
+            let sentinel = temp.path().join("sentinel");
+            fs::write(&sentinel, b"outside bytes").unwrap();
+            fs::write(root.join("object"), b"object").unwrap();
+            symlink(&sentinel, root.join("link")).unwrap();
+            nix::unistd::mkfifo(&root.join("fifo"), nix::sys::stat::Mode::S_IRUSR).unwrap();
+            let outcome = remove_direct_with_authority(
+                &root,
+                &fs::symlink_metadata(&root).unwrap(),
+                false,
+                None,
+                &mut || true,
+            )
+            .unwrap();
+
+            assert!(outcome.completed);
+            assert_eq!(outcome.unlinked_entries, 4);
+            assert!(!root.exists());
+            assert_eq!(fs::read(sentinel).unwrap(), b"outside bytes");
         }
 
         #[test]

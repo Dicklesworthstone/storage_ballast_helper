@@ -347,6 +347,10 @@ pub struct DeletionReport {
     pub dry_run: bool,
     pub circuit_breaker_tripped: bool,
     pub deleted_paths: Vec<PathBuf>,
+    /// A live gate stopped recursive removal after at least one successful
+    /// native unlink. These paths are a subset of `items_skipped`; their
+    /// remaining contents survive, and no whole-candidate size is credited.
+    pub interrupted_paths: Vec<PathBuf>,
     /// Paths skipped specifically because the executor cannot write to the
     /// parent directory. Almost always indicates a misconfigured systemd
     /// unit (`ProtectSystem=strict` + `ReadWritePaths=` whitelist that
@@ -585,6 +589,7 @@ impl DeletionReport {
             dry_run,
             circuit_breaker_tripped,
             deleted_paths,
+            interrupted_paths,
             not_writable_paths,
             backoff_candidates,
             skipped_by_reason,
@@ -619,6 +624,7 @@ impl DeletionReport {
         self.errors.extend(errors);
         self.circuit_breaker_tripped |= circuit_breaker_tripped;
         self.deleted_paths.extend(deleted_paths);
+        self.interrupted_paths.extend(interrupted_paths);
         self.not_writable_paths.extend(not_writable_paths);
         self.backoff_candidates.extend(backoff_candidates);
         for (reason, count) in skipped_by_reason {
@@ -647,6 +653,7 @@ impl DeletionReport {
     pub fn stalled(&self) -> bool {
         !self.dry_run
             && self.items_deleted == 0
+            && self.interrupted_paths.is_empty()
             && self.bytes_freed == 0
             && (self.items_skipped > 0 || self.items_failed > 0)
     }
@@ -1068,6 +1075,19 @@ struct MutationFailure {
     recovery_cause: Option<RecoveryCause>,
 }
 
+enum DirectDeletion {
+    Deleted,
+    Stopped {
+        reason: SkipReason,
+        unlinked_entries: usize,
+    },
+}
+
+/// Bound costly policy/capacity renewals independently of tree size. The
+/// confined backend also checks during descent, so a wide or changing
+/// directory cannot avoid renewal just by producing no successful unlinks.
+const DIRECT_AUTHORITY_RECHECK_STEPS: usize = 64;
+
 #[cfg(test)]
 pub(crate) fn with_native_mutation_error<T>(
     mode: DeletionMode,
@@ -1083,11 +1103,14 @@ pub(crate) fn with_native_mutation_error<T>(
 type AuthorizationCheck<'a> = &'a dyn Fn(&CandidacyScore) -> std::result::Result<(), SkipReason>;
 type UnlinkObserver<'a> = &'a dyn Fn(&CandidacyScore, Instant);
 /// A caller's per-candidate check run before preflight and renewed after
-/// recursive inspection.
+/// recursive inspection and during permanent recursive removal.
 ///
 /// Returns the reason to leave this path alone now (target free
 /// space reached, a protection refusal, a shutdown), or `None` to continue.
 /// Repeated checks must not consume permission or prompt for confirmation.
+/// Unless replaced by an explicit continuation in `execute_with_live_hooks`,
+/// they must tolerate the executor's own removal of descendants; checks that
+/// depend on the original artifact layout belong in admission authorization.
 pub type SkipCheck<'a> = &'a dyn Fn(&Path) -> Option<SkipReason>;
 
 type ReferenceStop<'a> = &'a dyn Fn() -> Option<SkipReason>;
@@ -1615,7 +1638,7 @@ impl DeletionExecutor {
         };
         let recovery = BatchRecovery::default();
         let mut report =
-            self.execute_with_budget(&empty, None, None, None, reference_budget, &recovery);
+            self.execute_with_budget(&empty, None, None, None, None, reference_budget, &recovery);
         let limit = plan.candidates.len().min(self.config.max_batch_size);
         let vetoes = plan.scope_vetoes();
         let mut consecutive_failures: u32 = 0;
@@ -1690,6 +1713,7 @@ impl DeletionExecutor {
                 should_skip,
                 None,
                 None,
+                None,
                 reference_budget,
                 &recovery,
             );
@@ -1702,6 +1726,8 @@ impl DeletionExecutor {
             consecutive_failures =
                 if outcome.items_failed > 0 && outcome.recovery_incidents.is_empty() {
                     consecutive_failures.saturating_add(1)
+                } else if !outcome.interrupted_paths.is_empty() {
+                    consecutive_failures
                 } else {
                     0
                 };
@@ -1721,8 +1747,10 @@ impl DeletionExecutor {
     /// by the final source-root, direct-protection, lease and identity checks.
     /// Quarantine renews it again after durable store preparation and before
     /// moving the source, so a slow fsync cannot extend queued permission.
-    /// Guards may run more than once and must not consume quotas. An
-    /// already-started removal is not cancelled.
+    /// Guards may run more than once and must not consume quotas. They are
+    /// admission checks; use `execute_with_live_hooks` to renew independent
+    /// policy authority after recursive removal has begun. `should_skip`
+    /// continues to run during that removal.
     pub fn execute_with_guard(
         &self,
         plan: &DeletionPlan,
@@ -1747,22 +1775,47 @@ impl DeletionExecutor {
         authorize: Option<AuthorizationCheck<'_>>,
         on_unlinked: Option<UnlinkObserver<'_>>,
     ) -> DeletionReport {
+        self.execute_with_live_hooks(plan, should_skip, authorize, None, on_unlinked)
+    }
+
+    /// Execute with separate admission evidence and ongoing mutation authority.
+    ///
+    /// When supplied, `during_removal` replaces `should_skip` during native
+    /// traversal and must carry all ongoing policy, namespace, pressure and
+    /// shutdown checks. Both original admission checks still run before any
+    /// removal. Without an explicit continuation, `should_skip` stays live.
+    /// Authority is renewed on the first checkpoint and after no more than
+    /// 64 traversal/mutation checkpoints. A continuation need not require the
+    /// original layout/mtime to survive its own successful child unlinks.
+    /// Admission and every existing content/reference veto remain unchanged.
+    /// A refusal preserves the remaining tree, records any partial removal,
+    /// and never credits a completed artifact or spends a failure cooldown.
+    pub fn execute_with_live_hooks(
+        &self,
+        plan: &DeletionPlan,
+        should_skip: Option<SkipCheck<'_>>,
+        authorize: Option<AuthorizationCheck<'_>>,
+        during_removal: Option<AuthorizationCheck<'_>>,
+        on_unlinked: Option<UnlinkObserver<'_>>,
+    ) -> DeletionReport {
         self.execute_with_budget(
             plan,
             should_skip,
             authorize,
+            during_removal,
             on_unlinked,
             &ReferenceBudget::new(self.config.reference_time_budget),
             &BatchRecovery::default(),
         )
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
     fn execute_with_budget(
         &self,
         plan: &DeletionPlan,
         should_skip: Option<SkipCheck<'_>>,
         authorize: Option<AuthorizationCheck<'_>>,
+        during_removal: Option<AuthorizationCheck<'_>>,
         on_unlinked: Option<UnlinkObserver<'_>>,
         reference_budget: &ReferenceBudget,
         recovery: &BatchRecovery,
@@ -1785,6 +1838,7 @@ impl DeletionExecutor {
             dry_run: self.config.dry_run,
             circuit_breaker_tripped: false,
             deleted_paths: Vec::new(),
+            interrupted_paths: Vec::new(),
             not_writable_paths: Vec::new(),
             backoff_candidates: Vec::new(),
             skipped_by_reason: BTreeMap::new(),
@@ -2142,11 +2196,79 @@ impl DeletionExecutor {
 
             // Actual deletion, or quarantine (Layer 7). Quarantine has no
             // successful-unlink outcome: failure cannot widen this plan.
+            let renew_during_removal = |candidate: &CandidacyScore| {
+                if let Some(authorize) = during_removal {
+                    authorize(candidate)?;
+                } else if let Some(reason) = should_skip.and_then(|skip| skip(&candidate.path)) {
+                    return Err(reason);
+                }
+                recovery.check_metadata(&metadata)
+            };
             let outcome = match plan.mode {
                 DeletionMode::Unlink => {
-                    Self::delete_after_check(candidate, &metadata, incremental_guard.as_ref())
-                        .map(|()| CheckedDeletion::Deleted)
-                        .map_err(|error| {
+                    match Self::delete_after_check(
+                        candidate,
+                        &metadata,
+                        incremental_guard.as_ref(),
+                        Some(&renew_during_removal),
+                    ) {
+                        Ok(DirectDeletion::Deleted) => Ok(CheckedDeletion::Deleted),
+                        Ok(DirectDeletion::Stopped {
+                            reason,
+                            unlinked_entries,
+                        }) => {
+                            reference_coverage_lost |= reason == SkipReason::OpenScanIncomplete;
+                            report.record_skip(reason);
+                            if unlinked_entries == 0 {
+                                consecutive_failures = 0;
+                                self.finish_unlink_receipt(
+                                    candidate,
+                                    &metadata,
+                                    attempt_id.as_deref(),
+                                    UnlinkReceiptOutcome::Cancelled(reason),
+                                );
+                                if should_backoff_skip(reason) {
+                                    report.backoff_candidates.push(candidate.clone());
+                                }
+                            } else {
+                                // An interrupted tree is neither untouched nor
+                                // a completed removal. Preserve exact native
+                                // progress in both daemon and emergency trails.
+                                report.interrupted_paths.push(candidate.path.clone());
+                                report.bytes_freed_observed = None;
+                                let decision_id =
+                                    crate::scanner::decision_record::stable_decision_id(
+                                        &candidate.path,
+                                        candidate.identity,
+                                        candidate.size_bytes,
+                                    );
+                                let detail = format!(
+                                    "recursive removal interrupted after {unlinked_entries} native unlinks; \
+                                     remaining entries retained: {}",
+                                    reason.explanation(),
+                                );
+                                let error = SbhError::SafetyVeto {
+                                    path: candidate.path.clone(),
+                                    reason: detail.clone(),
+                                };
+                                self.finish_unlink_receipt(
+                                    candidate,
+                                    &metadata,
+                                    attempt_id.as_deref(),
+                                    UnlinkReceiptOutcome::Failed(&error),
+                                );
+                                self.log_event(ActivityEvent::Info {
+                                    message: format!(
+                                        "artifact_unlink_interrupted path={} decision_id={decision_id} \
+                                         reason={} unlinked_entries={unlinked_entries}: {detail}",
+                                        candidate.path.display(),
+                                        reason.as_str(),
+                                    ),
+                                });
+                            }
+                            continue;
+                        }
+                        Err(error) => {
                             let recovery_cause = self.note_native_failure(
                                 candidate,
                                 &metadata,
@@ -2154,11 +2276,12 @@ impl DeletionExecutor {
                                 Instant::now(),
                                 Some(recovery),
                             );
-                            MutationFailure {
+                            Err(MutationFailure {
                                 error,
                                 recovery_cause,
-                            }
-                        })
+                            })
+                        }
+                    }
                 }
                 DeletionMode::Quarantine => {
                     self.quarantine_after_check(candidate, &metadata, &mut sacred, checks)
@@ -2858,7 +2981,14 @@ impl DeletionExecutor {
                 }
             }
         }
-        let result = Self::delete_after_check(candidate, &meta, incremental_guard.as_ref());
+        let result = Self::delete_after_check(candidate, &meta, incremental_guard.as_ref(), None)
+            .and_then(|outcome| match outcome {
+                DirectDeletion::Deleted => Ok(()),
+                DirectDeletion::Stopped { reason, .. } => Err(SbhError::SafetyVeto {
+                    path: candidate.path.clone(),
+                    reason: reason.explanation().to_string(),
+                }),
+            });
         if let Err(error) = &result {
             let _ = self.note_native_failure(candidate, &meta, error, Instant::now(), None);
         }
@@ -2874,7 +3004,8 @@ impl DeletionExecutor {
         candidate: &CandidacyScore,
         metadata: &fs::Metadata,
         incremental_guard: Option<&incremental::Guard>,
-    ) -> Result<()> {
+        during_removal: Option<AuthorizationCheck<'_>>,
+    ) -> Result<DirectDeletion> {
         let path = &candidate.path;
         #[cfg(test)]
         if let Some(error) = tests::injected_unlink_error(path) {
@@ -2884,27 +3015,53 @@ impl DeletionExecutor {
         // recovery record: emergency removal must work at ENOSPC. The exact
         // metadata just checked remains the expected root identity. Only
         // recognized regenerable caches may widen directory permissions.
-        incremental_guard
-            .map_or_else(
-                || {
-                    quarantine::remove_direct(
-                        path,
-                        metadata,
-                        classification_allows_force_remove(&candidate.classification),
-                    )
-                },
-                |guard| {
-                    quarantine::remove_direct_guarded(
-                        path,
-                        metadata,
-                        false,
-                        &|relative, device, inode, is_directory| {
-                            guard.authorize_entry(relative, device, inode, is_directory)
-                        },
-                    )
-                },
+        let mut remaining = 0usize;
+        let mut stopped = None;
+        let mut gate = || {
+            if stopped.is_some() {
+                return false;
+            }
+            if remaining == 0 {
+                if let Some(authorize) = during_removal
+                    && let Err(reason) = authorize(candidate)
+                {
+                    stopped = Some(reason);
+                    return false;
+                }
+                remaining = DIRECT_AUTHORITY_RECHECK_STEPS;
+            }
+            remaining -= 1;
+            true
+        };
+        let outcome = if let Some(guard) = incremental_guard {
+            quarantine::remove_direct_with_authority(
+                path,
+                metadata,
+                false,
+                Some(&|relative, device, inode, is_directory| {
+                    guard.authorize_entry(relative, device, inode, is_directory)
+                }),
+                &mut gate,
             )
-            .map_err(|e| SbhError::io(path, e))?;
+        } else {
+            quarantine::remove_direct_with_authority(
+                path,
+                metadata,
+                classification_allows_force_remove(&candidate.classification),
+                None,
+                &mut gate,
+            )
+        }
+        .map_err(|e| SbhError::io(path, e))?;
+        if !outcome.completed {
+            let reason = stopped.ok_or_else(|| SbhError::Runtime {
+                details: "recursive removal paused without an authority refusal".to_string(),
+            })?;
+            return Ok(DirectDeletion::Stopped {
+                reason,
+                unlinked_entries: outcome.unlinked_entries,
+            });
+        }
 
         // Post-deletion verification (symlink_metadata to avoid following dangling symlinks).
         if fs::symlink_metadata(path).is_ok() {
@@ -2913,7 +3070,7 @@ impl DeletionExecutor {
             });
         }
 
-        Ok(())
+        Ok(DirectDeletion::Deleted)
     }
 
     /// Layer 7: move the candidate into the quarantine of the scan root it
@@ -5437,6 +5594,7 @@ mod tests {
             dry_run: false,
             circuit_breaker_tripped: false,
             deleted_paths: Vec::new(),
+            interrupted_paths: Vec::new(),
             not_writable_paths: Vec::new(),
             backoff_candidates: Vec::new(),
             skipped_by_reason: BTreeMap::new(),
@@ -5517,6 +5675,7 @@ mod tests {
             dry_run: false,
             circuit_breaker_tripped: false,
             deleted_paths: Vec::new(),
+            interrupted_paths: Vec::new(),
             not_writable_paths: Vec::new(),
             backoff_candidates: Vec::new(),
             skipped_by_reason: BTreeMap::new(),
@@ -5646,6 +5805,274 @@ mod tests {
         assert_eq!(report.items_failed, 0);
         assert!(!file_path.exists());
         assert!(!dir_path.exists());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn recursive_unlink_renews_live_authority_and_records_partial_progress() {
+        const FILES: usize = 128;
+        for use_skip in [false, true] {
+            for reason in [
+                SkipReason::PolicyChanged,
+                SkipReason::ShuttingDown,
+                SkipReason::TargetFreeReached,
+                SkipReason::FilesystemRecovery,
+            ] {
+                let dir = scratch_dir();
+                let target = dir.path().join("target");
+                fs::create_dir(&target).unwrap();
+                for index in 0..FILES {
+                    fs::write(target.join(format!("object-{index}.o")), b"object").unwrap();
+                }
+                let candidate = make_identity_candidate(&target, 768, 0.95);
+                let receipts = Arc::new(parking_lot::Mutex::new(Vec::new()));
+                let captured = Arc::clone(&receipts);
+                let events = Arc::new(parking_lot::Mutex::new(Vec::new()));
+                let activity = Arc::clone(&events);
+                let executor = DeletionExecutor::new(offline_config(), None)
+                    .with_unlink_receipt(move |_, _, id, outcome| {
+                        let (phase, detail) = match outcome {
+                            UnlinkReceiptOutcome::Attempt => ("attempted", String::new()),
+                            UnlinkReceiptOutcome::Failed(error) => {
+                                ("interrupted", error.to_string())
+                            }
+                            other => panic!("partial removal cannot claim completion: {other:?}"),
+                        };
+                        captured.lock().push((id.to_owned(), phase, detail));
+                    })
+                    .with_activity_observer(move |event| activity.lock().push(event.clone()));
+                let admission_calls = Cell::new(0usize);
+                let admit = |_: &CandidacyScore| {
+                    admission_calls.set(admission_calls.get() + 1);
+                    assert_eq!(
+                        fs::read_dir(&target).unwrap().count(),
+                        FILES,
+                        "original-layout admission must not run after our own child unlinks"
+                    );
+                    Ok(())
+                };
+                // Permission changes only after an actual native unlink, so
+                // this cannot accidentally pass by refusing during preflight.
+                let skip =
+                    |_: &Path| (fs::read_dir(&target).unwrap().count() < FILES).then_some(reason);
+                let ongoing = |_: &CandidacyScore| skip(&target).map_or(Ok(()), Err);
+                let on_unlinked = |_: &CandidacyScore, _: Instant| {
+                    panic!("an interrupted root must not notify successful completion");
+                };
+                let plan = executor.plan(vec![candidate]);
+                let report = if use_skip {
+                    executor.execute_with_hooks(
+                        &plan,
+                        Some(&skip),
+                        Some(&admit),
+                        Some(&on_unlinked),
+                    )
+                } else {
+                    executor.execute_with_live_hooks(
+                        &plan,
+                        None,
+                        Some(&admit),
+                        Some(&ongoing),
+                        Some(&on_unlinked),
+                    )
+                };
+
+                let remaining = fs::read_dir(&target).unwrap().count();
+                let removed = FILES - remaining;
+                assert!(remaining > 0 && remaining < FILES, "{reason:?}: {report:?}");
+                assert!(
+                    removed <= DIRECT_AUTHORITY_RECHECK_STEPS,
+                    "revocation must bound subsequent native removals"
+                );
+                assert!(admission_calls.get() > 0);
+                assert_eq!(report.interrupted_paths, vec![target.clone()]);
+                assert_eq!(report.items_skipped, 1);
+                assert_eq!(report.skipped_by_reason.get(reason.as_str()), Some(&1));
+                assert_eq!(report.items_failed, 0);
+                assert_eq!(report.items_deleted, 0);
+                assert_eq!(report.bytes_freed, 0);
+                assert_eq!(report.bytes_freed_observed, None);
+                assert_eq!(report.reported_freed(), (0, FreedBasis::Estimated));
+                assert!(report.deleted_paths.is_empty());
+                assert!(report.errors.is_empty());
+                assert!(report.backoff_candidates.is_empty());
+                assert!(report.recovery_incidents.is_empty());
+                assert!(!report.circuit_breaker_tripped);
+                assert!(
+                    !report.stalled(),
+                    "partial removals must not claim no progress"
+                );
+                let receipts = receipts.lock();
+                assert_eq!(receipts.len(), 2);
+                assert_eq!(receipts[0].1, "attempted");
+                assert_eq!(receipts[1].1, "interrupted");
+                assert_eq!(receipts[0].0, receipts[1].0);
+                assert!(receipts[1].2.contains(&format!("{removed} native unlinks")));
+                let events = events.lock();
+                assert!(events.iter().any(|event| matches!(
+                    event,
+                    ActivityEvent::Info { message }
+                        if message.contains("artifact_unlink_interrupted")
+                            && message.contains(target.to_string_lossy().as_ref())
+                            && message.contains(reason.as_str())
+                            && message.contains(&format!("unlinked_entries={removed}"))
+                )));
+                assert!(
+                    !events
+                        .iter()
+                        .any(|event| matches!(event, ActivityEvent::ArtifactDeleted { .. }))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn recursive_unlink_refused_before_progress_is_cancelled_without_partial_credit() {
+        let dir = scratch_dir();
+        let target = dir.path().join("target");
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("a.o"), b"keep object").unwrap();
+        let receipts = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let captured = Arc::clone(&receipts);
+        let executor = DeletionExecutor::new(offline_config(), None).with_unlink_receipt(
+            move |_, _, id, outcome| {
+                let phase = match outcome {
+                    UnlinkReceiptOutcome::Attempt => "attempted",
+                    UnlinkReceiptOutcome::Cancelled(SkipReason::ShuttingDown) => "cancelled",
+                    other => panic!("no native progress was authorized: {other:?}"),
+                };
+                captured.lock().push((id.to_owned(), phase));
+            },
+        );
+        let plan = executor.plan(vec![make_identity_candidate(&target, 11, 0.95)]);
+        let report = executor.execute_with_live_hooks(
+            &plan,
+            None,
+            None,
+            Some(&|_| Err(SkipReason::ShuttingDown)),
+            None,
+        );
+
+        assert_eq!(fs::read(target.join("a.o")).unwrap(), b"keep object");
+        assert_eq!(report.items_skipped, 1);
+        assert_eq!(report.items_failed, 0);
+        assert_eq!(report.items_deleted, 0);
+        assert_eq!(report.bytes_freed, 0);
+        assert!(report.interrupted_paths.is_empty());
+        assert!(report.backoff_candidates.is_empty());
+        assert!(report.stalled());
+        let receipts = receipts.lock();
+        assert_eq!(receipts.len(), 2);
+        assert_eq!(receipts[0].1, "attempted");
+        assert_eq!(receipts[1].1, "cancelled");
+        assert_eq!(receipts[0].0, receipts[1].0);
+    }
+
+    #[test]
+    fn recursive_unlink_completes_without_reusing_destroyed_admission_evidence() {
+        let dir = scratch_dir();
+        let target = dir.path().join("target");
+        fs::create_dir(&target).unwrap();
+        for index in 0..128 {
+            fs::write(target.join(format!("object-{index}.o")), b"object").unwrap();
+        }
+        let executor = DeletionExecutor::new(offline_config(), None);
+        let plan = executor.plan(vec![make_identity_candidate(&target, 768, 0.95)]);
+        let content_checks = Cell::new(0usize);
+        let inspect_contents = |_: &Path| {
+            content_checks.set(content_checks.get() + 1);
+            assert_eq!(
+                fs::read_dir(&target).unwrap().count(),
+                128,
+                "full content inspection must remain before recursive removal"
+            );
+            None
+        };
+        let admit = |_: &CandidacyScore| {
+            assert_eq!(fs::read_dir(&target).unwrap().count(), 128);
+            Ok(())
+        };
+        let renewals = Cell::new(0usize);
+        let ongoing = |_: &CandidacyScore| {
+            assert!(
+                target.is_dir(),
+                "authority is renewed before the root unlink"
+            );
+            renewals.set(renewals.get() + 1);
+            Ok(())
+        };
+        let completed = Cell::new(0usize);
+        let on_unlinked = |_: &CandidacyScore, _: Instant| {
+            assert!(!target.exists());
+            completed.set(completed.get() + 1);
+        };
+        let report = executor.execute_with_live_hooks(
+            &plan,
+            Some(&inspect_contents),
+            Some(&admit),
+            Some(&ongoing),
+            Some(&on_unlinked),
+        );
+
+        assert!(!target.exists());
+        assert!(
+            content_checks.get() > 0,
+            "original content checks still run"
+        );
+        assert!(
+            renewals.get() > 1,
+            "the tree must span multiple authority renewals"
+        );
+        assert_eq!(completed.get(), 1);
+        assert_eq!(report.items_deleted, 1);
+        assert_eq!(report.items_failed, 0);
+        assert_eq!(report.items_skipped, 0);
+        assert_eq!(report.bytes_freed, 768);
+        assert!(report.interrupted_paths.is_empty());
+    }
+
+    #[test]
+    fn interrupted_recursive_unlink_preserves_independent_work_and_confirmed_reporting() {
+        for confirmed in [false, true] {
+            let dir = scratch_dir();
+            let target = dir.path().join("target");
+            fs::create_dir(&target).unwrap();
+            for index in 0..128 {
+                fs::write(target.join(format!("object-{index}.o")), b"object").unwrap();
+            }
+            let peer = dir.path().join("peer.o");
+            fs::write(&peer, b"peer").unwrap();
+            let executor = DeletionExecutor::new(offline_config(), None);
+            let plan = executor.plan(vec![
+                make_identity_candidate(&target, 768, 0.95),
+                make_identity_candidate(&peer, 4, 0.9),
+            ]);
+            let skip = |path: &Path| {
+                (path == target && fs::read_dir(&target).unwrap().count() < 128)
+                    .then_some(SkipReason::PolicyChanged)
+            };
+            let report = if confirmed {
+                executor
+                    .execute_confirmed(&plan, Some(&skip), |_, _| {
+                        Ok::<_, ()>(DeletionConfirmation::Accept)
+                    })
+                    .unwrap()
+            } else {
+                executor.execute(&plan, Some(&skip))
+            };
+
+            assert!(target.is_dir());
+            assert!(!peer.exists());
+            assert_eq!(report.interrupted_paths, vec![target]);
+            assert_eq!(report.deleted_paths, vec![peer]);
+            assert_eq!(report.items_skipped, 1);
+            assert_eq!(report.items_failed, 0);
+            assert_eq!(report.items_deleted, 1);
+            assert_eq!(report.bytes_freed, 4);
+            assert_eq!(report.bytes_freed_observed, None);
+            assert_eq!(report.reported_freed(), (4, FreedBasis::Estimated));
+            assert!(report.backoff_candidates.is_empty());
+        }
     }
 
     #[test]
@@ -10066,6 +10493,7 @@ mod tests {
                 } else {
                     executor.execute_with_budget(
                         &plan,
+                        None,
                         None,
                         None,
                         None,
