@@ -154,6 +154,8 @@ fn read_inventory(store: &QuarantineStore, device: Option<u64>) -> Result<StoreI
 }
 
 #[cfg(any(test, feature = "daemon"))]
+// An error adapter: callers hand over owned errors and messages.
+#[allow(clippy::needless_pass_by_value)]
 fn inventory_issue(path: &Path, error: impl ToString) -> QuarantineInventoryIssue {
     QuarantineInventoryIssue {
         path: path.to_path_buf(),

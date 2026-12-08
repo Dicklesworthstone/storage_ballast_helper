@@ -1418,6 +1418,8 @@ impl DeletionExecutor {
         self
     }
 
+    // Recovery callbacks hand over owned incidents; this adapter only borrows them.
+    #[allow(clippy::needless_pass_by_value)]
     fn note_recovery(&self, incident: DeletionRecoveryIncident, recovery: Option<&BatchRecovery>) {
         if recovery.is_some_and(|recovery| !recovery.record(&incident)) {
             return;
@@ -1618,6 +1620,7 @@ impl DeletionExecutor {
         )
     }
 
+    #[allow(clippy::too_many_lines)]
     fn execute_confirmed_with_budget<E>(
         &self,
         plan: &DeletionPlan,
@@ -4644,7 +4647,7 @@ mod tests {
                     if confirmed {
                         assert_eq!(
                             prompts,
-                            [first.path.clone()],
+                            std::slice::from_ref(&first.path),
                             "never ask about a held filesystem"
                         );
                     }
@@ -4725,7 +4728,7 @@ mod tests {
                     }
                 });
                 assert_eq!(report.items_failed, 1, "{mode:?}: {report:?}");
-                assert_eq!(report.deleted_paths, [other.path.clone()]);
+                assert_eq!(report.deleted_paths, std::slice::from_ref(&other.path));
                 assert_eq!(
                     report.skipped_by_reason.get("filesystem_recovery"),
                     Some(&2)
@@ -4837,7 +4840,7 @@ mod tests {
                 assert_eq!(report.recovery_incidents, *incidents.lock());
                 assert_eq!(report.recovery_incidents.len(), 1);
                 if confirmed {
-                    assert_eq!(prompts, [first.path.clone()]);
+                    assert_eq!(prompts, std::slice::from_ref(&first.path));
                 }
                 assert!(!first.path.exists());
                 assert_eq!(fs::read(second.path.join("a.o")).unwrap(), b"obj");
@@ -5873,6 +5876,7 @@ mod tests {
                 assert_eq!(receipts[1].1, "interrupted");
                 assert_eq!(receipts[0].0, receipts[1].0);
                 assert!(receipts[1].2.contains(&format!("{removed} native unlinks")));
+                drop(receipts);
                 let events = events.lock();
                 assert!(events.iter().any(|event| matches!(
                     event,
@@ -5887,6 +5891,7 @@ mod tests {
                         .iter()
                         .any(|event| matches!(event, ActivityEvent::ArtifactDeleted { .. }))
                 );
+                drop(events);
             }
         }
     }
@@ -10398,6 +10403,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn mutation_reference_budget_counts_complete_surveys_across_the_requested_batch() {
         for mode in [DeletionMode::Unlink, DeletionMode::Quarantine] {
             for confirmed in [false, true] {

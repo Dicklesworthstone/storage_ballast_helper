@@ -33,6 +33,7 @@ pub struct Evidence {
     pub complete: bool,
     /// The first reason the observation is incomplete, for the operator: it
     /// may name a configuration path but never configuration bytes.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub incomplete: Option<String>,
 }
 

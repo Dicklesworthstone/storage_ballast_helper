@@ -3786,7 +3786,8 @@ fn journal_probe_surface_allowed(path: &Path, journal_directory: bool) -> bool {
                 && !metadata.file_type().is_symlink()
                 && (!journal_directory
                     || (metadata.uid() == nix::unistd::geteuid().as_raw()
-                        && metadata.mode() & 0o077 == 0))
+                        // No group or other permission bits: `mode & 0o077 == 0`.
+                        && metadata.mode().trailing_zeros() >= 6))
         })
     }
     #[cfg(not(unix))]
@@ -16254,9 +16255,8 @@ fn authorize_protected_daemon_continuation(
         };
         for ancestor in directory.ancestors() {
             match std::fs::symlink_metadata(ancestor.join(protection::MARKER_FILENAME)) {
-                Ok(_) => return Err(SkipReason::SacredStowaway),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(_) => return Err(SkipReason::SacredStowaway),
+                Ok(_) | Err(_) => return Err(SkipReason::SacredStowaway),
             }
         }
     }
@@ -29042,15 +29042,13 @@ mod tests {
             let scope = queued.filesystem_reclaim.unwrap();
             assert!(!Arc::ptr_eq(&scope, &template));
             assert!(scope.same_scan_scope(&template));
-            if level == PressureLevel::Green {
-                assert!(!scope.has_reaction_origin());
-            } else {
+            if level != PressureLevel::Green {
                 let cycle = scope.accept_reaction(Instant::now()).unwrap();
                 assert!(
                     cycle >= Duration::from_millis(fixture.daemon.config.pressure.poll_interval_ms)
                 );
-                assert!(!scope.has_reaction_origin());
             }
+            assert!(!scope.has_reaction_origin());
             assert!(
                 template.has_reaction_origin(),
                 "one request consumed its template's clock"
@@ -29438,7 +29436,7 @@ mod tests {
                         assert_eq!(recovery_incidents.len(), 1);
                         assert_eq!(recovery_incidents[0].device_id, Some(device));
                     }
-                    _ => panic!("expected deletion receipt"),
+                    WorkerReport::ScanCompleted { .. } => panic!("expected deletion receipt"),
                 }
                 let (delayed_tx, delayed_rx) = bounded(1);
                 delayed_tx.send(report).unwrap();
@@ -47650,6 +47648,7 @@ mod tests {
     /// a symlinked directory at depth 1, 2 or 3.
     #[cfg(unix)]
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn scanner_prescan_never_follows_a_symlinked_directory_out_of_its_root() {
         fn cargo_project(project: &Path) -> PathBuf {
             let target = project.join("target");
@@ -51757,7 +51756,7 @@ mod tests {
             "false_positive_loss" => scoring.false_positive_loss *= 2.0,
             "false_negative_loss" => scoring.false_negative_loss *= 2.0,
             "calibration" => {
-                scoring.calibration_floor = f64::midpoint(scoring.calibration_floor, 1.0)
+                scoring.calibration_floor = f64::midpoint(scoring.calibration_floor, 1.0);
             }
             "posterior" => {
                 scoring.posterior_floor_definite =

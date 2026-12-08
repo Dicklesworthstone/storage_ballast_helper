@@ -717,7 +717,7 @@ mod writer {
                     &self.root,
                     self.input_files,
                     &self.policy,
-                    Arc::clone(&self.recovery),
+                    &self.recovery,
                     self.admission,
                     stop,
                 )?);
@@ -965,7 +965,7 @@ mod writer {
             root: &Path,
             input_files: usize,
             policy: &CompressionPolicy,
-            recovery: Arc<NativeRecovery>,
+            recovery: &Arc<NativeRecovery>,
             admission: Option<CompressionJournalAdmission>,
             stop: Option<&AtomicBool>,
         ) -> io::Result<Self> {
@@ -1108,7 +1108,7 @@ mod writer {
             let mut writer = Self {
                 file,
                 surface,
-                recovery: Arc::clone(&recovery),
+                recovery: Arc::clone(recovery),
                 directory,
                 run_id,
                 sequence: 0,

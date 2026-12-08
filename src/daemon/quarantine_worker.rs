@@ -1771,13 +1771,16 @@ mod tests {
         roots: &[(PathBuf, Option<PathBuf>)],
     ) -> SweepTask {
         let mut sweeper = QuarantineSweeper::default();
-        let policy = fixture.daemon.policy_engine.lock();
+        let policy = {
+            let policy = fixture.daemon.policy_engine.lock();
+            (policy.mode(), policy.transitions_total())
+        };
         sweeper.observe(
             ticks,
             roots,
             &HashSet::new(),
             &fixture.daemon.config,
-            (policy.mode(), policy.transitions_total()),
+            policy,
             Instant::now(),
         );
         assert_eq!(sweeper.pending.len(), 1);
@@ -2609,12 +2612,14 @@ mod tests {
         assert!(!missing.quarantine_path.exists());
     }
 
-    fn scheduler_fixture() -> (
+    type SchedulerFixture = (
         Fixture,
         Vec<MountTickResponse>,
         Vec<(PathBuf, Option<PathBuf>)>,
         Config,
-    ) {
+    );
+
+    fn scheduler_fixture() -> SchedulerFixture {
         let fixture = Fixture::new(false);
         let device = crate::scanner::walker::device_id(&fs::metadata(&fixture.root).unwrap());
         let mut ticks = Vec::new();

@@ -6607,8 +6607,11 @@ mod tests {
         use crate::platform::pal::InodeStats;
 
         let state = model.daemon_state.as_mut().unwrap();
-        let mut controller = MountController::new(PathBuf::from(mount), Default::default())
-            .record(std::time::Instant::now());
+        let mut controller = MountController::new(
+            PathBuf::from(mount),
+            crate::daemon::mount_controller::MountControllerConfig::default(),
+        )
+        .record(std::time::Instant::now());
         controller.inode_pressure = classify_inode_pressure(
             InodeStats::new(10_000, 9_000, available).unwrap(),
             &InodePressureConfig::default(),
@@ -6627,7 +6630,8 @@ mod tests {
 
     fn inode_model(now: chrono::DateTime<chrono::Utc>) -> DashboardModel {
         let mut model = quota_model(now);
-        model.daemon_state.as_mut().unwrap().tmpfs_quotas = Default::default();
+        model.daemon_state.as_mut().unwrap().tmpfs_quotas =
+            crate::platform::quota::TmpfsQuotaState::default();
         add_inode_mount(&mut model, "/", 0);
         model
     }
@@ -6644,7 +6648,8 @@ mod tests {
             (1_000, "GREEN"),
         ] {
             let mut model = quota_model(now);
-            model.daemon_state.as_mut().unwrap().tmpfs_quotas = Default::default();
+            model.daemon_state.as_mut().unwrap().tmpfs_quotas =
+                crate::platform::quota::TmpfsQuotaState::default();
             add_inode_mount(&mut model, "/", available);
             // Render from exact validated counters, not a rounded or damaged
             // serialized percentage, and do not confuse reserved free inodes

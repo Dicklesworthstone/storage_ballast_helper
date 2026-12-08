@@ -64,6 +64,7 @@ pub fn remove_direct_with_authority(
 }
 
 /// Remove exactly the artifact observed by the executor's final safety check.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn remove_direct(
     path: &Path,
     expected: &std::fs::Metadata,

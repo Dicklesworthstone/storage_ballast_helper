@@ -141,7 +141,7 @@ pub fn daemon_lock_path(state_file: &Path) -> PathBuf {
 #[derive(Debug)]
 pub struct DaemonLock {
     #[cfg(unix)]
-    _lock: nix::fcntl::Flock<fs::File>,
+    lock: nix::fcntl::Flock<fs::File>,
     #[cfg(unix)]
     pending_metadata: parking_lot::Mutex<Option<PendingLockMetadata>>,
     path: PathBuf,
@@ -268,15 +268,12 @@ impl DaemonLock {
                     })
                 }
                 Err(source) => {
-                    return Err(SbhError::Io {
-                        path,
-                        source,
-                    });
+                    return Err(SbhError::Io { path, source });
                 }
             };
 
             Ok(Self {
-                _lock: lock,
+                lock,
                 pending_metadata: parking_lot::Mutex::new(pending_metadata),
                 path,
                 token,
@@ -314,7 +311,7 @@ impl DaemonLock {
             };
             // Serialize the shared descriptor's offset as well as its payload.
             // Never replace or unlink the inode that holds the flock.
-            let mut file = &*self._lock;
+            let mut file = &*self.lock;
             let result = (|| {
                 file.seek(std::io::SeekFrom::Start(0))?;
                 // Initial truncation removed the previous boot's bytes. Every
@@ -531,6 +528,7 @@ mod daemon_lock_tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn capacity_metadata_failures_keep_real_lock_and_retry_current_boot_identity() {
         use std::io::Write as _;
         use std::os::unix::fs::MetadataExt as _;

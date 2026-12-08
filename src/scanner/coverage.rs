@@ -445,6 +445,7 @@ mod tests {
     use crate::platform::pal::{MockPlatform, MountPoint, PlatformPaths};
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn bounded_walk_can_reclaim_one_arbitrarily_named_tagged_cache() {
         use crate::core::config::ScoringConfig;
         use crate::scanner::deletion::{DeletionConfig, DeletionExecutor};

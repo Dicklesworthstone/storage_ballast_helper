@@ -59,6 +59,7 @@ impl BuildReferences {
 
 /// Read only metadata of recognized tools, keeping independent positive
 /// observations and one bounded diagnostic. The caller owns the scan budget.
+#[allow(clippy::too_many_lines)]
 pub(super) fn sweep(proc: &impl ProcAccess, proc_root: &Path, limits: Limits) -> BuildReferences {
     let mut sweep = Sweep::new(proc, limits);
     let mut result = BuildReferences::new();

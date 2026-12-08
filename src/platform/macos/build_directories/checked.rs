@@ -293,7 +293,7 @@ mod tests {
             self.processes.get_mut(&pid).unwrap().raw = raw;
         }
 
-        fn configuration(&mut self, path: &str, content: &str) {
+        fn put_configuration(&mut self, path: &str, content: &str) {
             self.configurations
                 .insert(path.into(), content.as_bytes().to_vec());
         }
@@ -365,19 +365,19 @@ mod tests {
             &["cargo", "build", "--manifest-path=/selected/Cargo.toml"],
             b"HOME=/builder\0",
         );
-        fixture.configuration(
+        fixture.put_configuration(
             "/workspace/.cargo/config.toml",
             "[build]\nbuild-dir='intermediate'",
         );
-        fixture.configuration(
+        fixture.put_configuration(
             "/builder/.cargo/config.toml",
             "[build]\nbuild-dir='/shared/objects'",
         );
-        fixture.configuration(
+        fixture.put_configuration(
             "/selected/Cargo.toml",
             "[package]\nname='example'\nversion='0.1.0'",
         );
-        fixture.configuration(
+        fixture.put_configuration(
             "/selected/.cargo/config.toml",
             "[build]\nbuild-dir='/wrong-configuration-base'",
         );
@@ -405,7 +405,7 @@ mod tests {
             );
         }
         for output in ["/first-build-dir", "/changed-build-dir"] {
-            fixture.configuration(
+            fixture.put_configuration(
                 "/workspace/.cargo/config.toml",
                 &format!("[build]\nbuild-dir='{output}'"),
             );
@@ -452,7 +452,7 @@ mod tests {
                 b"HOME=/builder\0CARGO_TARGET_DIR=/known-final\0",
             );
             fixture.add(42, "rustc", b"OUT_DIR=/other-build\0");
-            fixture.configuration(
+            fixture.put_configuration(
                 "/workspace/.cargo/config.toml",
                 if failure == "malformed" {
                     "[build]\nbuild-dir = ["
@@ -507,15 +507,15 @@ mod tests {
         let mut fixture = Fixture::default();
         fixture.invocation(41, "cargo", &["cargo", "build", "--target-dir=/final"], b"");
         fixture.processes.get_mut(&41).unwrap().real_uid = 501;
-        fixture.configuration(
+        fixture.put_configuration(
             "/etc/passwd",
             "wrong:*:1000:1000::/wrong:/bin/sh\nbuilder:*:501:20::/Users/builder:/bin/zsh\n",
         );
-        fixture.configuration(
+        fixture.put_configuration(
             "/Users/builder/.cargo/config.toml",
             "[build]\nbuild-dir='/account-objects'",
         );
-        fixture.configuration(
+        fixture.put_configuration(
             "/wrong/.cargo/config.toml",
             "[build]\nbuild-dir='/wrong-objects'",
         );

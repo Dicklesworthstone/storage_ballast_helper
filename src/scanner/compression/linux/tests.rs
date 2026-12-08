@@ -576,6 +576,7 @@ fn native_refusal_is_published_before_the_file_result_and_stops_later_inputs() {
             assert_eq!(incident.errno, errno);
             assert!(incident.failed_at >= started && incident.failed_at <= Instant::now());
         }
+        drop(incidents);
         let visited = if native_refusal { 1 } else { 2 };
         assert_eq!(completed, visited);
         assert_eq!(report.files.len(), visited);

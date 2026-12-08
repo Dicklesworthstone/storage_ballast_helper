@@ -1356,6 +1356,7 @@ fn recursive_unlink_revocation_records_partial_native_progress() {
         assert_eq!(receipts[1].1, "interrupted");
         assert_eq!(receipts[0].0, receipts[1].0);
         assert!(receipts[1].2.contains(&format!("{removed} native unlinks")));
+        drop(receipts);
         let events = events.lock().unwrap();
         assert!(events.iter().any(|event| matches!(
             event,
@@ -1370,6 +1371,7 @@ fn recursive_unlink_revocation_records_partial_native_progress() {
                 .iter()
                 .any(|event| matches!(event, ActivityEvent::ArtifactDeleted { .. }))
         );
+        drop(events);
     }
 }
 

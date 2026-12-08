@@ -804,6 +804,8 @@ impl EmergencyReceipts {
         coverage
     }
 
+    // The receipt lock serializes the whole append, including the final flush.
+    #[allow(clippy::significant_drop_tightening)]
     fn append(&self, mut record: Value, path: &Path, mutation_root: &Path) {
         record["path"] = json!(path.to_string_lossy());
         if path.to_str().is_none() {

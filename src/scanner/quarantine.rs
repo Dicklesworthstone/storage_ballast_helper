@@ -43,6 +43,7 @@ pub(crate) use placement::QuarantineScope;
 pub(crate) use safety::mount_id as descriptor_mount_id;
 #[cfg(unix)]
 pub(crate) use safety::open_beneath;
+#[cfg_attr(not(target_os = "linux"), allow(unused_imports))]
 pub(crate) use safety::{remove_direct, remove_direct_with_authority};
 
 /// Directory under the mount's `.sbh` that holds quarantined entries.
@@ -549,6 +550,8 @@ pub enum QuarantineUnavailable {
 }
 
 impl QuarantineUnavailable {
+    // A `map_err` adapter: callers hand over the owned error.
+    #[allow(clippy::needless_pass_by_value)]
     fn root_io(path: &Path, error: io::Error, device_id: Option<u64>) -> Self {
         Self::filesystem_failure(path, &error, device_id, None)
             .unwrap_or_else(|| Self::RootUnavailable(error.to_string()))

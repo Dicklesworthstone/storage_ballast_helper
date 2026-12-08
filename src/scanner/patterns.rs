@@ -304,6 +304,7 @@ pub(crate) fn classify_opaque_tree_at(path: &Path) -> Option<OpaqueTreeClassific
     opaque
 }
 
+#[allow(clippy::too_many_lines)]
 fn classify_opaque_tree_with_context(
     path: &Path,
     context: impl FnOnce() -> OpaqueTreeContext,
@@ -1458,6 +1459,7 @@ impl ArtifactPatternRegistry {
             .0
     }
 
+    #[allow(clippy::too_many_lines)]
     fn classify_with_cleanup_rules_inner(
         &self,
         path: &Path,

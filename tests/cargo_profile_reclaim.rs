@@ -528,12 +528,12 @@ fn tagless_cargo_roots_reclaim_only_while_their_complete_proof_survives() {
                                 fs::write(cross_profile.join("Cargo.toml"), "[package]").unwrap();
                             }
                             Some("final_cargo_alias" | "final_uv_alias") => {
-                                let store = if late_change == Some("final_cargo_alias") {
+                                let cache_store = if late_change == Some("final_cargo_alias") {
                                     ".cargo/registry/src/index/package"
                                 } else {
                                     "uv/archive-v0/package"
                                 };
-                                let destination = root.join(store);
+                                let destination = root.join(cache_store);
                                 fs::create_dir_all(destination.parent().unwrap()).unwrap();
                                 // Preserve the nominated inode while moving
                                 // its physical ancestry into a source store.

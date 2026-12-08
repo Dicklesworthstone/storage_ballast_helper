@@ -899,6 +899,7 @@ impl ScoringEngine {
         scores
     }
 
+    #[allow(clippy::too_many_lines)]
     fn veto_reason(
         &self,
         input: &CandidateInput,

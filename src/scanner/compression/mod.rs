@@ -572,7 +572,7 @@ mod native_recovery {
             });
             #[cfg(not(target_os = "linux"))]
             let mount_id = {
-                let _ = file;
+                let _ = (self, file);
                 None
             };
             RecoverySurface {
@@ -726,6 +726,7 @@ mod native_recovery {
 
     #[cfg(test)]
     mod tests {
+        #[cfg(target_os = "linux")]
         use std::sync::{Arc, Mutex};
 
         use super::*;
@@ -810,6 +811,7 @@ mod native_recovery {
             assert_eq!(events[0].0.errno, libc::ENOSPC);
             assert_eq!(events[1].0.errno, libc::EROFS);
             assert!(events[0].0.failed_at <= events[1].0.failed_at);
+            drop(events);
             assert!(recovery.failed());
             assert_eq!(std::fs::read(retained).unwrap(), b"original bytes");
         }

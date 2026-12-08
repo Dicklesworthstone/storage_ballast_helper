@@ -304,6 +304,7 @@ fn native_journal_creation_errors_publish_before_context_and_lock_cleanup() {
             assert_eq!(incidents[0].errno, errno);
             assert!(incidents[0].failed_at >= started);
             assert!(incidents[0].failed_at <= Instant::now());
+            drop(incidents);
             if late_failure {
                 let other = File::open(&directory).unwrap();
                 other.try_lock().unwrap();

@@ -27,12 +27,12 @@ use std::path::Path;
 
 pub const PATTERN_NAME: &str = "cargo-unit-build-profile";
 pub const ROOT_PATTERN_NAME: &str = "cargo-unit-build-root";
-pub(crate) const CONTAINER_PATTERN_NAME: &str = "cargo-unit-build-container";
+pub const CONTAINER_PATTERN_NAME: &str = "cargo-unit-build-container";
 
 /// A shared root's profiles have independent activity and reclaim decisions.
 /// Its completed structural proof permits descent, never whole-root removal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum BuildRootKind {
+pub enum BuildRootKind {
     SingleProfile,
     SharedProfiles,
 }
@@ -55,7 +55,7 @@ pub fn is_build_root(path: &Path) -> bool {
     build_root_kind(path) == Some(BuildRootKind::SingleProfile)
 }
 
-pub(crate) fn build_root_kind(path: &Path) -> Option<BuildRootKind> {
+pub fn build_root_kind(path: &Path) -> Option<BuildRootKind> {
     #[cfg(unix)]
     {
         native::inspect_build_root(path, 4096)
@@ -70,7 +70,7 @@ pub(crate) fn build_root_kind(path: &Path) -> Option<BuildRootKind> {
 /// A target triple inside a shared root is also only a traversal container.
 /// Bind that exact child through the parent's complete structural proof; its
 /// name alone cannot authorize skipping an ordinary directory's candidacy.
-pub(crate) fn is_shared_target_container(path: &Path) -> bool {
+pub fn is_shared_target_container(path: &Path) -> bool {
     let Some(name) = path.file_name() else {
         return false;
     };
