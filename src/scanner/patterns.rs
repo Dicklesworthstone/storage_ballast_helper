@@ -335,6 +335,10 @@ fn classify_opaque_tree_with_context(
         return Some(opaque);
     }
 
+    if let Some(opaque) = classify_cargo_unit_build_root(path) {
+        return Some(opaque);
+    }
+
     // A relocated CARGO_INCREMENTAL root has neither Cargo's target markers
     // nor a predictable basename. The complete compiler layout and metadata
     // headers are the evidence; the deletion boundary separately locks it.
@@ -547,6 +551,27 @@ fn classify_cargo_unit_profile(path: &Path) -> Option<OpaqueTreeClassification> 
             0.95,
         )
     })
+}
+
+fn classify_cargo_unit_build_root(path: &Path) -> Option<OpaqueTreeClassification> {
+    if !crate::scanner::cargo_profile::is_build_root(path) {
+        return None;
+    }
+    // Parent aliases are allowed by the physical layout proof. They cannot
+    // hide the dependency-store boundary of the actual candidate, however.
+    let resolved = std::fs::canonicalize(path).ok()?;
+    if is_cargo_registry_internal_path(&resolved)
+        || is_uv_cache_internal_path(&resolved)
+        || within_protected_swiftpm_store(&resolved)
+    {
+        return None;
+    }
+    Some(OpaqueTreeClassification::candidate(
+        "Pure Cargo build root with compiler metadata and a completed unit profile",
+        crate::scanner::cargo_profile::ROOT_PATTERN_NAME,
+        ArtifactCategory::RustTarget,
+        0.95,
+    ))
 }
 
 fn classify_rustc_incremental_cache(path: &Path) -> Option<OpaqueTreeClassification> {
@@ -853,11 +878,13 @@ pub(crate) fn is_obvious_build_artifact_basename_given(path: &Path, cargo_eviden
     };
 
     // Cargo supports custom profile names and independently located build
-    // directories. Only the renewed physical unit layout crosses this floor.
+    // directories. A whole root also needs its complete purity proof; one
+    // valid child cannot make an arbitrary parent disposable.
     if !is_cargo_registry_internal_path(path)
         && !is_uv_cache_internal_path(path)
         && !within_protected_swiftpm_store(path)
-        && crate::scanner::cargo_profile::is_profile(path)
+        && (crate::scanner::cargo_profile::is_profile(path)
+            || classify_cargo_unit_build_root(path).is_some())
     {
         return true;
     }
@@ -1432,6 +1459,17 @@ impl ArtifactPatternRegistry {
             && !signals.has_package_swift
             && signals.has_build
             && let Some(opaque) = classify_cargo_unit_profile(path)
+        {
+            return (opaque.classification, None);
+        }
+
+        // Target-only discovery can nominate a tagless root from its compiler
+        // metadata. Its unit fingerprints belong to child profiles, sometimes
+        // below a target triple, beyond the walker's shallow marker sample.
+        if !signals.has_git
+            && !signals.has_cargo_toml
+            && !signals.has_package_swift
+            && let Some(opaque) = classify_cargo_unit_build_root(path)
         {
             return (opaque.classification, None);
         }
@@ -2408,6 +2446,103 @@ mod tests {
             crate::scanner::cargo_profile::PATTERN_NAME
         );
         assert!(!is_obvious_build_artifact_basename(&root));
+    }
+
+    #[test]
+    fn tagless_cargo_roots_share_live_classification_without_synthetic_markers() {
+        use crate::scanner::scoring::{ArtifactCertainty, classify_certainty};
+
+        let temp = tempfile::tempdir().unwrap();
+        let registry = ArtifactPatternRegistry::default();
+        for (index, profile) in ["debug", "release", "x86_64-unknown-linux-gnu/release-lto"]
+            .into_iter()
+            .enumerate()
+        {
+            let root = temp.path().join(format!("shared-output-{index}"));
+            cargo_unit_profile(&root, profile);
+            std::fs::write(root.join(".rustc_info.json"), "{}").unwrap();
+            // A triple's unit fingerprints lie beyond the shallow walker
+            // sample. The classifier must establish its own physical proof.
+            let signals = StructuralSignals::default();
+            let classification = registry.classify(&root, signals);
+            assert_eq!(
+                classification.pattern_name,
+                crate::scanner::cargo_profile::ROOT_PATTERN_NAME
+            );
+            assert_eq!(classification.category, ArtifactCategory::RustTarget);
+            assert_eq!(
+                classify_certainty(&classification, signals, 0.4),
+                ArtifactCertainty::Definite
+            );
+            assert_eq!(
+                classify_opaque_tree(&root, OpaqueTreeContext::default())
+                    .unwrap()
+                    .classification,
+                classification
+            );
+            assert!(is_obvious_build_artifact_basename(&root));
+            let mut name_only = classification;
+            name_only.structural_confidence = 0.0;
+            assert_ne!(
+                classify_certainty(&name_only, signals, 0.4),
+                ArtifactCertainty::Definite
+            );
+
+            // One valid child must not grant permission over a mixed parent.
+            std::fs::write(root.join("benchmark-results.txt"), "keep this evidence").unwrap();
+            assert_ne!(
+                registry.classify(&root, signals).pattern_name,
+                crate::scanner::cargo_profile::ROOT_PATTERN_NAME
+            );
+            assert!(!is_obvious_build_artifact_basename(&root));
+        }
+    }
+
+    #[test]
+    fn tagless_cargo_root_proof_cannot_cross_dependency_store_boundaries() {
+        let temp = tempfile::tempdir().unwrap();
+        let registry = ArtifactPatternRegistry::default();
+        std::fs::write(temp.path().join("Package.swift"), "// package").unwrap();
+        for store in [
+            ".cargo/registry/src/index/package",
+            ".build/checkouts/dependency",
+            "uv/archive-v0/package",
+        ] {
+            let root = temp.path().join(store).join("shared-output");
+            cargo_unit_profile(&root, "release");
+            std::fs::write(root.join(".rustc_info.json"), "{}").unwrap();
+            assert_eq!(
+                registry
+                    .classify(&root, StructuralSignals::default())
+                    .category,
+                ArtifactCategory::Unknown
+            );
+            assert_eq!(
+                classify_opaque_tree(&root, OpaqueTreeContext::default())
+                    .unwrap()
+                    .disposition,
+                OpaqueTreeDisposition::ProtectedOpaque
+            );
+            assert!(!is_obvious_build_artifact_basename(&root));
+            #[cfg(unix)]
+            {
+                let alias = temp.path().join(format!("alias-{}", store.len()));
+                std::os::unix::fs::symlink(root.parent().unwrap(), &alias).unwrap();
+                let aliased = alias.join("shared-output");
+                assert_ne!(
+                    registry
+                        .classify(&aliased, StructuralSignals::default())
+                        .pattern_name,
+                    crate::scanner::cargo_profile::ROOT_PATTERN_NAME
+                );
+                assert!(!is_obvious_build_artifact_basename(&aliased));
+                assert!(
+                    classify_opaque_tree(&aliased, OpaqueTreeContext::default())
+                        .is_none_or(|opaque| opaque.classification.pattern_name
+                            != crate::scanner::cargo_profile::ROOT_PATTERN_NAME)
+                );
+            }
+        }
     }
 
     #[test]

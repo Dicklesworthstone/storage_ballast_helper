@@ -1,5 +1,5 @@
-//! Cargo's unit-layout profiles must reach cleanup independently of a shared
-//! build root. Ages and process evidence are controlled here; native process
+//! Cargo's unit-layout profiles and verified tagless build roots must reach
+//! cleanup. Ages and process evidence are controlled here; native process
 //! observation has separate platform-specific coverage.
 
 #![cfg(unix)]
@@ -231,6 +231,173 @@ fn cargo_unit_profiles_reach_cleanup_without_consuming_shared_build_state() {
                     fs::read_to_string(root.join("shared-state.bin")).unwrap(),
                     "shared build state"
                 );
+            }
+        }
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn tagless_cargo_roots_reclaim_only_while_their_complete_proof_survives() {
+    for opaque_pruning in [false, true] {
+        for mode in [DeletionMode::Unlink, DeletionMode::Quarantine] {
+            for late_change in [
+                None,
+                Some("marker"),
+                Some("lock"),
+                Some("fingerprint_link"),
+                Some("extra_file"),
+                Some("final_marker"),
+                Some("final_extra_file"),
+                Some("final_cargo_alias"),
+                Some("final_uv_alias"),
+            ] {
+                let temporary = tempfile::tempdir_in("/tmp").unwrap();
+                let root = temporary.path().canonicalize().unwrap();
+                let cache = root.join("session/shared-output");
+                let profile = cache.join("release");
+                let unit = profile.join("build/example/0123456789abcdef");
+                fs::create_dir_all(unit.join("out")).unwrap();
+                fs::create_dir(unit.join("fingerprint")).unwrap();
+                fs::write(cache.join(".rustc_info.json"), "{}").unwrap();
+                fs::write(profile.join(".cargo-build-lock"), "").unwrap();
+                fs::write(unit.join("fingerprint/lib-example"), "0123456789abcdef").unwrap();
+                fs::write(unit.join("fingerprint/lib-example.json"), "{}").unwrap();
+                let payload = unit.join("out/example.o");
+                fs::write(&payload, vec![7_u8; 256 * 1024]).unwrap();
+                let sibling = root.join("session-evidence.txt");
+                fs::write(&sibling, "keep this session").unwrap();
+
+                let walk = CleanupWalk::collect(
+                    WalkerConfig {
+                        root_paths: vec![root.clone()],
+                        max_depth: 12,
+                        follow_symlinks: false,
+                        cross_devices: false,
+                        parallelism: 1,
+                        excluded_paths: HashSet::new(),
+                        opaque_pruning,
+                    },
+                    ProtectionRegistry::marker_only(),
+                )
+                .unwrap();
+                let entry = walk
+                    .entries
+                    .iter()
+                    .find(|entry| entry.path == cache)
+                    .unwrap();
+                assert!(!entry.structural_signals.has_deps);
+                assert!(!entry.structural_signals.has_fingerprint);
+                assert!(!entry.structural_signals.regenerable_cache_tag());
+                let registry = ArtifactPatternRegistry::default();
+                let (classification, _) = entry.walk_classification(&registry).unwrap();
+                assert_eq!(classification.pattern_name, "cargo-unit-build-root");
+                let config = ScoringConfig::default();
+                let engine = ScoringEngine::from_config(&config, 30);
+                let input = CandidateInput {
+                    path: cache.clone(),
+                    size_bytes: entry.metadata.content_size_bytes,
+                    age: Duration::from_hours(48),
+                    classification,
+                    signals: entry.structural_signals,
+                    active_references: ActiveReferenceSummary::default(),
+                    is_open: false,
+                    excluded: false,
+                };
+                let score = engine.score_candidate(&input, 0.9);
+                assert!(!score.vetoed, "{:?}", score.veto_reason);
+                assert_eq!(score.decision.certainty, ArtifactCertainty::Definite);
+                assert_eq!(score.decision.action, DecisionAction::Delete);
+                let scores = vec![WalkScore::new(score, entry)];
+                let executor = DeletionExecutor::new(
+                    DeletionConfig {
+                        mode,
+                        check_open_files: false,
+                        require_identity: true,
+                        quarantine_roots: vec![root.clone()],
+                        ..DeletionConfig::default()
+                    },
+                    None,
+                );
+                let plan = executor.plan(walk.admit_walk_scores(scores));
+                assert_eq!(plan.candidates.len(), 1, "{plan:?}");
+                assert_eq!(plan.candidates[0].path, cache);
+
+                match late_change {
+                    Some("marker") => {
+                        fs::rename(cache.join(".rustc_info.json"), root.join("saved-marker"))
+                            .unwrap();
+                    }
+                    Some("lock") => {
+                        fs::rename(profile.join(".cargo-build-lock"), root.join("saved-lock"))
+                            .unwrap();
+                    }
+                    Some("fingerprint_link") => {
+                        let fingerprint = unit.join("fingerprint");
+                        let saved = root.join("saved-fingerprint");
+                        fs::rename(&fingerprint, &saved).unwrap();
+                        std::os::unix::fs::symlink(saved, fingerprint).unwrap();
+                    }
+                    Some("extra_file") => {
+                        fs::write(cache.join("benchmark-results.txt"), "keep this evidence")
+                            .unwrap();
+                    }
+                    _ => {}
+                }
+                let calls = Cell::new(0);
+                let authorize = |_: &CandidacyScore| {
+                    calls.set(calls.get() + 1);
+                    if calls.get() == 3 {
+                        match late_change {
+                            Some("final_marker") => {
+                                fs::rename(
+                                    cache.join(".rustc_info.json"),
+                                    root.join("saved-marker"),
+                                )
+                                .unwrap();
+                            }
+                            Some("final_extra_file") => {
+                                fs::write(
+                                    cache.join("benchmark-results.txt"),
+                                    "keep this evidence",
+                                )
+                                .unwrap();
+                            }
+                            Some("final_cargo_alias" | "final_uv_alias") => {
+                                let store = if late_change == Some("final_cargo_alias") {
+                                    ".cargo/registry/src/index/package"
+                                } else {
+                                    "uv/archive-v0/package"
+                                };
+                                let destination = root.join(store);
+                                fs::create_dir_all(destination.parent().unwrap()).unwrap();
+                                // Preserve the nominated inode while moving
+                                // its physical ancestry into a source store.
+                                fs::rename(root.join("session"), &destination).unwrap();
+                                std::os::unix::fs::symlink(destination, root.join("session"))
+                                    .unwrap();
+                            }
+                            _ => {}
+                        }
+                    }
+                    Ok(())
+                };
+                let report = executor.execute_with_guard(&plan, None, Some(&authorize));
+                if late_change.is_some() {
+                    assert_eq!(report.items_deleted, 0, "{late_change:?}: {report:?}");
+                    assert_eq!(report.items_quarantined, 0);
+                    assert_eq!(report.items_failed, 0);
+                    assert_eq!(report.items_skipped, 1);
+                    assert_eq!(report.skipped_by_reason.get("vetoed"), Some(&1));
+                    assert_eq!(fs::read(&payload).unwrap(), vec![7_u8; 256 * 1024]);
+                    if late_change.is_some_and(|change| change.starts_with("final_")) {
+                        assert_eq!(calls.get(), 3);
+                    }
+                } else {
+                    assert_eq!(report.items_deleted, 1, "{mode:?}: {report:?}");
+                    assert!(!cache.exists());
+                }
+                assert_eq!(fs::read_to_string(&sibling).unwrap(), "keep this session");
             }
         }
     }

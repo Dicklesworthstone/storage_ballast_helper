@@ -61,6 +61,7 @@ use crate::daemon::loop_main::{DeletionBatch, SharedRegret};
 use crate::logger::dual::{ActivityEvent, ActivityLoggerHandle};
 use crate::monitor::pid::PressureLevel;
 use crate::platform::pal::Platform;
+use crate::scanner::cargo_profile::{is_cargo_entry, is_release_profile, is_target_triple};
 use crate::scanner::patterns::{ArtifactCategory, ArtifactPatternRegistry};
 use crate::scanner::protection::MARKER_FILENAME;
 use crate::scanner::scoring::{CandidacyScore, CandidateInput, DecisionAction, ScoringEngine};
@@ -182,98 +183,6 @@ pub fn expand_roots(patterns: &[PathBuf]) -> Vec<PathBuf> {
     roots.sort();
     roots.dedup();
     roots
-}
-
-/// Whether `name` is something cargo itself writes at the top of a target
-/// dir, or a file macOS drops into any directory.
-/// The operator's reclaim script (`reclaim-build-targets.sh`) settled on this
-/// set; its benchmark and test-report dirs (`criterion`, `nextest`) stay out:
-/// they hold baselines and evidence, not just build output.
-fn is_cargo_entry(name: &str, is_dir: bool) -> bool {
-    if is_dir {
-        matches!(name, "debug" | "release" | "doc" | "tmp" | "package")
-            || is_release_profile(name)
-            || is_target_triple(name)
-    } else {
-        matches!(
-            name,
-            "CACHEDIR.TAG"
-                | ".rustc_info.json"
-                | ".rustdoc_fingerprint.json"
-                | ".future-incompat-report.json"
-                | ".cargo-lock"
-                | ".DS_Store"
-                | ".metadata_never_index"
-        )
-    }
-}
-
-/// A custom profile derived from release, such as `release-lto`, by name;
-/// [`holds_what_cargo_writes`] also checks its contents.
-fn is_release_profile(name: &str) -> bool {
-    name.strip_prefix("release-").is_some_and(|profile| {
-        !profile.is_empty()
-            && profile
-                .bytes()
-                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
-    })
-}
-
-/// A rustc target triple such as `x86_64-unknown-linux-gnu`,
-/// `aarch64-apple-darwin` or `wasm32-wasip1`: cargo's output dir for
-/// `--target`. Its second part must be a vendor or OS rustc uses, so an
-/// agent's `x86_64-trace` or `arm-e2e` is not one, nor is a custom profile
-/// dir (`release-lto`). A custom target spec's dir is not recognized, which
-/// keeps its target dir.
-fn is_target_triple(name: &str) -> bool {
-    const VENDORS_AND_SYSTEMS: &[&str] = &[
-        "unknown", "apple", "pc", "none", "linux", "wasi", "wasip1", "wasip2", "uwp", "fortanix",
-        "nvidia", "sun", "ibm", "esp", "esp32", "kmc", "sony", "nintendo", "win7", "wrs",
-        "unikraft", "lynx", "amd", "openwrt", "fuchsia",
-    ];
-    const ARCHES: &[&str] = &[
-        "x86_64",
-        "i386",
-        "i586",
-        "i686",
-        "aarch64",
-        "aarch64_be",
-        "arm64",
-        "arm64e",
-        "arm",
-        "wasm32",
-        "wasm32v1",
-        "wasm64",
-        "s390x",
-        "loongarch64",
-        "sparc64",
-        "sparcv9",
-        "nvptx64",
-        "powerpc",
-        "powerpc64",
-        "powerpc64le",
-        "mips",
-        "mipsel",
-        "mips64",
-        "mips64el",
-    ];
-    let mut parts = name.split('-');
-    let arch = parts.next().unwrap_or_default();
-    let rest: Vec<&str> = parts.collect();
-    let known_arch = ARCHES.contains(&arch)
-        || ["armv", "thumbv", "riscv32", "riscv64"]
-            .iter()
-            .any(|prefix| arch.starts_with(prefix));
-    known_arch
-        && rest
-            .first()
-            .is_some_and(|second| VENDORS_AND_SYSTEMS.contains(second))
-        && rest.iter().all(|part| {
-            !part.is_empty()
-                && part
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'.')
-        })
 }
 
 /// Whether a top-level directory cargo's name allows also holds what cargo
@@ -1314,7 +1223,9 @@ fn select_with_limits(
 /// and `<target-triple>/{debug,release,release-*}`) of a purity-verified target
 /// directory so targets carrying `.rustc_info.json` without `CACHEDIR.TAG`
 /// expose their real Cargo structural markers (`.fingerprint`, `deps`,
-/// `incremental`, `build`) to the classifier and certainty gate.
+/// `incremental`, `build`) to the classifier and certainty gate. Cargo's unit
+/// layout has its own physical whole-root proof in the registry; never invent
+/// legacy marker flags for it here.
 fn enrich_cargo_profile_signals(
     dir: &Path,
     signals: &mut crate::scanner::patterns::StructuralSignals,
@@ -1411,7 +1322,8 @@ fn score_checked(
         }
         // An agent's target dir has any name (`target-wasm`, `cargo-target`):
         // with a valid CACHEDIR.TAG the classifier calls it a tagged cache, and
-        // `.rustc_info.json` targets expose their Cargo profile markers below.
+        // tagless targets use either legacy profile markers or the registry's
+        // current completed-unit root proof.
         let mut signals = structural_signals_for_path(dir);
         enrich_cargo_profile_signals(dir, &mut signals);
         let classification = registry.classify(dir, signals);
@@ -4413,38 +4325,76 @@ pub(super) mod tests {
 
     #[test]
     fn rustc_info_cargo_target_without_cachedir_tag_is_classified_definite_and_nominated() {
-        let (_temp, root) = scratch_root();
-        // Arbitrary directory name (like `darwin-arm64` or `toon`) with
-        // `.rustc_info.json` and `release/{deps,.fingerprint,build}` but NO `CACHEDIR.TAG`.
-        let target = root.join("dsr-dcg-v0170/darwin-arm64");
-        fs::create_dir_all(target.join("release/deps")).unwrap();
-        fs::create_dir_all(target.join("release/.fingerprint")).unwrap();
-        fs::create_dir_all(target.join("release/build")).unwrap();
-        fs::write(target.join(".rustc_info.json"), r#"{"outputs":{}}"#).unwrap();
-        fs::write(target.join("release/deps/libfoo.rlib"), vec![0xAA_u8; 8192]).unwrap();
-        age(&root, 48);
+        for (unit_layout, profile) in [
+            (false, "release"),
+            (true, "debug"),
+            (true, "release"),
+            (true, "release-lto"),
+            (true, "x86_64-unknown-linux-gnu/release"),
+        ] {
+            for target_name in ["target", "darwin-arm64"] {
+                let (_temp, root) = scratch_root();
+                let target = root.join("dsr-dcg-v0170").join(target_name);
+                let output = target.join(profile);
+                if unit_layout {
+                    let unit = output.join("build/example/0123456789abcdef");
+                    fs::create_dir_all(unit.join("out")).unwrap();
+                    fs::create_dir(unit.join("fingerprint")).unwrap();
+                    fs::write(output.join(".cargo-build-lock"), b"").unwrap();
+                    fs::write(unit.join("fingerprint/lib-example"), b"0123456789abcdef").unwrap();
+                    fs::write(unit.join("fingerprint/lib-example.json"), b"{}").unwrap();
+                    fs::write(unit.join("out/libexample.rlib"), vec![0xAA_u8; 8192]).unwrap();
+                } else {
+                    fs::create_dir_all(output.join("deps")).unwrap();
+                    fs::create_dir(output.join(".fingerprint")).unwrap();
+                    fs::create_dir(output.join("build")).unwrap();
+                    fs::write(output.join("deps/libexample.rlib"), vec![0xAA_u8; 8192]).unwrap();
+                }
+                fs::write(target.join(".rustc_info.json"), r#"{"outputs":{}}"#).unwrap();
+                age(&root, 48);
 
-        let mut progress = SurveyProgress::default();
-        let selection = select_with_progress(
-            &root,
-            &Config::default(),
-            &MockPlatform::healthy(),
-            0.9,
-            later(),
-            &mut progress,
-            SurveyLimits::default(),
-        );
-        assert_eq!(selection.discovered, 1);
-        assert_eq!(
-            selection.candidates.len(),
-            1,
-            "pure .rustc_info.json Cargo target must be nominated, left={:?}",
-            selection.left
-        );
-        assert_eq!(
-            selection.candidates[0].decision.certainty,
-            crate::scanner::scoring::ArtifactCertainty::Definite
-        );
+                let mut progress = SurveyProgress::default();
+                let selection = select_with_progress(
+                    &root,
+                    &Config::default(),
+                    &MockPlatform::healthy(),
+                    0.9,
+                    later(),
+                    &mut progress,
+                    SurveyLimits::default(),
+                );
+                assert_eq!(selection.discovered, 1);
+                assert_eq!(
+                    selection.candidates.len(),
+                    1,
+                    "{target_name}/{profile}, units={unit_layout}: left={:?}",
+                    selection.left
+                );
+                let candidate = &selection.candidates[0];
+                assert_eq!(candidate.path, resolve_absolute_path(&target));
+                assert_eq!(
+                    candidate.classification.category,
+                    ArtifactCategory::RustTarget
+                );
+                assert_eq!(
+                    candidate.decision.certainty,
+                    crate::scanner::scoring::ArtifactCertainty::Definite
+                );
+                assert_eq!(candidate.decision.action, DecisionAction::Delete);
+                if unit_layout {
+                    assert_eq!(
+                        candidate.classification.pattern_name,
+                        crate::scanner::cargo_profile::ROOT_PATTERN_NAME
+                    );
+                    let mut signals = structural_signals_for_path(&target);
+                    enrich_cargo_profile_signals(&target, &mut signals);
+                    assert!(!signals.has_cachedir_tag);
+                    assert!(!signals.has_fingerprint);
+                    assert!(!signals.has_deps);
+                    assert!(!signals.has_incremental);
+                }
+            }
+        }
     }
 
     #[test]

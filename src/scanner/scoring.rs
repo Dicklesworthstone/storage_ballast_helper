@@ -67,10 +67,10 @@ pub enum ArtifactCertainty {
     /// A confident name match backed by at least one structural marker, or a
     /// recognized artifact category inside a temporary root.
     Likely,
-    /// A validated `CACHEDIR.TAG`, two or more Rust build markers, a Go build
-    /// cache layout, verified SwiftPM build products, `node_modules` under a
-    /// temporary root, or a macOS regenerable-cache catalog rule (DerivedData,
-    /// Electron caches).
+    /// A validated `CACHEDIR.TAG`, two or more Rust build markers, a verified
+    /// Cargo unit layout, a Go build cache layout, SwiftPM build products,
+    /// `node_modules` under a temporary root, or a macOS regenerable-cache
+    /// catalog rule (DerivedData, Electron caches).
     Definite,
 }
 
@@ -135,7 +135,11 @@ pub fn classify_certainty(
             && pattern == crate::scanner::rustc_incremental::PATTERN_NAME
             && classification.structural_confidence >= 0.9)
         || (classification.category == ArtifactCategory::RustTarget
-            && pattern == crate::scanner::cargo_profile::PATTERN_NAME
+            && matches!(
+                pattern,
+                crate::scanner::cargo_profile::PATTERN_NAME
+                    | crate::scanner::cargo_profile::ROOT_PATTERN_NAME
+            )
             && classification.structural_confidence >= 0.9)
         || (classification.category == ArtifactCategory::BuildOutput
             && pattern == crate::scanner::patterns::SWIFTPM_BUILD_PRODUCTS

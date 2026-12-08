@@ -11,7 +11,7 @@ use std::path::Path;
 use super::{CandidacyScore, DecisionAction, DeletionConfig, SkipReason};
 use crate::scanner::patterns::{
     OpaqueTreeDisposition, SWIFTPM_BUILD_PRODUCTS, classify_swiftpm_tree,
-    within_protected_swiftpm_store,
+    is_cargo_registry_internal_path, is_uv_cache_internal_path, within_protected_swiftpm_store,
 };
 use crate::scanner::protection;
 
@@ -85,9 +85,14 @@ fn check_path(candidate: &CandidacyScore, config: &DeletionConfig) -> Result<(),
     // is missing safety evidence, never proof that the object is unprotected.
     let normalized = fs::canonicalize(path).map_err(|_| SkipReason::SacredStowaway)?;
     // Direct/public plans and queued scores cannot bypass the walk's source
-    // store boundary. Renew both spellings after preflight and callbacks:
-    // the package manifest or a parent alias may have changed meanwhile.
-    if within_protected_swiftpm_store(path) || within_protected_swiftpm_store(&normalized) {
+    // store boundaries. Renew both spellings after preflight and callbacks:
+    // a package manifest or parent alias may have changed meanwhile. A live
+    // Cargo unit proof inside a dependency store does not grant an exception.
+    if [path.as_path(), normalized.as_path()].iter().any(|path| {
+        is_cargo_registry_internal_path(path)
+            || is_uv_cache_internal_path(path)
+            || within_protected_swiftpm_store(path)
+    }) {
         return Err(SkipReason::Vetoed);
     }
     // The immutable source-tree floor applies to the actual object, too.
@@ -142,6 +147,14 @@ fn check_path(candidate: &CandidacyScore, config: &DeletionConfig) -> Result<(),
     // authority after its witnesses disappear or become symlinks.
     if candidate.classification.pattern_name == crate::scanner::cargo_profile::PATTERN_NAME
         && !crate::scanner::cargo_profile::is_profile(&normalized)
+    {
+        return Err(SkipReason::Vetoed);
+    }
+    // A whole Cargo root additionally depends on its compiler marker and
+    // allowed top-level contents. Renew both: a new user file or withdrawn
+    // child-profile proof must revoke a previously queued root nomination.
+    if candidate.classification.pattern_name == crate::scanner::cargo_profile::ROOT_PATTERN_NAME
+        && !crate::scanner::cargo_profile::is_build_root(&normalized)
     {
         return Err(SkipReason::Vetoed);
     }

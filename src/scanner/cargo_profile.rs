@@ -14,10 +14,16 @@
 //! following witness symlinks. Source markers, I/O errors and exhausted budgets
 //! fail closed. This classification does not replace age, active-reference,
 //! source, or sacred-content checks; mutation renews the same live proof.
+//!
+//! A tagless build root needs separate evidence: a physical `.rustc_info.json`,
+//! the target-only tier's complete root purity policy, and a completed profile
+//! directly below it or below a recognized target triple. All of that work
+//! shares one probe budget; finding one profile never excuses a mixed parent.
 
 use std::path::Path;
 
 pub(crate) const PATTERN_NAME: &str = "cargo-unit-build-profile";
+pub(crate) const ROOT_PATTERN_NAME: &str = "cargo-unit-build-root";
 
 pub(crate) fn is_profile(path: &Path) -> bool {
     #[cfg(unix)]
@@ -31,9 +37,106 @@ pub(crate) fn is_profile(path: &Path) -> bool {
     }
 }
 
+pub(crate) fn is_build_root(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        native::inspect_build_root(path, 4096).unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// Whether a root entry is Cargo output or a file macOS writes in directories.
+/// The target-only tier and the structural root proof share this deliberately
+/// narrow policy: benchmark baselines and test reports remain operator work.
+pub(crate) fn is_cargo_entry(name: &str, is_dir: bool) -> bool {
+    if is_dir {
+        matches!(name, "debug" | "release" | "doc" | "tmp" | "package")
+            || is_release_profile(name)
+            || is_target_triple(name)
+    } else {
+        matches!(
+            name,
+            "CACHEDIR.TAG"
+                | ".rustc_info.json"
+                | ".rustdoc_fingerprint.json"
+                | ".future-incompat-report.json"
+                | ".cargo-lock"
+                | ".DS_Store"
+                | ".metadata_never_index"
+        )
+    }
+}
+
+/// A custom release profile name; callers must also corroborate its contents.
+pub(crate) fn is_release_profile(name: &str) -> bool {
+    name.strip_prefix("release-").is_some_and(|profile| {
+        !profile.is_empty()
+            && profile
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+    })
+}
+
+/// A rustc target triple, not an arbitrary hyphenated directory or custom
+/// target-spec name. Keep this aligned with the target-only protection scope.
+pub(crate) fn is_target_triple(name: &str) -> bool {
+    const VENDORS_AND_SYSTEMS: &[&str] = &[
+        "unknown", "apple", "pc", "none", "linux", "wasi", "wasip1", "wasip2", "uwp", "fortanix",
+        "nvidia", "sun", "ibm", "esp", "esp32", "kmc", "sony", "nintendo", "win7", "wrs",
+        "unikraft", "lynx", "amd", "openwrt", "fuchsia",
+    ];
+    const ARCHES: &[&str] = &[
+        "x86_64",
+        "i386",
+        "i586",
+        "i686",
+        "aarch64",
+        "aarch64_be",
+        "arm64",
+        "arm64e",
+        "arm",
+        "wasm32",
+        "wasm32v1",
+        "wasm64",
+        "s390x",
+        "loongarch64",
+        "sparc64",
+        "sparcv9",
+        "nvptx64",
+        "powerpc",
+        "powerpc64",
+        "powerpc64le",
+        "mips",
+        "mipsel",
+        "mips64",
+        "mips64el",
+    ];
+    let mut parts = name.split('-');
+    let arch = parts.next().unwrap_or_default();
+    let rest: Vec<&str> = parts.collect();
+    let known_arch = ARCHES.contains(&arch)
+        || ["armv", "thumbv", "riscv32", "riscv64"]
+            .iter()
+            .any(|prefix| arch.starts_with(prefix));
+    known_arch
+        && rest
+            .first()
+            .is_some_and(|second| VENDORS_AND_SYSTEMS.contains(second))
+        && rest.iter().all(|part| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'.')
+        })
+}
+
 #[cfg(unix)]
 mod native {
-    use std::ffi::OsStr;
+    use std::ffi::{OsStr, OsString};
     use std::fs::{self, File};
     use std::io::Read;
     use std::os::unix::ffi::OsStrExt;
@@ -42,18 +145,51 @@ mod native {
 
     use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, Stat, fstat, openat, statat};
 
+    use super::{is_cargo_entry, is_release_profile, is_target_triple};
+
     const PROBE_TIME: Duration = Duration::from_millis(100);
     const BUILD_LOCK: &str = ".cargo-build-lock";
+    const RUSTC_INFO: &str = ".rustc_info.json";
 
     struct Budget {
         remaining: usize,
         started: Instant,
+        witnesses: Vec<Witness>,
+        root_witness: Option<RootWitness>,
     }
 
     impl Budget {
         fn step(&mut self) -> Option<()> {
             self.remaining = self.remaining.checked_sub(1)?;
             (self.started.elapsed() < PROBE_TIME).then_some(())
+        }
+
+        fn remember(&mut self, parent: &File, name: &OsStr, before: &Snapshot) -> Option<()> {
+            self.step()?;
+            self.witnesses.push(Witness {
+                parent: parent.try_clone().ok()?,
+                name: name.to_os_string(),
+                before: before.clone(),
+            });
+            Some(())
+        }
+
+        fn witnesses_unchanged(&mut self) -> Option<()> {
+            if let Some(root) = self.root_witness.take() {
+                for child in root.children {
+                    self.step()?;
+                    if named(&root.parent, &child.name)? != child.before {
+                        return None;
+                    }
+                }
+            }
+            for witness in std::mem::take(&mut self.witnesses) {
+                self.step()?;
+                if named(&witness.parent, &witness.name)? != witness.before {
+                    return None;
+                }
+            }
+            Some(())
         }
     }
 
@@ -65,6 +201,22 @@ mod native {
         size: u64,
         modified: (i64, u32),
         changed: (i64, u32),
+    }
+
+    /// Retain only a completed unit's proof, never descriptors for every
+    /// package visited while searching. The final check stays bounded even
+    /// when a root has many profiles or a profile has many incomplete units.
+    struct Witness {
+        parent: File,
+        name: OsString,
+        before: Snapshot,
+    }
+
+    /// One retained root descriptor covers every shallow purity witness;
+    /// the descriptor count must not grow with the number of root children.
+    struct RootWitness {
+        parent: File,
+        children: Vec<RootChild>,
     }
 
     // Native Stat field widths differ between Linux and macOS.
@@ -88,6 +240,14 @@ mod native {
 
     fn named(parent: &File, name: &OsStr) -> Option<Snapshot> {
         snapshot(&statat(parent, name, AtFlags::SYMLINK_NOFOLLOW).ok()?)
+    }
+
+    fn named_if_present(parent: &File, name: &OsStr) -> rustix::io::Result<Option<Snapshot>> {
+        match statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => snapshot(&stat).map(Some).ok_or(rustix::io::Errno::OVERFLOW),
+            Err(rustix::io::Errno::NOENT) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     struct Directory {
@@ -115,13 +275,38 @@ mod native {
     }
 
     pub(super) fn inspect(path: &Path, limit: usize) -> Option<bool> {
+        inspect_path(path, limit, BUILD_LOCK, profile_evidence)
+    }
+
+    pub(super) fn inspect_build_root(path: &Path, limit: usize) -> Option<bool> {
+        inspect_path(path, limit, RUSTC_INFO, build_root_evidence)
+    }
+
+    fn inspect_path(
+        path: &Path,
+        limit: usize,
+        marker: &str,
+        inspect_directory: fn(&File, &mut Budget) -> Option<bool>,
+    ) -> Option<bool> {
+        inspect_path_with_hook(path, limit, marker, inspect_directory, || {})
+    }
+
+    fn inspect_path_with_hook(
+        path: &Path,
+        limit: usize,
+        marker: &str,
+        inspect_directory: fn(&File, &mut Budget) -> Option<bool>,
+        before_final_check: impl FnOnce(),
+    ) -> Option<bool> {
         let mut budget = Budget {
             remaining: limit,
             started: Instant::now(),
+            witnesses: Vec::new(),
+            root_witness: None,
         };
         // Most directories cost one metadata lookup, never an enumeration.
         // The descriptor-relative check below repeats this cheap hint safely.
-        if !fs::symlink_metadata(path.join(BUILD_LOCK)).is_ok_and(|metadata| metadata.is_file())
+        if !fs::symlink_metadata(path.join(marker)).is_ok_and(|metadata| metadata.is_file())
             || path.components().any(|part| part == Component::ParentDir)
         {
             return Some(false);
@@ -136,18 +321,17 @@ mod native {
         let parent = File::from(rustix::fs::open(&parent_path, flags, Mode::empty()).ok()?);
         let parent_identity = snapshot(&fstat(&parent).ok()?)?;
         let root = Directory::open(&parent, name, &mut budget)?;
-        let lock = named(&root.file, OsStr::new(BUILD_LOCK))?;
-        if lock.kind != FileType::RegularFile || !source_markers_absent(&root.file, &mut budget)? {
+        let marker_before = named(&root.file, OsStr::new(marker))?;
+        if marker_before.kind != FileType::RegularFile
+            || !inspect_directory(&root.file, &mut budget)?
+        {
             return Some(false);
         }
-        let build = Directory::open(&root.file, OsStr::new("build"), &mut budget)?;
-        if !has_completed_unit(&build.file, &mut budget)? {
-            return Some(false);
-        }
-        build.unchanged(&root.file, OsStr::new("build"))?;
+        before_final_check();
+        budget.witnesses_unchanged()?;
         root.unchanged(&parent, name)?;
         budget.step()?;
-        if named(&root.file, OsStr::new(BUILD_LOCK))? != lock
+        if named(&root.file, OsStr::new(marker))? != marker_before
             || fs::canonicalize(original_parent).ok()? != parent_path
         {
             return Some(false);
@@ -158,6 +342,186 @@ mod native {
             current_parent.device == parent_identity.device
                 && current_parent.inode == parent_identity.inode,
         )
+    }
+
+    #[cfg(test)]
+    pub(super) fn inspect_build_root_before_final_check(
+        path: &Path,
+        change: impl FnOnce(),
+    ) -> Option<bool> {
+        inspect_path_with_hook(path, 4096, RUSTC_INFO, build_root_evidence, change)
+    }
+
+    /// The same profile proof under an already-bound parent descriptor. A
+    /// root scan must never reset its allowance by calling the pathname API
+    /// separately for each profile or target triple.
+    fn profile_evidence(root: &File, budget: &mut Budget) -> Option<bool> {
+        budget.step()?;
+        let Some(lock) = named_if_present(root, OsStr::new(BUILD_LOCK)).ok()? else {
+            return Some(false);
+        };
+        if lock.kind != FileType::RegularFile || !source_markers_absent(root, budget)? {
+            return Some(false);
+        }
+        let Some(build_before) = named_if_present(root, OsStr::new("build")).ok()? else {
+            return Some(false);
+        };
+        if build_before.kind != FileType::Directory {
+            return Some(false);
+        }
+        let build = Directory::open(root, OsStr::new("build"), budget)?;
+        if build.before != build_before || !has_completed_unit(&build.file, budget)? {
+            return Some(false);
+        }
+        build.unchanged(root, OsStr::new("build"))?;
+        budget.step()?;
+        if named(root, OsStr::new(BUILD_LOCK))? != lock {
+            return None;
+        }
+        budget.remember(root, OsStr::new("build"), &build.before)?;
+        budget.remember(root, OsStr::new(BUILD_LOCK), &lock)?;
+        Some(true)
+    }
+
+    struct RootChild {
+        name: OsString,
+        before: Snapshot,
+    }
+
+    fn build_root_evidence(root: &File, budget: &mut Budget) -> Option<bool> {
+        // Finish the whole purity listing before seeking a positive witness:
+        // a late notes directory or occupied tmp must still keep this root.
+        let children = pure_root_children(root, budget)?;
+        let complete = completed_profile_in(root, &children, true, budget)?;
+        // Empty tmp and corroborated release-* directories can change without
+        // changing their parent's metadata. Retain every shallow witness until
+        // the same final check that renews the completed unit's evidence.
+        if complete {
+            budget.step()?;
+            budget.root_witness = Some(RootWitness {
+                parent: root.try_clone().ok()?,
+                children,
+            });
+        }
+        Some(complete)
+    }
+
+    fn pure_root_children(root: &File, budget: &mut Budget) -> Option<Vec<RootChild>> {
+        let mut children = Vec::new();
+        for entry in Dir::read_from(root).ok()? {
+            budget.step()?;
+            let entry = entry.ok()?;
+            let name = OsStr::from_bytes(entry.file_name().to_bytes());
+            if matches!(name.as_bytes(), b"." | b"..") {
+                continue;
+            }
+            let spelling = name.to_str()?;
+            let before = named(root, name)?;
+            let is_dir = before.kind == FileType::Directory;
+            if (!is_dir && before.kind != FileType::RegularFile)
+                || !is_cargo_entry(spelling, is_dir)
+            {
+                return None;
+            }
+            if is_dir {
+                let child = Directory::open(root, name, budget)?;
+                if child.before != before
+                    || (spelling == "tmp" && !directory_empty(&child.file, budget)?)
+                    || (is_release_profile(spelling) && !has_profile_marker(&child.file, budget)?)
+                {
+                    return None;
+                }
+                child.unchanged(root, name)?;
+                children.push(RootChild {
+                    name: name.to_os_string(),
+                    before,
+                });
+            }
+        }
+        Some(children)
+    }
+
+    fn directory_empty(directory: &File, budget: &mut Budget) -> Option<bool> {
+        for entry in Dir::read_from(directory).ok()? {
+            budget.step()?;
+            let entry = entry.ok()?;
+            if !matches!(entry.file_name().to_bytes(), b"." | b"..") {
+                return Some(false);
+            }
+        }
+        Some(true)
+    }
+
+    fn has_profile_marker(directory: &File, budget: &mut Budget) -> Option<bool> {
+        for marker in ["deps", "build", ".fingerprint", "incremental"] {
+            budget.step()?;
+            if named_if_present(directory, OsStr::new(marker))
+                .ok()?
+                .is_some_and(|entry| entry.kind == FileType::Directory)
+            {
+                return Some(true);
+            }
+        }
+        Some(false)
+    }
+
+    fn supported_profile(name: &str) -> bool {
+        matches!(name, "debug" | "release") || is_release_profile(name)
+    }
+
+    fn completed_profile_in(
+        root: &File,
+        children: &[RootChild],
+        allow_target: bool,
+        budget: &mut Budget,
+    ) -> Option<bool> {
+        for child in children {
+            let name = child.name.to_str()?;
+            let is_profile = supported_profile(name);
+            if !(is_profile || allow_target && is_target_triple(name)) {
+                continue;
+            }
+            let directory = Directory::open(root, &child.name, budget)?;
+            if directory.before != child.before {
+                return None;
+            }
+            let completed = if is_profile {
+                profile_evidence(&directory.file, budget)?
+            } else {
+                let profiles = target_profiles(&directory.file, budget)?;
+                completed_profile_in(&directory.file, &profiles, false, budget)?
+            };
+            directory.unchanged(root, &child.name)?;
+            if completed {
+                budget.remember(root, &child.name, &directory.before)?;
+                return Some(true);
+            }
+        }
+        Some(false)
+    }
+
+    fn target_profiles(directory: &File, budget: &mut Budget) -> Option<Vec<RootChild>> {
+        if !source_markers_absent(directory, budget)? {
+            return None;
+        }
+        let mut profiles = Vec::new();
+        for entry in Dir::read_from(directory).ok()? {
+            budget.step()?;
+            let entry = entry.ok()?;
+            let name = OsStr::from_bytes(entry.file_name().to_bytes());
+            if !name.to_str().is_some_and(supported_profile) {
+                continue;
+            }
+            let before = named(directory, name)?;
+            if before.kind != FileType::Directory {
+                return None;
+            }
+            profiles.push(RootChild {
+                name: name.to_os_string(),
+                before,
+            });
+        }
+        Some(profiles)
     }
 
     fn source_markers_absent(root: &File, budget: &mut Budget) -> Option<bool> {
@@ -200,6 +564,7 @@ mod native {
             };
             if package_has_completed_unit(&package.file, budget)? {
                 package.unchanged(build, name)?;
+                budget.remember(build, name, &package.before)?;
                 return Some(true);
             }
         }
@@ -228,6 +593,9 @@ mod native {
                 fingerprint.unchanged(&unit.file, OsStr::new("fingerprint"))?;
                 output.unchanged(&unit.file, OsStr::new("out"))?;
                 unit.unchanged(package, name)?;
+                budget.remember(&unit.file, OsStr::new("fingerprint"), &fingerprint.before)?;
+                budget.remember(&unit.file, OsStr::new("out"), &output.before)?;
+                budget.remember(package, name, &unit.before)?;
                 return Some(true);
             }
         }
@@ -263,6 +631,8 @@ mod native {
                 && named(directory, name)? == before
                 && named(directory, &json_name)? == json
             {
+                budget.remember(directory, name, &before)?;
+                budget.remember(directory, &json_name, &json)?;
                 return Some(true);
             }
         }
@@ -276,7 +646,7 @@ mod tests {
     use std::os::unix::fs::symlink;
     use std::path::{Path, PathBuf};
 
-    use super::is_profile;
+    use super::{is_build_root, is_profile};
 
     fn profile(parent: &Path, name: &str) -> PathBuf {
         let root = parent.join(name);
@@ -287,6 +657,164 @@ mod tests {
         fs::write(unit.join("fingerprint/lib-example"), b"0123456789abcdef").unwrap();
         fs::write(unit.join("fingerprint/lib-example.json"), b"{}").unwrap();
         root
+    }
+
+    fn build_root(parent: &Path, name: &str, profile_name: &str) -> PathBuf {
+        let root = parent.join(name);
+        profile(&root, profile_name);
+        fs::write(root.join(".rustc_info.json"), b"{\"outputs\":{}}").unwrap();
+        root
+    }
+
+    #[test]
+    fn tagless_build_roots_use_completed_profiles_without_legacy_markers() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        for (index, profile_name) in [
+            "debug",
+            "release",
+            "release-lto",
+            "x86_64-unknown-linux-gnu/debug",
+            "wasm32-wasip1/release",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let root = build_root(temp.path(), &format!("shared-{index}"), profile_name);
+            assert!(!root.join("CACHEDIR.TAG").exists());
+            assert!(!root.join(profile_name).join("deps").exists());
+            assert!(!root.join(profile_name).join(".fingerprint").exists());
+            assert!(!root.join(profile_name).join("incremental").exists());
+            assert!(is_build_root(&root), "{profile_name}");
+            assert!(!is_profile(&root));
+        }
+    }
+
+    #[test]
+    fn completed_child_profiles_do_not_authorize_mixed_or_unmarked_roots() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        for (index, (name, directory)) in [
+            ("Cargo.toml", false),
+            ("Package.swift", false),
+            (".git", true),
+            (".sbh-protect", false),
+            ("notes.txt", false),
+            ("criterion", true),
+            ("ci", true),
+            ("release-notes", true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let root = build_root(temp.path(), &format!("mixed-{index}"), "release");
+            if directory {
+                fs::create_dir(root.join(name)).unwrap();
+            } else {
+                fs::write(root.join(name), b"operator work").unwrap();
+            }
+            assert!(!is_build_root(&root), "{name}");
+            assert!(is_profile(&root.join("release")), "{name}");
+        }
+        let root = temp.path().join("unmarked");
+        profile(&root, "release");
+        assert!(!is_build_root(&root));
+
+        let root = build_root(temp.path(), "source-profile", "release");
+        fs::write(root.join("release/Cargo.toml"), b"[package]").unwrap();
+        assert!(!is_build_root(&root));
+
+        let root = build_root(temp.path(), "source-triple", "wasm32-wasip1/release");
+        fs::create_dir(root.join("wasm32-wasip1/.git")).unwrap();
+        assert!(!is_build_root(&root));
+    }
+
+    #[test]
+    fn root_purity_keeps_occupied_tmp_and_uncorroborated_release_names() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let root = build_root(temp.path(), "empty-tmp", "release");
+        fs::create_dir(root.join("tmp")).unwrap();
+        fs::create_dir_all(root.join("release-lto/build")).unwrap();
+        assert!(is_build_root(&root));
+        fs::write(root.join("tmp/test-report.txt"), b"preserve evidence").unwrap();
+        assert!(!is_build_root(&root));
+
+        let root = build_root(temp.path(), "uncorroborated", "release");
+        fs::create_dir(root.join("release-notes")).unwrap();
+        assert!(!is_build_root(&root));
+    }
+
+    #[test]
+    fn build_root_authority_never_follows_marker_profile_or_triple_symlinks() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        for (index, relative) in [
+            ".rustc_info.json",
+            "wasm32-wasip1",
+            "wasm32-wasip1/release",
+            "wasm32-wasip1/release/.cargo-build-lock",
+            "wasm32-wasip1/release/build/example/0123456789abcdef/fingerprint",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let root = build_root(
+                temp.path(),
+                &format!("case-{index}"),
+                "wasm32-wasip1/release",
+            );
+            let original = root.join(relative);
+            let moved = temp.path().join(format!("witness-{index}"));
+            fs::rename(&original, &moved).unwrap();
+            symlink(&moved, &original).unwrap();
+            assert!(!is_build_root(&root), "{relative}");
+        }
+        let root = build_root(temp.path(), "physical", "release");
+        let alias = temp.path().join("linked-root");
+        symlink(&root, &alias).unwrap();
+        assert!(!is_build_root(&alias));
+    }
+
+    #[test]
+    fn build_root_budget_covers_the_complete_listing_and_all_profiles() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let root = build_root(temp.path(), "bounded", "release");
+        assert!(super::native::inspect_build_root(&root, 128).unwrap_or(false));
+        for index in 0..64 {
+            fs::create_dir_all(root.join(format!("release-unbuilt-{index}/build"))).unwrap();
+        }
+        // Each child would fit an independent profile allowance. The whole
+        // root must instead finish purity, discovery and evidence together.
+        assert!(!super::native::inspect_build_root(&root, 128).unwrap_or(false));
+        assert!(is_build_root(&root));
+        assert!(!super::native::inspect_build_root(&root, 0).unwrap_or(false));
+    }
+
+    #[test]
+    fn root_purity_and_nested_unit_witnesses_are_renewed_after_inspection() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        for change in ["tmp", "fingerprint", "lock", "profile-source"] {
+            let root = build_root(temp.path(), change, "release");
+            fs::create_dir(root.join("tmp")).unwrap();
+            assert!(is_build_root(&root));
+            let result =
+                super::native::inspect_build_root_before_final_check(&root, || match change {
+                    "tmp" => fs::write(root.join("tmp/trace.txt"), b"keep").unwrap(),
+                    "fingerprint" => fs::write(
+                        root.join("release/build/example/0123456789abcdef/fingerprint/lib-example"),
+                        b"",
+                    )
+                    .unwrap(),
+                    "lock" => fs::rename(
+                        root.join("release/.cargo-build-lock"),
+                        root.join("release/old-lock"),
+                    )
+                    .unwrap(),
+                    "profile-source" => {
+                        fs::write(root.join("release/Cargo.toml"), b"[package]").unwrap();
+                    }
+                    _ => unreachable!(),
+                });
+            assert!(!result.unwrap_or(false), "{change}");
+            assert!(root.is_dir());
+        }
     }
 
     #[test]
