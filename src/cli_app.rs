@@ -35705,11 +35705,11 @@ mod tests {
             let mut state = complete.clone();
             match invalid {
                 "stale" => {
-                    state["last_updated"] = json!((now - chrono::Duration::hours(1)).to_rfc3339())
+                    state["last_updated"] = json!((now - chrono::Duration::hours(1)).to_rfc3339());
                 }
                 "stopped" => state["stopped_at"] = json!(now.to_rfc3339()),
                 "future" => {
-                    state["last_updated"] = json!((now + chrono::Duration::hours(1)).to_rfc3339())
+                    state["last_updated"] = json!((now + chrono::Duration::hours(1)).to_rfc3339());
                 }
                 "malformed" => state["last_updated"] = json!("unreadable"),
                 "restarted" => state["pid"] = json!(99),

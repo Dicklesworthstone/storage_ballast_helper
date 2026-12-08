@@ -2647,7 +2647,7 @@ mod tests {
         let mut other = fixture.tick(PressureLevel::Green, &unrelated);
         other.device_id = Some(device.wrapping_add(1));
         ticks.push(other);
-        roots.push((unrelated_root.clone(), Some(unrelated.clone())));
+        roots.push((unrelated_root.clone(), Some(unrelated)));
         config.scanner.root_paths.push(unrelated_root.clone());
         let mut sweeper = QuarantineSweeper::default();
         let now = Instant::now();

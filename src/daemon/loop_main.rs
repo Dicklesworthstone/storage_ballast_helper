@@ -39307,7 +39307,7 @@ mod tests {
                 ),
             ])
         };
-        let start = Instant::now() - Duration::from_secs(5);
+        let start = Instant::now().checked_sub(Duration::from_secs(5)).unwrap();
         for step in 0..=3 {
             let at = start + Duration::from_secs(step);
             let free = 50 * GIB - step * 64 * MIB;
@@ -39425,7 +39425,7 @@ mod tests {
                 .evaluate_pressure_samples(HashMap::from([(mount.clone(), sample)]), at)
                 .unwrap();
         };
-        let start = Instant::now() - Duration::from_secs(5);
+        let start = Instant::now().checked_sub(Duration::from_secs(5)).unwrap();
         for step in 0..=3 {
             observe(
                 daemon,
@@ -39536,7 +39536,7 @@ mod tests {
             &alias,
             std::fs::metadata(&mount).unwrap().dev()
         ));
-        let start = Instant::now() - Duration::from_secs(5);
+        let start = Instant::now().checked_sub(Duration::from_secs(5)).unwrap();
         for step in 0..=3 {
             let at = start + Duration::from_secs(step);
             let samples = [&mount, &alias.path]
@@ -51441,9 +51441,9 @@ mod tests {
             }
             "false_positive_loss" => scoring.false_positive_loss *= 2.0,
             "false_negative_loss" => scoring.false_negative_loss *= 2.0,
-            "calibration" => scoring.calibration_floor = (scoring.calibration_floor + 1.0) / 2.0,
+            "calibration" => scoring.calibration_floor = f64::midpoint(scoring.calibration_floor, 1.0),
             "posterior" => {
-                scoring.posterior_floor_definite = (scoring.posterior_floor_definite + 1.0) / 2.0;
+                scoring.posterior_floor_definite = f64::midpoint(scoring.posterior_floor_definite, 1.0);
             }
             "idle" => scoring.definite_floor_maintenance_idle_hours += 12,
             "unchanged" | "telemetry" => {}

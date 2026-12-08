@@ -1872,7 +1872,7 @@ impl FakeReleaseServer {
         let mut child = std::process::Command::new("python3")
             .args([
                 "-c",
-                r#"import functools, http.server, json, pathlib, sys
+                r"import functools, http.server, json, pathlib, sys
 root = pathlib.Path(sys.argv[2])
 responses = dict(json.loads(sys.argv[3]))
 class Handler(http.server.SimpleHTTPRequestHandler):
@@ -1891,7 +1891,7 @@ http.server.ThreadingHTTPServer(
     ('127.0.0.1', int(sys.argv[1])),
     functools.partial(Handler, directory=str(root)),
 ).serve_forever()
-"#,
+",
                 &port.to_string(),
             ])
             .arg(root)

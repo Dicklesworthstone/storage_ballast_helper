@@ -6690,7 +6690,7 @@ mod tests {
             let state = model.daemon_state.as_mut().unwrap();
             match case {
                 "expired" => {
-                    state.last_updated = (now - chrono::Duration::seconds(90)).to_rfc3339()
+                    state.last_updated = (now - chrono::Duration::seconds(90)).to_rfc3339();
                 }
                 "future" => state.last_updated = (now + chrono::Duration::seconds(1)).to_rfc3339(),
                 "stopped" => state.stopped_at = Some(now.to_rfc3339()),
@@ -8697,12 +8697,12 @@ mod tests {
             match invalid {
                 "stale" => {
                     state.last_updated =
-                        (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339()
+                        (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
                 }
                 "stopped" => state.stopped_at = Some(chrono::Utc::now().to_rfc3339()),
                 "future" => {
                     state.last_updated =
-                        (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339()
+                        (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
                 }
                 "degraded" => model.degraded = true,
                 "duplicate" => state

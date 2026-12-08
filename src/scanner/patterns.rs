@@ -2951,7 +2951,7 @@ mod tests {
         fs::write(target.join("CACHEDIR.TAG"), TAG).unwrap();
         let opaque = classify_opaque_tree(&target, OpaqueTreeContext::default()).unwrap();
         assert!(!opaque.registry_classification);
-        let custom = registry.clone().with_custom(vec![CustomPattern {
+        let custom = registry.with_custom(vec![CustomPattern {
             name: "operator-target-pattern".into(),
             needle: "target".into(),
             confidence: 0.99,

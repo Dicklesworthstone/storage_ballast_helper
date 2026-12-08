@@ -4035,7 +4035,7 @@ pub(super) mod tests {
             fixture.gate.release_all();
             drain_finished_probe(&mut tier, &config.compress.roots);
             let completed = if delayed_tick {
-                let expired = Instant::now() - ROOT_PROBE_MAX_AGE;
+                let expired = Instant::now().checked_sub(ROOT_PROBE_MAX_AGE).unwrap();
                 tier.evidence.get_mut(&root).unwrap().completed_at = expired;
                 expired
             } else {

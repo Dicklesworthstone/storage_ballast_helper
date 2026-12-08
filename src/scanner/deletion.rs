@@ -4893,7 +4893,7 @@ mod tests {
             executor.execute(&plan, None)
         });
         assert_eq!(report.items_failed, 1, "{report:?}");
-        assert_eq!(report.read_only_paths, [first.path.clone()]);
+        assert_eq!(report.read_only_paths, [first.path]);
         assert!(report.not_writable_paths.is_empty());
         assert!(report.backoff_candidates.is_empty());
         assert_eq!(
