@@ -295,13 +295,13 @@ impl SpecialLocationRates {
             self.locations
                 .entry(location.path.clone())
                 .or_insert_with(|| {
-                    let mut state = LocationRate::new(sample, telemetry);
+                    let mut initial = LocationRate::new(sample, telemetry);
                     // A first observation may arrive after completion but before
                     // discovery retires the pool mapping. Remember a local cutoff
                     // even when the completion handler had no prior state to mark.
-                    state.interrupted_at = Some(now);
-                    state.allow_prior = false;
-                    state
+                    initial.interrupted_at = Some(now);
+                    initial.allow_prior = false;
+                    initial
                 });
             return Some(0.0);
         }
@@ -327,9 +327,9 @@ impl SpecialLocationRates {
             .locations
             .entry(location.path.clone())
             .or_insert_with(|| {
-                let mut state = LocationRate::new(sample, telemetry);
-                state.allow_prior = !reset;
-                state
+                let mut initial = LocationRate::new(sample, telemetry);
+                initial.allow_prior = !reset;
+                initial
             });
         if sample.collected_at > rate_state.sample.collected_at {
             let estimate = rate_state.estimator.update_with_max_gap(

@@ -87,8 +87,8 @@ pub(super) struct SwiftPmRequest<'a> {
     pub complete: bool,
 }
 
-pub(super) fn swiftpm_request(argv: &[u8]) -> Option<SwiftPmRequest<'_>> {
-    let (program, mut args) = arguments(argv)?;
+pub(super) fn swiftpm_request(command_line: &[u8]) -> Option<SwiftPmRequest<'_>> {
+    let (program, mut args) = arguments(command_line)?;
     let command = match basename(program) {
         b"swift-build" => b"build".as_slice(),
         b"swift-test" => b"test",

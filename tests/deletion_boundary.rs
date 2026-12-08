@@ -10,14 +10,16 @@ use std::collections::HashSet;
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use storage_ballast_helper::logger::dual::ActivityEvent;
 use storage_ballast_helper::platform::types::{SacredPath, SacredPathKind, SacredPathSource};
 use storage_ballast_helper::scanner::active_lease::{ActiveLease, LeasePolicy};
 use storage_ballast_helper::scanner::decision_record::stable_decision_id;
 use storage_ballast_helper::scanner::deletion::{
     CheckedDeletion, DeletionConfig, DeletionConfirmation, DeletionExecutor, DeletionMode,
-    DeletionPlan, SkipReason,
+    DeletionPlan, SkipReason, UnlinkReceiptOutcome,
 };
 use storage_ballast_helper::scanner::patterns::{ArtifactCategory, ArtifactClassification};
 use storage_ballast_helper::scanner::protection::sacred_paths_from_protected_patterns;
@@ -1227,6 +1229,236 @@ fn unreadable_deep_gitfiles_are_unknown_instead_of_disposable_cache_markers() {
             "readable gitdir evidence must still veto the candidate"
         );
     }
+}
+
+#[test]
+fn regular_file_protection_admission_checks_parent_markers_without_enotdir() {
+    use storage_ballast_helper::scanner::protection::{MARKER_FILENAME, ProtectionRegistry};
+
+    for protected in [false, true] {
+        let dir = scratch();
+        let item = artifact(dir.path(), "artifact.o");
+        if protected {
+            fs::write(dir.path().join(MARKER_FILENAME), b"").unwrap();
+        }
+        let registry = RefCell::new(ProtectionRegistry::new(None).unwrap());
+        let checks = Cell::new(0usize);
+        let admission = |path: &Path| {
+            checks.set(checks.get() + 1);
+            let mut registry = registry.borrow_mut();
+            if registry.discover_ancestor_markers(path).is_err() {
+                return Some(SkipReason::ContainmentIncomplete);
+            }
+            registry
+                .is_protected(path)
+                .then_some(SkipReason::SacredStowaway)
+        };
+        let executor = DeletionExecutor::new(config(dir.path(), DeletionMode::Unlink), None);
+        let plan = raw_plan(vec![item.clone()], DeletionMode::Unlink);
+        let report = executor.execute(&plan, Some(&admission));
+
+        assert!(checks.get() > 0, "registry admission must actually execute");
+        assert_eq!(report.items_failed, 0);
+        assert!(report.interrupted_paths.is_empty());
+        if protected {
+            assert_eq!(report.items_deleted, 0);
+            assert_eq!(report.items_skipped, 1);
+            assert_eq!(report.skipped_by_reason.get("sacred_stowaway"), Some(&1));
+            assert_eq!(report.bytes_freed, 0);
+            assert_eq!(fs::read(&item.path).unwrap(), PAYLOAD);
+        } else {
+            assert_eq!(report.items_deleted, 1, "{report:?}");
+            assert_eq!(report.items_skipped, 0);
+            assert_eq!(report.bytes_freed, item.size_bytes);
+            assert!(!item.path.exists());
+        }
+    }
+}
+
+fn recursive_artifact(root: &Path, files: usize) -> CandidacyScore {
+    let path = root.join("target");
+    fs::create_dir(&path).unwrap();
+    for index in 0..files {
+        fs::write(path.join(format!("object-{index}.o")), PAYLOAD).unwrap();
+    }
+    let mut item = candidate(&path);
+    item.size_bytes = u64::try_from(files).unwrap() * PAYLOAD.len() as u64;
+    item
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn recursive_unlink_revocation_records_partial_native_progress() {
+    for explicit_continuation in [false, true] {
+        let dir = scratch();
+        let item = recursive_artifact(dir.path(), 128);
+        let receipts = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&receipts);
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let activity = Arc::clone(&events);
+        let executor = DeletionExecutor::new(config(dir.path(), DeletionMode::Unlink), None)
+            .with_unlink_receipt(move |_, _, id, outcome| {
+                let (phase, detail) = match outcome {
+                    UnlinkReceiptOutcome::Attempt => ("attempted", String::new()),
+                    UnlinkReceiptOutcome::Failed(error) => ("interrupted", error.to_string()),
+                    other => panic!("partial mutation cannot complete or cancel: {other:?}"),
+                };
+                captured
+                    .lock()
+                    .unwrap()
+                    .push((id.to_owned(), phase, detail));
+            })
+            .with_activity_observer(move |event| {
+                activity.lock().unwrap().push(event.clone());
+            });
+        let plan = executor.plan(vec![item.clone()]);
+        assert_eq!(plan.candidates.len(), 1);
+        // Revoke only after real unlink progress, never during preflight.
+        let skip = |_: &Path| {
+            (fs::read_dir(&item.path).unwrap().count() < 128).then_some(SkipReason::ShuttingDown)
+        };
+        let continuing = |_: &CandidacyScore| skip(&item.path).map_or(Ok(()), Err);
+        let completed = |_: &CandidacyScore, _: Instant| {
+            panic!("an interrupted root must not notify successful completion");
+        };
+        let report = if explicit_continuation {
+            executor.execute_with_live_hooks(&plan, None, None, Some(&continuing), Some(&completed))
+        } else {
+            executor.execute_with_hooks(&plan, Some(&skip), None, Some(&completed))
+        };
+
+        let remaining = fs::read_dir(&item.path).unwrap().count();
+        let removed = 128 - remaining;
+        assert!(remaining > 0 && remaining < 128, "{report:?}");
+        assert!(
+            removed <= 64,
+            "live revocation must bound later native unlinks"
+        );
+        assert_eq!(report.interrupted_paths, vec![item.path.clone()]);
+        assert_eq!(report.items_skipped, 1);
+        assert_eq!(report.skipped_by_reason.get("shutting_down"), Some(&1));
+        assert_eq!(report.items_failed, 0);
+        assert_eq!(report.items_deleted, 0);
+        assert_eq!(report.bytes_freed, 0);
+        assert_eq!(report.bytes_freed_observed, None);
+        assert!(report.deleted_paths.is_empty());
+        assert!(report.errors.is_empty());
+        assert!(report.backoff_candidates.is_empty());
+        assert!(report.recovery_incidents.is_empty());
+        assert!(!report.circuit_breaker_tripped);
+        assert!(!report.stalled());
+        for entry in fs::read_dir(&item.path).unwrap() {
+            assert_eq!(fs::read(entry.unwrap().path()).unwrap(), PAYLOAD);
+        }
+        let receipts = receipts.lock().unwrap();
+        assert_eq!(receipts.len(), 2);
+        assert_eq!(receipts[0].1, "attempted");
+        assert_eq!(receipts[1].1, "interrupted");
+        assert_eq!(receipts[0].0, receipts[1].0);
+        assert!(receipts[1].2.contains(&format!("{removed} native unlinks")));
+        let events = events.lock().unwrap();
+        assert!(events.iter().any(|event| matches!(
+            event,
+            ActivityEvent::Info { message }
+                if message.contains("artifact_unlink_interrupted")
+                    && message.contains(item.path.to_string_lossy().as_ref())
+                    && message.contains("shutting_down")
+                    && message.contains(&format!("unlinked_entries={removed}"))
+        )));
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, ActivityEvent::ArtifactDeleted { .. }))
+        );
+    }
+}
+
+#[test]
+fn recursive_unlink_keeps_full_admission_checks_before_native_removal() {
+    let dir = scratch();
+    let item = recursive_artifact(dir.path(), 128);
+    let executor = DeletionExecutor::new(config(dir.path(), DeletionMode::Unlink), None);
+    let plan = executor.plan(vec![item.clone()]);
+    let inspections = Cell::new(0usize);
+    let inspect_contents = |_: &Path| {
+        inspections.set(inspections.get() + 1);
+        assert_eq!(fs::read_dir(&item.path).unwrap().count(), 128);
+        None
+    };
+    let admission = |_: &CandidacyScore| {
+        assert_eq!(fs::read_dir(&item.path).unwrap().count(), 128);
+        Ok(())
+    };
+    let renewals = Cell::new(0usize);
+    let continuing = |_: &CandidacyScore| {
+        assert!(
+            item.path.is_dir(),
+            "continuation must precede the root unlink"
+        );
+        renewals.set(renewals.get() + 1);
+        Ok(())
+    };
+    let completed = Cell::new(0usize);
+    let on_unlinked = |_: &CandidacyScore, _: Instant| {
+        assert!(!item.path.exists());
+        completed.set(completed.get() + 1);
+    };
+    let report = executor.execute_with_live_hooks(
+        &plan,
+        Some(&inspect_contents),
+        Some(&admission),
+        Some(&continuing),
+        Some(&on_unlinked),
+    );
+
+    assert!(!item.path.exists());
+    assert!(inspections.get() > 0);
+    assert!(renewals.get() > 1);
+    assert_eq!(completed.get(), 1);
+    assert_eq!(report.items_deleted, 1);
+    assert_eq!(report.items_failed, 0);
+    assert_eq!(report.items_skipped, 0);
+    assert_eq!(report.bytes_freed, item.size_bytes);
+    assert!(report.interrupted_paths.is_empty());
+}
+
+#[test]
+fn recursive_unlink_refused_before_native_progress_is_cancelled() {
+    let dir = scratch();
+    let item = recursive_artifact(dir.path(), 1);
+    let receipts = Arc::new(Mutex::new(Vec::new()));
+    let captured = Arc::clone(&receipts);
+    let executor = DeletionExecutor::new(config(dir.path(), DeletionMode::Unlink), None)
+        .with_unlink_receipt(move |_, _, id, outcome| {
+            let phase = match outcome {
+                UnlinkReceiptOutcome::Attempt => "attempted",
+                UnlinkReceiptOutcome::Cancelled(SkipReason::ShuttingDown) => "cancelled",
+                other => panic!("no native progress was authorized: {other:?}"),
+            };
+            captured.lock().unwrap().push((id.to_owned(), phase));
+        });
+    let plan = executor.plan(vec![item.clone()]);
+    let report = executor.execute_with_live_hooks(
+        &plan,
+        None,
+        None,
+        Some(&|_| Err(SkipReason::ShuttingDown)),
+        None,
+    );
+
+    assert_eq!(fs::read(item.path.join("object-0.o")).unwrap(), PAYLOAD);
+    assert_eq!(report.items_skipped, 1);
+    assert_eq!(report.items_failed, 0);
+    assert_eq!(report.items_deleted, 0);
+    assert_eq!(report.bytes_freed, 0);
+    assert!(report.interrupted_paths.is_empty());
+    assert!(report.backoff_candidates.is_empty());
+    assert!(report.stalled());
+    let receipts = receipts.lock().unwrap();
+    assert_eq!(receipts.len(), 2);
+    assert_eq!(receipts[0].1, "attempted");
+    assert_eq!(receipts[1].1, "cancelled");
+    assert_eq!(receipts[0].0, receipts[1].0);
 }
 
 #[test]
