@@ -2248,6 +2248,40 @@ struct RecoveryIncident {
 /// existing bounded worker channel until the monitor can admit their incidents.
 const MAX_PENDING_RECOVERY_INCIDENTS: usize = 256;
 
+/// Positive native byte relief from one original pressure request. The full
+/// batch completion is an upper bound on first relief, including queue waits;
+/// unrelated scan reports and reporting estimates supply no timing authority.
+#[derive(Debug)]
+struct ReclaimReactionFeedback {
+    scope: Arc<FilesystemReclaimScope>,
+    completed_at: Instant,
+}
+
+impl ReclaimReactionFeedback {
+    fn from_completed_batch(
+        scope: Option<&Arc<FilesystemReclaimScope>>,
+        mode: DeletionMode,
+        report: &DeletionReport,
+        completed_at: Instant,
+    ) -> Option<Self> {
+        if mode != DeletionMode::Unlink
+            || report.dry_run
+            || report.items_deleted == 0
+            || report.items_quarantined != 0
+            || report.items_failed != 0
+            || !report.interrupted_paths.is_empty()
+            || report.bytes_freed_observed.is_none_or(|bytes| bytes == 0)
+        {
+            return None;
+        }
+        let scope = scope.filter(|scope| scope.has_reaction_origin())?;
+        Some(Self {
+            scope: Arc::clone(scope),
+            completed_at,
+        })
+    }
+}
+
 #[derive(Debug)]
 enum WorkerReport {
     /// Scanner completed a scan pass.
@@ -2276,6 +2310,9 @@ enum WorkerReport {
         freed_basis: FreedBasis,
         /// The free space measured around the removals, when every one was.
         bytes_freed_observed: Option<u64>,
+        /// Separate typed provenance for reserve sizing; aggregate reporting
+        /// totals alone never prove a successful reaction on any mount.
+        reaction: Option<ReclaimReactionFeedback>,
         failed: u64,
         /// Candidates whose filesystem answered EROFS or ENOSPC: their
         /// mounts need recovery, not another attempt.
@@ -4911,9 +4948,6 @@ pub struct MonitoringDaemon {
     /// Per-mount write-burst windows and the reserve they imply
     /// (bd-rc-master-ajg1.2.18), persisted beside `state.json`.
     burst_stats: BurstStats,
-    /// When the last scan pass completed and how long it took, so the next
-    /// deletion report can close a reaction-window cycle.
-    last_scan_completed: Option<(Instant, Duration)>,
     self_monitor: SelfMonitor,
     tick_throttle: AdaptiveTickThrottle,
     policy_engine: Arc<Mutex<PolicyEngine>>,
@@ -7363,7 +7397,6 @@ impl MonitoringDaemon {
             full_disk_access_granted_logged: false,
             process_io_history,
             burst_stats,
-            last_scan_completed: None,
             self_monitor,
             tick_throttle: AdaptiveTickThrottle::default(),
             control_tx,
@@ -9943,7 +9976,6 @@ impl MonitoringDaemon {
                     }
                     self.summary_candidates += candidates as u64;
                     self.self_monitor.record_scan(candidates, 0, duration);
-                    self.last_scan_completed = Some((Instant::now(), duration));
                     let now = Instant::now();
                     for stat in &root_stats {
                         stat.record_scheduler_feedback(&mut self.voi_scheduler, now);
@@ -9963,6 +9995,7 @@ impl MonitoringDaemon {
                     bytes_freed,
                     freed_basis,
                     bytes_freed_observed,
+                    reaction,
                     failed,
                     recovery_incidents: _,
                     failure_alarms,
@@ -9978,12 +10011,15 @@ impl MonitoringDaemon {
                     self.self_monitor.record_deletions(deleted, bytes_freed);
                     self.self_monitor
                         .record_freed_basis(freed_basis, bytes_freed_observed);
-                    if let Some((scan_completed_at, scan_duration)) =
-                        self.last_scan_completed.take()
+                    if let Some(reaction) = reaction
+                        && self
+                            .mount_monitors
+                            .get(reaction.scope.mount())
+                            .and_then(|monitor| monitor.last_observation.as_ref())
+                            .is_some_and(|observed| reaction.scope.matches_sample(&observed.sample))
+                        && let Some(cycle) = reaction.scope.accept_reaction(reaction.completed_at)
                     {
-                        let poll = Duration::from_millis(self.config.pressure.poll_interval_ms);
-                        self.burst_stats
-                            .record_cycle(poll + scan_duration + scan_completed_at.elapsed());
+                        self.burst_stats.record_cycle(reaction.scope.mount(), cycle);
                     }
                     for alarm in failure_alarms {
                         let message = format!(
@@ -13614,8 +13650,24 @@ impl MonitoringDaemon {
         scan_tx: &Sender<ScanRequest>,
         scan_rx: &Receiver<ScanRequest>,
         response: &crate::monitor::pid::PressureResponse,
-        request: ScanRequest,
+        mut request: ScanRequest,
     ) -> ScanEnqueueStatus {
+        let record_reaction = !request.maintenance
+            && !request.force_full_scan
+            && request.scan_now.is_none()
+            && !request.has_resource_reclaim()
+            && (request.pressure_level >= PressureLevel::Yellow
+                || request.predictive_reclaim.is_some());
+        if let Some(scope) = request.filesystem_reclaim.as_mut() {
+            let scope = Arc::make_mut(scope);
+            scope.forget_reaction();
+            if record_reaction {
+                scope.start_reaction(
+                    Instant::now(),
+                    Duration::from_millis(self.config.pressure.poll_interval_ms),
+                );
+            }
+        }
         let replace_on_full = response.level >= PressureLevel::Red || response.urgency >= 0.90;
         let status = enqueue_scan_request(scan_tx, scan_rx, request, replace_on_full);
         if matches!(
@@ -16689,6 +16741,12 @@ fn scanner_thread_main(
         };
         if shutdown.load(Ordering::Relaxed) {
             break;
+        }
+
+        if request_from_events && let Some(scope) = request.filesystem_reclaim.as_mut() {
+            // Templates retain permission, not an old pressure response's
+            // clock. Event work has no independently observed admission time.
+            Arc::make_mut(scope).forget_reaction();
         }
 
         // Read latest config at the start of each scan.
@@ -20554,6 +20612,12 @@ fn executor_thread_main(
             Some(&during_removal),
             Some(&on_unlinked),
         );
+        let reaction = ReclaimReactionFeedback::from_completed_batch(
+            batch.filesystem_reclaim.as_ref(),
+            plan.mode,
+            &report,
+            Instant::now(),
+        );
         let failure_update = failures.observe(&plan, &report, Instant::now());
         let recovery_incidents: Vec<_> = report
             .recovery_incidents
@@ -20732,6 +20796,7 @@ fn executor_thread_main(
                 bytes_freed,
                 freed_basis,
                 bytes_freed_observed: report.bytes_freed_observed,
+                reaction,
                 failed: report.items_failed as u64,
                 recovery_incidents,
                 failure_alarms: failure_update.alarms,
@@ -28529,10 +28594,375 @@ mod tests {
             bytes_freed: 30,
             freed_basis: FreedBasis::Observed,
             bytes_freed_observed: Some(30),
+            reaction: None,
             failed: 1,
             recovery_incidents: incidents,
             failure_alarms: Vec::new(),
         }
+    }
+
+    #[cfg(unix)]
+    fn reaction_scope_fixture(
+        daemon: &mut MonitoringDaemon,
+        mount: &Path,
+        started_at: Instant,
+    ) -> Arc<FilesystemReclaimScope> {
+        std::fs::create_dir_all(mount).unwrap();
+        let sample =
+            native_pressure_sample(mount, "reaction-device", 1_000_000, 50_000, started_at);
+        let mut scanner = daemon.config.scanner.clone();
+        scanner.root_paths = vec![mount.to_path_buf()];
+        let mut scope = FilesystemReclaimScope::from_observed_roots(
+            &sample,
+            &scanner.root_paths,
+            std::slice::from_ref(&sample),
+            &scanner,
+            false,
+        )
+        .unwrap();
+        scope.start_reaction(started_at, Duration::from_secs(5));
+        daemon
+            .mount_monitors
+            .entry(mount.to_path_buf())
+            .or_insert_with(|| MountMonitor::new(&daemon.config))
+            .observe_filesystem(sample, &daemon.config);
+        Arc::new(scope)
+    }
+
+    #[cfg(unix)]
+    fn reaction_report_fixture() -> DeletionReport {
+        let mut report = failure_scope_report(&failure_scope_plan(Vec::new()), "", false);
+        report.items_deleted = 1;
+        report.deleted_paths.push(PathBuf::from("/fixture/target"));
+        report.bytes_freed = 4096;
+        report.bytes_freed_observed = Some(4096);
+        report
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn queued_pressure_requests_capture_private_reaction_clocks_from_yellow() {
+        let mut fixture = RegretDaemonFixture::new();
+        let mount = fixture.directory.path().join("reaction-queued");
+        let start = Instant::now();
+        let template = reaction_scope_fixture(&mut fixture.daemon, &mount, start);
+        let (sender, receiver) = bounded(1);
+        for level in [
+            PressureLevel::Yellow,
+            PressureLevel::Orange,
+            PressureLevel::Green,
+        ] {
+            let mut request = event_test_request(vec![mount.clone()]);
+            request.pressure_level = level;
+            request.filesystem_reclaim = Some(Arc::clone(&template));
+            let response = PressureResponse {
+                level,
+                urgency: 0.5,
+                scan_interval: Duration::from_secs(10),
+                release_ballast_files: 0,
+                max_delete_batch: 10,
+                fallback_active: false,
+                causing_mount: mount.clone(),
+                free_pct: 10.0,
+                predicted_seconds: None,
+            };
+            assert!(matches!(
+                fixture
+                    .daemon
+                    .enqueue_scan_logged(&sender, &receiver, &response, request),
+                ScanEnqueueStatus::Queued
+            ));
+            let queued = receiver.recv().unwrap();
+            let scope = queued.filesystem_reclaim.unwrap();
+            assert!(!Arc::ptr_eq(&scope, &template));
+            assert!(scope.same_scan_scope(&template));
+            if level == PressureLevel::Green {
+                assert!(!scope.has_reaction_origin());
+            } else {
+                let cycle = scope.accept_reaction(Instant::now()).unwrap();
+                assert!(
+                    cycle >= Duration::from_millis(fixture.daemon.config.pressure.poll_interval_ms)
+                );
+                assert!(!scope.has_reaction_origin());
+            }
+            assert!(
+                template.has_reaction_origin(),
+                "one request consumed its template's clock"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    fn reaction_worker_report(
+        scope: Option<&Arc<FilesystemReclaimScope>>,
+        mode: DeletionMode,
+        report: &DeletionReport,
+        completed_at: Instant,
+    ) -> WorkerReport {
+        let (bytes_freed, freed_basis) = report.reported_freed();
+        WorkerReport::DeletionCompleted {
+            deleted: report.items_deleted as u64,
+            bytes_freed,
+            freed_basis,
+            bytes_freed_observed: report.bytes_freed_observed,
+            reaction: ReclaimReactionFeedback::from_completed_batch(
+                scope,
+                mode,
+                report,
+                completed_at,
+            ),
+            failed: report.items_failed as u64,
+            recovery_incidents: Vec::new(),
+            failure_alarms: Vec::new(),
+        }
+    }
+
+    #[cfg(unix)]
+    fn unrelated_reaction_scan_report(started_at: Instant) -> WorkerReport {
+        WorkerReport::ScanCompleted {
+            candidates: 1,
+            duration: Duration::from_secs(1),
+            root_stats: Vec::new(),
+            timed_out: false,
+            pressure_level: PressureLevel::Orange,
+            resource: Some(ReclaimResource::Bytes),
+            started_at,
+            background: false,
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unsuccessful_worker_reports_preserve_reaction_prior_and_original_origin() {
+        let mut fixture = RegretDaemonFixture::new();
+        let mount = fixture.directory.path().join("reaction-mount");
+        let start = Instant::now();
+        let scope = reaction_scope_fixture(&mut fixture.daemon, &mount, start);
+        let (sender, receiver) = bounded(2);
+        for outcome in [
+            "skipped",
+            "failed",
+            "partial",
+            "preview",
+            "quarantine",
+            "deferred",
+            "unknown",
+        ] {
+            let mut report = reaction_report_fixture();
+            let mut mode = DeletionMode::Unlink;
+            match outcome {
+                "skipped" => {
+                    report.items_deleted = 0;
+                    report.deleted_paths.clear();
+                    report.items_skipped = 1;
+                    report.bytes_freed = 0;
+                    report.bytes_freed_observed = Some(0);
+                }
+                "failed" => report.items_failed = 1,
+                "partial" => report.interrupted_paths.push(mount.join("interrupted")),
+                "preview" => report.dry_run = true,
+                "quarantine" => {
+                    mode = DeletionMode::Quarantine;
+                    report.items_quarantined = 1;
+                }
+                "deferred" => {
+                    report.bytes_freed_at_commit = report.bytes_freed;
+                    report.bytes_freed_observed = Some(0);
+                }
+                "unknown" => report.bytes_freed_observed = None,
+                _ => unreachable!(),
+            }
+            // Reproduce the old drain-path bug: a scan completion immediately
+            // followed by an unsuccessful batch used to replace the 300 s prior.
+            sender.send(unrelated_reaction_scan_report(start)).unwrap();
+            sender
+                .send(reaction_worker_report(
+                    Some(&scope),
+                    mode,
+                    &report,
+                    start + Duration::from_secs(20),
+                ))
+                .unwrap();
+            fixture.daemon.drain_worker_reports(&receiver);
+            assert_eq!(
+                fixture.daemon.burst_stats.reaction_window(&mount).secs(),
+                300.0,
+                "{outcome}"
+            );
+            assert_eq!(
+                fixture
+                    .daemon
+                    .burst_stats
+                    .reaction_window(&mount)
+                    .observations(),
+                0,
+                "{outcome}"
+            );
+            assert!(
+                scope.has_reaction_origin(),
+                "{outcome} consumed the request's clock"
+            );
+        }
+        sender
+            .send(reaction_worker_report(
+                Some(&scope),
+                DeletionMode::Unlink,
+                &reaction_report_fixture(),
+                start + Duration::from_secs(35),
+            ))
+            .unwrap();
+        fixture.daemon.drain_worker_reports(&receiver);
+        assert_eq!(
+            fixture.daemon.burst_stats.reaction_window(&mount).secs(),
+            40.0
+        );
+        assert_eq!(
+            fixture
+                .daemon
+                .burst_stats
+                .reaction_window(&mount)
+                .observations(),
+            1
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn interleaved_worker_reports_learn_once_from_their_own_mount_and_admission() {
+        let mut fixture = RegretDaemonFixture::new();
+        let first = fixture.directory.path().join("reaction-first");
+        let peer = fixture.directory.path().join("reaction-peer");
+        let start = Instant::now();
+        let first_scope = reaction_scope_fixture(&mut fixture.daemon, &first, start);
+        let peer_scope =
+            reaction_scope_fixture(&mut fixture.daemon, &peer, start + Duration::from_secs(10));
+        let (sender, receiver) = bounded(6);
+        sender
+            .send(unrelated_reaction_scan_report(
+                start + Duration::from_secs(100),
+            ))
+            .unwrap();
+        // Build both streamed-batch reports before the first one is accepted.
+        for completed_after in [35, 235] {
+            sender
+                .send(reaction_worker_report(
+                    Some(&first_scope),
+                    DeletionMode::Unlink,
+                    &reaction_report_fixture(),
+                    start + Duration::from_secs(completed_after),
+                ))
+                .unwrap();
+        }
+        // A successful direct tier without a timed scan origin teaches neither mount.
+        sender
+            .send(reaction_worker_report(
+                None,
+                DeletionMode::Unlink,
+                &reaction_report_fixture(),
+                start,
+            ))
+            .unwrap();
+        fixture.daemon.drain_worker_reports(&receiver);
+        assert_eq!(
+            fixture.daemon.burst_stats.reaction_window(&first).secs(),
+            40.0
+        );
+        assert_eq!(
+            fixture
+                .daemon
+                .burst_stats
+                .reaction_window(&first)
+                .observations(),
+            1
+        );
+        assert_eq!(
+            fixture.daemon.burst_stats.reaction_window(&peer).secs(),
+            300.0
+        );
+        assert!(peer_scope.has_reaction_origin());
+
+        sender
+            .send(reaction_worker_report(
+                Some(&peer_scope),
+                DeletionMode::Unlink,
+                &reaction_report_fixture(),
+                start + Duration::from_secs(95),
+            ))
+            .unwrap();
+        fixture.daemon.drain_worker_reports(&receiver);
+        assert_eq!(
+            fixture.daemon.burst_stats.reaction_window(&peer).secs(),
+            90.0
+        );
+        assert_eq!(
+            fixture
+                .daemon
+                .burst_stats
+                .reaction_window(&peer)
+                .observations(),
+            1
+        );
+        assert_eq!(
+            fixture.daemon.burst_stats.reaction_window(&first).secs(),
+            40.0
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replaced_mount_and_unknown_origin_cannot_supply_reaction_feedback() {
+        let mut fixture = RegretDaemonFixture::new();
+        let mount = fixture.directory.path().join("reaction-replaced");
+        let start = Instant::now();
+        let scope = reaction_scope_fixture(&mut fixture.daemon, &mount, start);
+        let replacement = native_pressure_sample(
+            &mount,
+            "replacement-device",
+            1_000_000,
+            80_000,
+            start + Duration::from_secs(1),
+        );
+        fixture
+            .daemon
+            .mount_monitors
+            .get_mut(&mount)
+            .unwrap()
+            .observe_filesystem(replacement, &fixture.daemon.config);
+        let (sender, receiver) = bounded(1);
+        sender
+            .send(reaction_worker_report(
+                Some(&scope),
+                DeletionMode::Unlink,
+                &reaction_report_fixture(),
+                start + Duration::from_secs(35),
+            ))
+            .unwrap();
+        fixture.daemon.drain_worker_reports(&receiver);
+        assert_eq!(
+            fixture
+                .daemon
+                .burst_stats
+                .reaction_window(&mount)
+                .observations(),
+            0
+        );
+        assert!(
+            scope.has_reaction_origin(),
+            "a rejected binding cannot consume timing evidence"
+        );
+
+        let mut replay = scope.as_ref().clone();
+        replay.forget_reaction();
+        assert!(replay.same_scan_scope(&scope));
+        assert!(!replay.has_reaction_origin());
+        assert!(scope.has_reaction_origin());
+        let mut future = scope.as_ref().clone();
+        future.start_reaction(start + Duration::from_secs(1), Duration::from_secs(5));
+        assert!(future.accept_reaction(start).is_none());
+        assert!(
+            future.has_reaction_origin(),
+            "a backwards clock cannot consume timing evidence"
+        );
     }
 
     #[cfg(unix)]
@@ -33120,7 +33550,9 @@ mod tests {
             observe_min_interval_secs: 0,
             ..PolicyConfig::default()
         });
-        daemon.burst_stats.record_cycle(Duration::from_secs(10));
+        daemon
+            .burst_stats
+            .record_cycle(&mount, Duration::from_secs(10));
         let start = Instant::now()
             .checked_sub(Duration::from_hours(1))
             .expect("cache-control fixture needs one hour of prior monotonic time");
@@ -39029,7 +39461,9 @@ mod tests {
 
     #[cfg(unix)]
     fn record_adaptive_reserve_windows(daemon: &mut MonitoringDaemon, mount: &Path, growth: u64) {
-        daemon.burst_stats.record_cycle(Duration::from_secs(5));
+        daemon
+            .burst_stats
+            .record_cycle(mount, Duration::from_secs(5));
         let start = Instant::now();
         for step in 0..=60 {
             daemon.burst_stats.observe_with_max_gap(
@@ -39134,9 +39568,11 @@ mod tests {
                 .expected_count(),
             6
         );
-        daemon.burst_stats.record_cycle(Duration::from_secs(5));
         let t0 = Instant::now();
         for path in [&mount, &alias.path] {
+            daemon
+                .burst_stats
+                .record_cycle(path, Duration::from_secs(5));
             daemon.burst_stats.observe(path, t0, 0);
         }
         daemon.interrupt_ballast_workload_windows(&mount);
@@ -39191,7 +39627,9 @@ mod tests {
         let report = initial.run(&|| true);
         assert_eq!(report.as_ref().unwrap().files_created, 2);
         daemon.finish_ballast_replenishment(initial, &report);
-        daemon.burst_stats.record_cycle(Duration::from_secs(5));
+        daemon
+            .burst_stats
+            .record_cycle(&mount, Duration::from_secs(5));
         let start = Instant::now() + Duration::from_secs(1);
         for step in 0..=3 {
             let sample = native_pressure_sample(

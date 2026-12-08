@@ -6,6 +6,9 @@
 //! It holds observations, never directory descriptors that could block eject.
 
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use crate::core::config::ScannerConfig;
 use crate::monitor::fs_stats::{FsStatsSample, ObservedDirectory, kernel_mount_id_for_path};
@@ -33,6 +36,16 @@ pub struct FilesystemReclaimScope {
     cross_devices: bool,
     follow_symlinks: bool,
     catalog: bool,
+    /// Queue admission for one automatic pressure response. This telemetry
+    /// receipt never changes filesystem permission or scan pacing equality.
+    reaction_start: Option<Arc<ReclaimReactionStart>>,
+}
+
+#[derive(Debug)]
+struct ReclaimReactionStart {
+    admitted_at: Instant,
+    poll_interval: Duration,
+    accepted: AtomicBool,
 }
 
 impl FilesystemReclaimScope {
@@ -111,7 +124,45 @@ impl FilesystemReclaimScope {
             cross_devices: scanner.cross_devices,
             follow_symlinks: scanner.follow_symlinks,
             catalog,
+            reaction_start: None,
         })
+    }
+
+    /// Called on this request's private scope before publication. Streamed
+    /// batches then share one origin, including the queue and preflight waits.
+    pub(crate) fn start_reaction(&mut self, admitted_at: Instant, poll_interval: Duration) {
+        self.reaction_start = Some(Arc::new(ReclaimReactionStart {
+            admitted_at,
+            poll_interval,
+            accepted: AtomicBool::new(false),
+        }));
+    }
+
+    /// An event replay is new work, not a continuation of the pressure request
+    /// whose scope template it reused. Its original reaction clock is unknown.
+    pub(crate) fn forget_reaction(&mut self) {
+        self.reaction_start = None;
+    }
+
+    pub(crate) fn has_reaction_origin(&self) -> bool {
+        self.reaction_start
+            .as_ref()
+            .is_some_and(|start| !start.accepted.load(Ordering::Acquire))
+    }
+
+    /// Consume only after the monitor has verified positive native relief and
+    /// the original mount binding. Failed and skipped batches retain the clock
+    /// for a later successful batch from the same admitted request.
+    pub(crate) fn accept_reaction(&self, completed_at: Instant) -> Option<Duration> {
+        let start = self.reaction_start.as_ref()?;
+        let cycle = completed_at
+            .checked_duration_since(start.admitted_at)?
+            .checked_add(start.poll_interval)?;
+        start
+            .accepted
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+            .then_some(cycle)
     }
 
     pub(super) fn device_id(&self) -> u64 {

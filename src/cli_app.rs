@@ -10676,7 +10676,7 @@ fn reserve_coverage_doctor_checks(
                     format!(
                         "{mount_key}: no reaction windows observed yet; the daemon sizes the \
                          reserve after its first {}-second window",
-                        bursts.reaction_window().secs().round()
+                        bursts.reaction_window(&pool.mount).secs().round()
                     ),
                     None,
                 );
