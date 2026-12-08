@@ -832,6 +832,15 @@ impl ProtectionRegistry {
     /// ancestor has a marker, the candidate and all descendants are protected.
     pub fn discover_ancestor_markers(&mut self, path: &Path) -> Result<usize> {
         let normalized = normalize_path_for_protection(path);
+        // A regular file belongs to its parent's protection scope; probing
+        // file/.sbh-protect fails with ENOTDIR even when the file is safe.
+        // Only a proved file changes the starting point. Missing, unreadable
+        // or unresolved paths retain the existing fail-closed marker probes.
+        let marker_root = if fs::symlink_metadata(&normalized).is_ok_and(|meta| meta.is_file()) {
+            normalized.parent().unwrap_or(normalized.as_path())
+        } else {
+            normalized.as_path()
+        };
         let mut found = 0usize;
         // Every entry under one root shares its ancestors: a prescan over a
         // large $TMPDIR repeated the same five `.sbh-protect` probes per entry
@@ -839,7 +848,7 @@ impl ProtectionRegistry {
         // walk already completed; only a walk that finished is remembered.
         let mut walked = Vec::new();
 
-        for ancestor in normalized.ancestors() {
+        for ancestor in marker_root.ancestors() {
             if self.ancestors_probed.contains(ancestor) {
                 break;
             }
@@ -2273,6 +2282,61 @@ mod tests {
                 .unwrap()
                 .contains(MARKER_FILENAME)
         );
+    }
+
+    #[test]
+    fn ancestor_marker_discovery_handles_files_and_directory_root_markers() {
+        let tmp = TempDir::new().unwrap();
+        for directory in [false, true] {
+            let parent = tmp
+                .path()
+                .join(if directory { "directory" } else { "file" });
+            let candidate = parent.join("artifact");
+            fs::create_dir_all(&parent).unwrap();
+            if directory {
+                fs::create_dir(&candidate).unwrap();
+            } else {
+                fs::write(&candidate, b"build output").unwrap();
+            }
+            let mut clean = ProtectionRegistry::marker_only();
+            assert_eq!(clean.discover_ancestor_markers(&candidate).unwrap(), 0);
+            assert!(!clean.is_protected(&candidate));
+
+            // Directories own their marker; a regular file inherits its
+            // parent's marker. A new registry represents the next scan pass.
+            create_marker(if directory { &candidate } else { &parent }, None).unwrap();
+            let mut protected = ProtectionRegistry::marker_only();
+            assert_eq!(protected.discover_ancestor_markers(&candidate).unwrap(), 1);
+            assert!(protected.is_protected(&candidate));
+            if !directory {
+                assert_eq!(fs::read(&candidate).unwrap(), b"build output");
+            }
+        }
+    }
+
+    #[test]
+    fn ancestor_marker_discovery_preserves_missing_and_invalid_path_semantics() {
+        let tmp = TempDir::new().unwrap();
+        let protected = tmp.path().join("protected");
+        fs::create_dir(&protected).unwrap();
+        create_marker(&protected, None).unwrap();
+        let missing = protected.join("not-created/child");
+        let mut reg = ProtectionRegistry::marker_only();
+        assert_eq!(reg.discover_ancestor_markers(&missing).unwrap(), 1);
+        assert!(reg.is_protected(&missing));
+
+        // ENOTDIR is still an error when an ancestor, rather than the
+        // candidate itself, is a file. Unknown scope must not be approved.
+        let file = tmp.path().join("file");
+        fs::write(&file, b"ordinary file").unwrap();
+        let mut unknown = ProtectionRegistry::marker_only();
+        assert!(
+            unknown
+                .discover_ancestor_markers(&file.join("child"))
+                .is_err()
+        );
+        assert!(unknown.ancestors_probed.is_empty());
+        assert_eq!(fs::read(&file).unwrap(), b"ordinary file");
     }
 
     #[test]
