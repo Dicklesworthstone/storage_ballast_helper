@@ -231,6 +231,7 @@ fn swiftpm_gitfile_source_scope_preserves_independent_protections() {
                 "customer_last",
                 "same_path_rule",
                 "glob_rule",
+                "glob_sibling",
                 "global_rule",
                 "truncated",
                 "manifest_replaced",
@@ -272,6 +273,10 @@ fn swiftpm_gitfile_source_scope_preserves_independent_protections() {
                 if case == "customer_last" {
                     fs::write(workspace.join("customer.db"), "customer state").unwrap();
                 }
+                if case == "glob_sibling" {
+                    fs::create_dir(workspace.join("notes")).unwrap();
+                    fs::write(workspace.join("notes/keep.txt"), "operator notes").unwrap();
+                }
                 if case == "database_symlink" {
                     fs::rename(workspace.join("build.db"), scratch.join("build.db")).unwrap();
                     std::os::unix::fs::symlink(
@@ -293,6 +298,12 @@ fn swiftpm_gitfile_source_scope_preserves_independent_protections() {
                         kind: SacredPathKind::GlobMatch,
                         source: SacredPathSource::UserConfig,
                         reason: "Operator database policy".into(),
+                    }),
+                    "glob_sibling" => sacred.push(SacredPath {
+                        pattern: "**/notes/*.txt".into(),
+                        kind: SacredPathKind::GlobMatch,
+                        source: SacredPathSource::UserConfig,
+                        reason: "Operator notes policy".into(),
                     }),
                     "global_rule" => sacred.push(SacredPath {
                         pattern: root.to_string_lossy().into_owned(),
@@ -384,6 +395,13 @@ fn swiftpm_gitfile_source_scope_preserves_independent_protections() {
                             && overlap.matched_path == workspace.join("plugin-tools.db")
                     }));
                 }
+                if case == "glob_sibling" {
+                    assert!(source_overlaps.iter().any(|overlap| {
+                        overlap.source == SacredPathSource::UserConfig
+                            && overlap.pattern == "**/notes/*.txt"
+                            && overlap.matched_path == workspace.join("notes/keep.txt")
+                    }));
+                }
                 let replaced = match case {
                     "manifest_replaced" => Some(root.join("Package.swift")),
                     "build_replaced" => Some(workspace.join("build.db")),
@@ -436,6 +454,12 @@ fn swiftpm_gitfile_source_scope_preserves_independent_protections() {
                     assert_eq!(
                         fs::read_to_string(workspace.join("customer.db")).unwrap(),
                         "customer state"
+                    );
+                }
+                if case == "glob_sibling" {
+                    assert_eq!(
+                        fs::read_to_string(workspace.join("notes/keep.txt")).unwrap(),
+                        "operator notes"
                     );
                 }
                 assert!(root.join("Package.swift").is_file());

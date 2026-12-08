@@ -369,7 +369,7 @@ impl SacredOverlap {
 /// User-configured path globs must also protect descendants below the
 /// shallow stowaway scan, using full path spellings rather than basenames.
 pub(crate) struct DescendantGlobMatcher {
-    patterns: Vec<Regex>,
+    patterns: Vec<(Regex, SacredPath)>,
     root: PathBuf,
     canonical_root: PathBuf,
 }
@@ -441,7 +441,7 @@ impl DescendantGlobMatcher {
             }) {
                 continue;
             }
-            patterns.push(glob_to_regex(&normalized)?);
+            patterns.push((glob_to_regex(&normalized)?, entry.clone()));
         }
         Ok(Self {
             patterns,
@@ -462,36 +462,45 @@ impl DescendantGlobMatcher {
         if self.patterns.is_empty() {
             return false;
         }
-        let Ok(relative) = path.strip_prefix(&self.root) else {
-            // The walk must stay bound to the root whose aliases were proved.
-            return true;
-        };
-        if self.matches_spelling(path, is_directory) {
-            return true;
-        }
-        if self.canonical_root.as_os_str() == self.root.as_os_str() {
-            return false;
-        }
-        if relative.as_os_str().is_empty() {
-            self.matches_spelling(&self.canonical_root, is_directory)
-        } else {
-            self.matches_spelling(&self.canonical_root.join(relative), is_directory)
-        }
+        self.matching_rules(path, is_directory).next().is_some()
     }
 
-    fn matches_spelling(&self, path: &Path, is_directory: bool) -> bool {
-        let mut text = normalize_path_for_matching(path);
-        if self.patterns.iter().any(|pattern| pattern.is_match(&text)) {
-            return true;
-        }
-        // A subtree glob such as **/keep/** protects keep even when empty.
-        // Only actual directories receive this spelling; no symlink target
-        // is followed to decide whether an entry is a directory.
-        if is_directory {
-            text.push('/');
-            return self.patterns.iter().any(|pattern| pattern.is_match(&text));
-        }
-        false
+    fn matching_rules(&self, path: &Path, is_directory: bool) -> impl Iterator<Item = &SacredPath> {
+        let relative = path.strip_prefix(&self.root);
+        // The walk must stay bound to the root whose aliases were proved.
+        let outside_root = relative.is_err();
+        let spelling = |path: &Path| {
+            let mut text = normalize_path_for_matching(path);
+            // A subtree glob such as **/keep/** protects keep even when empty.
+            // Only actual directories receive this spelling; no symlink target
+            // is followed to decide whether an entry is a directory.
+            if is_directory {
+                text.push('/');
+            }
+            text
+        };
+        let logical = spelling(path);
+        let canonical = (self.canonical_root.as_os_str() != self.root.as_os_str())
+            .then(|| {
+                relative.ok().map(|relative| {
+                    if relative.as_os_str().is_empty() {
+                        spelling(&self.canonical_root)
+                    } else {
+                        spelling(&self.canonical_root.join(relative))
+                    }
+                })
+            })
+            .flatten();
+        self.patterns.iter().filter_map(move |(pattern, rule)| {
+            let matches_spelling = |text: &str| {
+                let original_len = text.len() - usize::from(is_directory);
+                pattern.is_match(&text[..original_len]) || (is_directory && pattern.is_match(text))
+            };
+            (outside_root
+                || matches_spelling(&logical)
+                || canonical.as_deref().is_some_and(matches_spelling))
+            .then_some(rule)
+        })
     }
 }
 
@@ -1195,11 +1204,44 @@ pub fn scan_stowaways_bounded(
 
     let managed_git_deadline = crate::scanner::deletion::managed_checkout_deadline();
 
+    // The root is the one entry we have no `DirEntry` for, so it costs the
+    // walk's single unavoidable `lstat`.
+    let root_type = match fs::symlink_metadata(&root) {
+        Ok(metadata) => metadata.file_type(),
+        Err(err)
+            if err.kind() == ErrorKind::NotFound || err.kind() == ErrorKind::PermissionDenied =>
+        {
+            return Ok(StowawayScanResult {
+                matches,
+                truncated: false,
+            });
+        }
+        Err(source) => return Err(SbhError::Io { path: root, source }),
+    };
+    // Resolve operator glob aliases once for this bounded pass. Each inspected
+    // entry uses these same full-path spellings without another filesystem probe.
+    let descendant_globs = DescendantGlobMatcher::for_root(&root, catalog)?;
+
     // Test one entry against every rule, recording a match. Returns `true` when
     // the caller should stop the whole walk (definitive positive under
     // `stop_after_first`).
     let record_match =
         |path: &Path, depth: usize, is_dir: bool, matches: &mut Vec<StowawayMatch>| -> bool {
+            if !descendant_globs.is_empty() {
+                for rule in descendant_globs.matching_rules(path, is_dir) {
+                    matches.push(StowawayMatch {
+                        path: path.to_path_buf(),
+                        depth,
+                        pattern: rule.pattern.clone(),
+                        kind: rule.kind,
+                        source: rule.source,
+                        reason: rule.reason.clone(),
+                    });
+                    if config.stop_after_first {
+                        return true;
+                    }
+                }
+            }
             let file_name = path
                 .file_name()
                 .map(|name| name.to_string_lossy().to_string())
@@ -1235,20 +1277,6 @@ pub fn scan_stowaways_bounded(
             false
         };
 
-    // The root is the one entry we have no `DirEntry` for, so it costs the
-    // walk's single unavoidable `lstat`.
-    let root_type = match fs::symlink_metadata(&root) {
-        Ok(metadata) => metadata.file_type(),
-        Err(err)
-            if err.kind() == ErrorKind::NotFound || err.kind() == ErrorKind::PermissionDenied =>
-        {
-            return Ok(StowawayScanResult {
-                matches,
-                truncated: false,
-            });
-        }
-        Err(source) => return Err(SbhError::Io { path: root, source }),
-    };
     entries_examined = entries_examined.saturating_add(1);
     if record_match(&root, 0, root_type.is_dir(), &mut matches) {
         return Ok(StowawayScanResult {
