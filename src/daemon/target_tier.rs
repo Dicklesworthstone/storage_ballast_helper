@@ -1059,6 +1059,15 @@ struct Checked {
     identity: FsIdentity,
 }
 
+/// Completed surveys retain the ancestry that admitted them. A leaf's identity
+/// alone cannot distinguish a target moved outside the root and reached through
+/// a replacement parent symlink while it waits in the executor queue.
+struct SurveyedTarget {
+    facts: Checked,
+    discovery_path: PathBuf,
+    witness: DiscoveryWitness,
+}
+
 /// Purity, survey and identity checks for one discovered directory: the
 /// directory, or why it stays.
 fn check(
@@ -1177,7 +1186,7 @@ fn survey_page(
     progress: &mut SurveyProgress,
     limits: SelectionLimits,
     selection: &mut Selection,
-) -> Vec<Checked> {
+) -> Vec<SurveyedTarget> {
     progress.prepare(root);
     let Some(identity) = progress.root_identity else {
         return Vec::new();
@@ -1234,7 +1243,20 @@ fn survey_page(
             continue;
         }
         match check_with_progress(dir, idle_cutoff, now, &mut budget, progress, index == 0) {
-            Ok(candidate) => checked.push(candidate),
+            Ok(facts) => {
+                let Some(witness) = witnesses
+                    .get(dir)
+                    .filter(|witness| witness.target == facts.identity && witness.is_current(dir))
+                else {
+                    selection.leave("changed");
+                    continue;
+                };
+                checked.push(SurveyedTarget {
+                    facts,
+                    discovery_path: dir.clone(),
+                    witness: witness.clone(),
+                });
+            }
             Err(reason) => {
                 selection.complete &= reason != "unsurveyed";
                 selection.leave(reason);
@@ -1355,7 +1377,7 @@ fn enrich_cargo_profile_signals(
 /// process-reference inspection. A target-only protection exception does not
 /// grant an exception to the scanner's deletion-feedback rules.
 fn score_checked(
-    checked: &[Checked],
+    checked: &[SurveyedTarget],
     platform: &dyn Platform,
     urgency: f64,
     make_engine: impl FnOnce() -> ScoringEngine,
@@ -1367,21 +1389,23 @@ fn score_checked(
 
     let paths: Vec<PathBuf> = checked
         .iter()
-        .map(|candidate| candidate.path.clone())
+        .map(|candidate| candidate.facts.path.clone())
         .collect();
     let references = collect_active_reference_index(platform, &paths);
     let registry = ArtifactPatternRegistry::default();
     let engine = make_engine();
-    for Checked {
-        path: dir,
-        bytes,
-        age,
-        identity,
-    } in checked
-    {
+    for candidate in checked {
+        let Checked {
+            path: dir,
+            bytes,
+            age,
+            identity,
+        } = &candidate.facts;
         // The batch pins the surveyed inode, which the executor checks again
         // before removal; a directory swapped since the survey is left.
-        if current_identity(dir) != Some(*identity) {
+        if current_identity(dir) != Some(*identity)
+            || !candidate.witness.is_current(&candidate.discovery_path)
+        {
             selection.leave("changed");
             continue;
         }
@@ -1496,6 +1520,13 @@ fn probe_root(
     })
 }
 
+#[derive(Debug, Clone)]
+struct AdmittedTarget {
+    discovery_path: PathBuf,
+    physical_path: PathBuf,
+    witness: DiscoveryWitness,
+}
+
 /// Revocable authority for the protection exception carried by a target-only
 /// batch.
 ///
@@ -1506,6 +1537,9 @@ pub struct TargetOnlyConsent {
     root: PathBuf,
     scanner: ScannerConfig,
     revoked: Arc<AtomicBool>,
+    physical_root: Option<PathBuf>,
+    /// Discovery witnesses, never a namespace reconstructed after queueing.
+    targets: HashMap<PathBuf, AdmittedTarget>,
 }
 
 impl TargetOnlyConsent {
@@ -1514,7 +1548,29 @@ impl TargetOnlyConsent {
             root: root.to_path_buf(),
             scanner: scanner.clone(),
             revoked,
+            physical_root: None,
+            targets: HashMap::new(),
         }
+    }
+
+    fn with_survey(mut self, surveyed: &[SurveyedTarget]) -> Self {
+        // run_root resolves the admitted root before constructing this token.
+        // The candidate paths and identities come from its original survey.
+        self.physical_root = Some(self.root.clone());
+        self.targets = surveyed
+            .iter()
+            .map(|candidate| {
+                (
+                    candidate.facts.path.clone(),
+                    AdmittedTarget {
+                        discovery_path: candidate.discovery_path.clone(),
+                        physical_path: candidate.facts.path.clone(),
+                        witness: candidate.witness.clone(),
+                    },
+                )
+            })
+            .collect();
+        self
     }
 
     pub(super) fn permits(&self, root: &Path, scanner: &ScannerConfig) -> bool {
@@ -1526,6 +1582,79 @@ impl TargetOnlyConsent {
                 scanner,
                 true,
             )
+    }
+
+    /// Renew namespace authority without requiring markers or idle mtimes that
+    /// successful recursive removal itself consumes. No shared policy lock may
+    /// be held while these native observations run.
+    pub(super) fn permits_candidate(&self, root: &Path, candidate: &CandidacyScore) -> bool {
+        if self.root != root || self.revoked.load(Ordering::Acquire) {
+            return false;
+        }
+        let Some(admitted) = self.targets.get(&candidate.path) else {
+            return false;
+        };
+        let Some(physical_root) = &self.physical_root else {
+            return false;
+        };
+        let Some((discovery_root, root_identity)) = admitted.witness.ancestors.first() else {
+            return false;
+        };
+        if candidate.identity != Some(admitted.witness.target)
+            || admitted.physical_path == *physical_root
+            || !admitted.physical_path.starts_with(physical_root)
+            || !admitted.witness.is_current(&admitted.discovery_path)
+        {
+            return false;
+        }
+        let excluded = exclusions_under(discovery_root, &self.scanner.excluded_paths);
+        if verify_ancestors(
+            &admitted.discovery_path,
+            discovery_root,
+            *root_identity,
+            &excluded,
+        )
+        .as_ref()
+            != Some(&admitted.witness.ancestors)
+        {
+            return false;
+        }
+        // Aliases above the configured root remain supported, but moving the
+        // admitted tree elsewhere cannot create new authority.
+        fs::canonicalize(discovery_root).as_ref().ok() == Some(physical_root)
+            && fs::canonicalize(&admitted.discovery_path).as_ref().ok()
+                == Some(&admitted.physical_path)
+            && fs::canonicalize(&candidate.path).as_ref().ok() == Some(&admitted.physical_path)
+            && admitted.witness.is_current(&admitted.discovery_path)
+            && !self.revoked.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_test_paths(mut self, paths: &[&Path]) -> Self {
+        self.physical_root = fs::canonicalize(&self.root).ok();
+        let Some(root_identity) = current_identity(&self.root) else {
+            return self;
+        };
+        for path in paths {
+            let Some(target) = current_identity(path) else {
+                continue;
+            };
+            let Some(ancestors) = verify_ancestors(path, &self.root, root_identity, &[]) else {
+                continue;
+            };
+            let Ok(physical_path) = fs::canonicalize(path) else {
+                continue;
+            };
+            self.targets.insert(
+                (*path).to_path_buf(),
+                AdmittedTarget {
+                    discovery_path: (*path).to_path_buf(),
+                    physical_path,
+                    witness: DiscoveryWitness { target, ancestors },
+                },
+            );
+        }
+        self
     }
 }
 
@@ -1977,11 +2106,10 @@ fn run_root_with_continuation(
         // Resolved like the candidates' paths, so the executor's containment
         // check compares like with like.
         target_only_root: Some(root.clone()),
-        target_only_consent: Some(TargetOnlyConsent::new(
-            &root,
-            &config.scanner,
-            Arc::clone(revoked),
-        )),
+        target_only_consent: Some(
+            TargetOnlyConsent::new(&root, &config.scanner, Arc::clone(revoked))
+                .with_survey(&checked),
+        ),
     };
     let message = match del_tx.try_send(batch) {
         Ok(()) => format!(

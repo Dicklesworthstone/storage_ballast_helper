@@ -16074,6 +16074,44 @@ fn should_skip_protected_daemon_candidate(
     }
 }
 
+/// Renew protection on the admitted namespace without repeatedly walking its
+/// shrinking contents. Recursive containment is proved before mutation; live
+/// checks renew root/ancestor markers and current configured path bindings.
+fn authorize_protected_daemon_continuation(
+    protection: &mut ProtectionRegistry,
+    path: &Path,
+    protected_paths: &[String],
+) -> std::result::Result<(), SkipReason> {
+    if protection.cached_protected_verdict(path).is_some()
+        || protection.protection_reason(path).is_some()
+        || protection::path_overlaps_current_protection(path, protected_paths)
+            .map_err(|_| SkipReason::SacredStowaway)?
+    {
+        return Err(SkipReason::SacredStowaway);
+    }
+    // discover_ancestor_markers memoizes clean ancestors for scanning. Ongoing
+    // removal needs fresh probes so a newly placed stop marker takes effect.
+    let spellings =
+        protection::exclusion_path_spellings(path).map_err(|_| SkipReason::SacredStowaway)?;
+    for spelling in spellings {
+        let metadata =
+            std::fs::symlink_metadata(&spelling).map_err(|_| SkipReason::SacredStowaway)?;
+        let directory = if metadata.is_dir() {
+            spelling.as_path()
+        } else {
+            spelling.parent().ok_or(SkipReason::SacredStowaway)?
+        };
+        for ancestor in directory.ancestors() {
+            match std::fs::symlink_metadata(ancestor.join(protection::MARKER_FILENAME)) {
+                Ok(_) => return Err(SkipReason::SacredStowaway),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return Err(SkipReason::SacredStowaway),
+            }
+        }
+    }
+    Ok(())
+}
+
 fn collect_active_references_for_scan(
     platform: &dyn Platform,
     paths: &[PathBuf],
@@ -19350,10 +19388,32 @@ fn retain_target_only_candidates(
         return 0;
     };
     let before = batch.candidates.len();
-    batch
-        .candidates
-        .retain(|candidate| authorize_target_only_candidate(candidate, Some(root)).is_ok());
+    let consent = batch.target_only_consent.as_ref();
+    batch.candidates.retain(|candidate| {
+        authorize_target_only_namespace(candidate, Some(root), consent).is_ok()
+            && authorize_target_only_candidate(candidate, Some(root)).is_ok()
+    });
     before - batch.candidates.len()
+}
+
+/// Preserve discovery's exact ancestry across queueing and native removal.
+/// This does not inspect contents or age: our own removals change both.
+fn authorize_target_only_namespace(
+    candidate: &CandidacyScore,
+    root: Option<&Path>,
+    consent: Option<&crate::daemon::target_tier::TargetOnlyConsent>,
+) -> std::result::Result<(), SkipReason> {
+    let Some(root) = root else {
+        return Ok(());
+    };
+    if candidate.identity.is_none() {
+        return Err(SkipReason::IdentityUnavailable);
+    }
+    if consent.is_some_and(|consent| consent.permits_candidate(root, candidate)) {
+        Ok(())
+    } else {
+        Err(SkipReason::PolicyChanged)
+    }
 }
 
 /// Renew the narrowly scoped protection exception at the mutation boundary.
@@ -19385,6 +19445,7 @@ fn authorize_target_only_candidate(
 fn authorize_target_only_mutation(
     candidate: &CandidacyScore,
     root: Option<&Path>,
+    consent: Option<&crate::daemon::target_tier::TargetOnlyConsent>,
     scanner: &crate::core::config::ScannerConfig,
     platform: Option<&dyn Platform>,
     now: SystemTime,
@@ -19393,6 +19454,7 @@ fn authorize_target_only_mutation(
     let Some(root) = root else {
         return Ok(());
     };
+    authorize_target_only_namespace(candidate, Some(root), consent)?;
     authorize_target_only_candidate(candidate, Some(root))?;
     if protection::path_overlaps_exclusion(
         &candidate.path,
@@ -19428,7 +19490,34 @@ fn authorize_target_only_mutation(
     ) {
         return Err(SkipReason::SacredStowaway);
     }
-    Ok(())
+    authorize_target_only_namespace(candidate, Some(root), consent)
+}
+
+fn authorize_batch_mutation_policy(
+    candidate: &CandidacyScore,
+    batch: &DeletionBatch,
+    shared: &SharedExecutorConfig,
+    scanner: &RwLock<crate::core::config::ScannerConfig>,
+    approval: (ActiveMode, u64),
+    policy: &Mutex<PolicyEngine>,
+    planned_retention: Option<Duration>,
+) -> std::result::Result<(), SkipReason> {
+    authorize_target_only_namespace(
+        candidate,
+        batch.target_only_root.as_deref(),
+        batch.target_only_consent.as_ref(),
+    )?;
+    // Native namespace/recovery probes may block. Renew scoring and policy
+    // after them so an older approval cannot survive those waits.
+    shared.authorize_recovery(candidate)?;
+    batch.authorize_scoring(candidate, shared, Instant::now())?;
+    shared.authorize_policy_approval(approval.0, approval.1, &policy.lock())?;
+    authorize_scanner_mutation_scope(batch, scanner)?;
+    if batch.quarantine_retention(shared) != planned_retention {
+        return Err(SkipReason::PolicyChanged);
+    }
+    // Either shared lock above may have waited behind a model reload.
+    shared.authorize_scoring_config(&batch.admitted_scoring)
 }
 
 /// Drop candidates with no gain for the batch's resource. Byte reclamation
@@ -20222,7 +20311,7 @@ fn executor_thread_main(
             if shutdown.load(Ordering::Relaxed) {
                 return Some(SkipReason::ShuttingDown);
             }
-            // Runs once per candidate: a long batch keeps beating.
+            // Runs at admission and during recursive removal.
             heartbeat.beat();
             let mut protection = protection.lock();
             // A proved or unprovable (fail-closed) protection refusal.
@@ -20263,121 +20352,122 @@ fn executor_thread_main(
         } else {
             None
         };
+        // These resource guards observe identities, scope and live pressure,
+        // never purity markers or idle mtimes consumed by our own removal.
+        let authorize_resources = |candidate: &CandidacyScore, admission: bool| {
+            let authorize_protection = |path: &Path, context: &str| {
+                if admission {
+                    if should_skip_protected_daemon_candidate(
+                        &mut protection.lock(),
+                        path,
+                        &sacred_paths,
+                        logger,
+                        context,
+                    ) {
+                        return Err(SkipReason::SacredStowaway);
+                    }
+                    Ok(())
+                } else {
+                    authorize_protected_daemon_continuation(
+                        &mut protection.lock(),
+                        path,
+                        &operator_protected_paths,
+                    )
+                }
+            };
+            if let Some(relief) = &batch.ram_reclaim {
+                let resolved = relief.authorize_scope(&candidate.path, &scanner_snapshot)?;
+                authorize_protection(&resolved, "RAM relief authorization")?;
+                relief.authorize(
+                    candidate,
+                    target_only_platform
+                        .as_deref()
+                        .ok_or(SkipReason::PolicyChanged)?,
+                )?;
+                // The live probes must not outlast the scope or move the
+                // artifact away from the path whose protection we checked.
+                if relief.authorize_scope(&candidate.path, &scanner_snapshot)? != resolved {
+                    return Err(SkipReason::PolicyChanged);
+                }
+            }
+            if let Some(relief) = &batch.inode_reclaim {
+                relief.authorize_policy(&shared_config.inode_pressure.read())?;
+                let resolved = relief.authorize_scope(&candidate.path, &scanner_snapshot)?;
+                authorize_protection(&resolved, "inode relief authorization")?;
+                relief.authorize(
+                    candidate,
+                    target_only_platform
+                        .as_deref()
+                        .ok_or(SkipReason::PolicyChanged)?,
+                )?;
+                relief.authorize_scope(&candidate.path, &scanner_snapshot)?;
+            }
+            // Every native probe must obey the scope and behavior cell
+            // that admitted this operator request.
+            if let Some(scope) = &batch.scan_now {
+                let scope_config = shared_scanner_config.read().clone();
+                if !scope.permits_mutation(
+                    candidate,
+                    &scope_config,
+                    target_only_platform
+                        .as_deref()
+                        .ok_or(SkipReason::PolicyChanged)?,
+                    batch.pressure_level,
+                ) {
+                    return Err(SkipReason::PolicyChanged);
+                }
+            }
+            let filesystem_reclaim_path = if let Some(scope) = &batch.filesystem_reclaim {
+                let resolved = scope.authorize_candidate(candidate, &scanner_snapshot, platform)?;
+                authorize_protection(&resolved, "filesystem relief authorization")?;
+                Some(resolved)
+            } else {
+                None
+            };
+            if ordinary_disk_pressure {
+                shared_config.authorize_disk_reclaim_goal(
+                    candidate,
+                    batch.pressure_level,
+                    platform,
+                )?;
+            }
+            shared_config
+                .quarantine_first
+                .authorize(candidate, platform)?;
+            // A pressure probe can block; renew permissions after it.
+            if let Some(scope) = &batch.filesystem_reclaim
+                && Some(scope.authorize_candidate(candidate, &scanner_snapshot, platform)?)
+                    != filesystem_reclaim_path
+            {
+                return Err(SkipReason::PolicyChanged);
+            }
+            shared_config.dispatch_certainty_for(
+                batch.pressure_level,
+                batch.ram_reclaim.is_some(),
+                batch.inode_reclaim.is_some(),
+            )?;
+            if batch.inode_reclaim.is_none() {
+                shared_config.authorize_compression_first(candidate, batch.pressure_level)?;
+            }
+            Ok(())
+        };
         let authorize_candidate = |candidate: &CandidacyScore| {
             // A batch planned as a dry-run cannot mutate and still owes its
             // preview counts. Real batches must obey newly restrictive policy.
             if !dry_run {
                 authorize_scanner_mutation_scope(&batch, shared_scanner_config)?;
-                // Renew recursive age and process evidence before the cheap
-                // live gates. The survey must not hide a policy change while
-                // it runs or outlive a newly published compression hold.
+                // Renew recursive age and process evidence before the live
+                // gates. Only admission may inspect these mutable facts.
                 authorize_target_only_mutation(
                     candidate,
                     batch.target_only_root.as_deref(),
+                    batch.target_only_consent.as_ref(),
                     &scanner_snapshot,
                     target_only_platform.as_deref(),
                     SystemTime::now(),
                     heartbeat,
                 )?;
-                if let Some(relief) = &batch.ram_reclaim {
-                    let resolved = relief.authorize_scope(&candidate.path, &scanner_snapshot)?;
-                    if should_skip_protected_daemon_candidate(
-                        &mut protection.lock(),
-                        &resolved,
-                        &sacred_paths,
-                        logger,
-                        "RAM relief preflight",
-                    ) {
-                        return Err(SkipReason::SacredStowaway);
-                    }
-                    relief.authorize(
-                        candidate,
-                        target_only_platform
-                            .as_deref()
-                            .ok_or(SkipReason::PolicyChanged)?,
-                    )?;
-                    // The live probes must not outlast the scope or move the
-                    // artifact away from the path whose protection we checked.
-                    if relief.authorize_scope(&candidate.path, &scanner_snapshot)? != resolved {
-                        return Err(SkipReason::PolicyChanged);
-                    }
-                }
-                if let Some(relief) = &batch.inode_reclaim {
-                    relief.authorize_policy(&shared_config.inode_pressure.read())?;
-                    let resolved = relief.authorize_scope(&candidate.path, &scanner_snapshot)?;
-                    if should_skip_protected_daemon_candidate(
-                        &mut protection.lock(),
-                        &resolved,
-                        &sacred_paths,
-                        logger,
-                        "inode relief preflight",
-                    ) {
-                        return Err(SkipReason::SacredStowaway);
-                    }
-                    relief.authorize(
-                        candidate,
-                        target_only_platform
-                            .as_deref()
-                            .ok_or(SkipReason::PolicyChanged)?,
-                    )?;
-                    relief.authorize_scope(&candidate.path, &scanner_snapshot)?;
-                }
-                // The filesystem survey must not outlive new root,
-                // exclusion, protection or idle-window permissions.
-                if let Some(scope) = &batch.scan_now {
-                    let scope_config = shared_scanner_config.read().clone();
-                    if !scope.permits_mutation(
-                        candidate,
-                        &scope_config,
-                        target_only_platform
-                            .as_deref()
-                            .ok_or(SkipReason::PolicyChanged)?,
-                        batch.pressure_level,
-                    ) {
-                        return Err(SkipReason::PolicyChanged);
-                    }
-                }
-                let filesystem_reclaim_path = if let Some(scope) = &batch.filesystem_reclaim {
-                    let resolved =
-                        scope.authorize_candidate(candidate, &scanner_snapshot, platform)?;
-                    if should_skip_protected_daemon_candidate(
-                        &mut protection.lock(),
-                        &resolved,
-                        &sacred_paths,
-                        logger,
-                        "filesystem relief preflight",
-                    ) {
-                        return Err(SkipReason::SacredStowaway);
-                    }
-                    Some(resolved)
-                } else {
-                    None
-                };
-                if ordinary_disk_pressure {
-                    shared_config.authorize_disk_reclaim_goal(
-                        candidate,
-                        batch.pressure_level,
-                        platform,
-                    )?;
-                }
-                shared_config
-                    .quarantine_first
-                    .authorize(candidate, platform)?;
-                // A pressure probe can block; renew permissions after it.
-                if let Some(scope) = &batch.filesystem_reclaim
-                    && Some(scope.authorize_candidate(candidate, &scanner_snapshot, platform)?)
-                        != filesystem_reclaim_path
-                {
-                    return Err(SkipReason::PolicyChanged);
-                }
-                shared_config.dispatch_certainty_for(
-                    batch.pressure_level,
-                    batch.ram_reclaim.is_some(),
-                    batch.inode_reclaim.is_some(),
-                )?;
-                if batch.inode_reclaim.is_none() {
-                    shared_config.authorize_compression_first(candidate, batch.pressure_level)?;
-                }
+                authorize_resources(candidate, true)?;
             }
             regret.authorize_deletion(candidate, logger)?;
             // Preview batches keep their admitted counts, while predictive
@@ -20391,23 +20481,56 @@ fn executor_thread_main(
                     return Err(SkipReason::PolicyChanged);
                 }
             } else {
-                // Recovery may need a native identity lookup. Renew scoring
-                // and policy only after it, so blocked preflight cannot
-                // preserve an older approval at the final mutation boundary.
-                shared_config.authorize_recovery(candidate)?;
-                batch.authorize_scoring(candidate, shared_config, Instant::now())?;
-                shared_config.authorize_policy_approval(
-                    policy_mode,
-                    policy_transitions,
-                    &policy_engine.lock(),
+                authorize_batch_mutation_policy(
+                    candidate,
+                    &batch,
+                    shared_config,
+                    shared_scanner_config,
+                    (policy_mode, policy_transitions),
+                    policy_engine,
+                    planned_retention,
                 )?;
-                authorize_scanner_mutation_scope(&batch, shared_scanner_config)?;
-                if batch.quarantine_retention(shared_config) != planned_retention {
-                    return Err(SkipReason::PolicyChanged);
-                }
-                // The policy and scanner locks above may have waited behind
-                // reload after authorize_scoring checked this verdict.
-                shared_config.authorize_scoring_config(&batch.admitted_scoring)?;
+            }
+            Ok(())
+        };
+        let during_removal = |candidate: &CandidacyScore| {
+            if dry_run {
+                return Ok(());
+            }
+            if shutdown.load(Ordering::Relaxed) {
+                return Err(SkipReason::ShuttingDown);
+            }
+            heartbeat.beat();
+            authorize_scanner_mutation_scope(&batch, shared_scanner_config)?;
+            authorize_target_only_namespace(
+                candidate,
+                batch.target_only_root.as_deref(),
+                batch.target_only_consent.as_ref(),
+            )?;
+            authorize_protected_daemon_continuation(
+                &mut protection.lock(),
+                &candidate.path,
+                &operator_protected_paths,
+            )?;
+            if protection::path_overlaps_exclusion(
+                &candidate.path,
+                &batch_excluded_paths(&batch, &scanner_snapshot),
+            ) {
+                return Err(SkipReason::SacredStowaway);
+            }
+            authorize_resources(candidate, false)?;
+            regret.authorize_deletion(candidate, logger)?;
+            authorize_batch_mutation_policy(
+                candidate,
+                &batch,
+                shared_config,
+                shared_scanner_config,
+                (policy_mode, policy_transitions),
+                policy_engine,
+                planned_retention,
+            )?;
+            if shutdown.load(Ordering::Relaxed) {
+                return Err(SkipReason::ShuttingDown);
             }
             Ok(())
         };
@@ -20424,10 +20547,11 @@ fn executor_thread_main(
                 completed_at,
             );
         };
-        let report = executor.execute_with_hooks(
+        let report = executor.execute_with_live_hooks(
             &plan,
             Some(&skip_protected),
             Some(&authorize_candidate),
+            Some(&during_removal),
             Some(&on_unlinked),
         );
         let failure_update = failures.observe(&plan, &report, Instant::now());
@@ -42835,12 +42959,14 @@ mod tests {
     fn test_target_only_consent(
         root: &Path,
         scanner: &crate::core::config::ScannerConfig,
+        paths: &[&Path],
     ) -> crate::daemon::target_tier::TargetOnlyConsent {
         crate::daemon::target_tier::TargetOnlyConsent::new(
             root,
             scanner,
             Arc::new(AtomicBool::new(false)),
         )
+        .with_test_paths(paths)
     }
 
     #[cfg(unix)]
@@ -43017,7 +43143,7 @@ mod tests {
             filesystem_reclaim: None,
             predictive_reclaim: None,
             target_only_root: Some(root.clone()),
-            target_only_consent: Some(test_target_only_consent(&root, &scanner)),
+            target_only_consent: Some(test_target_only_consent(&root, &scanner, &[&target])),
         };
         assert!(batch_protected_paths(&batch, &scanner).is_empty());
         assert_eq!(
@@ -43032,7 +43158,11 @@ mod tests {
         missing.target_only_consent = None;
         invalid_cases.push((missing, scanner.clone()));
         let mut other_root = batch.clone();
-        other_root.target_only_consent = Some(test_target_only_consent(scratch.path(), &scanner));
+        other_root.target_only_consent = Some(test_target_only_consent(
+            scratch.path(),
+            &scanner,
+            &[&target],
+        ));
         invalid_cases.push((other_root, scanner.clone()));
         let mut older_policy = scanner;
         older_policy.target_only_idle_hours += 24;
@@ -43176,7 +43306,8 @@ mod tests {
             filesystem_reclaim: None,
             predictive_reclaim: None,
             target_only_root: target_only.then(|| root.clone()),
-            target_only_consent: target_only.then(|| test_target_only_consent(&root, &scanner)),
+            target_only_consent: target_only
+                .then(|| test_target_only_consent(&root, &scanner, &[&first, &retained])),
         };
         let platform: Arc<dyn Platform> = Arc::new(MockPlatform::healthy());
         let mut sacred_paths = platform.sacred_paths();
@@ -43605,8 +43736,13 @@ mod tests {
                 filesystem_reclaim: None,
                 predictive_reclaim: None,
                 target_only_root: target_only_root.map(Path::to_path_buf),
-                target_only_consent: target_only_root
-                    .map(|root| test_target_only_consent(root, &scanner)),
+                target_only_consent: target_only_root.map(|root| {
+                    test_target_only_consent(
+                        root,
+                        &scanner,
+                        &paths.iter().map(|path| path.as_path()).collect::<Vec<_>>(),
+                    )
+                }),
             };
             let dropped = retain_target_only_candidates(&mut batch, &scanner);
             let patterns = batch_protected_paths(&batch, &scanner);
@@ -43651,9 +43787,12 @@ mod tests {
             &[&target_only, &marked, &named, &no_identity, &outside],
             Some(&root),
         );
-        assert_eq!(dropped, 2, "outside the root, and without an identity");
+        assert_eq!(
+            dropped, 3,
+            "outside root, missing identity, or marked ancestor"
+        );
         assert_eq!(report.items_deleted, 1, "{:?}", report.skipped_by_reason);
-        assert_eq!(report.skipped_by_reason.get("sacred_stowaway"), Some(&2));
+        assert_eq!(report.skipped_by_reason.get("sacred_stowaway"), Some(&1));
         assert!(
             !target_only.exists(),
             "a target-only batch is not stopped by a pattern covering its root"
@@ -43680,6 +43819,332 @@ mod tests {
         candidate.identity = Some(crate::scanner::walker::identity_for_path(&path, false).unwrap());
         candidate.size_bytes = 66;
         candidate
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn live_protection_allows_files_and_refreshes_previously_clean_marker_paths() {
+        use std::cell::Cell;
+
+        let fixture = RegretDaemonFixture::new();
+        let scratch = temp_root_scratch_dir();
+        let file = scratch.path().join("queued.o");
+        std::fs::write(&file, b"object data").unwrap();
+        let mut candidate = test_candidate(&file.to_string_lossy(), 3.0);
+        candidate.identity = Some(crate::scanner::walker::identity_for_path(&file, false).unwrap());
+        let registry = Mutex::new(ProtectionRegistry::new(None).unwrap());
+        let executor = DeletionExecutor::new(
+            DeletionConfig {
+                min_score: 0.0,
+                require_identity: true,
+                ..DeletionConfig::default()
+            },
+            None,
+        )
+        .with_platform(Arc::new(MockPlatform::healthy()));
+        let plan = executor.plan(vec![candidate]);
+        let admission_checks = Cell::new(0);
+        let skip_protected = |path: &Path| {
+            admission_checks.set(admission_checks.get() + 1);
+            should_skip_protected_daemon_candidate(
+                &mut registry.lock(),
+                path,
+                &[],
+                &fixture.daemon.logger_handle,
+                "ordinary file admission test",
+            )
+            .then_some(SkipReason::SacredStowaway)
+        };
+        let during_removal = |candidate: &CandidacyScore| {
+            authorize_protected_daemon_continuation(&mut registry.lock(), &candidate.path, &[])
+        };
+        let report = executor.execute_with_live_hooks(
+            &plan,
+            Some(&skip_protected),
+            None,
+            Some(&during_removal),
+            None,
+        );
+        assert!(
+            admission_checks.get() > 0,
+            "the full daemon admission guard must run"
+        );
+        assert_eq!(report.deleted_paths, vec![file]);
+        assert!(report.interrupted_paths.is_empty());
+
+        for at_root in [false, true] {
+            let root = scratch.path().join(if at_root {
+                "root-marker"
+            } else {
+                "parent-marker"
+            });
+            let target = root.join("target");
+            std::fs::create_dir_all(&target).unwrap();
+            let mut registry = ProtectionRegistry::new(None).unwrap();
+            registry.discover_ancestor_markers(&target).unwrap();
+            assert!(authorize_protected_daemon_continuation(&mut registry, &target, &[]).is_ok());
+            protection::create_marker(if at_root { &target } else { &root }, None).unwrap();
+            assert_eq!(
+                authorize_protected_daemon_continuation(&mut registry, &target, &[]),
+                Err(SkipReason::SacredStowaway),
+                "a cached clean ancestor cannot hide an operator's new stop marker",
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn target_only_queued_batches_keep_the_original_discovery_ancestry() {
+        use crate::daemon::target_tier::tests::{feedback_batch, feedback_root};
+        use std::os::unix::fs::symlink;
+
+        for change in [
+            "unchanged",
+            "ancestor-alias",
+            "parent-symlink",
+            "parent-replaced",
+            "root-symlink",
+            "git-ancestor",
+            "cargo-ancestor",
+        ] {
+            let fixture = RegretDaemonFixture::new();
+            let (scratch, root) = feedback_root(&["session/target"]);
+            let requested_root = if change == "ancestor-alias" {
+                let alias = scratch.path().join("ancestor-alias");
+                symlink(scratch.path(), &alias).unwrap();
+                alias.join(root.file_name().unwrap())
+            } else {
+                root.clone()
+            };
+            let mut config = fixture.daemon.config.clone();
+            config.scanner.target_only_roots = vec![requested_root.clone()];
+            config.scanner.protected_paths = vec![root.to_string_lossy().into_owned()];
+            let mut batch = feedback_batch(&fixture.daemon.target_tier, &requested_root, &config)
+                .expect("the production survey must admit this idle target");
+            assert_eq!(batch.candidates.len(), 1, "{change}");
+            let bound_root = batch.target_only_root.clone().unwrap();
+            let path = batch.candidates[0].path.clone();
+            let identity = batch.candidates[0].identity;
+            let parent = bound_root.join("session");
+            let saved = bound_root.parent().unwrap().join("saved-session");
+            match change {
+                "parent-symlink" => {
+                    std::fs::rename(&parent, &saved).unwrap();
+                    symlink(&saved, &parent).unwrap();
+                }
+                "parent-replaced" => {
+                    std::fs::rename(&parent, &saved).unwrap();
+                    std::fs::create_dir(&parent).unwrap();
+                    std::fs::rename(saved.join("target"), parent.join("target")).unwrap();
+                }
+                "root-symlink" => {
+                    std::fs::rename(&bound_root, &saved).unwrap();
+                    symlink(&saved, &bound_root).unwrap();
+                }
+                "git-ancestor" => {
+                    std::fs::write(parent.join(".git"), b"gitdir: worktree").unwrap();
+                }
+                "cargo-ancestor" => {
+                    std::fs::write(parent.join(".rustc_info.json"), b"{}").unwrap();
+                }
+                _ => {}
+            }
+            assert_eq!(
+                crate::scanner::walker::identity_for_path(&path, false).ok(),
+                identity,
+                "{change}: the leaf inode alone must not authorize the changed ancestry",
+            );
+            assert!(crate::daemon::target_tier::still_pure(&path), "{change}");
+            let unchanged = matches!(change, "unchanged" | "ancestor-alias");
+            let mut queued = batch.clone();
+            assert_eq!(
+                retain_target_only_candidates(&mut queued, &config.scanner),
+                usize::from(!unchanged),
+                "{change}",
+            );
+
+            // Admission filtering and the actual mutation guard independently
+            // reject the same stale token; do not rely on dropping the queue.
+            let executor = DeletionExecutor::new(
+                DeletionConfig {
+                    min_score: 0.0,
+                    require_identity: true,
+                    ..DeletionConfig::default()
+                },
+                None,
+            )
+            .with_platform(Arc::new(MockPlatform::healthy()));
+            let plan = executor.plan(std::mem::take(&mut batch.candidates));
+            assert_eq!(plan.candidates.len(), 1, "{change}");
+            let quiet = MockPlatform::healthy();
+            let now = SystemTime::now() + Duration::from_hours(25);
+            let heartbeat = ThreadHeartbeat::new("queued-target-ancestry");
+            let authorize = |candidate: &CandidacyScore| {
+                authorize_target_only_mutation(
+                    candidate,
+                    batch.target_only_root.as_deref(),
+                    batch.target_only_consent.as_ref(),
+                    &config.scanner,
+                    Some(&quiet),
+                    now,
+                    &heartbeat,
+                )
+            };
+            let report = executor.execute_with_hooks(&plan, None, Some(&authorize), None);
+            assert_eq!(
+                report.items_deleted,
+                usize::from(unchanged),
+                "{change}: {report:?}"
+            );
+            assert_eq!(report.items_failed, 0, "{change}: {report:?}");
+            assert!(report.backoff_candidates.is_empty(), "{change}: {report:?}");
+            if unchanged {
+                assert!(
+                    !path.exists(),
+                    "{change}: the original namespace stays usable"
+                );
+            } else {
+                assert_eq!(report.skipped_by_reason.get("policy_changed"), Some(&1));
+                assert_eq!(
+                    std::fs::read(path.join("debug/deps/libdemo.rlib")).unwrap(),
+                    vec![7_u8; 1 << 20],
+                    "{change}: retain the entire escaped or newly protected payload",
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn recursive_removal_renews_batch_policy_without_rechecking_consumed_evidence() {
+        use std::cell::Cell;
+
+        for target_only in [false, true] {
+            for change in ["unchanged", "scanner", "policy", "scoring", "recovery"] {
+                let scratch = temp_root_scratch_dir();
+                let root = scratch.path().join("root");
+                let mut candidate = target_mutation_candidate(&root, "session/target", 3.0);
+                let target = candidate.path.clone();
+                let payloads = target.join("debug/deps");
+                for index in 0..256 {
+                    std::fs::write(payloads.join(format!("artifact-{index}.rlib")), [7_u8; 16])
+                        .unwrap();
+                }
+                candidate.size_bytes += 256 * 16;
+                let scanner = ScannerConfig {
+                    root_paths: vec![root.clone()],
+                    target_only_roots: target_only.then(|| root.clone()).into_iter().collect(),
+                    ..ScannerConfig::default()
+                };
+                let live_scanner = RwLock::new(scanner.clone());
+                let shared = test_dispatch_config();
+                let policy = Mutex::new(PolicyEngine::new(PolicyConfig::default()));
+                let approval = {
+                    let policy = policy.lock();
+                    (policy.mode(), policy.transitions_total())
+                };
+                let mut batch = test_ordinary_scoring_batch(
+                    &test_scoring_config(0.0),
+                    candidate,
+                    PressureLevel::Critical,
+                );
+                batch.admitted_scanner = Arc::new(scanner.clone());
+                batch.target_only_root = target_only.then(|| root.clone());
+                batch.target_only_consent =
+                    target_only.then(|| test_target_only_consent(&root, &scanner, &[&target]));
+                let executor = DeletionExecutor::new(
+                    DeletionConfig {
+                        min_score: 0.0,
+                        require_identity: true,
+                        ..DeletionConfig::default()
+                    },
+                    None,
+                )
+                .with_platform(Arc::new(MockPlatform::healthy()));
+                let plan = executor.plan(std::mem::take(&mut batch.candidates));
+                assert_eq!(plan.candidates.len(), 1);
+                let quiet = MockPlatform::healthy();
+                let now = SystemTime::now() + Duration::from_hours(25);
+                let heartbeat = ThreadHeartbeat::new("recursive-policy-test");
+                let authorize = |candidate: &CandidacyScore| {
+                    authorize_target_only_mutation(
+                        candidate,
+                        batch.target_only_root.as_deref(),
+                        batch.target_only_consent.as_ref(),
+                        &scanner,
+                        Some(&quiet),
+                        now,
+                        &heartbeat,
+                    )?;
+                    authorize_batch_mutation_policy(
+                        candidate,
+                        &batch,
+                        &shared,
+                        &live_scanner,
+                        approval,
+                        &policy,
+                        None,
+                    )
+                };
+                let observed_removal = Cell::new(false);
+                let during_removal = |candidate: &CandidacyScore| {
+                    let remaining = std::fs::read_dir(&payloads).map_or(0, Iterator::count);
+                    if remaining < 257 && !observed_removal.replace(true) {
+                        match change {
+                            "scanner" => live_scanner.write().excluded_paths.push(target.clone()),
+                            "policy" => round_trip_executor_policy(&mut policy.lock(), false),
+                            "scoring" => shared.set_min_score(4.0),
+                            "recovery" => {
+                                shared.recovery_holds.note_failure(
+                                    &target,
+                                    candidate.identity.map(|identity| identity.device_id),
+                                    Instant::now(),
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
+                    authorize_batch_mutation_policy(
+                        candidate,
+                        &batch,
+                        &shared,
+                        &live_scanner,
+                        approval,
+                        &policy,
+                        None,
+                    )
+                };
+                let report = executor.execute_with_live_hooks(
+                    &plan,
+                    None,
+                    Some(&authorize),
+                    Some(&during_removal),
+                    None,
+                );
+                assert!(
+                    observed_removal.get(),
+                    "{change}, target-only={target_only}: {report:?}"
+                );
+                assert_eq!(report.items_failed, 0, "{report:?}");
+                assert!(report.backoff_candidates.is_empty(), "{report:?}");
+                if change == "unchanged" {
+                    assert_eq!(report.deleted_paths, vec![target]);
+                    assert!(report.interrupted_paths.is_empty());
+                } else {
+                    assert_eq!(report.items_deleted, 0, "{report:?}");
+                    assert_eq!(
+                        report.bytes_freed, 0,
+                        "partial work has no whole-item estimate"
+                    );
+                    assert_eq!(report.interrupted_paths, vec![target]);
+                    assert_eq!(report.skipped_by_reason.get("policy_changed"), Some(&1));
+                    let remaining = std::fs::read_dir(&payloads).unwrap().count();
+                    assert!(remaining > 0 && remaining < 257, "{remaining}: {report:?}");
+                }
+            }
+        }
     }
 
     /// The batch snapshot sees no holders. While its first deletion runs, a
@@ -43725,6 +44190,11 @@ mod tests {
         let plan = executor.plan(vec![first, rebuilt, held, idle]);
         assert_eq!(plan.candidates.len(), 4);
         let scanner = crate::core::config::ScannerConfig::default();
+        let consent = test_target_only_consent(
+            &root,
+            &scanner,
+            &[&first_path, &rebuilt_path, &held_path, &idle_path],
+        );
         // Birth times cannot be backdated portably.
         let now = SystemTime::now() + Duration::from_hours(25);
         let heartbeat = ThreadHeartbeat::new("target-mutation-test");
@@ -43733,6 +44203,7 @@ mod tests {
             authorize_target_only_mutation(
                 candidate,
                 Some(&root),
+                Some(&consent),
                 &scanner,
                 Some(if changed.get() { &new_reader } else { &quiet }),
                 now,
@@ -43777,6 +44248,7 @@ mod tests {
         let root = scratch.path().join("claude-501");
         let candidate = target_mutation_candidate(&root, "session/target", 1.0);
         let mut scanner = crate::core::config::ScannerConfig::default();
+        let consent = test_target_only_consent(&root, &scanner, &[&candidate.path]);
         let now = SystemTime::now() + Duration::from_hours(25);
         let heartbeat = ThreadHeartbeat::new("target-mutation-test");
         let incomplete = MockPlatform::healthy().with_open_files_complete(false);
@@ -43785,6 +44257,7 @@ mod tests {
                 authorize_target_only_mutation(
                     &candidate,
                     Some(&root),
+                    Some(&consent),
                     &scanner,
                     platform,
                     now,
@@ -43800,6 +44273,7 @@ mod tests {
             authorize_target_only_mutation(
                 &candidate,
                 Some(&root),
+                Some(&consent),
                 &scanner,
                 Some(&MockPlatform::healthy()),
                 now,
@@ -43812,6 +44286,7 @@ mod tests {
             authorize_target_only_mutation(
                 &candidate,
                 Some(&root),
+                Some(&consent),
                 &scanner,
                 Some(&MockPlatform::healthy()),
                 now,
@@ -43821,7 +44296,7 @@ mod tests {
         );
         // An ordinary batch owes no target-only observation or PAL probe.
         assert!(
-            authorize_target_only_mutation(&candidate, None, &scanner, None, now, &heartbeat,)
+            authorize_target_only_mutation(&candidate, None, None, &scanner, None, now, &heartbeat,)
                 .is_ok()
         );
         assert!(candidate.path.join("debug/deps/libdemo.rlib").exists());
@@ -43830,7 +44305,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     #[allow(clippy::too_many_lines)]
-    fn target_only_exclusion_alias_is_renewed_after_the_reference_sweep() {
+    fn target_only_aliases_are_renewed_after_the_reference_sweep() {
         use crate::platform::types::{
             ExecutablesResult, MappedRegion, OpenFilesResult, ProcessInfo,
         };
@@ -43931,10 +44406,12 @@ mod tests {
             };
             let now = SystemTime::now() + Duration::from_hours(25);
             let heartbeat = ThreadHeartbeat::new("target-exclusion-renewal");
+            let consent = test_target_only_consent(&root, &scanner, &[&candidate.path]);
             let authorize = |candidate: &CandidacyScore| {
                 authorize_target_only_mutation(
                     candidate,
                     Some(&root),
+                    Some(&consent),
                     &scanner,
                     Some(&platform),
                     now,
@@ -43953,6 +44430,61 @@ mod tests {
                     !payload.exists(),
                     "the root-only exception must remain usable"
                 );
+            }
+        }
+
+        // Even after the recursive idle survey, the PAL sweep can race with
+        // moving the entire admitted root and replacing its old path by an
+        // alias. The target retains its inode and pure contents throughout.
+        for retarget in [false, true] {
+            let scratch = temp_root_scratch_dir();
+            let root = scratch.path().join("claude-501");
+            let candidate = target_mutation_candidate(&root, "session/target", 1.0);
+            let payload = candidate.path.join("debug/deps/libdemo.rlib");
+            let scanner = ScannerConfig {
+                target_only_roots: vec![root.clone()],
+                ..ScannerConfig::default()
+            };
+            let consent = test_target_only_consent(&root, &scanner, &[&candidate.path]);
+            let executor = DeletionExecutor::new(
+                DeletionConfig {
+                    min_score: 0.0,
+                    require_identity: true,
+                    ..DeletionConfig::default()
+                },
+                None,
+            )
+            .with_platform(Arc::new(MockPlatform::healthy()));
+            let plan = executor.plan(vec![candidate]);
+            let platform = RetargetDuringReferences {
+                inner: MockPlatform::healthy(),
+                alias: root.clone(),
+                destination: root.with_extension("previous"),
+                retarget: AtomicBool::new(retarget),
+                changed: AtomicBool::new(false),
+            };
+            let now = SystemTime::now() + Duration::from_hours(25);
+            let heartbeat = ThreadHeartbeat::new("target-root-renewal");
+            let authorize = |candidate: &CandidacyScore| {
+                authorize_target_only_mutation(
+                    candidate,
+                    Some(&root),
+                    Some(&consent),
+                    &scanner,
+                    Some(&platform),
+                    now,
+                    &heartbeat,
+                )
+            };
+            let report = executor.execute_with_hooks(&plan, None, Some(&authorize), None);
+            assert_eq!(platform.changed.load(Ordering::Acquire), retarget);
+            assert_eq!(report.items_deleted, usize::from(!retarget), "{report:?}");
+            assert_eq!(report.items_failed, 0, "{report:?}");
+            if retarget {
+                assert_eq!(report.skipped_by_reason.get("policy_changed"), Some(&1));
+                assert_eq!(std::fs::read(&payload).unwrap(), [7_u8; 64]);
+            } else {
+                assert!(!payload.exists());
             }
         }
     }
@@ -44000,7 +44532,7 @@ mod tests {
             filesystem_reclaim: None,
             predictive_reclaim: None,
             target_only_root: Some(root.clone()),
-            target_only_consent: Some(test_target_only_consent(&root, &scanner)),
+            target_only_consent: Some(test_target_only_consent(&root, &scanner, &[&first, &held])),
         };
         assert_eq!(retain_target_only_candidates(&mut batch, &scanner), 0);
         let patterns = batch_protected_paths(&batch, &scanner);
@@ -44116,7 +44648,7 @@ mod tests {
             predictive_reclaim: None,
             target_only_consent: target_only_root
                 .as_deref()
-                .map(|root| test_target_only_consent(root, &scanner)),
+                .map(|root| test_target_only_consent(root, &scanner, &[&still_pure, &turned])),
             target_only_root,
         };
 
@@ -44161,7 +44693,6 @@ mod tests {
             .shared_scanner_config
             .write()
             .target_only_roots = vec![root.clone()];
-        let consent = test_target_only_consent(&root, &fixture.daemon.shared_scanner_config.read());
         let candidates = [&inside, &outside]
             .into_iter()
             .map(|path| {
@@ -44178,6 +44709,11 @@ mod tests {
                 candidate
             })
             .collect();
+        let consent = test_target_only_consent(
+            &root,
+            &fixture.daemon.shared_scanner_config.read(),
+            &[&inside, &outside],
+        );
         let (del_tx, del_rx) = crossbeam_channel::bounded(1);
         let (report_tx, _report_rx) = crossbeam_channel::bounded(16);
         let (index_tx, _index_rx) = crossbeam_channel::bounded(16);
@@ -50064,7 +50600,7 @@ mod tests {
                 batch.admitted_scanner = Arc::new(initial.scanner.clone());
                 if source == "target-only" {
                     batch.target_only_consent =
-                        Some(test_target_only_consent(&root, &initial.scanner));
+                        Some(test_target_only_consent(&root, &initial.scanner, &[&path]));
                     batch.target_only_root = Some(root);
                 }
                 let (send, receive) = bounded(1);
