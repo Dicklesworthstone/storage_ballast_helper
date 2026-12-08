@@ -732,6 +732,89 @@ mod tests {
     }
 
     #[test]
+    fn nextest_targets_and_remapped_outputs_combine_with_cargo_configuration() {
+        use crate::platform::build_environment::{CacheLayout, Tool};
+        use crate::platform::build_invocation;
+
+        for (argv, targets, explicit) in [
+            (
+                b"cargo-nextest\0nextest\0run\0--target-dir\0/shared/targets\0".as_slice(),
+                vec!["/shared/targets"],
+                true,
+            ),
+            (
+                b"/tools/cargo-nextest\0nextest\0list\0--target-dir=objects\0",
+                vec!["/work/project/objects"],
+                true,
+            ),
+            (
+                b"cargo-nextest\0nextest\0run\0--target-dir=/actual\0--\0--target-dir=/decoy\0",
+                vec!["/actual"],
+                true,
+            ),
+            (
+                b"cargo-nextest\0nextest\0run\0--\0--target-dir=/decoy\0",
+                vec!["/work/project/target"],
+                false,
+            ),
+            (
+                b"cargo-nextest\0nextest\0run\0--binaries-metadata=/metadata.json\0--target-dir-remap\0/remapped-final\0--build-dir-remap=/remapped-build\0--\0--build-dir-remap=/decoy\0",
+                vec!["/work/project/target", "/remapped-final", "/remapped-build"],
+                false,
+            ),
+            (
+                b"/tools/cargo-nextest\0nextest\0run\0--binaries-metadata=/metadata.json\0--target-dir-remap=remapped\0--build-dir-remap\0../objects\0",
+                vec![
+                    "/work/project/target",
+                    "/work/project/remapped",
+                    "/work/project/../objects",
+                ],
+                false,
+            ),
+        ] {
+            let mut files = Files::default();
+            files.put("/work/project/Cargo.toml", "[workspace]");
+            files.put(
+                "/work/project/.cargo/config.toml",
+                "[build]\nbuild-dir='/intermediate'",
+            );
+            let configured = files.observe(&mut Resolver::default(), argv, b"");
+            assert!(configured.complete, "{:?}", configured.incomplete);
+            assert_eq!(
+                files
+                    .reads
+                    .contains(&PathBuf::from("/work/project/Cargo.toml")),
+                !explicit,
+                "an explicit target suppresses manifest-based defaults"
+            );
+            for layout in [CacheLayout::Linux, CacheLayout::MacOs] {
+                // The collectors merge these two independent observations.
+                // Nextest keeps using its target after its Cargo child exits;
+                // no environment override or open artifact is needed here.
+                let mut paths = build_invocation::references(
+                    layout,
+                    Tool::Rust,
+                    argv,
+                    b"",
+                    Some(Path::new("/work/project")),
+                );
+                paths.extend(configured.directories.iter().cloned());
+                assert_eq!(
+                    paths.into_iter().collect::<BTreeSet<_>>(),
+                    targets
+                        .iter()
+                        .copied()
+                        .chain(["/intermediate"])
+                        .map(PathBuf::from)
+                        .collect::<BTreeSet<_>>(),
+                    "{layout:?}: {}",
+                    String::from_utf8_lossy(argv)
+                );
+            }
+        }
+    }
+
+    #[test]
     fn darwin_records_preserve_cargo_cwd_manifest_and_config_scopes() {
         use crate::platform::process_arguments::darwin_arguments;
 

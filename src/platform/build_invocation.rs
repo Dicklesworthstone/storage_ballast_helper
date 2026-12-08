@@ -49,6 +49,7 @@ pub fn references(
         incremental_directory(&invocation, cwd),
     ]
     .into_iter()
+    .chain(nextest_directories(&invocation, cwd))
     .flatten()
     {
         if !paths.contains(&path) {
@@ -429,6 +430,49 @@ fn command_directory(invocation: &Invocation<'_>, cwd: Option<&Path>) -> Option<
     resolve_directory(destination, cwd)
 }
 
+/// Nextest keeps using outputs after its Cargo child has exited. Reused
+/// builds can independently remap final and intermediate artifacts; neither
+/// scope can replace the other, or depend on a currently open test binary.
+fn nextest_directories(invocation: &Invocation<'_>, cwd: Option<&Path>) -> [Option<PathBuf>; 3] {
+    if invocation.tool != Tool::Rust || basename(invocation.program) != b"cargo-nextest" {
+        return [None, None, None];
+    }
+    let flags = [
+        b"--target-dir".as_slice(),
+        b"--target-dir-remap",
+        b"--build-dir-remap",
+    ];
+    let mut destinations = [None; 3];
+    let mut args = invocation.args.clone();
+    while let Some(arg) = args.next() {
+        if arg == b"--" {
+            break;
+        }
+        let Some(index) = flags.iter().position(|flag| {
+            arg == *flag
+                || arg
+                    .strip_prefix(*flag)
+                    .is_some_and(|suffix| suffix.starts_with(b"="))
+        }) else {
+            continue;
+        };
+        let flag = flags[index];
+        let value = if arg == flag {
+            let Some(value) = args.next() else {
+                break;
+            };
+            if value.starts_with(b"-") {
+                break;
+            }
+            value
+        } else {
+            &arg[flag.len() + 1..]
+        };
+        destinations[index] = Some(value);
+    }
+    destinations.map(|value| resolve_directory(value, cwd))
+}
+
 /// rustc's incremental cache can be outside both Cargo's target-dir and the
 /// compiler's --out-dir. Do not confuse an arbitrary codegen value, forwarded
 /// program argument, or source-file string with the incremental option.
@@ -600,6 +644,25 @@ mod tests {
             ),
             (
                 Tool::Rust,
+                vec![
+                    b"cargo-nextest".as_slice(),
+                    b"nextest",
+                    b"run",
+                    b"--target-dir",
+                    b"/actual",
+                ],
+            ),
+            (
+                Tool::Rust,
+                vec![
+                    b"/tools/cargo-nextest".as_slice(),
+                    b"nextest",
+                    b"list",
+                    b"--target-dir=/actual",
+                ],
+            ),
+            (
+                Tool::Rust,
                 vec![b"rustc".as_slice(), b"lib.rs", b"--out-dir=/actual"],
             ),
             (
@@ -675,6 +738,16 @@ mod tests {
             (
                 Tool::Rust,
                 vec![b"cargo".as_slice(), b"run", b"--", b"--target-dir=/decoy"],
+            ),
+            (
+                Tool::Rust,
+                vec![
+                    b"cargo-nextest".as_slice(),
+                    b"nextest",
+                    b"run",
+                    b"--",
+                    b"--target-dir=/decoy",
+                ],
             ),
             (
                 Tool::Npm,
@@ -973,6 +1046,63 @@ mod tests {
             );
         }
         assert!(cli_paths(Tool::Rust, &[b"cargo-data", b"--target-dir=/decoy"], None).is_empty());
+    }
+
+    #[test]
+    fn nextest_remaps_require_the_runner_and_an_observed_base_for_relative_paths() {
+        let args = [
+            b"cargo-nextest".as_slice(),
+            b"nextest",
+            b"run",
+            b"--binaries-metadata=/metadata.json",
+            b"--target-dir-remap=relative-\xff",
+            b"--build-dir-remap",
+            b"../objects",
+        ];
+        assert!(cli_paths(Tool::Rust, &args, None).is_empty());
+        assert!(cli_paths(Tool::Rust, &args, Some(Path::new("relative"))).is_empty());
+        assert_eq!(
+            cli_paths(Tool::Rust, &args, Some(Path::new("/workspace"))),
+            vec![
+                PathBuf::from(OsString::from_vec(b"/workspace/relative-\xff".to_vec())),
+                PathBuf::from("/workspace/../objects"),
+            ]
+        );
+        for program in [
+            b"cargo".as_slice(),
+            b"cargo-clippy",
+            b"cargo-rch-real",
+            b"rustc",
+            b"cargo-nextest-helper",
+        ] {
+            assert!(
+                cli_paths(
+                    Tool::Rust,
+                    &[
+                        program,
+                        b"--target-dir-remap=/decoy",
+                        b"--build-dir-remap=/decoy"
+                    ],
+                    None,
+                )
+                .is_empty()
+            );
+        }
+        assert!(
+            cli_paths(
+                Tool::Rust,
+                &[
+                    b"cargo-nextest",
+                    b"nextest",
+                    b"run",
+                    b"--",
+                    b"--target-dir-remap=/decoy",
+                    b"--build-dir-remap=/decoy",
+                ],
+                None,
+            )
+            .is_empty()
+        );
     }
 
     #[test]
