@@ -23,10 +23,10 @@
 
 use std::path::Path;
 
-pub(crate) const PATTERN_NAME: &str = "cargo-unit-build-profile";
-pub(crate) const ROOT_PATTERN_NAME: &str = "cargo-unit-build-root";
+pub const PATTERN_NAME: &str = "cargo-unit-build-profile";
+pub const ROOT_PATTERN_NAME: &str = "cargo-unit-build-root";
 
-pub(crate) fn is_profile(path: &Path) -> bool {
+pub fn is_profile(path: &Path) -> bool {
     #[cfg(unix)]
     {
         native::inspect(path, 4096).unwrap_or(false)
@@ -38,7 +38,7 @@ pub(crate) fn is_profile(path: &Path) -> bool {
     }
 }
 
-pub(crate) fn is_build_root(path: &Path) -> bool {
+pub fn is_build_root(path: &Path) -> bool {
     #[cfg(unix)]
     {
         native::inspect_build_root(path, 4096).unwrap_or(false)
@@ -53,7 +53,7 @@ pub(crate) fn is_build_root(path: &Path) -> bool {
 /// Whether a root entry is Cargo output or a file macOS writes in directories.
 /// The target-only tier and the structural root proof share this deliberately
 /// narrow policy: benchmark baselines and test reports remain operator work.
-pub(crate) fn is_cargo_entry(name: &str, is_dir: bool) -> bool {
+pub fn is_cargo_entry(name: &str, is_dir: bool) -> bool {
     if is_dir {
         matches!(name, "debug" | "release" | "doc" | "tmp" | "package")
             || is_release_profile(name)
@@ -73,7 +73,7 @@ pub(crate) fn is_cargo_entry(name: &str, is_dir: bool) -> bool {
 }
 
 /// A custom release profile name; callers must also corroborate its contents.
-pub(crate) fn is_release_profile(name: &str) -> bool {
+pub fn is_release_profile(name: &str) -> bool {
     name.strip_prefix("release-").is_some_and(|profile| {
         !profile.is_empty()
             && profile
@@ -84,7 +84,7 @@ pub(crate) fn is_release_profile(name: &str) -> bool {
 
 /// A rustc target triple, not an arbitrary hyphenated directory or custom
 /// target-spec name. Keep this aligned with the target-only protection scope.
-pub(crate) fn is_target_triple(name: &str) -> bool {
+pub fn is_target_triple(name: &str) -> bool {
     const VENDORS_AND_SYSTEMS: &[&str] = &[
         "unknown", "apple", "pc", "none", "linux", "wasi", "wasip1", "wasip2", "uwp", "fortanix",
         "nvidia", "sun", "ibm", "esp", "esp32", "kmc", "sony", "nintendo", "win7", "wrs",

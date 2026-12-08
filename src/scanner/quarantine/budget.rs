@@ -69,7 +69,7 @@ impl PurgeBudget {
 }
 
 #[cfg(any(test, feature = "daemon"))]
-pub(crate) struct StoreMaintenanceOutcome {
+pub struct StoreMaintenanceOutcome {
     pub(crate) root: PathBuf,
     /// Remaining decision-time estimates for this deduplicated store. Unknown
     /// aggregate coverage makes every store's attribution unknown as well.
@@ -79,7 +79,7 @@ pub(crate) struct StoreMaintenanceOutcome {
 }
 
 #[cfg(any(test, feature = "daemon"))]
-pub(crate) struct MaintenanceSweepOutcome {
+pub struct MaintenanceSweepOutcome {
     pub(crate) held_bytes: Option<u64>,
     pub(crate) stores: Vec<StoreMaintenanceOutcome>,
     pub(crate) issues: Vec<QuarantineInventoryIssue>,
@@ -255,7 +255,7 @@ fn cap_inventory_current(
 /// verified expiry but never authorize cap-only removal or a complete held sum.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 #[cfg(any(test, feature = "daemon"))]
-pub(crate) fn sweep_maintenance_stores(
+pub fn sweep_maintenance_stores(
     stores: &[QuarantineStore],
     now_unix: u64,
     cap_bytes: Option<u64>,
@@ -637,7 +637,7 @@ mod tests {
         let alias_store = QuarantineStore::under(&alias);
         for stores in [
             vec![alias_store.clone(), store.clone(), store.clone()],
-            vec![store.clone(), alias_store.clone(), store.clone()],
+            vec![store.clone(), alias_store, store],
         ] {
             let swept = maintain_stores(&stores, Some(50), DEFAULT_DRAIN_WORK);
             assert_eq!(swept.held_bytes, Some(40));
