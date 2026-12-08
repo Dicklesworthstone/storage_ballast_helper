@@ -154,6 +154,18 @@ pub struct ArtifactClassification {
 }
 
 impl ArtifactClassification {
+    /// Cargo's completed unit witness proves regenerability, but says
+    /// nothing about writes to other units or generated outputs. An
+    /// incomplete activity sample cannot establish idleness for this layout.
+    #[must_use]
+    pub fn requires_complete_tree_activity(&self) -> bool {
+        matches!(
+            self.pattern_name.as_ref(),
+            crate::scanner::cargo_profile::PATTERN_NAME
+                | crate::scanner::cargo_profile::ROOT_PATTERN_NAME
+        )
+    }
+
     #[must_use]
     pub fn unknown() -> Self {
         Self {
@@ -178,6 +190,10 @@ pub struct OpaqueTreeClassification {
     /// Newest tree mtime from the same complete inspection that classified it.
     /// A bounded follow-up sample must never replace this freshness evidence.
     pub tree_last_modified: Option<SystemTime>,
+    /// A required activity observation stopped before covering the tree.
+    /// Keep this state through queueing: elapsed time cannot turn missing
+    /// evidence into idleness. A complete reassessment clears the flag.
+    pub tree_activity_incomplete: bool,
 }
 
 impl OpaqueTreeClassification {
@@ -199,6 +215,7 @@ impl OpaqueTreeClassification {
             },
             registry_classification: false,
             tree_last_modified: None,
+            tree_activity_incomplete: false,
         }
     }
 
@@ -209,6 +226,7 @@ impl OpaqueTreeClassification {
             classification: ArtifactClassification::unknown(),
             registry_classification: false,
             tree_last_modified: None,
+            tree_activity_incomplete: false,
         }
     }
 
@@ -219,6 +237,7 @@ impl OpaqueTreeClassification {
             classification: ArtifactClassification::unknown(),
             registry_classification: false,
             tree_last_modified: None,
+            tree_activity_incomplete: false,
         }
     }
 
@@ -472,6 +491,7 @@ fn classify_tagged_cache_tree(path: &Path) -> Option<OpaqueTreeClassification> {
         classification,
         registry_classification: true,
         tree_last_modified: None,
+        tree_activity_incomplete: false,
     })
 }
 

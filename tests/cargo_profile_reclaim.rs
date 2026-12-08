@@ -25,6 +25,138 @@ use storage_ballast_helper::scanner::walker::{WalkerConfig, identity_for_path};
 
 #[test]
 #[allow(clippy::too_many_lines)]
+fn incomplete_cargo_measurement_does_not_reuse_prior_idle_age() {
+    use std::sync::atomic::AtomicBool;
+    use std::time::SystemTime;
+
+    use storage_ballast_helper::scanner::walker::measure_directory_nomination;
+
+    for opaque_pruning in [false, true] {
+        for whole_root in [false, true] {
+            let temporary = tempfile::tempdir().unwrap();
+            let session = temporary.path().join("session");
+            let root = session.join("shared-objects");
+            let profile = root.join("release");
+            let unit = profile.join("build/example/0123456789abcdef");
+            fs::create_dir_all(unit.join("fingerprint")).unwrap();
+            fs::create_dir(unit.join("out")).unwrap();
+            fs::write(root.join(".rustc_info.json"), "{}").unwrap();
+            fs::write(profile.join(".cargo-build-lock"), "").unwrap();
+            fs::write(unit.join("fingerprint/lib-example"), "0123456789abcdef").unwrap();
+            fs::write(unit.join("fingerprint/lib-example.json"), "{}").unwrap();
+            fs::write(unit.join("out/example.o"), vec![b'x'; 256 * 1024]).unwrap();
+            let path = if whole_root { &root } else { &profile };
+            let walk = CleanupWalk::collect(
+                WalkerConfig {
+                    root_paths: vec![if whole_root { session } else { root.clone() }],
+                    max_depth: 10,
+                    follow_symlinks: false,
+                    cross_devices: false,
+                    parallelism: 1,
+                    excluded_paths: HashSet::new(),
+                    opaque_pruning,
+                },
+                ProtectionRegistry::marker_only(),
+            )
+            .unwrap();
+            let entry = walk
+                .entries
+                .iter()
+                .find(|entry| &entry.path == path)
+                .unwrap();
+            let (classification, _) = entry
+                .walk_classification(&ArtifactPatternRegistry::default())
+                .unwrap();
+            assert_eq!(
+                classification.pattern_name,
+                if whole_root {
+                    "cargo-unit-build-root"
+                } else {
+                    "cargo-unit-build-profile"
+                }
+            );
+            let mut input = CandidateInput {
+                path: path.clone(),
+                size_bytes: entry.metadata.content_size_bytes,
+                age: Duration::from_hours(48),
+                classification,
+                signals: entry.structural_signals,
+                active_references: ActiveReferenceSummary::default(),
+                is_open: false,
+                excluded: false,
+            };
+            // A partial measurement keeps its useful byte lower bound, but
+            // may not reuse an earlier observation's apparent 48h idleness.
+            let partial = measure_directory_nomination(
+                &mut input,
+                &entry.metadata,
+                false,
+                &AtomicBool::new(true),
+            );
+            assert!(!partial.complete);
+            assert_eq!(input.age, Duration::ZERO, "{opaque_pruning}/{whole_root}");
+            let engine = ScoringEngine::from_config(&ScoringConfig::default(), 30);
+            assert!(engine.score_candidate(&input, 1.0).vetoed);
+
+            // A later complete measurement remains available and sees the
+            // actual output's deep modification time for normal rescoring.
+            let complete = measure_directory_nomination(
+                &mut input,
+                &entry.metadata,
+                false,
+                &AtomicBool::new(false),
+            );
+            assert!(complete.complete);
+            assert!(
+                complete.newest_mtime.unwrap()
+                    >= fs::metadata(unit.join("out/example.o"))
+                        .unwrap()
+                        .modified()
+                        .unwrap()
+            );
+            assert!(input.size_bytes >= 256 * 1024);
+
+            if opaque_pruning {
+                // Simulate a queued incomplete observation whose stored
+                // timestamps are already old. Queue residence must not turn
+                // it into idle evidence, even through the timestamp fast path.
+                let mut queued = entry.clone();
+                let old = SystemTime::now() - Duration::from_hours(48);
+                queued.metadata.modified = old;
+                queued.metadata.created = Some(old);
+                queued.metadata.tree_last_modified = Some(old);
+                assert!(
+                    !queued
+                        .opaque_tree
+                        .as_ref()
+                        .unwrap()
+                        .tree_activity_incomplete
+                );
+                queued
+                    .opaque_tree
+                    .as_mut()
+                    .unwrap()
+                    .tree_activity_incomplete = true;
+                let before = SystemTime::now();
+                assert!(queued.effective_age_timestamp(false, Some(old)) >= before);
+                let future = before + Duration::from_hours(1);
+                assert_eq!(queued.effective_age_timestamp(true, Some(future)), future);
+
+                // Clearing the incomplete state after a complete observation
+                // restores ordinary age evaluation of an idle Cargo tree.
+                queued
+                    .opaque_tree
+                    .as_mut()
+                    .unwrap()
+                    .tree_activity_incomplete = false;
+                assert_eq!(queued.effective_age_timestamp(false, Some(old)), old);
+            }
+        }
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
 fn cargo_unit_profiles_reach_cleanup_without_consuming_shared_build_state() {
     for opaque_pruning in [false, true] {
         for mode in [DeletionMode::Unlink, DeletionMode::Quarantine] {

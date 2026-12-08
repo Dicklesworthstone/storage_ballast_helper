@@ -3976,6 +3976,7 @@ fn catalog_walk_entries(roots: &[ExpandedCatalogRoot]) -> (Vec<WalkEntry>, usize
                 classification,
                 registry_classification: false,
                 tree_last_modified: None,
+                tree_activity_incomplete: false,
             }),
         });
     }
@@ -16005,10 +16006,12 @@ fn replay_indexed_record(
         {
             return Err(ReplayDrop::Vetoed("source tree markers".to_string()));
         }
-        if !renew_structure && !probe.complete {
-            // A fresh nomination gives an ordinary directory a larger
-            // measurement allowance. Replay must not spend it a second time
-            // or treat a partial observation as an idle tree.
+        if !probe.complete && (!renew_structure || classification.requires_complete_tree_activity())
+        {
+            // A completed Cargo unit proves the layout, not the idleness of
+            // its unsampled siblings. As with an ordinary directory, let a
+            // fresh nomination use the larger measurement allowance rather
+            // than treating a partial replay observation as an idle tree.
             return Err(ReplayDrop::NeedsWalk);
         }
         size_estimate = size_estimate.saturating_add(probe.allocated_bytes);
@@ -42213,6 +42216,194 @@ mod tests {
             ReplayDrop::GenerationAdvanced,
             "fresh classification cannot override an obsolete checkpoint generation"
         );
+        logger.shutdown();
+        logger_join.join().unwrap();
+    }
+
+    /// A completed Cargo unit proves the layout, not the idleness of every
+    /// output in a profile. A partial replay must yield to the normal walk's
+    /// larger measurement allowance even when structural evidence is intact.
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn index_replay_defers_cargo_unit_trees_with_incomplete_activity() {
+        use crate::scanner::index::{CandidateSafetyState, IndexedPruneDecision};
+        use crate::scanner::scoring::CandidateInput;
+        use crate::scanner::walker::{
+            TREE_IDLE_PROBE_MAX_ENTRIES, entry_metadata, identity_for_path,
+            replay_opaque_tree_probe, structural_signals_for_path,
+        };
+
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let (logger, logger_join) = spawn_logger(DualLoggerConfig {
+            sqlite_path: None,
+            jsonl_config: crate::logger::jsonl::JsonlConfig {
+                path: temp.path().join("activity.jsonl"),
+                fallback_path: None,
+                max_size_bytes: 1_048_576,
+                max_rotated_files: 0,
+                fsync_interval_secs: 0,
+            },
+            channel_capacity: 64,
+            run_id: None,
+        })
+        .unwrap();
+
+        for whole_root in [false, true] {
+            let root = temp.path().join(format!("shared-objects-{whole_root}"));
+            let profile = root.join("release");
+            let unit = profile.join("build/example/0123456789abcdef");
+            let outputs = unit.join("out");
+            let fingerprint = unit.join("fingerprint");
+            std::fs::create_dir_all(&outputs).unwrap();
+            std::fs::create_dir(&fingerprint).unwrap();
+            std::fs::write(root.join(".rustc_info.json"), b"{}").unwrap();
+            std::fs::write(profile.join(".cargo-build-lock"), []).unwrap();
+            std::fs::write(fingerprint.join("lib-example"), b"0123456789abcdef").unwrap();
+            std::fs::write(fingerprint.join("lib-example.json"), b"{}").unwrap();
+            let path = if whole_root { &root } else { &profile };
+
+            let mut config = Config::default();
+            // The incomplete observation itself must request a fresh walk.
+            // A young fixture's birth time must not make this test pass by
+            // exercising an unrelated minimum-age veto first.
+            config.scanner.min_file_age_minutes = 0;
+            config.scanner.root_paths = vec![temp.path().to_path_buf()];
+            let registry = ArtifactPatternRegistry::default();
+            let engine = ScoringEngine::from_config(&config.scoring, 0);
+            let mut protection = ProtectionRegistry::marker_only();
+            let request = ScanRequest {
+                urgency: 1.0,
+                pressure_level: PressureLevel::Critical,
+                ..event_test_request_for_config(config.scanner.root_paths.clone(), &config.scanner)
+            };
+            let record = CandidateIndexRecord {
+                path: path.clone(),
+                identity: identity_for_path(path, false).unwrap().into(),
+                parent_identity: None,
+                parent_mtime_nanos: None,
+                candidate_mtime_nanos: 0,
+                candidate_ctime_nanos: None,
+                size_estimate_bytes: 200 * 1_048_576,
+                prune_decision: IndexedPruneDecision::CandidateOpaque,
+                score: Some(0.95),
+                safety_state: CandidateSafetyState::Safe,
+                fail_count: 0,
+                cooldown_until_nanos: None,
+                event_generation: 3,
+                structural_signals: StructuralSignals::default(),
+            };
+            let replay = |protection: &mut ProtectionRegistry| {
+                replay_indexed_record(
+                    &record,
+                    3,
+                    &registry,
+                    &engine,
+                    &config.scanner,
+                    &request,
+                    protection,
+                    &[],
+                    &HashSet::new(),
+                    None,
+                    &mut |_| Some(ActiveReferenceSummary::default()),
+                    &logger,
+                )
+            };
+            let before = replay(&mut protection).unwrap();
+            assert_eq!(
+                before.classification.pattern_name,
+                if whole_root {
+                    crate::scanner::cargo_profile::ROOT_PATTERN_NAME
+                } else {
+                    crate::scanner::cargo_profile::PATTERN_NAME
+                }
+            );
+
+            for index in 0..TREE_IDLE_PROBE_MAX_ENTRIES + 32 {
+                std::fs::write(outputs.join(format!("unit-{index}.o")), b"object").unwrap();
+            }
+            let members: Vec<_> = std::fs::read_dir(&outputs)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect();
+            let old = SystemTime::now() - Duration::from_hours(48);
+            let stamp = filetime::FileTime::from_system_time(old);
+            for member in &members {
+                filetime::set_file_mtime(member, stamp).unwrap();
+            }
+            // The completed unit is still present and all shallow entries
+            // are old. A write to a late existing output changes neither the
+            // candidate identity nor the directory enumeration order.
+            for member in [
+                root.clone(),
+                root.join(".rustc_info.json"),
+                profile.clone(),
+                profile.join(".cargo-build-lock"),
+                profile.join("build"),
+                profile.join("build/example"),
+                unit,
+                outputs,
+                fingerprint.clone(),
+                fingerprint.join("lib-example"),
+                fingerprint.join("lib-example.json"),
+            ] {
+                filetime::set_file_mtime(member, stamp).unwrap();
+            }
+            let future = SystemTime::now() + Duration::from_mins(1);
+            filetime::set_file_mtime(
+                members.last().unwrap(),
+                filetime::FileTime::from_system_time(future),
+            )
+            .unwrap();
+            let meta = path.symlink_metadata().unwrap();
+            let bounded = replay_opaque_tree_probe(path, &meta, false);
+            assert!(bounded.truncated && !bounded.complete);
+            assert!(bounded.newest_mtime.unwrap() < future);
+            assert_eq!(
+                replay(&mut protection).unwrap_err(),
+                ReplayDrop::NeedsWalk,
+                "whole_root={whole_root}: structural proof cannot certify unsampled activity"
+            );
+
+            // Normal nomination already owns a larger bounded measurement.
+            // It must recover the fresh output rather than permanently
+            // making every large Cargo profile unavailable for cleanup.
+            let mut input = CandidateInput {
+                path: path.clone(),
+                size_bytes: 0,
+                age: Duration::from_hours(48),
+                classification: before.classification,
+                signals: structural_signals_for_path(path),
+                active_references: ActiveReferenceSummary::default(),
+                is_open: false,
+                excluded: false,
+            };
+            assert_eq!(
+                measure_nominated_directory(
+                    &mut input,
+                    &entry_metadata(&meta),
+                    &request,
+                    &config.scanner,
+                    || true,
+                ),
+                Some(true)
+            );
+            assert_eq!(input.age, Duration::ZERO);
+            filetime::set_file_mtime(members.last().unwrap(), stamp).unwrap();
+            input.age = Duration::from_hours(48);
+            assert_eq!(
+                measure_nominated_directory(
+                    &mut input,
+                    &entry_metadata(&meta),
+                    &request,
+                    &config.scanner,
+                    || true,
+                ),
+                Some(true)
+            );
+            assert!(input.age > Duration::from_hours(47));
+            assert!(!engine.score_candidate(&input, 1.0).vetoed);
+        }
         logger.shutdown();
         logger_join.join().unwrap();
     }

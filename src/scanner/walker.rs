@@ -953,6 +953,12 @@ pub(crate) fn measure_directory_nomination_while(
     input.signals.has_cargo_toml |= probe.signals.has_cargo_toml;
     input.signals.has_package_swift |= probe.signals.has_package_swift;
     input.signals.has_pyvenv_cfg |= probe.signals.has_pyvenv_cfg;
+    // A completed Cargo unit establishes the layout, not the last write
+    // anywhere in its profile. Preserve unknown activity as age zero when
+    // measurement runs out of evidence; later rescoring may only lower age.
+    if input.classification.requires_complete_tree_activity() && !probe.complete {
+        input.age = Duration::ZERO;
+    }
     probe
 }
 
@@ -1172,6 +1178,15 @@ impl WalkEntry {
             return base;
         }
         let base = classified_tree_modified.map_or(base, |modified| base.max(modified));
+        if self
+            .opaque_tree
+            .as_ref()
+            .is_some_and(|opaque| opaque.tree_activity_incomplete)
+        {
+            // Evaluate unknown activity now, not when the result entered a
+            // queue. Waiting cannot make an incomplete observation idle.
+            return base.max(SystemTime::now());
+        }
         if classified_tree_modified.is_some()
             || self.metadata.tree_last_modified.is_some()
             || !probe_tree
@@ -2541,6 +2556,7 @@ fn excluded_descendant_signal() -> OpaqueTreeClassification {
         classification: ArtifactClassification::unknown(),
         registry_classification: false,
         tree_last_modified: None,
+        tree_activity_incomplete: false,
     }
 }
 
@@ -2551,7 +2567,7 @@ fn emit_opaque_candidate(
     path: PathBuf,
     depth: usize,
     root_dev: u64,
-    opaque_tree: Option<OpaqueTreeClassification>,
+    mut opaque_tree: Option<OpaqueTreeClassification>,
     meta: &fs::Metadata,
     config: &WalkerConfig,
     results: &mut ResultBatch<'_>,
@@ -2575,6 +2591,12 @@ fn emit_opaque_candidate(
                 .as_ref()
                 .and_then(|opaque| opaque.tree_last_modified),
         );
+        if let Some(opaque) = opaque_tree.as_mut() {
+            // The normal walk has a larger allowance than index replay,
+            // but its own partial sample still cannot establish idleness.
+            opaque.tree_activity_incomplete =
+                opaque.classification.requires_complete_tree_activity() && !probe.complete;
+        }
         probe_signals = probe.signals;
         let measured = emeta
             .content_size_bytes

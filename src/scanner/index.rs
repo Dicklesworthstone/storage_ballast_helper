@@ -1955,6 +1955,7 @@ mod tests {
             classification: score.classification.clone(),
             registry_classification: false,
             tree_last_modified: None,
+            tree_activity_incomplete: false,
         };
         let record = CandidateIndexRecord::from_candidate_score(
             &score,
