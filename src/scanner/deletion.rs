@@ -4399,36 +4399,6 @@ fn looks_like_source_code(path: &Path) -> bool {
 /// thousands of entries. Missing a marker there only costs a dispatch the
 /// executor's unbounded check then refuses.
 pub(crate) fn source_marker_within(path: &Path, max_entries: usize) -> bool {
-    // Manifest filenames — any one is a hard veto.
-    const MANIFEST_FILES: &[&str] = &[
-        "Cargo.toml",
-        "Package.swift",
-        "package.json",
-        "pyproject.toml",
-        "setup.py",
-        "setup.cfg",
-        "go.mod",
-        "pom.xml",
-        "build.gradle",
-        "build.gradle.kts",
-        "Gemfile",
-        "Pipfile",
-        "requirements.txt",
-        "tsconfig.json",
-        "deno.json",
-        "mix.exs",
-        "Project.toml",
-    ];
-
-    // Source-file extensions — any one direct-child source file vetos.
-    // `mjs`/`cjs`/`mts`/`cts` too: a tracked scripts/build holding only
-    // `.mjs` passed this veto and was deleted (ts2, 2026-10-16, bd-8nol).
-    const SOURCE_EXTS: &[&str] = &[
-        "rs", "py", "ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs", "go", "java", "kt", "rb",
-        "ex", "exs", "ml", "hs", "cpp", "cc", "c", "h", "hpp", "swift", "scala", "clj", "cljs",
-        "lua", "jl", "lean",
-    ];
-
     let Ok(entries) = fs::read_dir(path) else {
         return false;
     };
@@ -4437,18 +4407,13 @@ pub(crate) fn source_marker_within(path: &Path, max_entries: usize) -> bool {
         let name_os = entry.file_name();
         let name = name_os.to_string_lossy();
 
-        // Manifest match (case-insensitive for cross-platform safety).
-        if MANIFEST_FILES.iter().any(|m| name.eq_ignore_ascii_case(m)) {
+        if protection::is_source_entry(&name, false) {
             return true;
         }
 
         // Source extension match — only count regular files, never symlinks.
-        if let Ok(ft) = entry.file_type()
-            && ft.is_file()
-            && let Some(ext) = std::path::Path::new(name.as_ref())
-                .extension()
-                .and_then(|e| e.to_str())
-            && SOURCE_EXTS.iter().any(|s| ext.eq_ignore_ascii_case(s))
+        if protection::is_source_entry(&name, true)
+            && entry.file_type().is_ok_and(|file_type| file_type.is_file())
         {
             return true;
         }

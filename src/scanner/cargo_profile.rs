@@ -18,7 +18,8 @@
 //! A tagless build root needs separate evidence: a physical `.rustc_info.json`,
 //! the target-only tier's complete root purity policy, and a completed profile
 //! directly below it or below a recognized target triple. All of that work
-//! shares one probe budget; finding one profile never excuses a mixed parent.
+//! shares one probe budget; finding one profile never excuses a mixed parent,
+//! a source-bearing sibling profile, or an impure target-triple container.
 
 use std::path::Path;
 
@@ -175,11 +176,15 @@ mod native {
         }
 
         fn witnesses_unchanged(&mut self) -> Option<()> {
-            if let Some(root) = self.root_witness.take() {
+            let mut roots: Vec<_> = self.root_witness.take().into_iter().collect();
+            while let Some(root) = roots.pop() {
                 for child in root.children {
                     self.step()?;
                     if named(&root.parent, &child.name)? != child.before {
                         return None;
+                    }
+                    if let Some(nested) = child.nested {
+                        roots.push(nested);
                     }
                 }
             }
@@ -212,8 +217,9 @@ mod native {
         before: Snapshot,
     }
 
-    /// One retained root descriptor covers every shallow purity witness;
-    /// the descriptor count must not grow with the number of root children.
+    /// One retained descriptor per container covers all of its shallow
+    /// purity witnesses. Profiles share their parent's descriptor; only a
+    /// recognized target triple needs another container descriptor.
     struct RootWitness {
         parent: File,
         children: Vec<RootChild>,
@@ -386,16 +392,18 @@ mod native {
     struct RootChild {
         name: OsString,
         before: Snapshot,
+        nested: Option<RootWitness>,
     }
 
     fn build_root_evidence(root: &File, budget: &mut Budget) -> Option<bool> {
         // Finish the whole purity listing before seeking a positive witness:
         // a late notes directory or occupied tmp must still keep this root.
-        let children = pure_root_children(root, budget)?;
+        let children = pure_root_children(root, true, budget)?;
         let complete = completed_profile_in(root, &children, true, budget)?;
-        // Empty tmp and corroborated release-* directories can change without
-        // changing their parent's metadata. Retain every shallow witness until
-        // the same final check that renews the completed unit's evidence.
+        // Empty tmp and source-free sibling profiles can change without
+        // changing their parent's metadata. Retain every shallow witness,
+        // including those below target triples, until the same final check
+        // that renews the completed unit's evidence.
         if complete {
             budget.step()?;
             budget.root_witness = Some(RootWitness {
@@ -406,7 +414,11 @@ mod native {
         Some(complete)
     }
 
-    fn pure_root_children(root: &File, budget: &mut Budget) -> Option<Vec<RootChild>> {
+    fn pure_root_children(
+        root: &File,
+        allow_target: bool,
+        budget: &mut Budget,
+    ) -> Option<Vec<RootChild>> {
         let mut children = Vec::new();
         for entry in Dir::read_from(root).ok()? {
             budget.step()?;
@@ -420,6 +432,7 @@ mod native {
             let is_dir = before.kind == FileType::Directory;
             if (!is_dir && before.kind != FileType::RegularFile)
                 || !is_cargo_entry(spelling, is_dir)
+                || (is_dir && !allow_target && is_target_triple(spelling))
             {
                 return None;
             }
@@ -428,13 +441,28 @@ mod native {
                 if child.before != before
                     || (spelling == "tmp" && !directory_empty(&child.file, budget)?)
                     || (is_release_profile(spelling) && !has_profile_marker(&child.file, budget)?)
+                    || (supported_profile(spelling) && !source_markers_absent(&child.file, budget)?)
                 {
                     return None;
                 }
+                // Check every target container before seeking any positive
+                // unit. A completed host profile must not hide a source or
+                // unsupported sibling below a different target triple.
+                let nested = if is_target_triple(spelling) {
+                    let children = pure_root_children(&child.file, false, budget)?;
+                    budget.step()?;
+                    Some(RootWitness {
+                        parent: child.file.try_clone().ok()?,
+                        children,
+                    })
+                } else {
+                    None
+                };
                 child.unchanged(root, name)?;
                 children.push(RootChild {
                     name: name.to_os_string(),
                     before,
+                    nested,
                 });
             }
         }
@@ -488,8 +516,8 @@ mod native {
             let completed = if is_profile {
                 profile_evidence(&directory.file, budget)?
             } else {
-                let profiles = target_profiles(&directory.file, budget)?;
-                completed_profile_in(&directory.file, &profiles, false, budget)?
+                let nested = child.nested.as_ref()?;
+                completed_profile_in(&directory.file, &nested.children, false, budget)?
             };
             directory.unchanged(root, &child.name)?;
             if completed {
@@ -500,45 +528,27 @@ mod native {
         Some(false)
     }
 
-    fn target_profiles(directory: &File, budget: &mut Budget) -> Option<Vec<RootChild>> {
-        if !source_markers_absent(directory, budget)? {
-            return None;
-        }
-        let mut profiles = Vec::new();
-        for entry in Dir::read_from(directory).ok()? {
-            budget.step()?;
-            let entry = entry.ok()?;
-            let name = OsStr::from_bytes(entry.file_name().to_bytes());
-            if !name.to_str().is_some_and(supported_profile) {
-                continue;
-            }
-            let before = named(directory, name)?;
-            if before.kind != FileType::Directory {
-                return None;
-            }
-            profiles.push(RootChild {
-                name: name.to_os_string(),
-                before,
-            });
-        }
-        Some(profiles)
-    }
-
     fn source_markers_absent(root: &File, budget: &mut Budget) -> Option<bool> {
         for entry in Dir::read_from(root).ok()? {
             budget.step()?;
             let entry = entry.ok()?;
-            let name = entry.file_name().to_bytes();
-            if [
-                b".git".as_slice(),
-                b"Cargo.toml",
-                b"pyvenv.cfg",
-                b".sbh-protect",
-            ]
-            .iter()
-            .any(|marker| name.eq_ignore_ascii_case(marker))
+            let name = OsStr::from_bytes(entry.file_name().to_bytes());
+            let spelling = name.to_string_lossy();
+            if [b".git".as_slice(), b"pyvenv.cfg", b".sbh-protect"]
+                .iter()
+                .any(|marker| name.as_bytes().eq_ignore_ascii_case(marker))
+                || crate::scanner::protection::is_source_entry(&spelling, false)
             {
                 return Some(false);
+            }
+            // Match the executor's direct-source policy without following
+            // symlinks or statting every ordinary build artifact. Generated
+            // source below a unit's out/ directory remains outside this check.
+            if crate::scanner::protection::is_source_entry(&spelling, true) {
+                budget.step()?;
+                if named(root, name)?.kind == FileType::RegularFile {
+                    return Some(false);
+                }
             }
         }
         Some(true)
@@ -728,6 +738,117 @@ mod tests {
     }
 
     #[test]
+    fn completed_profiles_do_not_excuse_source_bearing_siblings() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        for source_first in [false, true] {
+            for sibling in ["debug", "x86_64-unknown-linux-gnu/debug"] {
+                for marker in [
+                    "Cargo.toml",
+                    "Package.swift",
+                    "package.json",
+                    "pyproject.toml",
+                    "customer.rs",
+                ] {
+                    let root = temp
+                        .path()
+                        .join(format!("{source_first}-{sibling}-{marker}"));
+                    let source = root.join(sibling);
+                    if source_first {
+                        fs::create_dir_all(&source).unwrap();
+                    }
+                    let valid = profile(&root, "release");
+                    fs::write(root.join(".rustc_info.json"), b"{}").unwrap();
+                    if !source_first {
+                        fs::create_dir_all(&source).unwrap();
+                    }
+                    // The sibling need not hold a Cargo lock or completed
+                    // unit: negative source evidence applies to all profiles.
+                    fs::write(source.join(marker), b"operator source").unwrap();
+                    assert!(!is_build_root(&root), "{source_first} {sibling} {marker}");
+                    assert!(is_profile(&valid));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_target_container_uses_the_complete_root_purity_policy() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        for (index, (name, directory)) in [
+            ("Cargo.toml", false),
+            ("Package.swift", false),
+            ("notes.txt", false),
+            ("ci", true),
+            ("release-notes", true),
+            ("tmp/test-report.txt", false),
+            ("aarch64-apple-darwin", true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let root = build_root(temp.path(), &format!("mixed-triple-{index}"), "release");
+            let triple = root.join("wasm32-wasip1");
+            let valid = profile(&triple, "release");
+            fs::create_dir(triple.join("tmp")).unwrap();
+            fs::create_dir_all(triple.join("release-lto/build")).unwrap();
+            assert!(is_build_root(&root));
+            if directory {
+                fs::create_dir_all(triple.join(name)).unwrap();
+            } else {
+                fs::write(triple.join(name), b"operator work").unwrap();
+            }
+            assert!(!is_build_root(&root), "{name}");
+            assert!(is_profile(&valid), "{name}");
+            assert!(is_profile(&root.join("release")), "{name}");
+        }
+    }
+
+    #[test]
+    fn nonselected_profile_and_target_purity_is_renewed_after_inspection() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        for (index, relative) in [
+            "debug/Cargo.toml",
+            "debug/Package.swift",
+            "debug/customer.rs",
+            "wasm32-wasip1/debug/Cargo.toml",
+            "wasm32-wasip1/debug/Package.swift",
+            "wasm32-wasip1/debug/package.json",
+            "wasm32-wasip1/debug/customer.rs",
+            "wasm32-wasip1/notes.txt",
+            "wasm32-wasip1/tmp/test-report.txt",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let root = build_root(temp.path(), &format!("late-source-{index}"), "release");
+            let source = root.join(relative);
+            fs::create_dir_all(source.parent().unwrap()).unwrap();
+            assert!(is_build_root(&root), "{relative}");
+            let result = super::native::inspect_build_root_before_final_check(&root, || {
+                fs::write(&source, b"preserve this evidence").unwrap();
+            });
+            assert!(!result.unwrap_or(false), "{relative}");
+            assert_eq!(fs::read(&source).unwrap(), b"preserve this evidence");
+            assert!(is_profile(&root.join("release")));
+        }
+    }
+
+    #[test]
+    fn generated_unit_sources_and_source_named_directories_remain_build_output() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let root = build_root(temp.path(), "generated", "wasm32-wasip1/release");
+        let output = root.join("wasm32-wasip1/release");
+        fs::create_dir(output.join("customer.rs")).unwrap();
+        fs::write(
+            output.join("build/example/0123456789abcdef/out/generated.rs"),
+            b"pub const GENERATED: bool = true;",
+        )
+        .unwrap();
+        assert!(is_profile(&output));
+        assert!(is_build_root(&root));
+    }
+
+    #[test]
     fn root_purity_keeps_occupied_tmp_and_uncorroborated_release_names() {
         let temp = tempfile::tempdir_in("/tmp").unwrap();
         let root = build_root(temp.path(), "empty-tmp", "release");
@@ -859,6 +980,9 @@ mod tests {
         for marker in [
             "Cargo.toml",
             "CARGO.TOML",
+            "Package.swift",
+            "package.json",
+            "customer.rs",
             ".git",
             "pyvenv.cfg",
             ".sbh-protect",

@@ -27,6 +27,51 @@ pub const MARKER_FILENAME: &str = ".sbh-protect";
 pub(crate) const EMERGENCY_RECEIPT_SUFFIX: &str = ".sbh-emergency.jsonl";
 pub const DEFAULT_STOWAWAY_SCAN_DEPTH: usize = 3;
 
+/// Shared source evidence for a directory entry. Manifests protect regardless
+/// of entry type; source extensions protect regular files only. Structural
+/// Cargo proofs and final deletion checks must apply the same source policy.
+pub(crate) fn is_source_entry(name: &str, is_regular_file: bool) -> bool {
+    const MANIFEST_FILES: &[&str] = &[
+        "Cargo.toml",
+        "Package.swift",
+        "package.json",
+        "pyproject.toml",
+        "setup.py",
+        "setup.cfg",
+        "go.mod",
+        "pom.xml",
+        "build.gradle",
+        "build.gradle.kts",
+        "Gemfile",
+        "Pipfile",
+        "requirements.txt",
+        "tsconfig.json",
+        "deno.json",
+        "mix.exs",
+        "Project.toml",
+    ];
+    // Include the ESM/CommonJS variants: source containing only .mjs files
+    // previously passed the final source veto (bd-8nol).
+    const SOURCE_EXTS: &[&str] = &[
+        "rs", "py", "ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs", "go", "java", "kt", "rb",
+        "ex", "exs", "ml", "hs", "cpp", "cc", "c", "h", "hpp", "swift", "scala", "clj", "cljs",
+        "lua", "jl", "lean",
+    ];
+
+    MANIFEST_FILES
+        .iter()
+        .any(|marker| name.eq_ignore_ascii_case(marker))
+        || (is_regular_file
+            && Path::new(name)
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .is_some_and(|extension| {
+                    SOURCE_EXTS
+                        .iter()
+                        .any(|source| extension.eq_ignore_ascii_case(source))
+                }))
+}
+
 pub(crate) fn is_emergency_receipt_name(name: &std::ffi::OsStr) -> bool {
     let bytes = name.as_encoded_bytes();
     if bytes.ends_with(EMERGENCY_RECEIPT_SUFFIX.as_bytes()) {

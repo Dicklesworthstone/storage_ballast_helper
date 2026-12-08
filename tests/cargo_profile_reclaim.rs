@@ -247,8 +247,12 @@ fn tagless_cargo_roots_reclaim_only_while_their_complete_proof_survives() {
                 Some("lock"),
                 Some("fingerprint_link"),
                 Some("extra_file"),
+                Some("sibling_source"),
+                Some("triple_source"),
                 Some("final_marker"),
                 Some("final_extra_file"),
+                Some("final_sibling_source"),
+                Some("final_triple_source"),
                 Some("final_cargo_alias"),
                 Some("final_uv_alias"),
             ] {
@@ -259,6 +263,10 @@ fn tagless_cargo_roots_reclaim_only_while_their_complete_proof_survives() {
                 let unit = profile.join("build/example/0123456789abcdef");
                 fs::create_dir_all(unit.join("out")).unwrap();
                 fs::create_dir(unit.join("fingerprint")).unwrap();
+                let other_profile = cache.join("debug");
+                let cross_profile = cache.join("x86_64-unknown-linux-gnu/debug");
+                fs::create_dir(&other_profile).unwrap();
+                fs::create_dir_all(&cross_profile).unwrap();
                 fs::write(cache.join(".rustc_info.json"), "{}").unwrap();
                 fs::write(profile.join(".cargo-build-lock"), "").unwrap();
                 fs::write(unit.join("fingerprint/lib-example"), "0123456789abcdef").unwrap();
@@ -342,6 +350,12 @@ fn tagless_cargo_roots_reclaim_only_while_their_complete_proof_survives() {
                         fs::write(cache.join("benchmark-results.txt"), "keep this evidence")
                             .unwrap();
                     }
+                    Some("sibling_source") => {
+                        fs::write(other_profile.join("Cargo.toml"), "[package]").unwrap();
+                    }
+                    Some("triple_source") => {
+                        fs::write(cross_profile.join("Cargo.toml"), "[package]").unwrap();
+                    }
                     _ => {}
                 }
                 let calls = Cell::new(0);
@@ -362,6 +376,12 @@ fn tagless_cargo_roots_reclaim_only_while_their_complete_proof_survives() {
                                     "keep this evidence",
                                 )
                                 .unwrap();
+                            }
+                            Some("final_sibling_source") => {
+                                fs::write(other_profile.join("Cargo.toml"), "[package]").unwrap();
+                            }
+                            Some("final_triple_source") => {
+                                fs::write(cross_profile.join("Cargo.toml"), "[package]").unwrap();
                             }
                             Some("final_cargo_alias" | "final_uv_alias") => {
                                 let store = if late_change == Some("final_cargo_alias") {
@@ -393,11 +413,116 @@ fn tagless_cargo_roots_reclaim_only_while_their_complete_proof_survives() {
                     if late_change.is_some_and(|change| change.starts_with("final_")) {
                         assert_eq!(calls.get(), 3);
                     }
+                    let source_profile = match late_change {
+                        Some("sibling_source" | "final_sibling_source") => Some(&other_profile),
+                        Some("triple_source" | "final_triple_source") => Some(&cross_profile),
+                        _ => None,
+                    };
+                    if let Some(source_profile) = source_profile {
+                        assert_eq!(
+                            fs::read_to_string(source_profile.join("Cargo.toml")).unwrap(),
+                            "[package]"
+                        );
+                    }
                 } else {
                     assert_eq!(report.items_deleted, 1, "{mode:?}: {report:?}");
                     assert!(!cache.exists());
                 }
                 assert_eq!(fs::read_to_string(&sibling).unwrap(), "keep this session");
+            }
+        }
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn source_in_another_profile_keeps_the_root_without_hiding_idle_cargo_outputs() {
+    for opaque_pruning in [false, true] {
+        for mode in [DeletionMode::Unlink, DeletionMode::Quarantine] {
+            for source_profile in ["debug", "x86_64-unknown-linux-gnu/debug"] {
+                let temporary = tempfile::tempdir_in("/tmp").unwrap();
+                let root = temporary.path().canonicalize().unwrap();
+                let cache = root.join("shared-output");
+                let profile = cache.join("release");
+                let unit = profile.join("build/example/0123456789abcdef");
+                fs::create_dir_all(unit.join("out")).unwrap();
+                fs::create_dir(unit.join("fingerprint")).unwrap();
+                fs::write(cache.join(".rustc_info.json"), "{}").unwrap();
+                fs::write(profile.join(".cargo-build-lock"), "").unwrap();
+                fs::write(unit.join("fingerprint/lib-example"), "0123456789abcdef").unwrap();
+                fs::write(unit.join("fingerprint/lib-example.json"), "{}").unwrap();
+                fs::write(unit.join("out/example.o"), vec![7_u8; 256 * 1024]).unwrap();
+                let project = cache.join(source_profile);
+                fs::create_dir_all(project.join("src")).unwrap();
+                fs::write(project.join("Cargo.toml"), "[package]").unwrap();
+                fs::write(project.join("src/lib.rs"), "pub fn keep() {}").unwrap();
+
+                let walk = CleanupWalk::collect(
+                    WalkerConfig {
+                        root_paths: vec![root.clone()],
+                        max_depth: 12,
+                        follow_symlinks: false,
+                        cross_devices: false,
+                        parallelism: 1,
+                        excluded_paths: HashSet::new(),
+                        opaque_pruning,
+                    },
+                    ProtectionRegistry::marker_only(),
+                )
+                .unwrap();
+                // Whole-root rejection must leave discovery open so an idle
+                // sibling remains a separate, actionable reclamation unit.
+                let entry = walk
+                    .entries
+                    .iter()
+                    .find(|entry| entry.path == profile)
+                    .unwrap_or_else(|| panic!("{source_profile}, opaque={opaque_pruning}"));
+                let registry = ArtifactPatternRegistry::default();
+                let (classification, _) = entry.walk_classification(&registry).unwrap();
+                assert_eq!(classification.pattern_name, "cargo-unit-build-profile");
+                let scoring = ScoringConfig::default();
+                let engine = ScoringEngine::from_config(&scoring, 30);
+                let input = CandidateInput {
+                    path: profile.clone(),
+                    size_bytes: entry.metadata.content_size_bytes,
+                    age: Duration::from_hours(48),
+                    classification,
+                    signals: entry.structural_signals,
+                    active_references: ActiveReferenceSummary::default(),
+                    is_open: false,
+                    excluded: false,
+                };
+                let score = engine.score_candidate(&input, 0.9);
+                assert!(!score.vetoed, "{:?}", score.veto_reason);
+                assert_eq!(score.decision.certainty, ArtifactCertainty::Definite);
+                assert_eq!(score.decision.action, DecisionAction::Delete);
+                let scores = vec![WalkScore::new(score, entry)];
+                let executor = DeletionExecutor::new(
+                    DeletionConfig {
+                        mode,
+                        check_open_files: false,
+                        require_identity: true,
+                        quarantine_roots: vec![root.clone()],
+                        ..DeletionConfig::default()
+                    },
+                    None,
+                );
+                let plan = executor.plan(walk.admit_walk_scores(scores));
+                assert_eq!(plan.candidates.len(), 1, "{plan:?}");
+                assert_eq!(plan.candidates[0].path, profile);
+                let report = executor.execute(&plan, None);
+                assert_eq!(report.items_deleted, 1, "{report:?}");
+                assert_eq!(report.items_failed, 0, "{report:?}");
+                assert!(!profile.exists());
+                assert!(cache.join(".rustc_info.json").is_file());
+                assert_eq!(
+                    fs::read_to_string(project.join("Cargo.toml")).unwrap(),
+                    "[package]"
+                );
+                assert_eq!(
+                    fs::read_to_string(project.join("src/lib.rs")).unwrap(),
+                    "pub fn keep() {}"
+                );
             }
         }
     }
