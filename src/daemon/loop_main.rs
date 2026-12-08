@@ -15876,6 +15876,9 @@ enum ReplayDrop {
     /// The replay allowance could not establish a decision. Let the normal
     /// walk evaluate this object without backing it off in the index.
     NeedsWalk,
+    /// A verified Cargo root now contains independent cleanup profiles.
+    /// Retire its nomination without turning the container into a veto.
+    CargoContainer,
     /// Fresh evidence vetoed it (protection, `.git`, lease, open file,
     /// classification, scoring vetoes).
     Vetoed(String),
@@ -15901,9 +15904,63 @@ impl ReplayDrop {
             Self::IdentityChanged => "identity_changed".to_string(),
             Self::GenerationAdvanced => "generation_advanced".to_string(),
             Self::NeedsWalk => "needs_walk".to_string(),
+            Self::CargoContainer => "cargo_container".to_string(),
             Self::Vetoed(reason) => format!("vetoed:{reason}"),
             Self::NotDelete(action) => format!("not_delete:{action}"),
         }
+    }
+}
+
+/// Supersede only this freshly verified container's old candidate scope. A
+/// current-pass refusal still wins, as do separately observed aliases and
+/// descendants. Child profiles must establish their own current safety before
+/// dispatch; this unrankable observation never authorizes a deletion.
+#[allow(clippy::too_many_arguments)]
+fn renew_cargo_container_record(
+    path: &Path,
+    identity: FsIdentity,
+    scanner: &ScannerConfig,
+    safety: &ScanSafety,
+    index: &mut ScannerCandidateIndex,
+    records: &mut Vec<CandidateIndexRecord>,
+    logger: &ActivityLoggerHandle,
+) {
+    if index.get(identity.into()).is_none() {
+        return;
+    }
+    let mut observation = (path.to_path_buf(), Some(identity));
+    let directly_vetoed = safety
+        .observations
+        .get(&observation)
+        .copied()
+        .unwrap_or(false);
+    observation.1 = None;
+    if directly_vetoed
+        || safety
+            .observations
+            .get(&observation)
+            .copied()
+            .unwrap_or(false)
+        || protection::path_overlaps_exclusion(path, &scanner.excluded_paths)
+        || crate::scanner::active_lease::path_is_actively_leased(path)
+        || !crate::scanner::patterns::classify_opaque_tree_at(path).is_some_and(|tree| {
+            tree.disposition == OpaqueTreeDisposition::SignalOnly
+                && tree.classification.pattern_name
+                    == crate::scanner::cargo_profile::CONTAINER_PATTERN_NAME
+        })
+    {
+        return;
+    }
+    match index.observe_cargo_container(path, identity.into()) {
+        Ok(Some(container)) => records.push(container),
+        Ok(None) => {}
+        Err(error) => logger.send(ActivityEvent::Error {
+            code: error.code().to_string(),
+            message: format!(
+                "scanner_index: could not renew Cargo container {}: {error}",
+                path.display()
+            ),
+        }),
     }
 }
 
@@ -16000,6 +16057,13 @@ fn replay_indexed_record(
     let (classification, classified_tree_modified) = match opaque {
         Some(opaque) if opaque.disposition == OpaqueTreeDisposition::CandidateOpaque => {
             opaque.classify_with_registry(registry, path, signals)
+        }
+        Some(opaque)
+            if opaque.disposition == OpaqueTreeDisposition::SignalOnly
+                && opaque.classification.pattern_name
+                    == crate::scanner::cargo_profile::CONTAINER_PATTERN_NAME =>
+        {
+            return Err(ReplayDrop::CargoContainer);
         }
         // As the walk would classify it now (bd-10yj): a tree it only
         // descends into or protects is not replayed on its name.
@@ -17543,7 +17607,20 @@ fn scanner_thread_main(
                                 record.event_generation,
                                 drop.label()
                             );
-                            if matches!(drop, ReplayDrop::Missing | ReplayDrop::IdentityChanged) {
+                            if drop == ReplayDrop::CargoContainer {
+                                renew_cargo_container_record(
+                                    &record.path,
+                                    record.identity.into(),
+                                    &current_scanner_config,
+                                    &scan_safety,
+                                    index,
+                                    &mut scanner_index_records,
+                                    logger,
+                                );
+                            } else if matches!(
+                                drop,
+                                ReplayDrop::Missing | ReplayDrop::IdentityChanged
+                            ) {
                                 index.forget_observation(&record.path, record.identity);
                             } else if !matches!(
                                 drop,
@@ -18555,6 +18632,20 @@ fn scanner_thread_main(
                             continue;
                         }
                         OpaqueTreeDisposition::SignalOnly => {
+                            if opaque_tree.classification.pattern_name
+                                == crate::scanner::cargo_profile::CONTAINER_PATTERN_NAME
+                                && let Some(index) = scanner_index.as_mut()
+                            {
+                                renew_cargo_container_record(
+                                    &entry.path,
+                                    entry.metadata.identity(),
+                                    &current_scanner_config,
+                                    &scan_safety,
+                                    index,
+                                    &mut scanner_index_records,
+                                    logger,
+                                );
+                            }
                             continue;
                         }
                     }
@@ -18576,6 +18667,22 @@ fn scanner_thread_main(
             // source marker still protects the container, including through
             // another spelling of its directory in the persistent index.
             if classification.category == crate::scanner::patterns::ArtifactCategory::Unknown {
+                // Legacy traversal obtains this same explicit container
+                // verdict through the registry rather than an opaque entry.
+                if classification.pattern_name
+                    == crate::scanner::cargo_profile::CONTAINER_PATTERN_NAME
+                    && let Some(index) = scanner_index.as_mut()
+                {
+                    renew_cargo_container_record(
+                        &entry.path,
+                        entry.metadata.identity(),
+                        &current_scanner_config,
+                        &scan_safety,
+                        index,
+                        &mut scanner_index_records,
+                        logger,
+                    );
+                }
                 if entry.is_source_container(&classification) {
                     let markers = entry.source_container_markers(&classification);
                     if markers.is_empty() {
@@ -42482,9 +42589,217 @@ mod tests {
         logger_join.join().unwrap();
     }
 
-    /// A completed Cargo unit proves the layout, not the idleness of every
-    /// output in a profile. A partial replay must yield to the normal walk's
-    /// larger measurement allowance even when structural evidence is intact.
+    /// A root gaining a second profile changes the cleanup boundary. Its old
+    /// whole-root nomination or aggregate veto must not hide an idle sibling,
+    /// while independently renewed protection remains authoritative.
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn index_replay_renews_cargo_container_scopes_without_vetoing_idle_profiles() {
+        use crate::scanner::index::{CandidateSafetyState, IndexedPruneDecision};
+        use crate::scanner::walker::identity_for_path;
+
+        let temporary = tempfile::tempdir_in("/tmp").unwrap();
+        let (logger, logger_join) = spawn_logger(DualLoggerConfig {
+            sqlite_path: None,
+            jsonl_config: crate::logger::jsonl::JsonlConfig {
+                path: temporary.path().join("activity.jsonl"),
+                fallback_path: None,
+                max_size_bytes: 1_048_576,
+                max_rotated_files: 0,
+                fsync_interval_secs: 0,
+            },
+            channel_capacity: 64,
+            run_id: None,
+        })
+        .unwrap();
+        let write_profile = |profile: &Path| {
+            let unit = profile.join("build/example/0123456789abcdef");
+            std::fs::create_dir_all(unit.join("fingerprint")).unwrap();
+            std::fs::create_dir(unit.join("out")).unwrap();
+            std::fs::write(profile.join(".cargo-build-lock"), []).unwrap();
+            std::fs::write(unit.join("fingerprint/lib-example"), b"0123456789abcdef").unwrap();
+            std::fs::write(unit.join("fingerprint/lib-example.json"), b"{}").unwrap();
+            std::fs::write(unit.join("out/example.o"), vec![7_u8; 8192]).unwrap();
+        };
+
+        for cross_target in [false, true] {
+            let root = temporary
+                .path()
+                .join(format!("shared-objects-{cross_target}"));
+            let profiles = if cross_target {
+                root.join("x86_64-unknown-linux-gnu")
+            } else {
+                root.clone()
+            };
+            let release = profiles.join("release");
+            write_profile(&release);
+            std::fs::write(root.join(".rustc_info.json"), b"{}").unwrap();
+            let mut config = Config::default();
+            // Observe the structural transition itself, independently of the
+            // birth time of these newly created native fixtures.
+            config.scanner.min_file_age_minutes = 0;
+            config.scanner.active_reference_min_size_bytes = 0;
+            config.scanner.root_paths = vec![temporary.path().to_path_buf()];
+            let registry = ArtifactPatternRegistry::default();
+            let engine = ScoringEngine::from_config(&config.scoring, 0);
+            let request = ScanRequest {
+                urgency: 1.0,
+                pressure_level: PressureLevel::Critical,
+                ..event_test_request_for_config(config.scanner.root_paths.clone(), &config.scanner)
+            };
+            let mut protection = ProtectionRegistry::marker_only();
+            let record = CandidateIndexRecord {
+                path: root.clone(),
+                identity: identity_for_path(&root, false).unwrap().into(),
+                parent_identity: None,
+                parent_mtime_nanos: None,
+                candidate_mtime_nanos: 0,
+                candidate_ctime_nanos: None,
+                size_estimate_bytes: 200 * 1_048_576,
+                prune_decision: IndexedPruneDecision::CandidateOpaque,
+                score: Some(0.95),
+                safety_state: CandidateSafetyState::Safe,
+                fail_count: 0,
+                cooldown_until_nanos: None,
+                event_generation: 0,
+                structural_signals: StructuralSignals::default(),
+            };
+            let replay = |row: &CandidateIndexRecord,
+                          protection: &mut ProtectionRegistry,
+                          references: ActiveReferenceSummary| {
+                replay_indexed_record(
+                    row,
+                    0,
+                    &registry,
+                    &engine,
+                    &config.scanner,
+                    &request,
+                    protection,
+                    &[],
+                    &HashSet::new(),
+                    None,
+                    &mut |_| Some(references.clone()),
+                    &logger,
+                )
+            };
+            let initial =
+                replay(&record, &mut protection, ActiveReferenceSummary::default()).unwrap();
+            assert_eq!(
+                initial.classification.pattern_name,
+                crate::scanner::cargo_profile::ROOT_PATTERN_NAME
+            );
+
+            let mut index = ScannerCandidateIndex::new(ScannerIndexContext::from_roots_and_config(
+                &config.scanner.root_paths,
+                &config.scanner,
+            ));
+            index.upsert(record.clone());
+            write_profile(&profiles.join("debug"));
+            assert_eq!(
+                replay(&record, &mut protection, ActiveReferenceSummary::default()).unwrap_err(),
+                ReplayDrop::CargoContainer,
+                "cross_target={cross_target}"
+            );
+            let mut records = Vec::new();
+            let renew = |index: &mut ScannerCandidateIndex,
+                         records: &mut Vec<CandidateIndexRecord>,
+                         safety: &ScanSafety| {
+                renew_cargo_container_record(
+                    &root,
+                    record.identity.into(),
+                    &config.scanner,
+                    safety,
+                    index,
+                    records,
+                    &logger,
+                );
+            };
+            renew(&mut index, &mut records, &ScanSafety::default());
+            assert_eq!(records.len(), 1);
+            assert!(index.ranked_records(SystemTime::now(), 1).is_empty());
+            assert_eq!(
+                index.get(record.identity).unwrap().prune_decision,
+                IndexedPruneDecision::SignalOnly
+            );
+
+            let profile_record = CandidateIndexRecord {
+                path: release.clone(),
+                identity: identity_for_path(&release, false).unwrap().into(),
+                ..record.clone()
+            };
+            let idle = replay(
+                &profile_record,
+                &mut protection,
+                ActiveReferenceSummary::default(),
+            )
+            .unwrap();
+            assert_eq!(
+                idle.classification.pattern_name,
+                crate::scanner::cargo_profile::PATTERN_NAME
+            );
+            index.upsert(profile_record);
+            assert_eq!(index.ranked_records(SystemTime::now(), 1)[0].path, release);
+
+            // A refusal observed in this pass must survive renewal. A later
+            // live container observation may supersede the old aggregate
+            // scope without keeping it permanently attached to every profile.
+            index.mark_observed_veto(&root, record.identity);
+            let mut current_refusal = ScanSafety::default();
+            current_refusal.observe(&root, Some(record.identity.into()), true);
+            renew(&mut index, &mut records, &current_refusal);
+            assert_eq!(
+                index.get(record.identity).unwrap().safety_state,
+                CandidateSafetyState::Vetoed
+            );
+            renew(&mut index, &mut records, &ScanSafety::default());
+            assert_eq!(
+                index.get(record.identity).unwrap().safety_state,
+                CandidateSafetyState::Unknown
+            );
+            assert_eq!(index.ranked_records(SystemTime::now(), 1)[0].path, release);
+
+            let mut active = ActiveReferenceSummary::default();
+            active.add_build_directory(4242, Some("cargo".to_string()));
+            let current_profile = index.ranked_records(SystemTime::now(), 1).remove(0);
+            assert!(
+                matches!(
+                    replay(&current_profile, &mut protection, active),
+                    Err(ReplayDrop::Vetoed(_))
+                ),
+                "container renewal does not relax active-build checks on its profile"
+            );
+
+            std::fs::write(root.join(".sbh-protect"), b"keep").unwrap();
+            index.mark_observed_veto(&root, record.identity);
+            renew(&mut index, &mut records, &ScanSafety::default());
+            assert_eq!(
+                index.get(record.identity).unwrap().safety_state,
+                CandidateSafetyState::Vetoed
+            );
+            assert!(matches!(
+                replay(
+                    &record,
+                    &mut ProtectionRegistry::marker_only(),
+                    ActiveReferenceSummary::default()
+                ),
+                Err(ReplayDrop::Vetoed(_))
+            ));
+            assert!(matches!(
+                replay(
+                    &current_profile,
+                    &mut ProtectionRegistry::marker_only(),
+                    ActiveReferenceSummary::default()
+                ),
+                Err(ReplayDrop::Vetoed(_))
+            ));
+        }
+        logger.shutdown();
+        logger_join.join().unwrap();
+    }
+
+    /// An incomplete activity sample cannot establish idleness even when
+    /// the physical Cargo unit layout still verifies.
     #[cfg(unix)]
     #[test]
     #[allow(clippy::too_many_lines)]
@@ -51441,9 +51756,12 @@ mod tests {
             }
             "false_positive_loss" => scoring.false_positive_loss *= 2.0,
             "false_negative_loss" => scoring.false_negative_loss *= 2.0,
-            "calibration" => scoring.calibration_floor = f64::midpoint(scoring.calibration_floor, 1.0),
+            "calibration" => {
+                scoring.calibration_floor = f64::midpoint(scoring.calibration_floor, 1.0)
+            }
             "posterior" => {
-                scoring.posterior_floor_definite = f64::midpoint(scoring.posterior_floor_definite, 1.0);
+                scoring.posterior_floor_definite =
+                    f64::midpoint(scoring.posterior_floor_definite, 1.0);
             }
             "idle" => scoring.definite_floor_maintenance_idle_hours += 12,
             "unchanged" | "telemetry" => {}

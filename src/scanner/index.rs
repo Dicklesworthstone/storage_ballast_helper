@@ -33,9 +33,11 @@ mod replay;
 
 pub(crate) use replay::ReplayObjective;
 
-/// Older checkpoints did not retain Swift package source markers (and earlier
-/// formats could discard alias/suspension vetoes). Rediscover their hints once.
-const CHECKPOINT_VERSION: u32 = 4;
+/// Older checkpoints scored shared Cargo roots as whole cleanup units. Their
+/// persisted activity vetoes can cover independently idle profiles forever.
+/// Rediscover under the current candidate boundaries instead of selectively
+/// discarding historical protection or alias evidence from the old format.
+const CHECKPOINT_VERSION: u32 = 5;
 
 /// Native identity checks per completed scanner pass. This bounds maintenance
 /// work, not the size of the live index or a blocking filesystem syscall.
@@ -510,6 +512,41 @@ impl ScannerCandidateIndex {
         }
         self.paths.insert(record.path.clone(), record.identity);
         self.records.insert(record.identity, record);
+    }
+
+    /// Renew one obsolete whole-root nomination as an unrankable container.
+    /// The caller must freshly prove the Cargo container and apply current
+    /// direct protection checks. This supersedes only the observed spelling:
+    /// other aliases and descendant refusals keep their own safety evidence.
+    pub(crate) fn observe_cargo_container(
+        &mut self,
+        path: &Path,
+        identity: IndexedIdentity,
+    ) -> Result<Option<CandidateIndexRecord>> {
+        let previous = if self.paths.get(path) == Some(&identity) {
+            self.records.get(&identity)
+        } else {
+            self.aliases
+                .get(path)
+                .filter(|row| row.identity == identity)
+        };
+        let Some(previous) = previous else {
+            return Ok(None);
+        };
+        if previous.prune_decision == IndexedPruneDecision::SignalOnly
+            && previous.score.is_none()
+            && previous.safety_state == CandidateSafetyState::Unknown
+        {
+            return Ok(None);
+        }
+        let Some(mut container) =
+            CandidateIndexRecord::from_binding(path, identity, self.event_generation)?
+        else {
+            return Ok(None);
+        };
+        container.prune_decision = IndexedPruneDecision::SignalOnly;
+        self.upsert(container.clone());
+        Ok(Some(container))
     }
 
     #[must_use]
@@ -1235,6 +1272,87 @@ mod tests {
                 summary: "test".to_string(),
             },
         }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn cargo_container_renewal_preserves_other_alias_and_profile_refusals() {
+        let temporary = tempfile::tempdir().unwrap();
+        let real = temporary.path().join("real");
+        let alias = temporary.path().join("alias");
+        let root = real.join("shared-objects");
+        let debug = root.join("debug");
+        let release = root.join("release");
+        fs::create_dir_all(&debug).unwrap();
+        fs::create_dir(&release).unwrap();
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let alias_root = alias.join("shared-objects");
+        let original = observed_record(&root, CandidateSafetyState::Vetoed);
+        let alternate = observed_record(&alias_root, CandidateSafetyState::Vetoed);
+        let busy = observed_record(&debug, CandidateSafetyState::ActiveReference);
+        let idle = observed_record(&release, CandidateSafetyState::Safe);
+        let mut index = ScannerCandidateIndex::new(context("cargo-containers"));
+        for row in [&original, &alternate, &busy, &idle] {
+            index.upsert(row.clone());
+        }
+        assert!(index.ranked_records(SystemTime::now(), 10).is_empty());
+
+        let renewed = index
+            .observe_cargo_container(&root, original.identity)
+            .unwrap()
+            .unwrap();
+        assert_eq!(renewed.prune_decision, IndexedPruneDecision::SignalOnly);
+        assert_eq!(renewed.safety_state, CandidateSafetyState::Unknown);
+        assert_eq!(renewed.score, None);
+        assert!(index.ranked_records(SystemTime::now(), 10).is_empty());
+        assert!(index.safety_observations().any(|row| {
+            row.path == alias_root && row.identity == Some(original.identity.into()) && row.vetoed
+        }));
+
+        // Only a separately renewed alias can supersede its own old scope.
+        index
+            .observe_cargo_container(&alias_root, alternate.identity)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            index.ranked_records(SystemTime::now(), 10),
+            vec![idle.clone()]
+        );
+        assert!(
+            index
+                .safety_observations()
+                .any(|row| row.path == debug && row.vetoed)
+        );
+        assert_eq!(
+            index
+                .safety_observations()
+                .filter(|row| { row.identity == Some(original.identity.into()) })
+                .count(),
+            2,
+            "both directory spellings remain identity bridges"
+        );
+
+        let checkpoint = temporary.path().join("index.json");
+        index.save_checkpoint(&checkpoint).unwrap();
+        let (restored, status) =
+            ScannerCandidateIndex::load_checkpoint(&checkpoint, index.context().clone());
+        assert_eq!(status, ScannerIndexLoadStatus::Loaded);
+        assert_eq!(restored.ranked_records(SystemTime::now(), 10), vec![idle]);
+        assert!(
+            restored
+                .safety_observations()
+                .any(|row| row.path == debug && row.vetoed)
+        );
+
+        // A replaced directory is not a fresh observation of the old inode.
+        fs::rename(&root, real.join("previous-objects")).unwrap();
+        fs::create_dir(&root).unwrap();
+        assert!(
+            index
+                .observe_cargo_container(&root, original.identity)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

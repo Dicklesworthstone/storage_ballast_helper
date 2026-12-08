@@ -574,7 +574,10 @@ fn classify_cargo_unit_profile(path: &Path) -> Option<OpaqueTreeClassification> 
 }
 
 fn classify_cargo_unit_build_root(path: &Path) -> Option<OpaqueTreeClassification> {
-    if !crate::scanner::cargo_profile::is_build_root(path) {
+    use crate::scanner::cargo_profile::BuildRootKind;
+
+    let kind = crate::scanner::cargo_profile::build_root_kind(path);
+    if kind.is_none() && !crate::scanner::cargo_profile::is_shared_target_container(path) {
         return None;
     }
     // Parent aliases are allowed by the physical layout proof. They cannot
@@ -585,6 +588,14 @@ fn classify_cargo_unit_build_root(path: &Path) -> Option<OpaqueTreeClassificatio
         || within_protected_swiftpm_store(&resolved)
     {
         return None;
+    }
+    if kind != Some(BuildRootKind::SingleProfile) {
+        let mut opaque = OpaqueTreeClassification::signal_only(
+            "Cargo profiles are independent reclaim units inside this shared build container",
+        );
+        opaque.classification.pattern_name =
+            Cow::Borrowed(crate::scanner::cargo_profile::CONTAINER_PATTERN_NAME);
+        return Some(opaque);
     }
     Some(OpaqueTreeClassification::candidate(
         "Pure Cargo build root with compiler metadata and a completed unit profile",
@@ -904,7 +915,8 @@ pub(crate) fn is_obvious_build_artifact_basename_given(path: &Path, cargo_eviden
         && !is_uv_cache_internal_path(path)
         && !within_protected_swiftpm_store(path)
         && (crate::scanner::cargo_profile::is_profile(path)
-            || classify_cargo_unit_build_root(path).is_some())
+            || classify_cargo_unit_build_root(path)
+                .is_some_and(|tree| tree.disposition == OpaqueTreeDisposition::CandidateOpaque))
     {
         return true;
     }
@@ -1486,10 +1498,9 @@ impl ArtifactPatternRegistry {
         // Target-only discovery can nominate a tagless root from its compiler
         // metadata. Its unit fingerprints belong to child profiles, sometimes
         // below a target triple, beyond the walker's shallow marker sample.
-        if !signals.has_git
-            && !signals.has_cargo_toml
-            && !signals.has_package_swift
-            && let Some(opaque) = classify_cargo_unit_build_root(path)
+        if let Some(opaque) = classify_cargo_unit_build_root(path)
+            && (opaque.disposition == OpaqueTreeDisposition::SignalOnly
+                || (!signals.has_git && !signals.has_cargo_toml && !signals.has_package_swift))
         {
             return (opaque.classification, None);
         }
@@ -2515,6 +2526,75 @@ mod tests {
                 crate::scanner::cargo_profile::ROOT_PATTERN_NAME
             );
             assert!(!is_obvious_build_artifact_basename(&root));
+        }
+    }
+
+    #[test]
+    fn shared_cargo_containers_precede_target_names_and_cache_tags() {
+        let temp = tempfile::tempdir().unwrap();
+        let registry = ArtifactPatternRegistry::default();
+        for (index, (first, second)) in [
+            ("release", "debug"),
+            ("wasm32-wasip1/release", "wasm32-wasip1/debug"),
+            ("release", "aarch64-apple-darwin/debug"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for (name, tagged) in [("shared-output", false), ("target", false), ("cache", true)] {
+                let root = temp.path().join(index.to_string()).join(name);
+                cargo_unit_profile(&root, first);
+                cargo_unit_profile(&root, second);
+                std::fs::write(root.join(".rustc_info.json"), "{}").unwrap();
+                if tagged {
+                    std::fs::write(
+                        root.join("CACHEDIR.TAG"),
+                        "Signature: 8a477f597d28d172789f06886806bc55\n",
+                    )
+                    .unwrap();
+                }
+                let mut containers = vec![root.clone()];
+                for profile in [first, second] {
+                    if let Some((triple, _)) = profile.split_once('/') {
+                        containers.push(root.join(triple));
+                    }
+                }
+                for container in containers {
+                    let opaque =
+                        classify_opaque_tree(&container, OpaqueTreeContext::default()).unwrap();
+                    assert_eq!(opaque.disposition, OpaqueTreeDisposition::SignalOnly);
+                    assert_eq!(
+                        opaque.classification.pattern_name,
+                        crate::scanner::cargo_profile::CONTAINER_PATTERN_NAME
+                    );
+                    let signals = crate::scanner::walker::structural_signals_for_path(&container);
+                    let classification = registry.classify(&container, signals);
+                    assert_eq!(classification.category, ArtifactCategory::Unknown);
+                    assert_eq!(
+                        classification.pattern_name,
+                        crate::scanner::cargo_profile::CONTAINER_PATTERN_NAME
+                    );
+                    assert!(
+                        crate::scanner::walker::classify_dir_as_walked(
+                            &registry, &container, signals,
+                        )
+                        .is_none()
+                    );
+                }
+                for profile in [first, second] {
+                    let profile = root.join(profile);
+                    assert_eq!(
+                        classify_opaque_tree(&profile, OpaqueTreeContext::default())
+                            .unwrap()
+                            .classification
+                            .pattern_name,
+                        crate::scanner::cargo_profile::PATTERN_NAME
+                    );
+                }
+                if name == "shared-output" {
+                    assert!(!is_obvious_build_artifact_basename(&root));
+                }
+            }
         }
     }
 

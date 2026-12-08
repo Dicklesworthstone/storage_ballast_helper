@@ -1414,6 +1414,18 @@ The age-to-score curve is monotonic, capping at 1.0 (older artifacts are always 
 
 **Structure** (default weight <!-- claim:scoring.structure -->0.15<!-- /claim -->) examines directory contents for signals: presence of `.git/` (score 0.0, never delete), Cargo fingerprint/incremental directories (0.95), `deps` + `build` directories together (0.85), or mostly object files (0.90).
 
+Cargo 1.100 build profiles are recognized from a physical `.cargo-build-lock`
+and a completed unit fingerprint under `build/<package>/<unit-hash>/fingerprint`,
+including profiles without top-level `deps` or `.fingerprint` directories.
+A pure build root also needs `.rustc_info.json` and a complete bounded purity
+check. Roots containing multiple supported profiles (`debug`, `release`, or
+`release-*`, including profiles under target triples) are traversed so each
+profile receives its own age, activity, and protection checks. A fresh `debug`
+profile therefore does not hide an independently idle `release` profile.
+Single-profile roots remain eligible for whole-root cleanup; adding another
+profile revokes a queued whole-root nomination. The candidate index rebuilds
+once on upgrade to retire whole-root vetoes recorded under the earlier policy.
+
 #### Pressure Multiplier
 
 The composite score is scaled by current urgency to make the system more aggressive under pressure:

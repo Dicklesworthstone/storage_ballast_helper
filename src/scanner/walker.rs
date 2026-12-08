@@ -1240,7 +1240,14 @@ impl WalkEntry {
                 {
                     return None;
                 }
-                Some(registry.classify_with_freshness(&self.path, self.structural_signals))
+                let classification =
+                    registry.classify_with_freshness(&self.path, self.structural_signals);
+                // The registry has already proved a shared Cargo container.
+                // Do not score its aggregate activity or repeat the bounded
+                // native proof merely to preserve this traversal boundary.
+                (classification.0.pattern_name
+                    != crate::scanner::cargo_profile::CONTAINER_PATTERN_NAME)
+                    .then_some(classification)
             },
             |opaque| {
                 (opaque.disposition == OpaqueTreeDisposition::CandidateOpaque).then(|| {

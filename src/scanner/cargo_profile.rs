@@ -20,11 +20,22 @@
 //! directly below it or below a recognized target triple. All of that work
 //! shares one probe budget; finding one profile never excuses a mixed parent,
 //! a source-bearing sibling profile, or an impure target-triple container.
+//! A root with multiple profiles remains a traversal container, so activity in
+//! one profile does not prevent reclaiming another independently idle profile.
 
 use std::path::Path;
 
 pub const PATTERN_NAME: &str = "cargo-unit-build-profile";
 pub const ROOT_PATTERN_NAME: &str = "cargo-unit-build-root";
+pub(crate) const CONTAINER_PATTERN_NAME: &str = "cargo-unit-build-container";
+
+/// A shared root's profiles have independent activity and reclaim decisions.
+/// Its completed structural proof permits descent, never whole-root removal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BuildRootKind {
+    SingleProfile,
+    SharedProfiles,
+}
 
 pub fn is_profile(path: &Path) -> bool {
     #[cfg(unix)]
@@ -38,14 +49,44 @@ pub fn is_profile(path: &Path) -> bool {
     }
 }
 
+/// Whether a pure Cargo root is eligible as one cleanup unit. Shared roots
+/// remain containers whose profiles must qualify independently.
 pub fn is_build_root(path: &Path) -> bool {
+    build_root_kind(path) == Some(BuildRootKind::SingleProfile)
+}
+
+pub(crate) fn build_root_kind(path: &Path) -> Option<BuildRootKind> {
     #[cfg(unix)]
     {
-        native::inspect_build_root(path, 4096).unwrap_or(false)
+        native::inspect_build_root(path, 4096)
     }
     #[cfg(not(unix))]
     {
         let _ = path;
+        None
+    }
+}
+
+/// A target triple inside a shared root is also only a traversal container.
+/// Bind that exact child through the parent's complete structural proof; its
+/// name alone cannot authorize skipping an ordinary directory's candidacy.
+pub(crate) fn is_shared_target_container(path: &Path) -> bool {
+    let Some(name) = path.file_name() else {
+        return false;
+    };
+    if !name.to_str().is_some_and(is_target_triple) {
+        return false;
+    }
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        native::inspect_shared_target_container(parent, name, 4096)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = parent;
         false
     }
 }
@@ -146,7 +187,7 @@ mod native {
 
     use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, Stat, fstat, openat, statat};
 
-    use super::{is_cargo_entry, is_release_profile, is_target_triple};
+    use super::{BuildRootKind, is_cargo_entry, is_release_profile, is_target_triple};
 
     const PROBE_TIME: Duration = Duration::from_millis(100);
     const BUILD_LOCK: &str = ".cargo-build-lock";
@@ -284,15 +325,44 @@ mod native {
         inspect_path(path, limit, BUILD_LOCK, profile_evidence)
     }
 
-    pub(super) fn inspect_build_root(path: &Path, limit: usize) -> Option<bool> {
-        inspect_path(path, limit, RUSTC_INFO, build_root_evidence)
+    pub(super) fn inspect_build_root(path: &Path, limit: usize) -> Option<BuildRootKind> {
+        inspect_build_root_with_hook(path, limit, None, || {})
+    }
+
+    pub(super) fn inspect_shared_target_container(
+        parent: &Path,
+        name: &OsStr,
+        limit: usize,
+    ) -> bool {
+        inspect_build_root_with_hook(parent, limit, Some(name), || {})
+            == Some(BuildRootKind::SharedProfiles)
+    }
+
+    fn inspect_build_root_with_hook(
+        path: &Path,
+        limit: usize,
+        required_target: Option<&OsStr>,
+        before_final_check: impl FnOnce(),
+    ) -> Option<BuildRootKind> {
+        let mut kind = None;
+        let verified = inspect_path_with_hook(
+            path,
+            limit,
+            RUSTC_INFO,
+            |root, budget| {
+                kind = build_root_evidence(root, budget, required_target);
+                Some(kind.is_some())
+            },
+            before_final_check,
+        )?;
+        verified.then_some(kind).flatten()
     }
 
     fn inspect_path(
         path: &Path,
         limit: usize,
         marker: &str,
-        inspect_directory: fn(&File, &mut Budget) -> Option<bool>,
+        inspect_directory: impl FnOnce(&File, &mut Budget) -> Option<bool>,
     ) -> Option<bool> {
         inspect_path_with_hook(path, limit, marker, inspect_directory, || {})
     }
@@ -301,7 +371,7 @@ mod native {
         path: &Path,
         limit: usize,
         marker: &str,
-        inspect_directory: fn(&File, &mut Budget) -> Option<bool>,
+        inspect_directory: impl FnOnce(&File, &mut Budget) -> Option<bool>,
         before_final_check: impl FnOnce(),
     ) -> Option<bool> {
         let mut budget = Budget {
@@ -354,8 +424,8 @@ mod native {
     pub(super) fn inspect_build_root_before_final_check(
         path: &Path,
         change: impl FnOnce(),
-    ) -> Option<bool> {
-        inspect_path_with_hook(path, 4096, RUSTC_INFO, build_root_evidence, change)
+    ) -> Option<BuildRootKind> {
+        inspect_build_root_with_hook(path, 4096, None, change)
     }
 
     /// The same profile proof under an already-bound parent descriptor. A
@@ -395,23 +465,54 @@ mod native {
         nested: Option<RootWitness>,
     }
 
-    fn build_root_evidence(root: &File, budget: &mut Budget) -> Option<bool> {
+    fn build_root_evidence(
+        root: &File,
+        budget: &mut Budget,
+        required_target: Option<&OsStr>,
+    ) -> Option<BuildRootKind> {
         // Finish the whole purity listing before seeking a positive witness:
         // a late notes directory or occupied tmp must still keep this root.
         let children = pure_root_children(root, true, budget)?;
-        let complete = completed_profile_in(root, &children, true, budget)?;
+        if required_target.is_some_and(|name| {
+            !children
+                .iter()
+                .any(|child| child.name == name && child.nested.is_some())
+        }) || !completed_profile_in(root, &children, true, budget)?
+        {
+            return None;
+        }
+        // Count the already-bound, complete listing, including an empty or
+        // in-progress profile. Shared roots must not hide an idle release
+        // behind activity in debug or a different target triple. Auxiliary
+        // doc/package/tmp directories do not add independent build profiles.
+        let kind = if profile_count(&children) > 1 {
+            BuildRootKind::SharedProfiles
+        } else {
+            BuildRootKind::SingleProfile
+        };
         // Empty tmp and source-free sibling profiles can change without
         // changing their parent's metadata. Retain every shallow witness,
         // including those below target triples, until the same final check
         // that renews the completed unit's evidence.
-        if complete {
-            budget.step()?;
-            budget.root_witness = Some(RootWitness {
-                parent: root.try_clone().ok()?,
-                children,
-            });
-        }
-        Some(complete)
+        budget.step()?;
+        budget.root_witness = Some(RootWitness {
+            parent: root.try_clone().ok()?,
+            children,
+        });
+        Some(kind)
+    }
+
+    fn profile_count(children: &[RootChild]) -> usize {
+        children
+            .iter()
+            .map(|child| {
+                usize::from(child.name.to_str().is_some_and(supported_profile))
+                    + child
+                        .nested
+                        .as_ref()
+                        .map_or(0, |nested| profile_count(&nested.children))
+            })
+            .sum()
     }
 
     fn pure_root_children(
@@ -656,7 +757,9 @@ mod tests {
     use std::os::unix::fs::symlink;
     use std::path::{Path, PathBuf};
 
-    use super::{is_build_root, is_profile};
+    use super::{
+        BuildRootKind, build_root_kind, is_build_root, is_profile, is_shared_target_container,
+    };
 
     fn profile(parent: &Path, name: &str) -> PathBuf {
         let root = parent.join(name);
@@ -697,6 +800,79 @@ mod tests {
             assert!(is_build_root(&root), "{profile_name}");
             assert!(!is_profile(&root));
         }
+    }
+
+    #[test]
+    fn shared_profile_layouts_revoke_whole_root_authority() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        for (index, (first, second)) in [
+            ("release", "debug"),
+            (
+                "x86_64-unknown-linux-gnu/release",
+                "x86_64-unknown-linux-gnu/debug",
+            ),
+            ("release", "wasm32-wasip1/debug"),
+            (
+                "aarch64-apple-darwin/release",
+                "x86_64-unknown-linux-gnu/debug",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for completed in [false, true] {
+                let root = build_root(temp.path(), &format!("shared-{index}-{completed}"), first);
+                assert_eq!(build_root_kind(&root), Some(BuildRootKind::SingleProfile));
+                assert!(is_build_root(&root));
+                if completed {
+                    profile(&root, second);
+                } else {
+                    fs::create_dir_all(root.join(second)).unwrap();
+                }
+                assert_eq!(build_root_kind(&root), Some(BuildRootKind::SharedProfiles));
+                assert!(!is_build_root(&root));
+                assert!(is_profile(&root.join(first)));
+                for relative in [first, second] {
+                    if let Some((triple, _)) = relative.split_once('/') {
+                        assert!(is_shared_target_container(&root.join(triple)));
+                    }
+                }
+                // A plausible but absent target name was not in the bound
+                // listing, and an unrelated parent has no container proof.
+                assert!(!is_shared_target_container(
+                    &root.join("riscv64gc-unknown-linux-gnu")
+                ));
+                assert!(!is_shared_target_container(
+                    &temp.path().join("wasm32-wasip1")
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn auxiliary_output_does_not_split_a_single_profile_root() {
+        use std::cell::Cell;
+
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let root = build_root(temp.path(), "single-profile", "release");
+        for name in ["doc", "package", "tmp"] {
+            fs::create_dir(root.join(name)).unwrap();
+        }
+        assert_eq!(build_root_kind(&root), Some(BuildRootKind::SingleProfile));
+        assert!(is_build_root(&root));
+
+        let changed = Cell::new(false);
+        let result = super::native::inspect_build_root_before_final_check(&root, || {
+            fs::create_dir(root.join("debug")).unwrap();
+            changed.set(true);
+        });
+        assert!(
+            changed.get(),
+            "structural probe did not reach the mutation hook"
+        );
+        assert!(result.is_none());
+        assert_eq!(build_root_kind(&root), Some(BuildRootKind::SharedProfiles));
+        assert!(!is_build_root(&root));
     }
 
     #[test]
@@ -764,7 +940,10 @@ mod tests {
                     // The sibling need not hold a Cargo lock or completed
                     // unit: negative source evidence applies to all profiles.
                     fs::write(source.join(marker), b"operator source").unwrap();
-                    assert!(!is_build_root(&root), "{source_first} {sibling} {marker}");
+                    assert!(
+                        build_root_kind(&root).is_none(),
+                        "{source_first} {sibling} {marker}"
+                    );
                     assert!(is_profile(&valid));
                 }
             }
@@ -791,13 +970,13 @@ mod tests {
             let valid = profile(&triple, "release");
             fs::create_dir(triple.join("tmp")).unwrap();
             fs::create_dir_all(triple.join("release-lto/build")).unwrap();
-            assert!(is_build_root(&root));
+            assert_eq!(build_root_kind(&root), Some(BuildRootKind::SharedProfiles));
             if directory {
                 fs::create_dir_all(triple.join(name)).unwrap();
             } else {
                 fs::write(triple.join(name), b"operator work").unwrap();
             }
-            assert!(!is_build_root(&root), "{name}");
+            assert!(build_root_kind(&root).is_none(), "{name}");
             assert!(is_profile(&valid), "{name}");
             assert!(is_profile(&root.join("release")), "{name}");
         }
@@ -823,11 +1002,11 @@ mod tests {
             let root = build_root(temp.path(), &format!("late-source-{index}"), "release");
             let source = root.join(relative);
             fs::create_dir_all(source.parent().unwrap()).unwrap();
-            assert!(is_build_root(&root), "{relative}");
+            assert!(build_root_kind(&root).is_some(), "{relative}");
             let result = super::native::inspect_build_root_before_final_check(&root, || {
                 fs::write(&source, b"preserve this evidence").unwrap();
             });
-            assert!(!result.unwrap_or(false), "{relative}");
+            assert!(result.is_none(), "{relative}");
             assert_eq!(fs::read(&source).unwrap(), b"preserve this evidence");
             assert!(is_profile(&root.join("release")));
         }
@@ -854,9 +1033,9 @@ mod tests {
         let root = build_root(temp.path(), "empty-tmp", "release");
         fs::create_dir(root.join("tmp")).unwrap();
         fs::create_dir_all(root.join("release-lto/build")).unwrap();
-        assert!(is_build_root(&root));
+        assert_eq!(build_root_kind(&root), Some(BuildRootKind::SharedProfiles));
         fs::write(root.join("tmp/test-report.txt"), b"preserve evidence").unwrap();
-        assert!(!is_build_root(&root));
+        assert!(build_root_kind(&root).is_none());
 
         let root = build_root(temp.path(), "uncorroborated", "release");
         fs::create_dir(root.join("release-notes")).unwrap();
@@ -897,15 +1076,18 @@ mod tests {
     fn build_root_budget_covers_the_complete_listing_and_all_profiles() {
         let temp = tempfile::tempdir_in("/tmp").unwrap();
         let root = build_root(temp.path(), "bounded", "release");
-        assert!(super::native::inspect_build_root(&root, 128).unwrap_or(false));
+        assert_eq!(
+            super::native::inspect_build_root(&root, 128),
+            Some(BuildRootKind::SingleProfile)
+        );
         for index in 0..64 {
             fs::create_dir_all(root.join(format!("release-unbuilt-{index}/build"))).unwrap();
         }
         // Each child would fit an independent profile allowance. The whole
         // root must instead finish purity, discovery and evidence together.
-        assert!(!super::native::inspect_build_root(&root, 128).unwrap_or(false));
-        assert!(is_build_root(&root));
-        assert!(!super::native::inspect_build_root(&root, 0).unwrap_or(false));
+        assert!(super::native::inspect_build_root(&root, 128).is_none());
+        assert_eq!(build_root_kind(&root), Some(BuildRootKind::SharedProfiles));
+        assert!(super::native::inspect_build_root(&root, 0).is_none());
     }
 
     #[test]
@@ -933,7 +1115,7 @@ mod tests {
                     }
                     _ => unreachable!(),
                 });
-            assert!(!result.unwrap_or(false), "{change}");
+            assert!(result.is_none(), "{change}");
             assert!(root.is_dir());
         }
     }

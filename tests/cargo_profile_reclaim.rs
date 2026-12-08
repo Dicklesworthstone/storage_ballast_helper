@@ -379,10 +379,12 @@ fn tagless_cargo_roots_reclaim_only_while_their_complete_proof_survives() {
                 Some("lock"),
                 Some("fingerprint_link"),
                 Some("extra_file"),
+                Some("second_profile"),
                 Some("sibling_source"),
                 Some("triple_source"),
                 Some("final_marker"),
                 Some("final_extra_file"),
+                Some("final_second_profile"),
                 Some("final_sibling_source"),
                 Some("final_triple_source"),
                 Some("final_cargo_alias"),
@@ -397,8 +399,6 @@ fn tagless_cargo_roots_reclaim_only_while_their_complete_proof_survives() {
                 fs::create_dir(unit.join("fingerprint")).unwrap();
                 let other_profile = cache.join("debug");
                 let cross_profile = cache.join("x86_64-unknown-linux-gnu/debug");
-                fs::create_dir(&other_profile).unwrap();
-                fs::create_dir_all(&cross_profile).unwrap();
                 fs::write(cache.join(".rustc_info.json"), "{}").unwrap();
                 fs::write(profile.join(".cargo-build-lock"), "").unwrap();
                 fs::write(unit.join("fingerprint/lib-example"), "0123456789abcdef").unwrap();
@@ -482,10 +482,17 @@ fn tagless_cargo_roots_reclaim_only_while_their_complete_proof_survives() {
                         fs::write(cache.join("benchmark-results.txt"), "keep this evidence")
                             .unwrap();
                     }
+                    Some("second_profile") => {
+                        // A new, still-empty profile changes the cleanup unit
+                        // before Cargo has completed its first fingerprint.
+                        fs::create_dir(&other_profile).unwrap();
+                    }
                     Some("sibling_source") => {
+                        fs::create_dir(&other_profile).unwrap();
                         fs::write(other_profile.join("Cargo.toml"), "[package]").unwrap();
                     }
                     Some("triple_source") => {
+                        fs::create_dir_all(&cross_profile).unwrap();
                         fs::write(cross_profile.join("Cargo.toml"), "[package]").unwrap();
                     }
                     _ => {}
@@ -509,10 +516,15 @@ fn tagless_cargo_roots_reclaim_only_while_their_complete_proof_survives() {
                                 )
                                 .unwrap();
                             }
+                            Some("final_second_profile") => {
+                                fs::create_dir(&other_profile).unwrap();
+                            }
                             Some("final_sibling_source") => {
+                                fs::create_dir(&other_profile).unwrap();
                                 fs::write(other_profile.join("Cargo.toml"), "[package]").unwrap();
                             }
                             Some("final_triple_source") => {
+                                fs::create_dir_all(&cross_profile).unwrap();
                                 fs::write(cross_profile.join("Cargo.toml"), "[package]").unwrap();
                             }
                             Some("final_cargo_alias" | "final_uv_alias") => {
@@ -555,6 +567,9 @@ fn tagless_cargo_roots_reclaim_only_while_their_complete_proof_survives() {
                             fs::read_to_string(source_profile.join("Cargo.toml")).unwrap(),
                             "[package]"
                         );
+                    }
+                    if matches!(late_change, Some("second_profile" | "final_second_profile")) {
+                        assert!(other_profile.is_dir());
                     }
                 } else {
                     assert_eq!(report.items_deleted, 1, "{mode:?}: {report:?}");
@@ -655,6 +670,157 @@ fn source_in_another_profile_keeps_the_root_without_hiding_idle_cargo_outputs() 
                     fs::read_to_string(project.join("src/lib.rs")).unwrap(),
                     "pub fn keep() {}"
                 );
+            }
+        }
+    }
+}
+
+#[test]
+fn shared_cargo_profiles_reclaim_idle_siblings_in_recursive_walks() {
+    shared_cargo_profiles_reclaim_idle_siblings(false);
+}
+
+#[test]
+fn shared_cargo_profiles_reclaim_idle_siblings_in_opaque_walks() {
+    shared_cargo_profiles_reclaim_idle_siblings(true);
+}
+
+#[allow(clippy::too_many_lines)]
+fn shared_cargo_profiles_reclaim_idle_siblings(opaque_pruning: bool) {
+    for mode in [DeletionMode::Unlink, DeletionMode::Quarantine] {
+        for (busy_name, idle_name) in [
+            ("debug", "release"),
+            (
+                "x86_64-unknown-linux-gnu/debug",
+                "x86_64-unknown-linux-gnu/release",
+            ),
+            (
+                "x86_64-unknown-linux-gnu/debug",
+                "aarch64-apple-darwin/release",
+            ),
+        ] {
+            for (root_name, tagged) in [("shared-objects", false), ("target", true)] {
+                for referenced in [false, true] {
+                    let temporary = tempfile::tempdir_in("/tmp").unwrap();
+                    let root = temporary.path().canonicalize().unwrap();
+                    let cache = root.join(root_name);
+                    let busy = cache.join(busy_name);
+                    let idle = cache.join(idle_name);
+                    for profile in [&busy, &idle] {
+                        let unit = profile.join("build/example/0123456789abcdef");
+                        fs::create_dir_all(unit.join("fingerprint")).unwrap();
+                        fs::create_dir(unit.join("out")).unwrap();
+                        fs::write(profile.join(".cargo-build-lock"), "").unwrap();
+                        fs::write(unit.join("fingerprint/lib-example"), "0123456789abcdef")
+                            .unwrap();
+                        fs::write(unit.join("fingerprint/lib-example.json"), "{}").unwrap();
+                        fs::write(unit.join("out/example.o"), vec![7_u8; 256 * 1024]).unwrap();
+                    }
+                    fs::write(cache.join(".rustc_info.json"), "{}").unwrap();
+                    if tagged {
+                        fs::write(
+                            cache.join("CACHEDIR.TAG"),
+                            "Signature: 8a477f597d28d172789f06886806bc55\n",
+                        )
+                        .unwrap();
+                    }
+                    let busy_identity = identity_for_path(&busy, false).unwrap();
+                    let walk = CleanupWalk::collect(
+                        WalkerConfig {
+                            root_paths: vec![root.clone()],
+                            max_depth: 12,
+                            follow_symlinks: false,
+                            cross_devices: false,
+                            parallelism: 1,
+                            excluded_paths: HashSet::new(),
+                            opaque_pruning,
+                        },
+                        ProtectionRegistry::marker_only(),
+                    )
+                    .unwrap();
+                    assert!(
+                        walk.entries.iter().any(|entry| entry.path == idle),
+                        "idle profile hidden: {opaque_pruning}/{root_name}/{idle_name}"
+                    );
+                    let registry = ArtifactPatternRegistry::default();
+                    let engine = ScoringEngine::from_config(&ScoringConfig::default(), 30);
+                    let scores: Vec<_> = walk
+                        .entries
+                        .iter()
+                        .filter_map(|entry| {
+                            let (classification, _) = entry.walk_classification(&registry)?;
+                            // Exercise both independent vetoes. Every enclosing
+                            // directory observes the busy branch too; allowing
+                            // its score into admission would block the idle
+                            // sibling through the planner's ancestor veto.
+                            let overlaps_busy =
+                                entry.path.starts_with(&busy) || busy.starts_with(&entry.path);
+                            let mut active_references = ActiveReferenceSummary::default();
+                            if referenced && overlaps_busy {
+                                active_references
+                                    .add_open_file_descriptor(4321, Some("rustc".into()));
+                            }
+                            let input = CandidateInput {
+                                path: entry.path.clone(),
+                                size_bytes: entry.metadata.content_size_bytes,
+                                age: if overlaps_busy && !referenced {
+                                    Duration::ZERO
+                                } else {
+                                    Duration::from_hours(48)
+                                },
+                                classification,
+                                signals: entry.structural_signals,
+                                active_references,
+                                is_open: false,
+                                excluded: false,
+                            };
+                            let score = engine.score_candidate(&input, 0.9);
+                            if entry.path == idle {
+                                assert!(!score.vetoed, "{:?}", score.veto_reason);
+                                assert_eq!(score.decision.certainty, ArtifactCertainty::Definite);
+                                assert_eq!(score.decision.action, DecisionAction::Delete);
+                            } else if entry.path == busy {
+                                assert!(score.vetoed, "busy profile must remain protected");
+                            }
+                            Some(WalkScore::new(score, entry))
+                        })
+                        .collect();
+                    let executor = DeletionExecutor::new(
+                        DeletionConfig {
+                            mode,
+                            check_open_files: false,
+                            require_identity: true,
+                            quarantine_roots: vec![root],
+                            ..DeletionConfig::default()
+                        },
+                        None,
+                    );
+                    let plan = executor.plan(walk.admit_walk_scores(scores));
+                    assert_eq!(
+                        plan.candidates.len(),
+                        1,
+                        "{opaque_pruning}/{mode:?}/{root_name}/{idle_name}/{referenced}: {plan:?}"
+                    );
+                    assert_eq!(plan.candidates[0].path, idle);
+                    let report = executor.execute(&plan, None);
+                    assert_eq!(report.items_deleted, 1, "{report:?}");
+                    assert_eq!(report.items_failed, 0, "{report:?}");
+                    assert!(!idle.exists());
+                    assert_eq!(identity_for_path(&busy, false).unwrap(), busy_identity);
+                    assert!(busy.join(".cargo-build-lock").is_file());
+                    assert_eq!(
+                        fs::read(busy.join("build/example/0123456789abcdef/out/example.o"))
+                            .unwrap(),
+                        vec![7_u8; 256 * 1024]
+                    );
+                    assert_eq!(
+                        fs::read_to_string(cache.join(".rustc_info.json")).unwrap(),
+                        "{}"
+                    );
+                    if tagged {
+                        assert!(cache.join("CACHEDIR.TAG").is_file());
+                    }
+                }
             }
         }
     }
