@@ -10,9 +10,9 @@ use std::path::PathBuf;
 
 use super::{Limits, ProcessAccess};
 use crate::platform::build_environment::{self, CacheLayout, Tool};
-use crate::platform::{build_invocation, cargo_config};
 use crate::platform::process_arguments::darwin_arguments;
 use crate::platform::swiftpm;
+use crate::platform::{build_invocation, cargo_config};
 
 fn gone(error: &io::Error) -> bool {
     // Only the native process-exit errno certifies disappearance. Permission,
@@ -330,12 +330,17 @@ mod tests {
         }
 
         fn configuration(&self, path: &std::path::Path, limit: usize) -> io::Result<Vec<u8>> {
-            self.configuration_reads.borrow_mut().push(path.to_path_buf());
+            self.configuration_reads
+                .borrow_mut()
+                .push(path.to_path_buf());
             self.now.set(self.now.get() + self.configuration_time);
             if self.denied_configuration.as_deref() == Some(path) {
                 return Err(io::ErrorKind::PermissionDenied.into());
             }
-            let raw = self.configurations.get(path).ok_or(io::ErrorKind::NotFound)?;
+            let raw = self
+                .configurations
+                .get(path)
+                .ok_or(io::ErrorKind::NotFound)?;
             if raw.len() > limit {
                 return Err(io::Error::other("configuration exceeds the read allowance"));
             }
@@ -368,14 +373,21 @@ mod tests {
             "/builder/.cargo/config.toml",
             "[build]\nbuild-dir='/shared/objects'",
         );
-        fixture.configuration("/selected/Cargo.toml", "[package]\nname='example'\nversion='0.1.0'");
+        fixture.configuration(
+            "/selected/Cargo.toml",
+            "[package]\nname='example'\nversion='0.1.0'",
+        );
         fixture.configuration(
             "/selected/.cargo/config.toml",
             "[build]\nbuild-dir='/wrong-configuration-base'",
         );
         let (paths, complete) = fixture.collect(Limits::default());
         assert!(complete);
-        for path in ["/workspace/intermediate", "/shared/objects", "/selected/target"] {
+        for path in [
+            "/workspace/intermediate",
+            "/shared/objects",
+            "/selected/target",
+        ] {
             assert!(paths.contains(&(41, path.into())), "{path}: {paths:?}");
         }
         assert!(!paths.contains(&(41, "/wrong-configuration-base".into())));
@@ -404,14 +416,23 @@ mod tests {
                 assert!(paths.contains(&(pid, output.into())));
             }
             assert_eq!(
-                fixture.configuration_reads.borrow().iter().filter(|path| {
-                    path.as_path() == std::path::Path::new("/workspace/.cargo/config.toml")
-                }).count(),
+                fixture
+                    .configuration_reads
+                    .borrow()
+                    .iter()
+                    .filter(|path| {
+                        path.as_path() == std::path::Path::new("/workspace/.cargo/config.toml")
+                    })
+                    .count(),
                 1,
                 "one shared workspace read per sweep, not one per compiler"
             );
             if output == "/changed-build-dir" {
-                assert!(!paths.iter().any(|(_, path)| path == std::path::Path::new("/first-build-dir")));
+                assert!(
+                    !paths
+                        .iter()
+                        .any(|(_, path)| path == std::path::Path::new("/first-build-dir"))
+                );
             }
         }
     }
@@ -423,7 +444,11 @@ mod tests {
             fixture.invocation(
                 41,
                 "cargo",
-                &["cargo", "build", "--config=build.build-dir='/inline-objects'"],
+                &[
+                    "cargo",
+                    "build",
+                    "--config=build.build-dir='/inline-objects'",
+                ],
                 b"HOME=/builder\0CARGO_TARGET_DIR=/known-final\0",
             );
             fixture.add(42, "rustc", b"OUT_DIR=/other-build\0");
@@ -440,7 +465,11 @@ mod tests {
             }
             let (paths, complete) = fixture.collect(Limits::default());
             assert!(!complete, "{failure}");
-            for (pid, path) in [(41, "/known-final"), (41, "/inline-objects"), (42, "/other-build")] {
+            for (pid, path) in [
+                (41, "/known-final"),
+                (41, "/inline-objects"),
+                (42, "/other-build"),
+            ] {
                 assert!(paths.contains(&(pid, path.into())), "{failure}: {paths:?}");
             }
         }
@@ -465,7 +494,11 @@ mod tests {
             assert!(!complete, "{name}");
             assert!(paths.contains(&(41, "/known-final".into())));
             assert!(paths.contains(&(41, "/resolved-output".into())));
-            assert!(!paths.iter().any(|(_, path)| path.to_string_lossy().contains('{')));
+            assert!(
+                !paths
+                    .iter()
+                    .any(|(_, path)| path.to_string_lossy().contains('{'))
+            );
         }
     }
 
@@ -482,7 +515,10 @@ mod tests {
             "/Users/builder/.cargo/config.toml",
             "[build]\nbuild-dir='/account-objects'",
         );
-        fixture.configuration("/wrong/.cargo/config.toml", "[build]\nbuild-dir='/wrong-objects'");
+        fixture.configuration(
+            "/wrong/.cargo/config.toml",
+            "[build]\nbuild-dir='/wrong-objects'",
+        );
         let (paths, complete) = fixture.collect(Limits::default());
         assert!(complete);
         assert!(paths.contains(&(41, "/account-objects".into())));
@@ -495,7 +531,12 @@ mod tests {
             configuration_time: Duration::from_secs(1),
             ..Fixture::default()
         };
-        fixture.invocation(41, "cargo", &["cargo", "build", "--target-dir=/kept"], b"HOME=/builder\0");
+        fixture.invocation(
+            41,
+            "cargo",
+            &["cargo", "build", "--target-dir=/kept"],
+            b"HOME=/builder\0",
+        );
         let (paths, complete) = fixture.collect(Limits {
             time: Duration::from_secs(1),
             ..Limits::default()

@@ -739,15 +739,28 @@ mod tests {
             (
                 vec!["cargo", "build", "--manifest-path=/selected/Cargo.toml"],
                 b"HOME=/builder\0".as_slice(),
-                vec!["/home-objects", "/selected/target", "/workspace/cwd-objects"],
+                vec![
+                    "/home-objects",
+                    "/selected/target",
+                    "/workspace/cwd-objects",
+                ],
             ),
             (
                 vec![
-                    "cargo", "build", "--manifest-path=/selected/Cargo.toml",
-                    "--config", ".cargo/extra.toml", "--config=build.target-dir='cli-output'",
+                    "cargo",
+                    "build",
+                    "--manifest-path=/selected/Cargo.toml",
+                    "--config",
+                    ".cargo/extra.toml",
+                    "--config=build.target-dir='cli-output'",
                 ],
                 b"HOME=/builder\0",
-                vec!["/home-objects", "/workspace/cwd-objects", "/workspace/file-objects", "/workspace/cli-output"],
+                vec![
+                    "/home-objects",
+                    "/workspace/cwd-objects",
+                    "/workspace/file-objects",
+                    "/workspace/cli-output",
+                ],
             ),
             (
                 vec!["cargo", "build", "--manifest-path=/selected/Cargo.toml"],
@@ -755,20 +768,48 @@ mod tests {
                 vec!["/workspace/cwd-objects", "/workspace/account-objects"],
             ),
             (
-                vec!["cargo", "run", "--manifest-path=/selected/Cargo.toml", "--", "--config=build.build-dir='/forwarded'"],
+                vec![
+                    "cargo",
+                    "run",
+                    "--manifest-path=/selected/Cargo.toml",
+                    "--",
+                    "--config=build.build-dir='/forwarded'",
+                ],
                 b"HOME=/builder\0",
-                vec!["/home-objects", "/selected/target", "/workspace/cwd-objects"],
+                vec![
+                    "/home-objects",
+                    "/selected/target",
+                    "/workspace/cwd-objects",
+                ],
             ),
         ] {
             let mut files = Files::default();
-            files.put("/workspace/.cargo/config.toml", "[build]\nbuild-dir='cwd-objects'");
-            files.put("/workspace/.cargo/extra.toml", "[build]\nbuild-dir='file-objects'");
-            files.put("/builder/.cargo/config.toml", "[build]\nbuild-dir='/home-objects'");
-            files.put("/workspace/private-cargo/config.toml", "[build]\nbuild-dir='account-objects'");
-            files.put("/selected/Cargo.toml", "[package]\nname='selected'\nversion='0.1.0'");
+            files.put(
+                "/workspace/.cargo/config.toml",
+                "[build]\nbuild-dir='cwd-objects'",
+            );
+            files.put(
+                "/workspace/.cargo/extra.toml",
+                "[build]\nbuild-dir='file-objects'",
+            );
+            files.put(
+                "/builder/.cargo/config.toml",
+                "[build]\nbuild-dir='/home-objects'",
+            );
+            files.put(
+                "/workspace/private-cargo/config.toml",
+                "[build]\nbuild-dir='account-objects'",
+            );
+            files.put(
+                "/selected/Cargo.toml",
+                "[package]\nname='selected'\nversion='0.1.0'",
+            );
             // --manifest-path selects the workspace's default target, not
             // Cargo's configuration hierarchy, which remains rooted at cwd.
-            files.put("/selected/.cargo/config.toml", "[build]\nbuild-dir='/wrong-config-base'");
+            files.put(
+                "/selected/.cargo/config.toml",
+                "[build]\nbuild-dir='/wrong-config-base'",
+            );
             let mut raw = i32::try_from(args.len()).unwrap().to_ne_bytes().to_vec();
             raw.extend_from_slice(b"/usr/bin/cargo\0\0");
             for arg in args {
@@ -789,7 +830,11 @@ mod tests {
                 evidence.directories.into_iter().collect::<BTreeSet<_>>(),
                 expected.into_iter().map(PathBuf::from).collect()
             );
-            assert!(!files.reads.contains(&PathBuf::from("/selected/.cargo/config.toml")));
+            assert!(
+                !files
+                    .reads
+                    .contains(&PathBuf::from("/selected/.cargo/config.toml"))
+            );
         }
     }
 
