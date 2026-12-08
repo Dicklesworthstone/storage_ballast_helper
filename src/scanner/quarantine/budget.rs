@@ -8,6 +8,22 @@
 //! This bounds traversal work, not elapsed time. Directory inventory, record
 //! I/O, synchronization, and an individual kernel operation can still block.
 
+#[cfg(any(test, feature = "daemon"))]
+use super::{
+    DrainOutcome, QuarantineInventoryIssue, QuarantineRecord, QuarantineRecoveryFailure,
+    QuarantineStore,
+};
+#[cfg(any(test, feature = "daemon"))]
+use crate::core::errors::{Result, SbhError};
+#[cfg(any(test, feature = "daemon"))]
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashSet,
+    fs, io,
+    path::{Path, PathBuf},
+    time::Instant,
+};
+
 /// Traversal checkpoints shared by all payloads in one default drain call.
 ///
 /// Checkpoints occur before record attempts, payload lookup, descent,
@@ -52,6 +68,452 @@ impl PurgeBudget {
     }
 }
 
+#[cfg(any(test, feature = "daemon"))]
+pub(crate) struct StoreMaintenanceOutcome {
+    pub(crate) root: PathBuf,
+    pub(crate) reason: &'static str,
+    pub(crate) drained: DrainOutcome,
+}
+
+#[cfg(any(test, feature = "daemon"))]
+pub(crate) struct MaintenanceSweepOutcome {
+    pub(crate) held_bytes: Option<u64>,
+    pub(crate) stores: Vec<StoreMaintenanceOutcome>,
+    pub(crate) issues: Vec<QuarantineInventoryIssue>,
+}
+
+#[cfg(any(test, feature = "daemon"))]
+struct StoreInventory {
+    store: QuarantineStore,
+    identity: Option<(u64, u64)>,
+    records: Vec<QuarantineRecord>,
+    issues: Vec<QuarantineInventoryIssue>,
+}
+
+#[cfg(any(test, feature = "daemon"))]
+fn store_identity(path: &Path) -> io::Result<Option<(u64, u64)>> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if !metadata.file_type().is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "quarantine store is not a directory",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(Some((metadata.dev(), metadata.ino())))
+    }
+    #[cfg(not(unix))]
+    {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "quarantine capacity requires native store identities",
+        ))
+    }
+}
+
+#[cfg(any(test, feature = "daemon"))]
+fn read_inventory(store: &QuarantineStore, device: Option<u64>) -> Result<StoreInventory> {
+    let before = store_identity(store.root()).map_err(|error| SbhError::io(store.root(), error))?;
+    if let (Some(expected), Some((actual, _))) = (device, before)
+        && expected != actual
+    {
+        return Err(SbhError::io(
+            store.root(),
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "quarantine store changed filesystem",
+            ),
+        ));
+    }
+    let inventory = store.inventory()?;
+    let after = store_identity(store.root()).map_err(|error| SbhError::io(store.root(), error))?;
+    if before != after {
+        return Err(SbhError::io(
+            store.root(),
+            io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "quarantine store changed during inventory",
+            ),
+        ));
+    }
+    Ok(StoreInventory {
+        store: store.clone(),
+        identity: before,
+        records: inventory.records,
+        issues: inventory.issues,
+    })
+}
+
+#[cfg(any(test, feature = "daemon"))]
+fn inventory_issue(path: &Path, error: impl ToString) -> QuarantineInventoryIssue {
+    QuarantineInventoryIssue {
+        path: path.to_path_buf(),
+        error: error.to_string(),
+    }
+}
+
+#[cfg(any(test, feature = "daemon"))]
+fn ordered_records(inventories: &[StoreInventory]) -> Vec<(usize, usize)> {
+    let mut ordered: Vec<_> = inventories
+        .iter()
+        .enumerate()
+        .flat_map(|(store, inventory)| {
+            (0..inventory.records.len()).map(move |entry| (store, entry))
+        })
+        .collect();
+    ordered.sort_by(|&(left_store, left_entry), &(right_store, right_entry)| {
+        let left = &inventories[left_store].records[left_entry];
+        let right = &inventories[right_store].records[right_entry];
+        left.quarantined_at
+            .cmp(&right.quarantined_at)
+            .then_with(|| left.decision_id.cmp(&right.decision_id))
+            .then_with(|| {
+                inventories[left_store]
+                    .store
+                    .root()
+                    .cmp(inventories[right_store].store.root())
+            })
+    });
+    ordered
+}
+
+/// A cap is authority to discard still-recoverable data. Read-only renewal
+/// takes no store locks, so a concurrent undo cannot leave old peer bytes
+/// authorizing admission of another cap purge. Only this attempt's active
+/// recovery-state transition and its finalized removals may differ from the
+/// reviewed view. One admitted artifact retains cap authority for its bounded
+/// traversal; ongoing policy/native checks remain separate and live.
+#[cfg(any(test, feature = "daemon"))]
+fn cap_inventory_current(
+    inventories: &[StoreInventory],
+    completed: &HashSet<(usize, usize)>,
+    active: (usize, usize),
+    fresh: &QuarantineRecord,
+    current: &dyn Fn() -> bool,
+    recovery: &dyn Fn(&QuarantineRecoveryFailure),
+) -> std::result::Result<(), QuarantineInventoryIssue> {
+    for (index, reviewed) in inventories.iter().enumerate() {
+        if !current() {
+            return Err(inventory_issue(
+                reviewed.store.root(),
+                "quarantine sweep was cancelled",
+            ));
+        }
+        let renewed = read_inventory(
+            &reviewed.store,
+            reviewed.identity.map(|identity| identity.0),
+        )
+        .map_err(|error| {
+            if let Some(failure) =
+                QuarantineRecoveryFailure::from_error(&error, None, Instant::now())
+            {
+                recovery(&failure);
+            }
+            inventory_issue(reviewed.store.root(), error)
+        })?;
+        if renewed.identity != reviewed.identity || !renewed.issues.is_empty() {
+            return Err(inventory_issue(
+                reviewed.store.root(),
+                "quarantine capacity inventory became incomplete or changed identity",
+            ));
+        }
+        let expected = reviewed
+            .records
+            .iter()
+            .enumerate()
+            .filter(|(entry, _)| !completed.contains(&(index, *entry)))
+            .map(|(entry, record)| {
+                if active == (index, entry) {
+                    fresh
+                } else {
+                    record
+                }
+            });
+        if !expected.eq(renewed.records.iter()) {
+            return Err(inventory_issue(
+                reviewed.store.root(),
+                "quarantine capacity inventory changed; retain remaining entries for a fresh sweep",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Maintain all known stores of one monitored filesystem under one byte cap.
+/// TTL honors the caller's store rotation before the global oldest-first cap;
+/// both share one traversal budget.
+/// Zero work inventories only. Incomplete inventories permit independently
+/// verified expiry but never authorize cap-only removal or a complete held sum.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[cfg(any(test, feature = "daemon"))]
+pub(crate) fn sweep_maintenance_stores(
+    stores: &[QuarantineStore],
+    now_unix: u64,
+    cap_bytes: Option<u64>,
+    mut device: Option<u64>,
+    max_steps: usize,
+    current: &dyn Fn() -> bool,
+    select: &mut dyn FnMut(&QuarantineStore, &QuarantineRecord) -> bool,
+    gate: &mut dyn FnMut(&QuarantineStore, &QuarantineRecord) -> bool,
+    recovery: &mut dyn FnMut(&QuarantineRecoveryFailure),
+) -> MaintenanceSweepOutcome {
+    let recovery = RefCell::new(recovery);
+    let recovering = Cell::new(false);
+    let observe_recovery = |failure: &QuarantineRecoveryFailure| {
+        recovering.set(true);
+        (*recovery.borrow_mut())(failure);
+    };
+    let mut inventories: Vec<StoreInventory> = Vec::new();
+    let mut issues = Vec::new();
+    for store in stores {
+        if !current() {
+            issues.push(inventory_issue(
+                store.root(),
+                "quarantine sweep was cancelled",
+            ));
+            break;
+        }
+        match read_inventory(store, device) {
+            Ok(inventory) => {
+                if let Some(identity) = inventory.identity {
+                    device.get_or_insert(identity.0);
+                    if let Some(prior) = inventories
+                        .iter_mut()
+                        .find(|prior| prior.identity == Some(identity))
+                    {
+                        // An alias may not match the spelling recorded in a
+                        // manifest. Prefer a complete view of this same store,
+                        // never sum both names or discard distinct nested stores.
+                        if !prior.issues.is_empty() && inventory.issues.is_empty() {
+                            *prior = inventory;
+                        }
+                        continue;
+                    }
+                }
+                inventories.push(inventory);
+            }
+            Err(error) => {
+                if let Some(failure) =
+                    QuarantineRecoveryFailure::from_error(&error, None, Instant::now())
+                {
+                    observe_recovery(&failure);
+                }
+                issues.push(inventory_issue(store.root(), error));
+                if recovering.get() {
+                    break;
+                }
+            }
+        }
+    }
+    let mut outcomes: Vec<_> = inventories
+        .iter()
+        .map(|inventory| StoreMaintenanceOutcome {
+            root: inventory.store.root().to_path_buf(),
+            reason: "ttl",
+            drained: DrainOutcome::default(),
+        })
+        .collect();
+    let mut budget = PurgeBudget::bounded(max_steps);
+    let mut paused = HashSet::new();
+    let mut ttl_attempted = false;
+    if max_steps > 0 && !recovering.get() {
+        let expiry_order = inventories
+            .iter()
+            .enumerate()
+            .flat_map(|(index, inventory)| {
+                (0..inventory.records.len()).map(move |entry| (index, entry))
+            });
+        for (index, entry) in expiry_order {
+            let inventory = &inventories[index];
+            if !current() {
+                issues.push(inventory_issue(
+                    inventory.store.root(),
+                    "quarantine sweep was cancelled",
+                ));
+                break;
+            }
+            let record = &inventory.records[entry];
+            if record.expires_at > now_unix || paused.contains(&index) {
+                continue;
+            }
+            let out = &mut outcomes[index].drained;
+            if inventory.store.cooling_down(&record.decision_id, now_unix) {
+                out.skipped_stuck += 1;
+                continue;
+            }
+            ttl_attempted = true;
+            let keep_going = inventory.store.try_purge_with_receipts(
+                record,
+                now_unix,
+                out,
+                &mut budget,
+                &mut |fresh| select(&inventory.store, fresh),
+                &mut |fresh| gate(&inventory.store, fresh),
+                None,
+                Some(&mut |failure| observe_recovery(failure)),
+            );
+            if !keep_going {
+                paused.insert(index);
+            }
+            if budget.exhausted() || recovering.get() {
+                break;
+            }
+        }
+    }
+    // Idle sweeps parse once. Actual expiry can change recovery state as well
+    // as remove records, so renew the remaining view before deriving cap work.
+    if ttl_attempted && !recovering.get() {
+        for inventory in &mut inventories {
+            if !current() {
+                issues.push(inventory_issue(
+                    inventory.store.root(),
+                    "quarantine sweep was cancelled",
+                ));
+                break;
+            }
+            match read_inventory(&inventory.store, device) {
+                Ok(current) if current.identity == inventory.identity => {
+                    inventory.records = current.records;
+                    inventory.issues.extend(current.issues);
+                }
+                Ok(_) => issues.push(inventory_issue(
+                    inventory.store.root(),
+                    "quarantine store changed identity after expiry",
+                )),
+                Err(error) => {
+                    if let Some(failure) =
+                        QuarantineRecoveryFailure::from_error(&error, None, Instant::now())
+                    {
+                        observe_recovery(&failure);
+                    }
+                    issues.push(inventory_issue(inventory.store.root(), error));
+                    if recovering.get() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let mut held = inventories
+        .iter()
+        .flat_map(|inventory| &inventory.records)
+        .fold(0u64, |sum, record| sum.saturating_add(record.size_bytes));
+    let mut complete = issues.is_empty()
+        && inventories
+            .iter()
+            .all(|inventory| inventory.issues.is_empty())
+        && !recovering.get()
+        && current();
+    let mut completed = HashSet::new();
+    if complete
+        && max_steps > 0
+        && !budget.exhausted()
+        && let Some(cap) = cap_bytes
+        && held > cap
+    {
+        for (index, entry) in ordered_records(&inventories) {
+            if held <= cap || budget.exhausted() || recovering.get() {
+                break;
+            }
+            let inventory = &inventories[index];
+            let record = &inventory.records[entry];
+            if paused.contains(&index) {
+                continue;
+            }
+            let out = &mut outcomes[index].drained;
+            if inventory.store.cooling_down(&record.decision_id, now_unix) {
+                out.skipped_stuck += 1;
+                continue;
+            }
+            let before_entries = out.entries;
+            let before_completed = out.completed.len();
+            let before_bytes = out.bytes;
+            let mut invalidated = None;
+            let mut policy_denied = false;
+            // The native purge calls its gate at admission and after durable
+            // recovery-state revocation, before touching payload bytes. Later
+            // checkpoints keep policy live without reparsing every peer's
+            // manifest for each 64 unlinks of this already admitted artifact.
+            let mut admission_checks = 2;
+            let keep_going = inventory.store.try_purge_with_receipts(
+                record,
+                now_unix,
+                out,
+                &mut budget,
+                &mut |fresh| select(&inventory.store, fresh),
+                &mut |fresh| {
+                    if !gate(&inventory.store, fresh) {
+                        policy_denied = true;
+                        return false;
+                    }
+                    if admission_checks == 0 {
+                        return true;
+                    }
+                    admission_checks -= 1;
+                    match cap_inventory_current(
+                        &inventories,
+                        &completed,
+                        (index, entry),
+                        fresh,
+                        current,
+                        &observe_recovery,
+                    ) {
+                        Ok(()) => {
+                            let allowed = gate(&inventory.store, fresh);
+                            policy_denied |= !allowed;
+                            allowed
+                        }
+                        Err(issue) => {
+                            invalidated = Some(issue);
+                            false
+                        }
+                    }
+                },
+                None,
+                Some(&mut |failure| observe_recovery(failure)),
+            );
+            if out.completed.len() > before_completed {
+                completed.insert((index, entry));
+                held = held.saturating_sub(out.bytes.saturating_sub(before_bytes));
+                outcomes[index].reason = "size cap";
+            } else if out.entries > before_entries {
+                out.entries = before_entries;
+                out.deferred_entries += 1;
+                invalidated = Some(inventory_issue(
+                    inventory.store.root(),
+                    "reviewed quarantine entry disappeared without a completed purge",
+                ));
+            }
+            if let Some(issue) = invalidated {
+                complete = false;
+                issues.push(issue);
+                break;
+            }
+            if !keep_going {
+                // Changed selection and lock contention must not let stale
+                // peer totals authorize the next cap-only deletion. A policy
+                // hold alone does not turn a complete inventory into a gap.
+                complete &= policy_denied;
+                break;
+            }
+        }
+    }
+    for inventory in inventories {
+        issues.extend(inventory.issues);
+    }
+    MaintenanceSweepOutcome {
+        held_bytes: (complete && !recovering.get() && current()).then_some(held),
+        stores: outcomes,
+        issues,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -64,16 +526,276 @@ mod tests {
     use std::time::Duration;
 
     fn held_tree(base: &Path, id: &str, files: usize) -> (QuarantineStore, QuarantineRecord) {
+        retained_tree(base, id, files, 1234, Duration::ZERO)
+    }
+
+    fn retained_tree(
+        base: &Path,
+        id: &str,
+        files: usize,
+        bytes: u64,
+        ttl: Duration,
+    ) -> (QuarantineStore, QuarantineRecord) {
         let source = base.join(format!("artifact-{id}"));
         fs::create_dir_all(source.join("children")).unwrap();
         for i in 0..files {
             fs::write(source.join("children").join(format!("{i:04}")), b"held").unwrap();
         }
         let store = QuarantineStore::under(base);
-        let record = store
-            .quarantine(&source, id, 1234, Duration::ZERO, None)
-            .unwrap();
+        let record = store.quarantine(&source, id, bytes, ttl, None).unwrap();
         (store, record)
+    }
+
+    #[cfg(unix)]
+    fn maintain_stores(
+        stores: &[QuarantineStore],
+        cap: Option<u64>,
+        steps: usize,
+    ) -> MaintenanceSweepOutcome {
+        sweep_maintenance_stores(
+            stores,
+            super::super::now_secs(),
+            cap,
+            None,
+            steps,
+            &|| true,
+            &mut |_, _| true,
+            &mut |_, _| true,
+            &mut |_| panic!("healthy fixture must not enter filesystem recovery"),
+        )
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn aggregate_cap_uses_global_age_across_distinct_nested_stores() {
+        let temp = tempfile::tempdir().unwrap();
+        let outer = temp.path().join("outer");
+        let nested = outer.join("nested");
+        let (older_store, older) =
+            retained_tree(&nested, "a-old", 128, 40, Duration::from_hours(24));
+        let (younger_store, younger) =
+            retained_tree(&outer, "z-young", 1, 40, Duration::from_hours(24));
+
+        let swept = maintain_stores(&[younger_store, older_store], Some(50), DEFAULT_DRAIN_WORK);
+        assert_eq!(swept.held_bytes, Some(40));
+        assert!(swept.issues.is_empty());
+        let completed: Vec<_> = swept
+            .stores
+            .iter()
+            .flat_map(|store| &store.drained.completed)
+            .map(|completion| completion.record.decision_id.as_str())
+            .collect();
+        assert_eq!(completed, ["a-old"]);
+        assert!(!older.quarantine_path.exists());
+        assert_eq!(remaining_files(&younger), 1);
+        assert!(
+            swept
+                .stores
+                .iter()
+                .all(|store| store.drained.failures.is_empty())
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn aggregate_cap_counts_physical_store_aliases_once() {
+        let temp = tempfile::tempdir().unwrap();
+        let real = temp.path().join("real");
+        let alias = temp.path().join("alias");
+        let (store, record) = retained_tree(&real, "held", 1, 40, Duration::from_hours(24));
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let alias_store = QuarantineStore::under(&alias);
+        for stores in [
+            vec![alias_store.clone(), store.clone(), store.clone()],
+            vec![store.clone(), alias_store.clone(), store.clone()],
+        ] {
+            let swept = maintain_stores(&stores, Some(50), DEFAULT_DRAIN_WORK);
+            assert_eq!(swept.held_bytes, Some(40));
+            assert_eq!(swept.stores.len(), 1);
+            assert!(swept.issues.is_empty());
+            assert_eq!(swept.stores[0].drained.counts(), (0, 0));
+            assert_eq!(remaining_files(&record), 1);
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn incomplete_aggregate_inventory_allows_expiry_but_withholds_cap_and_total() {
+        let temp = tempfile::tempdir().unwrap();
+        let first = temp.path().join("first");
+        let (store, held) = retained_tree(&first, "held", 1, 40, Duration::from_hours(24));
+        let (_, damaged) = retained_tree(&first, "damaged", 1, 40, Duration::from_hours(24));
+        fs::write(store.record_path("damaged"), b"{broken").unwrap();
+        let (expired_store, expired) = retained_tree(
+            &temp.path().join("second"),
+            "expired",
+            1,
+            40,
+            Duration::ZERO,
+        );
+        let stores = [store, expired_store];
+
+        let observed = maintain_stores(&stores, Some(0), 0);
+        assert_eq!(observed.held_bytes, None);
+        assert!(!observed.issues.is_empty());
+        assert!(expired.quarantine_path.exists());
+
+        let swept = maintain_stores(&stores, Some(0), DEFAULT_DRAIN_WORK);
+        assert_eq!(swept.held_bytes, None);
+        assert!(!swept.issues.is_empty());
+        assert!(!expired.quarantine_path.exists());
+        assert_eq!(remaining_files(&held), 1);
+        assert_eq!(remaining_files(&damaged), 1);
+        assert_eq!(
+            swept
+                .stores
+                .iter()
+                .map(|store| store.drained.bytes)
+                .sum::<u64>(),
+            40
+        );
+        for store in &stores {
+            assert!(store.stuck_entries().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn aggregate_expiry_shares_work_and_honors_next_store_rotation() {
+        let temp = tempfile::tempdir().unwrap();
+        let (first_store, first) = held_tree(&temp.path().join("first"), "a", 96);
+        let (second_store, second) = held_tree(&temp.path().join("second"), "b", 96);
+        let swept = maintain_stores(&[first_store.clone(), second_store.clone()], None, 32);
+        let first_remaining = remaining_files(&first);
+        assert!(first_remaining > 0 && first_remaining < 96);
+        assert_eq!(remaining_files(&second), 96);
+        assert!(
+            swept
+                .stores
+                .iter()
+                .any(|store| store.drained.budget_exhausted)
+        );
+        assert!(
+            swept
+                .stores
+                .iter()
+                .all(|store| store.drained.counts() == (0, 0))
+        );
+
+        let rotated = maintain_stores(&[second_store, first_store], None, 32);
+        assert_eq!(remaining_files(&first), first_remaining);
+        let second_remaining = remaining_files(&second);
+        assert!(second_remaining > 0 && second_remaining < 96);
+        assert!(
+            rotated
+                .stores
+                .iter()
+                .all(|store| store.drained.counts() == (0, 0))
+        );
+        assert_eq!(rotated.held_bytes, Some(2468));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn aggregate_cap_does_not_reuse_peer_bytes_after_concurrent_undo() {
+        for after_admission in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let (first_store, first) = retained_tree(
+                &temp.path().join("first"),
+                "a",
+                128,
+                40,
+                Duration::from_hours(24),
+            );
+            let (peer_store, peer) = retained_tree(
+                &temp.path().join("peer"),
+                "b",
+                1,
+                40,
+                Duration::from_hours(24),
+            );
+            let (last_store, last) = retained_tree(
+                &temp.path().join("last"),
+                "c",
+                1,
+                40,
+                Duration::from_hours(24),
+            );
+            let mut restored = false;
+            let swept = sweep_maintenance_stores(
+                &[first_store.clone(), peer_store.clone(), last_store.clone()],
+                super::super::now_secs(),
+                Some(0),
+                None,
+                DEFAULT_DRAIN_WORK,
+                &|| true,
+                &mut |_, _| true,
+                &mut |_, fresh| {
+                    if fresh.decision_id == "a"
+                        && !restored
+                        && (!after_admission || remaining_files(fresh) < 128)
+                    {
+                        // This is a different store from the active locked
+                        // purge. No nested acquisition of its own lock.
+                        peer_store.restore("b", false).unwrap();
+                        restored = true;
+                    }
+                    true
+                },
+                &mut |_| panic!("undo is not a filesystem recovery failure"),
+            );
+            assert!(restored);
+            assert_eq!(swept.held_bytes, None);
+            assert!(!swept.issues.is_empty());
+            let completed = swept
+                .stores
+                .iter()
+                .map(|store| store.drained.completed.len())
+                .sum::<usize>();
+            assert_eq!(completed, usize::from(after_admission));
+            assert_eq!(
+                swept
+                    .stores
+                    .iter()
+                    .map(|store| store.drained.bytes)
+                    .sum::<u64>(),
+                if after_admission { 40 } else { 0 }
+            );
+            assert_eq!(first.quarantine_path.exists(), !after_admission);
+            assert_eq!(remaining_files(&last), 1);
+            assert!(peer.original_path.join("children/0000").exists());
+            if !after_admission {
+                assert_eq!(remaining_files(&first), 128);
+                assert_eq!(
+                    first_store.record("a").unwrap().unwrap().recovery_state,
+                    RecoveryState::Intact
+                );
+            }
+            for store in [&first_store, &peer_store, &last_store] {
+                assert!(store.stuck_entries().unwrap().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn aggregate_inventory_refuses_a_store_on_a_different_observed_device() {
+        let temp = tempfile::tempdir().unwrap();
+        let (store, record) = held_tree(temp.path(), "held", 1);
+        let swept = sweep_maintenance_stores(
+            &[store],
+            super::super::now_secs(),
+            Some(0),
+            Some(record.device_id.wrapping_add(1)),
+            DEFAULT_DRAIN_WORK,
+            &|| true,
+            &mut |_, _| panic!("foreign store cannot admit a record"),
+            &mut |_, _| panic!("foreign store cannot mutate"),
+            &mut |_| panic!("device mismatch is not a filesystem recovery failure"),
+        );
+        assert_eq!(swept.held_bytes, None);
+        assert_eq!(swept.issues.len(), 1);
+        assert_eq!(remaining_files(&record), 1);
     }
 
     fn remaining_files(record: &QuarantineRecord) -> usize {

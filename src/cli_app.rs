@@ -17440,7 +17440,7 @@ fn undo_list_report(
         "uncertain_entries": uncertain_entries,
         "inventory_complete": inventory_errors.is_empty(),
         "inventory_errors": inventory_errors.iter().map(|(path, error)| json!({
-            "path": path,
+            "path": path.to_string_lossy(),
             "error": error,
         })).collect::<Vec<_>>(),
         "held": held.iter().map(|(store, record)| json!({

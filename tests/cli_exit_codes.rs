@@ -2178,6 +2178,42 @@ fn undo_partial_inventory_lists_healthy_entries_and_blocks_bulk_restore_before_m
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn undo_partial_inventory_json_reports_non_utf8_metadata_names() {
+    use std::os::unix::ffi::OsStringExt;
+    use storage_ballast_helper::scanner::quarantine::QuarantineStore;
+
+    let directory = tempfile::tempdir().unwrap();
+    let (root, healthy) = quarantined_emergency_fixture(directory.path(), 3);
+    let malformed = QuarantineStore::under(&root)
+        .root()
+        .join(std::ffi::OsString::from_vec(b"invalid-\xff.json".to_vec()));
+    fs::write(&malformed, b"{}").unwrap();
+    let output = undo_fixture_command(
+        directory.path(),
+        &directory.path().join("missing.toml"),
+        &["--list", "--root", root.to_str().unwrap()],
+    );
+    assert_eq!(output.status.code(), Some(4), "{output:?}");
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["inventory_complete"], false);
+    assert_eq!(report["held"][0]["decision_id"], healthy.decision_id);
+    assert!(
+        report["inventory_errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|issue| issue["path"].as_str() == Some(malformed.to_string_lossy().as_ref()))
+    );
+    assert_eq!(fs::read(&malformed).unwrap(), b"{}");
+    assert_eq!(
+        fs::read(healthy.quarantine_path.join("a.o")).unwrap(),
+        b"obj"
+    );
+    assert!(!healthy.original_path.exists());
+}
+
 /// Bulk undo must return the original parent object before restoring a child
 /// that was held separately, including paths selected through root aliases.
 #[cfg(unix)]

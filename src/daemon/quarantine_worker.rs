@@ -14,7 +14,9 @@ use super::{
     thread,
 };
 
-use crate::scanner::quarantine::QuarantineRecoveryFailure;
+use crate::scanner::quarantine::{
+    DEFAULT_DRAIN_WORK, DrainOutcome, QuarantineRecoveryFailure, sweep_maintenance_stores,
+};
 
 #[derive(Clone)]
 struct SweepLease {
@@ -134,7 +136,7 @@ impl SweepTask {
 struct SweepResult {
     held_bytes: Option<u64>,
     attempted: bool,
-    visited_roots: usize,
+    next_root_advance: usize,
     finished_at: Option<Instant>,
     authorized_at_finish: bool,
     recovery_incidents: Vec<RecoveryIncident>,
@@ -228,7 +230,7 @@ impl QuarantineSweeper {
                 running
                     .task
                     .first_root
-                    .saturating_add(result.visited_roots.max(1)),
+                    .saturating_add(result.next_root_advance.max(1)),
             );
         }
         if !result.recovery_incidents.is_empty() {
@@ -726,6 +728,120 @@ impl QuarantineSweepContext {
         Ok(())
     }
 
+    fn record_drain(&self, task: &SweepTask, root: &Path, why: &str, mut drained: DrainOutcome) {
+        for completion in drained.completed.drain(..) {
+            if let Some(relief) = &task.tick.ram_reclaim {
+                relief.record_unlinked_bytes(completion.record.size_bytes);
+            }
+            if let Some(relief) = &task.tick.inode_reclaim {
+                relief.record_unlinked();
+            }
+            self.regret.note_quarantine_purged(&completion);
+            self.logger
+                .send(ActivityEvent::QuarantinePurged(Box::new(completion)));
+        }
+        if drained.entries > 0 {
+            let message = format!(
+                "quarantine under {} drained {} entr{} ({} bytes) for {why} at {:?}",
+                root.display(),
+                drained.entries,
+                if drained.entries == 1 { "y" } else { "ies" },
+                drained.bytes,
+                task.tick.response.level,
+            );
+            eprintln!("[SBH-QUARANTINE] {message}");
+            self.logger.send(ActivityEvent::Info { message });
+        }
+        for failure in drained.new_failures() {
+            let message = format!(
+                "quarantine entry {} under {} will not unlink: {} ({})",
+                failure.decision_id,
+                root.display(),
+                failure.error,
+                failure.path.display(),
+            );
+            eprintln!("[SBH-QUARANTINE] {message}");
+            self.logger.send(ActivityEvent::Error {
+                code: failure.code.clone(),
+                message,
+            });
+        }
+    }
+
+    fn run_maintenance(
+        &self,
+        task: &SweepTask,
+        lease: Option<&SweepLease>,
+        now_unix: u64,
+        cap_bytes: Option<u64>,
+        allow_mutation: bool,
+    ) -> SweepResult {
+        let stores: Vec<_> = task
+            .roots
+            .iter()
+            .map(|root| QuarantineStore::under(root))
+            .collect();
+        let approved_mode = self.policy.lock().mode();
+        let mut recovery_incidents = Vec::new();
+        let swept = sweep_maintenance_stores(
+            &stores,
+            now_unix,
+            cap_bytes,
+            task.tick.device_id,
+            if allow_mutation {
+                DEFAULT_DRAIN_WORK
+            } else {
+                0
+            },
+            &|| self.current(lease),
+            &mut |_, record| {
+                self.current(lease)
+                    && self.authorize_record_policy(record).is_ok()
+                    && self.current(lease)
+            },
+            &mut |store, _| {
+                self.current(lease)
+                    && self
+                        .authorize_maintenance(
+                            task.mount(),
+                            store.root(),
+                            task.tick.response.level,
+                            approved_mode,
+                        )
+                        .is_ok()
+                    && self.current(lease)
+            },
+            &mut |failure| {
+                recovery_incidents.push(self.publish_recovery_failure(failure));
+            },
+        );
+        for store in swept.stores {
+            self.record_drain(task, &store.root, store.reason, store.drained);
+        }
+        if let Some(issue) = swept.issues.first() {
+            let message = format!(
+                "quarantine inventory on {} is incomplete ({} issue(s)); first issue at {}: {}; total held bytes are unknown and size-cap purges are deferred",
+                task.mount().display(),
+                swept.issues.len(),
+                issue.path.display(),
+                issue.error,
+            );
+            eprintln!("[SBH-QUARANTINE] {message}");
+            self.logger.send(ActivityEvent::Info { message });
+        }
+        SweepResult {
+            held_bytes: swept.held_bytes,
+            attempted: allow_mutation && !stores.is_empty(),
+            // Reading every store does not mean the shared work budget reached
+            // every store's expired payloads. Rotate one root so a large first
+            // store cannot starve its peers on every maintenance pass.
+            next_root_advance: 1,
+            finished_at: Some(Instant::now()),
+            authorized_at_finish: self.current(lease),
+            recovery_incidents,
+        }
+    }
+
     #[allow(clippy::too_many_lines)]
     fn run(&self, task: &SweepTask, lease: Option<&SweepLease>) -> SweepResult {
         let mut result = SweepResult::default();
@@ -739,14 +855,37 @@ impl QuarantineSweepContext {
             .platform
             .fs_stats(task.mount())
             .ok()
+            .filter(|stats| {
+                stats.mount_point == task.mount()
+                    && !stats.is_readonly
+                    && stats.total_bytes > 0
+                    && stats.free_bytes <= stats.total_bytes
+                    && stats.available_bytes <= stats.free_bytes
+            })
             .map(|stats| (stats.total_bytes / 100).saturating_mul(u64::from(task.cap_pct)));
+        let approved_mode = self.policy.lock().mode();
+        let allow_mutation = task.allow_mutation
+            && approved_mode == ActiveMode::Enforce
+            && !self.scanner.read().dry_run
+            && (task.tick.inode_reclaim.is_some()
+                || !self.executor.compression_first.defers_mount(
+                    task.mount(),
+                    task.tick.response.level,
+                    Instant::now(),
+                ));
+        if !task.pressured() || !allow_mutation {
+            // The configured cap belongs to this monitored filesystem, not
+            // independently to each root. The same aggregate inventory also
+            // keeps observation-only totals honest and deduplicates aliases.
+            return self.run_maintenance(task, lease, now_unix, cap_bytes, allow_mutation);
+        }
         let mut held = Some(0_u64);
         for root in &task.roots {
             if !self.current(lease) {
                 held = None;
                 break;
             }
-            result.visited_roots += 1;
+            result.next_root_advance += 1;
             let store = QuarantineStore::under(root);
             let approved_mode = self.policy.lock().mode();
             if !task.allow_mutation
@@ -759,8 +898,15 @@ impl QuarantineSweepContext {
                         Instant::now(),
                     ))
             {
-                match store.held_bytes() {
-                    Ok(bytes) => held = held.map(|sum| sum.saturating_add(bytes)),
+                match store.inventory() {
+                    Ok(inventory) if inventory.is_complete() => {
+                        let bytes = inventory
+                            .records
+                            .iter()
+                            .fold(0u64, |sum, record| sum.saturating_add(record.size_bytes));
+                        held = held.map(|sum| sum.saturating_add(bytes));
+                    }
+                    Ok(_) => held = None,
                     Err(error) => {
                         held = None;
                         if let Some(failure) =
@@ -775,11 +921,6 @@ impl QuarantineSweepContext {
                 }
                 continue;
             }
-            let mode = if task.pressured() {
-                QuarantineSweepMode::Pressure
-            } else {
-                QuarantineSweepMode::Maintenance { cap_bytes }
-            };
             result.attempted = true;
             let mut active_record = None;
             let mut admitted_artifacts = 0usize;
@@ -817,75 +958,21 @@ impl QuarantineSweepContext {
                     .is_ok()
                     && self.current(lease)
             };
-            let maintenance_select = |record: &QuarantineRecord| {
-                self.current(lease)
-                    && self.authorize_record_policy(record).is_ok()
-                    && self.current(lease)
-            };
-            let maintenance_gate = |_: &QuarantineRecord| {
-                self.current(lease)
-                    && self
-                        .authorize_maintenance(
-                            task.mount(),
-                            store.root(),
-                            task.tick.response.level,
-                            approved_mode,
-                        )
-                        .is_ok()
-                    && self.current(lease)
-            };
             let mut recovery_incident = None;
             match store.sweep_with_filters_gates_and_recovery(
                 now_unix,
-                mode,
+                QuarantineSweepMode::Pressure,
                 select,
                 gate,
-                maintenance_select,
-                maintenance_gate,
+                |_| false,
+                |_| false,
                 |failure| {
                     recovery_incident = Some(self.publish_recovery_failure(failure));
                 },
             ) {
                 Ok(swept) => {
                     held = held.map(|sum| sum.saturating_add(swept.held_bytes));
-                    let (why, mut drained) = (swept.reason, swept.drained);
-                    for completion in drained.completed.drain(..) {
-                        if let Some(relief) = &task.tick.ram_reclaim {
-                            relief.record_unlinked_bytes(completion.record.size_bytes);
-                        }
-                        if let Some(relief) = &task.tick.inode_reclaim {
-                            relief.record_unlinked();
-                        }
-                        self.regret.note_quarantine_purged(&completion);
-                        self.logger
-                            .send(ActivityEvent::QuarantinePurged(Box::new(completion)));
-                    }
-                    if drained.entries > 0 {
-                        let message = format!(
-                            "quarantine under {} drained {} entr{} ({} bytes) for {why} at {:?}",
-                            root.display(),
-                            drained.entries,
-                            if drained.entries == 1 { "y" } else { "ies" },
-                            drained.bytes,
-                            task.tick.response.level,
-                        );
-                        eprintln!("[SBH-QUARANTINE] {message}");
-                        self.logger.send(ActivityEvent::Info { message });
-                    }
-                    for failure in drained.new_failures() {
-                        let message = format!(
-                            "quarantine entry {} under {} will not unlink: {} ({})",
-                            failure.decision_id,
-                            root.display(),
-                            failure.error,
-                            failure.path.display(),
-                        );
-                        eprintln!("[SBH-QUARANTINE] {message}");
-                        self.logger.send(ActivityEvent::Error {
-                            code: failure.code.clone(),
-                            message,
-                        });
-                    }
+                    self.record_drain(task, root, swept.reason, swept.drained);
                 }
                 Err(error) => {
                     held = None;
@@ -903,6 +990,17 @@ impl QuarantineSweepContext {
                 held = None;
                 break;
             }
+        }
+        if held.is_some() && self.current(lease) {
+            // Pressure selection deliberately retains its record-specific
+            // recovery authority. Its best-effort record projection cannot
+            // prove the remaining total when damaged metadata exists, so
+            // publish a fresh complete, alias-deduplicated inventory instead.
+            let inventory = self.run_maintenance(task, lease, now_unix, None, false);
+            held = inventory.held_bytes;
+            result
+                .recovery_incidents
+                .extend(inventory.recovery_incidents);
         }
         result.held_bytes = held;
         result.finished_at = Some(Instant::now());
@@ -1111,6 +1209,73 @@ mod tests {
                 let _ = logger.join();
             }
         }
+    }
+
+    #[test]
+    fn maintenance_enforces_one_volume_cap_across_configured_roots() {
+        let mut fixture = Fixture::new(false);
+        let peer = fixture.directory.path().join("peer");
+        fs::create_dir(&peer).unwrap();
+        let mut config = fixture.daemon.config.clone();
+        config.scanner.root_paths.push(peer.clone());
+        config.scanner.quarantine_max_bytes_pct = 5;
+        fixture.daemon.apply_config_reload(Ok(config));
+
+        // Each root holds 4% of the mocked 100 GiB volume. Only their combined
+        // 8% exceeds its 5% cap; traversal order puts the younger store first.
+        let old_source = peer.join("old.o");
+        fs::write(&old_source, b"old").unwrap();
+        let old = QuarantineStore::under(&peer)
+            .quarantine(
+                &old_source,
+                "a-old",
+                4 << 30,
+                Duration::from_hours(24),
+                None,
+            )
+            .unwrap();
+        let new_source = fixture.root.join("new.o");
+        fs::write(&new_source, b"new").unwrap();
+        let new = QuarantineStore::under(&fixture.root)
+            .quarantine(
+                &new_source,
+                "z-new",
+                4 << 30,
+                Duration::from_hours(24),
+                None,
+            )
+            .unwrap();
+        let tick = fixture.tick(PressureLevel::Green, Path::new("/"));
+        let completion = QuarantineSweepContext::new(&fixture.daemon).run_inline(
+            &tick,
+            vec![fixture.root.clone(), peer],
+            &fixture.daemon.config,
+        );
+        assert!(completion.attempted);
+        assert_eq!(completion.held_bytes, Some(4 << 30));
+        assert!(completion.recovery_incidents.is_empty());
+        assert!(!old.quarantine_path.exists());
+        assert_eq!(fs::read(&new.quarantine_path).unwrap(), b"new");
+    }
+
+    #[test]
+    fn pressure_drain_does_not_report_damaged_retention_as_empty() {
+        let fixture = Fixture::new(true);
+        let damaged = fixture.hold("damaged", "RustTarget", Duration::from_hours(24));
+        let healthy = fixture.hold("healthy", "RustTarget", Duration::from_hours(24));
+        let store = QuarantineStore::under(&fixture.root);
+        fs::write(store.root().join("damaged.json"), b"{broken").unwrap();
+
+        let completion = fixture.sweep(true);
+        assert!(completion.attempted);
+        assert_eq!(completion.held_bytes, None);
+        assert!(completion.recovery_incidents.is_empty());
+        assert!(!healthy.quarantine_path.exists());
+        assert_eq!(
+            fs::read(damaged.quarantine_path.join("payload.bin")).unwrap(),
+            b"retained"
+        );
+        assert!(store.stuck_entries().unwrap().is_empty());
     }
 
     #[test]

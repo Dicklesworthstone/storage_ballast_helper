@@ -35,6 +35,8 @@ mod safety;
 
 pub use budget::DEFAULT_DRAIN_WORK;
 use budget::PurgeBudget;
+#[cfg(feature = "daemon")]
+pub(crate) use budget::sweep_maintenance_stores;
 #[cfg(all(target_os = "linux", any(test, feature = "daemon")))]
 pub(crate) use safety::mount_id as descriptor_mount_id;
 #[cfg(unix)]

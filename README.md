@@ -1750,7 +1750,7 @@ Quarantined space is reclaimable on demand:
 
 | Condition | What happens |
 | --- | --- |
-| Green or Yellow | Background sweeps are due once a minute. They remove entries older than `scanner.quarantine_ttl_hours` and cap the store at `scanner.quarantine_max_bytes_pct` of the volume (oldest first). |
+| Green or Yellow | Background sweeps are due once a minute. They remove entries older than `scanner.quarantine_ttl_hours`, then apply one `scanner.quarantine_max_bytes_pct` limit across the configured stores on the monitored mount (oldest first across stores). |
 | Orange, Red, Critical | A bounded background sweep gives existing quarantine the first opportunity to reclaim space on its filesystem. Fresh cleanup resumes when that opportunity ends; new candidates are removed for good (`Unlink`). |
 | `sbh emergency` | Drains selected quarantined artifacts before scanning, including matching entries in same-filesystem ancestor stores. |
 
@@ -1758,6 +1758,14 @@ Daemon quarantine sweeps respect the live policy and dry-run setting. Canary,
 Observe, FallbackSafe, and dry-run retain quarantined payloads while still
 reporting their held bytes. Normal TTL/cap and pressure-driven purges require
 Enforce mode.
+
+Aliases of the same physical quarantine store count once; distinct nested
+stores contribute separately. Expiry and capacity cleanup share one traversal
+budget, and successive sweeps rotate the first store considered for expiry.
+Unreadable or damaged inventory leaves the total unknown and defers capacity
+cleanup, while independently verified expired entries remain eligible. Each
+capacity purge renews the peer inventory before admission, so a concurrent
+restore cannot authorize the next purge using stale retained-byte estimates.
 
 Automatic inventory and purge use one retained worker. Only its admitted
 filesystem receives a cleanup hold; queued sweeps cannot hold other disks.
@@ -1831,6 +1839,13 @@ cannot be updated in this mode. Without `--root` or `--path`, fix the configurat
 before using an ID, `--list`, or `--all-since`. Legacy IDs retain their exact case;
 uppercase input for a generated hexadecimal ID is accepted only if there is no
 exact matching held entry.
+
+Damaged metadata does not hide healthy recovery choices. `undo --list` shows
+the readable entries, reports inspection errors, and exits **4** when coverage
+is incomplete. Its JSON includes `inventory_complete` and `inventory_errors`,
+with `held_bytes: null` when the total is unknown. `--all-since` requires a
+complete inventory before restoring anything; an explicit healthy decision ID
+or original path can still be restored despite an unrelated damaged entry.
 
 Recovery completeness survives daemon restarts. New entries start with a
 durable intact witness; before a purge may unlink anything, the store records
@@ -3150,7 +3165,15 @@ Configure under `[system_tuning]` (see the config example) or via `SBH_SYSTEM_TU
 
 `sbh uninstall` deliberately does **not** revert this tuning — the byte limits are a beneficial host setting that should outlive sbh, and undoing them would silently reintroduce the write-burst stalls. Run `sudo sbh tune --revert-writeback` first if you want the original `vm.dirty_*` behavior back.
 
-**Reserve sizing from observed bursts.** The daemon also measures, per mount, how much used space grows inside each *reaction window* (an EWMA of poll + scan + reclaim latency, five-minute prior) and keeps those samples in a t-digest persisted as `burst_stats.bin` beside `state.json`. The reserve a mount needs is the 0.99 quantile of the windows: the digest's quantile after 50 windows, a generalized Pareto tail extrapolated from the exceedances above the 0.9 quantile from 10 windows, and never less than two ballast files. `sbh tune` turns it into `file_count = ceil(reserve / file_size)` (`ballast.file_count` for a single pool without an override, otherwise `ballast.overrides.<mount>.file_count`, which `--apply` writes), `sbh doctor --system` reports `ballast.reserve_coverage` and FAILs when a pool's releasable bytes fall short, `sbh status` shows the required bytes with the estimate method and window count, and `state.json` carries `reserve_state.burst` per mount (`recommended_bytes`, `q99_bytes`, `windows`, `reaction_window_secs`, `method`, and `horizon_minutes`, how long the present reserve buys at the burst rate).
+**Reserve sizing from observed bursts.** The daemon also measures, per mount, how much used space grows inside each *reaction window* (a separate per-mount EWMA of poll + queued scan + completed reclaim latency, five-minute prior) and keeps those samples in a t-digest persisted as `burst_stats.bin` beside `state.json`. The reserve a mount needs is the 0.99 quantile of the windows: the digest's quantile after 50 windows, a generalized Pareto tail extrapolated from the exceedances above the 0.9 quantile from 10 windows, and never less than two ballast files. `sbh tune` turns it into `file_count = ceil(reserve / file_size)` (`ballast.file_count` for a single pool without an override, otherwise `ballast.overrides.<mount>.file_count`, which `--apply` writes), `sbh doctor --system` reports `ballast.reserve_coverage` and FAILs when a pool's releasable bytes fall short, `sbh status` shows the required bytes with the estimate method and window count, and `state.json` carries `reserve_state.burst` per mount (`recommended_bytes`, `q99_bytes`, `windows`, `reaction_window_secs`, `method`, and `horizon_minutes`, how long the present reserve buys at the burst rate).
+
+Reaction timing follows the original automatic pressure request through its
+queue and accepts at most one sample after a completed native removal batch
+reports positive measured free-space gain on that same mount. Preview,
+quarantine, failed, interrupted, and unmeasured batches do not shorten the
+window. Full batch completion conservatively bounds the time to first relief.
+The older cache format with one global timing window is ignored on upgrade;
+each mount starts from the prior until it has its own accepted measurements.
 
 With `ballast.auto_provision = true`, completed native windows from the current daemon run also raise the physical pool's live provisioning target. The configured count remains a minimum, learned counts are capped at 100,000 files, and aliases of the same filesystem contribute their largest estimate rather than separate reserves. Growth uses the existing cooldown, one-file refill pacing, and per-file headroom checks. A smaller estimate does not remove existing reserve files or rewrite the configuration. Historical snapshots remain advisory until the current process has measured its own windows, so old mounts or older uncensored samples cannot automatically allocate space. Samples pause during reserve work; actual or uncertain allocations discard the unfinished window, while proven no-op validations preserve it. Delayed samples and telemetry outages cannot turn the daemon's own refill into another demand for reserve.
 
