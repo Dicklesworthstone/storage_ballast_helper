@@ -9,8 +9,8 @@ use std::io;
 use std::path::PathBuf;
 
 use super::{Limits, ProcessAccess};
-use crate::platform::build_environment::{CacheLayout, Tool};
-use crate::platform::build_invocation;
+use crate::platform::build_environment::{self, CacheLayout, Tool};
+use crate::platform::{build_invocation, cargo_config};
 use crate::platform::process_arguments::darwin_arguments;
 use crate::platform::swiftpm;
 
@@ -42,6 +42,7 @@ pub(super) fn collect_with(
     let mut directories = BTreeSet::new();
     let mut path_bytes = 0_usize;
     let mut complete = true;
+    let mut configurations = cargo_config::Resolver::default();
     let mut swift_packages = swiftpm::Resolver::default();
     'processes: for (seen, pid) in pids.into_iter().enumerate() {
         if seen >= limits.pids || !in_budget() {
@@ -119,6 +120,37 @@ pub(super) fn collect_with(
             arguments.environment,
             cwd.as_deref(),
         );
+        if tool == Tool::Rust && cargo_config::is_cargo(arguments.argv) {
+            // A build can wait for downloads or a cache lock before opening
+            // any output. Configured and default output scopes must protect
+            // its whole tree during that descriptor-free interval too.
+            let evidence = configurations.observe(
+                arguments.argv,
+                arguments.environment,
+                cwd.as_deref(),
+                Some(before.real_uid),
+                |path, limit| {
+                    if in_budget() {
+                        access.configuration(path, limit)
+                    } else {
+                        Err(io::ErrorKind::TimedOut.into())
+                    }
+                },
+            );
+            complete &= evidence.complete;
+            for directory in evidence.directories {
+                if !paths.contains(&directory) {
+                    paths.push(directory);
+                }
+            }
+        }
+        if tool == Tool::Rust
+            && build_environment::unresolved_cargo_build_directory(arguments.environment)
+        {
+            // Cargo expands these templates from its workspace context. An
+            // omitted unresolved path is missing evidence, not an idle scope.
+            complete = false;
+        }
         if matches!(tool, Tool::Swift | Tool::SwiftPm) {
             let evidence = swift_packages.observe(
                 tool,
@@ -173,6 +205,7 @@ mod tests {
         name: Vec<u8>,
         raw: Vec<u8>,
         cwd: Option<PathBuf>,
+        real_uid: u32,
     }
 
     struct Fixture {
@@ -183,6 +216,10 @@ mod tests {
         now: Cell<Instant>,
         step: Duration,
         discovery_time: Duration,
+        configurations: BTreeMap<PathBuf, Vec<u8>>,
+        configuration_reads: RefCell<Vec<PathBuf>>,
+        denied_configuration: Option<PathBuf>,
+        configuration_time: Duration,
     }
 
     impl Default for Fixture {
@@ -195,6 +232,10 @@ mod tests {
                 now: Cell::new(Instant::now()),
                 step: Duration::ZERO,
                 discovery_time: Duration::ZERO,
+                configurations: BTreeMap::new(),
+                configuration_reads: RefCell::new(Vec::new()),
+                denied_configuration: None,
+                configuration_time: Duration::ZERO,
             }
         }
     }
@@ -212,6 +253,7 @@ mod tests {
                     name: name.as_bytes().to_vec(),
                     raw,
                     cwd: Some("/workspace".into()),
+                    real_uid: 1000,
                 },
             );
         }
@@ -238,6 +280,23 @@ mod tests {
         fn collect(&self, limits: Limits) -> (Vec<(i32, PathBuf)>, bool) {
             collect_with(self, 99, limits)
         }
+
+        fn invocation(&mut self, pid: i32, name: &str, args: &[&str], env: &[u8]) {
+            self.add(pid, name, env);
+            let mut raw = i32::try_from(args.len()).unwrap().to_ne_bytes().to_vec();
+            raw.extend_from_slice(b"/usr/bin/build-tool\0\0");
+            for arg in args {
+                raw.extend_from_slice(arg.as_bytes());
+                raw.push(0);
+            }
+            raw.extend_from_slice(env);
+            self.processes.get_mut(&pid).unwrap().raw = raw;
+        }
+
+        fn configuration(&mut self, path: &str, content: &str) {
+            self.configurations
+                .insert(path.into(), content.as_bytes().to_vec());
+        }
     }
 
     impl ProcessAccess for Fixture {
@@ -252,6 +311,7 @@ mod tests {
                 pid,
                 started: (100 + u64::from(self.changed == Some(pid) && count > 1), 0),
                 name: self.processes[&pid].name.clone(),
+                real_uid: self.processes[&pid].real_uid,
             })
         }
         fn arguments(&self, pid: i32) -> io::Result<Vec<u8>> {
@@ -268,6 +328,19 @@ mod tests {
         fn now(&self) -> Instant {
             self.now.get()
         }
+
+        fn configuration(&self, path: &std::path::Path, limit: usize) -> io::Result<Vec<u8>> {
+            self.configuration_reads.borrow_mut().push(path.to_path_buf());
+            self.now.set(self.now.get() + self.configuration_time);
+            if self.denied_configuration.as_deref() == Some(path) {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            let raw = self.configurations.get(path).ok_or(io::ErrorKind::NotFound)?;
+            if raw.len() > limit {
+                return Err(io::Error::other("configuration exceeds the read allowance"));
+            }
+            Ok(raw.clone())
+        }
     }
 
     #[test]
@@ -276,6 +349,160 @@ mod tests {
         assert_eq!(fixture.collect(Limits::default()), (Vec::new(), true));
         fixture.fault = Some((0, "pids", 0, libc::EACCES));
         assert_eq!(fixture.collect(Limits::default()), (Vec::new(), false));
+    }
+
+    #[test]
+    fn cargo_configuration_and_manifest_outputs_protect_descriptor_free_builds() {
+        let mut fixture = Fixture::default();
+        fixture.invocation(
+            41,
+            "cargo",
+            &["cargo", "build", "--manifest-path=/selected/Cargo.toml"],
+            b"HOME=/builder\0",
+        );
+        fixture.configuration(
+            "/workspace/.cargo/config.toml",
+            "[build]\nbuild-dir='intermediate'",
+        );
+        fixture.configuration(
+            "/builder/.cargo/config.toml",
+            "[build]\nbuild-dir='/shared/objects'",
+        );
+        fixture.configuration("/selected/Cargo.toml", "[package]\nname='example'\nversion='0.1.0'");
+        fixture.configuration(
+            "/selected/.cargo/config.toml",
+            "[build]\nbuild-dir='/wrong-configuration-base'",
+        );
+        let (paths, complete) = fixture.collect(Limits::default());
+        assert!(complete);
+        for path in ["/workspace/intermediate", "/shared/objects", "/selected/target"] {
+            assert!(paths.contains(&(41, path.into())), "{path}: {paths:?}");
+        }
+        assert!(!paths.contains(&(41, "/wrong-configuration-base".into())));
+    }
+
+    #[test]
+    fn cargo_configuration_cache_is_shared_within_a_sweep_and_renewed_for_the_next() {
+        let mut fixture = Fixture::default();
+        for pid in [41, 42] {
+            fixture.invocation(
+                pid,
+                "cargo",
+                &["cargo", "build", "--target-dir=/final"],
+                b"HOME=/builder\0",
+            );
+        }
+        for output in ["/first-build-dir", "/changed-build-dir"] {
+            fixture.configuration(
+                "/workspace/.cargo/config.toml",
+                &format!("[build]\nbuild-dir='{output}'"),
+            );
+            fixture.configuration_reads.borrow_mut().clear();
+            let (paths, complete) = fixture.collect(Limits::default());
+            assert!(complete);
+            for pid in [41, 42] {
+                assert!(paths.contains(&(pid, output.into())));
+            }
+            assert_eq!(
+                fixture.configuration_reads.borrow().iter().filter(|path| {
+                    path.as_path() == std::path::Path::new("/workspace/.cargo/config.toml")
+                }).count(),
+                1,
+                "one shared workspace read per sweep, not one per compiler"
+            );
+            if output == "/changed-build-dir" {
+                assert!(!paths.iter().any(|(_, path)| path == std::path::Path::new("/first-build-dir")));
+            }
+        }
+    }
+
+    #[test]
+    fn cargo_configuration_failures_keep_independent_references_and_revoke_coverage() {
+        for failure in ["denied", "malformed", "template"] {
+            let mut fixture = Fixture::default();
+            fixture.invocation(
+                41,
+                "cargo",
+                &["cargo", "build", "--config=build.build-dir='/inline-objects'"],
+                b"HOME=/builder\0CARGO_TARGET_DIR=/known-final\0",
+            );
+            fixture.add(42, "rustc", b"OUT_DIR=/other-build\0");
+            fixture.configuration(
+                "/workspace/.cargo/config.toml",
+                if failure == "malformed" {
+                    "[build]\nbuild-dir = ["
+                } else {
+                    "[build]\nbuild-dir='{workspace-root}/intermediate'"
+                },
+            );
+            if failure == "denied" {
+                fixture.denied_configuration = Some("/workspace/.cargo/config.toml".into());
+            }
+            let (paths, complete) = fixture.collect(Limits::default());
+            assert!(!complete, "{failure}");
+            for (pid, path) in [(41, "/known-final"), (41, "/inline-objects"), (42, "/other-build")] {
+                assert!(paths.contains(&(pid, path.into())), "{failure}: {paths:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn cargo_environment_templates_hold_the_batch_on_macos_too() {
+        for name in ["cargo", "rustc"] {
+            let mut fixture = Fixture::default();
+            let args = if name == "cargo" {
+                vec![name, "build", "--target-dir=/known-final"]
+            } else {
+                vec![name, "lib.rs", "--out-dir=/known-final"]
+            };
+            fixture.invocation(
+                41,
+                name,
+                &args,
+                b"HOME=/builder\0CARGO_BUILD_BUILD_DIR={cargo-cache-home}/objects\0OUT_DIR=/resolved-output\0",
+            );
+            let (paths, complete) = fixture.collect(Limits::default());
+            assert!(!complete, "{name}");
+            assert!(paths.contains(&(41, "/known-final".into())));
+            assert!(paths.contains(&(41, "/resolved-output".into())));
+            assert!(!paths.iter().any(|(_, path)| path.to_string_lossy().contains('{')));
+        }
+    }
+
+    #[test]
+    fn cargo_home_fallback_uses_the_observed_real_uid() {
+        let mut fixture = Fixture::default();
+        fixture.invocation(41, "cargo", &["cargo", "build", "--target-dir=/final"], b"");
+        fixture.processes.get_mut(&41).unwrap().real_uid = 501;
+        fixture.configuration(
+            "/etc/passwd",
+            "wrong:*:1000:1000::/wrong:/bin/sh\nbuilder:*:501:20::/Users/builder:/bin/zsh\n",
+        );
+        fixture.configuration(
+            "/Users/builder/.cargo/config.toml",
+            "[build]\nbuild-dir='/account-objects'",
+        );
+        fixture.configuration("/wrong/.cargo/config.toml", "[build]\nbuild-dir='/wrong-objects'");
+        let (paths, complete) = fixture.collect(Limits::default());
+        assert!(complete);
+        assert!(paths.contains(&(41, "/account-objects".into())));
+        assert!(!paths.contains(&(41, "/wrong-objects".into())));
+    }
+
+    #[test]
+    fn configuration_io_cannot_renew_the_process_sweep_deadline() {
+        let mut fixture = Fixture {
+            configuration_time: Duration::from_secs(1),
+            ..Fixture::default()
+        };
+        fixture.invocation(41, "cargo", &["cargo", "build", "--target-dir=/kept"], b"HOME=/builder\0");
+        let (paths, complete) = fixture.collect(Limits {
+            time: Duration::from_secs(1),
+            ..Limits::default()
+        });
+        assert!(!complete);
+        assert!(paths.contains(&(41, "/kept".into())));
+        assert_eq!(fixture.configuration_reads.borrow().len(), 1);
     }
 
     #[test]

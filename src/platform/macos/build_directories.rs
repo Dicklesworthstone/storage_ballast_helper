@@ -8,7 +8,7 @@
 #[cfg(test)]
 use std::collections::BTreeSet;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::platform::types::{OPEN_FILES_MAX_PIDS, OPEN_FILES_SCAN_BUDGET};
@@ -23,6 +23,7 @@ struct ProcessIdentity {
     pid: i32,
     started: (u64, u64),
     name: Vec<u8>,
+    real_uid: u32,
 }
 
 trait ProcessAccess {
@@ -31,6 +32,10 @@ trait ProcessAccess {
     fn arguments(&self, pid: i32) -> io::Result<Vec<u8>>;
     fn cwd(&self, pid: i32) -> io::Result<PathBuf>;
     fn now(&self) -> Instant;
+
+    fn configuration(&self, path: &Path, limit: usize) -> io::Result<Vec<u8>> {
+        crate::platform::cargo_config::read_file(path, limit)
+    }
 }
 
 struct NativeProcesses;
@@ -63,6 +68,7 @@ impl ProcessAccess for NativeProcesses {
             pid,
             started: (raw.pbsd.pbi_start_tvsec, raw.pbsd.pbi_start_tvusec),
             name,
+            real_uid: raw.pbsd.pbi_ruid,
         })
     }
 
@@ -205,6 +211,7 @@ mod tests {
                 pid,
                 started: (100 + u64::from(self.changed == Some(pid) && count > 1), 0),
                 name: self.processes[&pid].name.clone(),
+                real_uid: 1000,
             })
         }
 
@@ -446,7 +453,13 @@ mod tests {
         fs::copy("/bin/sleep", &executable).unwrap();
         let workspace = root.join("workspace");
         let home = root.join("cargo-home");
-        fs::create_dir_all(&workspace).unwrap();
+        fs::create_dir_all(workspace.join(".cargo")).unwrap();
+        fs::create_dir(workspace.join("intermediate-objects")).unwrap();
+        fs::write(
+            workspace.join(".cargo/config.toml"),
+            "[build]\nbuild-dir='intermediate-objects'",
+        )
+        .unwrap();
         fs::create_dir_all(home.join("registry/src")).unwrap();
         let child = ChildGuard(
             Command::new(&executable)
@@ -462,11 +475,12 @@ mod tests {
         );
         let pid = i32::try_from(child.0.id()).unwrap();
         let platform = super::super::pal::MacOsPal::new();
-        assert!(
-            platform
-                .build_directories_in_use()
-                .contains(&(pid, home.join("registry/src")))
-        );
+        let outputs = platform.build_directories_in_use();
+        assert!(outputs.contains(&(pid, home.join("registry/src"))));
+        // The sleeping process holds no descriptor below this directory and
+        // does not name it in its argv or environment. Cargo configuration
+        // still declares the entire output scope as busy.
+        assert!(outputs.contains(&(pid, workspace.join("intermediate-objects"))));
         let process = platform
             .process_list()
             .unwrap()

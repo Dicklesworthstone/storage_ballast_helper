@@ -230,7 +230,6 @@ pub fn references_with_layout(
 
 /// `CARGO_BUILD_BUILD_DIR` names a template only Cargo can expand. Observers
 /// count it as missing evidence, as they do the same template in a config file.
-#[cfg(target_os = "linux")]
 pub fn unresolved_cargo_build_directory(environ: &[u8]) -> bool {
     nonempty(environ, b"CARGO_BUILD_BUILD_DIR")
         .is_some_and(|value| value.contains(&b'{') || value.contains(&b'}'))
@@ -781,14 +780,26 @@ mod tests {
             let env = format!(
                 "CARGO_BUILD_BUILD_DIR={template}\0CARGO_TARGET_DIR=/final\0OUT_DIR=/resolved-output\0"
             );
-            assert_eq!(
-                references(
-                    Tool::Rust,
-                    env.as_bytes(),
-                    Some(Path::new("/not-the-workspace"))
-                ),
-                paths(&["/final", "/resolved-output"])
-            );
+            assert!(unresolved_cargo_build_directory(env.as_bytes()));
+            for layout in [CacheLayout::Linux, CacheLayout::MacOs] {
+                assert_eq!(
+                    references_with_layout(
+                        layout,
+                        Tool::Rust,
+                        env.as_bytes(),
+                        Some(Path::new("/not-the-workspace"))
+                    ),
+                    paths(&["/final", "/resolved-output"])
+                );
+            }
+        }
+        for env in [
+            b"CARGO_BUILD_BUILD_DIR=/resolved\0".as_slice(),
+            b"CARGO_BUILD_BUILD_DIR=\0CARGO_BUILD_BUILD_DIR={ignored}\0",
+            b"CARGO_BUILD_BUILD_DIR=/first\0CARGO_BUILD_BUILD_DIR={ignored}\0",
+            b"CARGO_BUILD_BUILD_DIR={unfinished}",
+        ] {
+            assert!(!unresolved_cargo_build_directory(env));
         }
     }
 
