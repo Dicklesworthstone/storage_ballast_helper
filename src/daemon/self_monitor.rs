@@ -142,9 +142,27 @@ pub fn daemon_lock_path(state_file: &Path) -> PathBuf {
 pub struct DaemonLock {
     #[cfg(unix)]
     _lock: nix::fcntl::Flock<fs::File>,
+    #[cfg(unix)]
+    pending_metadata: parking_lot::Mutex<Option<PendingLockMetadata>>,
     path: PathBuf,
     token: String,
     control_socket: PathBuf,
+}
+
+#[cfg(unix)]
+#[derive(Debug)]
+struct PendingLockMetadata {
+    payload: String,
+    last_warning: Instant,
+}
+
+/// Write only after the caller has invalidated the previous boot's record.
+fn write_lock_metadata(file: &fs::File, payload: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+
+    let mut handle = file;
+    handle.write_all(payload)?;
+    handle.sync_all()
 }
 
 /// A fresh per-boot control token: 32 hex characters from the process RNG.
@@ -158,6 +176,14 @@ impl DaemonLock {
     /// The file is created world-readable so an unprivileged `sbh status`
     /// can probe a root daemon's lock (flock works on a read-only handle).
     pub fn acquire(state_file: &Path) -> Result<Self> {
+        Self::acquire_with_metadata_io(state_file, |file| file.set_len(0), write_lock_metadata)
+    }
+
+    fn acquire_with_metadata_io(
+        state_file: &Path,
+        truncate_metadata: impl FnOnce(&fs::File) -> std::io::Result<()>,
+        write_metadata: impl FnOnce(&fs::File, &[u8]) -> std::io::Result<()>,
+    ) -> Result<Self> {
         let path = daemon_lock_path(state_file);
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|source| SbhError::Io {
@@ -179,10 +205,8 @@ impl DaemonLock {
 
         #[cfg(unix)]
         {
-            use std::io::Write as _;
-
             #[allow(deprecated)]
-            let mut lock = nix::fcntl::Flock::lock(
+            let lock = nix::fcntl::Flock::lock(
                 file,
                 nix::fcntl::FlockArg::LockExclusiveNonblock,
             )
@@ -220,18 +244,40 @@ impl DaemonLock {
                 context: "daemon lock",
                 details: e.to_string(),
             })?;
-            let write = (|| {
-                lock.set_len(0)?;
-                lock.write_all(payload.as_bytes())?;
-                lock.sync_all()
-            })();
-            write.map_err(|source| SbhError::Io {
+            // Never retain a valid record from an earlier boot. If truncation
+            // fails, startup still fails even when the error is ENOSPC/EDQUOT.
+            truncate_metadata(&lock).map_err(|source| SbhError::Io {
                 path: path.clone(),
                 source,
             })?;
+            let pending_metadata = match write_metadata(&lock, payload.as_bytes()) {
+                Ok(()) => None,
+                Err(source)
+                    if matches!(source.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT)) =>
+                {
+                    // The kernel lease is already held and the old identity is
+                    // gone. Keep recovery available until ballast can make room
+                    // for the optional human/control-client metadata.
+                    eprintln!(
+                        "[SBH-SELFMON] daemon lock metadata is pending; retaining ownership of {}: {source}",
+                        path.display()
+                    );
+                    Some(PendingLockMetadata {
+                        payload,
+                        last_warning: Instant::now(),
+                    })
+                }
+                Err(source) => {
+                    return Err(SbhError::Io {
+                        path: path.clone(),
+                        source,
+                    });
+                }
+            };
 
             Ok(Self {
                 _lock: lock,
+                pending_metadata: parking_lot::Mutex::new(pending_metadata),
                 path,
                 token,
                 control_socket,
@@ -239,13 +285,59 @@ impl DaemonLock {
         }
         #[cfg(not(unix))]
         {
-            let _ = file;
+            let _ = (file, truncate_metadata, write_metadata);
             Ok(Self {
                 control_socket: crate::daemon::control::resolve_control_socket_path(state_file),
                 path,
                 token: new_control_token(),
             })
         }
+    }
+
+    /// Retry on the retained descriptor from the existing publication worker.
+    /// Failure must not prevent the worker from publishing its state snapshot.
+    fn retry_metadata(&self) {
+        self.retry_metadata_with(write_lock_metadata);
+    }
+
+    fn retry_metadata_with(
+        &self,
+        write_metadata: impl FnOnce(&fs::File, &[u8]) -> std::io::Result<()>,
+    ) {
+        #[cfg(unix)]
+        {
+            use std::io::Seek as _;
+
+            let mut pending = self.pending_metadata.lock();
+            let Some(record) = pending.as_mut() else {
+                return;
+            };
+            // Serialize the shared descriptor's offset as well as its payload.
+            // Never replace or unlink the inode that holds the flock.
+            let mut file = &*self._lock;
+            let result = (|| {
+                file.seek(std::io::SeekFrom::Start(0))?;
+                // Initial truncation removed the previous boot's bytes. Every
+                // retry writes the same payload, so keep its allocated blocks
+                // and any readable current identity after a sync-only failure.
+                write_metadata(file, record.payload.as_bytes())
+            })();
+            match result {
+                Ok(()) => *pending = None,
+                Err(source) => {
+                    let now = Instant::now();
+                    if now.duration_since(record.last_warning) >= Duration::from_secs(60) {
+                        eprintln!(
+                            "[SBH-SELFMON] daemon lock metadata is still pending for {}: {source}",
+                            self.path.display()
+                        );
+                        record.last_warning = now;
+                    }
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = write_metadata;
     }
 
     /// Where the control socket is (or would be) bound for this daemon.
@@ -420,16 +512,171 @@ mod daemon_lock_tests {
             other => panic!("expected Held while locked, got {other:?}"),
         }
 
-        let second = DaemonLock::acquire(&state_file);
+        let owner_record = fs::read(lock.path()).unwrap();
+        let second = DaemonLock::acquire_with_metadata_io(
+            &state_file,
+            |_| panic!("a second daemon must not truncate the owner's record"),
+            |_, _| panic!("a second daemon must not write the owner's record"),
+        );
         let err = second.expect_err("second acquire must fail").to_string();
         assert!(
             err.contains(&format!("pid {}", std::process::id())),
             "error should name the owner, got: {err}"
         );
+        assert_eq!(fs::read(lock.path()).unwrap(), owner_record);
 
         drop(lock);
         assert_eq!(probe_daemon_lock(&state_file), DaemonLockProbe::Free);
         let _relock = DaemonLock::acquire(&state_file).expect("re-acquire after release");
+    }
+
+    #[test]
+    fn capacity_metadata_failures_keep_real_lock_and_retry_current_boot_identity() {
+        use std::io::Write as _;
+        use std::os::unix::fs::MetadataExt as _;
+
+        for errno in [libc::ENOSPC, libc::EDQUOT] {
+            for fail_after_full_write in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let state_file = state_file_in(&dir);
+                let path = daemon_lock_path(&state_file);
+                let stale = DaemonLockInfo {
+                    pid: 1,
+                    token: "previous-boot-token".into(),
+                    control_socket: "/previous-boot.sock".into(),
+                    ..DaemonLockInfo::default()
+                };
+                fs::write(&path, serde_json::to_vec(&stale).unwrap()).unwrap();
+                let original = fs::metadata(&path).unwrap();
+                let lock = DaemonLock::acquire_with_metadata_io(
+                    &state_file,
+                    |file| file.set_len(0),
+                    |file, payload| {
+                        assert_eq!(file.metadata()?.len(), 0, "old identity was invalidated");
+                        let length = if fail_after_full_write {
+                            payload.len()
+                        } else {
+                            payload.len() / 2
+                        };
+                        let mut handle = file;
+                        handle.write_all(&payload[..length])?;
+                        Err(std::io::Error::from_raw_os_error(errno))
+                    },
+                )
+                .expect("capacity-only metadata failure must retain the acquired lease");
+                let payload = lock
+                    .pending_metadata
+                    .lock()
+                    .as_ref()
+                    .unwrap()
+                    .payload
+                    .clone();
+                let expected: DaemonLockInfo = serde_json::from_str(&payload).unwrap();
+                assert_eq!(expected.pid, std::process::id());
+                assert_eq!(expected.token, lock.token());
+                assert_ne!(expected.token, stale.token);
+                assert_eq!(
+                    Path::new(&expected.control_socket),
+                    lock.control_socket_path()
+                );
+                assert!(matches!(
+                    probe_daemon_lock(&state_file),
+                    DaemonLockProbe::Held(_)
+                ));
+                assert!(detect_daemon_liveness(&state_file, Some(false)).running);
+                let endpoint = crate::daemon::control::read_endpoint(&state_file);
+                if fail_after_full_write {
+                    assert_eq!(endpoint.unwrap().token, expected.token);
+                } else {
+                    assert!(
+                        endpoint.is_none(),
+                        "partial metadata must not expose a token"
+                    );
+                }
+                assert!(DaemonLock::acquire(&state_file).is_err());
+
+                let before_retry = fs::metadata(&path).unwrap();
+                let warning = lock.pending_metadata.lock().as_ref().unwrap().last_warning;
+                lock.retry_metadata_with(|file, bytes| {
+                    assert_eq!(
+                        bytes,
+                        payload.as_bytes(),
+                        "retry must keep this boot's identity"
+                    );
+                    assert_eq!(file.metadata()?.len(), before_retry.len());
+                    let mut handle = file;
+                    handle.write_all(&bytes[..bytes.len() / 4])?;
+                    Err(std::io::Error::from_raw_os_error(errno))
+                });
+                let pending = lock.pending_metadata.lock();
+                let record = pending.as_ref().expect("failed retry remains pending");
+                assert_eq!(record.payload, payload);
+                assert_eq!(
+                    record.last_warning, warning,
+                    "forced retries are rate limited"
+                );
+                drop(pending);
+                assert_eq!(fs::metadata(&path).unwrap().len(), before_retry.len());
+                assert!(DaemonLock::acquire(&state_file).is_err());
+
+                lock.retry_metadata();
+                assert!(lock.pending_metadata.lock().is_none());
+                assert_eq!(fs::read(&path).unwrap(), payload.as_bytes());
+                assert_eq!(
+                    probe_daemon_lock(&state_file),
+                    DaemonLockProbe::Held(expected.clone())
+                );
+                let endpoint = crate::daemon::control::read_endpoint(&state_file).unwrap();
+                assert_eq!(endpoint.token, expected.token);
+                assert_eq!(endpoint.socket.as_path(), lock.control_socket_path());
+                let after = fs::metadata(&path).unwrap();
+                assert_eq!((after.dev(), after.ino()), (original.dev(), original.ino()));
+                lock.retry_metadata_with(|_, _| panic!("published metadata needs no more I/O"));
+                drop(lock);
+                assert_eq!(probe_daemon_lock(&state_file), DaemonLockProbe::Free);
+            }
+        }
+    }
+
+    #[test]
+    fn capacity_failure_before_initial_truncation_remains_fatal() {
+        for errno in [libc::ENOSPC, libc::EDQUOT] {
+            let dir = tempfile::tempdir().unwrap();
+            let state_file = state_file_in(&dir);
+            let path = daemon_lock_path(&state_file);
+            let previous = br#"{"pid":1,"token":"previous-boot"}"#;
+            fs::write(&path, previous).unwrap();
+            let result = DaemonLock::acquire_with_metadata_io(
+                &state_file,
+                |_| Err(std::io::Error::from_raw_os_error(errno)),
+                |_, _| panic!("failed invalidation must never reach metadata publication"),
+            );
+            assert!(matches!(
+                result,
+                Err(SbhError::Io { source, .. }) if source.raw_os_error() == Some(errno)
+            ));
+            assert_eq!(fs::read(&path).unwrap(), previous);
+            assert_eq!(probe_daemon_lock(&state_file), DaemonLockProbe::Free);
+        }
+    }
+
+    #[test]
+    fn unrelated_metadata_write_errors_remain_fatal() {
+        for errno in [libc::EACCES, libc::EIO, libc::EROFS] {
+            let dir = tempfile::tempdir().unwrap();
+            let state_file = state_file_in(&dir);
+            let result = DaemonLock::acquire_with_metadata_io(
+                &state_file,
+                |file| file.set_len(0),
+                |_, _| Err(std::io::Error::from_raw_os_error(errno)),
+            );
+            assert!(matches!(
+                result,
+                Err(SbhError::Io { source, .. }) if source.raw_os_error() == Some(errno)
+            ));
+            assert_eq!(probe_daemon_lock(&state_file), DaemonLockProbe::Free);
+            assert!(DaemonLock::acquire(&state_file).is_ok());
+        }
     }
 
     #[test]
@@ -1555,7 +1802,7 @@ impl SelfMonitor {
         );
         monitor.state_writer = Some(LatestWriter::start(
             move |publication| {
-                let _held = &daemon_lock;
+                daemon_lock.retry_metadata();
                 publish_state(&state_file_path, &publication)
             },
             crate::daemon::control::STATUS_REPLY_BUDGET,
