@@ -1066,6 +1066,33 @@ impl Platform for MockPlatform {
         Ok(self.mounts.clone())
     }
 
+    /// Native platforms map a path to its filesystem after resolving
+    /// symlinks (Linux resolves the path; macOS `statfs` follows it), so an
+    /// alias spelling names the filesystem it reaches. Fixtures may register
+    /// mounts under unresolved spellings, so the lexical spelling is the
+    /// fallback when no mock mount contains the resolved one.
+    fn mount_identity(&self, path: &Path) -> Result<MountPoint> {
+        let resolved = crate::core::paths::resolve_absolute_path(path);
+        let lookup = if find_mount(&resolved, &self.mounts).is_some() {
+            resolved.as_path()
+        } else {
+            path
+        };
+        let FsStats {
+            mount_point,
+            fs_type,
+            ..
+        } = self.fs_stats(lookup)?;
+        self.mounts
+            .iter()
+            .find(|mount| mount.path == mount_point && mount.fs_type == fs_type)
+            .cloned()
+            .ok_or_else(|| SbhError::FsStats {
+                path: path.to_path_buf(),
+                details: "could not verify filesystem owner".to_string(),
+            })
+    }
+
     fn mount_lookup_path(&self, path: &Path) -> Result<PathBuf> {
         Ok(mock_mount_lookup_path(path))
     }
