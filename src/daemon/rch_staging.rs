@@ -37,6 +37,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::{OsStr, OsString};
+use std::fmt::Write as _;
 use std::fs;
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
@@ -503,6 +504,10 @@ struct BaseReport {
     failed_trees: usize,
     /// Projects left, by reason.
     left: BTreeMap<&'static str, usize>,
+    /// Projects that could not be pruned whole but were pruned tree by tree.
+    split_projects: usize,
+    /// Trees left inside those projects, by reason.
+    trees_kept: BTreeMap<&'static str, usize>,
     /// The first rch run that failed.
     error: Option<String>,
 }
@@ -510,6 +515,10 @@ struct BaseReport {
 impl BaseReport {
     fn leave(&mut self, reason: &'static str) {
         *self.left.entry(reason).or_default() += 1;
+    }
+
+    fn keep_tree(&mut self, reason: &'static str) {
+        *self.trees_kept.entry(reason).or_default() += 1;
     }
 
     /// One log line for the pass.
@@ -521,7 +530,7 @@ impl BaseReport {
             .map(|(reason, count)| format!("{reason}={count}"))
             .collect::<Vec<_>>()
             .join(" ");
-        format!(
+        let mut line = format!(
             "base={} level={level:?} older={}h: rch listed {} trees, {} prunable ({}); \
              pruned {} trees in {} projects, reclaimed {}{}; projects left: {}",
             base.display(),
@@ -538,11 +547,27 @@ impl BaseReport {
                 format!(" ({} failed)", self.failed_trees)
             },
             if left.is_empty() { "none" } else { &left },
-        )
+        );
+        if self.split_projects > 0 || !self.trees_kept.is_empty() {
+            let kept = self
+                .trees_kept
+                .iter()
+                .map(|(reason, count)| format!("{reason}={count}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let _ = write!(
+                line,
+                "; pruned tree by tree in {} project(s), trees kept: {}",
+                self.split_projects,
+                if kept.is_empty() { "none" } else { &kept },
+            );
+        }
+        line
     }
 }
 
 /// One pass over one base. `stop` ends it between projects.
+#[allow(clippy::too_many_lines)]
 fn run_base(
     base: &Path,
     identity: FsIdentity,
@@ -615,7 +640,21 @@ fn run_base(
             .filter(|entry| entry.at_risk(min_idle))
             .map(|entry| entry.path.as_path());
         if let Err(reason) = check_trees(at_risk, config, platform) {
+            // One refused tree no longer keeps its siblings (bd-rizv).
             report.leave(reason);
+            prune_trees_individually(
+                base,
+                identity,
+                project,
+                &fresh,
+                min_idle,
+                config,
+                platform,
+                runner,
+                stop,
+                deadline,
+                &mut report,
+            );
             continue;
         }
         // Recovery permission belongs to the device observed by admission.
@@ -652,6 +691,126 @@ fn run_base(
         }
     }
     report
+}
+
+/// Trees one pass may prune one at a time.
+const MAX_SPLIT_TREES: usize = 256;
+
+/// Prune, one by one, the trees of a project that could not be pruned whole.
+///
+/// rch has no per-tree selector, but it reads any extra `--base` as
+/// `<base>/<project>/<tree>`. With the project directory as the base and the
+/// tree's name as the project, the "trees" rch lists are this tree's own
+/// subdirectories. A tree is pruned only when that dry run lists nothing but
+/// its direct subdirectories and would prune every one of them (the whole
+/// tree is idle), after the same marker, path and process checks as a whole
+/// project. rch recomputes ages when it executes, so a tree a build touches
+/// in between is still kept.
+#[allow(clippy::too_many_arguments)]
+fn prune_trees_individually(
+    base: &Path,
+    identity: FsIdentity,
+    project: &OsStr,
+    plan: &Plan,
+    min_idle: Duration,
+    config: &Config,
+    platform: &dyn Platform,
+    runner: &RchRunner,
+    stop: &AtomicBool,
+    deadline: Instant,
+    report: &mut BaseReport,
+) {
+    let catalog = protection::sacred_paths_from_protected_patterns(&config.scanner.protected_paths);
+    let project_dir = base.join(project);
+    let mut pruned_any = false;
+    let mut attempted = 0usize;
+    for entry in plan.entries.iter().filter(|entry| entry.prunes()) {
+        let tree = entry.path.as_path();
+        let (Some(parent), Some(name)) = (tree.parent(), tree.file_name()) else {
+            report.keep_tree("no_project");
+            continue;
+        };
+        // Only trees of this project under this base: the configured base rch
+        // always sweeps too may spell another directory.
+        if parent != project_dir {
+            report.keep_tree("other_base");
+            continue;
+        }
+        if attempted >= MAX_SPLIT_TREES
+            || stop.load(Ordering::Acquire)
+            || Instant::now() >= deadline
+        {
+            report.keep_tree("next_pass");
+            continue;
+        }
+        attempted += 1;
+        let resolved = match check_on_disk(tree, config, &catalog) {
+            Ok(resolved) => resolved,
+            Err(reason) => {
+                report.keep_tree(reason);
+                continue;
+            }
+        };
+        let mut tree_arg = OsString::from("--project=");
+        tree_arg.push(name);
+        let dry_run = clean_args(&project_dir, min_idle, std::slice::from_ref(&tree_arg));
+        let inner = match runner
+            .run(&dry_run, stop)
+            .and_then(|stdout| parse::<Plan>(&stdout))
+        {
+            Ok(inner) => inner,
+            Err(error) => {
+                report.keep_tree("rch_failed");
+                report.error.get_or_insert(error);
+                continue;
+            }
+        };
+        let whole_tree_idle = !inner.entries.is_empty()
+            && inner
+                .entries
+                .iter()
+                .all(|child| child.prunes() && child.path.parent() == Some(tree));
+        if !whole_tree_idle {
+            report.keep_tree("tree_not_idle");
+            continue;
+        }
+        // Checked last, right before the destructive run, per tree.
+        if !collect_active_reference_index(platform, std::slice::from_ref(&resolved))
+            .summary_for(&resolved)
+            .is_empty()
+        {
+            report.keep_tree("in_use");
+            continue;
+        }
+        if identity_for_path(base, true).ok() != Some(identity) {
+            report.leave("base_changed");
+            return;
+        }
+        if stop.load(Ordering::Acquire) || Instant::now() >= deadline {
+            report.keep_tree("next_pass");
+            continue;
+        }
+        let mut execute = dry_run;
+        execute.push(OsString::from("--execute"));
+        match runner
+            .run(&execute, stop)
+            .and_then(|stdout| parse::<Outcome>(&stdout))
+        {
+            Ok(outcome) => {
+                pruned_any |= outcome.removed_count > 0;
+                report.removed_count = report.removed_count.saturating_add(outcome.removed_count);
+                report.removed_bytes = report.removed_bytes.saturating_add(outcome.removed_bytes);
+                report.failed_trees += outcome.failed.len();
+            }
+            Err(error) => {
+                report.keep_tree("rch_failed");
+                report.error.get_or_insert(error);
+            }
+        }
+    }
+    if pruned_any {
+        report.split_projects += 1;
+    }
 }
 
 /// Configuration that authorizes a pass. Keep the complete scanner settings
@@ -1149,16 +1308,21 @@ pub(super) mod tests {
 
     /// A stand-in for rch: it logs its arguments to `calls.log` and prints
     /// `plan.json`, `plan-<project>.json` or `outcome-<project>.json` from its
-    /// directory, as `rch --json cache clean` would.
+    /// directory, as `rch --json cache clean` would. A per-tree run (base =
+    /// a project directory) reads `plan-<base name>.<tree>.json` and
+    /// `outcome-<base name>.<tree>.json` first.
     fn fake_rch(dir: &Path) -> RchRunner {
         let script = format!(
             "#!/bin/sh\n\
              echo \"$*\" >> '{dir}/calls.log'\n\
-             project=''; execute=0\n\
+             project=''; execute=0; base=''\n\
              for arg in \"$@\"; do\n\
-               case \"$arg\" in --project=*) project=\"${{arg#--project=}}\";; --execute) execute=1;; esac\n\
+               case \"$arg\" in --project=*) project=\"${{arg#--project=}}\";; --base=*) base=\"${{arg#--base=}}\";; --execute) execute=1;; esac\n\
              done\n\
+             nested=\"$(basename \"$base\").$project\"\n\
+             if [ \"$execute\" = 1 ] && [ -f '{dir}/outcome-'\"$nested\"'.json' ]; then exec cat '{dir}/outcome-'\"$nested\"'.json'; fi\n\
              if [ \"$execute\" = 1 ]; then exec cat '{dir}/outcome-'\"$project\"'.json'; fi\n\
+             if [ -n \"$project\" ] && [ -f '{dir}/plan-'\"$nested\"'.json' ]; then exec cat '{dir}/plan-'\"$nested\"'.json'; fi\n\
              if [ -n \"$project\" ]; then exec cat '{dir}/plan-'\"$project\"'.json'; fi\n\
              exec cat '{dir}/plan.json'\n",
             dir = dir.display()
@@ -2522,6 +2686,9 @@ pub(super) mod tests {
             envelope(&json!({"removed_count": 1, "removed_bytes": 1u64 << 30, "failed": []})),
         )
         .unwrap();
+        // A refused project falls back to tree-by-tree runs, which name each
+        // tree ("projects") as the project: they list nothing here.
+        fs::write(root.join("plan-projects.json"), plan(&[])).unwrap();
 
         let report = run_base(
             &base,
@@ -2565,6 +2732,112 @@ pub(super) mod tests {
         // Nothing sbh checked was touched: rch, not sbh, removes the trees.
         for name in names {
             assert!(tree_of(name).join("repo/src/lib.rs").exists(), "{name}");
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn a_refused_tree_no_longer_keeps_its_idle_siblings() {
+        // bd-rizv: rch files every off-root build under one project id. A
+        // marker committed inside one copy of a repo kept them all.
+        let (_temp, root) = scratch();
+        let base = root.join("rch");
+        let min_idle = Duration::from_hours(24);
+        let offroot = base.join("offroot");
+        let names = ["aa11", "bb22", "cc33", "dd44"];
+        for name in names {
+            tree(&offroot.join(name));
+        }
+        // A fixture marker deep in one copy; a live file in another.
+        let fixture = offroot.join("bb22/repo/tests/fixtures/x");
+        fs::create_dir_all(&fixture).unwrap();
+        fs::write(fixture.join(".sbh-protect"), "").unwrap();
+        let platform = MockPlatform::healthy().with_open_file(OpenFile {
+            pid: 4242,
+            path: offroot.join("cc33/repo/src/lib.rs"),
+            fd: Some(3),
+            kind: OpenFileKind::Regular,
+            mode: OpenFileMode::Read,
+        });
+        let runner = fake_rch(&root);
+        let trees: Vec<PathBuf> = names.iter().map(|name| offroot.join(name)).collect();
+        let listed: Vec<(&Path, u64, u64, &str)> = trees
+            .iter()
+            .map(|path| (path.as_path(), 1 << 30, 40, "prune"))
+            .collect();
+        fs::write(root.join("plan.json"), plan(&listed)).unwrap();
+        fs::write(root.join("plan-offroot.json"), plan(&listed)).unwrap();
+        for (name, path) in names.iter().zip(&trees) {
+            let repo = path.join("repo");
+            let own = if *name == "dd44" {
+                // Something under this tree is recent: not a whole-tree prune.
+                plan(&[
+                    (repo.as_path(), 1 << 30, 40, "prune"),
+                    (path.join("x").as_path(), 1, 0, "keep_recent"),
+                ])
+            } else {
+                plan(&[(repo.as_path(), 1 << 30, 40, "prune")])
+            };
+            fs::write(root.join(format!("plan-offroot.{name}.json")), own).unwrap();
+            fs::write(
+                root.join(format!("outcome-offroot.{name}.json")),
+                envelope(&json!({"removed_count": 1, "removed_bytes": 1u64 << 30, "failed": []})),
+            )
+            .unwrap();
+        }
+
+        let report = run_base(
+            &base,
+            identity_for_path(&base, true).unwrap(),
+            min_idle,
+            &Config::default(),
+            &platform,
+            &runner,
+            &AtomicBool::new(false),
+        );
+        let summary = report.summary(&base, PressureLevel::Critical, min_idle);
+        assert_eq!(report.error, None, "{summary}");
+        assert_eq!(report.removed_count, 1, "{summary}");
+        assert_eq!(report.split_projects, 1, "{summary}");
+        let left: Vec<(&str, usize)> = report.left.iter().map(|(k, v)| (*k, *v)).collect();
+        assert_eq!(left, [("protected", 1)], "{summary}");
+        let kept: Vec<(&str, usize)> = report.trees_kept.iter().map(|(k, v)| (*k, *v)).collect();
+        assert_eq!(
+            kept,
+            [("in_use", 1), ("protected", 1), ("tree_not_idle", 1)],
+            "{summary}"
+        );
+        assert!(
+            summary.contains("pruned tree by tree in 1 project(s)"),
+            "{summary}"
+        );
+
+        let calls = calls(&root);
+        let executed: Vec<&String> = calls.iter().filter(|c| c.contains("--execute")).collect();
+        assert_eq!(executed.len(), 1, "{calls:#?}");
+        assert_eq!(
+            *executed[0],
+            format!(
+                "--json cache clean --older=24h --base={} --project=aa11 --execute",
+                offroot.display()
+            )
+        );
+        // The whole project was never handed to rch, and the marked copy was
+        // never even dry-run on its own.
+        assert!(
+            !calls
+                .iter()
+                .any(|c| c.contains("--project=offroot --execute"))
+        );
+        assert!(
+            !calls.iter().any(|c| c.contains("--project=bb22")),
+            "{calls:#?}"
+        );
+        for name in names {
+            assert!(
+                offroot.join(name).join("repo/src/lib.rs").exists(),
+                "{name}"
+            );
         }
     }
 

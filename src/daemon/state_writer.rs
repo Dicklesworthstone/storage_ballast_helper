@@ -9,6 +9,30 @@ use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+/// The error payload of a publication that is still in flight past its
+/// stall budget. It is not a failed write: the native call may still succeed
+/// (bd-mdkk: build I/O on a worker held 10 s+ writes dozens of times an hour).
+#[derive(Debug)]
+pub struct PublicationStalled;
+
+impl std::fmt::Display for PublicationStalled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("state publication is stalled; retaining the occupied writer")
+    }
+}
+
+impl std::error::Error for PublicationStalled {}
+
+/// Whether `error` reports a slow in-flight publication rather than a write
+/// that failed. Callers log it but must not treat it as lost evidence.
+#[must_use]
+pub fn is_publication_stall(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::TimedOut
+        && error
+            .get_ref()
+            .is_some_and(<dyn std::error::Error + Send + Sync>::is::<PublicationStalled>)
+}
+
 struct InFlight {
     sequence: u64,
     started: Instant,
@@ -96,10 +120,7 @@ impl<T: Send + 'static> LatestWriter<T> {
             && active.started.elapsed() >= self.stall_after
         {
             active.reported_stall = true;
-            failure = Some(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "state publication is stalled; retaining the occupied writer",
-            ));
+            failure = Some(io::Error::new(io::ErrorKind::TimedOut, PublicationStalled));
         }
         self.dispatch();
         failure.or_else(|| self.dispatch_error.take())
@@ -229,11 +250,28 @@ mod tests {
         let error = writer.poll().unwrap();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         assert_eq!(error.raw_os_error(), None);
+        assert!(is_publication_stall(&error), "a stall is typed as one");
         assert!(writer.poll().is_none());
         assert!(writer.in_flight.is_some());
         release.send(()).unwrap();
         until(&mut writer, 1);
         assert!(writer.finish(Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn native_timeout_is_not_mistaken_for_a_stall() {
+        // A publish that itself returns ETIMEDOUT failed; only the stall
+        // marker means "still in flight".
+        let native = io::Error::from(io::ErrorKind::TimedOut);
+        assert!(!is_publication_stall(&native));
+        let wrapped = io::Error::new(io::ErrorKind::TimedOut, "remote write timed out");
+        assert!(!is_publication_stall(&wrapped));
+        let stall = io::Error::new(io::ErrorKind::TimedOut, PublicationStalled);
+        assert!(is_publication_stall(&stall));
+        assert_eq!(
+            stall.to_string(),
+            "state publication is stalled; retaining the occupied writer"
+        );
     }
 
     #[test]

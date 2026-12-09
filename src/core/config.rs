@@ -1015,6 +1015,22 @@ impl Default for CompressConfig {
     }
 }
 
+/// Most walker threads the default gives a host.
+///
+/// A walk is syscall-bound, and past a few threads the kernel's shared
+/// locks cost more than the threads gain. Measured on a 64-thread host
+/// (2026-12-09, 60,913 directories, the same scan): 1 thread 21.5 CPU-s in
+/// 21.5 s, 4 threads 25.1 CPU-s in 12.9 s, 8 threads 30.4 CPU-s in 11.5 s,
+/// 32 threads (the old `nproc / 2`) 68.9 CPU-s in 11.2 s. Under the daemon's
+/// CPU budget the extra threads only shrank how far a pass got.
+pub const MAX_DEFAULT_SCANNER_PARALLELISM: usize = 8;
+
+fn default_scanner_parallelism() -> usize {
+    std::thread::available_parallelism()
+        .map_or(2, |n| n.get().saturating_div(2).max(1))
+        .min(MAX_DEFAULT_SCANNER_PARALLELISM)
+}
+
 /// The rch staging bases the daemon prunes by default.
 ///
 /// This is where rch workers on this fleet stage synced sources
@@ -1520,8 +1536,7 @@ impl Default for ScannerConfig {
             rch_binary: None,
             min_file_age_minutes: 5,
             max_depth: 10,
-            parallelism: std::thread::available_parallelism()
-                .map_or(2, |n| n.get().saturating_div(2).max(1)),
+            parallelism: default_scanner_parallelism(),
             follow_symlinks: false,
             cross_devices: false,
             dry_run: false,

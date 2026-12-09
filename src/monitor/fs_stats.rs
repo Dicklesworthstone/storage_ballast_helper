@@ -31,8 +31,21 @@ pub(crate) struct FsStatsSample {
 impl FsStatsSample {
     /// Rates cannot span a replaced mount, a capacity change or a transition
     /// to read-only, even if the caller's pathname stayed the same.
+    ///
+    /// A pooled filesystem's reported size is not its capacity: a ZFS
+    /// dataset reports `used + pool available`, which moves whenever any
+    /// dataset in the pool writes. Treating that as a replaced filesystem
+    /// reset the mount's controller, rates and forecast, and cancelled the
+    /// quarantine sweep, on nearly every tick (bd-3ljr: 3443 resets in 10 h
+    /// on one host). Its identity is the binding alone.
     pub fn same_filesystem_as(&self, other: &Self) -> bool {
-        self.stats.total_bytes == other.stats.total_bytes && self.same_mount_binding_as(other)
+        (self.stats.total_bytes == other.stats.total_bytes || self.has_pooled_capacity())
+            && self.same_mount_binding_as(other)
+    }
+
+    /// Whether the reported total size floats with a shared storage pool.
+    fn has_pooled_capacity(&self) -> bool {
+        self.binding.fs_type.eq_ignore_ascii_case("zfs")
     }
 
     /// A resize changes forecasting capacity while preserving the route to a
@@ -1186,5 +1199,57 @@ mod tests {
         );
         assert!(!original.same_filesystem_as(&replacement));
         assert!(!replacement.same_filesystem_as(&original));
+    }
+
+    fn sample_on(fs_type: &str) -> (tempfile::TempDir, super::FsStatsSample) {
+        let temp = tempfile::tempdir().unwrap();
+        let mount = temp.path().to_path_buf();
+        let platform = Arc::new(CountingPlatform::new(
+            vec![MountPoint {
+                path: mount.clone(),
+                device: "pool/dataset".to_string(),
+                fs_type: fs_type.to_string(),
+                is_ram_backed: false,
+            }],
+            HashMap::from([(
+                mount.clone(),
+                FsStats {
+                    total_bytes: 1_000,
+                    free_bytes: 400,
+                    available_bytes: 400,
+                    fs_type: fs_type.to_string(),
+                    mount_point: mount.clone(),
+                    is_readonly: false,
+                },
+            )]),
+        ));
+        let collector = FsStatsCollector::new(platform, Duration::ZERO);
+        let sample = collector.collect_admission_sample(&mount).unwrap();
+        (temp, sample)
+    }
+
+    #[test]
+    fn pooled_zfs_size_drift_is_not_a_replaced_filesystem() {
+        // A sibling dataset wrote 100 bytes: this dataset's reported size
+        // (used + pool available) drops though nothing about it changed.
+        let (_temp, original) = sample_on("zfs");
+        let mut drifted = original.clone();
+        drifted.stats.total_bytes = 900;
+        drifted.stats.free_bytes = 300;
+        drifted.stats.available_bytes = 300;
+        assert!(original.same_filesystem_as(&drifted));
+        assert!(drifted.same_filesystem_as(&original));
+        // A changed binding still replaces it.
+        let mut remounted = drifted;
+        remounted.stats.is_readonly = true;
+        assert!(!original.same_filesystem_as(&remounted));
+    }
+
+    #[test]
+    fn fixed_size_filesystem_resize_is_still_a_change() {
+        let (_temp, original) = sample_on("ext4");
+        let mut resized = original.clone();
+        resized.stats.total_bytes = 2_000;
+        assert!(!original.same_filesystem_as(&resized));
     }
 }

@@ -6920,8 +6920,9 @@ fn run_stats(cli: &Cli, args: &StatsArgs) -> Result<(), CliError> {
 
         println!("Pressure History (last {}):", window_label(window));
         println!(
-            "  Current:     {} ({:.1}% free)",
-            ws.pressure.current_level, ws.pressure.current_free_pct
+            "  Current:     {} ({})",
+            ws.pressure.current_level,
+            ws.pressure.current_free_display()
         );
         println!("  Worst:       {}", ws.pressure.worst_level_reached);
         println!("  Transitions: {}", ws.pressure.transitions);
@@ -6970,6 +6971,7 @@ fn run_stats_json(
                 "deletions": {
                     "count": ws.deletions.count,
                     "total_bytes_freed": ws.deletions.total_bytes_freed,
+                    "total_bytes_freed_basis": FREED_BYTES_BASIS,
                     "purged_count": ws.deletions.purged_count,
                     "purged_bytes": ws.deletions.purged_bytes,
                     "avg_size": ws.deletions.avg_size,
@@ -7057,11 +7059,17 @@ fn run_stats_json(
     Ok(())
 }
 
+/// What the recorded freed bytes measure: each deletion's apparent size at
+/// decision time. APFS clones, hard links and snapshots release less: 54
+/// Chrome code-sign clones counted 17.5 GiB while the volume gained about
+/// 150 MB (bd-f2w1). The daemon's `[SBH-SUMMARY]` line has the observed bytes.
+const FREED_BYTES_BASIS: &str = "estimated_apparent_size";
+
 fn print_window_stats_human(ws: &storage_ballast_helper::logger::stats::WindowStats) {
     println!("  Deletions:");
     println!("    Count:       {}", ws.deletions.count);
     println!(
-        "    Bytes freed: {}",
+        "    Bytes freed: {} (estimated from apparent sizes; clones and hard links free less)",
         format_bytes(ws.deletions.total_bytes_freed)
     );
     println!(
@@ -7108,8 +7116,9 @@ fn print_window_stats_human(ws: &storage_ballast_helper::logger::stats::WindowSt
 
     println!("  Pressure:");
     println!(
-        "    Current:     {} ({:.1}% free)",
-        ws.pressure.current_level, ws.pressure.current_free_pct,
+        "    Current:     {} ({})",
+        ws.pressure.current_level,
+        ws.pressure.current_free_display(),
     );
     println!("    Worst:       {}", ws.pressure.worst_level_reached);
     println!("    Transitions: {}", ws.pressure.transitions);
@@ -13262,10 +13271,17 @@ fn render_status(
     let version = env!("CARGO_PKG_VERSION");
     let service_scope = installed_service_scope_check(platform.as_ref(), &config, None);
 
-    // Gather filesystem stats for all root paths + standard mounts.
-    let mounts = platform
+    // Gather filesystem stats for all root paths + standard mounts. Kernel
+    // pseudo filesystems hold nothing to reclaim; macOS `devfs` always reads
+    // full and made every Mac's overall level Critical (bd-f2w1).
+    let mounts: Vec<_> = platform
         .mount_points()
-        .map_err(|e| CliError::Runtime(e.to_string()))?;
+        .map_err(|e| CliError::Runtime(e.to_string()))?
+        .into_iter()
+        .filter(|mount| {
+            !storage_ballast_helper::daemon::coverage::is_kernel_pseudo_fs(&mount.fs_type)
+        })
+        .collect();
 
     // Liveness: the daemon's exclusive lock next to state.json is
     // authoritative; state-file age and the service manager's view of the
@@ -13906,7 +13922,7 @@ fn render_status(
             if let Some(stats) = &db_stats {
                 println!("\nRecent Activity (last hour):");
                 println!(
-                    "  Deletions: {} items, {} freed",
+                    "  Deletions: {} items, ~{} freed (apparent size)",
                     stats.deletions.count,
                     format_bytes(stats.deletions.total_bytes_freed),
                 );
@@ -13986,6 +14002,7 @@ fn render_status(
                 json!({
                     "deletions": s.deletions.count,
                     "bytes_freed": s.deletions.total_bytes_freed,
+                    "bytes_freed_basis": FREED_BYTES_BASIS,
                     "purged_count": s.deletions.purged_count,
                     "purged_bytes": s.deletions.purged_bytes,
                     "failures": s.deletions.failures,

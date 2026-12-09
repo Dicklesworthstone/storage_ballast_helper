@@ -1536,6 +1536,10 @@ pub struct SelfMonitor {
     /// When the RSS warning was last logged, and the RSS it reported; `None`
     /// while RSS is under the warning level.
     rss_warned: Option<(Instant, u64)>,
+    /// When freed heap was last handed back to the system.
+    last_heap_release: Option<Instant>,
+    /// When the stderr log file was last checked against its cap.
+    last_stderr_cap: Option<Instant>,
 
     // Mutable counters updated by the main loop.
     pub scan_count: u64,
@@ -1863,6 +1867,8 @@ impl SelfMonitor {
             rss_warning_bytes,
             rss_hard_limit_bytes,
             rss_warned: None,
+            last_heap_release: None,
+            last_stderr_cap: None,
             mount_snapshot: Vec::new(),
             pressure_observation_gaps_snapshot: Vec::new(),
             tmpfs_quota_snapshot: TmpfsQuotaState::default(),
@@ -1949,7 +1955,8 @@ impl SelfMonitor {
         policy_mode: &str,
     ) -> SelfMonitorTick {
         let now = Instant::now();
-        let rss = self.current_rss_bytes();
+        let rss = self.live_rss_bytes(now);
+        self.cap_stderr_log(now);
         let mut tick = SelfMonitorTick {
             rss_bytes: rss,
             rss_warning_bytes: self.rss_warning_bytes,
@@ -1962,9 +1969,17 @@ impl SelfMonitor {
         // Poll even when a new snapshot is not due. Error feedback and status
         // acknowledgements must not wait for the next 30-second write slot.
         if let Some(error) = self.poll_state_writes() {
-            eprintln!("[SBH-SELFMON] failed to publish state file: {error}");
-            tick.state_write_failed = true;
-            tick.state_write_errno = error.raw_os_error();
+            if crate::daemon::state_writer::is_publication_stall(&error) {
+                // Slow, not failed: the write may still land. Demoting policy
+                // on it flapped enforce <-> fallback_safe under build I/O.
+                eprintln!(
+                    "[SBH-SELFMON] state publication slow: {error} (not counted as a failed write)"
+                );
+            } else {
+                eprintln!("[SBH-SELFMON] failed to publish state file: {error}");
+                tick.state_write_failed = true;
+                tick.state_write_errno = error.raw_os_error();
+            }
         }
 
         let write_due = self
@@ -2202,6 +2217,48 @@ impl SelfMonitor {
         }
     }
 
+    /// RSS once memory the allocator only keeps for reuse has been returned,
+    /// so the limits judge live memory (bd-af3g).
+    fn live_rss_bytes(&mut self, now: Instant) -> u64 {
+        let rss = self.current_rss_bytes();
+        if heap_release_due(
+            rss,
+            self.rss_warning_bytes,
+            self.rss_hard_limit_bytes,
+            self.last_heap_release,
+            now,
+        ) && release_retained_heap()
+        {
+            self.last_heap_release = Some(now);
+            return self.current_rss_bytes();
+        }
+        rss
+    }
+
+    /// Trim the launchd stderr log once it outgrows its cap (bd-af3g).
+    fn cap_stderr_log(&mut self, now: Instant) {
+        if self
+            .last_stderr_cap
+            .is_some_and(|last| now.saturating_duration_since(last) < STDERR_CAP_INTERVAL)
+        {
+            return;
+        }
+        self.last_stderr_cap = Some(now);
+        #[cfg(unix)]
+        {
+            use crate::daemon::stderr_cap;
+            let paths = stderr_cap::launchd_stderr_paths();
+            if paths.is_empty() {
+                return;
+            }
+            if let Err(error) =
+                stderr_cap::cap_own_stderr(&paths, stderr_cap::CAP_BYTES, stderr_cap::KEEP_BYTES)
+            {
+                eprintln!("[SBH-SELFMON] could not trim the stderr log: {error}");
+            }
+        }
+    }
+
     fn current_rss_bytes(&self) -> u64 {
         self.current_self_stats().rss_bytes
     }
@@ -2361,6 +2418,42 @@ fn empty_self_stats() -> SelfStats {
         idle_wakeups: None,
         bytes_read: None,
         bytes_written: None,
+    }
+}
+
+/// How often the stderr log's size is checked.
+const STDERR_CAP_INTERVAL: Duration = Duration::from_mins(10);
+
+/// Shortest gap between two heap releases while RSS stays above the
+/// warning level. Crossing the hard limit releases at once.
+const HEAP_RELEASE_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Whether to return freed heap to the system before judging `rss`.
+fn heap_release_due(
+    rss: u64,
+    warning_bytes: u64,
+    hard_limit_bytes: u64,
+    last_release: Option<Instant>,
+    now: Instant,
+) -> bool {
+    rss > hard_limit_bytes
+        || (rss > warning_bytes
+            && last_release
+                .is_none_or(|last| now.saturating_duration_since(last) >= HEAP_RELEASE_INTERVAL))
+}
+
+/// Hand memory the allocator retains after frees back to the system, where
+/// the platform has a way to; whether it did. macOS malloc keeps large freed
+/// blocks resident, which alone pushed the daemon over its RSS limit.
+fn release_retained_heap() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let _released = sbh_mach::release_unused_heap();
+        true
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
     }
 }
 
@@ -2529,6 +2622,21 @@ mod tests {
     use super::*;
 
     use crate::platform::pal::MockPlatform;
+
+    #[test]
+    fn freed_heap_is_released_before_the_rss_limit_is_judged() {
+        let now = Instant::now();
+        let (warn, hard) = (300, 500);
+        // Below the warning level nothing is released.
+        assert!(!heap_release_due(299, warn, hard, None, now));
+        // Above it, at most once a minute.
+        assert!(heap_release_due(301, warn, hard, None, now));
+        assert!(!heap_release_due(301, warn, hard, Some(now), now));
+        let later = now + HEAP_RELEASE_INTERVAL;
+        assert!(heap_release_due(301, warn, hard, Some(now), later));
+        // Over the hard limit, always: the verdict may end the process.
+        assert!(heap_release_due(501, warn, hard, Some(now), now));
+    }
 
     #[test]
     fn run_ids_distinguish_rapid_restarts_of_the_same_process() {
@@ -3056,6 +3164,53 @@ mod tests {
         assert_eq!(state.counters.scans, 50);
         assert_eq!(state.pressure.overall, "green");
         assert_eq!(monitor.state_write_sequence, latest);
+        assert!(monitor.finish_state_writes(Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn stalled_publication_is_not_a_failed_state_write_but_its_failure_is() {
+        // bd-mdkk: a slow write under build I/O flapped policy into
+        // fallback_safe. The stall is logged only; the eventual completion
+        // decides whether evidence was lost.
+        let directory = tempfile::tempdir().unwrap();
+        let (entered, observed) = std::sync::mpsc::channel();
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let mut monitor = test_monitor(directory.path().join("state.json"));
+        monitor.state_writer = Some(
+            LatestWriter::start(
+                move |_| {
+                    let _ = entered.send(());
+                    let _ = wait.recv();
+                    Err(std::io::Error::from_raw_os_error(libc::EIO))
+                },
+                Duration::ZERO,
+            )
+            .unwrap(),
+        );
+        let first = monitor.maybe_write_state(PressureLevel::Orange, 12.0, "/", 0, 0, 0, "enforce");
+        assert!(!first.state_write_failed);
+        observed.recv_timeout(Duration::from_secs(5)).unwrap();
+        for _ in 0..5 {
+            let tick =
+                monitor.maybe_write_state(PressureLevel::Orange, 12.0, "/", 0, 0, 0, "enforce");
+            assert!(
+                !tick.state_write_failed,
+                "a stall alone is not a failed write"
+            );
+        }
+        release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let tick =
+                monitor.maybe_write_state(PressureLevel::Orange, 12.0, "/", 0, 0, 0, "enforce");
+            if tick.state_write_failed {
+                assert_eq!(tick.state_write_errno, Some(libc::EIO));
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        drop(release);
         assert!(monitor.finish_state_writes(Duration::from_secs(1)));
     }
 

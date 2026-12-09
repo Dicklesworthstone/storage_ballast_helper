@@ -1196,7 +1196,8 @@ pub const MAX_RESPAWNS: u32 = 3;
 pub const RESPAWN_WINDOW: Duration = Duration::from_mins(5);
 pub const THREAD_HEALTH_CHECK_INTERVAL: Duration = Duration::from_secs(10);
 /// How often a filling mount logs its `[SBH-FORECAST]` calibration line.
-const FORECAST_LOG_INTERVAL: Duration = Duration::from_secs(60);
+/// Once a minute was a fifth of a 1.25-million-line stderr log (bd-af3g).
+const FORECAST_LOG_INTERVAL: Duration = Duration::from_mins(10);
 /// How often calm mounts have their quarantine expired and capped (Layer 7).
 const QUARANTINE_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 /// Maximum exclusive first chance for one asynchronous quarantine sweep.
@@ -8231,8 +8232,14 @@ impl MonitoringDaemon {
             // Poll publication without resampling or accelerating the pressure
             // loop; queued state is never acknowledged as already on disk.
             if let Some(error) = self.self_monitor.poll_state_writes() {
-                eprintln!("[SBH-SELFMON] failed to publish state file: {error}");
-                self.note_failed_state_write(error.raw_os_error());
+                if crate::daemon::state_writer::is_publication_stall(&error) {
+                    eprintln!(
+                        "[SBH-SELFMON] state publication slow: {error} (not counted as a failed write)"
+                    );
+                } else {
+                    eprintln!("[SBH-SELFMON] failed to publish state file: {error}");
+                    self.note_failed_state_write(error.raw_os_error());
+                }
             }
             self.flush_state_replies();
             let Some(remaining) = deadline.checked_duration_since(now) else {
@@ -14330,9 +14337,22 @@ impl MonitoringDaemon {
                 match enqueue_scan_request(scan_tx, scan_rx, request, true) {
                     ScanEnqueueStatus::Queued | ScanEnqueueStatus::ReplacedStale => {}
                     ScanEnqueueStatus::DeferredFull => {
-                        eprintln!(
-                            "[SBH-DAEMON] scan channel full (special location trigger), deferred"
-                        );
+                        // A pass is already queued; this repeats every tick
+                        // while a special location stays low (1602 lines in
+                        // 10 h on one host). Log as the main path does.
+                        let now = Instant::now();
+                        if self
+                            .last_scan_channel_warn
+                            .is_none_or(|last| now.duration_since(last) >= Duration::from_hours(1))
+                        {
+                            let suppressed = std::mem::take(&mut self.scan_channel_warn_suppressed);
+                            self.last_scan_channel_warn = Some(now);
+                            eprintln!(
+                                "[SBH-DAEMON] scan channel full (special location trigger), deferred ({suppressed} earlier deferrals since last log)"
+                            );
+                        } else {
+                            self.scan_channel_warn_suppressed += 1;
+                        }
                     }
                     ScanEnqueueStatus::Disconnected => {
                         eprintln!(

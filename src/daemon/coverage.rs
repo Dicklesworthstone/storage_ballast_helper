@@ -75,6 +75,40 @@ const NO_LOCAL_SPACE_FS_TYPES: &[&str] = &[
     "afs",
 ];
 
+/// Kernel pseudo filesystems. They report a size, sometimes a full one
+/// (macOS `devfs` always reads 100% used), but no file in them can be
+/// reclaimed, so their "pressure" means nothing.
+const KERNEL_PSEUDO_FS_TYPES: &[&str] = &[
+    "proc",
+    "sysfs",
+    "devtmpfs",
+    "devpts",
+    "devfs",
+    "cgroup",
+    "cgroup2",
+    "securityfs",
+    "debugfs",
+    "tracefs",
+    "pstore",
+    "bpf",
+    "mqueue",
+    "hugetlbfs",
+    "configfs",
+    "fusectl",
+    "binfmt_misc",
+    "efivarfs",
+    "nsfs",
+    "rpc_pipefs",
+    "selinuxfs",
+];
+
+/// Whether `fs_type` is a kernel pseudo filesystem (see
+/// [`KERNEL_PSEUDO_FS_TYPES`]); RAM-backed and network filesystems are not.
+#[must_use]
+pub fn is_kernel_pseudo_fs(fs_type: &str) -> bool {
+    KERNEL_PSEUDO_FS_TYPES.contains(&fs_type)
+}
+
 /// Whether `mount` can hold local data that fills up.
 #[must_use]
 pub fn watchable_mount(mount: &MountPoint) -> bool {
@@ -426,6 +460,17 @@ fn observed_level(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kernel_pseudo_filesystems_are_named_and_others_are_not() {
+        for fs in ["devfs", "proc", "sysfs", "cgroup2"] {
+            assert!(is_kernel_pseudo_fs(fs), "{fs}");
+            assert!(NO_LOCAL_SPACE_FS_TYPES.contains(&fs), "{fs}");
+        }
+        for fs in ["apfs", "ext4", "zfs", "tmpfs", "nfs", "btrfs"] {
+            assert!(!is_kernel_pseudo_fs(fs), "{fs}");
+        }
+    }
     use std::path::Path;
 
     const GIB: u64 = 1 << 30;
