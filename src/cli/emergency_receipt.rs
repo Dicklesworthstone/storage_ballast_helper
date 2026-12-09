@@ -29,8 +29,8 @@ use crate::scanner::walker::{FsEntryKind, FsIdentity};
 
 const MAX_RECEIPT_LINE: u64 = 1024 * 1024;
 const MAX_ARGV_BYTES: usize = 32 * 1024;
-const MAX_PENDING_RECEIPTS: usize = 256;
-const MAX_PENDING_RECEIPT_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_PENDING_RECEIPTS: usize = 256;
+pub const MAX_PENDING_RECEIPT_BYTES: usize = 4 * 1024 * 1024;
 
 fn directories() -> Vec<PathBuf> {
     let mut paths = Vec::new();

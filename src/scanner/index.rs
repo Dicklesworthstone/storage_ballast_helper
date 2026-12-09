@@ -41,7 +41,7 @@ const CHECKPOINT_VERSION: u32 = 5;
 
 /// Native identity checks per completed scanner pass. This bounds maintenance
 /// work, not the size of the live index or a blocking filesystem syscall.
-const STALE_OBSERVATION_PROBE_BUDGET: usize = 256;
+pub const STALE_OBSERVATION_PROBE_BUDGET: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum IndexedEntryKind {

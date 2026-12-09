@@ -824,6 +824,8 @@ pub fn constants() -> Vec<ConstantDoc> {
 
     const CONFIG: &str = "src/core/config.rs";
     const RCH_SOURCE: &str = "src/scanner/scoring.rs";
+    const BURST_SOURCE: &str = "src/monitor/burst.rs";
+    const EMERGENCY_RECEIPT_SOURCE: &str = "src/cli/emergency_receipt.rs";
     let pressure = PressureConfig::default();
     let inodes = &pressure.inodes;
     let controller = &pressure.controller;
@@ -1097,6 +1099,64 @@ pub fn constants() -> Vec<ConstantDoc> {
             telemetry.ewma_rate_history_size,
             "Rate samples kept for burst calibration",
             CONFIG,
+        ),
+        constant(
+            "burst",
+            "RESERVE_QUANTILE",
+            crate::monitor::burst::RESERVE_QUANTILE,
+            "Share of reaction windows the burst reserve covers",
+            BURST_SOURCE,
+        ),
+        constant(
+            "burst",
+            "QUANTILE_WINDOWS",
+            crate::monitor::burst::QUANTILE_WINDOWS,
+            "Windows before the digest quantile is trusted on its own",
+            BURST_SOURCE,
+        ),
+        constant(
+            "burst",
+            "TAIL_THRESHOLD_QUANTILE",
+            crate::monitor::burst::TAIL_THRESHOLD_QUANTILE,
+            "Empirical quantile whose exceedances feed the tail fit",
+            BURST_SOURCE,
+        ),
+        constant(
+            "burst",
+            "TAIL_WINDOWS",
+            crate::monitor::burst::TAIL_WINDOWS,
+            "Windows before the Pareto tail is fitted",
+            BURST_SOURCE,
+        ),
+        constant(
+            "quota",
+            "TMPFS_QUOTA_FRESHNESS_SECS",
+            fmt_duration(Duration::from_secs(
+                crate::platform::quota::TMPFS_QUOTA_FRESHNESS_SECS,
+            )),
+            "Age at which tmpfs quota evidence is stale",
+            "src/platform/quota.rs",
+        ),
+        constant(
+            "emergency",
+            "MAX_PENDING_RECEIPTS",
+            crate::cli::emergency_receipt::MAX_PENDING_RECEIPTS,
+            "Receipt records held in memory while every destination fails",
+            EMERGENCY_RECEIPT_SOURCE,
+        ),
+        constant(
+            "emergency",
+            "MAX_PENDING_RECEIPT_BYTES",
+            fmt_bytes(crate::cli::emergency_receipt::MAX_PENDING_RECEIPT_BYTES as u64),
+            "Receipt and path bytes held in memory while every destination fails",
+            EMERGENCY_RECEIPT_SOURCE,
+        ),
+        constant(
+            "scanner",
+            "STALE_OBSERVATION_PROBE_BUDGET",
+            crate::scanner::index::STALE_OBSERVATION_PROBE_BUDGET,
+            "Indexed path bindings re-identified per completed scanner pass",
+            "src/scanner/index.rs",
         ),
         constant(
             "ewma",

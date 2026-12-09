@@ -641,6 +641,14 @@ Every tunable default and hard-coded limit the daemon runs with, read from the c
 | ewma | `ewma_max_alpha` | `0.75` | Largest adaptive alpha | `src/core/config.rs` |
 | ewma | `ewma_min_samples` | `3` | Samples before the rate estimate is trusted | `src/core/config.rs` |
 | ewma | `ewma_rate_history_size` | `200` | Rate samples kept for burst calibration | `src/core/config.rs` |
+| burst | `RESERVE_QUANTILE` | `0.99` | Share of reaction windows the burst reserve covers | `src/monitor/burst.rs` |
+| burst | `QUANTILE_WINDOWS` | `50` | Windows before the digest quantile is trusted on its own | `src/monitor/burst.rs` |
+| burst | `TAIL_THRESHOLD_QUANTILE` | `0.9` | Empirical quantile whose exceedances feed the tail fit | `src/monitor/burst.rs` |
+| burst | `TAIL_WINDOWS` | `10` | Windows before the Pareto tail is fitted | `src/monitor/burst.rs` |
+| quota | `TMPFS_QUOTA_FRESHNESS_SECS` | `30 s` | Age at which tmpfs quota evidence is stale | `src/platform/quota.rs` |
+| emergency | `MAX_PENDING_RECEIPTS` | `256` | Receipt records held in memory while every destination fails | `src/cli/emergency_receipt.rs` |
+| emergency | `MAX_PENDING_RECEIPT_BYTES` | `4 MiB` | Receipt and path bytes held in memory while every destination fails | `src/cli/emergency_receipt.rs` |
+| scanner | `STALE_OBSERVATION_PROBE_BUDGET` | `256` | Indexed path bindings re-identified per completed scanner pass | `src/scanner/index.rs` |
 | ewma | `DEFAULT_RATE_HISTORY_CAP` | `200` | Estimator's own history cap | `src/monitor/ewma.rs` |
 | ewma | `BURST_CALIBRATION_MIN` | `30` | Samples before burstiness is calibrated | `src/monitor/ewma.rs` |
 | guardrails | `min_observations` | `60` | Observations before the guard can alarm | `src/monitor/guardrails.rs` |
