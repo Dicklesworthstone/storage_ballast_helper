@@ -48497,7 +48497,7 @@ mod tests {
             &logger,
             &Arc::new(RwLock::new(config.scoring.clone())),
             &Arc::new(RwLock::new(config.scanner.clone())),
-            &(Arc::new(MockPlatform::healthy()) as Arc<dyn Platform>),
+            &(Arc::new(MockPlatform::healthy_native_root()) as Arc<dyn Platform>),
             &ThreadHeartbeat::new("shallow-resume-definite-only"),
             &report_tx,
             &Arc::new(AtomicBool::new(false)),
@@ -49245,7 +49245,7 @@ mod tests {
         let heartbeat = Arc::new(ThreadHeartbeat::new("test-scanner"));
         let shared_scoring_config = Arc::new(RwLock::new(config.scoring));
         let shared_scanner_config = Arc::new(RwLock::new(config.scanner));
-        let platform: Arc<dyn Platform> = Arc::new(MockPlatform::healthy());
+        let platform: Arc<dyn Platform> = Arc::new(MockPlatform::healthy_native_root());
         let shutdown = Arc::new(AtomicBool::new(false));
 
         scan_tx
@@ -49373,7 +49373,7 @@ mod tests {
         let (scanner_index_path, prescan_cursor_path) = scanner_state_paths(temp.path());
         let scoring = Arc::new(RwLock::new(config.scoring.clone()));
         let scanner_cfg = Arc::new(RwLock::new(config.scanner.clone()));
-        let platform: Arc<dyn Platform> = Arc::new(MockPlatform::healthy());
+        let platform: Arc<dyn Platform> = Arc::new(MockPlatform::healthy_native_root());
         let shutdown = Arc::new(AtomicBool::new(false));
 
         let run_pass = |pass: usize| -> PassObservation {
@@ -49668,7 +49668,7 @@ mod tests {
         let heartbeat = Arc::new(ThreadHeartbeat::new("test-scanner"));
         let shared_scoring_config = Arc::new(RwLock::new(config.scoring));
         let shared_scanner_config = Arc::new(RwLock::new(config.scanner));
-        let platform: Arc<dyn Platform> = Arc::new(MockPlatform::healthy());
+        let platform: Arc<dyn Platform> = Arc::new(MockPlatform::healthy_native_root());
         let shutdown = Arc::new(AtomicBool::new(false));
         let (scanner_index_path, prescan_cursor_path) = scanner_state_paths(temp.path());
 

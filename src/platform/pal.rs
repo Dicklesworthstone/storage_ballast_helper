@@ -893,6 +893,25 @@ impl MockPlatform {
         )
     }
 
+    /// [`Self::healthy`] with the root filesystem type the host's own root
+    /// has. Walk fixtures live on that real filesystem, and on macOS scan
+    /// coverage treats a non-APFS volume as one that can alias paths: with
+    /// a "mockfs" root no scan root is isolated there, so every candidate
+    /// that waits for coverage waits forever.
+    #[must_use]
+    pub fn healthy_native_root() -> Self {
+        let mut platform = Self::healthy();
+        if cfg!(target_os = "macos") {
+            for mount in &mut platform.mounts {
+                mount.fs_type = "apfs".to_string();
+            }
+            for stats in platform.stats_by_mount.values_mut() {
+                stats.fs_type = "apfs".to_string();
+            }
+        }
+        platform
+    }
+
     #[must_use]
     pub fn with_name(mut self, name: &'static str) -> Self {
         self.name = name;
