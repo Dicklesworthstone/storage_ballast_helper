@@ -49454,9 +49454,26 @@ mod tests {
             assert_eq!(field("timed_out").parse::<bool>().unwrap(), timed_out);
             let records: Vec<CandidateIndexRecord> =
                 serde_json::from_value(checkpoint["records"].clone()).unwrap();
-            let indexed: std::collections::BTreeSet<_> =
+            let paths: std::collections::BTreeSet<_> =
                 records.iter().map(|record| record.path.clone()).collect();
-            assert_eq!(indexed.len(), records.len(), "no duplicate indexed paths");
+            assert_eq!(paths.len(), records.len(), "no duplicate indexed paths");
+            // The index also remembers vetoed observations, the evidence that
+            // keeps a later replay of their enclosing directory safe. Here
+            // those are the repositories' .git markers, never candidates.
+            let (vetoed, candidates): (Vec<_>, Vec<_>) = records.iter().partition(|record| {
+                record.safety_state == crate::scanner::index::CandidateSafetyState::Vetoed
+            });
+            assert!(
+                vetoed
+                    .iter()
+                    .all(|record| record.path.ends_with(".git") && record.score.is_none()),
+                "only .git markers are vetoed: {:?}",
+                vetoed.iter().map(|record| &record.path).collect::<Vec<_>>()
+            );
+            let indexed: std::collections::BTreeSet<_> = candidates
+                .iter()
+                .map(|record| record.path.clone())
+                .collect();
             PassObservation {
                 dispatched,
                 candidates: candidates_found,
