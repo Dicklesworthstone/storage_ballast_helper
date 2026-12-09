@@ -1953,6 +1953,13 @@ mod tests {
         let mut config = fixture.daemon.config.clone();
         config.behavior = peer_behavior(PressureLevel::Yellow, CleanupAction::IdentifyOnly);
         fixture.daemon.apply_config_reload(Ok(config));
+        // Each tick publishes the reloaded table before any sweep runs.
+        fixture.daemon.update_behavior_mode(
+            MemoryPressureLevel::Normal,
+            PressureLevel::Green,
+            "startup",
+            Duration::ZERO,
+        );
         task.maintenance_peers[0].response.level = PressureLevel::Yellow;
         task.maintenance_peers[0].filesystem_response.level = PressureLevel::Yellow;
         let context = QuarantineSweepContext::new(&fixture.daemon);
