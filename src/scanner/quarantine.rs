@@ -1093,8 +1093,8 @@ impl QuarantineStore {
             {
                 continue;
             }
-            match fs::read_dir(&path).and_then(|mut entries| entries.next().transpose()) {
-                Ok(None) => {}
+            match holds_no_payload(&path) {
+                Ok(true) => {}
                 result => inventory.issues.push(QuarantineInventoryIssue {
                     path,
                     error: result.map_or_else(
@@ -1628,6 +1628,20 @@ pub fn mount_point_of(path: &Path) -> PathBuf {
     }
 }
 
+/// An entry directory without a record holds nothing to recover when it is
+/// empty or keeps only a protection marker. Restoring a protected entry moves
+/// its payload out but leaves the operator's marker, and with it the
+/// directory; that must not make every later search of the store incomplete.
+fn holds_no_payload(path: &Path) -> io::Result<bool> {
+    for child in fs::read_dir(path)? {
+        let child = child?;
+        if child.file_name() != MARKER_FILENAME || !child.file_type()?.is_file() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1697,6 +1711,42 @@ mod tests {
             !remaining.is_complete(),
             "retained payloads are not an empty store"
         );
+    }
+
+    #[test]
+    fn inventory_ignores_a_restored_entry_kept_only_by_its_protection_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = QuarantineStore::at(dir.path().join("q"));
+        let record = store
+            .quarantine(
+                &tree(dir.path(), "protected", 1),
+                "protected",
+                100,
+                Duration::ZERO,
+                None,
+            )
+            .unwrap();
+        // `sbh protect` on a held entry writes its marker beside the payload.
+        create_marker(&store.entry_dir("protected"), None).unwrap();
+        store.restore("protected", false).unwrap();
+        assert!(record.original_path.join("deep/f0").exists());
+        let entry = store.entry_dir("protected");
+        let mut left: Vec<_> = fs::read_dir(&entry)
+            .unwrap()
+            .map(|child| child.unwrap().file_name())
+            .collect();
+        left.sort();
+        assert_eq!(left, vec![std::ffi::OsString::from(MARKER_FILENAME)]);
+
+        let inventory = store.inventory().unwrap();
+        assert!(inventory.is_complete(), "{:?}", inventory.issues);
+        assert!(inventory.records.is_empty());
+
+        // Anything beside the marker is still unaccounted payload.
+        fs::write(entry.join("payload"), b"x").unwrap();
+        let damaged = store.inventory().unwrap();
+        assert!(!damaged.is_complete());
+        assert!(damaged.issues.iter().any(|issue| issue.path == entry));
     }
 
     #[test]
