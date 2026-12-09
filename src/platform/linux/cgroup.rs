@@ -25,6 +25,7 @@ const MOUNT_BYTES: usize = 1024 * 1024;
 const PATH_BYTES: usize = 8192;
 const SCALAR_BYTES: usize = 64;
 const CONTROLLER_BYTES: usize = 4096;
+const STAT_BYTES: usize = 16 * 1024;
 const TOTAL_BYTES: usize = 3 * 1024 * 1024;
 const MAX_READS: usize = 512;
 const MAX_ANCESTORS: usize = 32;
@@ -166,6 +167,10 @@ struct Constraint {
     field: &'static str,
     used: u64,
     limit: u64,
+    /// Part of `used` the kernel reclaims before this boundary throttles or
+    /// OOM-kills: clean, unmapped file cache and reclaimable slab. Zero
+    /// without `memory.stat` evidence, and never counted for swap.
+    reclaimable: u64,
 }
 
 impl Constraint {
@@ -175,8 +180,12 @@ impl Constraint {
         if self.limit == 0 {
             return self.field != "memory.swap.max" || self.used != 0;
         }
-        u128::from(self.limit.saturating_sub(self.used)) * 100
-            < u128::from(self.limit) * u128::from(percent)
+        u128::from(self.headroom()) * 100 < u128::from(self.limit) * u128::from(percent)
+    }
+
+    fn headroom(&self) -> u64 {
+        self.limit
+            .saturating_sub(self.used.saturating_sub(self.reclaimable))
     }
 }
 
@@ -231,11 +240,13 @@ fn refusal_with(access: &impl Access, percent: u8) -> io::Result<Option<String>>
         .find(|limit| limit.refuses(percent))
         .map(|limit| {
             format!(
-                "cgroup \"{}\" {} has {} of {} bytes headroom ({}% required)",
+                "cgroup \"{}\" {} has {} of {} bytes headroom, counting {} bytes of \
+                 reclaimable cache ({}% required)",
                 limit.scope.display(),
                 limit.field,
-                limit.limit.saturating_sub(limit.used),
+                limit.headroom(),
                 limit.limit,
+                limit.reclaimable,
                 percent,
             )
         }))
@@ -328,6 +339,19 @@ fn observe_scope(
     let current_after =
         observation.read(&scope.join("memory.current"), SCALAR_BYTES, Source::Cgroup)?;
     let used = counter(&current)?.max(counter(&current_after)?);
+    // Admission to RAM logging asks whether new pages fit before the kernel
+    // throttles or OOM-kills, and it reclaims clean cache first. A scanner
+    // that has warmed the page cache otherwise fills memory.current to its
+    // limit and refused every mirror exactly when the mirror matters
+    // (bd-7x2a). Byte headroom for scratch placement keeps the full charge.
+    let limited = limit(&high)?.is_some() || limit(&max)?.is_some();
+    let reclaimable = if include_swap && limited {
+        observation
+            .optional(&scope.join("memory.stat"), STAT_BYTES)?
+            .map_or(Ok(0), |stat| reclaimable_bytes(&stat))?
+    } else {
+        0
+    };
     for (field, raw) in [("memory.high", high), ("memory.max", max)] {
         let limit = limit(&raw)?;
         if observation.read(&scope.join(field), SCALAR_BYTES, Source::Cgroup)? != raw {
@@ -339,6 +363,7 @@ fn observe_scope(
                 field,
                 used,
                 limit,
+                reclaimable,
             });
         }
     }
@@ -369,12 +394,46 @@ fn observe_scope(
                     field: "memory.swap.max",
                     used,
                     limit,
+                    reclaimable: 0,
                 });
             }
         }
         _ => return Err(invalid("cgroup swap controller evidence is incomplete")),
     }
     Ok(())
+}
+
+/// Clean, unmapped file LRU pages plus reclaimable slab from `memory.stat`.
+/// Shared memory (tmpfs, including the log mirror itself) sits on the anon
+/// lists, so it is never counted. Mapped, dirty and writeback pages are
+/// excluded as not promptly reclaimable; a missing key contributes nothing.
+fn reclaimable_bytes(raw: &[u8]) -> io::Result<u64> {
+    let mut stat = std::collections::HashMap::new();
+    for line in raw
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
+    {
+        let mut fields = line.split(|byte| *byte == b' ');
+        let (Some(name), Some(value), None) = (fields.next(), fields.next(), fields.next()) else {
+            return Err(invalid("invalid cgroup memory.stat line"));
+        };
+        if name.is_empty()
+            || !name
+                .iter()
+                .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+        {
+            return Err(invalid("invalid cgroup memory.stat key"));
+        }
+        stat.insert(name, counter(value)?);
+    }
+    let get = |name: &str| stat.get(name.as_bytes()).copied().unwrap_or(0);
+    let file = get("active_file").saturating_add(get("inactive_file"));
+    let pinned = get("file_mapped")
+        .saturating_add(get("file_dirty"))
+        .saturating_add(get("file_writeback"));
+    Ok(file
+        .saturating_sub(pinned)
+        .saturating_add(get("slab_reclaimable")))
 }
 
 fn scalar(raw: &[u8]) -> io::Result<&[u8]> {
@@ -807,6 +866,130 @@ mod tests {
                 refused,
                 "{used}/{max}"
             );
+        }
+    }
+
+    #[test]
+    fn logging_admission_counts_reclaimable_cache_as_headroom_but_not_anon_or_shmem() {
+        // sbh.service on one VPS, 2026-12-09: 738 MiB charged against a
+        // 768 MiB memory.max, of which only 59 MiB anon; the rest was mostly
+        // clean file cache from the scanner's own reads.
+        const MIB: u64 = 1 << 20;
+        let current = 738 * MIB;
+        let limit = format!("{}\n", 768 * MIB);
+        let warmed = format!(
+            "anon {}\nfile {}\nactive_file {}\ninactive_file {}\nfile_mapped {}\n\
+             file_dirty {}\nslab_reclaimable {}\nslab {}\n",
+            59 * MIB,
+            587 * MIB,
+            400 * MIB,
+            187 * MIB,
+            2 * MIB,
+            MIB,
+            60 * MIB,
+            89 * MIB,
+        );
+        for (stat, high, max, refused) in [
+            (
+                Some(warmed.clone()),
+                b"max\n".to_vec(),
+                limit.clone(),
+                false,
+            ),
+            // The throttle boundary reclaims the same cache first.
+            (
+                Some(warmed.clone()),
+                limit.clone().into_bytes(),
+                "max\n".into(),
+                false,
+            ),
+            // Anonymous memory near the limit is still refused.
+            (
+                Some(format!(
+                    "anon {}\nactive_file {}\ninactive_file {}\nslab_reclaimable {}\n",
+                    700 * MIB,
+                    10 * MIB,
+                    10 * MIB,
+                    MIB
+                )),
+                b"max\n".to_vec(),
+                limit.clone(),
+                true,
+            ),
+            // Mapped, dirty and writeback file pages are not promptly reclaimable.
+            (
+                Some(format!(
+                    "anon {}\nactive_file {}\ninactive_file {}\nfile_mapped {}\n\
+                     file_dirty {}\nfile_writeback {}\n",
+                    59 * MIB,
+                    400 * MIB,
+                    187 * MIB,
+                    300 * MIB,
+                    200 * MIB,
+                    87 * MIB
+                )),
+                b"max\n".to_vec(),
+                limit.clone(),
+                true,
+            ),
+            // tmpfs pages, the mirror's own included, are shmem on the anon
+            // lists: counted in `file`, never reclaimable here.
+            (
+                Some(format!(
+                    "anon {}\nfile {}\nshmem {}\n",
+                    130 * MIB,
+                    600 * MIB,
+                    600 * MIB
+                )),
+                b"max\n".to_vec(),
+                limit.clone(),
+                true,
+            ),
+            // Without memory.stat evidence nothing counts as reclaimable.
+            (None, b"max\n".to_vec(), limit.clone(), true),
+        ] {
+            let mut fixture = Fixture::default();
+            fixture.scope("/cg/service", current, &high, max.as_bytes());
+            if let Some(stat) = &stat {
+                fixture.put("/cg/service/memory.stat", stat.as_bytes());
+            }
+            let refusal = refusal_with(&fixture, 10).unwrap();
+            assert_eq!(refusal.is_some(), refused, "{stat:?} {refusal:?}");
+            if let Some(message) = refusal {
+                assert!(message.contains("reclaimable cache"), "{message}");
+            }
+        }
+
+        // Byte headroom for scratch placement keeps the whole charge and
+        // never reads memory.stat; neither path reads it without a limit.
+        let mut fixture = Fixture::default();
+        fixture.scope("/cg/service", current, b"max\n", limit.as_bytes());
+        fixture.put("/cg/service/memory.stat", warmed.as_bytes());
+        assert_eq!(
+            headroom_with(&fixture).unwrap().unwrap().current_bytes,
+            current
+        );
+        assert_eq!(fixture.calls("/cg/service/memory.stat"), 0);
+        let mut fixture = Fixture::default();
+        fixture.put("/cg/service/memory.stat", warmed.as_bytes());
+        assert_eq!(refusal_with(&fixture, 10).unwrap(), None);
+        assert_eq!(fixture.calls("/cg/service/memory.stat"), 0);
+    }
+
+    #[test]
+    fn malformed_memory_stat_fails_closed() {
+        for stat in [
+            &b"anon\n"[..],
+            b"anon 1 2\n",
+            b"active_file -1\n",
+            b"active_file 99999999999999999999999\n",
+            b"active file 1\n",
+            b"\xffactive_file 1\n",
+        ] {
+            let mut fixture = Fixture::default();
+            fixture.scope("/cg/service", 100, b"max\n", b"1000\n");
+            fixture.put("/cg/service/memory.stat", stat);
+            assert!(refusal_with(&fixture, 10).is_err(), "{stat:?}");
         }
     }
 
