@@ -46031,12 +46031,13 @@ mod tests {
         };
         let report =
             executor.execute_with_hooks(&plan, None, Some(&authorize), Some(&add_user_data));
-        // first passes the guard and its renewal before the unlink (bd-h7ya);
-        // held passes the guard, then fails the final content inspection,
-        // which runs before the renewal.
+        // first passes the guard and both renewals before the unlink, after
+        // content inspection (bd-h7ya) and after the fresh process sweep
+        // (64d27302); held passes the guard, then fails the final content
+        // inspection, which runs before either renewal.
         assert_eq!(
             authorizations.get(),
-            3,
+            4,
             "both candidates reached the live guard"
         );
         assert_eq!(report.deleted_paths, vec![first]);
@@ -46748,9 +46749,10 @@ mod tests {
         };
         let report = executor.execute_with_guard(&plan, None, Some(&authorize));
 
-        // first and other pass the initial guard and its renewal right before
-        // their unlink (bd-h7ya); held is refused at its first check.
-        assert_eq!(checks.get(), 5);
+        // first and other pass the initial guard and both renewals before
+        // their unlink, after content inspection (bd-h7ya) and after the
+        // fresh process sweep (64d27302); held is refused at its first check.
+        assert_eq!(checks.get(), 7);
         assert_eq!(report.items_deleted, 2);
         assert_eq!(report.items_skipped, 1);
         assert_eq!(report.items_failed, 0);
@@ -52591,10 +52593,13 @@ mod tests {
                         .is_ok()
                 );
                 let calls = Cell::new(0);
+                // The last renewal before mutation: admission, then renewals
+                // after content inspection and after the fresh process sweep;
+                // quarantine renews both again after preparing its store.
                 let final_call = if mode == DeletionMode::Quarantine {
-                    3
+                    5
                 } else {
-                    2
+                    3
                 };
                 let authorize = |item: &CandidacyScore| {
                     calls.set(calls.get() + 1);
