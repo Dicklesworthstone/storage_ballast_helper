@@ -969,7 +969,7 @@ TOML
     "${artifact_root}/project_a/target/debug/binary"
 
   # Clean empty dir dry-run.
-  tally_case run_case clean_empty_dry_run "no cleanup candidates" \
+  tally_case run_case clean_empty_dry_run "No cleanup candidates were selected" \
     "${bin}" clean "${LOG_DIR}/empty_scan_target" --dry-run --yes --min-score 0.0
 
   # ── Section 7b: Explain (decision ledger) ────────────────────────────────
