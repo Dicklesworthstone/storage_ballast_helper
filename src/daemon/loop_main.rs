@@ -33959,6 +33959,9 @@ mod tests {
         daemon.config.telemetry.ewma_min_alpha = 1.0;
         daemon.config.telemetry.ewma_max_alpha = 1.0;
         daemon.config.telemetry.guardrail_min_observations = 1;
+        // A burst window treats a gap over two poll intervals as an
+        // observation outage. The live samples below are 11 seconds apart.
+        daemon.config.pressure.poll_interval_ms = 6_000;
         *daemon.policy_engine.lock() = PolicyEngine::new(PolicyConfig {
             observe_min_interval_secs: 0,
             ..PolicyConfig::default()
