@@ -43049,12 +43049,9 @@ mod tests {
         let temp = tempfile::tempdir_in("/tmp").unwrap();
         let cache = temp.path().join(".ruff_cache");
         let deep = cache.join("objects/a/b/c/d");
+        // Named by its tool, not tagged: since 2004e682 a CACHEDIR.TAG makes
+        // a cache one opaque unit, and this test replays an ordinary tree.
         std::fs::create_dir_all(&deep).unwrap();
-        std::fs::write(
-            cache.join("CACHEDIR.TAG"),
-            b"Signature: 8a477f597d28d172789f06886806bc55\n",
-        )
-        .unwrap();
         let payload = deep.join("result");
         std::fs::write(&payload, vec![7_u8; 256 * 1024]).unwrap();
         let allocated = entry_metadata(&payload.symlink_metadata().unwrap()).size_bytes;
