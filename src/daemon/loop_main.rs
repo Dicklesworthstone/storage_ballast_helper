@@ -29610,13 +29610,16 @@ mod tests {
             );
             thread::yield_now();
         };
+        // Handling consumes the tick's responses; keep them to ask the
+        // compression tier how it sees this mount once recovery is entered.
+        let responses = daemon.mount_responses.clone();
         daemon.handle_pressure(&response, &scan_tx, &scan_rx, &delete_tx);
         assert_eq!(
             daemon.mount_controllers[&mount].state(),
             MountState::Recovery
         );
         assert_eq!(
-            daemon.compression_tier_levels(&daemon.mount_responses)[&mount],
+            daemon.compression_tier_levels(&responses)[&mount],
             PressureLevel::Green,
         );
         let deadline = Instant::now() + Duration::from_secs(5);
