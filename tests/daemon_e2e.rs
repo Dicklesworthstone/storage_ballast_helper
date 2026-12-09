@@ -682,6 +682,13 @@ fn quiet_root_mount() -> (&'static Path, u64, u64, bool) {
 
 /// Where scratch trees and preserved failure outputs live.
 fn scratch_base() -> PathBuf {
+    // A runner whose `/data/tmp` shares the root filesystem can point this at
+    // another filesystem so scenarios that inject `/` beside the fixture run.
+    if let Some(dir) = std::env::var_os("SBH_E2E_SCRATCH").map(PathBuf::from)
+        && dir.is_dir()
+    {
+        return dir;
+    }
     let preferred = PathBuf::from("/data/tmp");
     if preferred.is_dir() {
         preferred
@@ -692,6 +699,15 @@ fn scratch_base() -> PathBuf {
 
 fn scratch() -> tempfile::TempDir {
     tempfile::tempdir_in(scratch_base()).unwrap()
+}
+
+/// Whether two paths live on one filesystem (the same device number).
+fn same_device(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (fs::metadata(a), fs::metadata(b)) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev(),
+        _ => false,
+    }
 }
 
 // ──────────────────── scenarios ────────────────────
@@ -859,6 +875,17 @@ fn injected_orange_mount_reclaims_only_the_stale_target() {
         return;
     }
     let dir = scratch();
+    // The table models two filesystems with different counters. The daemon
+    // treats paths on one device as one filesystem (newest reading wins, as
+    // of 40c57a7b), so on a runner whose scratch directory lives on `/` the
+    // two injected readings would alternate as one filesystem's (bd-svk7).
+    if same_device(dir.path(), Path::new("/")) {
+        eprintln!(
+            "skipped: the scratch directory shares the root filesystem \
+             (set SBH_E2E_SCRATCH to a directory on another filesystem)"
+        );
+        return;
+    }
     let fixtures = Fixtures::build(dir.path(), Duration::from_hours(5), 64 * 1024);
     // The daemon polls its configured roots plus `/`, so the rootless
     // pressured mount is `/` itself; the fixture directory is its own mount.
@@ -954,6 +981,13 @@ fn injected_orange_mount_reclaims_only_the_stale_target() {
             .is_some_and(|b| b > 0),
         "{fixture_state}"
     );
+    // `sbh check` applies the unprotected-pressure gate only with a fresh
+    // rate bound to the mount's identity; until the daemon records one the
+    // check fails open to the plain threshold.
+    run.wait_for_state("a bound rate for /", Duration::from_secs(120), |state| {
+        state["rates"]["/"]["observation"].is_object()
+    })
+    .unwrap_or_else(|e| panic!("{e}"));
     let cli = |args: &[&str]| {
         Command::new(common::sbh_bin_path())
             .arg("--config")
@@ -1983,7 +2017,9 @@ fn yellow_exhausted_reserve_reports_floor_and_dry_run_through_status_and_restart
         root_paths: vec![scan_root],
         ballast_files: 10,
         ballast_file_bytes: 1_048_576,
-        ballast_toml: "auto_provision = false\nreplenish_cooldown_minutes = 0\n".into(),
+        // Automatic provisioning stays enabled (bd-v6qn: disabled provisioning
+        // never attempts a refill); the 15% floor refuses even the first file.
+        ballast_toml: "auto_provision = true\nreplenish_cooldown_minutes = 0\n".into(),
         dry_run: true,
         notify_file: Some(notify.clone()),
         extra_toml: "[pressure.prediction]\nenabled = false\n".into(),
@@ -2224,6 +2260,10 @@ fn yellow_exhausted_reserve_reports_floor_and_dry_run_through_status_and_restart
 /// reserve empty for good; an idle Yellow mount now rebuilds it (provisioning
 /// still keeps free space above the 15% floor, Yellow plus hysteresis, where
 /// the default matrix does not release ballast).
+///
+/// The pool starts with automatic provisioning disabled, which never builds
+/// it (bd-v6qn), so it is empty when the mount goes idle. Re-enabling it by a
+/// reload hands the refill to the ordinary idle-Yellow path.
 #[test]
 fn an_idle_yellow_mount_rebuilds_an_empty_reserve() {
     let dir = scratch();
@@ -2235,8 +2275,8 @@ fn an_idle_yellow_mount_rebuilds_an_empty_reserve() {
         (mount, 1_000_000_000_000, 160_000_000_000, false),
         quiet_root_mount(),
     ]);
-    let scenario = ScenarioConfig {
-        root_paths: vec![scan_root],
+    let mut scenario = ScenarioConfig {
+        root_paths: vec![scan_root.clone()],
         ballast_files: 3,
         // An empty pool from the start; the refill is all the daemon's doing.
         ballast_toml: "auto_provision = false\nreplenish_cooldown_minutes = 0\n".to_string(),
@@ -2250,8 +2290,33 @@ fn an_idle_yellow_mount_rebuilds_an_empty_reserve() {
         "auto_provision = false starts empty"
     );
     run.wait_until(
+        "the Yellow mount going idle",
+        Duration::from_secs(60),
+        |run| run.stderr().contains("idle -> ") || run.stderr().contains("reclaim -> idle"),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        ballast_files_in(&pool),
+        0,
+        "disabled automatic provisioning builds nothing while idle"
+    );
+    scenario.ballast_toml = "auto_provision = true\nreplenish_cooldown_minutes = 0\n".to_string();
+    write_config(dir.path(), &scenario);
+    run.signal("-HUP");
+    run.wait_until("the config_reload event", Duration::from_secs(15), |run| {
+        !run.events_of("config_reload").is_empty()
+    })
+    .unwrap_or_else(|e| panic!("{e}"));
+    // The reload wakes the mount, and a Yellow pass walks only roots with
+    // filesystem events, so the mount parks again after a change under its
+    // root (on a host, ordinary churn). A wake with no change at all leaves
+    // it in reclaim (bd-e4zs).
+    fs::write(scan_root.join("touched"), b"x").unwrap();
+    // The refill comes on the idle mount's rescan schedule (90 s by default),
+    // measured at about 89 s after the reload on macOS.
+    run.wait_until(
         "a ballast file replenished at Yellow",
-        Duration::from_secs(90),
+        Duration::from_secs(180),
         |_| ballast_files_in(&pool) >= 1,
     )
     .unwrap_or_else(|e| panic!("{e}"));
