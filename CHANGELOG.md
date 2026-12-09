@@ -4,6 +4,65 @@ All notable changes to `storage_ballast_helper` (`sbh`) are documented here.
 
 Versions with published GitHub Release assets are marked **[release]**. Versions without that marker were tagged or referenced in commit messages but not published as GitHub Releases. `scripts/changelog_check.sh --all` audits the markers against GitHub, and `scripts/dsr_release.sh publish` refuses to publish a tag that has no section here. Commit links point to the canonical repository at `https://github.com/Dicklesworthstone/storage_ballast_helper`.
 
+## v0.9.1 **[release]**
+
+Compare: [`v0.9.0...v0.9.1`](https://github.com/Dicklesworthstone/storage_ballast_helper/compare/v0.9.0...v0.9.1)
+
+Fleet-findings release for 0.9.0. A protected tree no longer keeps every
+other off-root rch staging tree from being pruned; ZFS datasets keep their
+mount state across ticks; slow state writes no longer demote the policy; the
+macOS daemon stops exiting on allocator-retained memory and bounds its own
+stderr log; `sbh stats` and `sbh status` report pressure and freed bytes as
+they are.
+
+### Fixed
+
+- **rch staging: one refused tree no longer keeps its siblings** (bd-rizv).
+  rch prunes whole projects, and every off-root build lands in one project
+  (`offroot/<hash>`), so a `.sbh-protect` committed inside one copy of a repo
+  kept 130 GiB of idle siblings on a Critical worker. When a project cannot be
+  pruned whole, each of its trees that passes the marker, path and process
+  checks on its own is now pruned separately, after an rch dry run shows the
+  whole tree idle. Works with the deployed rch (nested `--base`).
+- **ZFS mounts no longer reset every tick** (bd-3ljr). A ZFS dataset's
+  reported size is `used + pool available` and moves whenever any dataset in
+  the pool writes; sbh read that as a replaced filesystem and, on nearly every
+  tick, dropped the mount's controller, rates and forecast and cancelled the
+  quarantine sweep (3,443 resets in 10 h on one host). A pooled filesystem's
+  identity is now its mount binding.
+- **A slow state write is not a failed one** (bd-mdkk). A publication still
+  in flight past its 10 s stall budget was counted as a serialization failure,
+  which demoted the policy from enforce to fallback_safe and back dozens of
+  times an hour under build I/O. It is now logged as slow; a write that does
+  fail still counts.
+- **macOS daemon RSS exits** (bd-af3g). Before judging RSS against its
+  limits the daemon returns memory that malloc keeps only for reuse
+  (`malloc_zone_pressure_relief`; 131 MB of a 456 MB footprint on one host)
+  and measures again.
+- **Unbounded macOS stderr log** (bd-af3g). launchd's `sbh.err` is never
+  rotated (one host: 399 MB, 1.25 million lines). The daemon now trims it in
+  place to its newest 8 MiB once it passes 64 MiB, logs the special-location
+  "scan channel full" line at most hourly with a count, and the forecast
+  calibration line every 10 minutes instead of every minute.
+- **`sbh stats` pressure** (bd-f2w1). A level held since before the window
+  is carried into it, so a host that has been Critical all window no longer
+  reads green with 100% free; a window with no sample at all reports unknown.
+- **`sbh status` on macOS** (bd-f2w1) no longer lists `devfs` (always full)
+  as a Critical mount, which made every Mac's overall level Critical.
+- **Freed bytes are labelled as estimates** (bd-f2w1). `stats` and `status`
+  freed bytes are apparent sizes at decision time; APFS clones, hard links
+  and snapshots free less (54 Chrome code-sign clones counted 17.5 GiB while
+  the volume gained about 150 MB). JSON adds `total_bytes_freed_basis` /
+  `bytes_freed_basis`.
+
+### Changed
+
+- **Default walker threads capped at 8** (bd-3ljr). The default was
+  `nproc / 2`; on a 64-thread host 32 threads spent 68.9 CPU-s on a scan that
+  4 threads finished in 25.1 CPU-s and nearly the same wall time (12.9 s vs
+  11.2 s), and under the daemon's CPU budget the extra threads only shortened
+  each pass. An explicit `scanner.parallelism` is unchanged.
+
 ## v0.9.0 **[release]**
 
 Compare: [`v0.8.0...v0.9.0`](https://github.com/Dicklesworthstone/storage_ballast_helper/compare/v0.8.0...v0.9.0)
