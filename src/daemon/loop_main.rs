@@ -22412,6 +22412,23 @@ mod tests {
             .with_cache_roots(Vec::new())
     }
 
+    /// The mock reports no allocated blocks unless told, and reserve
+    /// verification reads them through the daemon's platform. Report each
+    /// configured slot in `ballast_dir` fully allocated, as a native
+    /// filesystem does.
+    fn with_allocated_slots(
+        platform: MockPlatform,
+        ballast_dir: &Path,
+        ballast: &crate::core::config::BallastConfig,
+    ) -> MockPlatform {
+        (1..=ballast.file_count).fold(platform, |platform, slot| {
+            platform.with_block_count(
+                ballast_dir.join(format!("SBH_BALLAST_FILE_{slot:05}.dat")),
+                ballast.file_size_bytes / 512,
+            )
+        })
+    }
+
     #[cfg(unix)]
     fn ballast_release_fixture() -> (RegretDaemonFixture, PathBuf) {
         use crate::core::config::PathsConfig;
@@ -22445,6 +22462,7 @@ mod tests {
             kind: OpenFileKind::Regular,
             mode: OpenFileMode::Read,
         });
+        let platform = with_allocated_slots(platform, &config.paths.ballast_dir, &config.ballast);
         let daemon = MonitoringDaemon::init_with_platform(
             config,
             &DaemonArgs::default(),
@@ -23353,12 +23371,14 @@ mod tests {
         let parent_stats = daemon.platform.fs_stats(&parent).unwrap();
         let mut mounted_stats = parent_stats.clone();
         mounted_stats.mount_point.clone_from(&root);
-        daemon.platform = Arc::new(
+        daemon.platform = Arc::new(with_allocated_slots(
             disk_pressure_platform(vec![system_stats, parent_stats, mounted_stats])
                 .with_home(&parent)
                 .with_temp_dirs(Vec::new())
                 .with_cache_roots(Vec::new()),
-        );
+            &root.join(".sbh/ballast"),
+            &daemon.config.ballast,
+        ));
         daemon.enable_background_filesystem_observations();
         observe_owner(daemon, &root);
         assert_eq!(
