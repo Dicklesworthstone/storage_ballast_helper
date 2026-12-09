@@ -45271,14 +45271,32 @@ mod tests {
                 "{change}: {report:?}"
             );
             assert_eq!(report.items_failed, 0, "{change}: {report:?}");
-            assert!(report.backoff_candidates.is_empty(), "{change}: {report:?}");
+            // A repository marker that appears above the target is caught by
+            // the executor's own containment check first. That veto, like
+            // every veto, backs the candidate off. The target-only guard
+            // refuses the namespace changes as policy changes, which do not.
+            let git_ancestor = change == "git-ancestor";
+            assert_eq!(
+                report.backoff_candidates.len(),
+                usize::from(git_ancestor),
+                "{change}: {report:?}"
+            );
             if unchanged {
                 assert!(
                     !path.exists(),
                     "{change}: the original namespace stays usable"
                 );
             } else {
-                assert_eq!(report.skipped_by_reason.get("policy_changed"), Some(&1));
+                let reason = if git_ancestor {
+                    "contains_git"
+                } else {
+                    "policy_changed"
+                };
+                assert_eq!(
+                    report.skipped_by_reason.get(reason),
+                    Some(&1),
+                    "{change}: {report:?}"
+                );
                 assert_eq!(
                     std::fs::read(path.join("debug/deps/libdemo.rlib")).unwrap(),
                     vec![7_u8; 1 << 20],
