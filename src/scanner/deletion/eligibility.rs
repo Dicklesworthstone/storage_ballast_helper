@@ -1145,7 +1145,16 @@ mod tests {
                     assert_eq!(report.skipped_by_reason.get("vetoed"), Some(&1));
                     assert_eq!(report.bytes_freed, 0);
                     assert_eq!(report.bytes_quarantined, 0);
-                    assert!(report.backoff_candidates.is_empty());
+                    // Like every veto at the mutation boundary, this one
+                    // backs the candidate off until its cooldown expires.
+                    assert_eq!(
+                        report
+                            .backoff_candidates
+                            .iter()
+                            .map(|candidate| &candidate.path)
+                            .collect::<Vec<_>>(),
+                        [&plan.candidates[0].path]
+                    );
                     assert_eq!(fs::read(payload).unwrap(), PAYLOAD);
                     assert!(!QuarantineStore::under(dir.path()).root().exists());
                 }
@@ -1200,7 +1209,16 @@ mod tests {
                     assert_eq!(report.skipped_by_reason.get("vetoed"), Some(&1));
                     assert_eq!(report.bytes_freed, 0);
                     assert_eq!(report.bytes_quarantined, 0);
-                    assert!(report.backoff_candidates.is_empty());
+                    // Like every veto at the mutation boundary, this one
+                    // backs the candidate off until its cooldown expires.
+                    assert_eq!(
+                        report
+                            .backoff_candidates
+                            .iter()
+                            .map(|candidate| &candidate.path)
+                            .collect::<Vec<_>>(),
+                        [&plan.candidates[0].path]
+                    );
                     assert_eq!(fs::read(target.join("artifact.bin")).unwrap(), PAYLOAD);
                     assert!(!QuarantineStore::under(dir.path()).root().exists());
                 }
