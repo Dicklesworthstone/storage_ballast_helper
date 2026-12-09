@@ -858,6 +858,13 @@ fn emergency_discovery_limit_reports_partial_without_deleting_an_uninspected_cac
     fs::create_dir(&hidden).unwrap();
     let marker = hidden.join(".sbh-protect");
     fs::write(&marker, b"keep this subtree").unwrap();
+    // Bounded discovery measures a tagged cache as one opaque unit, so
+    // ordinary peers give it more than its one-entry budget to observe.
+    for index in 0..4 {
+        let peer = root.join(format!("peer-{index}"));
+        fs::create_dir(&peer).unwrap();
+        fs::write(peer.join("notes.txt"), b"ordinary retained data").unwrap();
+    }
     set_mtime_recursive(
         &enclosing,
         filetime::FileTime::from_system_time(SystemTime::now() - Duration::from_hours(48)),
