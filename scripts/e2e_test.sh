@@ -1015,7 +1015,12 @@ TOML
   local clean_probe
   clean_probe="$(env SBH_OUTPUT_FORMAT=human "${bin}" --config "${explain_dir}/sbh.toml" \
     clean "${explain_artifacts}" --dry-run --yes --min-score 0.0 2>&1 || true)"
-  if grep -Fq "candidates in this batch are held" <<< "${clean_probe}"; then
+  # Linux says the batch is held; macOS says the fd check is incomplete. Either way
+  # nothing is scored, and on macOS nothing reaches the ledger either.
+  local explain_held=0
+  if grep -Fq -e "candidates in this batch are held" \
+    -e "fd check incomplete: other-user processes not visible" <<< "${clean_probe}"; then
+    explain_held=1
     skip_case explain_clean_dry_run_records \
       "open-file sweep incomplete on this host; the batch is held by design"
   else
@@ -1023,8 +1028,21 @@ TOML
       "${bin}" --config "${explain_dir}/sbh.toml" clean "${explain_artifacts}" --dry-run --yes --min-score 0.0
   fi
 
-  tally_case run_case_json explain_last_json "decisions" \
-    "${bin}" --config "${explain_dir}/sbh.toml" --json explain --last 5
+  # A held batch may record nothing. Only then is an absent ledger expected: on a
+  # host that was not held, a missing ledger still fails these cases.
+  local explain_no_ledger=0
+  if (( explain_held )) && [[ ! -e "${explain_dir}/data/activity.sqlite3" \
+    && ! -e "${explain_dir}/data/activity.jsonl" ]]; then
+    explain_no_ledger=1
+  fi
+  local explain_no_ledger_reason="the held batch recorded no decision, so there is no ledger to read"
+
+  if (( explain_no_ledger )); then
+    skip_case explain_last_json "${explain_no_ledger_reason}"
+  else
+    tally_case run_case_json explain_last_json "decisions" \
+      "${bin}" --config "${explain_dir}/sbh.toml" --json explain --last 5
+  fi
 
   # Resolve one id at every level, human and JSON, with the verbose trace line.
   local explain_id
@@ -1045,8 +1063,12 @@ TOML
     tally_case run_case explain_since_window "Decision ${explain_id}" \
       "${bin}" --config "${explain_dir}/sbh.toml" explain --since 1h --limit 100
   fi
-  tally_case run_case_expect_fail explain_unknown_id 1 "no decision with id" \
-    "${bin}" --config "${explain_dir}/sbh.toml" explain --id 000000000000
+  if (( explain_no_ledger )); then
+    skip_case explain_unknown_id "${explain_no_ledger_reason}"
+  else
+    tally_case run_case_expect_fail explain_unknown_id 1 "no decision with id" \
+      "${bin}" --config "${explain_dir}/sbh.toml" explain --id 000000000000
+  fi
 
   # "No candidates found, but disk is full": one command answers why.
   tally_case run_case explain_why_not_target "Why not:" \
@@ -1063,8 +1085,12 @@ TOML
     tally_case run_case explain_replay_human "Replay ${explain_id}" \
       "${bin}" --config "${explain_dir}/sbh.toml" explain --replay "${explain_id}"
   fi
-  tally_case run_case_expect_fail explain_replay_unknown 1 "no decision with id" \
-    "${bin}" --config "${explain_dir}/sbh.toml" explain --replay 000000000000
+  if (( explain_no_ledger )); then
+    skip_case explain_replay_unknown "${explain_no_ledger_reason}"
+  else
+    tally_case run_case_expect_fail explain_replay_unknown 1 "no decision with id" \
+      "${bin}" --config "${explain_dir}/sbh.toml" explain --replay 000000000000
+  fi
 
   # ── Section 8: Ballast lifecycle ─────────────────────────────────────────
 
