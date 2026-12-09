@@ -44245,7 +44245,7 @@ mod tests {
         daemon.config.pressure.prediction.enabled = false;
         daemon.platform = Arc::new(disk_pressure_platform(vec![
             disk_pressure_sample("/", 100 << 30, 50 << 30),
-            disk_pressure_sample(&volume.to_string_lossy(), 100 << 30, 0),
+            separate_disk_pressure_sample(&volume.to_string_lossy(), 100 << 30, 0),
         ]));
         daemon.enable_background_filesystem_observations();
         assert_eq!(
@@ -44305,7 +44305,7 @@ mod tests {
         daemon.config.pressure.prediction.enabled = false;
         daemon.platform = Arc::new(disk_pressure_platform(vec![
             disk_pressure_sample("/", 100 << 30, 50 << 30),
-            disk_pressure_sample(&root.to_string_lossy(), 100 << 30, 0),
+            separate_disk_pressure_sample(&root.to_string_lossy(), 100 << 30, 0),
         ]));
         daemon.enable_background_filesystem_observations();
         let initial = daemon.initial_pressure_check().unwrap();
@@ -52944,6 +52944,21 @@ mod tests {
             fs_type: "mockfs".to_string(),
             mount_point: PathBuf::from(mount),
             is_readonly: false,
+        }
+    }
+
+    /// A second mock filesystem whose directory shares the fixture root's
+    /// real device. Pressure observations are keyed by native device and
+    /// filesystem type, so a distinct type keeps the two filesystems apart,
+    /// as distinct devices do in production.
+    fn separate_disk_pressure_sample(
+        mount: &str,
+        total_bytes: u64,
+        available_bytes: u64,
+    ) -> crate::platform::pal::FsStats {
+        crate::platform::pal::FsStats {
+            fs_type: "mockfs-volume".to_string(),
+            ..disk_pressure_sample(mount, total_bytes, available_bytes)
         }
     }
 
