@@ -2990,7 +2990,8 @@ protected_at = "2026-05-07T03:50:00Z"
         let candidate = tmp.path().join("cache");
         let deep = candidate.join("a").join("b").join("c").join("d");
         fs::create_dir_all(&deep).unwrap();
-        fs::write(deep.join("beads.db"), b"db").unwrap();
+        let database = deep.join("beads.db");
+        fs::write(&database, b"db").unwrap();
 
         let shallow = scan_stowaways_with_config(
             &candidate,
@@ -3019,8 +3020,11 @@ protected_at = "2026-05-07T03:50:00Z"
             },
         )
         .unwrap();
-        assert_eq!(deep.len(), 1);
-        assert_eq!(deep[0].pattern, "beads.db");
+        // Every rule matching a path is reported (9f742a08): beads.db also
+        // matches the generic *.db rule. All name the one file below the limit.
+        assert!(!deep.is_empty());
+        assert!(deep.iter().all(|found| found.path == database));
+        assert!(deep.iter().any(|found| found.pattern == "beads.db"));
     }
 
     #[test]
