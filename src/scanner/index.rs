@@ -1893,8 +1893,10 @@ mod tests {
         );
         let cooldown = index.get(held.identity).unwrap().cooldown_until_nanos;
         index.mark_event_overflow();
-        let peer = observed_record(&peer, CandidateSafetyState::Safe);
+        let mut peer = observed_record(&peer, CandidateSafetyState::Safe);
         index.upsert(peer.clone());
+        // Each upsert is stamped with the index's current event generation.
+        peer.event_generation = index.event_generation;
         fs::rename(
             views[2].parent().unwrap(),
             tmp.path().join("retired-primary-view"),
