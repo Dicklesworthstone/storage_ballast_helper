@@ -2830,6 +2830,18 @@ impl PressureObservationKey {
     }
 }
 
+/// How a query's native reading stands against what is already on record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SourceFreshness {
+    /// The newest reading of its filesystem, which may set or clear pressure.
+    Current,
+    /// Older than this query's own last reading, or from a superseded owner.
+    Delayed,
+    /// This query's newest reading, but older than a reading of the same
+    /// filesystem already accepted through another query.
+    OlderThanAlias,
+}
+
 #[derive(Debug, Clone)]
 struct PressureObservationSource {
     key: PressureObservationKey,
@@ -2874,7 +2886,12 @@ impl PressureObservationRecovery {
         self.observed_level = None;
     }
 
+    #[cfg(test)]
     fn observe_source(&mut self, path: &Path, sample: &FsStatsSample) -> bool {
+        self.classify_source(path, sample) == SourceFreshness::Current
+    }
+
+    fn classify_source(&mut self, path: &Path, sample: &FsStatsSample) -> SourceFreshness {
         let key = PressureObservationKey::of(sample);
         let previous = self.sources.get(path);
         let owner_changed = previous
@@ -2884,7 +2901,7 @@ impl PressureObservationRecovery {
             source.observed_at > sample.collected_at
                 || (owner_changed && source.observed_at == sample.collected_at)
         }) {
-            return false;
+            return SourceFreshness::Delayed;
         }
         let current = self
             .known
@@ -2903,7 +2920,11 @@ impl PressureObservationRecovery {
                 observed_at: sample.collected_at,
             },
         );
-        current
+        if current {
+            SourceFreshness::Current
+        } else {
+            SourceFreshness::OlderThanAlias
+        }
     }
 
     fn fail_source(&mut self, path: &Path, reason: String) {
@@ -10222,8 +10243,6 @@ impl MonitoringDaemon {
             }
         }
 
-        // Group paths by mount point to avoid redundant updates.
-        let mut stats_by_mount: HashMap<PathBuf, FsStatsSample> = HashMap::new();
         // Background observations refresh only when asked and expire after
         // `filesystem_observation_max_age`. After a sleep longer than that
         // (the tick throttle backs off to 30-60 s, the CPU budget adds up to
@@ -10239,41 +10258,7 @@ impl MonitoringDaemon {
         let (samples, waited) =
             self.fs_collector
                 .pressure_samples(&paths, PRESSURE_SAMPLE_GRACE, PRESSURE_SAMPLE_POLL);
-        let mut failures = Vec::new();
-        for (path, sample) in paths.iter().zip(samples) {
-            match sample {
-                Ok(sample) => {
-                    if !self
-                        .pressure_observation_recovery
-                        .observe_source(path, &sample)
-                    {
-                        let reason = format!(
-                            "{}: native observation predates newer query or filesystem evidence",
-                            path.display()
-                        );
-                        self.pressure_observation_recovery
-                            .fail_source(path, reason.clone());
-                        failures.push(reason);
-                        continue;
-                    }
-                    // Keep the newest native reading if configured roots share a mount.
-                    stats_by_mount
-                        .entry(sample.stats.mount_point.clone())
-                        .and_modify(|previous| {
-                            if sample.collected_at > previous.collected_at {
-                                *previous = sample.clone();
-                            }
-                        })
-                        .or_insert(sample);
-                }
-                Err(error) => {
-                    let reason = sample_failure(path, &error);
-                    self.pressure_observation_recovery
-                        .fail_source(path, reason.clone());
-                    failures.push(reason);
-                }
-            }
-        }
+        let (stats_by_mount, failures) = self.accept_pressure_samples(&paths, samples);
         // The wait is not the daemon's own work; the tick throttle excludes it.
         self.pressure_sample_wait = waited;
 
@@ -10290,6 +10275,89 @@ impl MonitoringDaemon {
                 }
                 other => other,
             })
+    }
+
+    /// Groups one tick's native readings by mount, keeping the newest when
+    /// configured roots share a mount, and records each query's freshness.
+    /// Returns the readings to evaluate and the failures to report.
+    fn accept_pressure_samples(
+        &mut self,
+        paths: &[PathBuf],
+        samples: Vec<Result<FsStatsSample>>,
+    ) -> (HashMap<PathBuf, FsStatsSample>, Vec<String>) {
+        fn keep_newest(
+            stats_by_mount: &mut HashMap<PathBuf, FsStatsSample>,
+            sample: FsStatsSample,
+        ) {
+            stats_by_mount
+                .entry(sample.stats.mount_point.clone())
+                .and_modify(|previous| {
+                    if sample.collected_at > previous.collected_at {
+                        *previous = sample.clone();
+                    }
+                })
+                .or_insert(sample);
+        }
+        let mut stats_by_mount: HashMap<PathBuf, FsStatsSample> = HashMap::new();
+        let mut failures = Vec::new();
+        let mut behind_alias = Vec::new();
+        for (path, sample) in paths.iter().zip(samples) {
+            match sample {
+                Ok(sample) => match self
+                    .pressure_observation_recovery
+                    .classify_source(path, &sample)
+                {
+                    SourceFreshness::Current => keep_newest(&mut stats_by_mount, sample),
+                    SourceFreshness::OlderThanAlias => behind_alias.push((path, sample)),
+                    SourceFreshness::Delayed => {
+                        let reason = format!(
+                            "{}: native observation predates newer query or filesystem evidence",
+                            path.display()
+                        );
+                        self.pressure_observation_recovery
+                            .fail_source(path, reason.clone());
+                        failures.push(reason);
+                    }
+                },
+                Err(error) => {
+                    let reason = sample_failure(path, &error);
+                    self.pressure_observation_recovery
+                        .fail_source(path, reason.clone());
+                    failures.push(reason);
+                }
+            }
+        }
+        // Bind aliases of one filesystem refresh their cached readings on
+        // their own schedules. A reading older only than another alias's
+        // already accepted one keeps its mount in this tick with this tick's
+        // newer counters for that filesystem. Dropping it took the mount out
+        // of the tick's responses, so an uncovered alert there alternated
+        // with "cleared" as the cache ages leapfrogged (bd-svk7). With no
+        // current reading of the filesystem this tick it still fails: an
+        // older reading never stands in for newer pressure.
+        for (path, sample) in behind_alias {
+            let key = PressureObservationKey::of(&sample);
+            let newer = stats_by_mount
+                .values()
+                .filter(|current| {
+                    current.collected_at > sample.collected_at
+                        && PressureObservationKey::of(current) == key
+                })
+                .max_by_key(|current| current.collected_at)
+                .cloned();
+            if let Some(newer) = newer {
+                keep_newest(&mut stats_by_mount, sample.with_newer_counters_of(&newer));
+            } else {
+                let reason = format!(
+                    "{}: native observation predates newer query or filesystem evidence",
+                    path.display()
+                );
+                self.pressure_observation_recovery
+                    .fail_source(path, reason.clone());
+                failures.push(reason);
+            }
+        }
+        (stats_by_mount, failures)
     }
 
     /// Observation timestamps describe the filesystem; `now` describes the
@@ -27187,6 +27255,107 @@ mod tests {
             assert!(observations.gaps.is_empty());
             assert!(observations.observe_source(&alias, &recovered));
             assert!(!observations.observe_source(&alias, &older_alias));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bind_aliases_with_staggered_cache_ages_keep_their_mount_responses_every_tick() {
+        for fast_is_mount in [true, false] {
+            let (mut fixture, mount, _, alias) = recovery_reserve_alias_fixture();
+            let daemon = &mut fixture.daemon;
+            let (fast, slow) = if fast_is_mount {
+                (mount, alias)
+            } else {
+                (alias, mount)
+            };
+            let fast_base = daemon.fs_collector.collect_admission_sample(&fast).unwrap();
+            let slow_base = daemon.fs_collector.collect_admission_sample(&slow).unwrap();
+            assert_eq!(
+                PressureObservationKey::of(&fast_base),
+                PressureObservationKey::of(&slow_base)
+            );
+            assert!(matches!(
+                PressureObservationKey::of(&fast_base),
+                PressureObservationKey::Device { .. }
+            ));
+            let total = fast_base.stats.total_bytes;
+            let initial = fast_base.stats.available_bytes;
+            let start = Instant::now().checked_sub(Duration::from_secs(20)).unwrap();
+            // The filesystem loses 1% of its capacity every second. Each
+            // query's reading carries the counters of the second it was taken.
+            let reading = |base: &FsStatsSample, second: u64| {
+                let mut sample = base.clone();
+                sample.collected_at = start + Duration::from_secs(second);
+                let available = initial.saturating_sub(total / 100 * second);
+                sample.stats.available_bytes = available;
+                sample.stats.free_bytes = available;
+                sample
+            };
+            let free_pct = |sample: &FsStatsSample| sample.stats.free_pct();
+            let mut previous_slow_free = f64::INFINITY;
+            for tick in 1..=10_u64 {
+                // One query refreshes every tick and its bind alias every
+                // third, so on ticks 2, 5 and 8 the alias's reading predates
+                // the one accepted on the tick before.
+                let slow_second = tick - tick % 3;
+                let fast_reading = reading(&fast_base, tick);
+                let slow_reading = reading(&slow_base, slow_second);
+                let fast_free = free_pct(&fast_reading);
+                daemon
+                    .pressure_observation_recovery
+                    .begin_tick(&[fast.clone(), slow.clone()]);
+                let (stats, failures) = daemon.accept_pressure_samples(
+                    &[slow.clone(), fast.clone()],
+                    vec![Ok(slow_reading), Ok(fast_reading)],
+                );
+                assert!(failures.is_empty(), "tick {tick}: {failures:?}");
+                daemon
+                    .evaluate_pressure_samples(stats, Instant::now())
+                    .unwrap();
+                let response = |mount: &Path| {
+                    daemon
+                        .mount_responses
+                        .iter()
+                        .find(|tick| tick.response.causing_mount == mount)
+                        .map(|tick| tick.response.free_pct)
+                };
+                let fast_response = response(&fast)
+                    .unwrap_or_else(|| panic!("tick {tick}: {} dropped out", fast.display()));
+                assert!((fast_response - fast_free).abs() < 1e-9, "tick {tick}");
+                let slow_free = response(&slow)
+                    .unwrap_or_else(|| panic!("tick {tick}: {} dropped out", slow.display()));
+                if tick % 3 == 2 {
+                    // Behind its alias: this tick's newer counters, not its own.
+                    assert!((slow_free - fast_free).abs() < 1e-9, "tick {tick}");
+                }
+                // A filling filesystem never looks emptier through the alias.
+                assert!(slow_free <= previous_slow_free, "tick {tick}");
+                previous_slow_free = slow_free;
+                assert!(
+                    daemon.pressure_observation_recovery.gaps.is_empty(),
+                    "tick {tick}"
+                );
+            }
+
+            // After tick 10 the record holds second 10 and the alias second 9.
+            // Without a current reading of the filesystem in the same tick,
+            // that older alias reading fails instead of standing in for it.
+            daemon
+                .pressure_observation_recovery
+                .begin_tick(&[fast.clone(), slow.clone()]);
+            let (stats, failures) = daemon.accept_pressure_samples(
+                &[slow, fast.clone()],
+                vec![
+                    Ok(reading(&slow_base, 9)),
+                    Err(crate::core::errors::SbhError::FsStats {
+                        path: fast,
+                        details: "probe pending".into(),
+                    }),
+                ],
+            );
+            assert!(stats.is_empty());
+            assert_eq!(failures.len(), 2, "{failures:?}");
         }
     }
 

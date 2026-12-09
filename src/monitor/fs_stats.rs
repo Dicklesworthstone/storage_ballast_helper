@@ -76,6 +76,23 @@ impl FsStatsSample {
             .map(|evidence| evidence.is_ram_backed)
     }
 
+    /// This query's binding with a newer reading of the same physical
+    /// filesystem taken through another query. Capacity, availability, inode
+    /// counters and the observation time come from `newer`; the mount
+    /// spelling, binding, directory identities and write mode stay this
+    /// sample's own, since a bind alias can differ in those.
+    pub(crate) fn with_newer_counters_of(&self, newer: &Self) -> Self {
+        let mut sample = self.clone();
+        sample.stats.total_bytes = newer.stats.total_bytes;
+        sample.stats.free_bytes = newer.stats.free_bytes;
+        sample.stats.available_bytes = newer.stats.available_bytes;
+        sample.collected_at = newer.collected_at;
+        if let Some(own) = sample.auxiliary.as_mut() {
+            own.inode_stats = newer.inode_stats();
+        }
+        sample
+    }
+
     pub(crate) fn mount_device_id(&self) -> Option<u64> {
         self.mount_directory_identity().map(|(device, _)| device)
     }
