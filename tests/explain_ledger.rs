@@ -2155,6 +2155,75 @@ fn explain_queries_rotated_decisions_after_an_oversized_row_without_sqlite() {
     assert!(!data.join("activity.sqlite3").exists());
 }
 
+#[cfg(unix)]
+#[test]
+fn explain_path_finds_decisions_recorded_through_a_linked_directory() {
+    // The ledger keeps the spelling of the scanner's configured root. On
+    // macOS /tmp and /var are links into /private, so a query resolved to
+    // its physical path alone found nothing recorded under /tmp.
+    let dir = scratch();
+    let config = explain_config(dir.path(), "");
+    let data = dir.path().join("data");
+    // Build from the physical scratch path, so the link below is the only
+    // second spelling (a macOS scratch dir is itself beneath /var).
+    let base = dir.path().canonicalize().unwrap();
+    let physical = base.join("physical");
+    fs::create_dir(&physical).unwrap();
+    let linked = base.join("linked");
+    std::os::unix::fs::symlink(&physical, &linked).unwrap();
+    let decision = |path: &Path, size: u64| {
+        let record = json!({
+            "id": format!("ab{size:010}"), "decision_id": size, "trace_id": "test",
+            "timestamp": format!("2099-01-01T00:00:{size:02}.000Z"), "policy_mode": "live",
+            "path": path, "age_secs": 100, "size_bytes": size,
+            "classification": {"pattern_name": "target", "category": "RustTarget", "combined_confidence": 1.0},
+            "factors": {"location": 1, "name": 1, "age": 1, "size": 1, "structure": 1, "pressure_multiplier": 1},
+            "factor_contributions": [], "total_score": 1, "posterior_abandoned": 1,
+            "expected_loss_keep": 1, "expected_loss_delete": 0, "calibration_score": 1,
+            "fallback_active": false, "vetoed": false, "action": "delete", "summary": "fixture",
+        });
+        json!({"event": "decision", "details": record.to_string()}).to_string()
+    };
+    let through_link = linked.join("build");
+    fs::write(
+        data.join("activity.jsonl"),
+        format!(
+            "{}\n{}\n",
+            decision(&through_link, 1),
+            decision(&physical.join("build"), 2)
+        ),
+    )
+    .unwrap();
+    for query in [&through_link, &physical.join("build")] {
+        let output = sbh(
+            &config,
+            &[
+                "--json",
+                "explain",
+                "--path",
+                query.to_str().unwrap(),
+                "--limit",
+                "5",
+            ],
+        );
+        assert!(output.status.success(), "{output:?}");
+        let report = stdout_json(&output);
+        let sizes: Vec<_> = report["decisions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|decision| decision["size_bytes"].as_u64().unwrap())
+            .collect();
+        // Both spellings name one directory; a query by the physical path
+        // has no link spelling to add and finds only its own record.
+        if query == &through_link {
+            assert_eq!(sizes, vec![2, 1], "{report}");
+        } else {
+            assert_eq!(sizes, vec![2], "{report}");
+        }
+    }
+}
+
 fn why_not(config: &Path, path: &Path, counterfactual: bool) -> Value {
     let mut args = vec!["--json", "explain", "--why-not", path.to_str().unwrap()];
     if counterfactual {

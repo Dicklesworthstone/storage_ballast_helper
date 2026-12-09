@@ -1348,8 +1348,34 @@ pub fn run(cli: &Cli) -> Result<(), CliError> {
 enum ExplainSelector {
     Id(String),
     Last(usize),
-    Path(PathBuf),
+    Path(ExplainPath),
     Since(chrono::DateTime<chrono::Utc>),
+}
+
+/// An `explain --path` query. The ledger keeps the path the scanner walked,
+/// in the spelling of its configured root, so a decision may be recorded
+/// under either the given or the resolved spelling: on macOS /tmp and /var
+/// are links into /private.
+struct ExplainPath {
+    resolved: PathBuf,
+    lexical: PathBuf,
+}
+
+impl ExplainPath {
+    fn new(path: &Path) -> Self {
+        let resolved = storage_ballast_helper::core::paths::resolve_absolute_path(path);
+        let lexical = std::path::absolute(path).unwrap_or_else(|_| resolved.clone());
+        Self { resolved, lexical }
+    }
+
+    fn spellings(&self) -> impl Iterator<Item = &Path> {
+        std::iter::once(self.resolved.as_path())
+            .chain((self.lexical != self.resolved).then_some(self.lexical.as_path()))
+    }
+
+    fn matches(&self, path: &Path) -> bool {
+        self.spellings().any(|spelling| spelling == path)
+    }
 }
 
 fn explain_since(window: &str) -> Result<chrono::DateTime<chrono::Utc>, CliError> {
@@ -1422,15 +1448,24 @@ impl ExplainSource {
                         .map_err(runtime)?,
                     None,
                 ),
-                ExplainSelector::Path(path) => (
-                    match path.to_str() {
-                        Some(path) => db
-                            .decision_history(Some(path), None, limit)
-                            .map_err(runtime)?,
-                        None => Vec::new(),
-                    },
-                    None,
-                ),
+                ExplainSelector::Path(path) => {
+                    let mut records = Vec::new();
+                    for spelling in path.spellings().filter_map(Path::to_str) {
+                        records.extend(
+                            db.decision_history(Some(spelling), None, limit)
+                                .map_err(runtime)?,
+                        );
+                    }
+                    // Each spelling's rows arrive newest first; merge them.
+                    records.sort_by(|a, b| {
+                        let time = |record: &storage_ballast_helper::scanner::decision_record::DecisionRecord| {
+                            record.timestamp.parse::<chrono::DateTime<chrono::Utc>>().ok()
+                        };
+                        time(b).cmp(&time(a))
+                    });
+                    records.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+                    (records, None)
+                }
                 ExplainSelector::Since(start) => (
                     db.decision_history(None, Some(*start), limit)
                         .map_err(runtime)?,
@@ -1497,7 +1532,7 @@ fn select_jsonl_decisions(
             }
             let matches = match selector {
                 ExplainSelector::Id(id) => &record.id == id,
-                ExplainSelector::Path(path) => &record.path == path,
+                ExplainSelector::Path(path) => path.matches(&record.path),
                 ExplainSelector::Since(start) => timestamp.is_some_and(|time| time >= *start),
                 ExplainSelector::Last(_) => true,
             };
@@ -1753,7 +1788,9 @@ fn select_emergency_explanations(
     let result = visit_default_audit_receipts(|_, timestamp, receipt| {
         let matches = match selector {
             ExplainSelector::Last(_) => true,
-            ExplainSelector::Path(path) => receipt_matches_path(&receipt, path),
+            ExplainSelector::Path(path) => path
+                .spellings()
+                .any(|spelling| receipt_matches_path(&receipt, spelling)),
             ExplainSelector::Since(start) => timestamp >= *start,
             ExplainSelector::Id(id) => receipt["decision_id"].as_str() == Some(id.as_str()),
         };
@@ -1796,9 +1833,7 @@ fn emit_emergency_explain_history(cli: &Cli, args: &ExplainArgs) -> Result<bool,
         (ExplainSelector::Last(count), count.max(1))
     } else if let Some(path) = &args.path {
         (
-            ExplainSelector::Path(storage_ballast_helper::core::paths::resolve_absolute_path(
-                path,
-            )),
+            ExplainSelector::Path(ExplainPath::new(path)),
             args.limit.max(1),
         )
     } else if let Some(window) = &args.since {
@@ -2042,9 +2077,7 @@ fn run_explain(cli: &Cli, args: &ExplainArgs) -> Result<(), CliError> {
     } else if let Some(n) = args.last {
         ExplainSelector::Last(n)
     } else if let Some(path) = &args.path {
-        ExplainSelector::Path(storage_ballast_helper::core::paths::resolve_absolute_path(
-            path,
-        ))
+        ExplainSelector::Path(ExplainPath::new(path))
     } else if let Some(window) = &args.since {
         ExplainSelector::Since(explain_since(window)?)
     } else {
@@ -2081,7 +2114,9 @@ fn run_explain(cli: &Cli, args: &ExplainArgs) -> Result<(), CliError> {
         let what = match &selector {
             ExplainSelector::Id(id) => format!("no decision with id {id}"),
             ExplainSelector::Last(_) => "no decisions recorded".to_string(),
-            ExplainSelector::Path(path) => format!("no decision for path {}", path.display()),
+            ExplainSelector::Path(path) => {
+                format!("no decision for path {}", path.resolved.display())
+            }
             ExplainSelector::Since(_) => "no decisions in that window".to_string(),
         };
         if output_mode(cli) == OutputMode::Json {
