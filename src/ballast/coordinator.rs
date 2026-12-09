@@ -2978,7 +2978,7 @@ mod tests {
         use crate::core::errors::SbhError;
         use crate::platform::pal::ServiceManager;
         use std::os::unix::fs::{MetadataExt, symlink};
-        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
         #[allow(clippy::struct_excessive_bools)]
         struct LocalOnlyPlatform {
@@ -2990,6 +2990,9 @@ mod tests {
             replace_directory: bool,
             observations: AtomicUsize,
             owner_queries: AtomicUsize,
+            /// Set once discovery returns. Later operations, such as a
+            /// release's best-effort snapshot warning, may ask for capacity.
+            bootstrapped: AtomicBool,
         }
 
         impl LocalOnlyPlatform {
@@ -3003,13 +3006,21 @@ mod tests {
                     replace_directory: false,
                     observations: AtomicUsize::new(0),
                     owner_queries: AtomicUsize::new(0),
+                    bootstrapped: AtomicBool::new(false),
                 }
             }
         }
 
         impl Platform for LocalOnlyPlatform {
-            fn fs_stats(&self, _path: &Path) -> Result<FsStats> {
-                panic!("bootstrap requested optional/global capacity metadata")
+            fn fs_stats(&self, path: &Path) -> Result<FsStats> {
+                assert!(
+                    self.bootstrapped.load(Ordering::SeqCst),
+                    "bootstrap requested optional/global capacity metadata"
+                );
+                Err(SbhError::io(
+                    path,
+                    std::io::Error::other("capacity metadata unavailable"),
+                ))
             }
 
             fn observe_fs_stats(&self, path: &Path) -> Result<FsStats> {
@@ -3170,8 +3181,8 @@ mod tests {
             provision(&directory);
             provision(&legacy);
             symlink(&directory, &alias).unwrap();
-            let platform: Arc<dyn Platform> =
-                Arc::new(LocalOnlyPlatform::new(root.path(), &directory));
+            let local = Arc::new(LocalOnlyPlatform::new(root.path(), &directory));
+            let platform: Arc<dyn Platform> = local.clone();
             let mut config = tiny_ballast_config();
             config.overrides.insert(
                 root.path().display().to_string(),
@@ -3201,6 +3212,9 @@ mod tests {
                 "verified surplus stays releasable"
             );
             assert!(pool.stranded_files().is_empty());
+            // A completed release asks for capacity to warn about local
+            // snapshots; unavailable metadata only omits that warning.
+            local.bootstrapped.store(true, Ordering::SeqCst);
             let mut release = coordinator.prepare_release(root.path()).unwrap();
             assert_eq!(release.run_manual(1, &|| true).files_released, 1);
             assert!(coordinator.finish_release(release));
