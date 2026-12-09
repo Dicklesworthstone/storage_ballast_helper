@@ -2836,8 +2836,8 @@ fn why_not_report(
         min_score,
     ) else {
         report.scanner_note = entry.opaque_tree.as_ref().map(|opaque| format!(
-            "part of an opaque tree ({:?}): the scanner scores the tree as a whole, not this directory",
-            opaque.disposition
+            "part of an opaque tree ({:?}: {}): the scanner scores the tree as a whole, not this directory",
+            opaque.disposition, opaque.reason
         ));
         report.verdict = report.scanner_note.clone().unwrap_or_default();
         return Ok(report);

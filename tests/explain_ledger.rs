@@ -59,12 +59,25 @@ fn set_mtime_recursive(path: &Path, mtime: filetime::FileTime) {
     let _ = filetime::set_file_mtime(path, mtime);
 }
 
+/// A scratch directory under a temp root. The fixtures' cargo targets have no
+/// `Cargo.toml` beside them, so only temp placement makes them regenerable
+/// output; under a `TMPDIR` outside every temp root (a build lane's own
+/// `tmp`) the scanner rightly leaves them unscored and every why-not here
+/// reads "part of an opaque tree" (bd-t73s).
 fn scratch() -> tempfile::TempDir {
+    let temp = std::env::temp_dir();
+    let temp_root = ["/tmp", "/var/tmp", "/data/tmp", "/private/tmp"]
+        .iter()
+        .any(|root| temp.starts_with(root))
+        || storage_ballast_helper::scanner::patterns::is_darwin_user_temp_path(&temp);
     let preferred = PathBuf::from("/data/tmp");
     if preferred.is_dir() {
         tempfile::tempdir_in(preferred).unwrap()
-    } else {
+    } else if temp_root {
         tempfile::tempdir().unwrap()
+    } else {
+        // Canonical, as the injected mounts are: /tmp is /private/tmp on macOS.
+        tempfile::tempdir_in(fs::canonicalize("/tmp").unwrap()).unwrap()
     }
 }
 
