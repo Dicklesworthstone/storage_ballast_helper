@@ -1799,6 +1799,13 @@ fn install_ballast_fixture() -> (
     config.paths.ballast_dir = directory.path().join("ballast");
     config.ballast.file_count = 2;
     config.ballast.file_size_bytes = 12_288;
+    // The provision headroom gate follows the pressure thresholds, which these
+    // byte floors lower to about 2% on any real volume: the tests exercise
+    // placement and slot errors, not how full the build host happens to be.
+    config.pressure.green_min_free_bytes = 4;
+    config.pressure.yellow_min_free_bytes = 3;
+    config.pressure.orange_min_free_bytes = 2;
+    config.pressure.red_min_free_bytes = 1;
     let mount = storage_ballast_helper::platform::current()
         .mount_identity(directory.path())
         .unwrap();
