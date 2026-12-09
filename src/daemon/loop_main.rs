@@ -47114,17 +47114,32 @@ mod tests {
                         .recv_timeout(Duration::from_secs(10))
                         .map_err(|error| error.to_string())
                 };
+                // Stand in for an executor that reclaims every queued batch:
+                // a scope's next pass waits until the previous pass's batches
+                // retire, and a pass skipped for that sends no report.
+                let retire = || {
+                    del_rx
+                        .try_iter()
+                        .map(|mut batch| {
+                            if let Some(receipt) = batch.reclaim_progress.take() {
+                                receipt.note_reclaim();
+                            }
+                            batch
+                        })
+                        .collect::<Vec<_>>()
+                };
                 send(request_for(PressureLevel::Critical))?;
                 let limited = report()?;
+                let mut recovery_batches = retire();
 
                 executor_config.set_scan_posture(ScanAggressiveness::Normal);
                 send(request_for(PressureLevel::Green))?;
                 let recovered = report()?;
+                recovery_batches.extend(retire());
                 send(request_for(PressureLevel::Green))?;
                 let reconciled = report()?;
-                // The third report guarantees the prior pass flushed its
-                // candidates. Later operator work cannot prove recovery.
-                let recovery_batches = del_rx.try_iter().collect::<Vec<_>>();
+                // Later operator work cannot prove recovery.
+                recovery_batches.extend(retire());
 
                 executor_config.set_scan_posture(ScanAggressiveness::Skip);
                 send(request_for(PressureLevel::Critical))?;
@@ -47132,6 +47147,7 @@ mod tests {
                 forced.force_full_scan = true;
                 send(forced)?;
                 let explicit = report()?;
+                drop(retire());
 
                 executor_config.set_scan_posture(ScanAggressiveness::DefiniteOnly);
                 let mut catalog_request = request_for(PressureLevel::Yellow);
