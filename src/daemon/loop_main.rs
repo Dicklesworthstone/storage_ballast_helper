@@ -27798,7 +27798,10 @@ mod tests {
             requested.scanner.dry_run = !original.scanner.dry_run;
             requested.scanner.max_delete_batch = 1;
             requested.policy.kill_switch = !original.policy.kill_switch;
-            requested.scoring.min_score = 0.99;
+            // A valid change: validation caps min_score at calibration_floor,
+            // and an invalid value would be rejected before the restart check.
+            requested.scoring.min_score = original.scoring.calibration_floor;
+            assert_ne!(requested.scoring.min_score, original.scoring.min_score);
             daemon.platform = Arc::new(ReloadProbePlatform {
                 inner: Arc::clone(&daemon.platform),
                 before_probe: Box::new(|| panic!("rejected reload reached native discovery")),
