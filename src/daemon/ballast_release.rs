@@ -558,6 +558,9 @@ mod tests {
             for (index, mount) in mounts.iter().enumerate() {
                 let pool = mount.join(".sbh/ballast");
                 fs::create_dir_all(&pool).unwrap();
+                // Provisioning always leaves this lock; release refuses a pool
+                // that holds slot files without one.
+                fs::write(pool.join(".lock"), b"").unwrap();
                 for slot in 1..=2 {
                     // Configured damaged regular reserve is still releasable.
                     fs::write(
