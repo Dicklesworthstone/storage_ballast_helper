@@ -29789,11 +29789,19 @@ mod tests {
             &daemon.regret,
             daemon.platform.as_ref(),
         );
+        // Without root the executor's open-file scan cannot read other users'
+        // processes and aborts every batch (SBH-3005); there the candidate
+        // must survive, and the wait-out is shown where every process is seen.
+        let blind = !nix::unistd::Uid::effective().is_root();
         match report_rx.recv_timeout(Duration::from_secs(10)).unwrap() {
             WorkerReport::DeletionCompleted {
                 deleted, failed, ..
-            } => assert_eq!((deleted, failed), (1, 0)),
+            } => assert_eq!((deleted, failed), (u64::from(!blind), 0)),
             WorkerReport::ScanCompleted { .. } => panic!("expected deletion receipt"),
+        }
+        if blind {
+            assert!(path.exists(), "a blind daemon removed a candidate");
+            return;
         }
         assert!(!path.exists(), "the admitted candidate was removed");
         assert!(
