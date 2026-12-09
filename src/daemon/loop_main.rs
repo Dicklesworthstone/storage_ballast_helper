@@ -23177,7 +23177,9 @@ mod tests {
             if !cancel {
                 // Actual completion proves renewal without relying on the
                 // wall-clock duration of the separate first-chance scan hold.
-                release_tx.send(()).unwrap();
+                // The quarantine sweep also probes this mount, so release
+                // every stalled probe: one message could wake it instead.
+                drop(release_tx);
                 assert_eq!(finish_ballast_releases(daemon), 2);
                 assert_eq!(daemon.ballast_available_for_release(mount), 0);
                 assert!(daemon.last_tick_cleanup_ran);
@@ -23212,7 +23214,7 @@ mod tests {
                 assert!(!daemon.discovery.as_ref().unwrap().occupied());
             }
             assert!(daemon.ballast_releaser.take_forecast_intervention());
-            release_tx.send(()).unwrap();
+            drop(release_tx);
             assert_eq!(finish_ballast_releases(daemon), 0);
             assert_eq!(daemon.ballast_available_for_release(mount), 2);
             assert!(daemon.ballast_releaser.take_forecast_intervention());
