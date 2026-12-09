@@ -34471,14 +34471,19 @@ mod tests {
             let mut monitor = MountMonitor::new(&daemon.config);
             // A steady GiB/hour history makes the expected runway independent
             // of the host's capacity, workload and sub-second test scheduling.
+            // Samples sit one throttle backoff apart, ending one step before
+            // the tick's own fresh sample: a gap over twice that backoff is an
+            // observation outage, which discards the rate history.
             monitor.rate_estimator = DiskRateEstimator::new(1.0, 1.0, 1.0, 3);
+            let step_interval = TICK_THROTTLE_MAX_BACKOFF;
+            let bytes_per_step = GIB * step_interval.as_secs() / 3600;
             let start = Instant::now()
-                .checked_sub(Duration::from_hours(4))
-                .expect("forecast-boundary fixture needs four hours of prior monotonic time");
+                .checked_sub(step_interval * 4)
+                .expect("forecast-boundary fixture needs four steps of prior monotonic time");
             let mut sample = daemon.fs_collector.collect_sample(&mount).unwrap();
-            for step in 0_u64..4 {
-                sample.collected_at = start + Duration::from_hours(step);
-                sample.stats.available_bytes = available + (4 - step) * GIB;
+            for step in 0_u32..4 {
+                sample.collected_at = start + step_interval * step;
+                sample.stats.available_bytes = available + u64::from(4 - step) * bytes_per_step;
                 sample.stats.free_bytes = sample.stats.available_bytes;
                 monitor.observe_filesystem(sample.clone(), &daemon.config);
             }
