@@ -4,6 +4,49 @@ All notable changes to `storage_ballast_helper` (`sbh`) are documented here.
 
 Versions with published GitHub Release assets are marked **[release]**. Versions without that marker were tagged or referenced in commit messages but not published as GitHub Releases. `scripts/changelog_check.sh --all` audits the markers against GitHub, and `scripts/dsr_release.sh publish` refuses to publish a tag that has no section here. Commit links point to the canonical repository at `https://github.com/Dicklesworthstone/storage_ballast_helper`.
 
+## v0.9.2 **[release]**
+
+Compare: [`v0.9.1...v0.9.2`](https://github.com/Dicklesworthstone/storage_ballast_helper/compare/v0.9.1...v0.9.2)
+
+Fleet-findings release for 0.9.1. A quarantine purge no longer discards the
+batch it overlaps or cuts a removal in half; an idle Yellow mount gets a scan
+verdict, so it can park and refill its reserve; the RAM log fallback is no
+longer refused by page cache; bind aliases with differently aged readings no
+longer flap their mount's alert.
+
+### Fixed
+
+- **Quarantine first chance no longer refuses the batch** (bd-0zty). While a
+  quarantine purge held a mount (at most 5 s), every candidate admitted on it
+  was refused with its whole batch, and the hold was re-checked between
+  unlinks, so a purge that started mid-removal left half a tree (one canary:
+  1554 entries into a cargo target). An admitted candidate now waits out the
+  hold, bounded by its lease, and then meets the pressure the purge left; the
+  quarantine and compression first-chance checks gate admission only.
+- **Idle Yellow mounts get a verdict** (bd-e4zs). At Green/Yellow a root with
+  no filesystem events was skipped and reported unvisited, so a woken mount
+  with nothing changed never got a verdict, stayed in Reclaim, logged an empty
+  scan every tick and never refilled its ballast. Each root is now walked
+  whole once under the current configuration (again after a reload), and a
+  root whose walk completed counts as covered when later skipped.
+- **RAM log fallback counts reclaimable cache** (bd-7x2a). The fallback to
+  `/dev/shm` needs headroom under every finite cgroup `memory.high` /
+  `memory.max`, measured against `memory.current`, which includes the page
+  cache and dentries the scanner itself warms (sbh.service at 738 of 768 MiB
+  with 59 MiB anonymous). It was refused 5 to 77 times a day per host, when
+  the disk was under pressure. Clean, unmapped file cache and reclaimable slab
+  from `memory.stat` now count as free; anonymous and shared memory, the
+  fallback's own tmpfs pages included, do not.
+- **Bind aliases keep their mount in every tick** (bd-svk7). A reading older
+  than one already accepted for the same filesystem through another mount
+  point (a bind alias) was dropped, taking its mount out of that tick, so an
+  uncovered alert there alternated with "pressure on ... cleared" every 0.5 to
+  1 s. That mount now uses the newer reading's counters for the tick; with no
+  current reading of the filesystem it still fails.
+- **`explain --why-not` names why a tree is opaque** (bd-t73s). The note said
+  only "part of an opaque tree (SignalOnly)"; it now carries the reason too,
+  for example "target-like directory lacks cargo/temp context".
+
 ## v0.9.1 **[release]**
 
 Compare: [`v0.9.0...v0.9.1`](https://github.com/Dicklesworthstone/storage_ballast_helper/compare/v0.9.0...v0.9.1)
