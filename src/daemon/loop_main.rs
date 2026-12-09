@@ -48333,7 +48333,9 @@ mod tests {
             write_cargo_cachedir_tag(&target);
         }
         let mut config = Config::default();
-        config.scanner.engine = ScannerEngineMode::V1;
+        // Only V2 opaque pruning dispatches a pre-scan hint before the walk
+        // covers it; the index starts empty, so nothing is replayed.
+        config.scanner.engine = ScannerEngineMode::V2;
         config.scanner.root_paths = vec![root.clone()];
         config.scanner.parallelism = 1;
         config.scanner.min_file_age_minutes = 0;
@@ -48973,9 +48975,11 @@ mod tests {
             }
 
             let mut config = Config::default();
-            // The first dispatch must come from the real priority cursor,
-            // without candidate-index replay obscuring which page was read.
-            config.scanner.engine = ScannerEngineMode::V1;
+            // The first dispatch must come from the real priority cursor. Only
+            // V2 opaque pruning lets a pre-scan hint dispatch before the walk
+            // covers it; the index starts empty, so no replay obscures which
+            // page was read.
+            config.scanner.engine = ScannerEngineMode::V2;
             config.scanner.root_paths = vec![root.clone()];
             config.scanner.parallelism = 1;
             config.scanner.min_file_age_minutes = 0;
