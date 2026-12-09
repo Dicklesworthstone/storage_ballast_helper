@@ -29010,8 +29010,12 @@ mod tests {
         started_at: Instant,
     ) -> Arc<FilesystemReclaimScope> {
         std::fs::create_dir_all(mount).unwrap();
-        let sample =
-            native_pressure_sample(mount, "reaction-device", 1_000_000, 50_000, started_at);
+        // Pressure admission observes the mount directory natively; a scope
+        // has no authority without that observation.
+        let mut sample = native_pressure_collector(mount, "reaction-device", 1_000_000, 50_000)
+            .collect_admission_sample(mount)
+            .unwrap();
+        sample.collected_at = started_at;
         let mut scanner = daemon.config.scanner.clone();
         scanner.root_paths = vec![mount.to_path_buf()];
         let mut scope = FilesystemReclaimScope::from_observed_roots(
@@ -33256,6 +33260,18 @@ mod tests {
         available_bytes: u64,
         at: Instant,
     ) -> FsStatsSample {
+        let collector = native_pressure_collector(mount, device, total_bytes, available_bytes);
+        let mut sample = collector.collect_sample(mount).unwrap();
+        sample.collected_at = at;
+        sample
+    }
+
+    fn native_pressure_collector(
+        mount: &Path,
+        device: &str,
+        total_bytes: u64,
+        available_bytes: u64,
+    ) -> FsStatsCollector {
         use crate::platform::pal::{FsStats, MountPoint, PlatformPaths};
 
         let platform = Arc::new(MockPlatform::new(
@@ -33279,10 +33295,7 @@ mod tests {
             MockPlatform::healthy().memory_info().unwrap(),
             PlatformPaths::default(),
         ));
-        let collector = FsStatsCollector::new(platform, Duration::ZERO);
-        let mut sample = collector.collect_sample(mount).unwrap();
-        sample.collected_at = at;
-        sample
+        FsStatsCollector::new(platform, Duration::ZERO)
     }
 
     fn ballast_forecast_config() -> Config {
