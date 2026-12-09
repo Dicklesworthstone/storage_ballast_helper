@@ -92,8 +92,8 @@ use storage_ballast_helper::scanner::planner::{
 };
 use storage_ballast_helper::scanner::protection::{self, ProtectionRegistry};
 use storage_ballast_helper::scanner::quarantine::{
-    QuarantineCompletion, QuarantineReceiptOutcome, QuarantineRecord, QuarantineStore,
-    RecoveryState, RestoreOutcome, StuckEntry,
+    QuarantineCompletion, QuarantineInventory, QuarantineReceiptOutcome, QuarantineRecord,
+    QuarantineStore, RecoveryState, RestoreOutcome, StuckEntry,
 };
 use storage_ballast_helper::scanner::scoring::{
     ActiveReferenceSummary, CandidacyScore, CandidateInput, ScoringEngine, WalkScore,
@@ -17690,7 +17690,8 @@ fn discover_undo_entries(roots: &[PathBuf], exact_hint: Option<&Path>) -> UndoIn
         }
         scopes.push((resolved, lexical, exact));
     }
-    let mut seen = BTreeSet::new();
+    let mut physical: BTreeMap<PathBuf, Vec<(QuarantineStore, QuarantineInventory)>> =
+        BTreeMap::new();
     for path in stores {
         // An alias in an ordinary scan root is fine; a store symlink is not.
         // Do not follow a .sbh redirect while probing broader ancestors.
@@ -17710,51 +17711,30 @@ fn discover_undo_entries(roots: &[PathBuf], exact_hint: Option<&Path>) -> UndoIn
                 continue;
             }
         };
-        inventory.errors.extend(
-            inspected
-                .issues
-                .into_iter()
-                .map(|issue| (issue.path, issue.error)),
-        );
         let Ok(canonical_store) = store.root().canonicalize() else {
             inventory
                 .errors
                 .push((path, "quarantine location changed during search".into()));
             continue;
         };
-        for record in inspected.records {
-            let original = match resolve_undo_origin(&record.original_path) {
-                Ok(original) => original,
-                Err(error) => {
-                    // A broken descendant of an aliased root may prevent
-                    // canonicalization. Keep that scope's original spelling
-                    // for error reporting; it grants no restore authority.
-                    let original = std::path::absolute(&record.original_path)
-                        .unwrap_or_else(|_| record.original_path.clone());
-                    if scopes.iter().any(|(scope, lexical, exact)| {
-                        if *exact {
-                            original == *scope || original == *lexical
-                        } else {
-                            original.starts_with(scope) || original.starts_with(lexical)
-                        }
-                    }) {
-                        inventory
-                            .errors
-                            .push((record.original_path, error.to_string()));
-                    }
-                    continue;
-                }
-            };
-            if scopes.iter().any(|(scope, _, exact)| {
-                if *exact {
-                    original == *scope
-                } else {
-                    original.starts_with(scope)
-                }
-            }) && seen.insert((canonical_store.clone(), record.decision_id.clone()))
-            {
-                inventory.held.push((store.clone(), record));
-            }
+        physical
+            .entry(canonical_store)
+            .or_default()
+            .push((store, inspected));
+    }
+    let mut seen = BTreeSet::new();
+    let mut reported = BTreeSet::new();
+    for (canonical_store, spellings) in physical {
+        push_undo_issues(&mut inventory, &mut reported, &canonical_store, &spellings);
+        for (store, inspected) in spellings {
+            push_undo_records(
+                &mut inventory,
+                &mut seen,
+                &scopes,
+                &store,
+                &canonical_store,
+                inspected.records,
+            );
         }
     }
     inventory.held.sort_by(|a, b| {
@@ -17763,6 +17743,90 @@ fn discover_undo_entries(roots: &[PathBuf], exact_hint: Option<&Path>) -> UndoIn
             .then_with(|| a.1.decision_id.cmp(&b.1.decision_id))
     });
     inventory
+}
+
+/// Report inventory issues once per physical store. A manifest holds its
+/// payload path in the spelling it was written through, so reading the same
+/// store through an alias reports that payload as escaping its decision
+/// directory: an issue is real only when every spelling of the store reports it.
+fn push_undo_issues(
+    inventory: &mut UndoInventory,
+    reported: &mut BTreeSet<(PathBuf, PathBuf)>,
+    canonical_store: &Path,
+    spellings: &[(QuarantineStore, QuarantineInventory)],
+) {
+    let issue_key = |store: &QuarantineStore, path: &Path| {
+        path.strip_prefix(store.root())
+            .unwrap_or(path)
+            .to_path_buf()
+    };
+    let reported_by: Vec<BTreeSet<PathBuf>> = spellings
+        .iter()
+        .map(|(store, inspected)| {
+            inspected
+                .issues
+                .iter()
+                .map(|issue| issue_key(store, &issue.path))
+                .collect()
+        })
+        .collect();
+    for (store, inspected) in spellings {
+        for issue in &inspected.issues {
+            let key = issue_key(store, &issue.path);
+            if reported_by.iter().all(|keys| keys.contains(&key))
+                && reported.insert((canonical_store.to_path_buf(), key))
+            {
+                inventory
+                    .errors
+                    .push((issue.path.clone(), issue.error.clone()));
+            }
+        }
+    }
+}
+
+/// Hold in-scope records once per physical store and decision.
+fn push_undo_records(
+    inventory: &mut UndoInventory,
+    seen: &mut BTreeSet<(PathBuf, String)>,
+    scopes: &[(PathBuf, PathBuf, bool)],
+    store: &QuarantineStore,
+    canonical_store: &Path,
+    records: Vec<QuarantineRecord>,
+) {
+    for record in records {
+        let original = match resolve_undo_origin(&record.original_path) {
+            Ok(original) => original,
+            Err(error) => {
+                // A broken descendant of an aliased root may prevent
+                // canonicalization. Keep that scope's original spelling
+                // for error reporting; it grants no restore authority.
+                let original = std::path::absolute(&record.original_path)
+                    .unwrap_or_else(|_| record.original_path.clone());
+                if scopes.iter().any(|(scope, lexical, exact)| {
+                    if *exact {
+                        original == *scope || original == *lexical
+                    } else {
+                        original.starts_with(scope) || original.starts_with(lexical)
+                    }
+                }) {
+                    inventory
+                        .errors
+                        .push((record.original_path, error.to_string()));
+                }
+                continue;
+            }
+        };
+        if scopes.iter().any(|(scope, _, exact)| {
+            if *exact {
+                original == *scope
+            } else {
+                original.starts_with(scope)
+            }
+        }) && seen.insert((canonical_store.to_path_buf(), record.decision_id.clone()))
+        {
+            inventory.held.push((store.clone(), record));
+        }
+    }
 }
 
 struct UndoRestoreStep<'a> {
