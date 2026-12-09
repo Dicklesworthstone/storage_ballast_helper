@@ -4,6 +4,98 @@ All notable changes to `storage_ballast_helper` (`sbh`) are documented here.
 
 Versions with published GitHub Release assets are marked **[release]**. Versions without that marker were tagged or referenced in commit messages but not published as GitHub Releases. `scripts/changelog_check.sh --all` audits the markers against GitHub, and `scripts/dsr_release.sh publish` refuses to publish a tag that has no section here. Commit links point to the canonical repository at `https://github.com/Dicklesworthstone/storage_ballast_helper`.
 
+## v0.9.0 **[release]**
+
+Compare: [`v0.8.0...v0.9.0`](https://github.com/Dicklesworthstone/storage_ballast_helper/compare/v0.8.0...v0.9.0)
+
+Reclaim-effectiveness and recovery-audit release. Bounded scans now keep
+tagged caches, Cargo unit-layout profiles (including Cargo 1.100 build roots,
+`#45`) and SwiftPM products reclaimable within their budgets, while every
+Cargo profile, configured build directory and nextest output directory is
+protected before its build root is touched. `sbh emergency` records each
+removal in private JSONL receipts, can require verified free-space and inode
+targets, and releases verified ballast before cleaning artifacts. Per-user
+tmpfs quota pressure is reported in status, the dashboard, metrics and alerts.
+Ballast, quarantine and notification state is now kept per filesystem, so one
+stalled or replaced mount no longer blocks recovery on the others.
+
+### Added
+
+- **Emergency recovery receipts and audit history** (bd-e7rx). Every
+  `sbh emergency` removal attempt, completion and incomplete removal is written
+  to private, independently readable JSONL receipts, kept on a recovery root
+  when state storage fails, included in chronological deletion history,
+  searchable across runs and decision ledgers, and resolved by `explain`.
+- **Verified emergency targets.** `sbh emergency` reports, and can require,
+  verified free-space and inode recovery targets, stops walking once they are
+  met, releases verified ballast before artifact cleanup, and focuses on the
+  pressured roots. Extended targets require explicit force.
+- **Per-user tmpfs quota pressure** (bd-z7zu). Byte and inode quota exhaustion
+  appears in `sbh status`, the dashboard and Prometheus output, raises daemon
+  alerts, and is checked for the caller before a requested write is admitted.
+- **SwiftPM build products** are recognized, measured separately from
+  dependency state, and reclaimable (including in Git worktrees and exported
+  source packages); dependency stores are preserved.
+- **Cargo reclaim coverage.** Untracked Cargo output under a scanned workspace
+  parent, completed Cargo Git checkouts (local work preserved), unit-layout
+  build profiles and shared multi-profile build roots are reclaimable.
+- **Offline ballast release.** A selected filesystem's ballast can be released
+  while the daemon is offline, and verified ballast can be released without
+  loading the configuration.
+- **Updates verify published Sigstore bundles** when a release advertises them.
+- **Linux scanner watches configured directory symlinks.**
+
+### Changed
+
+- **Strict daemon reloads reject unknown settings atomically.** Validate a
+  host's configuration with the new binary (`sbh --config <path> config
+  validate`) before upgrading a running daemon.
+- **Extended emergency recovery targets require explicit force.**
+- **Scans are paced** and a pause token stops the walker between directories;
+  live scan budgets apply while deep reclaim candidates are measured.
+
+### Fixed
+
+- **Cargo build protection.** Every Cargo profile is protected before its
+  build root is reclaimed; configured build directories (Linux and macOS) and
+  nextest's explicit and remapped output directories are protected; incomplete
+  Cargo activity observations never look idle.
+- **Ballast reserves per filesystem.** Refill and repair bind to the discovered
+  filesystem and locked pool directory; independent pools rebuild when one
+  filesystem stalls; growth pauses under Critical memory pressure and on native
+  filesystem recovery; recovery timing is learned from successful reclaim;
+  configured ballast is released before full startup discovery; disabled
+  automatic provisioning is honored throughout maintenance (bd-v6qn); release
+  and restoration outcomes are reported accurately.
+- **Quarantine.** One retention cap applies across configured mount stores,
+  fallback stores are reclaimed under shared-device budgets, held payloads are
+  recovered after device renumbering (bd-q3dv), failed automatic purges back off
+  and surface operator holds, and inventory uncertainty shows in status and the
+  dashboard.
+- **Daemon resilience.** Pressure is resolved and reported per filesystem and
+  exhausted resource; deletion failures are isolated by filesystem; telemetry,
+  burst-history, operator ballast and scan-admission I/O stay off the
+  pressure-monitoring loop; failed workers are detected before pressure
+  sampling; recovery stays active during lock metadata exhaustion; live reloads
+  stay bound to the active persistence owners (bd-rldp); a recovery incident
+  re-queued while its mount lookup was in flight is admitted once.
+- **Deletion safety.** Running executables and file mappings are rechecked
+  before removal; safety vetoes persist across aliases, invalidation and
+  restarts; bare Git repositories and linked worktree metadata are protected
+  (`#33`); Git markers observed anywhere inside a candidate are honored;
+  queued and active reclamation stays bound to its original namespace and live
+  policy; recursive reclamation is cancellable and reports partial removal.
+- **macOS paths in history and recovery.** `sbh explain --path` finds
+  decisions recorded under a linked spelling such as `/tmp` or
+  `/var/folders`, which resolve into `/private`; a quarantine entry that
+  kept only its protection marker after a restore no longer blocks
+  `sbh undo` for every path beneath its store.
+- **Notifications** retry every destination until accepted, rearm when
+  destinations or mounts change, and keep quota alert bursts from crowding out
+  filesystem pressure notifications.
+- **Build hygiene.** The macOS test build compiles again and `clippy -D
+  warnings` is clean on Linux and macOS for both shipped feature sets.
+
 ## v0.8.0 **[release]**
 
 Compare: [`v0.7.17...v0.8.0`](https://github.com/Dicklesworthstone/storage_ballast_helper/compare/v0.7.17...v0.8.0)
