@@ -15340,6 +15340,12 @@ struct ScanSafety {
     // could reveal an alias of any candidate on the same filesystem.
     coverage: crate::scanner::coverage::RootCoverage,
     unclassified_parents: HashMap<PathBuf, bool>,
+    /// Bindings the recursive walk scored in this pass. The index replaces
+    /// such a record with this pass's verdict once the pass ends; until then
+    /// its older state must not overrule the newer observation of the same
+    /// object (an Orange target that outgrew a young-age veto waited one more
+    /// backed-off pass, e2e 2026-12-09).
+    walk_verdicts: HashMap<FsIdentity, Vec<PathBuf>>,
 }
 
 impl ScanSafety {
@@ -15373,6 +15379,19 @@ impl ScanSafety {
             .observations
             .entry((path.to_owned(), identity))
             .or_default() |= vetoed;
+    }
+
+    /// A verdict the recursive walk computed in this pass. Its observation
+    /// keeps any veto it carries; it only supersedes the persisted index row
+    /// for the identical binding.
+    fn observe_walk_verdict(&mut self, path: &Path, identity: Option<FsIdentity>, vetoed: bool) {
+        self.observe(path, identity, vetoed);
+        if let Some(identity) = identity {
+            let paths = self.walk_verdicts.entry(identity).or_default();
+            if !paths.iter().any(|known| known == path) {
+                paths.push(path.to_owned());
+            }
+        }
     }
 
     fn observe_source_marker(&mut self, marker: &Path) {
@@ -15461,9 +15480,20 @@ impl ScanSafety {
             return;
         }
         let latest = self.observed_scopes();
+        // A persisted row this pass's walk re-scored at the same spelling and
+        // identity is about to be replaced by that verdict. Other spellings,
+        // descendants and unscored rows keep their persisted evidence.
         let persisted = index
             .into_iter()
-            .flat_map(ScannerCandidateIndex::safety_observations);
+            .flat_map(ScannerCandidateIndex::safety_observations)
+            .filter(|row| {
+                row.identity.is_none_or(|identity| {
+                    !self
+                        .walk_verdicts
+                        .get(&identity)
+                        .is_some_and(|paths| paths.iter().any(|path| path == row.path))
+                })
+            });
         let candidates = rows.iter().map(SafetyObservation::from);
         let rejected = rejected_scopes(candidates.chain(latest).chain(persisted));
         let mut mask = rejected.into_iter();
@@ -18880,7 +18910,11 @@ fn scanner_thread_main(
 
             score.identity = Some(entry.metadata.identity());
             let observation = SafetyObservation::from(&score);
-            scan_safety.observe(observation.path, observation.identity, observation.vetoed);
+            scan_safety.observe_walk_verdict(
+                observation.path,
+                observation.identity,
+                observation.vetoed,
+            );
             let mut scanner_index_backoff_active = false;
             if scanner_index_enabled {
                 match CandidateIndexRecord::from_candidate_score(
@@ -20903,6 +20937,22 @@ fn executor_thread_main(
                     ""
                 },
             );
+        } else if report.items_skipped > 0 {
+            // Every candidate was refused at execution (for example while a
+            // quarantine purge had its first chance on the mount). The scanner
+            // paces such a pass as empty; say why nothing was reclaimed.
+            let message = format!(
+                "executor reclaimed nothing: all {} candidate(s) were refused at execution ({})",
+                report.items_skipped,
+                report
+                    .skipped_by_reason
+                    .iter()
+                    .map(|(reason, count)| format!("{reason}={count}"))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            );
+            eprintln!("[SBH-EXECUTOR] {message}");
+            logger.send(ActivityEvent::Info { message });
         }
 
         // A read-only mount is an incident for the mount controller, not a
@@ -57698,6 +57748,89 @@ cat plan.json
         assert_eq!(
             ready[0].path, other_device.path,
             "another volume cannot contain its alias"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn walk_verdict_supersedes_only_the_persisted_row_for_its_own_binding() {
+        use crate::scanner::walker::identity_for_path;
+
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("stale-proj");
+        let target = project.join("target");
+        let nested = target.join("debug").join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        let mirror = dir.path().join("mirror");
+        std::os::unix::fs::symlink(&project, &mirror).unwrap();
+        let alias = mirror.join("target");
+        let binding = |path: &Path| Some(identity_for_path(path, false).unwrap());
+        assert_eq!(binding(&alias), binding(&target));
+        let scored = |path: &Path, vetoed: bool| {
+            let mut score = test_candidate(path.to_str().unwrap(), 1.0);
+            score.identity = binding(path);
+            if vetoed {
+                score.vetoed = true;
+                score.veto_reason = Some("younger than the minimum file age".into());
+            }
+            score
+        };
+        let record = |path: &Path, vetoed: bool| {
+            CandidateIndexRecord::from_candidate_score(
+                &scored(path, vetoed),
+                None,
+                crate::scanner::patterns::StructuralSignals::default(),
+                0,
+            )
+            .unwrap()
+            .unwrap()
+        };
+        let ctx = ScannerIndexContext {
+            root_fingerprint: "walk".into(),
+            config_fingerprint: "verdicts".into(),
+        };
+        // An earlier pass refused the target while it was still too young.
+        let mut index = ScannerCandidateIndex::new(ctx.clone());
+        index.upsert(record(&target, true));
+        let admitted = |safety: &ScanSafety, index: &ScannerCandidateIndex| {
+            let mut rows = vec![scored(&target, false)];
+            safety.admit(&mut rows, Some(index));
+            rows.len()
+        };
+
+        // Rows from replay or the pre-scan carry no walk verdict: the
+        // persisted refusal still holds them.
+        let mut safety = ScanSafety::default();
+        safety.observe(&target, binding(&target), false);
+        assert_eq!(admitted(&safety, &index), 0);
+
+        // This pass's walk re-scored the same binding. Its verdict is the one
+        // the index records at the end of the pass, so it decides now.
+        safety.observe_walk_verdict(&target, binding(&target), false);
+        assert_eq!(admitted(&safety, &index), 1);
+
+        // A persisted refusal inside the pruned unit still holds it.
+        let mut descendant = index.clone();
+        assert!(descendant.mark_observed_veto(&nested, binding(&nested).unwrap().into()));
+        assert_eq!(admitted(&safety, &descendant), 0);
+
+        // So does a refusal recorded under another spelling of the object.
+        let mut spelled = ScannerCandidateIndex::new(ctx);
+        spelled.upsert(record(&alias, true));
+        assert_eq!(admitted(&safety, &spelled), 0);
+
+        // A fresh walk refusal of the binding itself still rejects it.
+        let mut refusing = ScanSafety::default();
+        refusing.observe_walk_verdict(&target, binding(&target), true);
+        assert_eq!(
+            admitted(
+                &refusing,
+                &ScannerCandidateIndex::new(ScannerIndexContext {
+                    root_fingerprint: "walk".into(),
+                    config_fingerprint: "refusal".into(),
+                })
+            ),
+            0
         );
     }
 
