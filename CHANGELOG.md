@@ -93,8 +93,30 @@ stalled or replaced mount no longer blocks recovery on the others.
 - **Notifications** retry every destination until accepted, rearm when
   destinations or mounts change, and keep quota alert bursts from crowding out
   filesystem pressure notifications.
+- **Newly eligible targets are reclaimed on the pass that finds them.** A
+  target refused on an earlier pass (for example, while still too young) kept
+  that stored refusal until the next pass ended, so every target that became
+  eligible waited one more backed-off pass (up to about 80 s under pressure).
+  The walk's fresh verdict on the same object now decides; stored vetoes on
+  descendants and other spellings of the path, and fresh refusals, still hold.
+- **A pass whose every candidate is refused at execution says why**
+  (`executor reclaimed nothing: all N candidate(s) were refused at execution
+  (reason=count)`) instead of logging nothing.
 - **Build hygiene.** The macOS test build compiles again and `clippy -D
   warnings` is clean on Linux and macOS for both shipped feature sets.
+
+### Known limitations
+
+- While the quarantine purge has its first chance on a mount, every deletion
+  there is refused for that pass, and the scanner backs off as if the pass
+  found nothing (bd-0zty).
+- A Yellow mount woken (for example by a configuration reload) while no file
+  under its roots has changed stays in reclaim, scanning nothing each tick,
+  until a change arrives (bd-e4zs).
+- Two mount points of one filesystem whose readings were taken at different
+  times can drop one of them from a pressure tick; an uncovered, pressured
+  alias can then alternate between "reclaim unavailable" and "cleared"
+  (bd-svk7). No such layout was found on the hosts checked.
 
 ## v0.8.0 **[release]**
 
