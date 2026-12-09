@@ -2385,6 +2385,12 @@ fn update_download_tools(root: &Path) -> PathBuf {
             .unwrap_or_else(|| panic!("{name} is required for updater tests"));
         std::os::unix::fs::symlink(executable, directory.join(name)).unwrap();
     }
+    // An applied update asks systemd whether sbh is loaded, and a missing
+    // client is an error while systemd runs. Report no unit, so these tests
+    // never query or restart the host's own sbh service.
+    let systemctl = directory.join("systemctl");
+    std::fs::write(&systemctl, "#!/bin/sh\necho not-found\n").unwrap();
+    std::fs::set_permissions(&systemctl, std::fs::Permissions::from_mode(0o755)).unwrap();
     directory
 }
 
