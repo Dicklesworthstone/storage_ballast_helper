@@ -783,7 +783,7 @@ impl DiscoveryProgress {
                 let shared_target = is_shared_target_container(&dir);
                 let cargo_ancestor = cargo_root
                     .as_deref()
-                    .or(dir.parent().filter(|_| shared_target));
+                    .or_else(|| dir.parent().filter(|_| shared_target));
                 let ancestors = if depth == 0 {
                     Vec::new()
                 } else {
@@ -1579,11 +1579,10 @@ impl TargetOnlyConsent {
         if candidate.identity != Some(admitted.witness.target) {
             return false;
         }
-        let pure = if let Some(cargo_root) = &admitted.witness.cargo_root {
-            owned_profile_root(&admitted.discovery_path).as_ref() == Some(cargo_root)
-        } else {
-            still_pure(&admitted.discovery_path)
-        };
+        let pure = admitted.witness.cargo_root.as_ref().map_or_else(
+            || still_pure(&admitted.discovery_path),
+            |cargo_root| owned_profile_root(&admitted.discovery_path).as_ref() == Some(cargo_root),
+        );
         pure && !self.revoked.load(Ordering::Acquire)
     }
 
@@ -4864,7 +4863,7 @@ pub(super) mod tests {
                 },
             );
             assert_eq!(names(&first), ["debug"], "{:?}", first.left);
-            assert_eq!(progress.pending, [release.clone()]);
+            assert_eq!(progress.pending, std::slice::from_ref(&release));
             fs::rename(&debug, temp.path().join("removed-unit-profile")).unwrap();
             if impure {
                 fs::write(target.join("session-notes.txt"), b"new evidence").unwrap();

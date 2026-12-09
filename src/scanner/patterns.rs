@@ -2732,11 +2732,11 @@ mod tests {
                 match change {
                     "parent-notes" => fs::write(root.join("notes.txt"), "keep").unwrap(),
                     "sibling-source" => {
-                        fs::write(root.join("debug/Cargo.toml"), "[package]").unwrap()
+                        fs::write(root.join("debug/Cargo.toml"), "[package]").unwrap();
                     }
                     "profile-source" => fs::write(legacy.join("Cargo.toml"), "[package]").unwrap(),
                     "marker" => {
-                        fs::rename(legacy.join("deps"), legacy.join("former-deps")).unwrap()
+                        fs::rename(legacy.join("deps"), legacy.join("former-deps")).unwrap();
                     }
                     _ => unreachable!(),
                 }
