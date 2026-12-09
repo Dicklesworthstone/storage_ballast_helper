@@ -9927,6 +9927,12 @@ impl MonitoringDaemon {
             // fresh lookup resolves them; unrelated probes remain useful.
             let mounts = self.recovery_incident_mounts(incident);
             if !mounts.is_empty() {
+                // This drain may already have re-queued the same incident
+                // before its fresh lookup arrived. Recovery holds stay the
+                // source of truth and are republished on every drain.
+                self.pending_recovery_incidents.retain(|pending| {
+                    pending.path != incident.path || pending.device_id != incident.device_id
+                });
                 self.note_recovery_mounts(mounts);
                 return false;
             }
