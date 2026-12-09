@@ -91,6 +91,63 @@ impl QuarantineFirst {
         }
     }
 
+    /// Waits out the first chance that holds the candidate's mount when it is
+    /// admitted, never past that hold's own lease (at most
+    /// `QUARANTINE_FIRST_CHANCE_SECS`). The candidate then meets the pressure
+    /// the lossless sweep left behind instead of being refused with its whole
+    /// batch (bd-0zty). A later hold is still refused by [`Self::authorize`].
+    pub(super) fn wait_out(
+        &self,
+        candidate: &CandidacyScore,
+        platform: &dyn Platform,
+        stop: &AtomicBool,
+    ) -> std::result::Result<(), SkipReason> {
+        let Some(hold) = self.active.read().clone() else {
+            return Ok(());
+        };
+        if !hold.lease.current() {
+            return Ok(());
+        }
+        let stats = platform
+            .fs_stats(&candidate.path)
+            .map_err(|_| SkipReason::PolicyChanged)?;
+        if !hold.mounts.contains(&stats.mount_point) {
+            return Ok(());
+        }
+        while hold.lease.current() && self.is_active(&hold.lease) {
+            if stop.load(Ordering::Acquire) {
+                return Err(SkipReason::ShuttingDown);
+            }
+            let left = hold
+                .lease
+                .deadline
+                .saturating_duration_since(Instant::now());
+            thread::sleep(left.min(Duration::from_millis(25)));
+        }
+        Ok(())
+    }
+
+    fn is_active(&self, lease: &SweepLease) -> bool {
+        self.active
+            .read()
+            .as_ref()
+            .is_some_and(|hold| Arc::ptr_eq(&hold.lease.cancelled, &lease.cancelled))
+    }
+
+    /// Holds `mounts` for a fresh lease that lapses at `deadline`.
+    #[cfg(test)]
+    pub(super) fn hold_until(&self, mounts: Vec<PathBuf>, deadline: Instant) {
+        self.install(
+            mounts,
+            SweepLease {
+                generation: Arc::new(AtomicU64::new(0)),
+                admitted_generation: 0,
+                cancelled: Arc::new(AtomicBool::new(false)),
+                deadline,
+            },
+        );
+    }
+
     fn install(&self, mounts: Vec<PathBuf>, lease: SweepLease) {
         *self.active.write() = Some(FirstChance { mounts, lease });
     }

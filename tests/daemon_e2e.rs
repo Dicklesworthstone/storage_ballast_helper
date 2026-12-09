@@ -2276,7 +2276,7 @@ fn an_idle_yellow_mount_rebuilds_an_empty_reserve() {
         quiet_root_mount(),
     ]);
     let mut scenario = ScenarioConfig {
-        root_paths: vec![scan_root.clone()],
+        root_paths: vec![scan_root],
         ballast_files: 3,
         // An empty pool from the start; the refill is all the daemon's doing.
         ballast_toml: "auto_provision = false\nreplenish_cooldown_minutes = 0\n".to_string(),
@@ -2307,11 +2307,11 @@ fn an_idle_yellow_mount_rebuilds_an_empty_reserve() {
         !run.events_of("config_reload").is_empty()
     })
     .unwrap_or_else(|e| panic!("{e}"));
-    // The reload wakes the mount, and a Yellow pass walks only roots with
-    // filesystem events, so the mount parks again after a change under its
-    // root (on a host, ordinary churn). A wake with no change at all leaves
-    // it in reclaim (bd-e4zs).
-    fs::write(scan_root.join("touched"), b"x").unwrap();
+    let scans_before = run.events_of("scan_complete").len();
+    // The reload wakes the mount with no filesystem change at all. A Yellow
+    // pass walks only roots with events, plus each root with no complete walk
+    // under the new config; that one walk lets the mount park again. Before
+    // bd-e4zs it stayed in reclaim and logged an empty skip every tick.
     // The refill comes on the idle mount's rescan schedule (90 s by default),
     // measured at about 89 s after the reload on macOS.
     run.wait_until(
@@ -2323,6 +2323,14 @@ fn an_idle_yellow_mount_rebuilds_an_empty_reserve() {
     assert!(
         run.stderr().contains("idle -> ") || run.stderr().contains("reclaim -> idle"),
         "the mount went idle before refilling"
+    );
+    let empty_skips = run.events_of("scan_complete")[scans_before..]
+        .iter()
+        .filter(|event| scan_detail(event, "paths_scanned") == Some(0))
+        .count();
+    assert!(
+        empty_skips < 10,
+        "{empty_skips} empty skip passes after the wake (one per tick before bd-e4zs)"
     );
     assert!(run.stop().success());
 }

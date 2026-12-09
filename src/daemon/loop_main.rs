@@ -5769,6 +5769,31 @@ fn dirty_under(dirty_roots: &BTreeSet<PathBuf>, path: &Path) -> bool {
     dirty_roots.contains(path) || dirty_roots.iter().any(|dirty| dirty.starts_with(path))
 }
 
+/// Adds every root of an event-scoped Green/Yellow pass that has had no whole
+/// walk under the current config, replacing its event paths. Absence of
+/// events proves nothing about a root never walked whole; walking it once
+/// gives a woken mount a verdict, so it parks instead of skipping every tick
+/// (bd-e4zs). `attempted` holds roots already walked whole, finished or not.
+fn with_unwalked_roots(
+    scoped: Vec<PathBuf>,
+    roots: &[PathBuf],
+    attempted: &HashSet<PathBuf>,
+) -> Vec<PathBuf> {
+    let unwalked: Vec<&PathBuf> = roots
+        .iter()
+        .filter(|root| !attempted.contains(*root))
+        .collect();
+    if unwalked.is_empty() {
+        return scoped;
+    }
+    let mut paths: Vec<PathBuf> = scoped
+        .into_iter()
+        .filter(|path| !unwalked.iter().any(|root| path.starts_with(root)))
+        .collect();
+    paths.extend(unwalked.into_iter().cloned());
+    paths
+}
+
 fn v2_active_scan_paths(
     request: &ScanRequest,
     dirty_roots: &BTreeSet<PathBuf>,
@@ -16822,6 +16847,13 @@ fn scanner_thread_main(
     let mut waiting_maintenance: Option<ScanRequest> = None;
     // Roots the retained read-ahead was last bounded to (bd-656i).
     let mut read_ahead_roots = shared_scanner_config.read().root_paths.clone();
+    // Roots whose whole walk completed under the current config: only these
+    // count as covered when skipped as event-clean at Green/Yellow. Roots
+    // whose whole walk was attempted are not forced again until a reload, so
+    // a tree too big to finish costs one extra walk, not one per pass
+    // (bd-e4zs).
+    let mut walked_roots: HashSet<PathBuf> = HashSet::new();
+    let mut walk_attempted: HashSet<PathBuf> = HashSet::new();
 
     loop {
         if shutdown.load(Ordering::Relaxed) {
@@ -16933,6 +16965,9 @@ fn scanner_thread_main(
         }
         scan_cursor.reconfigure(&current_scanner_config);
         if request.config_update.is_some() {
+            // A reload can change what a walk finds; earlier verdicts lapse.
+            walked_roots.clear();
+            walk_attempted.clear();
             admitted_root_order.reset();
             if prescan_cursor
                 .remember_walk_order(&admitted_root_order, &current_scanner_config.root_paths)
@@ -17310,11 +17345,19 @@ fn scanner_thread_main(
         heartbeat.beat();
 
         let active_scan_paths = if scanner_index_enabled {
-            v2_active_scan_paths(&request, &scanner_event_dirty_roots)
-                .unwrap_or_else(|| request.paths.clone())
+            v2_active_scan_paths(&request, &scanner_event_dirty_roots).map_or_else(
+                || request.paths.clone(),
+                |scoped| with_unwalked_roots(scoped, &request.paths, &walk_attempted),
+            )
         } else {
             request.paths.clone()
         };
+        let walked_whole: Vec<PathBuf> = request
+            .paths
+            .iter()
+            .filter(|root| active_scan_paths.contains(root))
+            .cloned()
+            .collect();
 
         if scanner_index_enabled && active_scan_paths.is_empty() {
             logger.send(ActivityEvent::ScanCompleted {
@@ -17329,14 +17372,20 @@ fn scanner_thread_main(
                     None,
                 ),
             });
+            // Every root here was walked whole under this config, with no
+            // event since. One whose walk completed is covered, so its mount
+            // gets a verdict and can park instead of an empty skip every tick;
+            // one whose walk did not finish proves nothing and stays unvisited.
             let root_stats = request
                 .paths
                 .iter()
                 .map(|path| {
-                    RootScanResult::unvisited(
+                    let mut stat = RootScanResult::unvisited(
                         path.clone(),
                         dirty_under(&scanner_event_dirty_roots, path),
-                    )
+                    );
+                    stat.coverage_complete = walked_roots.contains(path);
+                    stat
                 })
                 .collect();
             let _ = report_tx.try_send(WorkerReport::ScanCompleted {
@@ -19305,6 +19354,16 @@ fn scanner_thread_main(
             ),
         });
 
+        for root in walked_whole {
+            if root_stats_map
+                .get(&root)
+                .is_some_and(|stat| stat.coverage_complete)
+            {
+                walked_roots.insert(root.clone());
+            }
+            walk_attempted.insert(root);
+        }
+
         // Report scan stats back to main loop for SelfMonitor counters.
         let _ = report_tx.try_send(WorkerReport::ScanCompleted {
             candidates: candidates_found,
@@ -20689,6 +20748,17 @@ fn executor_thread_main(
             } else {
                 None
             };
+            // Lossless reclaim's first chance (a quarantine purge, or
+            // compression below) gates admission only. An admitted candidate
+            // waits out a running purge's bounded hold and then meets the
+            // pressure it left, instead of being refused with its whole
+            // batch; a hold that begins during a removal never interrupts
+            // it, since half a tree is worse than either outcome (bd-0zty).
+            if admission {
+                shared_config
+                    .quarantine_first
+                    .wait_out(candidate, platform, shutdown)?;
+            }
             if ordinary_disk_pressure {
                 shared_config.authorize_disk_reclaim_goal(
                     candidate,
@@ -20696,9 +20766,11 @@ fn executor_thread_main(
                     platform,
                 )?;
             }
-            shared_config
-                .quarantine_first
-                .authorize(candidate, platform)?;
+            if admission {
+                shared_config
+                    .quarantine_first
+                    .authorize(candidate, platform)?;
+            }
             // A pressure probe can block; renew permissions after it.
             if let Some(scope) = &batch.filesystem_reclaim
                 && Some(scope.authorize_candidate(candidate, &scanner_snapshot, platform)?)
@@ -20711,7 +20783,7 @@ fn executor_thread_main(
                 batch.ram_reclaim.is_some(),
                 batch.inode_reclaim.is_some(),
             )?;
-            if batch.inode_reclaim.is_none() {
+            if admission && batch.inode_reclaim.is_none() {
                 shared_config.authorize_compression_first(candidate, batch.pressure_level)?;
             }
             Ok(())
@@ -29448,6 +29520,116 @@ mod tests {
         assert!(
             future.has_reaction_origin(),
             "a backwards clock cannot consume timing evidence"
+        );
+    }
+
+    #[test]
+    fn quarantine_first_chance_is_waited_out_within_its_lease() {
+        let platform = disk_pressure_platform(vec![disk_pressure_sample("/", 100_000, 1_000)]);
+        let scratch = temp_root_scratch_dir();
+        let candidate = test_candidate(&scratch.path().join("held.o").to_string_lossy(), 1.0);
+        let mount = platform.fs_stats(&candidate.path).unwrap().mount_point;
+        let running = AtomicBool::new(false);
+
+        let first = QuarantineFirst::default();
+        first.hold_until(
+            vec![mount.clone()],
+            Instant::now() + Duration::from_millis(300),
+        );
+        assert_eq!(
+            first.authorize(&candidate, &platform),
+            Err(SkipReason::PolicyChanged),
+            "the hold still refuses work that does not wait for it",
+        );
+        let started = Instant::now();
+        assert_eq!(first.wait_out(&candidate, &platform, &running), Ok(()));
+        let waited = started.elapsed();
+        assert!(waited >= Duration::from_millis(250), "waited {waited:?}");
+        assert!(waited < Duration::from_secs(5), "waited {waited:?}");
+        assert_eq!(first.authorize(&candidate, &platform), Ok(()));
+
+        // A hold on another mount costs nothing; a stop request ends a wait.
+        first.hold_until(
+            vec![PathBuf::from("/elsewhere")],
+            Instant::now() + Duration::from_secs(30),
+        );
+        let started = Instant::now();
+        assert_eq!(first.wait_out(&candidate, &platform, &running), Ok(()));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        first.hold_until(vec![mount], Instant::now() + Duration::from_secs(30));
+        assert_eq!(
+            first.wait_out(&candidate, &platform, &AtomicBool::new(true)),
+            Err(SkipReason::ShuttingDown),
+        );
+    }
+
+    /// bd-0zty: a batch that meets a quarantine purge's first chance on its
+    /// mount waits the hold out and deletes, instead of being refused whole
+    /// with `policy_changed`.
+    #[cfg(unix)]
+    #[test]
+    fn executor_waits_out_a_quarantine_first_chance_instead_of_refusing_the_batch() {
+        let mut fixture = RegretDaemonFixture::new();
+        let daemon = &mut fixture.daemon;
+        let scratch = temp_root_scratch_dir();
+        let root = scratch.path().to_path_buf();
+        let mut config = daemon.config.clone();
+        config.scanner.root_paths = vec![root.clone()];
+        config.scanner.quarantine_enabled = false;
+        daemon.apply_config_reload(Ok(config.clone()));
+        let path = root.join("held.o");
+        std::fs::write(&path, b"cache").unwrap();
+        let mut candidate = test_candidate(&path.to_string_lossy(), 2.0);
+        candidate.identity = Some(crate::scanner::walker::identity_for_path(&path, false).unwrap());
+        candidate.classification.category = ArtifactCategory::GoCache;
+        candidate.decision.posterior_abandoned = 1.0;
+        candidate.decision.expected_loss_delete = 0.0;
+        candidate.size_bytes = 5;
+        let mut batch =
+            test_ordinary_scoring_batch(&config.scoring, candidate.clone(), PressureLevel::Green);
+        batch.candidates = vec![candidate];
+        batch.admitted_scanner = Arc::new(config.scanner);
+
+        let mount = daemon.platform.fs_stats(&path).unwrap().mount_point;
+        // Longer than the executor's own start-up, so the hold is live when
+        // the candidate is admitted (a shorter one passed without the fix).
+        let hold = Duration::from_secs(3);
+        daemon
+            .shared_executor_config
+            .quarantine_first
+            .hold_until(vec![mount], Instant::now() + hold);
+        let started = Instant::now();
+        let (send, receive) = bounded(1);
+        send.send(batch).unwrap();
+        drop(send);
+        let (reports, report_rx) = bounded(4);
+        let (feedback, _feedback_rx) = bounded(4);
+        let shutdown = daemon.signal_handler.shutdown_token();
+        executor_thread_main(
+            &receive,
+            &daemon.logger_handle,
+            &daemon.shared_executor_config,
+            &daemon.shared_scanner_config,
+            &daemon.executor_heartbeat,
+            &reports,
+            &daemon.policy_engine,
+            &daemon.shared_guard_diagnostics,
+            &shutdown,
+            &feedback,
+            &daemon.platform.sacred_paths(),
+            &daemon.regret,
+            daemon.platform.as_ref(),
+        );
+        match report_rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+            WorkerReport::DeletionCompleted {
+                deleted, failed, ..
+            } => assert_eq!((deleted, failed), (1, 0)),
+            WorkerReport::ScanCompleted { .. } => panic!("expected deletion receipt"),
+        }
+        assert!(!path.exists(), "the admitted candidate was removed");
+        assert!(
+            started.elapsed() >= hold.saturating_sub(Duration::from_millis(50)),
+            "the removal waited for the first chance to end",
         );
     }
 
@@ -54914,6 +55096,33 @@ cat plan.json
 
         request.max_delete_batch = 0;
         assert_eq!(v2_pressure_candidate_byte_target(&request), None);
+    }
+
+    #[test]
+    fn event_scoped_passes_walk_each_root_without_a_complete_walk_once() {
+        let a = PathBuf::from("/roots/a");
+        let b = PathBuf::from("/roots/b");
+        let roots = vec![a.clone(), b.clone()];
+        let walked_a: HashSet<PathBuf> = HashSet::from([a.clone()]);
+        let both: HashSet<PathBuf> = HashSet::from([a.clone(), b.clone()]);
+
+        // Nothing walked yet: an event-clean pass still walks both roots.
+        assert_eq!(
+            with_unwalked_roots(Vec::new(), &roots, &HashSet::new()),
+            roots
+        );
+        // A walked root keeps its event scope; an unwalked one is walked
+        // whole, and its own event paths are folded into that walk.
+        assert_eq!(
+            with_unwalked_roots(vec![a.join("x"), b.join("y")], &roots, &walked_a),
+            vec![a.join("x"), b.clone()],
+        );
+        // Every root walked: event scoping (or a skip) is unchanged.
+        assert_eq!(
+            with_unwalked_roots(vec![a.join("x")], &roots, &both),
+            vec![a.join("x")]
+        );
+        assert!(with_unwalked_roots(Vec::new(), &roots, &both).is_empty());
     }
 
     #[test]
