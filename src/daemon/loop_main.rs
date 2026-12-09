@@ -25019,6 +25019,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn background_pressure_reaches_healthy_scan_dispatch_while_another_mount_is_stalled() {
         let mut fixture = RegretDaemonFixture::new();
         let healthy = fixture.directory.path().join("healthy-mount");
@@ -25027,8 +25028,11 @@ mod tests {
         std::fs::create_dir(&blocked).unwrap();
         let platform = disk_pressure_platform(vec![
             disk_pressure_sample("/", 1_000_000, 500_000),
-            disk_pressure_sample(&healthy.to_string_lossy(), 1_000_000, 1_000),
-            disk_pressure_sample(&blocked.to_string_lossy(), 1_000_000, 1_000),
+            separate_disk_pressure_sample(&healthy.to_string_lossy(), 1_000_000, 1_000),
+            crate::platform::pal::FsStats {
+                fs_type: "mockfs-stalled".to_string(),
+                ..disk_pressure_sample(&blocked.to_string_lossy(), 1_000_000, 1_000)
+            },
         ])
         .with_home(fixture.directory.path());
         let (started_tx, started_rx) = bounded(1);
