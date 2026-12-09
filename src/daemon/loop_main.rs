@@ -19573,7 +19573,7 @@ fn batch_excluded_paths(
 
 /// Keep only the candidates a target-only batch may hold: strictly inside its
 /// root, with the identity the tier recorded when it surveyed them, and
-/// still pure now (`target_tier::still_pure`). Returns how many were dropped;
+/// still pure within their original Cargo ownership. Returns how many were dropped;
 /// an ordinary batch is left as it is.
 fn retain_target_only_candidates(
     batch: &mut DeletionBatch,
@@ -19591,7 +19591,7 @@ fn retain_target_only_candidates(
     let consent = batch.target_only_consent.as_ref();
     batch.candidates.retain(|candidate| {
         authorize_target_only_namespace(candidate, Some(root), consent).is_ok()
-            && authorize_target_only_candidate(candidate, Some(root)).is_ok()
+            && authorize_target_only_candidate(candidate, Some(root), consent).is_ok()
     });
     before - batch.candidates.len()
 }
@@ -19622,6 +19622,7 @@ fn authorize_target_only_namespace(
 fn authorize_target_only_candidate(
     candidate: &CandidacyScore,
     root: Option<&Path>,
+    consent: Option<&crate::daemon::target_tier::TargetOnlyConsent>,
 ) -> std::result::Result<(), SkipReason> {
     let Some(root) = root else {
         return Ok(());
@@ -19631,7 +19632,7 @@ fn authorize_target_only_candidate(
     }
     if candidate.path == root
         || !candidate.path.starts_with(root)
-        || !crate::daemon::target_tier::still_pure(&candidate.path)
+        || !consent.is_some_and(|consent| consent.permits_candidate_structure(root, candidate))
     {
         return Err(SkipReason::SacredStowaway);
     }
@@ -19655,7 +19656,7 @@ fn authorize_target_only_mutation(
         return Ok(());
     };
     authorize_target_only_namespace(candidate, Some(root), consent)?;
-    authorize_target_only_candidate(candidate, Some(root))?;
+    authorize_target_only_candidate(candidate, Some(root), consent)?;
     if protection::path_overlaps_exclusion(
         &candidate.path,
         &crate::daemon::target_tier::exclusions_under(root, &scanner.excluded_paths),
@@ -19690,6 +19691,10 @@ fn authorize_target_only_mutation(
     ) {
         return Err(SkipReason::SacredStowaway);
     }
+    // A profile's owning root and sibling profiles are outside its idle
+    // survey. Renew that exact purity envelope after the slow probes; the
+    // namespace-only guard used during unlink must not inspect consumed proof.
+    authorize_target_only_candidate(candidate, Some(root), consent)?;
     authorize_target_only_namespace(candidate, Some(root), consent)
 }
 
@@ -20681,6 +20686,14 @@ fn executor_thread_main(
                     return Err(SkipReason::PolicyChanged);
                 }
             } else {
+                // Resource and regret probes can outlive a change to a
+                // profile's owning root. Content authority is admission-only;
+                // recursive unlink below renews the retained namespace instead.
+                authorize_target_only_candidate(
+                    candidate,
+                    batch.target_only_root.as_deref(),
+                    batch.target_only_consent.as_ref(),
+                )?;
                 authorize_batch_mutation_policy(
                     candidate,
                     &batch,
@@ -44535,7 +44548,11 @@ mod tests {
         assert_eq!(plan.candidates.len(), 2);
         let authorize = |candidate: &CandidacyScore| {
             authorize_scanner_mutation_scope(&batch, &live_scanner)?;
-            authorize_target_only_candidate(candidate, batch.target_only_root.as_deref())?;
+            authorize_target_only_candidate(
+                candidate,
+                batch.target_only_root.as_deref(),
+                batch.target_only_consent.as_ref(),
+            )?;
             authorize_scanner_mutation_scope(&batch, &live_scanner)
         };
         let change_after_first = |candidate: &CandidacyScore, _: Instant| {
@@ -45693,6 +45710,195 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn target_only_profile_owners_are_renewed_after_the_reference_sweep() {
+        use crate::platform::types::{
+            ExecutablesResult, MappedRegion, OpenFilesResult, ProcessInfo,
+        };
+        use std::cell::Cell;
+        use std::fs;
+
+        struct ImpurityDuringReferences {
+            inner: MockPlatform,
+            impurity: Option<PathBuf>,
+            probed: AtomicBool,
+        }
+        impl Platform for ImpurityDuringReferences {
+            fn name(&self) -> &'static str {
+                self.inner.name()
+            }
+            fn fs_stats(&self, path: &Path) -> Result<crate::platform::pal::FsStats> {
+                self.inner.fs_stats(path)
+            }
+            fn mount_points(&self) -> Result<Vec<crate::platform::pal::MountPoint>> {
+                self.inner.mount_points()
+            }
+            fn is_ram_backed(&self, path: &Path) -> Result<bool> {
+                self.inner.is_ram_backed(path)
+            }
+            fn default_paths(&self) -> crate::platform::pal::PlatformPaths {
+                self.inner.default_paths()
+            }
+            fn memory_info(&self) -> Result<MemoryInfo> {
+                self.inner.memory_info()
+            }
+            fn service_manager(&self) -> Box<dyn crate::platform::pal::ServiceManager> {
+                self.inner.service_manager()
+            }
+            fn process_list_without_command_lines(&self) -> Result<Vec<ProcessInfo>> {
+                if !self.probed.swap(true, Ordering::AcqRel)
+                    && let Some(path) = &self.impurity
+                {
+                    fs::write(path, b"operator work added during the reference sweep").unwrap();
+                }
+                self.inner.process_list_without_command_lines()
+            }
+            fn build_directories_in_use_checked(&self) -> (Vec<(i32, PathBuf)>, bool) {
+                self.inner.build_directories_in_use_checked()
+            }
+            fn open_files_under(&self, path: &Path) -> Result<OpenFilesResult> {
+                self.inner.open_files_under(path)
+            }
+            fn executables_under(&self, path: &Path) -> Result<ExecutablesResult> {
+                self.inner.executables_under(path)
+            }
+            fn mmap_regions_under(&self, path: &Path) -> Result<Vec<MappedRegion>> {
+                self.inner.mmap_regions_under(path)
+            }
+        }
+
+        for change in ["unchanged", "parent-notes", "sibling-source"] {
+            let scratch = temp_root_scratch_dir();
+            let root = scratch.path().join("claude-501");
+            let owner = root.join("shared-cargo");
+            let profile = owner.join("release");
+            for marker in ["deps", ".fingerprint"] {
+                fs::create_dir_all(profile.join(marker)).unwrap();
+                // Whichever required legacy marker directory is removed
+                // first, the other has enough entries for another live
+                // checkpoint after the structural proof has been consumed.
+                for index in 0..128 {
+                    fs::write(
+                        profile.join(marker).join(format!("artifact-{index}")),
+                        [7_u8; 16],
+                    )
+                    .unwrap();
+                }
+            }
+            let payload = profile.join("deps/libdemo.rlib");
+            fs::write(&payload, [7_u8; 64]).unwrap();
+            let unit = owner.join("debug/build/example/0123456789abcdef");
+            fs::create_dir_all(unit.join("out")).unwrap();
+            fs::create_dir(unit.join("fingerprint")).unwrap();
+            fs::write(unit.join("fingerprint/lib-example"), b"0123456789abcdef").unwrap();
+            fs::write(unit.join("fingerprint/lib-example.json"), b"{}").unwrap();
+            fs::write(owner.join("debug/.cargo-build-lock"), b"").unwrap();
+            fs::write(owner.join(".rustc_info.json"), b"{}").unwrap();
+            assert_eq!(
+                crate::scanner::cargo_profile::owned_profile_root(&profile),
+                Some(owner.clone())
+            );
+            let mut candidate = test_candidate(&profile.to_string_lossy(), 3.0);
+            candidate.identity =
+                Some(crate::scanner::walker::identity_for_path(&profile, false).unwrap());
+            candidate.size_bytes = 256 * 16 + 64;
+            candidate.classification = ArtifactPatternRegistry::default().classify(
+                &profile,
+                crate::scanner::walker::structural_signals_for_path(&profile),
+            );
+            assert_eq!(
+                candidate.classification.pattern_name,
+                "structural-rust-target"
+            );
+            let scanner = ScannerConfig {
+                target_only_roots: vec![root.clone()],
+                ..ScannerConfig::default()
+            };
+            let consent = test_target_only_consent(&root, &scanner, &[&profile]);
+            let platform = ImpurityDuringReferences {
+                inner: MockPlatform::healthy(),
+                impurity: match change {
+                    "parent-notes" => Some(owner.join("notes.txt")),
+                    "sibling-source" => Some(owner.join("debug/Cargo.toml")),
+                    _ => None,
+                },
+                probed: AtomicBool::new(false),
+            };
+            let executor = DeletionExecutor::new(
+                DeletionConfig {
+                    min_score: 0.0,
+                    require_identity: true,
+                    mode: DeletionMode::Unlink,
+                    ..DeletionConfig::default()
+                },
+                None,
+            )
+            .with_platform(Arc::new(MockPlatform::healthy()));
+            let plan = executor.plan(vec![candidate]);
+            assert_eq!(plan.candidates.len(), 1);
+            let now = SystemTime::now() + Duration::from_hours(25);
+            let heartbeat = ThreadHeartbeat::new("target-profile-owner-renewal");
+            let unchanged = change == "unchanged";
+            let authorize = |candidate: &CandidacyScore| {
+                let result = authorize_target_only_mutation(
+                    candidate,
+                    Some(&root),
+                    Some(&consent),
+                    &scanner,
+                    Some(&platform),
+                    now,
+                    &heartbeat,
+                );
+                assert_eq!(
+                    result,
+                    if unchanged {
+                        Ok(())
+                    } else {
+                        Err(SkipReason::SacredStowaway)
+                    },
+                    "{change}"
+                );
+                result
+            };
+            let consumed_proof = Cell::new(false);
+            let during_removal = |candidate: &CandidacyScore| {
+                if !consent.permits_candidate_structure(&root, candidate) {
+                    consumed_proof.set(true);
+                }
+                authorize_target_only_namespace(candidate, Some(&root), Some(&consent))
+            };
+            let report = executor.execute_with_live_hooks(
+                &plan,
+                None,
+                Some(&authorize),
+                Some(&during_removal),
+                None,
+            );
+            assert!(platform.probed.load(Ordering::Acquire), "{change}");
+            assert_eq!(
+                report.items_deleted,
+                usize::from(unchanged),
+                "{change}: {report:?}"
+            );
+            assert_eq!(report.items_failed, 0, "{change}: {report:?}");
+            assert!(report.interrupted_paths.is_empty(), "{change}: {report:?}");
+            if unchanged {
+                assert!(
+                    consumed_proof.get(),
+                    "unlink must continue after consuming its own proof"
+                );
+                assert!(!profile.exists());
+            } else {
+                assert_eq!(report.skipped_by_reason.get("sacred_stowaway"), Some(&1));
+                assert_eq!(fs::read(&payload).unwrap(), [7_u8; 64]);
+                assert!(platform.impurity.as_ref().unwrap().is_file());
+            }
+            assert!(unit.join("fingerprint/lib-example").is_file());
+        }
+    }
+
     /// A target-only batch can outlive the purity observation that admitted
     /// it. Adding user data preserves the directory inode, so the exception
     /// must be renewed for each candidate after the expensive preflight.
@@ -45765,7 +45971,11 @@ mod tests {
         let authorizations = Cell::new(0);
         let authorize = |candidate: &CandidacyScore| {
             authorizations.set(authorizations.get() + 1);
-            authorize_target_only_candidate(candidate, batch.target_only_root.as_deref())
+            authorize_target_only_candidate(
+                candidate,
+                batch.target_only_root.as_deref(),
+                batch.target_only_consent.as_ref(),
+            )
         };
         let add_user_data = |candidate: &CandidacyScore, _: Instant| {
             assert_eq!(candidate.path, first);
@@ -45796,7 +46006,7 @@ mod tests {
             std::fs::read(held.join("trace/notes.txt")).unwrap(),
             b"operator evidence",
         );
-        assert!(authorize_target_only_candidate(&plan.candidates[1], None).is_ok());
+        assert!(authorize_target_only_candidate(&plan.candidates[1], None, None).is_ok());
     }
 
     /// bd-232u gap (b): a target dir the tier surveyed as pure that gained a

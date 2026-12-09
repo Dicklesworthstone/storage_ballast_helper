@@ -23,7 +23,7 @@
 //! A root with multiple profiles remains a traversal container, so activity in
 //! one profile does not prevent reclaiming another independently idle profile.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub const PATTERN_NAME: &str = "cargo-unit-build-profile";
 pub const ROOT_PATTERN_NAME: &str = "cargo-unit-build-root";
@@ -59,6 +59,23 @@ pub fn build_root_kind(path: &Path) -> Option<BuildRootKind> {
     #[cfg(unix)]
     {
         native::inspect_build_root(path, 4096)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// Bind one independently reclaimable profile to its pure Cargo root. This
+/// target-only permission envelope also accepts physical legacy marker pairs,
+/// so removing a unit-layout sibling does not strand an older profile. It
+/// grants no authority to remove the owning root and must be renewed before
+/// mutation, not while recursive removal consumes the profile's evidence.
+pub fn owned_profile_root(path: &Path) -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        native::inspect_owned_profile(path, 4096)
     }
     #[cfg(not(unix))]
     {
@@ -182,7 +199,7 @@ mod native {
     use std::fs::{self, File};
     use std::io::Read;
     use std::os::unix::ffi::OsStrExt;
-    use std::path::{Component, Path};
+    use std::path::{Component, Path, PathBuf};
     use std::time::{Duration, Instant};
 
     use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, Stat, fstat, openat, statat};
@@ -329,6 +346,44 @@ mod native {
         inspect_build_root_with_hook(path, limit, None, || {})
     }
 
+    pub(super) fn inspect_owned_profile(path: &Path, limit: usize) -> Option<PathBuf> {
+        inspect_owned_profile_with_hook(path, limit, || {})
+    }
+
+    fn inspect_owned_profile_with_hook(
+        path: &Path,
+        limit: usize,
+        before_final_check: impl FnOnce(),
+    ) -> Option<PathBuf> {
+        let profile = path.file_name()?;
+        if !profile.to_str().is_some_and(supported_profile) {
+            return None;
+        }
+        let parent = path.parent()?;
+        // Select only one envelope before spending the shared probe budget.
+        // An existing but invalid marker fails closed in inspect_path; it
+        // must not make us seek a different, more permissive ancestor.
+        let (root, target) = match fs::symlink_metadata(parent.join(RUSTC_INFO)) {
+            Ok(_) => (parent, None),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let target = parent.file_name()?;
+                if !target.to_str().is_some_and(is_target_triple) {
+                    return None;
+                }
+                (parent.parent()?, Some(target))
+            }
+            Err(_) => return None,
+        };
+        inspect_path_with_hook(
+            root,
+            limit,
+            RUSTC_INFO,
+            |directory, budget| owned_profile_evidence(directory, profile, target, budget),
+            before_final_check,
+        )?
+        .then(|| root.to_path_buf())
+    }
+
     pub(super) fn inspect_shared_target_container(
         parent: &Path,
         name: &OsStr,
@@ -428,6 +483,14 @@ mod native {
         inspect_build_root_with_hook(path, 4096, None, change)
     }
 
+    #[cfg(test)]
+    pub(super) fn inspect_owned_profile_before_final_check(
+        path: &Path,
+        change: impl FnOnce(),
+    ) -> Option<PathBuf> {
+        inspect_owned_profile_with_hook(path, 4096, change)
+    }
+
     /// The same profile proof under an already-bound parent descriptor. A
     /// root scan must never reset its allowance by calling the pathname API
     /// separately for each profile or target triple.
@@ -463,6 +526,76 @@ mod native {
         name: OsString,
         before: Snapshot,
         nested: Option<RootWitness>,
+    }
+
+    fn owned_profile_evidence(
+        root: &File,
+        profile: &OsStr,
+        target: Option<&OsStr>,
+        budget: &mut Budget,
+    ) -> Option<bool> {
+        let children = pure_root_children(root, true, budget)?;
+        let qualified = if let Some(name) = target {
+            let child = children.iter().find(|child| child.name == name)?;
+            let nested = child.nested.as_ref()?;
+            let directory = Directory::open(root, name, budget)?;
+            if directory.before != child.before {
+                return None;
+            }
+            let found = owned_profile_in(&directory.file, &nested.children, profile, budget)?;
+            directory.unchanged(root, name)?;
+            found
+        } else {
+            owned_profile_in(root, &children, profile, budget)?
+        };
+        if !qualified {
+            return Some(false);
+        }
+        budget.step()?;
+        budget.root_witness = Some(RootWitness {
+            parent: root.try_clone().ok()?,
+            children,
+        });
+        Some(true)
+    }
+
+    fn owned_profile_in(
+        root: &File,
+        children: &[RootChild],
+        name: &OsStr,
+        budget: &mut Budget,
+    ) -> Option<bool> {
+        let child = children.iter().find(|child| child.name == name)?;
+        let directory = Directory::open(root, name, budget)?;
+        if directory.before != child.before {
+            return None;
+        }
+        let qualified = profile_evidence(&directory.file, budget)?
+            || legacy_profile_evidence(&directory.file, budget)?;
+        directory.unchanged(root, name)?;
+        Some(qualified)
+    }
+
+    fn legacy_profile_evidence(root: &File, budget: &mut Budget) -> Option<bool> {
+        budget.step()?;
+        let Some(deps) = named_if_present(root, OsStr::new("deps")).ok()? else {
+            return Some(false);
+        };
+        if deps.kind != FileType::Directory {
+            return Some(false);
+        }
+        for marker in [".fingerprint", "incremental"] {
+            budget.step()?;
+            let Some(evidence) = named_if_present(root, OsStr::new(marker)).ok()? else {
+                continue;
+            };
+            if evidence.kind == FileType::Directory {
+                budget.remember(root, OsStr::new("deps"), &deps)?;
+                budget.remember(root, OsStr::new(marker), &evidence)?;
+                return Some(true);
+            }
+        }
+        Some(false)
     }
 
     fn build_root_evidence(
@@ -759,6 +892,7 @@ mod tests {
 
     use super::{
         BuildRootKind, build_root_kind, is_build_root, is_profile, is_shared_target_container,
+        owned_profile_root,
     };
 
     fn profile(parent: &Path, name: &str) -> PathBuf {
@@ -777,6 +911,132 @@ mod tests {
         profile(&root, profile_name);
         fs::write(root.join(".rustc_info.json"), b"{\"outputs\":{}}").unwrap();
         root
+    }
+
+    #[test]
+    fn owned_profiles_bind_exact_direct_and_target_triple_children() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        for (index, relative) in [
+            "debug",
+            "release-lto",
+            "wasm32-wasip1/release",
+            "x86_64-unknown-linux-gnu/release-lto",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let root = build_root(temp.path(), &format!("owned-{index}"), relative);
+            assert_eq!(owned_profile_root(&root.join(relative)), Some(root.clone()));
+            assert!(owned_profile_root(&root).is_none());
+            assert!(owned_profile_root(&root.join("release-absent")).is_none());
+            let unbuilt = root.join("release-unbuilt");
+            fs::create_dir_all(unbuilt.join("build")).unwrap();
+            assert!(owned_profile_root(&unbuilt).is_none());
+            assert_eq!(owned_profile_root(&root.join(relative)), Some(root));
+        }
+    }
+
+    #[test]
+    fn legacy_profile_ownership_survives_removing_the_last_unit_layout_sibling() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        for (index, relative) in ["release", "wasm32-wasip1/release-lto"]
+            .into_iter()
+            .enumerate()
+        {
+            for marker in [".fingerprint", "incremental"] {
+                let root = build_root(temp.path(), &format!("mixed-{index}-{marker}"), "debug");
+                let legacy = root.join(relative);
+                fs::create_dir_all(legacy.join("deps")).unwrap();
+                fs::create_dir(legacy.join(marker)).unwrap();
+                assert!(!is_profile(&legacy));
+                assert_eq!(owned_profile_root(&legacy), Some(root.clone()));
+                assert_eq!(build_root_kind(&root), Some(BuildRootKind::SharedProfiles));
+
+                fs::rename(
+                    root.join("debug"),
+                    temp.path().join(format!("finished-{index}-{marker}")),
+                )
+                .unwrap();
+                assert!(build_root_kind(&root).is_none());
+                assert!(!is_build_root(&root));
+                assert_eq!(owned_profile_root(&legacy), Some(root));
+            }
+        }
+    }
+
+    #[test]
+    fn profile_ownership_requires_pure_parents_and_physical_legacy_markers() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        for (index, relative) in [
+            "notes.txt",
+            "debug/Cargo.toml",
+            "wasm32-wasip1/debug/customer.rs",
+            "wasm32-wasip1/tmp/report.txt",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let root = temp.path().join(format!("impure-{index}"));
+            let legacy = root.join("release");
+            fs::create_dir_all(legacy.join("deps")).unwrap();
+            fs::create_dir(legacy.join(".fingerprint")).unwrap();
+            fs::write(root.join(".rustc_info.json"), b"{}").unwrap();
+            assert_eq!(owned_profile_root(&legacy), Some(root.clone()));
+            let impurity = root.join(relative);
+            fs::create_dir_all(impurity.parent().unwrap()).unwrap();
+            fs::write(&impurity, b"operator work").unwrap();
+            assert!(owned_profile_root(&legacy).is_none(), "{relative}");
+        }
+
+        for marker in ["deps", ".fingerprint"] {
+            let root = temp.path().join(format!("linked-{marker}"));
+            let legacy = root.join("release");
+            fs::create_dir_all(legacy.join("deps")).unwrap();
+            fs::create_dir(legacy.join(".fingerprint")).unwrap();
+            fs::write(root.join(".rustc_info.json"), b"{}").unwrap();
+            let moved = temp.path().join(format!("physical-{marker}"));
+            fs::rename(legacy.join(marker), &moved).unwrap();
+            symlink(&moved, legacy.join(marker)).unwrap();
+            assert!(owned_profile_root(&legacy).is_none(), "{marker}");
+        }
+
+        let root = build_root(temp.path(), "unsupported-custom", "ci");
+        assert!(is_profile(&root.join("ci")));
+        assert!(owned_profile_root(&root.join("ci")).is_none());
+    }
+
+    #[test]
+    fn profile_ownership_renews_parent_and_legacy_witnesses_with_one_budget() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        for (index, relative) in ["notes.txt", "debug/Cargo.toml", "release/deps/replaced"]
+            .into_iter()
+            .enumerate()
+        {
+            let root = temp.path().join(format!("renew-{index}"));
+            let legacy = root.join("release");
+            fs::create_dir_all(legacy.join("deps")).unwrap();
+            fs::create_dir(legacy.join(".fingerprint")).unwrap();
+            fs::create_dir(root.join("debug")).unwrap();
+            fs::write(root.join(".rustc_info.json"), b"{}").unwrap();
+            assert_eq!(owned_profile_root(&legacy), Some(root.clone()));
+            let result = super::native::inspect_owned_profile_before_final_check(&legacy, || {
+                fs::write(root.join(relative), b"changed after inspection").unwrap();
+            });
+            assert!(result.is_none(), "{relative}");
+        }
+
+        let root = build_root(temp.path(), "bounded-owned", "release");
+        let selected = root.join("release");
+        assert_eq!(
+            super::native::inspect_owned_profile(&selected, 128),
+            Some(root.clone())
+        );
+        for index in 0..64 {
+            fs::create_dir_all(root.join(format!("release-unbuilt-{index}/build"))).unwrap();
+        }
+        assert!(super::native::inspect_owned_profile(&selected, 128).is_none());
+        assert_eq!(owned_profile_root(&selected), Some(root));
+        assert!(super::native::inspect_owned_profile(&selected, 0).is_none());
     }
 
     #[test]

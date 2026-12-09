@@ -11,13 +11,16 @@
 //! above, a pass on its own `sbh-targets` thread nominates a directory only if
 //! it passes every check:
 //!
-//! 1. cargo structure at its top: `CACHEDIR.TAG` or `.rustc_info.json`;
+//! 1. cargo structure at its top: `CACHEDIR.TAG` or `.rustc_info.json`, or
+//!    an independently proven profile inside a pure Cargo root;
 //! 2. pure: its top level holds only what cargo writes there (`debug`,
 //!    `release`, `release-*` profiles holding a build, `doc`, an empty
 //!    `tmp`, `package`, a target triple such as `wasm32-wasip1`, the two
 //!    marker files and cargo's lock and report files) plus the macOS
 //!    `.DS_Store` and `.metadata_never_index`; anything else, benchmark
 //!    baselines included, makes it work, not output;
+//!    a shared root is traversed so each profile has its own idle and
+//!    reference checks, including older profiles beside Cargo 1.100 output;
 //! 3. no `.sbh-protect` marker in it, inside it or in a directory between it
 //!    and the root, no `.git` inside it, and not at or below one of
 //!    `scanner.excluded_paths` other than the root itself (operators exclude
@@ -61,7 +64,10 @@ use crate::daemon::loop_main::{DeletionBatch, SharedRegret};
 use crate::logger::dual::{ActivityEvent, ActivityLoggerHandle};
 use crate::monitor::pid::PressureLevel;
 use crate::platform::pal::Platform;
-use crate::scanner::cargo_profile::{is_cargo_entry, is_release_profile, is_target_triple};
+use crate::scanner::cargo_profile::{
+    BuildRootKind, build_root_kind, is_cargo_entry, is_release_profile, is_shared_target_container,
+    is_target_triple, owned_profile_root,
+};
 use crate::scanner::patterns::{ArtifactCategory, ArtifactPatternRegistry};
 use crate::scanner::protection::MARKER_FILENAME;
 use crate::scanner::scoring::{CandidacyScore, CandidateInput, DecisionAction, ScoringEngine};
@@ -84,6 +90,9 @@ const MAX_DEFERRED_SUBDIRS: usize = 4_096;
 /// Deepest candidate below a root. Agent scratch nests a target at
 /// `<root>/<project>/<session>/scratchpad/<target>`, depth 4.
 const MAX_DEPTH: usize = 6;
+/// A root at the discovery limit may hold a profile one target triple below
+/// it. These extra levels require the bound Cargo ancestry proof.
+const MAX_PROFILE_DEPTH: usize = MAX_DEPTH + 2;
 /// Directories one discovery may read.
 const MAX_DIRECTORIES: usize = 50_000;
 /// Entries a target's top-level purity check may read before failing closed.
@@ -202,14 +211,18 @@ fn holds_what_cargo_writes(dir: &Path, name: &str) -> std::io::Result<bool> {
     Ok(true)
 }
 
-/// Whether `dir`'s top level still holds only what cargo writes.
+/// Whether `dir` is still pure Cargo output, either a complete root or an
+/// independently proven profile bound to its pure root.
 ///
 /// The executor asks when accepting a batch and immediately before each
 /// mutation: the survey or batch may be minutes old, and a trace dir or log
 /// written into the target since then makes it work, not output. An
 /// unreadable or budget-truncated listing is not pure.
 pub fn still_pure(dir: &Path) -> bool {
-    matches!(first_impurity(dir, MAX_LISTING_ENTRIES), Ok(None))
+    owned_profile_root(dir).is_some()
+        || (markers_in(dir).is_ok_and(|markers| markers.cargo)
+            && build_root_kind(dir) != Some(BuildRootKind::SharedProfiles)
+            && matches!(first_impurity(dir, MAX_LISTING_ENTRIES), Ok(None)))
 }
 
 /// Renew the recursive age evidence immediately before a queued target is
@@ -541,38 +554,35 @@ fn discovery_directory(
     (!markers.protect && !markers.git).then_some((identity, markers))
 }
 
+/// The only Cargo-marked ancestor permitted during discovery is the exact
+/// root established by a fresh profile or target-triple container proof.
+fn discovery_cargo_root(dir: &Path) -> Option<PathBuf> {
+    owned_profile_root(dir).or_else(|| {
+        dir.parent()
+            .filter(|_| is_shared_target_container(dir))
+            .map(Path::to_path_buf)
+    })
+}
+
 /// A name from a prior slice is usable only under current, same-device,
-/// nonsymlink ancestry, with no marker/Git/cargo ancestor below the root.
+/// nonsymlink ancestry. Profiles renew their complete owning-root proof;
+/// ordinary target roots may not have a Cargo ancestor below the root.
 fn discoverable_target(
     dir: &Path,
     root: &Path,
     root_identity: FsIdentity,
     excluded: &[PathBuf],
 ) -> bool {
-    let Ok(relative) = dir.strip_prefix(root) else {
+    let Some((_, markers)) = discovery_directory(dir, root, root_identity, excluded) else {
         return false;
     };
-    let depth = relative.components().count();
-    if depth == 0 || depth > MAX_DEPTH {
+    let cargo_root = owned_profile_root(dir);
+    if cargo_root.is_none()
+        && (!markers.cargo || build_root_kind(dir) == Some(BuildRootKind::SharedProfiles))
+    {
         return false;
     }
-    let mut path = root.to_path_buf();
-    if discovery_directory(&path, root, root_identity, excluded).is_none() {
-        return false;
-    }
-    for (index, component) in relative.components().enumerate() {
-        if !matches!(component, std::path::Component::Normal(_)) {
-            return false;
-        }
-        path.push(component);
-        let Some((_, markers)) = discovery_directory(&path, root, root_identity, excluded) else {
-            return false;
-        };
-        if markers.cargo != (index + 1 == depth) {
-            return false;
-        }
-    }
-    true
+    verify_ancestors(dir, root, root_identity, excluded, cargo_root.as_deref()).is_some()
 }
 
 #[derive(Debug)]
@@ -586,16 +596,29 @@ struct DiscoveryFrame {
 
 /// Verify every ancestor strictly between `root` (inclusive) and `dir`
 /// (exclusive): same device, non-symlink, no `.sbh-protect`, no `.git`, and
-/// no cargo target marker below `root`.
+/// no cargo target marker below `root` except the exact admitted Cargo root.
+/// This is a namespace check: recursive removal consumes structural proof,
+/// so callers renew it separately before mutation, never during unlink.
 fn verify_ancestors(
     dir: &Path,
     root: &Path,
     root_identity: FsIdentity,
     excluded: &[PathBuf],
+    cargo_root: Option<&Path>,
 ) -> Option<Vec<(PathBuf, FsIdentity)>> {
     let relative = dir.strip_prefix(root).ok()?;
     let components: Vec<_> = relative.components().collect();
-    if components.is_empty() || components.len() > MAX_DEPTH {
+    if components.is_empty() || components.len() > MAX_PROFILE_DEPTH {
+        return None;
+    }
+    if let Some(cargo_root) = cargo_root {
+        if cargo_root == dir
+            || !dir.starts_with(cargo_root)
+            || cargo_root.strip_prefix(root).ok()?.components().count() > MAX_DEPTH
+        {
+            return None;
+        }
+    } else if components.len() > MAX_DEPTH {
         return None;
     }
     let mut path = root.to_path_buf();
@@ -608,7 +631,7 @@ fn verify_ancestors(
         }
         path.push(component);
         let (id, markers) = discovery_directory(&path, root, root_identity, excluded)?;
-        if markers.cargo {
+        if markers.cargo && cargo_root != Some(path.as_path()) {
             return None;
         }
         ancestors.push((path.clone(), id));
@@ -623,6 +646,9 @@ fn verify_ancestors(
 struct DiscoveryWitness {
     target: FsIdentity,
     ancestors: Vec<(PathBuf, FsIdentity)>,
+    /// The sole Cargo marker exception, with its identity in `ancestors`.
+    /// Its contents must be re-proven before mutation, not during unlink.
+    cargo_root: Option<PathBuf>,
 }
 
 impl DiscoveryWitness {
@@ -637,9 +663,10 @@ impl DiscoveryWitness {
 
 /// Bounded-depth shallow-first discovery: visits depth-1 entries of the root
 /// first, then depth-2 entries across all depth-1 siblings, before descending
-/// into depths 3..=MAX_DEPTH. This keeps giant deep non-target trees from
-/// starving shallow Cargo target directories while retaining at most MAX_DEPTH
-/// live directory readers and strictly bounded queue memory.
+/// into depths 3..=MAX_DEPTH, plus the proven profiles of those Cargo roots.
+/// This keeps giant deep non-target trees from starving shallow Cargo target
+/// directories while retaining at most MAX_PROFILE_DEPTH live directory
+/// readers and strictly bounded queue memory.
 #[derive(Debug, Default)]
 struct DiscoveryProgress {
     stack: Vec<DiscoveryFrame>,
@@ -677,7 +704,14 @@ impl DiscoveryProgress {
     fn renew(&mut self, root: &Path, identity: FsIdentity, excluded: &[PathBuf]) {
         if let Some(first) = self.stack.first()
             && first.path != root
-            && verify_ancestors(&first.path, root, identity, excluded).is_none()
+            && verify_ancestors(
+                &first.path,
+                root,
+                identity,
+                excluded,
+                discovery_cargo_root(&first.path).as_deref(),
+            )
+            .is_none()
         {
             self.stack.clear();
             self.next = None;
@@ -686,7 +720,10 @@ impl DiscoveryProgress {
         let invalid = self.stack.iter().position(|frame| {
             discovery_directory(&frame.path, root, identity, excluded).is_none_or(
                 |(current, markers)| {
-                    current != frame.identity || (frame.path != root && markers.cargo)
+                    current != frame.identity
+                        || (frame.path != root
+                            && markers.cargo
+                            && build_root_kind(&frame.path) != Some(BuildRootKind::SharedProfiles))
                 },
             )
         });
@@ -732,7 +769,7 @@ impl DiscoveryProgress {
                 else {
                     continue;
                 };
-                if depth > MAX_DEPTH {
+                if depth > MAX_PROFILE_DEPTH {
                     continue;
                 }
                 let Some((current, markers)) = discovery_directory(&dir, root, identity, excluded)
@@ -740,33 +777,43 @@ impl DiscoveryProgress {
                     continue;
                 };
                 directories += 1;
-                if depth > 0 && markers.cargo {
-                    let ancestors = if self.stack.len() == depth
-                        && self.stack.first().is_some_and(|frame| frame.path == root)
-                        && self
-                            .stack
-                            .last()
-                            .is_some_and(|frame| dir.parent() == Some(frame.path.as_path()))
-                    {
-                        self.stack
-                            .iter()
-                            .map(|frame| (frame.path.clone(), frame.identity))
-                            .collect()
-                    } else if let Some(ancestors) = verify_ancestors(&dir, root, identity, excluded)
-                    {
-                        ancestors
-                    } else {
+                let cargo_root = owned_profile_root(&dir);
+                let shared_root =
+                    markers.cargo && build_root_kind(&dir) == Some(BuildRootKind::SharedProfiles);
+                let shared_target = is_shared_target_container(&dir);
+                let cargo_ancestor = cargo_root
+                    .as_deref()
+                    .or(dir.parent().filter(|_| shared_target));
+                let ancestors = if depth == 0 {
+                    Vec::new()
+                } else {
+                    let Some(ancestors) =
+                        verify_ancestors(&dir, root, identity, excluded, cargo_ancestor)
+                    else {
                         continue;
                     };
+                    ancestors
+                };
+                // Fresh proof cannot rebind names from a live reader to an
+                // ancestor replaced while its native observations ran.
+                if self.stack.iter().any(|frame| {
+                    ancestors
+                        .iter()
+                        .any(|(path, identity)| path == &frame.path && *identity != frame.identity)
+                }) {
+                    continue;
+                }
+                if depth > 0 && (cargo_root.is_some() || (markers.cargo && !shared_root)) {
                     self.page_witnesses.insert(
                         dir.clone(),
                         DiscoveryWitness {
                             target: current,
                             ancestors,
+                            cargo_root,
                         },
                     );
                     found.push(dir);
-                } else if depth < MAX_DEPTH {
+                } else if depth < MAX_DEPTH || shared_root || shared_target {
                     // Depth 1 while root's immediate listing is still open: finish
                     // scanning all depth-1 entries before descending into depth 2.
                     if depth == 1
@@ -828,7 +875,15 @@ impl DiscoveryProgress {
                 continue;
             }
             if let Some(deeper_dir) = self.deeper_queue.pop_front() {
-                if verify_ancestors(&deeper_dir, root, identity, excluded).is_some() {
+                if verify_ancestors(
+                    &deeper_dir,
+                    root,
+                    identity,
+                    excluded,
+                    discovery_cargo_root(&deeper_dir).as_deref(),
+                )
+                .is_some()
+                {
                     self.next = Some(deeper_dir);
                 }
                 continue;
@@ -985,10 +1040,20 @@ fn check(
     now: SystemTime,
     budget: &mut SurveyBudget,
 ) -> std::result::Result<Checked, &'static str> {
-    match first_impurity(dir, MAX_LISTING_ENTRIES) {
-        Ok(None) => {}
-        Ok(Some(_)) => return Err("impure"),
-        Err(_) => return Err("unreadable"),
+    if owned_profile_root(dir).is_none() {
+        match markers_in(dir) {
+            Ok(markers) if markers.cargo => {}
+            Ok(_) => return Err("impure"),
+            Err(_) => return Err("unreadable"),
+        }
+        if build_root_kind(dir) == Some(BuildRootKind::SharedProfiles) {
+            return Err("not_build_output");
+        }
+        match first_impurity(dir, MAX_LISTING_ENTRIES) {
+            Ok(None) => {}
+            Ok(Some(_)) => return Err("impure"),
+            Err(_) => return Err("unreadable"),
+        }
     }
     let facts = survey_with_limits(
         dir,
@@ -1496,6 +1561,32 @@ impl TargetOnlyConsent {
             )
     }
 
+    /// Renew the exact cleanup unit admitted by discovery before mutation.
+    /// A queued profile cannot acquire whole-root authority by replacing its
+    /// output with a newly marked nested target. Namespace validation binds
+    /// this original spelling and its owning root to the surveyed identities.
+    pub(super) fn permits_candidate_structure(
+        &self,
+        root: &Path,
+        candidate: &CandidacyScore,
+    ) -> bool {
+        if self.root != root || self.revoked.load(Ordering::Acquire) {
+            return false;
+        }
+        let Some(admitted) = self.targets.get(&candidate.path) else {
+            return false;
+        };
+        if candidate.identity != Some(admitted.witness.target) {
+            return false;
+        }
+        let pure = if let Some(cargo_root) = &admitted.witness.cargo_root {
+            owned_profile_root(&admitted.discovery_path).as_ref() == Some(cargo_root)
+        } else {
+            still_pure(&admitted.discovery_path)
+        };
+        pure && !self.revoked.load(Ordering::Acquire)
+    }
+
     /// Renew namespace authority without requiring markers or idle mtimes that
     /// successful recursive removal itself consumes. No shared policy lock may
     /// be held while these native observations run.
@@ -1525,6 +1616,7 @@ impl TargetOnlyConsent {
             discovery_root,
             *root_identity,
             &excluded,
+            admitted.witness.cargo_root.as_deref(),
         )
         .as_ref()
             != Some(&admitted.witness.ancestors)
@@ -1551,7 +1643,10 @@ impl TargetOnlyConsent {
             let Some(target) = current_identity(path) else {
                 continue;
             };
-            let Some(ancestors) = verify_ancestors(path, &self.root, root_identity, &[]) else {
+            let cargo_root = owned_profile_root(path);
+            let Some(ancestors) =
+                verify_ancestors(path, &self.root, root_identity, &[], cargo_root.as_deref())
+            else {
                 continue;
             };
             let Ok(physical_path) = fs::canonicalize(path) else {
@@ -1562,7 +1657,11 @@ impl TargetOnlyConsent {
                 AdmittedTarget {
                     discovery_path: (*path).to_path_buf(),
                     physical_path,
-                    witness: DiscoveryWitness { target, ancestors },
+                    witness: DiscoveryWitness {
+                        target,
+                        ancestors,
+                        cargo_root,
+                    },
                 },
             );
         }
@@ -2066,6 +2165,23 @@ pub(super) mod tests {
         fs::write(dir.join("debug/deps/libdemo.rlib"), vec![7u8; 1 << 20]).unwrap();
     }
 
+    fn cargo_unit_profile(dir: &Path) {
+        let unit = dir.join("build/example/0123456789abcdef");
+        fs::create_dir_all(unit.join("out")).unwrap();
+        fs::create_dir(unit.join("fingerprint")).unwrap();
+        fs::write(dir.join(".cargo-build-lock"), b"").unwrap();
+        fs::write(unit.join("fingerprint/lib-example"), b"0123456789abcdef").unwrap();
+        fs::write(unit.join("fingerprint/lib-example.json"), b"{}").unwrap();
+        fs::write(unit.join("out/libexample.rlib"), vec![0xAA_u8; 8192]).unwrap();
+    }
+
+    fn cargo_legacy_profile(dir: &Path) {
+        fs::create_dir_all(dir.join("deps")).unwrap();
+        fs::create_dir(dir.join(".fingerprint")).unwrap();
+        fs::create_dir(dir.join("build")).unwrap();
+        fs::write(dir.join("deps/libexample.rlib"), vec![0xAA_u8; 8192]).unwrap();
+    }
+
     /// Set `dir` and everything under it to `hours` ago.
     fn age(dir: &Path, hours: u64) {
         let then =
@@ -2120,6 +2236,27 @@ pub(super) mod tests {
             observed_at: Some(Instant::now()),
             mounts: red_mounts(),
         })
+    }
+
+    fn target_only_batch(root: &Path) -> DeletionBatch {
+        let mut config = Config::default();
+        config.scanner.target_only_roots = vec![root.to_path_buf()];
+        let platform = MockPlatform::healthy();
+        let pressure = red_pressure();
+        let due = probe_root(root, &platform, &pressure).unwrap();
+        let (send, receive) = crossbeam_channel::bounded(1);
+        let summary = run_root(
+            &due,
+            &config,
+            &platform,
+            &send,
+            later(),
+            &Arc::new(AtomicBool::new(false)),
+            &pressure,
+            &mut SurveyProgress::default(),
+            None,
+        );
+        receive.try_recv().unwrap_or_else(|_| panic!("{summary}"))
     }
 
     fn names(selection: &Selection) -> Vec<String> {
@@ -4395,6 +4532,422 @@ pub(super) mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn shared_unit_roots_nominate_each_profile_without_nominating_containers() {
+        for profiles in [
+            ["debug", "release"],
+            [
+                "x86_64-unknown-linux-gnu/debug",
+                "x86_64-unknown-linux-gnu/release",
+            ],
+            [
+                "x86_64-unknown-linux-gnu/debug",
+                "wasm32-wasip1/release-lto",
+            ],
+        ] {
+            for tagged in [false, true] {
+                let (_temp, root) = scratch_root();
+                let target = root.join("session/darwin-arm64");
+                let outputs = profiles.map(|profile| target.join(profile));
+                for output in &outputs {
+                    cargo_unit_profile(output);
+                }
+                fs::write(target.join(".rustc_info.json"), b"{}").unwrap();
+                if tagged {
+                    fs::write(target.join("CACHEDIR.TAG"), TAG).unwrap();
+                }
+                age(&root, 48);
+                assert!(!still_pure(&target), "a shared root remains a container");
+
+                let selection = select(
+                    &root,
+                    &Config::default(),
+                    &MockPlatform::healthy(),
+                    0.9,
+                    later(),
+                );
+                assert!(selection.complete, "{}", selection.summary(&root));
+                assert_eq!(selection.discovered, 2);
+                assert_eq!(selection.candidates.len(), 2, "{:?}", selection.left);
+                for output in &outputs {
+                    let candidate = selection
+                        .candidates
+                        .iter()
+                        .find(|candidate| candidate.path == resolve_absolute_path(output))
+                        .expect("each profile is an independent cleanup unit");
+                    assert_eq!(
+                        candidate.classification.pattern_name,
+                        crate::scanner::cargo_profile::PATTERN_NAME
+                    );
+                    assert_eq!(
+                        candidate.decision.certainty,
+                        crate::scanner::scoring::ArtifactCertainty::Definite
+                    );
+                    assert_eq!(candidate.decision.action, DecisionAction::Delete);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fresh_or_open_shared_debug_does_not_hide_idle_release() {
+        for open in [false, true] {
+            let (_temp, root) = scratch_root();
+            let target = root.join("session/darwin-arm64");
+            let debug = target.join("debug");
+            let release = target.join("release");
+            cargo_unit_profile(&debug);
+            cargo_unit_profile(&release);
+            fs::write(target.join(".rustc_info.json"), b"{}").unwrap();
+            age(&root, 48);
+            let artifact = debug.join("build/example/0123456789abcdef/out/libexample.rlib");
+            let platform = if open {
+                MockPlatform::healthy().with_open_file(OpenFile {
+                    pid: 4242,
+                    path: artifact,
+                    fd: Some(3),
+                    kind: OpenFileKind::Regular,
+                    mode: OpenFileMode::Read,
+                })
+            } else {
+                touch_ahead(&artifact, 2);
+                MockPlatform::healthy()
+            };
+
+            let selection = select(&root, &Config::default(), &platform, 0.9, later());
+            assert_eq!(selection.discovered, 2);
+            assert_eq!(names(&selection), ["release"], "{:?}", selection.left);
+            assert_eq!(
+                selection.candidates[0].path,
+                resolve_absolute_path(&release)
+            );
+            assert_eq!(
+                selection.left.get(if open { "vetoed" } else { "recent" }),
+                Some(&1)
+            );
+        }
+    }
+
+    #[test]
+    fn shared_profile_discovery_resumes_at_the_existing_root_depth_limit() {
+        let (_temp, root) = scratch_root();
+        let target = root.join("a/b/c/d/e/darwin-arm64");
+        let outputs = [
+            target.join("x86_64-unknown-linux-gnu/debug"),
+            target.join("x86_64-unknown-linux-gnu/release"),
+        ];
+        for output in &outputs {
+            cargo_unit_profile(output);
+        }
+        fs::write(target.join(".rustc_info.json"), b"{}").unwrap();
+        age(&root, 48);
+        let mut progress = SurveyProgress::default();
+        let mut nominated = std::collections::BTreeSet::new();
+        let mut complete = false;
+        for _ in 0..100 {
+            let selection = select_with_limits(
+                &root,
+                &Config::default(),
+                &MockPlatform::healthy(),
+                0.9,
+                later(),
+                &mut progress,
+                SelectionLimits {
+                    discovery: DiscoveryLimits {
+                        directories: 2,
+                        entries: 2,
+                        candidates: 1,
+                        ..DiscoveryLimits::default()
+                    },
+                    ..SelectionLimits::default()
+                },
+            );
+            assert!(progress.discovery.stack.len() <= MAX_PROFILE_DEPTH);
+            for candidate in selection.candidates {
+                assert!(
+                    nominated.insert(candidate.path),
+                    "a slice repeated a profile"
+                );
+            }
+            if selection.complete {
+                complete = true;
+                break;
+            }
+        }
+        assert!(complete, "bounded shared-root discovery must finish");
+        assert_eq!(
+            nominated,
+            outputs
+                .iter()
+                .map(|path| resolve_absolute_path(path))
+                .collect::<std::collections::BTreeSet<_>>()
+        );
+    }
+
+    #[test]
+    fn mixed_legacy_profile_stays_eligible_after_its_unit_sibling_is_removed() {
+        let (temp, root) = scratch_root();
+        let target = root.join("session/darwin-arm64");
+        let debug = target.join("debug");
+        let release = target.join("wasm32-wasip1/release");
+        cargo_unit_profile(&debug);
+        cargo_legacy_profile(&release);
+        fs::write(target.join(".rustc_info.json"), b"{}").unwrap();
+        age(&root, 48);
+        let batch = target_only_batch(&root);
+        assert_eq!(batch.candidates.len(), 2);
+        let candidate = batch
+            .candidates
+            .iter()
+            .find(|candidate| candidate.path == resolve_absolute_path(&release))
+            .unwrap();
+        assert_eq!(
+            candidate.classification.pattern_name,
+            "structural-rust-target"
+        );
+        assert_eq!(
+            candidate.decision.certainty,
+            crate::scanner::scoring::ArtifactCertainty::Definite
+        );
+        let consent = batch.target_only_consent.as_ref().unwrap();
+        let bound_root = batch.target_only_root.as_ref().unwrap();
+        assert!(consent.permits_candidate(bound_root, candidate));
+        assert!(consent.permits_candidate_structure(bound_root, candidate));
+
+        // Move the completed sibling away to model its prior removal without
+        // relying on directory iteration or deletion order in the executor.
+        fs::rename(&debug, temp.path().join("removed-unit-profile")).unwrap();
+        assert_eq!(build_root_kind(&target), None);
+        assert_eq!(owned_profile_root(&release), Some(target));
+        assert!(still_pure(&release));
+        assert!(discoverable_target(
+            &release,
+            &root,
+            current_identity(&root).unwrap(),
+            &[],
+        ));
+        assert!(consent.permits_candidate(bound_root, candidate));
+        assert!(consent.permits_candidate_structure(bound_root, candidate));
+
+        let config = Config::default();
+        let now = later();
+        assert!(still_idle(
+            &release,
+            candidate.identity.unwrap(),
+            &config.scanner,
+            now
+        ));
+        touch_ahead(&release.join("deps/libexample.rlib"), 2);
+        assert!(still_pure(&release));
+        assert!(!still_idle(
+            &release,
+            candidate.identity.unwrap(),
+            &config.scanner,
+            now
+        ));
+    }
+
+    #[test]
+    fn profile_namespace_consent_survives_consumed_proof_but_not_protection() {
+        let (temp, root) = scratch_root();
+        let target = root.join("session/darwin-arm64");
+        let debug = target.join("debug");
+        cargo_unit_profile(&debug);
+        cargo_legacy_profile(&target.join("release"));
+        fs::write(target.join(".rustc_info.json"), b"{}").unwrap();
+        age(&root, 48);
+        let batch = target_only_batch(&root);
+        assert_eq!(batch.candidates.len(), 2);
+        let candidate = batch
+            .candidates
+            .iter()
+            .find(|candidate| candidate.path == resolve_absolute_path(&debug))
+            .unwrap();
+        let consent = batch.target_only_consent.as_ref().unwrap();
+        let bound_root = batch.target_only_root.as_ref().unwrap();
+        assert!(still_pure(&debug));
+        assert!(consent.permits_candidate(bound_root, candidate));
+        assert!(consent.permits_candidate_structure(bound_root, candidate));
+
+        fs::rename(
+            debug.join(".cargo-build-lock"),
+            temp.path().join("consumed-lock"),
+        )
+        .unwrap();
+        assert!(owned_profile_root(&debug).is_none());
+        assert_eq!(build_root_kind(&target), None);
+        assert!(!still_pure(&debug));
+        assert!(!consent.permits_candidate_structure(bound_root, candidate));
+        assert!(consent.permits_candidate(bound_root, candidate));
+
+        fs::rename(debug.join("build"), temp.path().join("consumed-build")).unwrap();
+        assert!(!still_pure(&debug), "an empty profile is not a Cargo root");
+        assert!(consent.permits_candidate(bound_root, candidate));
+        fs::write(target.join(MARKER_FILENAME), b"keep this root").unwrap();
+        assert!(!consent.permits_candidate(bound_root, candidate));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn queued_profiles_renew_parent_purity_and_reject_replacement_aliases() {
+        let (temp, root) = scratch_root();
+        let target = root.join("session/darwin-arm64");
+        let debug = target.join("debug");
+        cargo_unit_profile(&debug);
+        cargo_unit_profile(&target.join("release"));
+        fs::write(target.join(".rustc_info.json"), b"{}").unwrap();
+        age(&root, 48);
+        let batch = target_only_batch(&root);
+        assert_eq!(batch.candidates.len(), 2);
+        let candidate = batch
+            .candidates
+            .iter()
+            .find(|candidate| candidate.path == resolve_absolute_path(&debug))
+            .unwrap();
+        let consent = batch.target_only_consent.as_ref().unwrap();
+        let bound_root = batch.target_only_root.as_ref().unwrap();
+        assert!(still_pure(&debug));
+        assert!(consent.permits_candidate(bound_root, candidate));
+
+        fs::write(target.join("session-notes.txt"), b"retain these notes").unwrap();
+        assert!(!still_pure(&debug));
+        assert!(!consent.permits_candidate_structure(bound_root, candidate));
+        assert!(!discoverable_target(
+            &debug,
+            &root,
+            current_identity(&root).unwrap(),
+            &[],
+        ));
+        let moved = temp.path().join("previous-cargo-root");
+        fs::rename(&target, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, &target).unwrap();
+        assert!(!consent.permits_candidate(bound_root, candidate));
+    }
+
+    #[test]
+    fn retained_profile_pages_renew_the_owning_root_after_the_first_cleanup() {
+        for impure in [false, true] {
+            let (temp, root) = scratch_root();
+            let target = root.join("session/darwin-arm64");
+            let debug = target.join("debug");
+            let release = target.join("release");
+            cargo_unit_profile(&debug);
+            cargo_legacy_profile(&release);
+            fs::write(target.join(".rustc_info.json"), b"{}").unwrap();
+            age(&root, 48);
+            let now = later();
+            let first_entries = survey(
+                &debug,
+                now - Duration::from_hours(24),
+                Instant::now() + SURVEY_BUDGET,
+            )
+            .examined;
+            let mut progress = SurveyProgress::default();
+            let first = select_with_limits(
+                &root,
+                &Config::default(),
+                &MockPlatform::healthy(),
+                0.9,
+                now,
+                &mut progress,
+                SelectionLimits {
+                    discovery: DiscoveryLimits {
+                        candidates: 2,
+                        ..DiscoveryLimits::default()
+                    },
+                    survey: SurveyLimits {
+                        entries: first_entries,
+                        duration: SURVEY_BUDGET,
+                    },
+                },
+            );
+            assert_eq!(names(&first), ["debug"], "{:?}", first.left);
+            assert_eq!(progress.pending, [release.clone()]);
+            fs::rename(&debug, temp.path().join("removed-unit-profile")).unwrap();
+            if impure {
+                fs::write(target.join("session-notes.txt"), b"new evidence").unwrap();
+            }
+            let second = select_with_progress(
+                &root,
+                &Config::default(),
+                &MockPlatform::healthy(),
+                0.9,
+                now,
+                &mut progress,
+                SurveyLimits::default(),
+            );
+            if impure {
+                assert_eq!(second.discovered, 0);
+                assert!(second.candidates.is_empty());
+            } else {
+                assert_eq!(names(&second), ["release"], "{:?}", second.left);
+            }
+            assert!(progress.pending.is_empty());
+        }
+    }
+
+    #[test]
+    fn admitted_profile_cannot_be_reinterpreted_as_a_new_nested_root() {
+        let (temp, root) = scratch_root();
+        let target = root.join("session/darwin-arm64");
+        let release = target.join("release");
+        cargo_unit_profile(&target.join("debug"));
+        cargo_legacy_profile(&release);
+        fs::write(target.join(".rustc_info.json"), b"{}").unwrap();
+        age(&root, 48);
+        let batch = target_only_batch(&root);
+        let candidate = batch
+            .candidates
+            .iter()
+            .find(|candidate| candidate.path == resolve_absolute_path(&release))
+            .unwrap();
+        let consent = batch.target_only_consent.as_ref().unwrap();
+        let bound_root = batch.target_only_root.as_ref().unwrap();
+        assert!(consent.permits_candidate_structure(bound_root, candidate));
+
+        for name in [".fingerprint", "deps", "build"] {
+            fs::rename(release.join(name), temp.path().join(name)).unwrap();
+        }
+        cargo_target(&release);
+        fs::write(target.join("session-notes.txt"), b"new evidence").unwrap();
+        assert!(
+            still_pure(&release),
+            "the new contents describe a different unit"
+        );
+        assert!(consent.permits_candidate(bound_root, candidate));
+        assert!(!consent.permits_candidate_structure(bound_root, candidate));
+    }
+
+    #[test]
+    fn queued_legacy_whole_root_loses_authority_when_it_becomes_shared() {
+        let (_temp, root) = scratch_root();
+        let target = root.join("session/darwin-arm64");
+        cargo_legacy_profile(&target.join("debug"));
+        fs::write(target.join(".rustc_info.json"), b"{}").unwrap();
+        age(&root, 48);
+        let batch = target_only_batch(&root);
+        assert_eq!(batch.candidates.len(), 1);
+        let candidate = &batch.candidates[0];
+        assert_eq!(candidate.path, resolve_absolute_path(&target));
+        assert_eq!(
+            candidate.classification.pattern_name,
+            "structural-rust-target"
+        );
+        let consent = batch.target_only_consent.as_ref().unwrap();
+        let bound_root = batch.target_only_root.as_ref().unwrap();
+        assert!(consent.permits_candidate(bound_root, candidate));
+        assert!(consent.permits_candidate_structure(bound_root, candidate));
+
+        cargo_unit_profile(&target.join("release"));
+        assert_eq!(
+            build_root_kind(&target),
+            Some(BuildRootKind::SharedProfiles)
+        );
+        assert!(consent.permits_candidate(bound_root, candidate));
+        assert!(!still_pure(&target));
+        assert!(!consent.permits_candidate_structure(bound_root, candidate));
     }
 
     #[test]

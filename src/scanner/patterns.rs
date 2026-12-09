@@ -911,11 +911,13 @@ pub(crate) fn is_obvious_build_artifact_basename_given(path: &Path, cargo_eviden
 
     // Cargo supports custom profile names and independently located build
     // directories. A whole root also needs its complete purity proof; one
-    // valid child cannot make an arbitrary parent disposable.
+    // valid child cannot make an arbitrary parent disposable. Legacy profiles
+    // below a shared root need their own bound marker and parent-purity proof.
     if !is_cargo_registry_internal_path(path)
         && !is_uv_cache_internal_path(path)
         && !within_protected_swiftpm_store(path)
         && (crate::scanner::cargo_profile::is_profile(path)
+            || crate::scanner::cargo_profile::owned_profile_root(path).is_some()
             || classify_cargo_unit_build_root(path)
                 .is_some_and(|tree| tree.disposition == OpaqueTreeDisposition::CandidateOpaque))
     {
@@ -2681,6 +2683,82 @@ mod tests {
             assert!(!score.vetoed);
             assert_eq!(score.decision.certainty, ArtifactCertainty::Definite);
             assert_eq!(score.decision.action, DecisionAction::Delete);
+        }
+    }
+
+    #[test]
+    fn legacy_owned_profiles_share_the_live_protected_source_floor() {
+        use crate::scanner::cargo_profile::{BuildRootKind, build_root_kind};
+        use std::fs;
+
+        let temp = tempfile::tempdir().unwrap();
+        for (profile_index, relative) in ["release", "release-lto", "wasm32-wasip1/release-lto"]
+            .into_iter()
+            .enumerate()
+        {
+            for (index, change) in ["parent-notes", "sibling-source", "profile-source", "marker"]
+                .into_iter()
+                .enumerate()
+            {
+                let root = temp
+                    .path()
+                    .join(format!("shared-output-{profile_index}-{index}"));
+                cargo_unit_profile(&root, "debug");
+                let legacy = root.join(relative);
+                fs::create_dir_all(legacy.join("deps")).unwrap();
+                fs::create_dir(legacy.join(".fingerprint")).unwrap();
+                fs::write(root.join(".rustc_info.json"), "{}").unwrap();
+                assert_eq!(build_root_kind(&root), Some(BuildRootKind::SharedProfiles));
+                let signals = crate::scanner::walker::structural_signals_for_path(&legacy);
+                assert_eq!(
+                    ArtifactPatternRegistry::default()
+                        .classify(&legacy, signals)
+                        .pattern_name,
+                    "structural-rust-target"
+                );
+                // This is the exact live carve-out used by the hardcoded
+                // /data/projects, /home/*/projects and /Users/*/projects floor.
+                // The owning shared root receives no deletion permission.
+                for cargo_evidence in [false, true] {
+                    assert!(is_obvious_build_artifact_basename_given(
+                        &legacy,
+                        cargo_evidence
+                    ));
+                    assert!(!is_obvious_build_artifact_basename_given(
+                        &root,
+                        cargo_evidence
+                    ));
+                }
+                match change {
+                    "parent-notes" => fs::write(root.join("notes.txt"), "keep").unwrap(),
+                    "sibling-source" => {
+                        fs::write(root.join("debug/Cargo.toml"), "[package]").unwrap()
+                    }
+                    "profile-source" => fs::write(legacy.join("Cargo.toml"), "[package]").unwrap(),
+                    "marker" => {
+                        fs::rename(legacy.join("deps"), legacy.join("former-deps")).unwrap()
+                    }
+                    _ => unreachable!(),
+                }
+                for cargo_evidence in [false, true] {
+                    assert!(!is_obvious_build_artifact_basename_given(
+                        &legacy,
+                        cargo_evidence
+                    ));
+                }
+            }
+        }
+        for root in [
+            "/data/projects",
+            "/home/operator/projects",
+            "/Users/operator/projects",
+        ] {
+            for profile in ["release", "release-lto"] {
+                let unproved = Path::new(root).join("unproved-shared-output").join(profile);
+                assert!(crate::scanner::deletion::is_hardcoded_source_tree_given(
+                    &unproved, true
+                ));
+            }
         }
     }
 

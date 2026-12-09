@@ -1637,6 +1637,16 @@ retry registration. Marker protection needs no daemon reload and lasts while
 the marker is present. See [Protection command outcomes](docs/sacred-paths.md#protection-command-outcomes)
 for the complete result contract and a release-automation example.
 
+When a verified Cargo 1.100 target contains several standard profiles, the
+target-only tier evaluates the profiles independently, including profiles
+under recognized target triples. Each profile must remain bound to the same
+pure `.rustc_info.json` root and carry either completed unit evidence or the
+physical legacy Cargo marker pair. An idle profile can therefore remain
+eligible beside a fresh or busy sibling, including targets containing both
+old and new Cargo layouts. The profile and its owning target's purity are
+checked again before removal. During removal, permission stays bound to the
+original directory identities as Cargo's own marker files are consumed.
+
 For target-only batches, the executor renews the exception immediately before
 each real deletion. A trace directory or session log added while earlier batch
 entries are being removed revokes eligibility even if the target's inode stays
