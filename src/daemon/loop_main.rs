@@ -44201,6 +44201,17 @@ mod tests {
     }
 
     #[cfg(unix)]
+    /// Cargo leaves this tag at the top of every target it creates, and a
+    /// target-only purity proof requires it (or rustc's cache file).
+    fn write_cargo_tag(target: &Path) {
+        std::fs::write(
+            target.join("CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55\n\
+             # This file is a cache directory tag created by cargo.\n",
+        )
+        .unwrap();
+    }
+
     fn test_target_only_consent(
         root: &Path,
         scanner: &crate::core::config::ScannerConfig,
@@ -44366,6 +44377,7 @@ mod tests {
         let target = root.join("session/target");
         std::fs::create_dir_all(target.join("debug")).unwrap();
         std::fs::write(target.join("debug/libdemo.rlib"), [7_u8; 64]).unwrap();
+        write_cargo_tag(&target);
         let scanner = crate::core::config::ScannerConfig {
             target_only_roots: vec![root.clone()],
             protected_paths: vec![root.to_string_lossy().into_owned()],
@@ -44935,6 +44947,7 @@ mod tests {
         ] {
             std::fs::create_dir_all(dir.join("debug")).unwrap();
             std::fs::write(dir.join("debug/libdemo.rlib"), [7u8; 64]).unwrap();
+            write_cargo_tag(dir);
         }
         // On the target's parent, inside the root: the target itself stays
         // pure (a marker at its own top level would make it impure, and the
@@ -46140,6 +46153,7 @@ mod tests {
             .map(|path| {
                 std::fs::create_dir_all(path.join("debug")).unwrap();
                 std::fs::write(path.join("debug/libdemo.rlib"), [7u8; 64]).unwrap();
+                write_cargo_tag(path);
                 let meta = std::fs::symlink_metadata(path).unwrap();
                 let mut candidate = test_candidate(&path.to_string_lossy(), 3.0);
                 candidate.size_bytes = 64;
