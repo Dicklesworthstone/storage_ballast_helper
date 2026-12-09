@@ -50437,6 +50437,7 @@ mod tests {
             temp: &Path,
             root: &Path,
             min_certainty: ArtifactCertainty,
+            pressure_level: PressureLevel,
             requests: usize,
             index_name: &str,
         ) -> Outcome {
@@ -50488,8 +50489,12 @@ mod tests {
                         paths: vec![root.to_path_buf()],
                         admitted_scanner: Arc::new(shared_scanner_config.read().clone()),
                         urgency: 0.9,
-                        pressure_level: PressureLevel::Orange,
-                        free_pct: Some(9.0),
+                        pressure_level,
+                        free_pct: Some(if pressure_level == PressureLevel::Red {
+                            5.0
+                        } else {
+                            9.0
+                        }),
                         max_delete_batch: 10,
                         force_full_scan: false,
                         scan_now: None,
@@ -50558,11 +50563,13 @@ mod tests {
         std::fs::write(module.join("index.js"), vec![b'/'; 8192]).unwrap();
 
         // Gate open (Red/Critical cells accept `unclear`): the fixture is a
-        // dispatchable candidate, which is the precondition for the rest.
+        // dispatchable candidate, which is the precondition for the rest. The
+        // request's own level selects the cell, so the open run is at Red.
         let open = run_scan(
             temp.path(),
             &root,
             ArtifactCertainty::Unclear,
+            PressureLevel::Red,
             1,
             "index-open.json",
         );
@@ -50585,6 +50592,7 @@ mod tests {
             temp.path(),
             &root,
             ArtifactCertainty::Likely,
+            PressureLevel::Orange,
             2,
             "index-held.json",
         );
@@ -50611,6 +50619,7 @@ mod tests {
             temp.path(),
             &root,
             ArtifactCertainty::Likely,
+            PressureLevel::Orange,
             1,
             "index-open.json",
         );
@@ -50654,6 +50663,7 @@ mod tests {
             temp.path(),
             &cargo_root,
             ArtifactCertainty::Likely,
+            PressureLevel::Orange,
             1,
             "index-cargo.json",
         );
@@ -50666,6 +50676,7 @@ mod tests {
             temp.path(),
             &cargo_root,
             ArtifactCertainty::Likely,
+            PressureLevel::Orange,
             1,
             "index-cargo.json",
         );
@@ -50700,6 +50711,7 @@ mod tests {
             temp.path(),
             &cargo_root,
             ArtifactCertainty::Likely,
+            PressureLevel::Orange,
             2,
             "index-cargo.json",
         );
