@@ -5821,6 +5821,15 @@ fn with_unwalked_roots(
     paths
 }
 
+/// Whether a pass for `request` will walk every requested root whole. Under the
+/// v2 engine a Green/Yellow pass that is not forced, maintenance, predictive or a
+/// catalog probe walks only its dirty roots ([`v2_active_scan_paths`]). A root not
+/// yet walked under the current config is walked whole even then, but that pass
+/// is still paced as an event pass (bd-3hw8).
+fn request_walks_every_root(request: &ScanRequest, v2_engine: bool) -> bool {
+    !v2_engine || v2_active_scan_paths(request, &BTreeSet::new()).is_none()
+}
+
 fn v2_active_scan_paths(
     request: &ScanRequest,
     dirty_roots: &BTreeSet<PathBuf>,
@@ -17187,6 +17196,11 @@ fn scanner_thread_main(
         if backoff.cooldown_active(
             &request,
             request_from_events,
+            request_walks_every_root(
+                &request,
+                SelectedScannerEngine::for_mode(current_scanner_config.engine).mode()
+                    == ScannerEngineMode::V2,
+            ),
             current_scanner_config.min_rescan_interval_secs,
             Instant::now(),
         ) {
@@ -17475,6 +17489,10 @@ fn scanner_thread_main(
             .filter(|root| active_scan_paths.contains(root))
             .cloned()
             .collect();
+        // bd-3hw8: only a pass that walked every requested root whole is evidence
+        // for the scope's next full walk; a dirty-root event pass paces only the
+        // next event pass.
+        let walked_every_root = request.paths.iter().all(|root| walked_whole.contains(root));
 
         if scanner_index_enabled && active_scan_paths.is_empty() {
             logger.send(ActivityEvent::ScanCompleted {
@@ -18488,11 +18506,12 @@ fn scanner_thread_main(
             // CPU-minutes in 6.4 h, nothing to reclaim).
             if !permission_withdrawn {
                 if dispatched_this_pass.count == 0 {
-                    backoff.record_empty(true, request_level, Instant::now());
+                    backoff.record_empty(true, request_level, walked_every_root, Instant::now());
                 } else {
                     backoff.record_dispatch(
                         Arc::clone(&dispatched_this_pass.progress),
                         request.predictive_reclaim.clone(),
+                        walked_every_root,
                     );
                 }
             } else if dispatched_this_pass.count > 0 {
@@ -18501,6 +18520,7 @@ fn scanner_thread_main(
                 backoff.record_dispatch(
                     Arc::clone(&dispatched_this_pass.progress),
                     request.predictive_reclaim.clone(),
+                    walked_every_root,
                 );
             }
             last_pass_duration = pass_started_at.elapsed();
@@ -18561,6 +18581,7 @@ fn scanner_thread_main(
             backoff.record_dispatch(
                 Arc::clone(&dispatched_this_pass.progress),
                 request.predictive_reclaim.clone(),
+                walked_every_root,
             );
             last_pass_duration = pass_started_at.elapsed();
             last_pass_finished_at = Some(Instant::now());
@@ -19532,20 +19553,35 @@ fn scanner_thread_main(
         }
         if !permission_withdrawn {
             if dispatched_this_pass.count == 0 {
-                backoff.record_empty(scan_timed_out, request_level, Instant::now());
+                backoff.record_empty(
+                    scan_timed_out,
+                    request_level,
+                    walked_every_root,
+                    Instant::now(),
+                );
                 let next_secs = backoff
                     .cooldown(current_scanner_config.min_rescan_interval_secs)
                     .as_secs();
                 if next_secs > 0 {
                     let consecutive_empty_passes = backoff.consecutive_empty();
+                    let full_walks = backoff.full_walk_consecutive_empty();
+                    let full_walk_secs = backoff
+                        .full_walk_cooldown(current_scanner_config.min_rescan_interval_secs)
+                        .as_secs();
+                    let scope = if walked_every_root {
+                        "full walk"
+                    } else {
+                        "dirty roots only"
+                    };
                     eprintln!(
-                        "[SBH-SCANNER] no reclaimable progress this pass ({candidates_found} candidates, {held_by_certainty} held below {pass_min_certainty}, 0 dispatched, timed_out={scan_timed_out}); backing off rescans (consecutive={consecutive_empty_passes}, next pressure-driven scan in ≥{next_secs}s)"
+                        "[SBH-SCANNER] no reclaimable progress this pass ({candidates_found} candidates, {held_by_certainty} held below {pass_min_certainty}, 0 dispatched, timed_out={scan_timed_out}, {scope}); backing off rescans (consecutive={consecutive_empty_passes}, next pressure-driven scan in ≥{next_secs}s; full walks: consecutive={full_walks}, next in ≥{full_walk_secs}s)"
                     );
                 }
             } else {
                 backoff.record_dispatch(
                     Arc::clone(&dispatched_this_pass.progress),
                     request.predictive_reclaim.clone(),
+                    walked_every_root,
                 );
             }
         } else if dispatched_this_pass.count > 0 {
@@ -19554,6 +19590,7 @@ fn scanner_thread_main(
             backoff.record_dispatch(
                 Arc::clone(&dispatched_this_pass.progress),
                 request.predictive_reclaim.clone(),
+                walked_every_root,
             );
         }
 
@@ -56209,9 +56246,12 @@ cat plan.json
         let now = Instant::now();
         let mut backoffs = ScanBackoffs::default();
         backoffs.reconfigure(&config, &ScoringConfig::default());
-        backoffs
-            .for_request(&request_a, now)
-            .record_empty(false, request_a.pressure_level, now);
+        backoffs.for_request(&request_a, now).record_empty(
+            false,
+            request_a.pressure_level,
+            true,
+            now,
+        );
         for _ in 0..3 {
             let waiting = templates
                 .next_request(&pending, &event_config, &config)
@@ -56220,7 +56260,7 @@ cat plan.json
             assert!(
                 backoffs
                     .for_request(&waiting, now)
-                    .cooldown_active(&waiting, true, 90, now)
+                    .cooldown_active(&waiting, true, true, 90, now)
             );
             templates.defer_scope(&waiting);
             let ready = templates
@@ -56232,7 +56272,7 @@ cat plan.json
             assert!(
                 !backoffs
                     .for_request(&ready, now)
-                    .cooldown_active(&ready, true, 90, now)
+                    .cooldown_active(&ready, true, true, 90, now)
             );
             templates.pass_started(&ready);
             assert_eq!(pending.reconciliation.len(), 2);
@@ -56245,7 +56285,7 @@ cat plan.json
         assert!(
             !backoffs
                 .for_request(&resumed, resumed_at)
-                .cooldown_active(&resumed, true, 90, resumed_at)
+                .cooldown_active(&resumed, true, true, 90, resumed_at)
         );
     }
 

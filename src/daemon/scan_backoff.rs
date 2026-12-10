@@ -224,8 +224,17 @@ pub(super) struct ScanBackoff {
     consecutive_empty: u32,
     inconclusive_empty: u32,
     pending_dispatch: Option<(Arc<ScanDispatchProgress>, Option<PredictiveScanAdmission>)>,
+    /// Whether the pass behind `pending_dispatch` walked every requested root whole.
+    pending_walked_every_root: bool,
     pub(super) last_pass_level: Option<PressureLevel>,
     empty_level_peak: Option<(PressureLevel, Instant)>,
+    /// The streak of empty passes that walked every requested root whole. A Green/Yellow
+    /// event pass walks only its dirty roots: its emptiness paces the next such pass
+    /// (the streak above), but says nothing about the rest of the scope, so a pass that
+    /// will walk every root waits only on this one (bd-3hw8).
+    full_walk_last_empty_at: Option<Instant>,
+    full_walk_consecutive_empty: u32,
+    full_walk_inconclusive_empty: u32,
 }
 
 impl ScanBackoff {
@@ -242,7 +251,13 @@ impl ScanBackoff {
         self.pending_dispatch = None;
     }
 
-    pub(super) fn record_empty(&mut self, timed_out: bool, level: PressureLevel, now: Instant) {
+    pub(super) fn record_empty(
+        &mut self,
+        timed_out: bool,
+        level: PressureLevel,
+        walked_every_root: bool,
+        now: Instant,
+    ) {
         self.pending_dispatch = None;
         record_empty_pass(
             &mut self.consecutive_empty,
@@ -252,16 +267,30 @@ impl ScanBackoff {
         self.last_empty_at = Some(now);
         self.last_result_at = Some(now);
         note_empty_pass_level(&mut self.empty_level_peak, level, now);
+        if walked_every_root {
+            self.record_full_walk_empty(timed_out, now);
+        }
+    }
+
+    fn record_full_walk_empty(&mut self, timed_out: bool, now: Instant) {
+        record_empty_pass(
+            &mut self.full_walk_consecutive_empty,
+            &mut self.full_walk_inconclusive_empty,
+            timed_out,
+        );
+        self.full_walk_last_empty_at = Some(now);
     }
 
     pub(super) fn record_dispatch(
         &mut self,
         progress: Arc<ScanDispatchProgress>,
         prediction: Option<PredictiveScanAdmission>,
+        walked_every_root: bool,
     ) {
         // Queue acceptance alone is not reclaim. Preserve the empty streak
         // until this pass's executor receipts actually confirm progress.
         self.pending_dispatch = Some((progress, prediction));
+        self.pending_walked_every_root = walked_every_root;
     }
 
     fn confirm_dispatch(&mut self, config: &SharedExecutorConfig, now: Instant) {
@@ -283,6 +312,12 @@ impl ScanBackoff {
                 &mut self.inconclusive_empty,
                 &mut self.last_empty_at,
             );
+            record_dispatching_pass(
+                false,
+                &mut self.full_walk_consecutive_empty,
+                &mut self.full_walk_inconclusive_empty,
+                &mut self.full_walk_last_empty_at,
+            );
         } else if outcome == Some(false) {
             record_empty_pass(
                 &mut self.consecutive_empty,
@@ -290,6 +325,9 @@ impl ScanBackoff {
                 false,
             );
             self.last_empty_at = Some(now);
+            if self.pending_walked_every_root {
+                self.record_full_walk_empty(false, now);
+            }
             if let Some(level) = self.last_pass_level {
                 note_empty_pass_level(&mut self.empty_level_peak, level, now);
             }
@@ -313,13 +351,19 @@ impl ScanBackoff {
             self.last_empty_at = None;
             self.consecutive_empty = 0;
             self.inconclusive_empty = 0;
+            self.full_walk_last_empty_at = None;
+            self.full_walk_consecutive_empty = 0;
+            self.full_walk_inconclusive_empty = 0;
         }
     }
 
+    /// `walks_every_root`: the request will walk every root whole (Orange and above,
+    /// forced, maintenance, or a scanner without event scoping).
     pub(super) fn cooldown_active(
         &self,
         request: &ScanRequest,
         from_events: bool,
+        walks_every_root: bool,
         interval_secs: u64,
         now: Instant,
     ) -> bool {
@@ -339,6 +383,15 @@ impl ScanBackoff {
                 .last_empty_at
                 .is_some_and(|last| now.saturating_duration_since(last) < base);
         }
+        if walks_every_root {
+            return empty_pass_cooldown_active(
+                self.full_walk_last_empty_at,
+                now,
+                self.full_walk_cooldown(interval_secs),
+                request,
+                self.full_walk_consecutive_empty,
+            );
+        }
         empty_pass_cooldown_active(
             self.last_empty_at,
             now,
@@ -352,8 +405,16 @@ impl ScanBackoff {
         effective_empty_pass_cooldown(interval_secs, self.consecutive_empty)
     }
 
+    pub(super) fn full_walk_cooldown(&self, interval_secs: u64) -> Duration {
+        effective_empty_pass_cooldown(interval_secs, self.full_walk_consecutive_empty)
+    }
+
     pub(super) fn consecutive_empty(&self) -> u32 {
         self.consecutive_empty
+    }
+
+    pub(super) fn full_walk_consecutive_empty(&self) -> u32 {
+        self.full_walk_consecutive_empty
     }
 }
 
@@ -406,7 +467,7 @@ mod tests {
     fn exhaust(backoffs: &mut ScanBackoffs, request: &ScanRequest, now: Instant) {
         let state = backoffs.for_request(request, now);
         for _ in 0..super::super::TERMINAL_IDLE_EMPTY_PASSES {
-            state.record_empty(false, request.pressure_level, now);
+            state.record_empty(false, request.pressure_level, true, now);
         }
         state.last_pass_level = Some(request.pressure_level);
     }
@@ -434,22 +495,22 @@ mod tests {
             assert!(
                 backoffs
                     .for_request(&empty, now)
-                    .cooldown_active(&empty, false, 90, now)
+                    .cooldown_active(&empty, false, true, 90, now)
             );
             assert!(
                 !backoffs
                     .for_request(&peer, now)
-                    .cooldown_active(&peer, false, 90, now)
+                    .cooldown_active(&peer, false, true, 90, now)
             );
             assert!(
                 !backoffs
                     .for_request(&subtree, now)
-                    .cooldown_active(&subtree, true, 90, now)
+                    .cooldown_active(&subtree, true, true, 90, now)
             );
             assert!(
                 backoffs
                     .for_request(&empty, now)
-                    .cooldown_active(&empty, false, 90, now)
+                    .cooldown_active(&empty, false, true, 90, now)
             );
         }
     }
@@ -467,7 +528,7 @@ mod tests {
         assert!(
             backoffs
                 .for_request(&reordered, now)
-                .cooldown_active(&reordered, false, 90, now)
+                .cooldown_active(&reordered, false, true, 90, now)
         );
 
         let mut expanded = original.clone();
@@ -475,7 +536,7 @@ mod tests {
         assert!(
             !backoffs
                 .for_request(&expanded, now)
-                .cooldown_active(&expanded, false, 90, now)
+                .cooldown_active(&expanded, false, true, 90, now)
         );
 
         let mut inode = original.clone();
@@ -491,7 +552,7 @@ mod tests {
         assert!(
             !backoffs
                 .for_request(&inode, now)
-                .cooldown_active(&inode, false, 90, now)
+                .cooldown_active(&inode, false, true, 90, now)
         );
 
         let mut catalog = original.clone();
@@ -504,7 +565,7 @@ mod tests {
         assert!(
             !backoffs
                 .for_request(&catalog, now)
-                .cooldown_active(&catalog, false, 90, now)
+                .cooldown_active(&catalog, false, true, 90, now)
         );
     }
 
@@ -523,7 +584,7 @@ mod tests {
         assert!(
             backoffs
                 .for_request(&first, now)
-                .cooldown_active(&first, false, 90, now)
+                .cooldown_active(&first, false, true, 90, now)
         );
 
         let mut next = first.clone();
@@ -536,13 +597,13 @@ mod tests {
         assert!(
             !backoffs
                 .for_request(&next, now)
-                .cooldown_active(&next, false, 90, now),
+                .cooldown_active(&next, false, true, 90, now),
             "a greater swap shortfall must not inherit another pass's cooldown"
         );
         assert!(
             backoffs
                 .for_request(&first, now)
-                .cooldown_active(&first, false, 90, now)
+                .cooldown_active(&first, false, true, 90, now)
         );
     }
 
@@ -559,7 +620,7 @@ mod tests {
         for target in [8191, 4096, 2048, 8192] {
             let next = ram_request(target);
             let state = backoffs.for_request(&next, now);
-            assert!(state.cooldown_active(&next, false, 90, now));
+            assert!(state.cooldown_active(&next, false, true, 90, now));
             assert_eq!(state.consecutive_empty(), empty_passes);
         }
         assert_eq!(backoffs.scopes.len(), 1);
@@ -568,7 +629,7 @@ mod tests {
         assert!(
             !backoffs
                 .for_request(&larger, now)
-                .cooldown_active(&larger, false, 90, now)
+                .cooldown_active(&larger, false, true, 90, now)
         );
         assert_eq!(backoffs.scopes.len(), 2);
 
@@ -576,7 +637,7 @@ mod tests {
         critical.pressure_level = PressureLevel::Critical;
         let state = backoffs.for_request(&critical, now);
         state.reset_on_escalation(&critical, now);
-        assert!(!state.cooldown_active(&critical, false, 90, now));
+        assert!(!state.cooldown_active(&critical, false, true, 90, now));
     }
 
     #[test]
@@ -591,13 +652,13 @@ mod tests {
             let receipt = progress.receipt();
             let state = backoffs.for_request(&original, now);
             let empty_passes = state.consecutive_empty();
-            state.record_dispatch(progress, None);
+            state.record_dispatch(progress, None, true);
 
             let smaller = ram_request(4096);
             assert!(
                 backoffs
                     .for_request(&smaller, now)
-                    .cooldown_active(&smaller, false, 0, now),
+                    .cooldown_active(&smaller, false, true, 0, now),
                 "a reduced goal cannot duplicate its pending predecessor"
             );
             assert_eq!(backoffs.scopes.len(), 1);
@@ -613,7 +674,10 @@ mod tests {
                 state.consecutive_empty(),
                 if reclaimed { 0 } else { empty_passes + 1 }
             );
-            assert_eq!(state.cooldown_active(&smaller, false, 90, now), !reclaimed);
+            assert_eq!(
+                state.cooldown_active(&smaller, false, true, 90, now),
+                !reclaimed
+            );
         }
     }
 
@@ -631,12 +695,12 @@ mod tests {
             let state = backoffs.for_request(&larger, now);
             state.begin_pass();
             state.last_pass_level = Some(larger.pressure_level);
-            state.record_dispatch(Arc::clone(&progress), None);
+            state.record_dispatch(Arc::clone(&progress), None, true);
 
             let later = now + Duration::from_hours(24);
             let smaller = ram_request(2048);
             let state = backoffs.for_request(&smaller, later);
-            assert!(state.cooldown_active(&smaller, false, 0, later));
+            assert!(state.cooldown_active(&smaller, false, true, 0, later));
             assert!(Arc::ptr_eq(
                 &state.pending_dispatch.as_ref().unwrap().0,
                 &progress,
@@ -671,29 +735,29 @@ mod tests {
         assert!(
             backoffs
                 .for_request(&smaller, now)
-                .cooldown_active(&smaller, false, 90, now)
+                .cooldown_active(&smaller, false, true, 90, now)
         );
         assert!(
             backoffs
                 .for_request(&original, now)
-                .cooldown_active(&original, false, 90, now)
+                .cooldown_active(&original, false, true, 90, now)
         );
         assert_eq!(backoffs.scopes.len(), 1);
 
         let later = now + Duration::from_hours(24);
         let state = backoffs.for_request(&smaller, later);
-        assert!(!state.cooldown_active(&smaller, false, 90, later));
+        assert!(!state.cooldown_active(&smaller, false, true, 90, later));
         state.begin_pass();
-        state.record_empty(false, smaller.pressure_level, later);
+        state.record_empty(false, smaller.pressure_level, true, later);
         assert!(
             backoffs
                 .for_request(&smaller, later)
-                .cooldown_active(&smaller, false, 90, later)
+                .cooldown_active(&smaller, false, true, 90, later)
         );
         assert!(
             !backoffs
                 .for_request(&original, later)
-                .cooldown_active(&original, false, 90, later),
+                .cooldown_active(&original, false, true, 90, later),
             "a smaller pass cannot renew empty evidence for a larger goal"
         );
         assert_eq!(backoffs.scopes.len(), 2);
@@ -724,7 +788,7 @@ mod tests {
         assert!(
             !backoffs
                 .for_request(&peer, now)
-                .cooldown_active(&peer, false, 90, now)
+                .cooldown_active(&peer, false, true, 90, now)
         );
 
         // Keep both directories alive so the inode cannot be reused. The
@@ -735,6 +799,7 @@ mod tests {
         assert!(!backoffs.for_request(&replacement, now).cooldown_active(
             &replacement,
             false,
+            true,
             90,
             now
         ));
@@ -758,7 +823,7 @@ mod tests {
         assert!(
             backoffs
                 .for_request(&first, now)
-                .cooldown_active(&first, false, 90, now)
+                .cooldown_active(&first, false, true, 90, now)
         );
 
         let mut next = first.clone();
@@ -774,13 +839,13 @@ mod tests {
         assert!(
             !backoffs
                 .for_request(&next, now)
-                .cooldown_active(&next, false, 90, now),
+                .cooldown_active(&next, false, true, 90, now),
             "a stricter inode recovery goal must be scanned independently"
         );
         assert!(
             backoffs
                 .for_request(&first, now)
-                .cooldown_active(&first, false, 90, now),
+                .cooldown_active(&first, false, true, 90, now),
             "the original inode objective keeps its own empty evidence"
         );
     }
@@ -798,7 +863,7 @@ mod tests {
             let state = backoffs.for_request(&original, now);
             state.begin_pass();
             state.last_pass_level = Some(original.pressure_level);
-            state.record_dispatch(progress, None);
+            state.record_dispatch(progress, None, true);
             drop(receipt);
             backoffs.confirm_dispatches(&shared, now);
             assert_eq!(
@@ -808,14 +873,14 @@ mod tests {
             assert!(
                 !backoffs
                     .for_request(&peer, now)
-                    .cooldown_active(&peer, false, 90, now)
+                    .cooldown_active(&peer, false, true, 90, now)
             );
         }
         let progress = Arc::new(ScanDispatchProgress::default());
         let receipt = progress.receipt();
         backoffs
             .for_request(&original, now)
-            .record_dispatch(progress, None);
+            .record_dispatch(progress, None, true);
         receipt.note_reclaim();
         drop(receipt);
         backoffs.confirm_dispatches(&shared, now);
@@ -835,13 +900,13 @@ mod tests {
         let waiting = progress.receipt();
         backoffs
             .for_request(&empty, now)
-            .record_dispatch(progress, None);
+            .record_dispatch(progress, None, true);
 
         let peer_progress = Arc::new(ScanDispatchProgress::default());
         let completed = peer_progress.receipt();
         backoffs
             .for_request(&peer, now)
-            .record_dispatch(peer_progress, None);
+            .record_dispatch(peer_progress, None, true);
         completed.note_reclaim();
         drop(completed);
         backoffs.confirm_dispatches(&shared, now);
@@ -853,7 +918,7 @@ mod tests {
         assert!(
             backoffs
                 .for_request(&empty, now)
-                .cooldown_active(&empty, false, 0, now),
+                .cooldown_active(&empty, false, true, 0, now),
             "pending executor work stays pending even with no empty-pass interval"
         );
 
@@ -871,12 +936,12 @@ mod tests {
         let now = Instant::now();
         let shared = test_executor_config();
         let mut state = ScanBackoff::default();
-        state.record_empty(false, PressureLevel::Orange, now);
+        state.record_empty(false, PressureLevel::Orange, true, now);
         let progress = Arc::new(ScanDispatchProgress::default());
         let first = progress.receipt();
         let queued_copy = first.clone();
         let second = progress.receipt();
-        state.record_dispatch(Arc::clone(&progress), None);
+        state.record_dispatch(Arc::clone(&progress), None, true);
         first.note_reclaim();
         drop(first);
         state.confirm_dispatch(&shared, now);
@@ -900,19 +965,19 @@ mod tests {
         let original = request("/root", PressureLevel::Orange);
         let progress = Arc::new(ScanDispatchProgress::default());
         let delayed = progress.receipt();
-        state.record_dispatch(progress, None);
-        assert!(state.cooldown_active(&original, false, 90, now));
+        state.record_dispatch(progress, None, true);
+        assert!(state.cooldown_active(&original, false, true, 90, now));
 
         let mut forced = original.clone();
         forced.force_full_scan = true;
-        assert!(!state.cooldown_active(&forced, false, 90, now));
+        assert!(!state.cooldown_active(&forced, false, true, 90, now));
         state.begin_pass();
-        state.record_empty(false, forced.pressure_level, now);
+        state.record_empty(false, forced.pressure_level, true, now);
         delayed.note_reclaim();
         drop(delayed);
         state.confirm_dispatch(&shared, now);
         assert_eq!(state.consecutive_empty(), 1);
-        assert!(state.cooldown_active(&original, false, 90, now));
+        assert!(state.cooldown_active(&original, false, true, 90, now));
     }
 
     #[test]
@@ -930,17 +995,17 @@ mod tests {
         assert!(
             !backoffs
                 .for_request(&red, now)
-                .cooldown_active(&red, false, 90, now)
+                .cooldown_active(&red, false, true, 90, now)
         );
         assert!(
             backoffs
                 .for_request(&peer, now)
-                .cooldown_active(&peer, false, 90, now)
+                .cooldown_active(&peer, false, true, 90, now)
         );
 
         exhaust(&mut backoffs, &red, now);
         let state = backoffs.for_request(&orange, now);
-        state.record_empty(false, orange.pressure_level, now);
+        state.record_empty(false, orange.pressure_level, true, now);
         state.last_pass_level = Some(orange.pressure_level);
         backoffs
             .for_request(&red, now)
@@ -948,7 +1013,7 @@ mod tests {
         assert!(
             backoffs
                 .for_request(&red, now)
-                .cooldown_active(&red, false, 90, now)
+                .cooldown_active(&red, false, true, 90, now)
         );
     }
 
@@ -965,14 +1030,14 @@ mod tests {
         assert!(
             backoffs
                 .for_request(&original, now)
-                .cooldown_active(&original, false, 90, now)
+                .cooldown_active(&original, false, true, 90, now)
         );
         scoring.min_score += 0.01;
         backoffs.reconfigure(&scanner, &scoring);
         assert!(
             !backoffs
                 .for_request(&original, now)
-                .cooldown_active(&original, false, 90, now)
+                .cooldown_active(&original, false, true, 90, now)
         );
         for i in 0..MAX_SCOPES + 10 {
             let dynamic = request(&format!("/changed/{i}"), PressureLevel::Orange);
@@ -982,7 +1047,98 @@ mod tests {
         assert!(
             !backoffs
                 .for_request(&original, now)
-                .cooldown_active(&original, false, 90, now)
+                .cooldown_active(&original, false, true, 90, now)
         );
+    }
+
+    /// bd-3hw8, the v0.9.4 gate failure: Green/Yellow event passes that walked
+    /// only a dirty root grew the streak that paced the next Orange full walk,
+    /// so a target that aged in after the first full walks waited 160 s.
+    #[test]
+    fn dirty_root_passes_do_not_push_out_the_next_full_walk() {
+        let start = Instant::now();
+        let at = |secs: u64| start + Duration::from_secs(secs);
+        let mut backoffs = ScanBackoffs::default();
+        let orange = request("/fixture", PressureLevel::Orange);
+        let yellow = request("/fixture", PressureLevel::Yellow);
+        let state = backoffs.for_request(&orange, start);
+        for secs in [0, 5, 15] {
+            state.record_empty(false, PressureLevel::Orange, true, at(secs));
+        }
+        for secs in [28, 40, 85] {
+            state.record_empty(false, PressureLevel::Yellow, false, at(secs));
+        }
+        assert_eq!(state.consecutive_empty(), 6);
+        assert_eq!(state.full_walk_consecutive_empty(), 3);
+        assert_eq!(state.full_walk_cooldown(5), Duration::from_secs(20));
+        // Same scope: the Yellow request reuses the Orange entry.
+        let state = backoffs.for_request(&yellow, at(90));
+        assert!(
+            state.cooldown_active(&yellow, false, false, 5, at(90)),
+            "the next dirty-root pass still waits on every empty pass"
+        );
+        let state = backoffs.for_request(&orange, at(90));
+        assert!(
+            !state.cooldown_active(&orange, false, true, 5, at(90)),
+            "the full walk waits only on the full walks (last one at 15 s, cooldown 20 s)"
+        );
+        // A full walk that finds nothing still backs off.
+        state.record_empty(false, PressureLevel::Orange, true, at(90));
+        assert_eq!(state.full_walk_consecutive_empty(), 4);
+        assert!(state.cooldown_active(&orange, false, true, 5, at(120)));
+        assert!(!state.cooldown_active(&orange, false, true, 5, at(131)));
+    }
+
+    /// Terminal idle at Red is reached by empty full walks, not by dirty-root passes.
+    #[test]
+    fn dirty_root_passes_do_not_put_red_into_terminal_idle() {
+        let now = Instant::now();
+        let mut backoffs = ScanBackoffs::default();
+        let red = request("/fixture", PressureLevel::Red);
+        let state = backoffs.for_request(&red, now);
+        for _ in 0..super::super::TERMINAL_IDLE_EMPTY_PASSES {
+            state.record_empty(false, PressureLevel::Yellow, false, now);
+        }
+        assert!(!state.cooldown_active(&red, false, true, 90, now));
+        for _ in 0..super::super::TERMINAL_IDLE_EMPTY_PASSES {
+            state.record_empty(false, PressureLevel::Red, true, now);
+        }
+        assert!(state.cooldown_active(&red, false, true, 90, now));
+    }
+
+    /// A dispatching pass that reclaimed nothing counts toward the full-walk
+    /// streak only when it walked every root; a confirmed reclaim resets both.
+    #[test]
+    fn unproductive_dispatches_count_for_full_walks_only_when_every_root_was_walked() {
+        let now = Instant::now();
+        let shared = test_executor_config();
+        for (walked_every_root, reclaimed, full_after) in [
+            (false, false, 0),
+            (true, false, 1),
+            (true, true, 0),
+            (false, true, 0),
+        ] {
+            let mut backoffs = ScanBackoffs::default();
+            let orange = request("/fixture", PressureLevel::Orange);
+            let state = backoffs.for_request(&orange, now);
+            if reclaimed {
+                state.record_empty(false, PressureLevel::Orange, true, now);
+            }
+            let progress = Arc::new(ScanDispatchProgress::default());
+            let receipt = progress.receipt();
+            state.record_dispatch(progress, None, walked_every_root);
+            if reclaimed {
+                receipt.note_reclaim();
+            }
+            drop(receipt);
+            backoffs.confirm_dispatches(&shared, now);
+            let state = backoffs.for_request(&orange, now);
+            assert_eq!(
+                state.full_walk_consecutive_empty(),
+                full_after,
+                "walked_every_root={walked_every_root} reclaimed={reclaimed}"
+            );
+            assert_eq!(state.consecutive_empty(), u32::from(!reclaimed));
+        }
     }
 }
