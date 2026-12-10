@@ -14,7 +14,7 @@ use std::process::{Child, Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::cell::Cell;
 use std::sync::{OnceLock, mpsc};
 
 use nix::mount::MntFlags;
@@ -22,17 +22,22 @@ use nix::sys::statfs::{Statfs, statfs as nix_statfs};
 use parking_lot::{Mutex, RwLock};
 use plist::Value;
 
-static CHILD_SPAWNS_TOTAL: AtomicU64 = AtomicU64::new(0);
-
-/// Number of child processes spawned while test mode is enabled.
-#[must_use]
-pub fn child_spawns_total() -> u64 {
-    CHILD_SPAWNS_TOTAL.load(Ordering::Relaxed)
+thread_local! {
+    /// Child processes spawned on this thread while test mode is enabled. Counted per thread because
+    /// libtest runs tests in parallel: a process-wide count charged a test that asserts its own calls
+    /// spawn nothing with children that other tests spawned at the same time.
+    static CHILD_SPAWNS_ON_THREAD: Cell<u64> = const { Cell::new(0) };
 }
 
-/// Reset child process spawn counter (for tests).
+/// Number of child processes spawned on the calling thread while test mode is enabled.
+#[must_use]
+pub fn child_spawns_total() -> u64 {
+    CHILD_SPAWNS_ON_THREAD.with(Cell::get)
+}
+
+/// Reset the calling thread's child process spawn counter (for tests).
 pub fn reset_child_spawns_total() {
-    CHILD_SPAWNS_TOTAL.store(0, Ordering::Relaxed);
+    CHILD_SPAWNS_ON_THREAD.with(|count| count.set(0));
 }
 
 fn is_test_mode() -> bool {
@@ -544,7 +549,7 @@ fn command_output_with_timeout_inner(
         .stderr(Stdio::piped())
         .spawn()?;
     if is_test_mode() {
-        CHILD_SPAWNS_TOTAL.fetch_add(1, Ordering::Relaxed);
+        CHILD_SPAWNS_ON_THREAD.with(|count| count.set(count.get() + 1));
     }
     let mut stdout = child.stdout.take().map(spawn_command_stream_reader);
     let mut stderr = child.stderr.take().map(spawn_command_stream_reader);
