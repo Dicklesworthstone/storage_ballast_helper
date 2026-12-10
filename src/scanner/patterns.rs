@@ -1134,13 +1134,20 @@ fn is_temp_root_dir(path: &Path) -> bool {
 }
 
 fn is_tmp_like_path(path: &Path) -> bool {
-    ["/tmp", "/var/tmp", "/data/tmp", "/private/tmp"]
-        .iter()
-        .any(|root| {
-            let root = Path::new(root);
-            path == root || path.starts_with(root)
-        })
-        || is_darwin_user_temp_path(path)
+    // `/private/var/tmp` is how macOS spells `/var/tmp` once resolved, and the
+    // form sbh's macOS scanner roots use; is_temp_root_dir already lists it.
+    [
+        "/tmp",
+        "/var/tmp",
+        "/data/tmp",
+        "/private/tmp",
+        "/private/var/tmp",
+    ]
+    .iter()
+    .any(|root| {
+        let root = Path::new(root);
+        path == root || path.starts_with(root)
+    }) || is_darwin_user_temp_path(path)
 }
 
 /// Anything inside a macOS per-user temp dir, `$TMPDIR` =
@@ -3847,6 +3854,7 @@ mod tests {
             "/data/tmp/bl/fsfs-quickstart.ZH7Q3npF",
             "/tmp/tmp.AbC123xyzQ",
             "/var/tmp/build.Xy9kLmNo",
+            "/private/var/tmp/build.Xy9kLmNo",
             "/tmp/com.google.Chrome.LiO3XR",
             "/private/tmp/TemporaryDirectory.QLWPkT",
             "/tmp/com.openai.codex.RdtJFb",
@@ -3858,6 +3866,8 @@ mod tests {
         for path in [
             // Outside a temp tree the same name is someone's data.
             "/data/projects/app/fsfs-quickstart.ZH7Q3npF",
+            "/private/var/db/build.Xy9kLmNo",
+            "/private/var/tmpx/build.Xy9kLmNo",
             // Words and extensions are not random suffixes.
             "/tmp/archive.backup1",
             "/tmp/site.config",

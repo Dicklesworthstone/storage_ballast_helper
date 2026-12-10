@@ -5082,6 +5082,9 @@ fn is_tmp_like_path(path: &Path) -> bool {
         || text.starts_with("/data/tmp/")
         || text == "/private/tmp"
         || text.starts_with("/private/tmp/")
+        // macOS's resolved spelling of /var/tmp, used by its scanner roots.
+        || text == "/private/var/tmp"
+        || text.starts_with("/private/var/tmp/")
         || crate::scanner::patterns::is_darwin_user_temp_path(path)
 }
 
@@ -59421,6 +59424,35 @@ cat plan.json
             || Some(Duration::from_hours(48)),
         );
         assert_eq!(adjusted, Duration::from_mins(30));
+    }
+
+    /// macOS scanner roots spell /var/tmp as /private/var/tmp. That spelling
+    /// is a temp root for the age fast-track too; a sibling path is not.
+    #[test]
+    fn macos_private_var_tmp_is_a_temp_root_for_the_age_fast_track() {
+        let classification = ArtifactClassification {
+            pattern_name: "agent-ft-suffix".into(),
+            category: ArtifactCategory::AgentWorkspace,
+            name_confidence: 0.90,
+            structural_confidence: 0.70,
+            combined_confidence: 0.84,
+        };
+        for (path, want) in [
+            ("/private/var/tmp/green-ft", Duration::from_mins(30)),
+            ("/var/tmp/green-ft", Duration::from_mins(30)),
+            ("/private/var/tmpx/green-ft", Duration::from_mins(5)),
+            ("/private/var/db/green-ft", Duration::from_mins(5)),
+        ] {
+            let adjusted = adjusted_candidate_age_after_arrival(
+                Duration::from_mins(5),
+                30,
+                PressureLevel::Red,
+                Path::new(path),
+                &classification,
+                || Some(Duration::from_hours(48)),
+            );
+            assert_eq!(adjusted, want, "{path}");
+        }
     }
 
     /// bd-macg (JE's policy, 2026-10-14): a tree that arrived less than the
