@@ -4,6 +4,47 @@ All notable changes to `storage_ballast_helper` (`sbh`) are documented here.
 
 Versions with published GitHub Release assets are marked **[release]**. Versions without that marker were tagged or referenced in commit messages but not published as GitHub Releases. `scripts/changelog_check.sh --all` audits the markers against GitHub, and `scripts/dsr_release.sh publish` refuses to publish a tag that has no section here. Commit links point to the canonical repository at `https://github.com/Dicklesworthstone/storage_ballast_helper`.
 
+## v0.9.5 **[release]**
+
+Compare: [`v0.9.4...v0.9.5`](https://github.com/Dicklesworthstone/storage_ballast_helper/compare/v0.9.4...v0.9.5)
+
+Two scanner fixes. On macOS a slow `diskutil` no longer piles up: sbh runs at
+most one at a time and backs off after a failure. On every platform, passes
+that walk only the roots with filesystem events no longer delay the next pass
+over every root when they find nothing.
+
+### Fixed
+
+- **macOS: one `diskutil` at a time, with a backoff after a failure**
+  (bd-rju2). APFS capacity metadata comes from `diskutil apfs list`, cached for
+  5 minutes. When `diskutil` ran past its 5 s timeout, nothing remembered the
+  failure, so every filesystem-stats call started another one. On a host with
+  many mounted disk images the daemon kept several running at once, which made
+  `diskutil` slower still for everything else on the host. Now at most one
+  runs. After a failure none starts for 30 s, doubling with each further
+  failure up to the 5-minute cache lifetime; a success ends the backoff. A
+  caller that would have waited uses statfs figures at once, and the warning
+  says how long the backoff lasts. The CLI keeps its on-disk copy of the
+  inventory only in the per-user temporary directory (`TMPDIR`), never in a
+  shared one and never when running as root, and creates the file exclusively
+  before renaming it into place.
+- **Empty event-scoped passes no longer push out the next full walk**
+  (bd-3hw8). At Green and Yellow a pass walks only the roots that have
+  filesystem events. When such a pass found nothing, it grew the backoff that
+  also paces passes over every root, so the next full walk at Orange and above
+  could wait out a streak built by passes that never looked at most roots, and
+  a run of them could count toward Red's terminal idle. Passes that walk every
+  root now keep their own streak of empty results, and a request that will walk
+  every root waits only on that streak. Dirty-root passes are paced as before.
+  The empty-pass log line says which kind of pass it was and when the next full
+  walk may run.
+
+### Tests
+
+- macOS: the test that the mount-list hot path spawns no child process counts
+  spawns per thread, so a child spawned by a test running in parallel no longer
+  fails it.
+
 ## v0.9.4 **[release]**
 
 Compare: [`v0.9.3...v0.9.4`](https://github.com/Dicklesworthstone/storage_ballast_helper/compare/v0.9.3...v0.9.4)
