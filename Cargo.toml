@@ -47,6 +47,8 @@ serde = { version = "1.0", features = ["derive"] }
 # default best-effort parser was one ulp off on long mantissas).
 serde_json = { version = "1.0", features = ["float_roundtrip"] }
 toml = "1.1"
+# Format-preserving edits for `sbh config set` / `sbh tune --apply` (bd-dpef).
+toml_edit = "0.25"
 plist = "1.9.0"
 # Pinned to 2.x deliberately: bincode 3.0.0 is not a usable release — its
 # lib.rs is a single `compile_error!` pointing at https://xkcd.com/2347/,

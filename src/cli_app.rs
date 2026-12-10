@@ -8485,19 +8485,16 @@ fn run_tune(cli: &Cli, args: &TuneArgs) -> Result<(), CliError> {
     } else {
         let transaction = ConfigWriteTransaction::acquire(&config_path)
             .map_err(|e| CliError::Runtime(format!("write config: {e}")))?;
-        let mut toml_value: toml::Value = if let Some(raw) = transaction
-            .contents()
-            .map_err(|e| CliError::Runtime(format!("read config: {e}")))?
-        {
-            toml::from_str(raw).map_err(|e| CliError::Runtime(format!("parse config: {e}")))?
-        } else {
-            toml::Value::Table(toml::map::Map::new())
-        };
-        for rec in &config_recs {
-            set_toml_value(&mut toml_value, &rec.config_key, &rec.suggested_value)?;
-        }
-        let toml_str = toml::to_string_pretty(&toml_value)
-            .map_err(|e| CliError::Runtime(format!("serialize config: {e}")))?;
+        let edits: Vec<(&str, &str)> = config_recs
+            .iter()
+            .map(|rec| (rec.config_key.as_str(), rec.suggested_value.as_str()))
+            .collect();
+        let toml_str = edit_config_document(
+            transaction
+                .contents()
+                .map_err(|e| CliError::Runtime(format!("read config: {e}")))?,
+            &edits,
+        )?;
         transaction
             .publish(&toml_str, |staged| {
                 let raw = std::fs::read_to_string(staged)?;
@@ -8829,20 +8826,14 @@ fn run_config(cli: &Cli, args: &ConfigArgs) -> Result<(), CliError> {
             // previously accepted edit rather than publishing a stale document.
             let transaction = ConfigWriteTransaction::acquire(&config_path)
                 .map_err(|e| CliError::Runtime(format!("write config: {e}")))?;
-            let mut toml_value: toml::Value = if let Some(raw) = transaction
-                .contents()
-                .map_err(|e| CliError::Runtime(format!("read config: {e}")))?
-            {
-                toml::from_str(raw).map_err(|e| CliError::Runtime(format!("parse config: {e}")))?
-            } else {
-                toml::Value::Table(toml::map::Map::new())
-            };
-
-            // Navigate dot-path and set value.
-            set_toml_value(&mut toml_value, &set_args.key, &set_args.value)?;
-
-            let toml_str = toml::to_string_pretty(&toml_value)
-                .map_err(|e| CliError::Runtime(format!("serialize config: {e}")))?;
+            // Edit the document in place: an operator's comments, blank lines
+            // and key order survive, and only this key changes (bd-dpef).
+            let toml_str = edit_config_document(
+                transaction
+                    .contents()
+                    .map_err(|e| CliError::Runtime(format!("read config: {e}")))?,
+                &[(set_args.key.as_str(), set_args.value.as_str())],
+            )?;
 
             // Validate this invocation's exclusively created staging file in
             // the real destination's context, then publish the complete file.
@@ -8972,27 +8963,57 @@ fn sync_systemd_sandbox_after_config_change(cli: &Cli, config_path: &Path) -> Op
 }
 
 /// Set a value in a TOML table using a dot-separated path.
-fn set_toml_value(root: &mut toml::Value, dot_path: &str, raw_value: &str) -> Result<(), CliError> {
+/// Apply `dot.path = value` edits to a config document (`None`: no file yet)
+/// and return the new text. The document is edited in place, so comments,
+/// blank lines, key order and formatting survive and only the edited values
+/// change. Re-serializing the parsed table instead dropped every comment and
+/// sorted every key, losing operators' provenance notes (bd-dpef).
+fn edit_config_document(raw: Option<&str>, edits: &[(&str, &str)]) -> Result<String, CliError> {
+    let mut document: toml_edit::DocumentMut = match raw {
+        Some(raw) => raw
+            .parse()
+            .map_err(|e| CliError::Runtime(format!("parse config: {e}")))?,
+        None => toml_edit::DocumentMut::new(),
+    };
+    for (key, value) in edits {
+        set_document_value(&mut document, key, value)?;
+    }
+    Ok(document.to_string())
+}
+
+fn set_document_value(
+    document: &mut toml_edit::DocumentMut,
+    dot_path: &str,
+    raw_value: &str,
+) -> Result<(), CliError> {
     let parts: Vec<&str> = dot_path.split('.').collect();
-    if parts.is_empty() {
+    let Some((key, parents)) = parts.split_last() else {
         return Err(CliError::User("empty config key".to_string()));
-    }
+    };
+    let rendered = parse_toml_value(raw_value).to_string();
+    let mut value: toml_edit::Value = rendered
+        .parse()
+        .map_err(|e| CliError::Runtime(format!("render config value {rendered}: {e}")))?;
 
-    let mut current = root;
-    for &part in &parts[..parts.len() - 1] {
-        current = current
-            .as_table_mut()
-            .ok_or_else(|| CliError::User(format!("key path component is not a table: {part}")))?
+    let mut table: &mut dyn toml_edit::TableLike = document.as_table_mut();
+    for part in parents {
+        table = table
             .entry(part)
-            .or_insert_with(|| toml::Value::Table(toml::map::Map::new()));
+            .or_insert(toml_edit::Item::Table(toml_edit::Table::new()))
+            .as_table_like_mut()
+            .ok_or_else(|| CliError::User(format!("key path component is not a table: {part}")))?;
     }
-
-    let table = current
-        .as_table_mut()
-        .ok_or_else(|| CliError::User("parent is not a table".to_string()))?;
-    let key = &parts[parts.len() - 1];
-    table.insert((*key).to_string(), parse_toml_value(raw_value));
-
+    match table.get_mut(key) {
+        // Keep the old value's surrounding whitespace and trailing comment.
+        Some(toml_edit::Item::Value(existing)) => {
+            *value.decor_mut() = existing.decor().clone();
+            *existing = value;
+        }
+        Some(item) => *item = toml_edit::Item::Value(value),
+        None => {
+            table.insert(key, toml_edit::Item::Value(value));
+        }
+    }
     Ok(())
 }
 
@@ -25106,17 +25127,16 @@ mod tests {
     /// list; scalars keep their inferred types and anything else is a string.
     #[test]
     fn config_set_parses_arrays_and_inline_tables() {
-        let mut root = toml::Value::Table(toml::map::Map::new());
-        set_toml_value(&mut root, "scanner.root_paths", r#"["/tmp", "/data/tmp"]"#).unwrap();
-        set_toml_value(
-            &mut root,
-            "ballast.overrides",
-            r#"{ "/data" = { file_count = 5 } }"#,
+        let text = edit_config_document(
+            None,
+            &[
+                ("scanner.root_paths", r#"["/tmp", "/data/tmp"]"#),
+                ("ballast.overrides", r#"{ "/data" = { file_count = 5 } }"#),
+                ("scanner.dry_run", "false"),
+                ("paths.ballast_dir", "[not toml"),
+            ],
         )
         .unwrap();
-        set_toml_value(&mut root, "scanner.dry_run", "false").unwrap();
-        set_toml_value(&mut root, "paths.ballast_dir", "[not toml").unwrap();
-        let text = toml::to_string(&root).unwrap();
         let parsed: toml::Table = toml::from_str(&text).unwrap();
         assert_eq!(
             parsed["scanner"]["root_paths"],
@@ -25128,6 +25148,55 @@ mod tests {
         );
         assert_eq!(parsed["scanner"]["dry_run"], false.into());
         assert_eq!(parsed["paths"]["ballast_dir"], "[not toml".into());
+    }
+
+    /// bd-dpef: `config set` changes one value and nothing else. The file's
+    /// comments (operator provenance), blank lines, key order and a value's
+    /// trailing comment survive; new keys and tables are added, not merged
+    /// into a re-sorted document.
+    #[test]
+    fn config_set_edits_one_value_and_keeps_the_rest_of_the_file() {
+        let original = "\
+# Floors approved by the operator on 2026-10-14; see the incident notes.
+[pressure]
+red_min_free_pct = 6.0
+green_min_free_pct = 17.0   # keep in step with the dashboard
+
+[telemetry]
+# This host has 256 GiB of RAM.
+daemon_rss_warning_bytes = 268435456
+daemon_rss_hard_limit_bytes = 524288000 # raised once already
+";
+        let edited = edit_config_document(
+            Some(original),
+            &[("telemetry.daemon_rss_hard_limit_bytes", "1073741824")],
+        )
+        .unwrap();
+        assert_eq!(edited, original.replace("524288000", "1073741824"));
+
+        let extended = edit_config_document(
+            Some(original),
+            &[
+                ("pressure.yellow_min_free_pct", "14.0"),
+                ("scanner.root_paths", r#"["/data/tmp"]"#),
+            ],
+        )
+        .unwrap();
+        assert!(extended.starts_with(&original[..original.find("[telemetry]").unwrap() - 1]));
+        for line in original.lines() {
+            assert!(extended.contains(line), "lost {line:?} in:\n{extended}");
+        }
+        let parsed: toml::Table = toml::from_str(&extended).unwrap();
+        assert_eq!(parsed["pressure"]["yellow_min_free_pct"], 14.0.into());
+        assert_eq!(parsed["pressure"]["red_min_free_pct"], 6.0.into());
+        assert_eq!(
+            parsed["scanner"]["root_paths"],
+            toml::Value::Array(vec!["/data/tmp".into()])
+        );
+        assert!(
+            edit_config_document(Some("[telemetry]\nx = 1\n"), &[("telemetry.x.y", "2")]).is_err(),
+            "a scalar on the key path is not silently replaced by a table"
+        );
     }
 
     #[test]
