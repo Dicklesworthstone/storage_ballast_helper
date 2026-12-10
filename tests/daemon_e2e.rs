@@ -3528,8 +3528,8 @@ fn wide_fixture(dir: &Path, projects: usize, files: usize) -> PathBuf {
 
 /// One daemon over the wide fixture at Green with a one-second maintenance
 /// interval on the full-walk v1 engine: `(cpu_secs, wall_secs, exceeded
-/// lines, run)`.
-fn run_expensive_scanner(cpu_budget_pct: u8, wall: Duration) -> (f64, f64, usize, DaemonRun) {
+/// lines, cpu_secs before daemon_start, run)`.
+fn run_expensive_scanner(cpu_budget_pct: u8, wall: Duration) -> (f64, f64, usize, f64, DaemonRun) {
     let dir = scratch();
     let root = wide_fixture(dir.path(), 300, 40);
     let fixture_mount = dir.path().to_path_buf();
@@ -3550,6 +3550,9 @@ fn run_expensive_scanner(cpu_budget_pct: u8, wall: Duration) -> (f64, f64, usize
         !run.events_of("daemon_start").is_empty()
     })
     .unwrap_or_else(|e| panic!("[budget {cpu_budget_pct}] {e}"));
+    // CPU spent before the bucket exists is charged to the bound but not to
+    // the budget; record it so an excess can be attributed (bd-skat).
+    let startup_cpu = run.proc_cpu_secs();
     run.wait_until(
         "the measurement window",
         wall + Duration::from_secs(5),
@@ -3561,7 +3564,40 @@ fn run_expensive_scanner(cpu_budget_pct: u8, wall: Duration) -> (f64, f64, usize
     let exceeded = run.stderr_count("cpu budget exceeded");
     // Keep the scratch dir alive with the run; the caller stops it.
     std::mem::forget(dir);
-    (cpu, elapsed, exceeded, run)
+    (cpu, elapsed, exceeded, startup_cpu, run)
+}
+
+/// bd-skat: one unexplained 10.84 s vs 9.75 s on a loaded host. Name where an
+/// excess went: CPU before the bucket existed, a deficit not yet repaid when
+/// the window closed, or neither.
+fn budget_excess_evidence(run: &DaemonRun, startup_cpu: f64) -> String {
+    let status = Command::new(common::sbh_bin_path())
+        .arg("--config")
+        .arg(&run.config_path)
+        .args(["--json", "status"])
+        .env_remove("SBH_TEST_MODE")
+        .output()
+        .expect("run sbh status");
+    let budget = serde_json::from_str::<Value>(String::from_utf8_lossy(&status.stdout).trim())
+        .map(|payload| payload["daemon"]["cpu_budget"].clone())
+        .unwrap_or_default();
+    let passes = run.events_of("scan_complete");
+    let timed_out = passes
+        .iter()
+        .filter(|e| {
+            e["details"]
+                .as_str()
+                .is_some_and(|d| d.contains("timed_out=true"))
+        })
+        .count();
+    format!(
+        "{startup_cpu:.2} s before daemon_start, budget at the end {budget}, {} passes \
+         ({timed_out} cut short), load {}",
+        passes.len(),
+        fs::read_to_string("/proc/loadavg")
+            .unwrap_or_default()
+            .trim()
+    )
 }
 
 /// Scenario `cpu-budget`: with the per-pass duty cycle disabled and a
@@ -3573,11 +3609,13 @@ fn run_expensive_scanner(cpu_budget_pct: u8, wall: Duration) -> (f64, f64, usize
 fn cpu_budget_bounds_an_expensive_scanner_at_green() {
     let window = Duration::from_secs(75);
     let unbudgeted = std::thread::spawn(move || run_expensive_scanner(0, window));
-    let (cpu, wall, exceeded, run) = run_expensive_scanner(5, window);
-    let (free_cpu, free_wall, free_exceeded, free_run) = unbudgeted.join().expect("unbudgeted run");
+    let (cpu, wall, exceeded, startup_cpu, run) = run_expensive_scanner(5, window);
+    let (free_cpu, free_wall, free_exceeded, _, free_run) =
+        unbudgeted.join().expect("unbudgeted run");
     let _ = writeln!(
         std::io::stderr(),
-        "cpu budget 5%: {cpu:.2} s over {wall:.1} s ({:.1}%), exceeded lines {exceeded}; \
+        "cpu budget 5%: {cpu:.2} s over {wall:.1} s ({:.1}%), {startup_cpu:.2} s before \
+         daemon_start, exceeded lines {exceeded}; \
          unbudgeted: {free_cpu:.2} s over {free_wall:.1} s ({:.1}%)",
         cpu / wall * 100.0,
         free_cpu / free_wall * 100.0
@@ -3588,7 +3626,8 @@ fn cpu_budget_bounds_an_expensive_scanner_at_green() {
     let bound = 0.05f64.mul_add(wall, 5.0 + 1.0);
     assert!(
         cpu <= bound,
-        "{cpu:.2} s of CPU exceeds the bound {bound:.2} s"
+        "{cpu:.2} s of CPU exceeds the bound {bound:.2} s: {}",
+        budget_excess_evidence(&run, startup_cpu)
     );
     assert!(
         free_cpu > cpu,
