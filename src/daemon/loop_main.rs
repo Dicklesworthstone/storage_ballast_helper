@@ -23436,6 +23436,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn stalled_recovery_release_renews_without_blocking_pressure_and_cancels_before_unlink() {
         for cancel in [false, true] {
             let (mut fixture, mount) = recovery_reserve_fixture();
@@ -23462,6 +23463,7 @@ mod tests {
                 blocked: mount.to_path_buf(),
                 started: entered_tx,
                 release: release_rx,
+                signal_from: Some("sbh-ballast-release"),
             });
             let tick = quarantine_tick(PressureLevel::Critical, mount);
             let (scan_tx, scan_rx) = bounded(4);
@@ -24738,6 +24740,7 @@ mod tests {
             blocked: daemon.config.paths.ballast_dir.clone(),
             started: entered_tx,
             release: release_rx,
+            signal_from: None,
         });
         daemon.ballast_coordinator = BallastPoolCoordinator::discover_inner(
             &daemon.config.ballast,
@@ -24926,6 +24929,11 @@ mod tests {
         blocked: PathBuf,
         started: Sender<()>,
         release: Receiver<()>,
+        /// Every worker that probes `blocked` stalls, but only this thread's
+        /// probe reports `started`. Other workers (the quarantine sweep) probe
+        /// the same mount and would otherwise report a stall that has not
+        /// happened in the worker under test (bd-1yxo).
+        signal_from: Option<&'static str>,
     }
 
     #[cfg(unix)]
@@ -24944,7 +24952,12 @@ mod tests {
         fn fs_stats(&self, path: &Path) -> Result<crate::platform::pal::FsStats> {
             self.require_worker();
             if path == self.blocked {
-                let _ = self.started.try_send(());
+                if self
+                    .signal_from
+                    .is_none_or(|name| std::thread::current().name() == Some(name))
+                {
+                    let _ = self.started.try_send(());
+                }
                 let _ = self.release.recv();
             }
             self.inner.fs_stats(path)
@@ -25356,6 +25369,7 @@ mod tests {
             blocked: blocked.clone(),
             started: started_tx,
             release: release_rx,
+            signal_from: None,
         });
         daemon.config.scanner.root_paths = vec![blocked.clone(), healthy.clone()];
         *daemon.shared_scanner_config.write() = daemon.config.scanner.clone();
@@ -25840,6 +25854,7 @@ mod tests {
             blocked: blocked.clone(),
             started: started_tx,
             release: release_rx,
+            signal_from: None,
         });
         daemon.config.scanner.root_paths = vec![blocked.clone(), healthy.clone()];
         daemon.config.notifications.enabled = false;
@@ -25908,6 +25923,7 @@ mod tests {
                 blocked: blocked.clone(),
                 started: started_tx,
                 release: release_rx,
+                signal_from: None,
             });
             daemon.config.scanner.root_paths = vec![blocked.clone(), healthy.clone()];
             daemon.config.scanner.cross_devices = cross_device;
