@@ -7984,6 +7984,13 @@ impl MonitoringDaemon {
     }
 
     fn publish_behavior_policy(&self) {
+        const DISK_LEVELS: [PressureLevel; 5] = [
+            PressureLevel::Green,
+            PressureLevel::Yellow,
+            PressureLevel::Orange,
+            PressureLevel::Red,
+            PressureLevel::Critical,
+        ];
         // Revoke optional reserve writes at the memory event, including a
         // Critical observation still waiting on behavior hysteresis. Emergency
         // reserve release and explicit operator controls keep their own policy.
@@ -7996,22 +8003,45 @@ impl MonitoringDaemon {
         let gap_blocks_deletion = (observations.holds_recovery()
             || (observations.initialized && observations.observed_level.is_none()))
             && !behavior_allows_delete_dispatch(mode);
-        let previous_memory_level = self.shared_executor_config.behavior_policy.read().1;
+        // A direct-prune pass holds a filesystem's cleanup authority, which is
+        // the cell's cleanup action. A memory row that changes only scan,
+        // ballast or notify posture leaves that authority intact: the v0.6
+        // rows share one cleanup column, and revoking on every row change
+        // ended 4 of 7 trj passes in a day at brief Normal -> Warn PSI blips
+        // (bd-ayby).
+        let (previous_memory_level, previous_cleanup) = {
+            let published = self.shared_executor_config.behavior_policy.read();
+            (
+                published.1,
+                DISK_LEVELS.map(|level| published.0.mode_for(published.1, level).cleanup_action),
+            )
+        };
+        let cleanup_authority_changed = previous_memory_level != self.behavior_state.memory_level
+            && DISK_LEVELS
+                .into_iter()
+                .zip(previous_cleanup)
+                .any(|(level, previous)| {
+                    self.behavior_state
+                        .table()
+                        .mode_for(self.behavior_state.memory_level, level)
+                        .cleanup_action
+                        != previous
+                });
         let new_gap_veto = gap_blocks_deletion
             && !self
                 .shared_executor_config
                 .observation_gap_blocks_deletion
                 .load(Ordering::Acquire);
-        if previous_memory_level != self.behavior_state.memory_level || new_gap_veto {
-            // Neither a memory event nor newly unresolved pressure may leave
-            // an old direct-prune pass authorized until the next disk tick.
-            self.rch_staging.stop_running_pass(
-                if previous_memory_level == self.behavior_state.memory_level {
-                    "observation_gap"
-                } else {
+        if cleanup_authority_changed || new_gap_veto {
+            // Neither a memory event that changes cleanup authority nor newly
+            // unresolved pressure may leave an old direct-prune pass
+            // authorized until the next disk tick.
+            self.rch_staging
+                .stop_running_pass(if cleanup_authority_changed {
                     "memory_level_changed"
-                },
-            );
+                } else {
+                    "observation_gap"
+                });
         }
         self.shared_executor_config.set_behavior_policy_mode(
             self.behavior_state.table(),
@@ -27881,6 +27911,28 @@ mod tests {
     #[test]
     fn applied_memory_changes_revoke_staging_without_a_new_disk_tick() {
         let mut fixture = RegretDaemonFixture::new();
+        // Only a row change that alters cleanup authority revokes (bd-ayby):
+        // this matrix narrows Normal at Red to identification, so Warn holds
+        // different authority there. The comparison covers every disk level
+        // a running pass's filesystems could be at.
+        let mut behavior = crate::daemon::policy::BehaviorConfig {
+            preset: crate::daemon::policy::BehaviorPreset::Custom,
+            ..crate::daemon::policy::BehaviorConfig::default()
+        };
+        behavior.cells.insert(
+            "normal_red".to_string(),
+            crate::daemon::policy::BehaviorCellConfig {
+                scan: crate::daemon::policy::ScanAggressiveness::Normal,
+                cleanup: crate::daemon::policy::CleanupAction::IdentifyOnly,
+                ballast: crate::daemon::policy::BallastAction::None,
+                notify: crate::daemon::policy::NotificationPriority::Low,
+            },
+        );
+        fixture.daemon.behavior_state = PressureBehaviorState::new(
+            BehaviorDispatchTable::from_config(&behavior).unwrap(),
+            MemoryPressureLevel::Normal,
+            PressureLevel::Critical,
+        );
         fixture.daemon.update_behavior_mode(
             MemoryPressureLevel::Normal,
             PressureLevel::Critical,
@@ -27909,6 +27961,34 @@ mod tests {
             &mut withdraw,
             "memory_level_changed",
         );
+    }
+
+    /// bd-ayby: in the default matrix every memory row shares one cleanup
+    /// column, so a Normal -> Warn -> Normal PSI blip changes no pass's
+    /// authority. 4 of 7 trj passes in a day ended at such blips.
+    #[cfg(unix)]
+    #[test]
+    fn memory_changes_that_keep_cleanup_authority_keep_a_running_pass() {
+        let mut fixture = RegretDaemonFixture::new();
+        fixture.daemon.update_behavior_mode(
+            MemoryPressureLevel::Normal,
+            PressureLevel::Critical,
+            "startup",
+            Duration::ZERO,
+        );
+        crate::daemon::rch_staging::tests::assert_monitor_keeps_pass(&mut |tier| {
+            std::mem::swap(&mut fixture.daemon.rch_staging, tier);
+            for memory in [MemoryPressureLevel::Warn, MemoryPressureLevel::Normal] {
+                fixture.daemon.update_behavior_mode(
+                    memory,
+                    PressureLevel::Critical,
+                    "startup",
+                    Duration::ZERO,
+                );
+                assert_eq!(fixture.daemon.behavior_state.memory_level, memory);
+            }
+            std::mem::swap(&mut fixture.daemon.rch_staging, tier);
+        });
     }
 
     #[cfg(unix)]

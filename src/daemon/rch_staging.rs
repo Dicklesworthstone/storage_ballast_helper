@@ -1898,6 +1898,32 @@ pub(super) mod tests {
         assert!(calls[4].ends_with("--project=clean --execute"), "{calls:?}");
     }
 
+    /// The counterpart: a monitor event that leaves the pass's authority
+    /// intact does not stop it, and the paused pass resumes to its prune.
+    pub(in crate::daemon) fn assert_monitor_keeps_pass(
+        observe: &mut impl FnMut(&mut RchStagingTier),
+    ) {
+        let mut pass = PausedPass::new(PressureLevel::Critical);
+        let config = pass.config.clone();
+        observe(&mut pass.tier);
+        pass.tick(
+            &config,
+            &mount_at(PressureLevel::Critical),
+            ActiveMode::Enforce,
+        );
+        assert_eq!(pass.tier.stop_reason(), None, "bd-ayby");
+        pass.release();
+        pass.wait_for_exit();
+        assert!(!pass.tier.running.load(Ordering::Acquire));
+        let calls = calls(&pass.root);
+        assert!(
+            calls
+                .iter()
+                .any(|call| call.ends_with("--project=clean --execute")),
+            "the kept pass must reach its prune: {calls:?}"
+        );
+    }
+
     pub(in crate::daemon) fn with_forecast_pass(
         finished_before_observation: bool,
         observe: &mut impl FnMut(&mut RchStagingTier, bool),
