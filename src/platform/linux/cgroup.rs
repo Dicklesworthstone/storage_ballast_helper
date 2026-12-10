@@ -29,7 +29,13 @@ const STAT_BYTES: usize = 16 * 1024;
 const TOTAL_BYTES: usize = 3 * 1024 * 1024;
 const MAX_READS: usize = 512;
 const MAX_ANCESTORS: usize = 32;
-const SCAN_TIME: Duration = Duration::from_millis(100);
+/// Wall-clock bound for one whole observation. sbh.service runs under a CPU
+/// quota (cpu.max 100000/100000 on the fleet), and once its threads use a CFS
+/// period's quota every thread waits for the next period: measured stalls
+/// average 73 ms, hundreds per hour. At 100 ms, one stall plus the reads
+/// timed the observation out and refused the RAM log mirror (bd-0b7u). The
+/// logger rechecks at most once a second, on its own thread.
+const SCAN_TIME: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Copy)]
 enum Source {
@@ -286,10 +292,14 @@ fn inspect(access: &impl Access, include_swap: bool) -> io::Result<Vec<Constrain
     if !reached_root {
         return Err(invalid("cgroup hierarchy root was not observed"));
     }
-    // A migration or mount-table change invalidates the entire observation.
-    // Counter samples are not cached across admissions or interpreted as leases.
+    // A migration or a change to a cgroup2 mount invalidates the entire
+    // observation. Other mounts are not compared: on a host whose datasets,
+    // overlays or namespaces mount and unmount all the time, a whole-table
+    // comparison refused most observations (bd-0b7u). Counter samples are not
+    // cached across admissions or interpreted as leases.
     if observation.read(Path::new(MEMBERSHIP), MEMBERSHIP_BYTES, Source::Proc)? != membership
-        || observation.read(Path::new(MOUNTS), MOUNT_BYTES, Source::Proc)? != mounts
+        || cgroup2_records(&observation.read(Path::new(MOUNTS), MOUNT_BYTES, Source::Proc)?)?
+            != cgroup2_records(&mounts)?
     {
         return Err(invalid(
             "cgroup membership or mounts changed during observation",
@@ -558,11 +568,14 @@ fn unescape(raw: &[u8]) -> io::Result<PathBuf> {
     path(&decoded)
 }
 
-fn hierarchy_mount(raw: &[u8], member: &Path) -> io::Result<PathBuf> {
+/// The cgroup2 records of a mount table, in table order, each split at its
+/// " - " separator: (fields before it, the whole record). Every record is
+/// still bounded and must parse, so a malformed table fails as before.
+fn cgroup2_records(raw: &[u8]) -> io::Result<Vec<(&[u8], &[u8])>> {
     if raw.len() > MOUNT_BYTES || !raw.ends_with(b"\n") {
         return Err(invalid("mountinfo is oversized or truncated"));
     }
-    let mut selected = None;
+    let mut records = Vec::new();
     for (index, line) in raw[..raw.len() - 1]
         .split(|byte| *byte == b'\n')
         .enumerate()
@@ -574,10 +587,17 @@ fn hierarchy_mount(raw: &[u8], member: &Path) -> io::Result<PathBuf> {
             .windows(3)
             .position(|part| part == b" - ")
             .ok_or_else(|| invalid("invalid mountinfo record"))?;
-        if line[separator + 3..].split(|byte| *byte == b' ').next() != Some(b"cgroup2") {
-            continue;
+        if line[separator + 3..].split(|byte| *byte == b' ').next() == Some(b"cgroup2") {
+            records.push((&line[..separator], line));
         }
-        let mut fields = line[..separator].split(|byte| *byte == b' ');
+    }
+    Ok(records)
+}
+
+fn hierarchy_mount(raw: &[u8], member: &Path) -> io::Result<PathBuf> {
+    let mut selected = None;
+    for (head, _) in cgroup2_records(raw)? {
+        let mut fields = head.split(|byte| *byte == b' ');
         let root = unescape(
             fields
                 .nth(3)
@@ -804,6 +824,44 @@ mod tests {
         }
     }
 
+    /// Mounts elsewhere on the host (ZFS datasets, overlays, network
+    /// namespaces) coming and going between the two mountinfo reads keep the
+    /// observation; a cgroup2 mount appearing or changing, or a malformed
+    /// table, still refuses it (bd-0b7u).
+    #[test]
+    fn unrelated_mount_churn_keeps_the_observation_but_cgroup2_changes_refuse() {
+        const DATASET: &str = "40 25 0:50 / /tank/a rw,relatime - zfs tank/a rw\n";
+        const OVERLAY: &str = "41 25 0:51 / /var/lib/docker/x/merged rw - overlay overlay rw\n";
+        let table = |rest: &str| format!("{MOUNT}{rest}").into_bytes();
+        let observe = |second: Vec<u8>| {
+            let mut fixture = Fixture::default();
+            fixture.scope("/cg/service", 10, b"max\n", b"100\n");
+            fixture.put(MOUNTS, &table(DATASET));
+            fixture.replacement = Some((MOUNTS.into(), 2, second));
+            let headroom = headroom_with(&fixture);
+            assert_eq!(fixture.calls(MOUNTS), 2);
+            headroom.map(|headroom| headroom.map(|headroom| headroom.available_bytes()))
+        };
+        assert_eq!(observe(table(DATASET)).unwrap(), Some(90));
+        // The dataset unmounted and an overlay mounted during the observation.
+        assert_eq!(observe(table(OVERLAY)).unwrap(), Some(90));
+        assert_eq!(observe(table("")).unwrap(), Some(90));
+        for second in [
+            table(&format!(
+                "{DATASET}42 25 0:60 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n"
+            )),
+            format!("36 25 0:32 / /cg ro,nosuid,nodev,noexec - cgroup2 cgroup rw\n{DATASET}")
+                .into_bytes(),
+            table("not a mountinfo record\n"),
+        ] {
+            assert!(
+                observe(second.clone()).is_err(),
+                "{}",
+                String::from_utf8_lossy(&second)
+            );
+        }
+    }
+
     #[test]
     fn byte_headroom_requires_complete_ancestry_within_the_shared_deadline() {
         let mut fixture = Fixture::default();
@@ -815,8 +873,18 @@ mod tests {
             "leaf shortfall does not certify complete ancestry"
         );
 
+        // About a CFS throttle stall across the reads completes (bd-0b7u);
+        // a read stalled past the shared deadline still times out.
         let fixture = Fixture {
-            step: Duration::from_millis(50),
+            step: Duration::from_millis(20),
+            ..Fixture::default()
+        };
+        assert!(headroom_with(&fixture).is_ok());
+        // ...spanning more than the old 100 ms budget.
+        let reads: usize = fixture.reads.borrow().values().sum();
+        assert!(reads * 20 > 100, "{reads} reads");
+        let fixture = Fixture {
+            step: Duration::from_millis(150),
             ..Fixture::default()
         };
         assert_eq!(

@@ -21,6 +21,14 @@ Versions with published GitHub Release assets are marked **[release]**. Versions
   `memory_level_changed`, `pressure_observations_lost`, `shutdown`, or
   `policy_or_recovery_hold` when a recovery hold or the policy engine stopped
   it). The first reason given wins.
+- **The RAM log mirror is no longer refused by unrelated mount churn or CPU
+  throttling** (bd-0b7u). Before mirroring the log into RAM, sbh observes its
+  cgroup's memory limits. That observation failed when any mount on the host
+  changed while it ran (ZFS datasets, overlays and network namespaces churn
+  all the time on some hosts), and when it took over 100 ms of wall time,
+  which one CFS throttle stall of sbh.service's CPU quota can cause. It now
+  compares only the cgroup2 mount records between its two reads, and allows
+  500 ms. On 0.9.1 these refusals came to 13 a day on one host and 5 on another.
 
 ## v0.9.2 **[release]**
 
