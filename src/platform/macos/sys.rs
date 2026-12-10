@@ -8,6 +8,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, Cursor, Read};
 use std::os::unix::ffi::OsStringExt;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::thread;
@@ -18,7 +19,7 @@ use std::sync::{OnceLock, mpsc};
 
 use nix::mount::MntFlags;
 use nix::sys::statfs::{Statfs, statfs as nix_statfs};
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use plist::Value;
 
 static CHILD_SPAWNS_TOTAL: AtomicU64 = AtomicU64::new(0);
@@ -55,6 +56,9 @@ const MOUNTED_FILESYSTEMS_CACHE_TTL: Duration = Duration::from_secs(5);
 const MOUNT_COMMAND_TIMEOUT: Duration = Duration::from_secs(6);
 const MOUNT_COMMAND_FAILURE_BACKOFF: Duration = Duration::from_mins(5);
 const DISKUTIL_APFS_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+/// First wait after a failed `diskutil apfs list`; it doubles per failure in a
+/// row, up to [`APFS_CACHE_TTL`] (bd-rju2).
+const DISKUTIL_FAILURE_BACKOFF_BASE: Duration = Duration::from_secs(30);
 const TMUTIL_LIST_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 const TMUTIL_THIN_COMMAND_TIMEOUT: Duration = Duration::from_mins(2);
 const MACOS_COMMAND_POLL_INTERVAL: Duration = Duration::from_millis(25);
@@ -68,6 +72,7 @@ type MountCommandBackoff = RwLock<Option<Instant>>;
 static APFS_INVENTORY_CACHE: OnceLock<RwLock<Option<(Instant, ApfsInventory)>>> = OnceLock::new();
 static MOUNTED_FILESYSTEMS_CACHE: OnceLock<MountedFilesystemsCache> = OnceLock::new();
 static MOUNT_COMMAND_BACKOFF_UNTIL: OnceLock<MountCommandBackoff> = OnceLock::new();
+static DISKUTIL_GATE: OnceLock<Mutex<DiskutilGate>> = OnceLock::new();
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatfsSnapshot {
@@ -676,10 +681,28 @@ fn parse_mount_command_output(raw: &str) -> Vec<MountCommandEntry> {
         .collect()
 }
 
-fn diskutil_cli_cache_path() -> PathBuf {
-    let tmp = std::env::var_os("TMPDIR").map_or_else(|| PathBuf::from("/tmp"), PathBuf::from);
-    let uid = nix::unistd::getuid().as_raw();
-    tmp.join(format!("sbh-diskutil-{uid}.plist"))
+fn diskutil_cli_cache_path() -> Option<PathBuf> {
+    diskutil_cli_cache_path_for(
+        nix::unistd::geteuid().is_root(),
+        std::env::var_os("TMPDIR"),
+        nix::unistd::getuid().as_raw(),
+    )
+}
+
+/// A per-user `TMPDIR` cache for the CLI. Never for root, and never without
+/// `TMPDIR`: a launchd daemon has none, and the fallback `/tmp` is shared, so
+/// another local user could plant the inventory root reads or a link where
+/// root writes (bd-rju2). Root keeps its cache in its own data directory.
+fn diskutil_cli_cache_path_for(
+    is_root: bool,
+    tmpdir: Option<OsString>,
+    uid: u32,
+) -> Option<PathBuf> {
+    if is_root {
+        return None;
+    }
+    let tmp = PathBuf::from(tmpdir.filter(|dir| !dir.is_empty())?);
+    Some(tmp.join(format!("sbh-diskutil-{uid}.plist")))
 }
 
 fn diskutil_daemon_system_cache_path() -> PathBuf {
@@ -699,10 +722,8 @@ fn diskutil_daemon_user_cache_path() -> Option<PathBuf> {
 }
 
 fn read_cached_diskutil_inventory() -> Option<ApfsInventory> {
-    let mut candidates = vec![
-        diskutil_cli_cache_path(),
-        diskutil_daemon_system_cache_path(),
-    ];
+    let mut candidates: Vec<PathBuf> = diskutil_cli_cache_path().into_iter().collect();
+    candidates.push(diskutil_daemon_system_cache_path());
     if let Some(user_cache) = diskutil_daemon_user_cache_path() {
         candidates.push(user_cache);
     }
@@ -731,8 +752,9 @@ fn read_cached_diskutil_inventory() -> Option<ApfsInventory> {
 }
 
 fn write_cached_diskutil_plist(data: &[u8]) {
-    let cli_path = diskutil_cli_cache_path();
-    write_cache_file_atomically(&cli_path, data);
+    if let Some(cli_path) = diskutil_cli_cache_path() {
+        write_cache_file_atomically(&cli_path, data);
+    }
 
     let daemon_path = diskutil_daemon_system_cache_path();
     if let Some(parent) = daemon_path.parent()
@@ -757,8 +779,22 @@ fn write_cache_file_atomically(path: &Path, data: &[u8]) {
         return;
     }
     let tmp_path = path.with_extension(format!("tmp.{}", std::process::id()));
-    if fs::write(&tmp_path, data).is_ok() {
-        let _ = fs::rename(&tmp_path, path);
+    // Exclusive create: an existing file or link at the temporary name is
+    // never opened, truncated or written through (bd-rju2).
+    let written = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o644)
+        .open(&tmp_path)
+        .and_then(|mut file| std::io::Write::write_all(&mut file, data));
+    match written {
+        Ok(()) => {
+            let _ = fs::rename(&tmp_path, path);
+        }
+        Err(error) if error.kind() != io::ErrorKind::AlreadyExists => {
+            let _ = fs::remove_file(&tmp_path);
+        }
+        Err(_) => {}
     }
 }
 
@@ -798,6 +834,14 @@ pub fn apfs_inventory() -> io::Result<ApfsInventory> {
         return Ok(inventory);
     }
 
+    let gate = DISKUTIL_GATE.get_or_init(|| Mutex::new(DiskutilGate::default()));
+    let (stdout, inventory) = gated_diskutil_fetch(gate, Instant::now, run_diskutil_apfs_list)?;
+    write_cached_diskutil_plist(&stdout);
+    *cache.write() = Some((Instant::now(), inventory.clone()));
+    Ok(inventory)
+}
+
+fn run_diskutil_apfs_list() -> io::Result<(Vec<u8>, ApfsInventory)> {
     let mut command = Command::new("/usr/sbin/diskutil");
     command.args(["apfs", "list", "-plist"]);
     let Some(output) = command_output_with_timeout(&mut command, DISKUTIL_APFS_COMMAND_TIMEOUT)?
@@ -814,11 +858,100 @@ pub fn apfs_inventory() -> io::Result<ApfsInventory> {
             String::from_utf8_lossy(&output.stderr).trim()
         )));
     }
-
     let inventory = parse_apfs_inventory(&output.stdout)?;
-    write_cached_diskutil_plist(&output.stdout);
-    *cache.write() = Some((Instant::now(), inventory.clone()));
-    Ok(inventory)
+    Ok((output.stdout, inventory))
+}
+
+/// bd-rju2: at most one `diskutil apfs list` at a time, and none for a while
+/// after one fails. Every capacity read used to start its own diskutil when the
+/// last one had failed; when diskutil was slower than its timeout (a Mac Studio
+/// with 14 mounted images took ~60 s), each caller blocked 5 s and left a
+/// killed diskutil in uninterruptible wait behind it, which slowed the next
+/// one further. A caller turned away here gets an error at once and falls back
+/// to statfs alone, as it did on any diskutil failure before.
+#[derive(Debug, Default)]
+struct DiskutilGate {
+    in_flight: bool,
+    consecutive_failures: u32,
+    retry_at: Option<Instant>,
+}
+
+impl DiskutilGate {
+    fn admit(&mut self, now: Instant) -> io::Result<()> {
+        if self.in_flight {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "diskutil apfs list -plist is already running",
+            ));
+        }
+        if let Some(retry_at) = self.retry_at
+            && now < retry_at
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!(
+                    "diskutil apfs list -plist failed {} time(s) in a row; next try in {:?}",
+                    self.consecutive_failures,
+                    retry_at.saturating_duration_since(now)
+                ),
+            ));
+        }
+        self.in_flight = true;
+        Ok(())
+    }
+
+    /// Returns the wait armed by a failure.
+    fn finish(&mut self, succeeded: bool, now: Instant) -> Option<Duration> {
+        self.in_flight = false;
+        if succeeded {
+            self.consecutive_failures = 0;
+            self.retry_at = None;
+            return None;
+        }
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        let backoff = diskutil_failure_backoff(self.consecutive_failures);
+        self.retry_at = now.checked_add(backoff);
+        Some(backoff)
+    }
+}
+
+fn diskutil_failure_backoff(consecutive_failures: u32) -> Duration {
+    let shift = consecutive_failures.saturating_sub(1).min(8);
+    DISKUTIL_FAILURE_BACKOFF_BASE
+        .saturating_mul(1u32 << shift)
+        .min(APFS_CACHE_TTL)
+}
+
+/// Clears `in_flight` even if `fetch` unwinds.
+struct DiskutilGateRelease<'a> {
+    gate: &'a Mutex<DiskutilGate>,
+    armed: bool,
+}
+
+impl Drop for DiskutilGateRelease<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.gate.lock().finish(false, Instant::now());
+        }
+    }
+}
+
+fn gated_diskutil_fetch<T>(
+    gate: &Mutex<DiskutilGate>,
+    clock: impl Fn() -> Instant,
+    fetch: impl FnOnce() -> io::Result<T>,
+) -> io::Result<T> {
+    gate.lock().admit(clock())?;
+    let mut release = DiskutilGateRelease { gate, armed: true };
+    let result = fetch();
+    release.armed = false;
+    let backoff = gate.lock().finish(result.is_ok(), clock());
+    if let (Err(error), Some(backoff)) = (&result, backoff) {
+        eprintln!(
+            "[sbh] warning: {error}; APFS capacity metadata unavailable, statfs only; not running diskutil again for {backoff:?}"
+        );
+    }
+    result
 }
 
 pub fn local_time_machine_snapshots(
@@ -2495,5 +2628,134 @@ com.apple.os.update-abc
             spawns, 0,
             "mounted_filesystems must spawn zero child processes in the hot path (was {spawns})"
         );
+    }
+    /// bd-rju2: one diskutil at a time; after a failure none until the backoff
+    /// ends, doubling per failure up to the inventory TTL; success resets it.
+    #[test]
+    fn diskutil_gate_runs_one_at_a_time_and_backs_off_after_failures() {
+        use super::{APFS_CACHE_TTL, DiskutilGate, gated_diskutil_fetch};
+        use parking_lot::Mutex;
+        use std::cell::Cell;
+        use std::io;
+
+        let start = Instant::now();
+        let now = Cell::new(start);
+        let clock = || now.get();
+        let gate = Mutex::new(DiskutilGate::default());
+        let calls = Cell::new(0u32);
+        let fail = || -> io::Result<u32> {
+            calls.set(calls.get() + 1);
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "diskutil timed out",
+            ))
+        };
+        let succeed = || -> io::Result<u32> {
+            calls.set(calls.get() + 1);
+            Ok(7)
+        };
+
+        // A caller arriving while one is in flight never starts another.
+        let nested = gated_diskutil_fetch(&gate, clock, || {
+            calls.set(calls.get() + 1);
+            let inner = gated_diskutil_fetch(&gate, clock, succeed);
+            assert_eq!(inner.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+            Ok(1)
+        });
+        assert_eq!(nested.unwrap(), 1);
+        assert_eq!(
+            calls.get(),
+            1,
+            "the in-flight caller ran; the second did not"
+        );
+
+        // Failures back off 30 s, 60 s, 120 s, ... capped at the TTL.
+        let mut expected = Duration::from_secs(30);
+        for failure in 1..=6u32 {
+            assert!(gated_diskutil_fetch(&gate, clock, fail).is_err());
+            let ran = calls.get();
+            now.set(now.get() + expected.saturating_sub(Duration::from_secs(1)));
+            let refused = gated_diskutil_fetch(&gate, clock, succeed).unwrap_err();
+            assert_eq!(
+                refused.kind(),
+                io::ErrorKind::WouldBlock,
+                "failure {failure}"
+            );
+            assert_eq!(
+                calls.get(),
+                ran,
+                "no diskutil during the backoff (failure {failure})"
+            );
+            now.set(now.get() + Duration::from_secs(1));
+            expected = (expected * 2).min(APFS_CACHE_TTL);
+        }
+        assert_eq!(expected, APFS_CACHE_TTL);
+
+        // The next allowed call succeeds and clears the backoff.
+        assert_eq!(gated_diskutil_fetch(&gate, clock, succeed).unwrap(), 7);
+        assert!(gated_diskutil_fetch(&gate, clock, fail).is_err());
+        now.set(now.get() + Duration::from_secs(30));
+        assert_eq!(gated_diskutil_fetch(&gate, clock, succeed).unwrap(), 7);
+    }
+
+    /// A fetch that unwinds still releases the gate.
+    #[test]
+    fn diskutil_gate_is_released_when_the_fetch_panics() {
+        use super::{DiskutilGate, gated_diskutil_fetch};
+        use parking_lot::Mutex;
+        use std::io;
+
+        let gate = Mutex::new(DiskutilGate::default());
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = gated_diskutil_fetch(&gate, Instant::now, || -> io::Result<()> {
+                panic!("fetch panicked")
+            });
+        }));
+        assert!(unwound.is_err());
+        assert!(!gate.lock().in_flight);
+    }
+
+    /// bd-rju2: the CLI cache lives in a per-user TMPDIR only; root and a
+    /// process without TMPDIR (a launchd daemon) use no shared temp path.
+    #[test]
+    fn diskutil_cli_cache_is_never_in_a_shared_temp_dir() {
+        use super::diskutil_cli_cache_path_for;
+        let private = OsString::from("/var/folders/ab/cd/T/");
+        assert_eq!(
+            diskutil_cli_cache_path_for(false, Some(private), 501),
+            Some(Path::new("/var/folders/ab/cd/T/sbh-diskutil-501.plist").to_path_buf())
+        );
+        assert_eq!(diskutil_cli_cache_path_for(false, None, 501), None);
+        assert_eq!(
+            diskutil_cli_cache_path_for(false, Some(OsString::new()), 501),
+            None
+        );
+        assert_eq!(
+            diskutil_cli_cache_path_for(true, Some(OsString::from("/tmp")), 0),
+            None
+        );
+    }
+
+    /// bd-rju2: a link at the temporary name is never written through.
+    #[test]
+    fn diskutil_cache_write_never_follows_a_link_at_the_temporary_name() {
+        use super::write_cache_file_atomically;
+        let dir = tempfile::tempdir().unwrap();
+        let victim = dir.path().join("victim");
+        fs::write(&victim, b"keep").unwrap();
+        let cache = dir.path().join("sbh-diskutil-0.plist");
+        let tmp_name = cache.with_extension(format!("tmp.{}", std::process::id()));
+        std::os::unix::fs::symlink(&victim, &tmp_name).unwrap();
+
+        write_cache_file_atomically(&cache, b"inventory");
+
+        assert_eq!(fs::read(&victim).unwrap(), b"keep");
+        assert!(!cache.exists());
+
+        // Without anything at the temporary name the cache is written.
+        fs::remove_file(&tmp_name).unwrap();
+        write_cache_file_atomically(&cache, b"inventory");
+        assert_eq!(fs::read(&cache).unwrap(), b"inventory");
+        assert!(!tmp_name.exists());
     }
 }
