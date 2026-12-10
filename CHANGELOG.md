@@ -4,6 +4,42 @@ All notable changes to `storage_ballast_helper` (`sbh`) are documented here.
 
 Versions with published GitHub Release assets are marked **[release]**. Versions without that marker were tagged or referenced in commit messages but not published as GitHub Releases. `scripts/changelog_check.sh --all` audits the markers against GitHub, and `scripts/dsr_release.sh publish` refuses to publish a tag that has no section here. Commit links point to the canonical repository at `https://github.com/Dicklesworthstone/storage_ballast_helper`.
 
+## v0.9.4 **[release]**
+
+Compare: [`v0.9.3...v0.9.4`](https://github.com/Dicklesworthstone/storage_ballast_helper/compare/v0.9.3...v0.9.4)
+
+Two fixes to the rch staging tier, both found with the stop reasons 0.9.3
+added. The tier refuses an rch too old to keep source custody, which could
+remove source content rch had retained, and a brief memory-pressure reading no
+longer ends a pass whose cleanup authority it does not change.
+
+### Fixed
+
+- **The rch staging tier never runs an rch that predates source custody**
+  (bd-ttxc). The tier carries out rch's own plan: `rch cache clean` dry runs,
+  then `--execute` per project. rch keeps source-content containers, including
+  retained pairs, and retention-held trees out of `cache clean` from 2.1.38.
+  Older releases plan them as ordinary staging and remove them. Hosts whose
+  root-visible rch was 2.1.37 lost retained source content this way, even
+  where the build workers had been upgraded. Admission now runs `rch --version`
+  on each trusted candidate. It refuses one older than 2.1.38, or whose
+  version cannot be read, and says why in the existing "no usable rch" note.
+  A refused rch runs nothing.
+- **A memory-pressure blip no longer ends an rch staging pass** (bd-ayby).
+  Every applied change of the memory row stopped a running pass. In the
+  default matrix all memory rows share one cleanup column, so the stop removed
+  no authority. A pass now stops on a memory change only when that change
+  alters the cleanup action at some disk level. On one host, 4 of 7 passes in
+  a day had ended this way, each having listed no trees. The brief Warn
+  readings there came mostly from sbh.service's own cgroup reclaiming at its
+  memory limit; they still lighten the scan.
+
+### Tests
+
+- The CPU-budget daemon test names where an excess went when it fails
+  (bd-skat). A release-worker test waits for the worker's own stall rather
+  than the first stall on the mount (bd-1yxo).
+
 ## v0.9.3 **[release]**
 
 Compare: [`v0.9.2...v0.9.3`](https://github.com/Dicklesworthstone/storage_ballast_helper/compare/v0.9.2...v0.9.3)
