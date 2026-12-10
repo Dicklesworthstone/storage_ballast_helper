@@ -44,7 +44,9 @@ longer flap their mount's alert.
   point (a bind alias) was dropped, taking its mount out of that tick, so an
   uncovered alert there alternated with "pressure on ... cleared" every 0.5 to
   1 s. That mount now uses the newer reading's counters for the tick; with no
-  current reading of the filesystem it still fails.
+  current reading of the filesystem it still fails. Only a mount point of the
+  same size borrows them: a same-device mount with its own capacity (a project
+  quota directory) is a separate capacity domain and fails that tick as before.
 - **`explain --why-not` names why a tree is opaque** (bd-t73s). The note said
   only "part of an opaque tree (SignalOnly)"; it now carries the reason too,
   for example "target-like directory lacks cargo/temp context".

@@ -39,8 +39,14 @@ impl FsStatsSample {
     /// quarantine sweep, on nearly every tick (bd-3ljr: 3443 resets in 10 h
     /// on one host). Its identity is the binding alone.
     pub fn same_filesystem_as(&self, other: &Self) -> bool {
-        (self.stats.total_bytes == other.stats.total_bytes || self.has_pooled_capacity())
-            && self.same_mount_binding_as(other)
+        self.same_capacity_as(other) && self.same_mount_binding_as(other)
+    }
+
+    /// The same capacity domain: equal total size, or a pool whose reported
+    /// size floats. Two mount points of one device can differ (a project
+    /// quota directory), and then their counters are not interchangeable.
+    pub(crate) fn same_capacity_as(&self, other: &Self) -> bool {
+        self.stats.total_bytes == other.stats.total_bytes || self.has_pooled_capacity()
     }
 
     /// Whether the reported total size floats with a shared storage pool.

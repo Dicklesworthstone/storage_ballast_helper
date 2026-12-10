@@ -10340,7 +10340,10 @@ impl MonitoringDaemon {
         // of the tick's responses, so an uncovered alert there alternated
         // with "cleared" as the cache ages leapfrogged (bd-svk7). With no
         // current reading of the filesystem this tick it still fails: an
-        // older reading never stands in for newer pressure.
+        // older reading never stands in for newer pressure. Only a reading
+        // of the same capacity lends its counters: a same-device mount with
+        // its own size (a quota directory) is a different capacity domain,
+        // and its size changing would read as a different filesystem.
         for (path, sample) in behind_alias {
             let key = PressureObservationKey::of(&sample);
             let newer = stats_by_mount
@@ -10348,6 +10351,7 @@ impl MonitoringDaemon {
                 .filter(|current| {
                     current.collected_at > sample.collected_at
                         && PressureObservationKey::of(current) == key
+                        && current.same_capacity_as(&sample)
                 })
                 .max_by_key(|current| current.collected_at)
                 .cloned();
@@ -27445,6 +27449,74 @@ mod tests {
             );
             assert!(stats.is_empty());
             assert_eq!(failures.len(), 2, "{failures:?}");
+        }
+    }
+
+    /// A same-device mount with its own capacity (a project quota directory,
+    /// or the e2e's injected table) is not a bind alias. Behind the other
+    /// reading it fails that tick, as before bd-svk7, and never takes the
+    /// other's counters: a changed size reads as a different filesystem and
+    /// reset its monitor and controller (special_locations e2e, 0.9.2 gate).
+    #[cfg(unix)]
+    #[test]
+    fn a_same_device_mount_with_its_own_capacity_never_takes_anothers_counters() {
+        let (mut fixture, mount, _, other) = recovery_reserve_alias_fixture();
+        let daemon = &mut fixture.daemon;
+        let base = daemon
+            .fs_collector
+            .collect_admission_sample(&mount)
+            .unwrap();
+        let mut quota = daemon
+            .fs_collector
+            .collect_admission_sample(&other)
+            .unwrap();
+        assert_eq!(
+            PressureObservationKey::of(&base),
+            PressureObservationKey::of(&quota)
+        );
+        quota.stats.total_bytes = base.stats.total_bytes / 2;
+        quota.stats.available_bytes = quota.stats.total_bytes / 4;
+        quota.stats.free_bytes = quota.stats.available_bytes;
+        let quota_total = quota.stats.total_bytes;
+        let quota_mount = quota.stats.mount_point.clone();
+        let start = Instant::now().checked_sub(Duration::from_secs(20)).unwrap();
+        let at = |sample: &FsStatsSample, second: u64| {
+            let mut sample = sample.clone();
+            sample.collected_at = start + Duration::from_secs(second);
+            sample
+        };
+        for tick in 1..=6_u64 {
+            // As in the bind-alias test, the second mount's reading is behind
+            // the one accepted on the tick before on ticks 2 and 5.
+            let behind = tick % 3 == 2;
+            daemon
+                .pressure_observation_recovery
+                .begin_tick(&[other.clone(), mount.clone()]);
+            let (stats, failures) = daemon.accept_pressure_samples(
+                &[other.clone(), mount.clone()],
+                vec![Ok(at(&quota, tick - tick % 3)), Ok(at(&base, tick))],
+            );
+            assert_eq!(
+                failures.len(),
+                usize::from(behind),
+                "tick {tick}: {failures:?}"
+            );
+            assert_eq!(
+                stats
+                    .get(&quota_mount)
+                    .map(|sample| sample.stats.total_bytes),
+                (!behind).then_some(quota_total),
+                "tick {tick}"
+            );
+            daemon
+                .evaluate_pressure_samples(stats, Instant::now())
+                .unwrap();
+            let observed = daemon
+                .mount_monitors
+                .get(&quota_mount)
+                .and_then(|monitor| monitor.last_observation.as_ref())
+                .map(|observation| observation.sample.stats.total_bytes);
+            assert_eq!(observed, Some(quota_total), "tick {tick}");
         }
     }
 
