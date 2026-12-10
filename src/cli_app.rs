@@ -19507,19 +19507,39 @@ fn run_check(cli: &Cli, args: &CheckArgs) -> Result<(), CliError> {
     // failure of its own once the plain threshold passes (Check 2.7).
     let observed_at = chrono::Utc::now();
     let daemon_state = read_live_daemon_state(&config.paths.state_file, observed_at, None);
-    let unprotected = daemon_state.as_ref().ok().and_then(|state| {
+    // The verdict binds to this mount only through the daemon's current rate
+    // for it. Without one (just after a start, after a stall, on a mount it
+    // does not observe) the verdict is reported as unverified, with why,
+    // instead of vanishing; it is not the exit-1 condition below (bd-2k81).
+    let reported = daemon_state.as_ref().ok().and_then(|state| {
         let incident = unprotected_pressure_at(state, &capacity.mount_point, observed_at)?;
-        check_mount_rate(state, &check_path, &capacity, observed_at).ok()?;
-        Some(incident)
+        let unverified = check_mount_rate(state, &check_path, &capacity, observed_at).err();
+        Some((incident, unverified))
     });
-    let unprotected_json = unprotected.as_ref().map_or(Value::Null, |u| {
+    let unprotected = reported
+        .as_ref()
+        .and_then(|(incident, unverified)| unverified.is_none().then_some(incident));
+    let unprotected_json = reported.as_ref().map_or(Value::Null, |(u, unverified)| {
         json!({
             "reason": UNPROTECTED_PRESSURE,
             "level": u.level,
             "reclaim_capability": u.capability,
             "allowed": args.allow_unprotected,
+            "verified": unverified.is_none(),
+            "why_unverified": unverified,
         })
     });
+    if let Some((u, Some(why))) = &reported
+        && output_mode(cli) == OutputMode::Human
+    {
+        eprintln!(
+            "sbh: note: the daemon reports nothing to reclaim on {} at {} \
+             (reclaim_capability={}), but {why}; not treated as unprotected",
+            capacity.mount_point.display(),
+            u.level,
+            u.capability,
+        );
+    }
 
     // Check 2: percentage threshold.
     if free_pct < threshold_pct {

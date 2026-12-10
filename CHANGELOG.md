@@ -4,6 +4,16 @@ All notable changes to `storage_ballast_helper` (`sbh`) are documented here.
 
 Versions with published GitHub Release assets are marked **[release]**. Versions without that marker were tagged or referenced in commit messages but not published as GitHub Releases. `scripts/changelog_check.sh --all` audits the markers against GitHub, and `scripts/dsr_release.sh publish` refuses to publish a tag that has no section here. Commit links point to the canonical repository at `https://github.com/Dicklesworthstone/storage_ballast_helper`.
 
+## Unreleased
+
+- **`sbh check` reports an unbound unprotected verdict as unverified**
+  (bd-2k81). The daemon's "nothing to reclaim" verdict for the checked mount
+  counted only when the daemon also held a current rate for that mount; with
+  none (just after a start, after a stall, on a mount it does not observe)
+  the verdict vanished from the output. It now appears in the JSON with
+  `"verified": false` and `"why_unverified"`, and a human-mode note on stderr
+  says why; it still does not make the check fail.
+
 ## v0.9.2 **[release]**
 
 Compare: [`v0.9.1...v0.9.2`](https://github.com/Dicklesworthstone/storage_ballast_helper/compare/v0.9.1...v0.9.2)

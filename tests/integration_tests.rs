@@ -339,6 +339,132 @@ fn check_predict_keeps_collapsed_bounds_conservative_without_claiming_zero_runwa
     );
 }
 
+/// bd-2k81: the daemon's unprotected-pressure verdict binds to the checked
+/// mount only through its current rate for that mount. Without one it is
+/// reported as unverified, with why, never as null, and it is not the exit-1
+/// unprotected condition; bound to a current rate it still fails the check.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn check_reports_an_unbound_unprotected_verdict_as_unverified() {
+    use storage_ballast_helper::core::config::PathsConfig;
+    use storage_ballast_helper::daemon::self_monitor::DaemonLock;
+    use storage_ballast_helper::scanner::walker::identity_for_path;
+
+    const TOTAL_BYTES: u64 = 100_000_000_000;
+    let fixture = tempfile::tempdir().unwrap();
+    let mount = fs::canonicalize(fixture.path()).unwrap();
+    let mount_key = mount.to_string_lossy().into_owned();
+    let identity = identity_for_path(&mount, true).unwrap();
+    let observation = |age: chrono::Duration| {
+        serde_json::json!({
+            "device_id": identity.device_id,
+            "mount_inode": identity.inode,
+            "total_bytes": TOTAL_BYTES,
+            "observed_at_unix_ms": (chrono::Utc::now() - age).timestamp_millis(),
+        })
+    };
+    let config = Config::with_paths(PathsConfig {
+        config_file: mount.join("config.toml"),
+        ballast_dir: mount.join("ballast"),
+        state_file: mount.join("state.json"),
+        sqlite_db: mount.join("activity.sqlite3"),
+        jsonl_log: mount.join("activity.jsonl"),
+    });
+    fs::write(&config.paths.config_file, toml::to_string(&config).unwrap()).unwrap();
+    let table = serde_json::json!({
+        "mounts": [{
+            "path": &mount,
+            "fs_type": "ext4",
+            "total": TOTAL_BYTES,
+            "free": 80_000_000_000_u64,
+        }],
+    })
+    .to_string();
+    // A live daemon: this process holds the lock and publishes as its pid.
+    let _lock = DaemonLock::acquire(&config.paths.state_file).unwrap();
+    let publish = |rates: Value| {
+        fs::write(
+            &config.paths.state_file,
+            serde_json::to_vec(&serde_json::json!({
+                "schema_version": 2,
+                "last_updated": chrono::Utc::now().to_rfc3339(),
+                "pid": std::process::id(),
+                "mount_controllers": [{
+                    "mount": &mount_key, "state": "observe_only",
+                    "idle_reason": "no_root_path_on_device", "surface": "none",
+                    "level": "orange", "urgency": 0.9, "reclaim_capability": "none"
+                }],
+                "rates": rates,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    };
+    let run = |json: bool| {
+        let mut command = Command::new(common::sbh_bin_path());
+        command
+            .arg("--config")
+            .arg(&config.paths.config_file)
+            .env("SBH_TEST_MODE", "1")
+            .env("SBH_TEST_FS_STATS", &table)
+            .env("SBH_OUTPUT_FORMAT", "human");
+        if json {
+            command.arg("--json");
+        }
+        command
+            .args(["check", "--target-free", "0"])
+            .arg(&mount)
+            .output()
+            .unwrap()
+    };
+    let rate = |observation: Option<Value>| {
+        let mut rate = serde_json::json!({ "bytes_per_sec": 0.0, "confidence": 1.0 });
+        if let Some(observation) = observation {
+            rate["observation"] = observation;
+        }
+        serde_json::json!({ (mount_key.clone()): rate })
+    };
+
+    for (rates, why) in [
+        (serde_json::json!({}), "daemon has no rate for this mount"),
+        (rate(None), "daemon rate lacks mount evidence"),
+        (
+            rate(Some(observation(chrono::Duration::hours(1)))),
+            "filesystem observation expired or target mount changed",
+        ),
+    ] {
+        publish(rates);
+        let output = run(true);
+        let payload: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(output.status.code(), Some(0), "{payload}");
+        assert_eq!(payload["status"], "ok", "{payload}");
+        let unprotected = &payload["unprotected"];
+        assert_eq!(unprotected["reason"], "unprotected_pressure", "{payload}");
+        assert_eq!(unprotected["level"], "orange", "{payload}");
+        assert_eq!(unprotected["reclaim_capability"], "none", "{payload}");
+        assert_eq!(unprotected["verified"], false, "{payload}");
+        assert_eq!(unprotected["why_unverified"], why, "{payload}");
+
+        let human = run(false);
+        let stderr = String::from_utf8_lossy(&human.stderr);
+        assert_eq!(human.status.code(), Some(0), "{stderr}");
+        assert!(stderr.contains(why), "{stderr}");
+        assert!(stderr.contains("not treated as unprotected"), "{stderr}");
+    }
+
+    // Bound to a current rate, the same verdict is the exit-1 condition.
+    publish(rate(Some(observation(chrono::Duration::milliseconds(250)))));
+    let output = run(true);
+    let payload: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(output.status.code(), Some(1), "{payload}");
+    assert_eq!(payload["status"], "unprotected", "{payload}");
+    assert_eq!(payload["unprotected"]["verified"], true, "{payload}");
+    assert!(
+        payload["unprotected"]["why_unverified"].is_null(),
+        "{payload}"
+    );
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn deleted_open_blame_finds_anonymous_allocations_without_daemon_config() {
