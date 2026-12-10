@@ -54591,6 +54591,7 @@ mod tests {
                 r#"#!/bin/sh
 cd "$(dirname "$0")" || exit 2
 case " $* " in
+  " --version ") echo "rch 2.1.40 (commit test)"; exit 0 ;;
   *" --execute "*) echo "$$" > executing.pid; exec sleep 30 ;;
 esac
 cat plan.json

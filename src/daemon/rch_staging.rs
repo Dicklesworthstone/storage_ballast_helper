@@ -97,6 +97,13 @@ const SYSTEM_BINARIES: [&str; 4] = [
 const CHILD_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 /// Activity-log code of a failed rch run.
 const WARNING_CODE: &str = "SBH-RCH-STAGING";
+/// The first rch whose `cache clean` keeps source custody (rch b147b14c,
+/// released in 2.1.38). Older releases plan source-content containers and
+/// retention-held trees as ordinary staging and remove them on `--execute`
+/// (bd-ttxc).
+const MIN_CUSTODY_RCH: (u32, u32, u32) = (2, 1, 38);
+/// Bound on `rch --version` during admission.
+const VERSION_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long a tree must have been idle before the tier prunes it at `level`;
 /// `None` below Orange, where the tier does not run.
@@ -181,8 +188,10 @@ struct RchRunner {
 
 impl RchRunner {
     /// The configured binary, or the first system one that exists; it must be
-    /// trusted ([`trusted_binary`]).
-    fn resolve(config: &Config) -> Result<Self, String> {
+    /// trusted ([`trusted_binary`]) and keep source custody
+    /// ([`Self::keeps_source_custody`]). A refused candidate leaves later
+    /// candidates eligible.
+    fn resolve(config: &Config, stop: &AtomicBool) -> Result<Self, String> {
         let euid = effective_uid();
         let home = std::env::var_os("HOME")
             .map(PathBuf::from)
@@ -207,11 +216,15 @@ impl RchRunner {
             }
             match trusted_binary(candidate, euid) {
                 Ok(binary) => {
-                    return Ok(Self {
+                    let runner = Self {
                         binary,
-                        home,
+                        home: home.clone(),
                         timeout: RCH_TIMEOUT,
-                    });
+                    };
+                    match runner.keeps_source_custody(stop) {
+                        Ok(()) => return Ok(runner),
+                        Err(why) => refused.push(why),
+                    }
                 }
                 Err(why) => refused.push(why),
             }
@@ -224,8 +237,44 @@ impl RchRunner {
                 .join(", ");
             format!("no rch binary at {looked}")
         } else {
-            format!("no trusted rch binary: {}", refused.join("; "))
+            format!("no usable rch binary: {}", refused.join("; "))
         })
+    }
+
+    /// Whether this rch keeps source custody in `cache clean`; otherwise why
+    /// not. Its `--execute` follows its own plan, so an rch that predates
+    /// custody would remove retained source content (bd-ttxc).
+    fn keeps_source_custody(&self, stop: &AtomicBool) -> Result<(), String> {
+        let probe = Self {
+            timeout: VERSION_TIMEOUT,
+            ..self.clone()
+        };
+        let stdout = probe
+            .run(&[OsString::from("--version")], stop)
+            .map_err(|why| format!("{} --version: {why}", self.binary.display()))?;
+        let text = String::from_utf8_lossy(&stdout);
+        let version = rch_version(&text).ok_or_else(|| {
+            format!(
+                "{} --version printed {:?}, not an rch version",
+                self.binary.display(),
+                text.lines()
+                    .next()
+                    .unwrap_or("")
+                    .chars()
+                    .take(80)
+                    .collect::<String>()
+            )
+        })?;
+        if version < MIN_CUSTODY_RCH {
+            let (major, minor, patch) = version;
+            let (min_major, min_minor, min_patch) = MIN_CUSTODY_RCH;
+            return Err(format!(
+                "{} is rch {major}.{minor}.{patch}; rch before \
+                 {min_major}.{min_minor}.{min_patch} prunes source-custody trees",
+                self.binary.display()
+            ));
+        }
+        Ok(())
     }
 
     /// Run rch with `args`; its stdout, or why the run failed. A set `stop`
@@ -317,6 +366,22 @@ fn drain(pipe: Option<impl Read + Send + 'static>) -> mpsc::Receiver<(Vec<u8>, b
             let _ = tx.send((kept, truncated));
         });
     rx
+}
+
+/// The version in `rch --version` output (`rch 2.1.40 (commit ...)`). A
+/// pre-release suffix on the patch number is ignored.
+fn rch_version(text: &str) -> Option<(u32, u32, u32)> {
+    let mut words = text.lines().next()?.split_whitespace();
+    if words.next()? != "rch" {
+        return None;
+    }
+    let mut parts = words.next()?.split('.');
+    let mut number = || -> Option<u32> {
+        let part = parts.next()?;
+        let digits = part.len() - part.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+        part[..digits].parse().ok()
+    };
+    Some((number()?, number()?, number()?))
 }
 
 /// The last line of rch's stderr, for a log line.
@@ -914,7 +979,7 @@ fn probe_admission(
     if probed.is_empty() || stop.load(Ordering::Acquire) {
         return None;
     }
-    let runner = RchRunner::resolve(config);
+    let runner = RchRunner::resolve(config, stop);
     (!stop.load(Ordering::Acquire)).then_some(Admission {
         bases: probed,
         runner,
@@ -1366,6 +1431,7 @@ pub(super) mod tests {
     fn fake_rch(dir: &Path) -> RchRunner {
         let script = format!(
             "#!/bin/sh\n\
+             if [ \"$1\" = --version ]; then echo 'rch 2.1.40 (commit test)'; exit 0; fi\n\
              echo \"$*\" >> '{dir}/calls.log'\n\
              project=''; execute=0; base=''\n\
              for arg in \"$@\"; do\n\
@@ -1391,6 +1457,26 @@ pub(super) mod tests {
             home: dir.to_path_buf(),
             timeout: Duration::from_secs(10),
         }
+    }
+
+    /// An rch stand-in that reports `version` and fails every command.
+    fn failing_rch(version: &str) -> String {
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'rch {version} (commit test)'; exit 0; fi\nexit 1\n"
+        )
+    }
+
+    /// `script` as an executable that passes the production trust checks: it
+    /// sits in a private directory under the test user's home, because /tmp is
+    /// untrusted and system binaries can have foreign owners.
+    fn trusted_rch(script: &str) -> (tempfile::TempDir, PathBuf) {
+        let test_home = std::env::var_os("HOME").expect("test user's home directory");
+        let dir = tempfile::tempdir_in(test_home).unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let runner = script_runner(dir.path(), script);
+        let binary = trusted_binary(&runner.binary, effective_uid())
+            .expect("isolated rch stand-in must pass the production trust checks");
+        (dir, binary)
     }
 
     fn envelope(data: &serde_json::Value) -> String {
@@ -1668,7 +1754,7 @@ pub(super) mod tests {
             // tempfile creates the dir 0777 & !umask: under a group-writable
             // umask (002) the trust check rightly refuses it, so pin the mode.
             fs::set_permissions(rch_dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
-            let runner = script_runner(rch_dir.path(), "#!/bin/sh\nexit 1\n");
+            let runner = script_runner(rch_dir.path(), &failing_rch("2.1.40"));
             let binary = trusted_binary(&runner.binary, effective_uid())
                 .expect("isolated probe executable must pass the production trust checks");
             let mut config = Config::default();
@@ -3122,6 +3208,107 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn rch_version_reads_the_cli_version_line() {
+        assert_eq!(
+            rch_version("rch 2.1.40 (commit 0998b2d04696)\n"),
+            Some((2, 1, 40))
+        );
+        assert_eq!(
+            rch_version("rch 2.1.37 (commit 550f62e7f4d9)"),
+            Some((2, 1, 37))
+        );
+        assert_eq!(rch_version("rch 10.0.3-rc1"), Some((10, 0, 3)));
+        for text in [
+            "rch-wkr 2.1.40 (commit x)",
+            "rch 2.1",
+            "rch two",
+            "",
+            "{\"entries\": []}",
+        ] {
+            assert_eq!(rch_version(text), None, "{text:?}");
+        }
+        assert!((2, 1, 37) < MIN_CUSTODY_RCH && MIN_CUSTODY_RCH <= (2, 1, 38));
+        assert!((2, 2, 0) > MIN_CUSTODY_RCH, "a later minor release");
+        assert!((1, 99, 99) < MIN_CUSTODY_RCH, "an earlier major release");
+    }
+
+    /// bd-ttxc: rch before 2.1.38 plans source-content containers and
+    /// retention-held trees as ordinary staging, and its `--execute` removes
+    /// them. Such an rch is never admitted, so it never runs a dry run or an
+    /// `--execute`; 2.1.38 and later are admitted as before.
+    #[test]
+    fn an_rch_that_predates_source_custody_never_runs() {
+        let (_temp, root) = scratch();
+        let base = root.join("rch");
+        let path = base.join("clean/tree");
+        tree(&path);
+        let logger = Logger::new();
+        let platform: Arc<dyn Platform> = Arc::new(MockPlatform::healthy());
+        let red = HashMap::from([(PathBuf::from("/"), (PressureLevel::Red, 0.8))]);
+        let calls_log = root.join("calls.log");
+        let stand_in = |version: &str| {
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = --version ]; then echo '{version}'; exit 0; fi\n\
+                 echo \"$*\" >> '{log}'\nexit 1\n",
+                log = calls_log.display()
+            )
+        };
+        let admitted = |line: &str| {
+            let (_dir, binary) = trusted_rch(&stand_in(line));
+            let mut config = Config::default();
+            config.scanner.rch_staging_bases = vec![base.clone()];
+            config.scanner.rch_binary = Some(binary);
+            let resolved = RchRunner::resolve(&config, &AtomicBool::new(false));
+            let mut tier = RchStagingTier::default();
+            let now = Instant::now();
+            tick_through_probe(
+                &mut tier,
+                now,
+                &config,
+                &platform,
+                &red,
+                ActiveMode::Enforce,
+                &logger.handle,
+            );
+            let started = tier.started_since(&base, now);
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while tier.running.load(Ordering::Acquire) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            (resolved.map(|_| ()), started)
+        };
+
+        for old in [
+            "rch 2.1.37 (commit 550f62e7f4d9)",
+            "rch 1.0.58",
+            "not rch at all",
+        ] {
+            let (resolved, started) = admitted(old);
+            let why = resolved.expect_err(old);
+            assert!(
+                why.contains("--version printed") || why.contains("prunes source-custody trees"),
+                "{old}: {why}"
+            );
+            assert!(!started, "{old}");
+        }
+        assert!(
+            !calls_log.exists(),
+            "a refused rch ran: {:?}",
+            fs::read_to_string(&calls_log)
+        );
+        let (resolved, started) = admitted("rch 2.1.37 (commit 550f62e7f4d9)");
+        assert!(resolved.unwrap_err().contains("is rch 2.1.37"));
+        assert!(!started);
+
+        for current in ["rch 2.1.38 (commit b)", "rch 2.1.40 (commit 0998b2d04696)"] {
+            let (resolved, started) = admitted(current);
+            assert_eq!(resolved, Ok(()), "{current}");
+            assert!(started, "{current}");
+        }
+        assert!(calls_log.exists(), "an admitted rch runs its dry run");
+    }
+
+    #[test]
     fn a_pass_starts_only_in_enforce_mode_under_pressure_with_a_trusted_rch() {
         let (_temp, root) = scratch();
         let base = root.join("rch");
@@ -3132,9 +3319,10 @@ pub(super) mod tests {
         let yellow = HashMap::from([(PathBuf::from("/"), (PressureLevel::Yellow, 0.3))]);
         let mut config = Config::default();
         config.scanner.rch_staging_bases = vec![base.clone()];
-        // Trusted and present everywhere; as rch it fails, which is enough to
-        // see a pass start.
-        config.scanner.rch_binary = Some(PathBuf::from("/usr/bin/false"));
+        // Trusted and custody-aware; as rch it fails, which is enough to see
+        // a pass start.
+        let (_rch_dir, binary) = trusted_rch(&failing_rch("2.1.40"));
+        config.scanner.rch_binary = Some(binary);
 
         let starts = |config: &Config, mounts: &HashMap<_, _>, mode| {
             let mut tier = RchStagingTier::default();
