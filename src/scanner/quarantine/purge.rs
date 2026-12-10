@@ -1117,7 +1117,18 @@ mod unix {
                 None,
                 &mut || {
                     if opened.get() && !swapped.replace(true) {
-                        fs::rename(&root, &saved).unwrap();
+                        // macOS refuses to rename a directory its caller cannot
+                        // write, even within one parent. Open it for the swap
+                        // and put back whatever mode it had, so a mode change
+                        // by the code under test still shows below.
+                        if cfg!(target_os = "macos") {
+                            let mode = fs::metadata(&root).unwrap().permissions();
+                            fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+                            fs::rename(&root, &saved).unwrap();
+                            fs::set_permissions(&saved, mode).unwrap();
+                        } else {
+                            fs::rename(&root, &saved).unwrap();
+                        }
                         symlink(&outside, &root).unwrap();
                     }
                     true

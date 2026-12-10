@@ -3304,7 +3304,10 @@ pub(super) mod tests {
 
         // A real mounted directory must retain its own native device instead
         // of borrowing its parent's identity. This only reads host topology.
-        if let Some(mounted) = JournalAdmission::read(Path::new("/dev/shm"), &stop) {
+        // macOS has no /dev/shm; there the read correctly reports absence.
+        if Path::new("/dev/shm").is_dir()
+            && let Some(mounted) = JournalAdmission::read(Path::new("/dev/shm"), &stop)
+        {
             assert_eq!(
                 mounted.surfaces()[1].1,
                 Some(directory_identity(Path::new("/dev/shm")).unwrap().device_id)

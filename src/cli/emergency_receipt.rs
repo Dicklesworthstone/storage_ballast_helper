@@ -1305,7 +1305,14 @@ mod tests {
     #[test]
     fn recovered_store_replays_earlier_records_before_the_next_append() {
         let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path().join(OsStr::from_bytes(b"receipts-\xff"));
+        // APFS and HFS+ refuse a name that is not UTF-8 (EILSEQ), so on macOS
+        // the store gets a non-ASCII UTF-8 name, reported as text only.
+        let name: &[u8] = if cfg!(target_os = "macos") {
+            "receipts-\u{e9}".as_bytes()
+        } else {
+            b"receipts-\xff"
+        };
+        let dir = tmp.path().join(OsStr::from_bytes(name));
         let receipts = EmergencyReceipts::new(Some(dir.clone()));
         let target = tmp.path().join("target");
         assert_eq!(
@@ -1331,12 +1338,17 @@ mod tests {
         assert!(receipts.coverage().directories.is_empty());
         fs::rename(&dir, tmp.path().join("previous")).unwrap();
         receipts.append(record("second"), &target, &target);
+        let mut directory = json!({"path": dir.to_string_lossy()});
+        if !cfg!(target_os = "macos") {
+            // The non-UTF-8 name is also reported as its raw bytes.
+            directory["path_bytes"] = json!(dir.as_os_str().as_bytes());
+        }
         assert_eq!(
             receipts.coverage().payload(),
             json!({
                 "records_synced": 2, "records_unconfirmed": 0,
                 "records_buffered": 0, "records_dropped": 0,
-                "directories": [{"path": dir.to_string_lossy(), "path_bytes": dir.as_os_str().as_bytes()}],
+                "directories": [directory],
                 "first_error": first_error
             })
         );

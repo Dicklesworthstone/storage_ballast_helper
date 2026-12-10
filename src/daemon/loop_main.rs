@@ -30122,6 +30122,14 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    // The executor's open-file preflight always sweeps the real host, and a
+    // sweep that cannot read other users' processes refuses the batch
+    // (open_scan_incomplete). That holds for a non-root run on Linux too; the
+    // Linux gate runs as root. Run these on macOS with sudo and --ignored.
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "needs root: the executor sweeps the real host's processes"
+    )]
     #[allow(clippy::too_many_lines)]
     fn executor_native_failure_holds_before_delivery_and_cannot_rearm_after_probe() {
         use crate::scanner::deletion::{DeletionMode, with_native_mutation_error};
@@ -38573,6 +38581,14 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    // The executor's open-file preflight always sweeps the real host, and a
+    // sweep that cannot read other users' processes refuses the batch
+    // (open_scan_incomplete). That holds for a non-root run on Linux too; the
+    // Linux gate runs as root. Run these on macOS with sudo and --ignored.
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "needs root: the executor sweeps the real host's processes"
+    )]
     fn green_executor_stops_unlinking_after_quarantine_is_enabled_mid_batch() {
         for enable_quarantine in [false, true] {
             let mut fixture = RegretDaemonFixture::new();
