@@ -2157,6 +2157,11 @@ struct RootScanResult {
     /// with no unfinished path overlapping this root. Attempt completion alone
     /// is not proof.
     coverage_complete: bool,
+    /// Skipped with no event since a whole walk of it finished with complete
+    /// coverage under this config (bd-e4zs). Its mount may take a verdict
+    /// from the pass, but nothing was scanned: it trains no forecast, moves
+    /// no last-scanned time and clears no pending work.
+    unchanged_since_walk: bool,
 }
 
 impl RootScanResult {
@@ -2169,6 +2174,7 @@ impl RootScanResult {
             duration: Duration::ZERO,
             dirty,
             coverage_complete: false,
+            unchanged_since_walk: false,
         }
     }
 
@@ -12776,7 +12782,9 @@ impl MonitoringDaemon {
             };
             let (found, complete) = found_by_mount.entry(stats.mount_point).or_insert((0, true));
             *found = found.saturating_add(stat.candidates_found);
-            *complete &= stat.coverage_complete;
+            // A root unchanged since its complete walk has nothing new to
+            // find, which is enough for the mount's verdict (bd-e4zs).
+            *complete &= stat.coverage_complete || stat.unchanged_since_walk;
         }
         for (mount, (found, complete)) in found_by_mount {
             if found == 0 && (!complete || unresolved_root) {
@@ -17441,9 +17449,9 @@ fn scanner_thread_main(
                 ),
             });
             // Every root here was walked whole under this config, with no
-            // event since. One whose walk completed is covered, so its mount
-            // gets a verdict and can park instead of an empty skip every tick;
-            // one whose walk did not finish proves nothing and stays unvisited.
+            // event since. One whose walk completed lets its mount take a
+            // verdict and park instead of an empty skip every tick; one whose
+            // walk did not finish proves nothing. Neither is a scan.
             let root_stats = request
                 .paths
                 .iter()
@@ -17452,7 +17460,7 @@ fn scanner_thread_main(
                         path.clone(),
                         dirty_under(&scanner_event_dirty_roots, path),
                     );
-                    stat.coverage_complete = walked_roots.contains(path);
+                    stat.unchanged_since_walk = walked_roots.contains(path);
                     stat
                 })
                 .collect();
@@ -21712,6 +21720,87 @@ mod tests {
         b.record_scheduler_feedback(&mut scheduler, now);
         assert_eq!(scheduler.path_stats(&b.path).unwrap().scan_count, 1);
         assert!(!scheduler.path_stats(&b.path).unwrap().dirty_pending);
+    }
+
+    /// bd-e4zs: a root skipped as unchanged since its complete walk gives its
+    /// mount a verdict, but the skip is no scan and must not train the
+    /// scheduler as one (a 0-byte, 0-ms "complete scan" that never ran).
+    #[cfg(unix)]
+    #[test]
+    fn an_unchanged_root_parks_its_mount_without_training_the_scheduler() {
+        use crate::platform::pal::{MountPoint, PlatformPaths};
+
+        let mut fixture = RegretDaemonFixture::new();
+        let mount = fixture.directory.path().join("observed-mount");
+        let root = mount.join("a");
+        std::fs::create_dir_all(&root).unwrap();
+        let mock = MockPlatform::healthy();
+        let mut reading = mock.fs_stats(Path::new("/")).unwrap();
+        reading.mount_point = mount.clone();
+        let platform: Arc<dyn Platform> = Arc::new(MockPlatform::new(
+            vec![MountPoint {
+                path: mount.clone(),
+                device: "unchanged-test-device".into(),
+                fs_type: reading.fs_type.clone(),
+                is_ram_backed: false,
+            }],
+            HashMap::from([(mount.clone(), reading)]),
+            mock.memory_info().unwrap(),
+            PlatformPaths::default(),
+        ));
+        let now = Instant::now();
+        let daemon = &mut fixture.daemon;
+        daemon.fs_collector = FsStatsCollector::new(platform, Duration::ZERO);
+        let mut controller =
+            MountController::new(mount.clone(), mount_controller_config(&daemon.config));
+        controller.observe(MountTickInput {
+            level: PressureLevel::Orange,
+            urgency: 0.6,
+            free_pct: 10.0,
+            seconds_to_red: None,
+            prediction_confident: false,
+            surface: MountSurface {
+                configured_roots: 1,
+                ..MountSurface::default()
+            },
+            releasable_ballast: false,
+            recovery_needed: false,
+            recovery_probe_ok: None,
+            wake: WakeSignals::default(),
+            now,
+        });
+        daemon.mount_controllers.insert(mount.clone(), controller);
+        let note = |daemon: &mut MonitoringDaemon, stat: &RootScanResult| {
+            daemon.note_scan_pass_per_mount(
+                std::slice::from_ref(stat),
+                PressureLevel::Orange,
+                Some(ReclaimResource::Bytes),
+                now,
+                false,
+                now,
+            );
+        };
+
+        let mut skipped = RootScanResult::unvisited(root.clone(), false);
+        note(daemon, &skipped);
+        assert_eq!(
+            daemon.mount_controllers[&mount].state(),
+            MountState::Reclaim,
+            "a plain skip proves nothing"
+        );
+        skipped.unchanged_since_walk = true;
+        note(daemon, &skipped);
+        assert_eq!(daemon.mount_controllers[&mount].state(), MountState::Idle);
+        assert_eq!(daemon.mount_controllers[&mount].empty_passes(), 1);
+
+        let mut scheduler = VoiScheduler::new(crate::core::config::VoiConfig::default());
+        scheduler.register_path(root.clone());
+        scheduler.record_dirty(&root, true, now);
+        skipped.record_scheduler_feedback(&mut scheduler, now);
+        let stats = scheduler.path_stats(&root).unwrap();
+        assert_eq!(stats.scan_count, 0);
+        assert_eq!(stats.last_scanned, None);
+        assert!(stats.dirty_pending, "a skip cannot clear pending work");
     }
 
     #[cfg(unix)]
@@ -47694,6 +47783,11 @@ mod tests {
                 root_stats[0].coverage_complete,
                 matches!(index, 1 | 3),
                 "only the two full recursive passes prove root completion: {report:?}",
+            );
+            assert_eq!(
+                root_stats[0].unchanged_since_walk,
+                index == 2,
+                "only the event-clean pass after a complete walk skips as unchanged: {report:?}",
             );
             if index < 3 {
                 dirty.push(root_stats[0].dirty);

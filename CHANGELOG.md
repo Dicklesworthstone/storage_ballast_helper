@@ -27,8 +27,10 @@ longer flap their mount's alert.
   no filesystem events was skipped and reported unvisited, so a woken mount
   with nothing changed never got a verdict, stayed in Reclaim, logged an empty
   scan every tick and never refilled its ballast. Each root is now walked
-  whole once under the current configuration (again after a reload), and a
-  root whose walk completed counts as covered when later skipped.
+  whole once under the current configuration (again after a reload). When a
+  root whose walk completed is later skipped with nothing changed, its mount
+  takes a verdict from the skip; the skip does not count as a scan for the
+  scan scheduler.
 - **RAM log fallback counts reclaimable cache** (bd-7x2a). The fallback to
   `/dev/shm` needs headroom under every finite cgroup `memory.high` /
   `memory.max`, measured against `memory.current`, which includes the page
