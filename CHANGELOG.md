@@ -4,6 +4,52 @@ All notable changes to `storage_ballast_helper` (`sbh`) are documented here.
 
 Versions with published GitHub Release assets are marked **[release]**. Versions without that marker were tagged or referenced in commit messages but not published as GitHub Releases. `scripts/changelog_check.sh --all` audits the markers against GitHub, and `scripts/dsr_release.sh publish` refuses to publish a tag that has no section here. Commit links point to the canonical repository at `https://github.com/Dicklesworthstone/storage_ballast_helper`.
 
+## v0.9.6 **[release]**
+
+Compare: [`v0.9.5...v0.9.6`](https://github.com/Dicklesworthstone/storage_ballast_helper/compare/v0.9.5...v0.9.6)
+
+Three fixes. On a busy Mac, a process caught between fork and exec no longer
+stops every deletion batch, and scratch under macOS's `/var/tmp` is treated as
+temporary. On every platform, `sbh config set` and `sbh tune --apply` change
+only the values they set and keep the rest of the file.
+
+### Fixed
+
+- **macOS: a briefly unreadable process no longer stops deletion batches**
+  (bd-pfh7). Before deleting, the executor checks which build processes are
+  using the candidates. A process whose arguments or working directory could
+  not be read counted as an unknown builder, and the whole batch was refused as
+  `open_scan_incomplete`. On a Mac Studio running about 4,100 processes that
+  refused about a quarter of batches; the unreadable processes were exiting, or
+  between fork and exec. Running as root, sbh now reads such a process again,
+  up to 10 times 50 ms apart and within the check's own deadline. One that has
+  exited held nothing; one that has become readable is checked normally; one
+  still unreadable after the last try blocks the batch as before. Without root
+  nothing is retried, because other users' processes stay unreadable. When the
+  memory-map check misses its deadline, the error now says how far it got and
+  which process it was on.
+- **macOS: `/private/var/tmp` is a temporary root** (bd-qwe3). macOS spells
+  `/var/tmp` as `/private/var/tmp`, which is also how sbh's macOS scanner roots
+  name it, but two checks knew only `/private/tmp`. Scratch directories there
+  were classified as unknown instead of temporary scratch, and the daemon never
+  sped up the age threshold for old temporary trees there. Both checks now
+  include it. `/private/var/tmpx` is still not a temporary root.
+- **`sbh config set` and `sbh tune --apply` keep the rest of the file**
+  (bd-dpef). Both commands rewrote the whole config from the parsed values,
+  dropping every comment and re-sorting every table and key. They now edit the
+  file in place and change only the keys they set. A replaced value keeps its
+  trailing comment; a new key goes at the end of its table. The backup and the
+  validate-before-write check are unchanged.
+
+### Tests
+
+- The macOS library suite no longer fails on Linux-shaped fixtures (bd-qwe3):
+  five fixtures now use macOS file-system facts (APFS mounts and allocation, no
+  `/dev/shm`, UTF-8-only names, no renaming a read-only directory), and two
+  executor tests that sweep the real host's processes are skipped on macOS
+  unless run with root and `--ignored`. Two intermittent macOS failures remain
+  open.
+
 ## v0.9.5 **[release]**
 
 Compare: [`v0.9.4...v0.9.5`](https://github.com/Dicklesworthstone/storage_ballast_helper/compare/v0.9.4...v0.9.5)
