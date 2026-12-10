@@ -42,9 +42,8 @@ use std::fs;
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
+use std::sync::{Arc, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -566,6 +565,25 @@ impl BaseReport {
     }
 }
 
+/// A stop the tier did not record: a policy demotion or a recovery hold set
+/// the shared flag directly.
+const EXTERNAL_STOP: &str = "policy_or_recovery_hold";
+
+/// The log line for one base: its report, how long the base took, and why
+/// the pass was stopped, when it was (bd-ayby).
+fn pass_line(
+    mut summary: String,
+    elapsed: Duration,
+    stopped: bool,
+    reason: Option<&'static str>,
+) -> String {
+    let _ = write!(summary, "; ran {}s", elapsed.as_secs());
+    if stopped {
+        let _ = write!(summary, "; stopped: {}", reason.unwrap_or(EXTERNAL_STOP));
+    }
+    summary
+}
+
 /// One pass over one base. `stop` ends it between projects.
 #[allow(clippy::too_many_lines)]
 fn run_base(
@@ -917,6 +935,10 @@ pub struct RchStagingTier {
     /// Stable policy cancellation boundary for the retained probe or pass.
     /// Reset only after the previous worker exits, under the policy lock.
     stop: Arc<AtomicBool>,
+    /// Why this tier stopped the current pass; the first reason wins. A stop
+    /// set through `stop` by a policy demotion or recovery hold has none.
+    /// Each pass gets a fresh cell (bd-ayby).
+    stop_reason: Arc<OnceLock<&'static str>>,
     last_run: HashMap<PathBuf, Instant>,
     last_probe: Option<Instant>,
     last_unavailable_note: Option<Instant>,
@@ -949,7 +971,7 @@ impl RchStagingTier {
             .as_ref()
             .is_none_or(|previous| !previous.matches(config))
         {
-            self.stop_running_pass();
+            self.stop_running_pass("config_changed");
             self.last_probe = None;
             self.scope = Some(PassScope {
                 scanner: config.scanner.clone(),
@@ -962,7 +984,7 @@ impl RchStagingTier {
             || config.scanner.dry_run
             || config.scanner.rch_staging_bases.is_empty()
         {
-            self.stop_running_pass();
+            self.stop_running_pass("disabled");
         }
     }
 
@@ -1003,7 +1025,7 @@ impl RchStagingTier {
     ) {
         let mut policy = policy.lock();
         if !policy.register_rch_staging_stop(&self.stop) {
-            self.stop_running_pass();
+            self.stop_running_pass("policy_revoked");
             return;
         }
         self.tick(now, config, platform, mounts, policy.mode(), logger);
@@ -1024,28 +1046,43 @@ impl RchStagingTier {
         self.update_config(config);
         let had_probe = self.probe.is_some();
         let admission = self.poll_probe(now);
-        if config.scanner.rch_staging_bases.is_empty()
+        let off = if config.scanner.rch_staging_bases.is_empty()
             || config.scanner.dry_run
             || config.policy.kill_switch
-            || mode != ActiveMode::Enforce
-            || !mounts
-                .values()
-                .any(|(level, _)| min_idle_for(*level).is_some())
         {
-            self.stop_running_pass();
+            Some("disabled")
+        } else if mode != ActiveMode::Enforce {
+            Some("not_enforcing")
+        } else if !mounts
+            .values()
+            .any(|(level, _)| min_idle_for(*level).is_some())
+        {
+            Some("no_pressure")
+        } else {
+            None
+        };
+        if let Some(reason) = off {
+            self.stop_running_pass(reason);
             return;
         }
         if self.running.load(Ordering::Acquire) {
             // A missing mount is missing authority. Partial recovery also
             // revokes a pass whose age cutoff is now too aggressive, e.g.
             // a Critical (24 h) pass after the mount returns to Red (48 h).
-            if self.admitted_mounts.iter().any(|(mount, admitted_idle)| {
-                mounts
-                    .get(mount)
-                    .and_then(|(level, _)| min_idle_for(*level))
-                    .is_none_or(|current_idle| current_idle > *admitted_idle)
-            }) {
-                self.stop_running_pass();
+            let revoked =
+                self.admitted_mounts
+                    .iter()
+                    .find_map(|(mount, admitted_idle)| {
+                        match mounts.get(mount).map(|(level, _)| min_idle_for(*level)) {
+                            None => Some("mount_absent"),
+                            Some(current) if current.is_none_or(|idle| idle > *admitted_idle) => {
+                                Some("level_eased")
+                            }
+                            Some(_) => None,
+                        }
+                    });
+            if let Some(reason) = revoked {
+                self.stop_running_pass(reason);
             }
             return;
         }
@@ -1195,6 +1232,7 @@ impl RchStagingTier {
         // caller still holds the policy lock protecting this reset. Register
         // after resetting, so a failure published in either interval cannot
         // be cleared while the worker retains permission to prune.
+        self.stop_reason = Arc::new(OnceLock::new());
         self.stop.store(false, Ordering::Release);
         if !self.recovery_holds.register_stop(&surfaces, &self.stop) {
             return;
@@ -1210,6 +1248,7 @@ impl RchStagingTier {
         self.running.store(true, Ordering::Release);
         let guard = RunningGuard(Arc::clone(&self.running));
         let stop = Arc::clone(&self.stop);
+        let stop_reason = Arc::clone(&self.stop_reason);
         let config = config.clone();
         let platform = Arc::clone(platform);
         let logger = logger.clone();
@@ -1221,6 +1260,7 @@ impl RchStagingTier {
                     if stop.load(Ordering::Acquire) {
                         break;
                     }
+                    let began = Instant::now();
                     let report = run_base(
                         &entry.base,
                         entry.identity,
@@ -1230,7 +1270,12 @@ impl RchStagingTier {
                         &runner,
                         &stop,
                     );
-                    let summary = report.summary(&entry.base, entry.level, entry.min_idle);
+                    let summary = pass_line(
+                        report.summary(&entry.base, entry.level, entry.min_idle),
+                        began.elapsed(),
+                        stop.load(Ordering::Acquire),
+                        stop_reason.get().copied(),
+                    );
                     eprintln!("[SBH-RCH] {summary}");
                     match report.error {
                         Some(error) => logger.send(ActivityEvent::Warning {
@@ -1248,9 +1293,16 @@ impl RchStagingTier {
     }
 
     /// Stop the pass in flight: its rch run is killed and no further project
-    /// is pruned.
-    pub fn stop_running_pass(&self) {
+    /// is pruned. The first reason given is the one its summary names.
+    pub fn stop_running_pass(&self, reason: &'static str) {
+        let _ = self.stop_reason.set(reason);
         self.stop.store(true, Ordering::Release);
+    }
+
+    /// Why the current pass was stopped by this tier, if it was.
+    #[cfg(test)]
+    fn stop_reason(&self) -> Option<&'static str> {
+        self.stop_reason.get().copied()
     }
 
     /// Whether a pass over `base` started at `now` or later.
@@ -1263,7 +1315,7 @@ impl RchStagingTier {
 impl Drop for RchStagingTier {
     fn drop(&mut self) {
         // Do not join a probe or pass that may be stuck in a native syscall.
-        self.stop_running_pass();
+        self.stop_running_pass("shutdown");
     }
 }
 
@@ -1586,7 +1638,7 @@ pub(super) mod tests {
 
     impl Drop for PausedPass {
         fn drop(&mut self) {
-            self.tier.stop_running_pass();
+            self.tier.stop_running_pass("test");
             self.release();
             self.wait_for_exit();
         }
@@ -1713,7 +1765,7 @@ pub(super) mod tests {
 
     impl Drop for BlockedAdmission {
         fn drop(&mut self) {
-            self.tier.stop_running_pass();
+            self.tier.stop_running_pass("test");
             self.release();
             let deadline = Instant::now() + Duration::from_secs(10);
             while (self.tier.running.load(Ordering::Acquire)
@@ -1796,6 +1848,7 @@ pub(super) mod tests {
     /// missing integration call is observed as an unwanted `--execute`.
     pub(in crate::daemon) fn assert_monitor_withdraws_pass(
         withdraw: &mut impl FnMut(&mut RchStagingTier),
+        reason: &str,
     ) {
         let mut pass = PausedPass::new(PressureLevel::Critical);
         let config = pass.config.clone();
@@ -1805,6 +1858,7 @@ pub(super) mod tests {
             &mount_at(PressureLevel::Critical),
             ActiveMode::Enforce,
         );
+        assert_eq!(pass.tier.stop_reason(), Some(reason), "bd-ayby");
         assert!(pass.tier.running.load(Ordering::Acquire));
         assert_eq!(calls(&pass.root).len(), 2, "the blocked slot is retained");
         pass.release();
@@ -1855,7 +1909,7 @@ pub(super) mod tests {
             assert!(!pass.tier.running.load(Ordering::Acquire));
         }
         observe(&mut pass.tier, finished_before_observation);
-        pass.tier.stop_running_pass();
+        pass.tier.stop_running_pass("test");
         pass.release();
         pass.wait_for_exit();
         assert!(!pass.tier.running.load(Ordering::Acquire));
@@ -2474,6 +2528,7 @@ pub(super) mod tests {
         changed.scanner.excluded_paths.push(pass.root.join("rch"));
         pass.tick(&changed, &mount_at(PressureLevel::Red), ActiveMode::Enforce);
         assert!(pass.tier.stop.load(Ordering::Acquire));
+        assert_eq!(pass.tier.stop_reason(), Some("config_changed"));
         let calls = pass.finish();
         assert_eq!(calls.len(), 2, "{calls:?}");
         assert!(calls.iter().all(|call| !call.contains("--execute")));
@@ -2499,6 +2554,15 @@ pub(super) mod tests {
                 old_stop.load(Ordering::Acquire),
                 "{admitted:?} -> {recovered:?}"
             );
+            assert_eq!(
+                pass.tier.stop_reason(),
+                Some(if recovered.is_some() {
+                    "level_eased"
+                } else {
+                    "mount_absent"
+                }),
+                "{admitted:?} -> {recovered:?}"
+            );
             assert!(pass.tier.running.load(Ordering::Acquire));
 
             // A bounce back to the old level does not restore authority to
@@ -2512,6 +2576,60 @@ pub(super) mod tests {
         }
     }
 
+    /// bd-ayby: a revoked pass's log line says why it stopped (the first
+    /// reason wins) and how long the base ran.
+    #[test]
+    fn a_revoked_pass_logs_why_it_stopped_and_how_long_it_ran() {
+        let mut pass = PausedPass::new(PressureLevel::Red);
+        let config = pass.config.clone();
+        let elsewhere =
+            HashMap::from([(PathBuf::from("/unrelated"), (PressureLevel::Critical, 1.0))]);
+        pass.tick(&config, &elsewhere, ActiveMode::Enforce);
+        pass.tick(
+            &config,
+            &mount_at(PressureLevel::Green),
+            ActiveMode::Enforce,
+        );
+        assert_eq!(
+            pass.tier.stop_reason(),
+            Some("mount_absent"),
+            "first reason wins"
+        );
+        pass.release();
+        pass.wait_for_exit();
+        let log = pass.logger.read_log();
+        let stopped = log.find("s; stopped: mount_absent").expect(&log);
+        let ran = log[..stopped].rfind("; ran ").expect(&log);
+        assert!(
+            log[ran + "; ran ".len()..stopped]
+                .bytes()
+                .all(|byte| byte.is_ascii_digit()),
+            "{log}"
+        );
+    }
+
+    #[test]
+    fn pass_line_names_wall_time_and_any_stop() {
+        let line = |stopped, reason| {
+            pass_line(
+                "base=/b".to_string(),
+                Duration::from_millis(61_900),
+                stopped,
+                reason,
+            )
+        };
+        assert_eq!(line(false, None), "base=/b; ran 61s");
+        assert_eq!(line(false, Some("config_changed")), "base=/b; ran 61s");
+        assert_eq!(
+            line(true, Some("level_eased")),
+            "base=/b; ran 61s; stopped: level_eased"
+        );
+        assert_eq!(
+            line(true, None),
+            "base=/b; ran 61s; stopped: policy_or_recovery_hold"
+        );
+    }
+
     #[test]
     fn unchanged_scope_and_sustained_or_worsening_pressure_still_execute() {
         for (admitted, current) in [
@@ -2523,6 +2641,7 @@ pub(super) mod tests {
             pass.tier.update_config(&config);
             pass.tick(&config, &mount_at(current), ActiveMode::Enforce);
             assert!(!pass.tier.stop.load(Ordering::Acquire));
+            assert_eq!(pass.tier.stop_reason(), None);
             let calls = pass.finish();
             assert_eq!(calls.len(), 3, "{calls:?}");
             assert!(calls[2].ends_with("--project=clean --execute"), "{calls:?}");
@@ -2547,6 +2666,7 @@ pub(super) mod tests {
             let config = pass.config.clone();
             pass.tick(&config, &mount_at(PressureLevel::Red), mode);
             assert!(pass.tier.stop.load(Ordering::Acquire), "{mode:?}");
+            assert_eq!(pass.tier.stop_reason(), Some("not_enforcing"), "{mode:?}");
             let calls = pass.finish();
             assert_eq!(calls.len(), 2, "{mode:?}: {calls:?}");
             assert!(calls.iter().all(|call| !call.contains("--execute")));
@@ -2927,7 +3047,7 @@ pub(super) mod tests {
     struct Logger {
         handle: ActivityLoggerHandle,
         join: Option<std::thread::JoinHandle<()>>,
-        _dir: tempfile::TempDir,
+        dir: tempfile::TempDir,
     }
 
     impl Logger {
@@ -2950,8 +3070,19 @@ pub(super) mod tests {
             Self {
                 handle,
                 join: Some(join),
-                _dir: dir,
+                dir,
             }
+        }
+    }
+
+    impl Logger {
+        /// Flush and stop the writer, then read everything it wrote.
+        fn read_log(&mut self) -> String {
+            self.handle.shutdown();
+            if let Some(join) = self.join.take() {
+                let _ = join.join();
+            }
+            fs::read_to_string(self.dir.path().join("activity.jsonl")).unwrap_or_default()
         }
     }
 

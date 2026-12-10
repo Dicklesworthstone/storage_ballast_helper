@@ -13,6 +13,14 @@ Versions with published GitHub Release assets are marked **[release]**. Versions
   the verdict vanished from the output. It now appears in the JSON with
   `"verified": false` and `"why_unverified"`, and a human-mode note on stderr
   says why; it still does not make the check fail.
+- **The rch staging tier logs why a pass stopped and how long it ran**
+  (bd-ayby). A pass ended early logged only "rch stopped with the pass". The
+  pass line now ends with `; ran <N>s` and, when stopped, `; stopped: <reason>`
+  (`mount_absent`, `level_eased`, `disabled`, `not_enforcing`, `no_pressure`,
+  `config_changed`, `policy_revoked`, `observation_gap`,
+  `memory_level_changed`, `pressure_observations_lost`, `shutdown`, or
+  `policy_or_recovery_hold` when a recovery hold or the policy engine stopped
+  it). The first reason given wins.
 
 ## v0.9.2 **[release]**
 

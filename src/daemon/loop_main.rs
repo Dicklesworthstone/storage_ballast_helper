@@ -8005,7 +8005,13 @@ impl MonitoringDaemon {
         if previous_memory_level != self.behavior_state.memory_level || new_gap_veto {
             // Neither a memory event nor newly unresolved pressure may leave
             // an old direct-prune pass authorized until the next disk tick.
-            self.rch_staging.stop_running_pass();
+            self.rch_staging.stop_running_pass(
+                if previous_memory_level == self.behavior_state.memory_level {
+                    "observation_gap"
+                } else {
+                    "memory_level_changed"
+                },
+            );
         }
         self.shared_executor_config.set_behavior_policy_mode(
             self.behavior_state.table(),
@@ -10174,7 +10180,8 @@ impl MonitoringDaemon {
         self.ballast_releaser.cancel();
         self.ballast_refill_blockers.clear();
         self.quarantine_sweeper.cancel();
-        self.rch_staging.stop_running_pass();
+        self.rch_staging
+            .stop_running_pass("pressure_observations_lost");
         self.target_tier.withdraw_pressure();
         self.scan_now_queue.lock().withdraw_pressure();
         self.mount_responses.clear();
@@ -15253,7 +15260,7 @@ impl MonitoringDaemon {
         self.ballast_replenisher.cancel();
         self.ballast_releaser.cancel();
         self.quarantine_sweeper.cancel();
-        self.rch_staging.stop_running_pass();
+        self.rch_staging.stop_running_pass("shutdown");
         // Compression sets its stop token before a best-effort diagnostic.
         // Every other lane must already be revoked if that stderr write stalls.
         self.compress_tier.stop_running_pass();
@@ -27882,7 +27889,10 @@ mod tests {
             std::mem::swap(&mut fixture.daemon.rch_staging, tier);
         };
         crate::daemon::rch_staging::tests::assert_monitor_withdraws_probe(&mut withdraw);
-        crate::daemon::rch_staging::tests::assert_monitor_withdraws_pass(&mut withdraw);
+        crate::daemon::rch_staging::tests::assert_monitor_withdraws_pass(
+            &mut withdraw,
+            "memory_level_changed",
+        );
     }
 
     #[cfg(unix)]
@@ -27896,7 +27906,10 @@ mod tests {
             std::mem::swap(&mut fixture.daemon.rch_staging, tier);
         };
         crate::daemon::rch_staging::tests::assert_monitor_withdraws_probe(&mut withdraw);
-        crate::daemon::rch_staging::tests::assert_monitor_withdraws_pass(&mut withdraw);
+        crate::daemon::rch_staging::tests::assert_monitor_withdraws_pass(
+            &mut withdraw,
+            "pressure_observations_lost",
+        );
     }
 
     #[cfg(unix)]
@@ -54355,7 +54368,10 @@ mod tests {
                 std::mem::swap(&mut daemon.rch_staging, tier);
             };
             crate::daemon::rch_staging::tests::assert_monitor_withdraws_probe(&mut withdraw);
-            crate::daemon::rch_staging::tests::assert_monitor_withdraws_pass(&mut withdraw);
+            crate::daemon::rch_staging::tests::assert_monitor_withdraws_pass(
+                &mut withdraw,
+                "shutdown",
+            );
         }
     }
 
