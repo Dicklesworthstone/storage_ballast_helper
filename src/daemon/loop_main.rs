@@ -49765,9 +49765,24 @@ mod tests {
             Operator,
         }
 
-        for source in [ForceSource::Inode, ForceSource::Ram, ForceSource::Operator] {
+        // macOS has no tmpfs, and there RootCoverage treats a non-APFS mount as
+        // ambiguous, so no pre-scan hint may dispatch ahead of the walk. On
+        // macOS the fixture mount is APFS and the tmpfs-only RAM relief is not
+        // exercised. The mount is keyed by the canonical spelling of the root
+        // (macOS's /tmp is /private/tmp), as RootCoverage resolves it.
+        let (fs_type, sources) = if cfg!(target_os = "macos") {
+            ("apfs", &[ForceSource::Inode, ForceSource::Operator][..])
+        } else {
+            (
+                "tmpfs",
+                &[ForceSource::Inode, ForceSource::Ram, ForceSource::Operator][..],
+            )
+        };
+        for &source in sources {
             let temp = temp_root_scratch_dir();
-            let root = temp.path().join("scan-root");
+            let root = std::fs::canonicalize(temp.path())
+                .unwrap()
+                .join("scan-root");
             for name in ["aaa_repo", "zzz_repo"] {
                 let project = root.join(name);
                 std::fs::create_dir_all(project.join(".git")).unwrap();
@@ -49804,8 +49819,8 @@ mod tests {
                     vec![MountPoint {
                         path: root.clone(),
                         device: "fixture".to_string(),
-                        fs_type: "tmpfs".to_string(),
-                        is_ram_backed: true,
+                        fs_type: fs_type.to_string(),
+                        is_ram_backed: fs_type == "tmpfs",
                     }],
                     HashMap::from([(
                         root.clone(),
@@ -49813,7 +49828,7 @@ mod tests {
                             total_bytes: 1_000_000,
                             free_bytes: 500_000,
                             available_bytes: 500_000,
-                            fs_type: "tmpfs".to_string(),
+                            fs_type: fs_type.to_string(),
                             mount_point: root.clone(),
                             is_readonly: false,
                         },
