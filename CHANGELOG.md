@@ -4,23 +4,17 @@ All notable changes to `storage_ballast_helper` (`sbh`) are documented here.
 
 Versions with published GitHub Release assets are marked **[release]**. Versions without that marker were tagged or referenced in commit messages but not published as GitHub Releases. `scripts/changelog_check.sh --all` audits the markers against GitHub, and `scripts/dsr_release.sh publish` refuses to publish a tag that has no section here. Commit links point to the canonical repository at `https://github.com/Dicklesworthstone/storage_ballast_helper`.
 
-## Unreleased
+## v0.9.3 **[release]**
 
-- **`sbh check` reports an unbound unprotected verdict as unverified**
-  (bd-2k81). The daemon's "nothing to reclaim" verdict for the checked mount
-  counted only when the daemon also held a current rate for that mount; with
-  none (just after a start, after a stall, on a mount it does not observe)
-  the verdict vanished from the output. It now appears in the JSON with
-  `"verified": false` and `"why_unverified"`, and a human-mode note on stderr
-  says why; it still does not make the check fail.
-- **The rch staging tier logs why a pass stopped and how long it ran**
-  (bd-ayby). A pass ended early logged only "rch stopped with the pass". The
-  pass line now ends with `; ran <N>s` and, when stopped, `; stopped: <reason>`
-  (`mount_absent`, `level_eased`, `disabled`, `not_enforcing`, `no_pressure`,
-  `config_changed`, `policy_revoked`, `observation_gap`,
-  `memory_level_changed`, `pressure_observations_lost`, `shutdown`, or
-  `policy_or_recovery_hold` when a recovery hold or the policy engine stopped
-  it). The first reason given wins.
+Compare: [`v0.9.2...v0.9.3`](https://github.com/Dicklesworthstone/storage_ballast_helper/compare/v0.9.2...v0.9.3)
+
+Follow-up to 0.9.2 from its rollout. The RAM log mirror is no longer refused
+by mount churn elsewhere on the host or by CPU-quota throttling; the rch
+staging tier says why a pass stopped and how long it ran; `sbh check` reports
+an unbound unprotected verdict as unverified instead of dropping it.
+
+### Fixed
+
 - **The RAM log mirror is no longer refused by unrelated mount churn or CPU
   throttling** (bd-0b7u). Before mirroring the log into RAM, sbh observes its
   cgroup's memory limits. That observation failed when any mount on the host
@@ -29,6 +23,24 @@ Versions with published GitHub Release assets are marked **[release]**. Versions
   which one CFS throttle stall of sbh.service's CPU quota can cause. It now
   compares only the cgroup2 mount records between its two reads, and allows
   500 ms. On 0.9.1 these refusals came to 13 a day on one host and 5 on another.
+- **`sbh check` reports an unbound unprotected verdict as unverified**
+  (bd-2k81). The daemon's "nothing to reclaim" verdict for the checked mount
+  counted only when the daemon also held a current rate for that mount; with
+  none (just after a start, after a stall, on a mount it does not observe)
+  the verdict vanished from the output. It now appears in the JSON with
+  `"verified": false` and `"why_unverified"`, and a human-mode note on stderr
+  says why; it still does not make the check fail.
+
+### Added
+
+- **The rch staging tier logs why a pass stopped and how long it ran**
+  (bd-ayby). A pass ended early logged only "rch stopped with the pass". The
+  pass line now ends with `; ran <N>s` and, when stopped, `; stopped: <reason>`
+  (`mount_absent`, `level_eased`, `disabled`, `not_enforcing`, `no_pressure`,
+  `config_changed`, `policy_revoked`, `observation_gap`,
+  `memory_level_changed`, `pressure_observations_lost`, `shutdown`, or
+  `policy_or_recovery_hold` when a recovery hold or the policy engine stopped
+  it). The first reason given wins.
 
 ## v0.9.2 **[release]**
 
