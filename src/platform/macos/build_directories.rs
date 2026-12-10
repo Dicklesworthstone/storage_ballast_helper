@@ -33,6 +33,17 @@ trait ProcessAccess {
     fn cwd(&self, pid: i32) -> io::Result<PathBuf>;
     fn now(&self) -> Instant;
 
+    /// Wait before observing an unreadable process again.
+    fn pause(&self, duration: Duration) {
+        std::thread::sleep(duration);
+    }
+
+    /// Whether this process runs as root. Only root can read every process,
+    /// so only for root can a failed read be a passing state worth retrying.
+    fn privileged(&self) -> bool {
+        nix::unistd::geteuid().is_root()
+    }
+
     fn configuration(&self, path: &Path, limit: usize) -> io::Result<Vec<u8>> {
         crate::platform::cargo_config::read_file(path, limit)
     }
@@ -233,6 +244,14 @@ mod tests {
 
         fn now(&self) -> Instant {
             self.now.get()
+        }
+
+        fn pause(&self, duration: Duration) {
+            self.now.set(self.now.get() + duration);
+        }
+
+        fn privileged(&self) -> bool {
+            true
         }
     }
 

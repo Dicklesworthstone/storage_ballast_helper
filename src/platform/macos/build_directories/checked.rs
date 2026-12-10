@@ -7,6 +7,7 @@
 use std::collections::BTreeSet;
 use std::io;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use super::{Limits, ProcessAccess};
 use crate::platform::build_environment::{self, CacheLayout, Tool};
@@ -20,7 +21,36 @@ fn gone(error: &io::Error) -> bool {
     error.raw_os_error() == Some(libc::ESRCH)
 }
 
-#[allow(clippy::too_many_lines)] // one bounded observation with independent positive evidence
+/// Rounds in which a process whose native read failed is observed again.
+const RETRY_ROUNDS: usize = 10;
+/// Pause before each retry round. Ten rounds wait half a second in all.
+const RETRY_PAUSE: Duration = Duration::from_millis(50);
+
+/// What one observation of a process established.
+enum Observed {
+    /// Its evidence is recorded; `false` means it revoked coverage.
+    Settled(bool),
+    /// A native read failed with an error other than process exit. A process
+    /// that is exiting, or between fork and exec, fails `KERN_PROCARGS2` with
+    /// EIO or EINVAL for a moment (on a Mac Studio running ~200 build-tool
+    /// processes, a few per pass), so as root it is observed again before its
+    /// missing evidence revokes coverage. Without root, other users' processes
+    /// fail the same reads for good, so there is nothing to wait for.
+    Unreadable,
+    /// A sweep budget ran out: coverage is revoked and the sweep stops.
+    Exhausted,
+}
+
+/// Positive evidence gathered so far, with the resolvers that share caches
+/// across processes.
+#[derive(Default)]
+struct Evidence {
+    directories: BTreeSet<(i32, PathBuf)>,
+    path_bytes: usize,
+    configurations: cargo_config::Resolver,
+    swift_packages: swiftpm::Resolver,
+}
+
 pub(super) fn collect_with(
     access: &impl ProcessAccess,
     own: u32,
@@ -39,158 +69,202 @@ pub(super) fn collect_with(
     let Ok(pids) = access.pids() else {
         return (Vec::new(), false);
     };
-    let mut directories = BTreeSet::new();
-    let mut path_bytes = 0_usize;
+    let mut evidence = Evidence::default();
     let mut complete = true;
-    let mut configurations = cargo_config::Resolver::default();
-    let mut swift_packages = swiftpm::Resolver::default();
-    'processes: for (seen, pid) in pids.into_iter().enumerate() {
+    let mut exhausted = false;
+    let mut unreadable = Vec::new();
+    for (seen, pid) in pids.into_iter().enumerate() {
         if seen >= limits.pids || !in_budget() {
             complete = false;
+            exhausted = true;
             break;
         }
         if pid <= 0 || u32::try_from(pid).ok() == Some(own) {
             continue;
         }
-        let before = match access.identity(pid) {
-            Ok(identity) => identity,
-            Err(error) => {
-                complete &= gone(&error);
-                continue;
-            }
-        };
-        if before.pid != pid || before.name.is_empty() {
-            complete = false;
-            continue;
-        }
-        let Some(tool) = build_invocation::observed_tool(&before.name) else {
-            continue;
-        };
-        if !in_budget() {
-            complete = false;
-            break;
-        }
-        let raw = match access.arguments(pid) {
-            Ok(raw) => raw,
-            Err(error) => {
-                complete &= gone(&error);
-                continue;
-            }
-        };
-        if raw.len() > sbh_mach::PROCESS_ARGUMENTS_MAX_BYTES {
-            complete = false;
-            continue;
-        }
-        let Some(arguments) = darwin_arguments(&raw) else {
-            complete = false;
-            continue;
-        };
-        if !in_budget() {
-            complete = false;
-            break;
-        }
-        // Missing cwd revokes coverage, but independently observed absolute
-        // destinations remain useful once the process identity is rechecked.
-        let cwd = match access.cwd(pid) {
-            Ok(cwd) if cwd.is_absolute() => Some(cwd),
-            Err(error) if gone(&error) => continue,
-            _ => {
+        match observe(access, pid, limits, in_budget, &mut evidence) {
+            Observed::Settled(settled) => complete &= settled,
+            Observed::Unreadable => unreadable.push(pid),
+            Observed::Exhausted => {
                 complete = false;
-                None
+                exhausted = true;
+                break;
             }
-        };
-        if !in_budget() {
-            complete = false;
-            break;
         }
-        match access.identity(pid) {
-            Ok(after) if after == before => {}
-            Err(error) if gone(&error) => continue,
-            _ => {
-                complete = false;
+    }
+    // Observe unreadable processes again: one that has exited held nothing,
+    // one that has become readable gives its evidence, and only one that stays
+    // alive and unreadable through every round revokes coverage.
+    let mut rounds = 0;
+    let retry = access.privileged();
+    while retry && !exhausted && !unreadable.is_empty() && rounds < RETRY_ROUNDS && in_budget() {
+        rounds += 1;
+        access.pause(RETRY_PAUSE);
+        let mut again = Vec::new();
+        for pid in std::mem::take(&mut unreadable) {
+            if exhausted || !in_budget() {
+                again.push(pid);
                 continue;
             }
+            match observe(access, pid, limits, in_budget, &mut evidence) {
+                Observed::Settled(settled) => complete &= settled,
+                Observed::Unreadable => again.push(pid),
+                Observed::Exhausted => {
+                    complete = false;
+                    exhausted = true;
+                }
+            }
         }
-        // The final identity read may itself finish late. Keep its verified
-        // positives, but the final deadline check below still revokes coverage.
-        let mut paths = build_invocation::references(
-            CacheLayout::MacOs,
+        unreadable = again;
+    }
+    complete &= unreadable.is_empty();
+    // Include discovery, failed calls, empty inventories, retries and the last
+    // metadata read in the original deadline; successful progress never renews it.
+    complete &= in_budget();
+    (evidence.directories.into_iter().collect(), complete)
+}
+
+#[allow(clippy::too_many_lines)] // one bounded observation with independent positive evidence
+fn observe(
+    access: &impl ProcessAccess,
+    pid: i32,
+    limits: Limits,
+    in_budget: impl Fn() -> bool + Copy,
+    evidence: &mut Evidence,
+) -> Observed {
+    let before = match access.identity(pid) {
+        Ok(identity) => identity,
+        Err(error) if gone(&error) => return Observed::Settled(true),
+        Err(_) => return Observed::Unreadable,
+    };
+    if before.pid != pid || before.name.is_empty() {
+        return Observed::Settled(false);
+    }
+    let Some(tool) = build_invocation::observed_tool(&before.name) else {
+        return Observed::Settled(true);
+    };
+    if !in_budget() {
+        return Observed::Exhausted;
+    }
+    let raw = match access.arguments(pid) {
+        Ok(raw) => raw,
+        Err(error) if gone(&error) => return Observed::Settled(true),
+        Err(_) => return Observed::Unreadable,
+    };
+    if raw.len() > sbh_mach::PROCESS_ARGUMENTS_MAX_BYTES {
+        return Observed::Settled(false);
+    }
+    let Some(arguments) = darwin_arguments(&raw) else {
+        return Observed::Settled(false);
+    };
+    if !in_budget() {
+        return Observed::Exhausted;
+    }
+    let mut complete = true;
+    // Missing cwd revokes coverage, but independently observed absolute
+    // destinations remain useful once the process identity is rechecked.
+    let mut cwd_unreadable = false;
+    let cwd = match access.cwd(pid) {
+        Ok(cwd) if cwd.is_absolute() => Some(cwd),
+        Err(error) if gone(&error) => return Observed::Settled(true),
+        Err(_) => {
+            cwd_unreadable = true;
+            None
+        }
+        Ok(_) => {
+            complete = false;
+            None
+        }
+    };
+    if !in_budget() {
+        return Observed::Exhausted;
+    }
+    match access.identity(pid) {
+        Ok(after) if after == before => {}
+        Err(error) if gone(&error) => return Observed::Settled(true),
+        Err(_) => return Observed::Unreadable,
+        Ok(_) => return Observed::Settled(false),
+    }
+    // The final identity read may itself finish late. Keep its verified
+    // positives, but the final deadline check still revokes coverage.
+    let mut paths = build_invocation::references(
+        CacheLayout::MacOs,
+        tool,
+        arguments.argv,
+        arguments.environment,
+        cwd.as_deref(),
+    );
+    if tool == Tool::Rust && cargo_config::is_cargo(arguments.argv) {
+        // A build can wait for downloads or a cache lock before opening
+        // any output. Configured and default output scopes must protect
+        // its whole tree during that descriptor-free interval too.
+        let found = evidence.configurations.observe(
+            arguments.argv,
+            arguments.environment,
+            cwd.as_deref(),
+            Some(before.real_uid),
+            |path, limit| {
+                if in_budget() {
+                    access.configuration(path, limit)
+                } else {
+                    Err(io::ErrorKind::TimedOut.into())
+                }
+            },
+        );
+        complete &= found.complete;
+        for directory in found.directories {
+            if !paths.contains(&directory) {
+                paths.push(directory);
+            }
+        }
+    }
+    if tool == Tool::Rust
+        && build_environment::unresolved_cargo_build_directory(arguments.environment)
+    {
+        // Cargo expands these templates from its workspace context. An
+        // omitted unresolved path is missing evidence, not an idle scope.
+        complete = false;
+    }
+    if matches!(tool, Tool::Swift | Tool::SwiftPm) {
+        let found = evidence.swift_packages.observe(
             tool,
             arguments.argv,
             arguments.environment,
             cwd.as_deref(),
+            |path| {
+                if in_budget() {
+                    swiftpm::manifest_exists(path)
+                } else {
+                    Err(io::ErrorKind::TimedOut.into())
+                }
+            },
         );
-        if tool == Tool::Rust && cargo_config::is_cargo(arguments.argv) {
-            // A build can wait for downloads or a cache lock before opening
-            // any output. Configured and default output scopes must protect
-            // its whole tree during that descriptor-free interval too.
-            let evidence = configurations.observe(
-                arguments.argv,
-                arguments.environment,
-                cwd.as_deref(),
-                Some(before.real_uid),
-                |path, limit| {
-                    if in_budget() {
-                        access.configuration(path, limit)
-                    } else {
-                        Err(io::ErrorKind::TimedOut.into())
-                    }
-                },
-            );
-            complete &= evidence.complete;
-            for directory in evidence.directories {
-                if !paths.contains(&directory) {
-                    paths.push(directory);
-                }
+        complete &= found.complete;
+        for directory in found.directories {
+            if !paths.contains(&directory) {
+                paths.push(directory);
             }
-        }
-        if tool == Tool::Rust
-            && build_environment::unresolved_cargo_build_directory(arguments.environment)
-        {
-            // Cargo expands these templates from its workspace context. An
-            // omitted unresolved path is missing evidence, not an idle scope.
-            complete = false;
-        }
-        if matches!(tool, Tool::Swift | Tool::SwiftPm) {
-            let evidence = swift_packages.observe(
-                tool,
-                arguments.argv,
-                arguments.environment,
-                cwd.as_deref(),
-                |path| {
-                    if in_budget() {
-                        swiftpm::manifest_exists(path)
-                    } else {
-                        Err(io::ErrorKind::TimedOut.into())
-                    }
-                },
-            );
-            complete &= evidence.complete;
-            for directory in evidence.directories {
-                if !paths.contains(&directory) {
-                    paths.push(directory);
-                }
-            }
-        }
-        for directory in paths {
-            let key = (pid, directory);
-            if directories.contains(&key) {
-                continue;
-            }
-            let bytes = key.1.as_os_str().as_encoded_bytes().len();
-            if directories.len() >= limits.paths || bytes > limits.bytes.saturating_sub(path_bytes)
-            {
-                complete = false;
-                break 'processes;
-            }
-            path_bytes += bytes;
-            directories.insert(key);
         }
     }
-    // Include discovery, failed calls, empty inventories and the last metadata
-    // read in the original deadline; successful progress never renews it.
-    complete &= in_budget();
-    (directories.into_iter().collect(), complete)
+    for directory in paths {
+        let key = (pid, directory);
+        if evidence.directories.contains(&key) {
+            continue;
+        }
+        let bytes = key.1.as_os_str().as_encoded_bytes().len();
+        if evidence.directories.len() >= limits.paths
+            || bytes > limits.bytes.saturating_sub(evidence.path_bytes)
+        {
+            return Observed::Exhausted;
+        }
+        evidence.path_bytes += bytes;
+        evidence.directories.insert(key);
+    }
+    if cwd_unreadable {
+        Observed::Unreadable
+    } else {
+        Observed::Settled(complete)
+    }
 }
 
 #[cfg(test)]
@@ -211,6 +285,12 @@ mod tests {
     struct Fixture {
         processes: BTreeMap<i32, Process>,
         fault: Option<(i32, &'static str, usize, i32)>,
+        /// The fault also fails every later read of its kind.
+        fault_persists: bool,
+        /// The process exits once this many retry pauses have passed.
+        exits_after_pauses: Option<(i32, usize)>,
+        pauses: Cell<usize>,
+        privileged: bool,
         changed: Option<i32>,
         reads: RefCell<Vec<(i32, &'static str)>>,
         now: Cell<Instant>,
@@ -227,6 +307,10 @@ mod tests {
             Self {
                 processes: BTreeMap::new(),
                 fault: None,
+                fault_persists: false,
+                exits_after_pauses: None,
+                pauses: Cell::new(0),
+                privileged: true,
                 changed: None,
                 reads: RefCell::new(Vec::new()),
                 now: Cell::new(Instant::now()),
@@ -267,10 +351,16 @@ mod tests {
                 .iter()
                 .filter(|entry| **entry == (pid, kind))
                 .count();
+            if let Some((target, after)) = self.exits_after_pauses
+                && target == pid
+                && self.pauses.get() >= after
+            {
+                return Err(io::Error::from_raw_os_error(libc::ESRCH));
+            }
             if let Some((target, field, nth, code)) = self.fault
                 && target == pid
                 && field == kind
-                && (nth == 0 || nth == count)
+                && (nth == 0 || nth == count || (self.fault_persists && count > nth))
             {
                 return Err(io::Error::from_raw_os_error(code));
             }
@@ -327,6 +417,15 @@ mod tests {
         }
         fn now(&self) -> Instant {
             self.now.get()
+        }
+
+        fn pause(&self, duration: Duration) {
+            self.pauses.set(self.pauses.get() + 1);
+            self.now.set(self.now.get() + duration);
+        }
+
+        fn privileged(&self) -> bool {
+            self.privileged
         }
 
         fn configuration(&self, path: &std::path::Path, limit: usize) -> io::Result<Vec<u8>> {
@@ -604,18 +703,110 @@ mod tests {
     }
 
     #[test]
-    fn metadata_failures_revoke_coverage_without_erasing_other_builders() {
+    fn persistent_metadata_failures_revoke_coverage_without_erasing_other_builders() {
         for (field, nth) in [("identity", 1), ("arguments", 1), ("identity", 2)] {
-            for code in [libc::EACCES, libc::EPERM, libc::EIO, libc::ENOENT] {
-                let mut fixture = Fixture::default();
+            for code in [
+                libc::EACCES,
+                libc::EPERM,
+                libc::EIO,
+                libc::EINVAL,
+                libc::ENOENT,
+            ] {
+                let mut fixture = Fixture {
+                    fault_persists: true,
+                    ..Fixture::default()
+                };
                 fixture.add(41, "rustc", b"CARGO_TARGET_DIR=/unobserved\0");
                 fixture.add(42, "rustc", b"CARGO_TARGET_DIR=/kept\0");
                 fixture.fault = Some((41, field, nth, code));
                 let (paths, complete) = fixture.collect(Limits::default());
                 assert!(!complete, "{field} {nth} {code}");
                 assert_eq!(paths, vec![(42, PathBuf::from("/kept"))]);
+                // Observed again in every round, then given up on.
+                assert_eq!(fixture.pauses.get(), RETRY_ROUNDS, "{field} {nth} {code}");
             }
         }
+    }
+
+    #[test]
+    fn a_read_that_fails_once_is_observed_again_not_counted_as_missing() {
+        // A process between fork and exec, or exiting, fails KERN_PROCARGS2
+        // with EIO or EINVAL for a moment (seen on a Mac Studio, 2026-12-10).
+        for (field, nth) in [
+            ("identity", 1),
+            ("arguments", 1),
+            ("cwd", 1),
+            ("identity", 2),
+        ] {
+            for code in [libc::EIO, libc::EINVAL, libc::EACCES] {
+                let mut fixture = Fixture::default();
+                fixture.add(41, "rustc", b"CARGO_TARGET_DIR=/recovered\0");
+                fixture.add(42, "rustc", b"CARGO_TARGET_DIR=/kept\0");
+                fixture.fault = Some((41, field, nth, code));
+                assert_eq!(
+                    fixture.collect(Limits::default()),
+                    (
+                        vec![
+                            (41, PathBuf::from("/recovered")),
+                            (42, PathBuf::from("/kept"))
+                        ],
+                        true
+                    ),
+                    "{field} {nth} {code}"
+                );
+                assert_eq!(fixture.pauses.get(), 1, "{field} {nth} {code}");
+            }
+        }
+    }
+
+    #[test]
+    fn without_root_a_failed_read_is_not_waited_for() {
+        let mut fixture = Fixture {
+            privileged: false,
+            ..Fixture::default()
+        };
+        fixture.add(41, "rustc", b"CARGO_TARGET_DIR=/unobserved\0");
+        fixture.add(42, "rustc", b"CARGO_TARGET_DIR=/kept\0");
+        fixture.fault = Some((41, "arguments", 1, libc::EINVAL));
+        assert_eq!(
+            fixture.collect(Limits::default()),
+            (vec![(42, PathBuf::from("/kept"))], false)
+        );
+        assert_eq!(fixture.pauses.get(), 0);
+    }
+
+    #[test]
+    fn a_process_that_exits_while_unreadable_held_nothing() {
+        let mut fixture = Fixture {
+            fault_persists: true,
+            exits_after_pauses: Some((41, 3)),
+            ..Fixture::default()
+        };
+        fixture.add(41, "rustc", b"CARGO_TARGET_DIR=/exiting\0");
+        fixture.add(42, "rustc", b"CARGO_TARGET_DIR=/kept\0");
+        fixture.fault = Some((41, "arguments", 1, libc::EIO));
+        assert_eq!(
+            fixture.collect(Limits::default()),
+            (vec![(42, PathBuf::from("/kept"))], true)
+        );
+        assert_eq!(fixture.pauses.get(), 3);
+    }
+
+    #[test]
+    fn retries_cannot_renew_the_sweep_deadline() {
+        let mut fixture = Fixture {
+            fault_persists: true,
+            ..Fixture::default()
+        };
+        fixture.add(41, "rustc", b"CARGO_TARGET_DIR=/unobserved\0");
+        fixture.fault = Some((41, "arguments", 1, libc::EIO));
+        let (paths, complete) = fixture.collect(Limits {
+            time: RETRY_PAUSE * 2 + RETRY_PAUSE / 2,
+            ..Limits::default()
+        });
+        assert!(!complete);
+        assert!(paths.is_empty());
+        assert_eq!(fixture.pauses.get(), 3);
     }
 
     #[test]
