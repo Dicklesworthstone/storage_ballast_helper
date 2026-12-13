@@ -157,7 +157,9 @@ pub(crate) fn rejected_with_evidence<'a>(
 
     // A binding may join two evidence-only paths, or cross the boundary
     // between a scored candidate and an earlier observation. Inspect both.
-    let mut identities: HashMap<FsIdentity, &Path> = HashMap::new();
+    // Queries usually repeat walk entries. Reserve for the evidence alone
+    // to avoid both a double count and overlapping tables during growth.
+    let mut identities: HashMap<FsIdentity, &Path> = HashMap::with_capacity(evidence.size_hint().0);
     let mut aliases = HashSet::new();
     for row in all.clone() {
         if let Some(id) = row.identity
@@ -175,9 +177,8 @@ pub(crate) fn rejected_with_evidence<'a>(
     // Every path prefix is rebuilt by rejected_with_aliases. A neutral
     // singleton adds no equality edge or veto, even if its path is an
     // ancestor of a queried row. Keep all spellings of every shared identity.
-    let relevant = evidence.filter(|row| {
-        row.vetoed || row.identity.is_some_and(|id| aliases.contains(&id))
-    });
+    let relevant =
+        evidence.filter(|row| row.vetoed || row.identity.is_some_and(|id| aliases.contains(&id)));
     let mut rejected = rejected_with_aliases(queries.chain(relevant));
     rejected.truncate(count);
     rejected
@@ -279,11 +280,7 @@ fn mark_reachable<I: Iterator<Item = usize>>(marked: &mut [bool], edges: impl Fn
 /// The original trie already holds the downward edges. For the reverse
 /// walk each merged child may have many parents (or itself as a parent).
 /// Store their indices contiguously, without a Vec allocation per leaf.
-fn mark_enclosing(
-    rejected: &mut [bool],
-    children: Vec<BTreeMap<&OsStr, usize>>,
-    roots: &[usize],
-) {
+fn mark_enclosing(rejected: &mut [bool], children: Vec<BTreeMap<&OsStr, usize>>, roots: &[usize]) {
     let mut offsets = vec![0_usize; roots.len() + 1];
     for &child in children.iter().flat_map(BTreeMap::values) {
         offsets[roots[child]] += 1;

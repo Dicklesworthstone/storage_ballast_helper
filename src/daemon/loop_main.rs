@@ -15554,6 +15554,40 @@ struct PathEvidence {
     visited_dir: bool,
 }
 
+/// Each path has at least one binding. Keep that lower bound visible to
+/// consumers so a wide walk can reserve its identity table once. Flattening
+/// the slices with flat_map would give a zero lower bound even at 400k paths.
+#[derive(Clone)]
+struct ObservedScopes<'a> {
+    paths: std::collections::hash_map::Iter<'a, Box<Path>, PathEvidence>,
+    current: Option<(&'a Path, std::slice::Iter<'a, ObservedBinding>)>,
+}
+
+impl<'a> Iterator for ObservedScopes<'a> {
+    type Item = SafetyObservation<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Some((path, bindings)) = &mut self.current
+                && let Some(binding) = bindings.next()
+            {
+                return Some(SafetyObservation {
+                    path,
+                    identity: binding.identity,
+                    vetoed: binding.vetoed,
+                });
+            }
+            let (path, evidence) = self.paths.next()?;
+            self.current = Some((path, evidence.bindings.all().iter()));
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let pending = self.current.as_ref().map_or(0, |(_, rows)| rows.len());
+        (self.paths.len().saturating_add(pending), None)
+    }
+}
+
 /// Safety observations outlive ranking windows, queue retries and the transition
 /// from shallow discovery to the recursive walk. A low-ranking observation
 /// can connect a veto to a different spelling of the same subtree.
@@ -15670,18 +15704,11 @@ impl ScanSafety {
         );
     }
 
-    fn observed_scopes(&self) -> impl Iterator<Item = SafetyObservation<'_>> + Clone {
-        self.observations.iter().flat_map(|(path, evidence)| {
-            evidence
-                .bindings
-                .all()
-                .iter()
-                .map(move |binding| SafetyObservation {
-                    path,
-                    identity: binding.identity,
-                    vetoed: binding.vetoed,
-                })
-        })
+    fn observed_scopes(&self) -> ObservedScopes<'_> {
+        ObservedScopes {
+            paths: self.observations.iter(),
+            current: None,
+        }
     }
 
     /// The recursive walker does not score roots, Git projects or unclassified
@@ -44489,7 +44516,15 @@ mod tests {
         pass.observe(dir, Some(first), false);
         assert!(pass.visited_dir(dir));
         assert_eq!(pass.visited_dirs().count(), 1);
-        assert_eq!(pass.observed_scopes().count(), 3);
+        let mut scopes = pass.observed_scopes();
+        assert_eq!(scopes.size_hint().0, 1);
+        assert_eq!(scopes.next().unwrap().identity, Some(first));
+        assert_eq!(scopes.size_hint().0, 2);
+        assert_eq!(scopes.clone().count(), 2);
+        assert_eq!(scopes.next().unwrap().identity, Some(next));
+        assert_eq!(scopes.next().unwrap().identity, None);
+        assert_eq!(scopes.size_hint().0, 0);
+        assert!(scopes.next().is_none());
         assert_eq!(pass.observed_scopes().filter(|row| row.vetoed).count(), 2);
         assert!(pass.binding(dir, None).unwrap().vetoed);
         let old = pass.binding(dir, Some(first)).unwrap();

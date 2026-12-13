@@ -783,7 +783,8 @@ impl ScannerCandidateIndex {
         &mut self,
         observations: impl IntoIterator<Item = SafetyObservation<'a>>,
     ) -> bool {
-        let mut first = std::collections::HashMap::new();
+        let observations = observations.into_iter();
+        let mut first = std::collections::HashMap::with_capacity(observations.size_hint().0);
         let mut dirty = false;
         let mut unbound = Vec::new();
         for row in observations {
@@ -815,6 +816,7 @@ impl ScannerCandidateIndex {
                 dirty |= self.remember_bridge(row.path, identity);
             }
         }
+        drop(first);
         // A witness may have vanished between the walk and publication.
         // Revoke enclosing positive hints across the newly recorded aliases;
         // a later walk may re-score them, while older hard vetoes stay intact.

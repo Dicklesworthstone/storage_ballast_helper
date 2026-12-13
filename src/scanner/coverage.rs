@@ -443,7 +443,11 @@ impl CleanupWalk {
             });
             rejected_with_evidence(
                 observations,
-                marker_observations.iter().copied().chain(roots).chain(entries),
+                marker_observations
+                    .iter()
+                    .copied()
+                    .chain(roots)
+                    .chain(entries),
             )
         } else {
             vec![false; scores.clone().count()]
