@@ -50539,8 +50539,7 @@ mod tests {
                 records
                     .iter()
                     .filter(|record| {
-                        record.safety_state
-                            == crate::scanner::index::CandidateSafetyState::Vetoed
+                        record.safety_state == crate::scanner::index::CandidateSafetyState::Vetoed
                     })
                     .all(|record| record.path.ends_with(".git")),
                 "only .git markers are vetoed"
@@ -51573,7 +51572,6 @@ mod tests {
             root: &Path,
             pressure_level: PressureLevel,
             min_certainty: ArtifactCertainty,
-            pressure_level: PressureLevel,
             requests: usize,
             index_name: &str,
         ) -> Outcome {
@@ -51706,7 +51704,6 @@ mod tests {
             &root,
             PressureLevel::Red,
             ArtifactCertainty::Unclear,
-            PressureLevel::Red,
             1,
             "index-open.json",
         );
@@ -51730,7 +51727,6 @@ mod tests {
             &root,
             PressureLevel::Orange,
             ArtifactCertainty::Likely,
-            PressureLevel::Orange,
             2,
             "index-held.json",
         );
@@ -51758,7 +51754,6 @@ mod tests {
             &root,
             PressureLevel::Orange,
             ArtifactCertainty::Likely,
-            PressureLevel::Orange,
             1,
             "index-open.json",
         );
@@ -51803,7 +51798,6 @@ mod tests {
             &cargo_root,
             PressureLevel::Orange,
             ArtifactCertainty::Likely,
-            PressureLevel::Orange,
             1,
             "index-cargo.json",
         );
@@ -51817,7 +51811,6 @@ mod tests {
             &cargo_root,
             PressureLevel::Orange,
             ArtifactCertainty::Likely,
-            PressureLevel::Orange,
             1,
             "index-cargo.json",
         );
@@ -51853,7 +51846,6 @@ mod tests {
             &cargo_root,
             PressureLevel::Orange,
             ArtifactCertainty::Likely,
-            PressureLevel::Orange,
             2,
             "index-cargo.json",
         );

@@ -381,6 +381,12 @@ struct Level {
 /// a budget reached. Every child of the root gets its own probes, so a large
 /// child is never missed by chance; children the budget does not reach count
 /// as average. Levels are read once and reused. `None` when no child was.
+///
+/// The children are probed round-robin, one probe each per pass. Probing
+/// them one after another let an expensive first child spend the whole
+/// budget, and its siblings then counted as its mean: a project whose
+/// `derived/` held 29 of its 36 GiB was reported as ~275.7 GiB
+/// (bd-space-report-estimate-skew-1x0m).
 fn estimate_tree(
     root: &File,
     device: u64,
@@ -396,24 +402,34 @@ fn estimate_tree(
     let per_child =
         (ESTIMATE_PROBES / u32::try_from(top.children.len()).unwrap_or(u32::MAX)).max(1);
     let mut levels: HashMap<u64, Level> = HashMap::new();
+    // (sum of samples, probes finished) per child of the root.
+    let mut probed = vec![(0.0_f64, 0_u32); top.children.len()];
+    'passes: for _ in 0..per_child {
+        for ((name, stat), (total, done)) in top.children.iter().zip(probed.iter_mut()) {
+            let Ok(child) = open_directory(root, name, stat) else {
+                continue;
+            };
+            let mut sampler = Sampler {
+                levels: &mut levels,
+                device,
+                work: &mut *work,
+                allowance: &mut *allowance,
+                deadline,
+                choose: &mut *choose,
+            };
+            let Some(sample) = sampler.probe_mean(&child, 1) else {
+                break 'passes;
+            };
+            *total += sample;
+            *done += 1;
+        }
+    }
     let (mut sum, mut reached) = (0.0_f64, 0_u32);
-    for (name, stat) in &top.children {
-        let Ok(child) = open_directory(root, name, stat) else {
-            continue;
-        };
-        let mut sampler = Sampler {
-            levels: &mut levels,
-            device,
-            work: &mut *work,
-            allowance: &mut *allowance,
-            deadline,
-            choose: &mut *choose,
-        };
-        let Some(mean) = sampler.probe_mean(&child, per_child) else {
-            break;
-        };
-        sum += mean;
-        reached += 1;
+    for (total, done) in &probed {
+        if *done > 0 {
+            sum += total / f64::from(*done);
+            reached += 1;
+        }
     }
     if reached == 0 {
         return None;
@@ -1202,14 +1218,22 @@ mod tests {
     }
 
     fn estimate(path: &Path, choose: &mut impl FnMut(usize) -> usize) -> Option<u64> {
+        estimate_within(path, 100_000, choose)
+    }
+
+    fn estimate_within(
+        path: &Path,
+        units: usize,
+        choose: &mut impl FnMut(usize) -> usize,
+    ) -> Option<u64> {
         let root = File::open(path).unwrap();
         let device = root.metadata().unwrap().dev();
         let mut work = WorkBudget {
-            remaining: 100_000,
+            remaining: units,
             examined: 0,
             deadline: Instant::now() + Duration::from_secs(30),
         };
-        let mut allowance = 100_000;
+        let mut allowance = units;
         estimate_tree(
             &root,
             device,
@@ -1252,6 +1276,44 @@ mod tests {
         let first = estimate(skewed.path(), &mut |_| 0).unwrap();
         let last = estimate(skewed.path(), &mut |len| len - 1).unwrap();
         assert!(first.min(last) < exact && exact < first.max(last));
+    }
+
+    /// A budget that cannot afford every child's full share of probes still
+    /// reaches every child, so one expensive child is not extrapolated over
+    /// its siblings (bd-space-report-estimate-skew-1x0m). Probed one child
+    /// after another, a `wide` child listed first spent the whole budget and
+    /// the estimate came out about ten times the tree.
+    #[test]
+    fn a_budget_cut_does_not_extrapolate_one_child_over_its_siblings() {
+        let tree = tempfile::tempdir().unwrap();
+        // One wide child: 60 subdirectories of 32 files, ~33 work units each.
+        for sub in 0..60 {
+            let dir = tree.path().join("wide").join(format!("s{sub:02}"));
+            fs::create_dir_all(&dir).unwrap();
+            for index in 0..32 {
+                fs::write(dir.join(format!("f{index}")), vec![5u8; 4096]).unwrap();
+            }
+        }
+        // Nine cheap siblings.
+        for small in 0..9 {
+            let dir = tree.path().join(format!("small{small}"));
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join("data"), vec![6u8; 4096]).unwrap();
+        }
+        let exact = allocated_tree(tree.path());
+        // One probe per child costs ~123 units (root 11, wide 61, one wide
+        // subdirectory 33, each small child 2); a second wide probe does not fit.
+        let mut turn = 0_usize;
+        let alternate = &mut |len: usize| {
+            turn += 1;
+            turn % len
+        };
+        let estimated = estimate_within(tree.path(), 140, alternate).unwrap();
+        let (low, high) = (exact - exact / 10, exact + exact / 10);
+        assert!(
+            (low..=high).contains(&estimated),
+            "estimate {estimated} is not within 10% of the tree's {exact} bytes"
+        );
     }
 
     /// A consumer the walk cannot finish is ranked by its estimated size,

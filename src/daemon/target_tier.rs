@@ -747,7 +747,14 @@ impl DiscoveryProgress {
         }
         if let Some(next) = self.next.as_deref()
             && next != root
-            && verify_ancestors(next, root, identity, excluded).is_none()
+            && verify_ancestors(
+                next,
+                root,
+                identity,
+                excluded,
+                discovery_cargo_root(next).as_deref(),
+            )
+            .is_none()
         {
             self.next = None;
         }
@@ -1393,7 +1400,7 @@ fn score_checked(
 }
 
 fn score_checked_with_references(
-    checked: &[Checked],
+    checked: &[SurveyedTarget],
     references: &crate::scanner::walker::ActiveReferenceIndex,
     urgency: f64,
     make_engine: impl FnOnce() -> ScoringEngine,
@@ -2081,7 +2088,7 @@ fn run_root_with_continuation(
     } else {
         let paths: Vec<PathBuf> = checked
             .iter()
-            .map(|candidate| candidate.path.clone())
+            .map(|candidate| candidate.facts.path.clone())
             .collect();
         Some(collect_active_reference_index(platform, &paths))
     };
