@@ -16095,19 +16095,22 @@ fn drain_scanner_index_feedback(
 
 fn persist_scanner_index_records(
     index: &mut ScannerCandidateIndex,
-    records: &mut Vec<CandidateIndexRecord>,
+    records: Vec<CandidateIndexRecord>,
     scanner_index_path: &Path,
     logger: &ActivityLoggerHandle,
-    safety: &ScanSafety,
+    safety: ScanSafety,
 ) {
     let mut dirty = !records.is_empty();
-    for record in records.drain(..) {
+    for record in records {
         index.upsert(record);
     }
     // Priority, replay and recursive scoring may disagree about the same
     // binding in one pass. Keep its direct refusal after all upserts; a
     // separately rescored safe sibling stays independently replayable.
     dirty |= index.remember_pass_safety(safety.observed_scopes());
+    // The index now owns the vetoes and alias bridges it needs. Free the
+    // full pass table before checkpoint serialization allocates its buffers.
+    drop(safety);
     // A pass without new candidates must still retire proven-dead event
     // invalidations. The index limits native probes and retains its cursor.
     dirty |= index.evict_stale(SystemTime::now()) > 0;
@@ -18599,10 +18602,10 @@ fn scanner_thread_main(
             if scanner_index_enabled && let Some(index) = scanner_index.as_mut() {
                 persist_scanner_index_records(
                     index,
-                    &mut scanner_index_records,
+                    scanner_index_records,
                     scanner_index_path,
                     logger,
-                    &scan_safety,
+                    scan_safety,
                 );
             }
             let process_cpu_micros = scan_start_cpu_micros
@@ -18659,10 +18662,10 @@ fn scanner_thread_main(
             if scanner_index_enabled && let Some(index) = scanner_index.as_mut() {
                 persist_scanner_index_records(
                     index,
-                    &mut scanner_index_records,
+                    scanner_index_records,
                     scanner_index_path,
                     logger,
-                    &scan_safety,
+                    scan_safety,
                 );
             }
             let process_cpu_micros = scan_start_cpu_micros
@@ -19554,6 +19557,7 @@ fn scanner_thread_main(
             &non_barren_dirs,
             scan_timed_out && walk_stopped && !permission_withdrawn,
         );
+        drop(non_barren_dirs);
         scan_cursor.complete_scopes(
             root_stats_map
                 .values()
@@ -19591,10 +19595,10 @@ fn scanner_thread_main(
         if scanner_index_enabled && let Some(index) = scanner_index.as_mut() {
             persist_scanner_index_records(
                 index,
-                &mut scanner_index_records,
+                scanner_index_records,
                 scanner_index_path,
                 logger,
-                &scan_safety,
+                scan_safety,
             );
         }
 
@@ -44635,19 +44639,33 @@ mod tests {
         // walk, deferring the pending branch explicitly instead of depending
         // on enumeration order. The walker emits children, not its scan root,
         // so this observes `covered` itself as well as its complete subtree.
-        let visited = walker(&large, HashSet::from([large.join("pending")]))
+        let mut visited = ScanSafety::default();
+        for entry in walker(&large, HashSet::from([large.join("pending")]))
             .walk()
             .unwrap()
-            .into_iter()
-            .map(|entry| entry.path)
-            .collect();
+        {
+            visited.observe_walk_entry(
+                &entry.path,
+                entry.metadata.identity(),
+                entry.metadata.is_dir,
+            );
+        }
+        assert!(visited.visited_dir(&covered));
+        assert!(!visited.visited_dir(&target));
         let mut cursor = ScanCursor::new();
         cursor.update(&visited, &HashSet::new(), true);
 
         // An intervening pass genuinely finishes another root. Its EOF
         // receipt must not make the next large-root pass repeat old ground.
         let mut stream = walker(&small, cursor.barren_exclusions()).stream().unwrap();
-        let visited = stream.by_ref().map(|entry| entry.path).collect();
+        let mut visited = ScanSafety::default();
+        for entry in stream.by_ref() {
+            visited.observe_walk_entry(
+                &entry.path,
+                entry.metadata.identity(),
+                entry.metadata.is_dir,
+            );
+        }
         let unfinished = stream.unfinished_after_cancel(Duration::ZERO);
         let mut complete = RootScanResult::unvisited(small, false);
         complete.finish_recursive_walk(unfinished.as_deref());
