@@ -17,7 +17,7 @@
 //! The executor must still perform fresh identity, protection and lease checks.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::ffi::OsString;
+use std::ffi::OsStr;
 use std::path::Path;
 
 use crate::scanner::scoring::CandidacyScore;
@@ -162,13 +162,15 @@ pub(crate) fn rejected_scopes<'a>(
 ///
 /// Containment is NOT an equivalence edge. In particular, rejecting a parent
 /// because it contains a protected child must not protect its safe siblings.
-struct Groups {
+struct Groups<'a> {
     parent: Vec<usize>,
     size: Vec<usize>,
-    children: Vec<BTreeMap<OsString, usize>>,
+    // The observations outlive both traversals. Borrow their native labels
+    // instead of allocating a second copy of every filename in the walk.
+    children: Vec<BTreeMap<&'a OsStr, usize>>,
 }
 
-impl Groups {
+impl Groups<'_> {
     fn new(len: usize) -> Self {
         Self {
             parent: (0..len).collect(),
@@ -211,20 +213,50 @@ impl Groups {
     }
 }
 
-fn mark_reachable(marked: &mut [bool], edges: &[Vec<usize>]) {
+fn mark_reachable<I: Iterator<Item = usize>>(marked: &mut [bool], edges: impl Fn(usize) -> I) {
     let mut pending: Vec<_> = marked
         .iter()
         .enumerate()
         .filter_map(|(index, &marked)| marked.then_some(index))
         .collect();
     while let Some(index) = pending.pop() {
-        for &next in &edges[index] {
+        for next in edges(index) {
             if !marked[next] {
                 marked[next] = true;
                 pending.push(next);
             }
         }
     }
+}
+
+/// The original trie already holds the downward edges. For the reverse
+/// walk each merged child may have many parents (or itself as a parent).
+/// Store their indices contiguously, without a Vec allocation per leaf.
+fn mark_enclosing(
+    rejected: &mut [bool],
+    children: Vec<BTreeMap<&OsStr, usize>>,
+    roots: &[usize],
+) {
+    let mut offsets = vec![0_usize; roots.len() + 1];
+    for &child in children.iter().flat_map(BTreeMap::values) {
+        offsets[roots[child]] += 1;
+    }
+    // Inclusive counts are the end of each range. Filling each range
+    // backwards turns them into start offsets; the sentinel keeps the total.
+    for i in 1..offsets.len() {
+        offsets[i] += offsets[i - 1];
+    }
+    let mut parents = vec![0; offsets[roots.len()]];
+    for (parent, edges) in children.into_iter().enumerate() {
+        for child in edges.into_values() {
+            let slot = &mut offsets[roots[child]];
+            *slot -= 1;
+            parents[*slot] = roots[parent];
+        }
+    }
+    mark_reachable(rejected, |index| {
+        parents[offsets[index]..offsets[index + 1]].iter().copied()
+    });
 }
 
 fn rejected_with_aliases<'a>(
@@ -241,7 +273,11 @@ fn rejected_with_aliases<'a>(
         observations.push(*paths.entry(candidate.path).or_insert(next));
         for ancestor in candidate.path.ancestors().skip(1) {
             let next = paths.len();
-            paths.entry(ancestor).or_insert(next);
+            // Every earlier insertion included its complete prefix chain.
+            let std::collections::btree_map::Entry::Vacant(entry) = paths.entry(ancestor) else {
+                break;
+            };
+            entry.insert(next);
         }
     }
     let mut groups = Groups::new(paths.len());
@@ -250,9 +286,10 @@ fn rejected_with_aliases<'a>(
             && let Some(&parent_index) = paths.get(parent)
             && let Some(name) = path.components().next_back()
         {
-            groups.children[parent_index].insert(name.as_os_str().to_os_string(), index);
+            groups.children[parent_index].insert(name.as_os_str(), index);
         }
     }
+    drop(paths);
     let mut identities: HashMap<FsIdentity, usize> = HashMap::new();
     for (candidate, &index) in candidates.clone().zip(&observations) {
         if let Some(identity) = candidate.identity
@@ -261,26 +298,30 @@ fn rejected_with_aliases<'a>(
             groups.unite(index, previous);
         }
     }
-    let roots: Vec<_> = (0..paths.len()).map(|index| groups.root(index)).collect();
-    let mut descendants = vec![Vec::new(); paths.len()];
-    let mut ancestors = vec![Vec::new(); paths.len()];
-    for (parent, children) in groups.children.iter().enumerate() {
-        for &child in children.values() {
-            descendants[roots[parent]].push(roots[child]);
-            ancestors[roots[child]].push(roots[parent]);
-        }
+    drop(identities);
+    // Reuse the union-find table as a direct index after the last union.
+    for index in 0..groups.parent.len() {
+        groups.parent[index] = groups.root(index);
     }
-    let mut rejected = vec![false; paths.len()];
+    let Groups {
+        parent: roots,
+        children,
+        size,
+    } = groups;
+    drop(size);
+    let mut rejected = vec![false; roots.len()];
     for (candidate, &index) in candidates.zip(&observations) {
         if candidate.vetoed {
             rejected[roots[index]] = true;
         }
     }
     // First protect the vetoed subtrees, across all observed directory aliases.
-    mark_reachable(&mut rejected, &descendants);
+    mark_reachable(&mut rejected, |index| {
+        children[index].values().map(|&child| roots[child])
+    });
     // Then refuse enclosing cleanup units. NEVER feed this upward result into
     // downward propagation: their independently safe siblings stay eligible.
-    mark_reachable(&mut rejected, &ancestors);
+    mark_enclosing(&mut rejected, children, &roots);
     observations
         .into_iter()
         .map(|index| rejected[roots[index]])
@@ -741,9 +782,28 @@ mod tests {
         assert_eq!(plan_batch(candidates, &request(None)).1.planned_bytes, 5);
     }
 
+    #[test]
+    fn veto_reaches_every_parent_of_a_shared_directory_but_no_peer() {
+        // An observed alias with many enclosing scopes needs all reverse
+        // edges, even when its child was observed via just one spelling.
+        let mut rows = vec![veto(candidate("/p0/shared/held", 1, None))];
+        for i in 0..512 {
+            rows.push(candidate(&format!("/p{i}/shared"), 1, Some((3, 1))));
+            rows.push(candidate(&format!("/p{i}"), 1, None));
+            rows.push(candidate(&format!("/p{i}/peer"), 1, None));
+            rows.push(candidate(&format!("/p{i}/shared/held/deep"), 1, None));
+        }
+        let rejected = rejected_observations(&rows);
+        assert!(rejected[0]);
+        for flags in rejected[1..].chunks_exact(4) {
+            assert_eq!(flags, [true, true, false, true]);
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn directory_alias_child_names_preserve_native_bytes() {
+        use std::ffi::OsString;
         use std::os::unix::ffi::OsStringExt;
         let mut held = veto(candidate("/unused", 1, None));
         held.path = PathBuf::from(OsString::from_vec(b"/a/\xff".to_vec()));
