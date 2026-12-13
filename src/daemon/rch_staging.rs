@@ -35,7 +35,7 @@
 //! The `rch` it runs must be owned, together with every directory above it, by
 //! root or the daemon's user and be writable by no one else.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 use std::fs;
@@ -78,6 +78,9 @@ const PASS_BUDGET: Duration = Duration::from_mins(30);
 const MAX_PROJECTS: usize = 128;
 /// Output kept from one rch invocation; more is a failed run.
 const MAX_OUTPUT_BYTES: usize = 16 << 20;
+/// Bound both the number of names and the escaped text in a pass summary.
+const MAX_AUDIT_PATHS: usize = 32;
+const MAX_AUDIT_BYTES: usize = 6 * 1024;
 /// A tree rch keeps as recent is checked too when it is this close to the
 /// age at which rch would prune it, so a tree that ages past the line between
 /// the check and the prune was still checked.
@@ -444,6 +447,125 @@ struct Outcome {
     removed_bytes: u64,
     #[serde(default)]
     failed: Vec<String>,
+    /// Optional execute evidence. Older rch versions send only the totals
+    /// and failures. An unfamiliar detail format must not lose those totals.
+    #[serde(default, alias = "removed_paths", alias = "removed_trees")]
+    removed: Option<serde_json::Value>,
+}
+
+impl Outcome {
+    /// Accept paths or `{path, size_bytes}` records only from `--execute`.
+    /// Even a plausible-looking list is unusable if it contradicts the
+    /// counts or names the same tree as both failed and removed.
+    fn confirmed_paths(&self) -> Option<Vec<(&Path, Option<u64>)>> {
+        let records = self.removed.as_ref()?.as_array()?;
+        if records.len() as u64 != self.removed_count {
+            return None;
+        }
+        let mut seen: HashSet<&Path> = self.failed.iter().map(Path::new).collect();
+        let mut total = Some(0_u64);
+        let mut paths = Vec::new();
+        for record in records {
+            let path = Path::new(record.as_str().or_else(|| record.get("path")?.as_str())?);
+            if !path.is_absolute() || !seen.insert(path) {
+                return None;
+            }
+            let bytes = match record.get("size_bytes") {
+                Some(size) => Some(size.as_u64()?),
+                None => None,
+            };
+            total = total.zip(bytes).map(|(sum, n)| sum.saturating_add(n));
+            paths.push((path, bytes));
+        }
+        if total.is_some_and(|sum| sum != self.removed_bytes) {
+            return None;
+        }
+        Some(paths)
+    }
+}
+
+/// rch plans again during execution. Keep the fresh dry run explicitly
+/// separate from actual removals, including when their counts match.
+#[derive(Debug, Default)]
+struct TreeAudit {
+    detail: String,
+    names: usize,
+    omitted_planned: usize,
+    omitted_removed: usize,
+    unnamed_removals: u64,
+}
+
+impl TreeAudit {
+    fn record(&mut self, project: &OsStr, plan: &Plan, outcome: &Outcome) {
+        if outcome.removed_count == 0 {
+            return;
+        }
+        let mut header = format!(
+            "; project=\"{}\" removed_count={}",
+            project.to_string_lossy().escape_debug(),
+            outcome.removed_count
+        );
+        if let Some(paths) = outcome.confirmed_paths() {
+            for (path, bytes) in paths {
+                if !self.append(&mut header, "removed_path", path, bytes) {
+                    self.omitted_removed += 1;
+                }
+            }
+        } else {
+            self.unnamed_removals = self.unnamed_removals.saturating_add(outcome.removed_count);
+            for entry in plan.entries.iter().filter(|entry| entry.prunes()) {
+                if !self.append(
+                    &mut header,
+                    "plan_path",
+                    &entry.path,
+                    Some(entry.size_bytes),
+                ) {
+                    self.omitted_planned += 1;
+                }
+            }
+        }
+    }
+
+    /// Quote paths (including embedded newlines and terminal controls) and
+    /// omit a name in full rather than logging a misleading prefix.
+    fn append(
+        &mut self,
+        header: &mut String,
+        label: &str,
+        path: &Path,
+        bytes: Option<u64>,
+    ) -> bool {
+        let room = MAX_AUDIT_BYTES - self.detail.len();
+        if self.names >= MAX_AUDIT_PATHS || header.len() + path.as_os_str().len() > room {
+            return false;
+        }
+        let mut field = format!(" {label}=\"{}\"", path.to_string_lossy().escape_debug());
+        if let Some(size) = bytes {
+            let _ = write!(field, " size_bytes={size}");
+        }
+        if header.len() + field.len() > room {
+            return false;
+        }
+        self.detail.push_str(header);
+        header.clear();
+        self.detail.push_str(&field);
+        self.names += 1;
+        true
+    }
+
+    fn append_summary(&self, line: &mut String) {
+        if self.unnamed_removals > 0 {
+            let _ = write!(line, "; removals_without_paths={}", self.unnamed_removals);
+        }
+        line.push_str(&self.detail);
+        if self.omitted_planned > 0 || self.omitted_removed > 0 {
+            let _ = write!(
+                line,
+                "; omitted_plan_paths={} omitted_removed_paths={}",
+                self.omitted_planned, self.omitted_removed
+            );
+        }
+    }
 }
 
 /// The `data` of a successful rch JSON envelope.
@@ -566,6 +688,7 @@ struct BaseReport {
     removed_bytes: u64,
     /// Trees rch failed to remove.
     failed_trees: usize,
+    audit: TreeAudit,
     /// Projects left, by reason.
     left: BTreeMap<&'static str, usize>,
     /// Projects that could not be pruned whole but were pruned tree by tree.
@@ -577,6 +700,13 @@ struct BaseReport {
 }
 
 impl BaseReport {
+    fn record_execution(&mut self, project: &OsStr, plan: &Plan, outcome: &Outcome) {
+        self.removed_count = self.removed_count.saturating_add(outcome.removed_count);
+        self.removed_bytes = self.removed_bytes.saturating_add(outcome.removed_bytes);
+        self.failed_trees += outcome.failed.len();
+        self.audit.record(project, plan, outcome);
+    }
+
     fn leave(&mut self, reason: &'static str) {
         *self.left.entry(reason).or_default() += 1;
     }
@@ -597,7 +727,7 @@ impl BaseReport {
         let mut line = format!(
             "base={} level={level:?} older={}h: rch listed {} trees, {} prunable ({}); \
              pruned {} trees in {} projects, reclaimed {}{}; projects left: {}",
-            base.display(),
+            base.to_string_lossy().escape_debug(),
             min_idle.as_secs() / 3600,
             self.trees,
             self.prunable,
@@ -626,6 +756,7 @@ impl BaseReport {
                 if kept.is_empty() { "none" } else { &kept },
             );
         }
+        self.audit.append_summary(&mut line);
         line
     }
 }
@@ -763,9 +894,7 @@ fn run_base(
         match outcome {
             Ok(outcome) => {
                 report.projects += 1;
-                report.removed_count = report.removed_count.saturating_add(outcome.removed_count);
-                report.removed_bytes = report.removed_bytes.saturating_add(outcome.removed_bytes);
-                report.failed_trees += outcome.failed.len();
+                report.record_execution(project, &fresh, &outcome);
             }
             Err(error) => {
                 report.leave("rch_failed");
@@ -881,9 +1010,7 @@ fn prune_trees_individually(
         {
             Ok(outcome) => {
                 pruned_any |= outcome.removed_count > 0;
-                report.removed_count = report.removed_count.saturating_add(outcome.removed_count);
-                report.removed_bytes = report.removed_bytes.saturating_add(outcome.removed_bytes);
-                report.failed_trees += outcome.failed.len();
+                report.record_execution(project, &inner, &outcome);
             }
             Err(error) => {
                 report.keep_tree("rch_failed");
@@ -2849,6 +2976,7 @@ pub(super) mod tests {
                 removed_count: 2,
                 removed_bytes: 9,
                 failed: vec!["/x".to_string()],
+                removed: None,
             }
         );
 
@@ -2856,6 +2984,111 @@ pub(super) mod tests {
         assert!(parse::<Plan>(failed.as_bytes()).unwrap_err().contains("E1"));
         assert!(parse::<Plan>(br#"{"success": true}"#).is_err());
         assert!(parse::<Plan>(b"Dry run over 1 base(s)").is_err());
+    }
+
+    #[test]
+    fn journal_uses_execute_paths_even_when_the_plan_had_the_same_count() {
+        let mut pass = PausedPass::new(PressureLevel::Red);
+        // Both dry runs have returned clean/tree. The fake executor now
+        // reports a different removal, as can happen at the age boundary.
+        let removed = pass.root.join("rch/clean/aged-in");
+        fs::write(
+            pass.root.join("outcome-clean.json"),
+            envelope(&json!({
+                "removed_count": 1,
+                "removed_bytes": 512,
+                "removed": [{"path": removed, "size_bytes": 512}],
+            })),
+        )
+        .unwrap();
+        pass.release();
+        pass.wait_for_exit();
+        let log = pass.logger.read_log();
+        assert!(log.contains("removed_path="), "{log}");
+        assert!(log.contains("clean/aged-in"), "{log}");
+        assert!(log.contains("size_bytes=512"), "{log}");
+        assert!(!log.contains("clean/tree"), "{log}");
+        assert!(!log.contains("plan_path="), "{log}");
+    }
+
+    #[test]
+    fn no_execution_details_or_contradictory_details_only_label_the_plan() {
+        let fresh: Plan = parse(
+            plan(&[
+                (Path::new("/base/project/idle"), 5, 80, "prune"),
+                (Path::new("/base/project/recent"), 6, 47, "keep_recent"),
+            ])
+            .as_bytes(),
+        )
+        .unwrap();
+        for details in [
+            json!(null),
+            json!(["/base/project/failed"]),
+            json!(["/base/project/a", "/base/project/b"]),
+            json!([{"path": "/base/project/a", "size_bytes": 8}]),
+            json!([{"unknown": true}]),
+        ] {
+            let outcome: Outcome = parse(
+                envelope(&json!({
+                    "removed_count": 1,
+                    "removed_bytes": 5,
+                    "failed": ["/base/project/failed"],
+                    "removed_paths": details,
+                }))
+                .as_bytes(),
+            )
+            .unwrap();
+            let mut report = BaseReport::default();
+            report.record_execution(OsStr::new("project"), &fresh, &outcome);
+            let line = report.summary(
+                Path::new("/base"),
+                PressureLevel::Red,
+                Duration::from_hours(48),
+            );
+            assert!(line.contains("removals_without_paths=1"), "{line}");
+            assert!(
+                line.contains("removed_count=1 plan_path=\"/base/project/idle\""),
+                "{line}"
+            );
+            assert!(!line.contains("removed_path="), "{line}");
+            assert!(!line.contains("/recent"), "{line}");
+            assert_eq!(report.failed_trees, 1);
+        }
+    }
+
+    #[test]
+    fn audit_escapes_names_and_bounds_the_whole_pass_by_names_and_bytes() {
+        let mut audit = TreeAudit::default();
+        let plan = Plan { entries: vec![] };
+        let names: Vec<_> = (0..=MAX_AUDIT_PATHS)
+            .map(|index| format!("/p/t{index}\n\x1b[31m"))
+            .collect();
+        let mut outcome = Outcome {
+            removed_count: names.len() as u64,
+            removed_bytes: 800,
+            removed: Some(json!(names)),
+            ..Outcome::default()
+        };
+        audit.record(OsStr::new("bad\nname"), &plan, &outcome);
+        audit.record(OsStr::new("again"), &plan, &outcome);
+        let mut line = String::new();
+        audit.append_summary(&mut line);
+        assert_eq!(line.matches("removed_path=").count(), MAX_AUDIT_PATHS);
+        assert_eq!(audit.omitted_removed, MAX_AUDIT_PATHS + 2);
+        assert!(line.contains("omitted_removed_paths="));
+        assert!(!line.chars().any(char::is_control));
+
+        let mut audit = TreeAudit::default();
+        outcome.removed_count = 2;
+        outcome.removed = Some(json!([
+            format!("/p/{}", "\n".repeat(MAX_AUDIT_BYTES / 2)),
+            "/p/ok"
+        ]));
+        audit.record(OsStr::new("p"), &plan, &outcome);
+        assert_eq!(audit.omitted_removed, 1);
+        assert_eq!(audit.names, 1);
+        assert!(audit.detail.contains("/p/ok"));
+        assert!(audit.detail.len() <= MAX_AUDIT_BYTES);
     }
 
     #[test]
@@ -2938,6 +3171,12 @@ pub(super) mod tests {
         assert_eq!(report.projects, 1, "{summary}");
         assert_eq!(report.removed_count, 1);
         assert_eq!(report.removed_bytes, 1 << 30);
+        assert!(summary.contains("removals_without_paths=1"), "{summary}");
+        assert!(
+            summary.contains(&format!("plan_path=\"{}\"", tree_of("clean").display())),
+            "{summary}"
+        );
+        assert!(!summary.contains("removed_path="), "{summary}");
         let left: Vec<(&str, usize)> = report.left.iter().map(|(k, v)| (*k, *v)).collect();
         assert_eq!(
             left,
@@ -3031,6 +3270,12 @@ pub(super) mod tests {
         assert_eq!(report.error, None, "{summary}");
         assert_eq!(report.removed_count, 1, "{summary}");
         assert_eq!(report.split_projects, 1, "{summary}");
+        assert!(
+            summary.contains("project=\"offroot\" removed_count=1 plan_path="),
+            "{summary}"
+        );
+        assert!(summary.contains("offroot/aa11/repo"), "{summary}");
+        assert!(!summary.contains("offroot/bb22"), "{summary}");
         let left: Vec<(&str, usize)> = report.left.iter().map(|(k, v)| (*k, *v)).collect();
         assert_eq!(left, [("protected", 1)], "{summary}");
         let kept: Vec<(&str, usize)> = report.trees_kept.iter().map(|(k, v)| (*k, *v)).collect();
