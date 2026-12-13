@@ -15503,23 +15503,70 @@ impl PassDispatch {
     }
 }
 
+/// A path can be replaced between shallow discovery, replay and the walk.
+/// Never transfer a veto or supersede an index row across that boundary.
+#[derive(Clone, Copy)]
+struct ObservedBinding {
+    identity: Option<FsIdentity>,
+    vetoed: bool,
+    walk_verdict: bool,
+}
+
+/// Almost every path has exactly one binding. Keep that case inline, and
+/// retain *all* bindings (including unbound vetoes) when the path changes.
+enum PathBindings {
+    One(ObservedBinding),
+    Several(Vec<ObservedBinding>),
+}
+
+impl PathBindings {
+    fn all(&self) -> &[ObservedBinding] {
+        match self {
+            Self::One(binding) => std::slice::from_ref(binding),
+            Self::Several(bindings) => bindings,
+        }
+    }
+
+    fn record(&mut self, new: ObservedBinding) {
+        let existing = match self {
+            Self::One(binding) if binding.identity == new.identity => binding,
+            Self::One(binding) => {
+                *self = Self::Several(vec![*binding, new]);
+                return;
+            }
+            Self::Several(bindings) => {
+                let Some(binding) = bindings.iter_mut().find(|b| b.identity == new.identity) else {
+                    bindings.push(new);
+                    return;
+                };
+                binding
+            }
+        };
+        existing.vetoed |= new.vetoed;
+        existing.walk_verdict |= new.walk_verdict;
+    }
+}
+
+struct PathEvidence {
+    bindings: PathBindings,
+    /// Only an actual recursive directory entry counts for the cursor or
+    /// supersedes a shallow hint. A root, replay or marker alone never does.
+    visited_dir: bool,
+}
+
 /// Safety observations outlive ranking windows, queue retries and the transition
 /// from shallow discovery to the recursive walk. A low-ranking observation
 /// can connect a veto to a different spelling of the same subtree.
 #[derive(Default)]
 struct ScanSafety {
-    observations: HashMap<(PathBuf, Option<FsIdentity>), bool>,
+    // Share a single owned spelling with the scan cursor. Two full path
+    // tables were kept live even on complete 400k-directory passes (bd-af3g).
+    observations: HashMap<Box<Path>, PathEvidence>,
     // A no-follow walk through disjoint canonical roots on one mount per device has a
     // unique spelling for each directory. Otherwise an unfinished branch
     // could reveal an alias of any candidate on the same filesystem.
     coverage: crate::scanner::coverage::RootCoverage,
     unclassified_parents: HashMap<PathBuf, bool>,
-    /// Bindings the recursive walk scored in this pass. The index replaces
-    /// such a record with this pass's verdict once the pass ends; until then
-    /// its older state must not overrule the newer observation of the same
-    /// object (an Orange target that outgrew a young-age veto waited one more
-    /// backed-off pass, e2e 2026-12-09).
-    walk_verdicts: HashMap<FsIdentity, Vec<PathBuf>>,
 }
 
 impl ScanSafety {
@@ -15548,24 +15595,68 @@ impl ScanSafety {
         result
     }
 
+    fn record(&mut self, path: &Path, binding: ObservedBinding, visited_dir: bool) {
+        match self.observations.entry(path.into()) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(PathEvidence {
+                    bindings: PathBindings::One(binding),
+                    visited_dir,
+                });
+            }
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                let evidence = entry.get_mut();
+                evidence.visited_dir |= visited_dir;
+                evidence.bindings.record(binding);
+            }
+        }
+    }
+
+    fn binding(&self, path: &Path, identity: Option<FsIdentity>) -> Option<&ObservedBinding> {
+        self.observations
+            .get(path)?
+            .bindings
+            .all()
+            .iter()
+            .find(|b| b.identity == identity)
+    }
+
     fn observe(&mut self, path: &Path, identity: Option<FsIdentity>, vetoed: bool) {
-        *self
-            .observations
-            .entry((path.to_owned(), identity))
-            .or_default() |= vetoed;
+        self.record(
+            path,
+            ObservedBinding {
+                identity,
+                vetoed,
+                walk_verdict: false,
+            },
+            false,
+        );
+    }
+
+    fn observe_walk_entry(&mut self, path: &Path, identity: FsIdentity, is_dir: bool) {
+        self.record(
+            path,
+            ObservedBinding {
+                identity: Some(identity),
+                vetoed: false,
+                walk_verdict: false,
+            },
+            is_dir,
+        );
     }
 
     /// A verdict the recursive walk computed in this pass. Its observation
     /// keeps any veto it carries; it only supersedes the persisted index row
     /// for the identical binding.
     fn observe_walk_verdict(&mut self, path: &Path, identity: Option<FsIdentity>, vetoed: bool) {
-        self.observe(path, identity, vetoed);
-        if let Some(identity) = identity {
-            let paths = self.walk_verdicts.entry(identity).or_default();
-            if !paths.iter().any(|known| known == path) {
-                paths.push(path.to_owned());
-            }
-        }
+        self.record(
+            path,
+            ObservedBinding {
+                identity,
+                vetoed,
+                walk_verdict: true,
+            },
+            false,
+        );
     }
 
     fn observe_source_marker(&mut self, marker: &Path) {
@@ -15580,13 +15671,17 @@ impl ScanSafety {
     }
 
     fn observed_scopes(&self) -> impl Iterator<Item = SafetyObservation<'_>> + Clone {
-        self.observations
-            .iter()
-            .map(|((path, identity), vetoed)| SafetyObservation {
-                path,
-                identity: *identity,
-                vetoed: *vetoed,
-            })
+        self.observations.iter().flat_map(|(path, evidence)| {
+            evidence
+                .bindings
+                .all()
+                .iter()
+                .map(move |binding| SafetyObservation {
+                    path,
+                    identity: binding.identity,
+                    vetoed: binding.vetoed,
+                })
+        })
     }
 
     /// The recursive walker does not score roots, Git projects or unclassified
@@ -15663,9 +15758,8 @@ impl ScanSafety {
             .filter(|row| {
                 row.identity.is_none_or(|identity| {
                     !self
-                        .walk_verdicts
-                        .get(&identity)
-                        .is_some_and(|paths| paths.iter().any(|path| path == row.path))
+                        .binding(row.path, Some(identity))
+                        .is_some_and(|binding| binding.walk_verdict)
                 })
             });
         let candidates = rows.iter().map(SafetyObservation::from);
@@ -16139,19 +16233,12 @@ fn renew_cargo_container_record(
     if index.get(identity.into()).is_none() {
         return;
     }
-    let mut observation = (path.to_path_buf(), Some(identity));
-    let directly_vetoed = safety
-        .observations
-        .get(&observation)
-        .copied()
-        .unwrap_or(false);
-    observation.1 = None;
+    let directly_vetoed = [Some(identity), None].into_iter().any(|id| {
+        safety
+            .binding(path, id)
+            .is_some_and(|binding| binding.vetoed)
+    });
     if directly_vetoed
-        || safety
-            .observations
-            .get(&observation)
-            .copied()
-            .unwrap_or(false)
         || protection::path_overlaps_exclusion(path, &scanner.excluded_paths)
         || crate::scanner::active_lease::path_is_actively_leased(path)
         || !crate::scanner::patterns::classify_opaque_tree_at(path).is_some_and(|tree| {
@@ -16526,6 +16613,38 @@ fn mark_active_reference_budget_incomplete(input: &mut crate::scanner::scoring::
 /// this long.
 const BARREN_HINT_TTL: Duration = Duration::from_hours(6);
 
+/// The cursor needs both enumeration and exact parent membership, but
+/// never needs to own the walk's full set of directory names.
+trait VisitedDirectories {
+    fn visited_dir(&self, path: &Path) -> bool;
+    fn visited_dirs(&self) -> impl Iterator<Item = &Path>;
+}
+
+impl VisitedDirectories for ScanSafety {
+    fn visited_dir(&self, path: &Path) -> bool {
+        self.observations
+            .get(path)
+            .is_some_and(|row| row.visited_dir)
+    }
+
+    fn visited_dirs(&self) -> impl Iterator<Item = &Path> {
+        self.observations
+            .iter()
+            .filter_map(|(path, row)| row.visited_dir.then_some(path.as_ref()))
+    }
+}
+
+#[cfg(test)]
+impl VisitedDirectories for HashSet<PathBuf> {
+    fn visited_dir(&self, path: &Path) -> bool {
+        self.contains(path)
+    }
+
+    fn visited_dirs(&self) -> impl Iterator<Item = &Path> {
+        self.iter().map(PathBuf::as_path)
+    }
+}
+
 /// Incremental scan cursor — persists across scan iterations within the scanner
 /// thread to avoid re-walking large directory subtrees that contained zero
 /// cleanup candidates on the previous pass.
@@ -16629,7 +16748,7 @@ impl ScanCursor {
     /// `visited_dirs` — all directories the walker emitted entries for.
     /// `non_barren_dirs` — directories at or above a classified entry, or at
     /// or above ground the pass left unseen (see [`mark_non_barren`]).
-    /// `timed_out` — whether the scan hit its time/entry budget.
+    /// `cache_new` — hit a budget with a final receipt and permission intact.
     ///
     /// Only caches new barren dirs when the scan timed out. A pass that did
     /// not time out may have stopped at its byte target, or only visited a
@@ -16637,9 +16756,9 @@ impl ScanCursor {
     /// [`Self::complete_scopes`] consumes proven recursive coverage separately.
     fn update(
         &mut self,
-        visited_dirs: &HashSet<PathBuf>,
+        visited_dirs: &impl VisitedDirectories,
         non_barren_dirs: &HashSet<PathBuf>,
-        timed_out: bool,
+        cache_new: bool,
     ) {
         let now = Instant::now();
 
@@ -16653,7 +16772,7 @@ impl ScanCursor {
         self.barren_dirs
             .retain(|_, ts| now.duration_since(*ts) < self.ttl);
 
-        if !timed_out {
+        if !cache_new {
             return;
         }
 
@@ -16672,9 +16791,10 @@ impl ScanCursor {
         // ~450,000 barren dirs such a pass sees, so the next pass re-walked
         // most of what this one had covered and a 1.87M-dir tree never
         // finished (css, bd-kf7k).
-        let is_barren = |dir: &Path| visited_dirs.contains(dir) && !non_barren_dirs.contains(dir);
-        let mut fresh: Vec<&PathBuf> = visited_dirs
-            .iter()
+        let is_barren =
+            |dir: &Path| visited_dirs.visited_dir(dir) && !non_barren_dirs.contains(dir);
+        let mut fresh: Vec<&Path> = visited_dirs
+            .visited_dirs()
             .filter(|dir| !non_barren_dirs.contains(*dir) && !self.barren_dirs.contains_key(*dir))
             .collect();
         if fresh.len() > self.max_entries {
@@ -16696,7 +16816,7 @@ impl ScanCursor {
             self.barren_dirs = older.into_iter().collect();
         }
         for dir in fresh {
-            self.barren_dirs.insert(dir.clone(), now);
+            self.barren_dirs.insert(dir.to_path_buf(), now);
         }
     }
 
@@ -18736,8 +18856,7 @@ fn scanner_thread_main(
         let mut confirmed_opaque = HashSet::new();
         let mut unprocessed_entry = None;
 
-        // Track directories for the incremental scan cursor.
-        let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
+        // Directory visits themselves live with their scan safety evidence.
         let mut non_barren_dirs: HashSet<PathBuf> = HashSet::new();
         let mut dispatch_pacer = ScannerDispatchPacer::new(request.max_delete_batch, scan_start);
         let entry_wait = if request.predictive_reclaim.is_some() {
@@ -18841,12 +18960,12 @@ fn scanner_thread_main(
                 break;
             }
 
-            // Track visited directories for the incremental scan cursor.
-            if entry.metadata.is_dir {
-                visited_dirs.insert(entry.path.clone());
-            }
             let identity = Some(entry.metadata.identity());
-            scan_safety.observe(&entry.path, identity, false);
+            scan_safety.observe_walk_entry(
+                &entry.path,
+                entry.metadata.identity(),
+                entry.metadata.is_dir,
+            );
 
             // Skip directories already known to contain .git (project roots).
             if entry.metadata.is_dir && known_git_dirs.contains(&entry.path) {
@@ -19286,7 +19405,6 @@ fn scanner_thread_main(
                      the scan cursor caches nothing from this pass",
                     WALK_STOP_WAIT.as_secs()
                 );
-                visited_dirs.clear();
             }
             partial_walk = unfinished;
         }
@@ -19304,7 +19422,7 @@ fn scanner_thread_main(
         // current receipts. Other missing hints may be stale or excluded.
         let mut hint_paths = HashSet::new();
         for hint in pending_hints {
-            if !visited_dirs.contains(&hint.path)
+            if !scan_safety.visited_dir(&hint.path)
                 && fresh_shallow.contains(&(hint.path.clone(), hint.identity))
                 && hint
                     .path
@@ -19370,9 +19488,6 @@ fn scanner_thread_main(
         if permission_withdrawn {
             scan_timed_out = true;
             walk_stop = Some(PassStop::PolicyChanged);
-            // Root/dispatch order still retains the finite walk's progress;
-            // its interrupted scoring policy cannot certify barren entries.
-            visited_dirs.clear();
         }
 
         // Only proven root coverage trains full-scan cost estimates. The
@@ -19432,7 +19547,13 @@ fn scanner_thread_main(
         // scope and stopping reason. Only proven recursive coverage retires
         // hints: a completed small mount, catalog probe or byte-target stop
         // must not send an unfinished large-root sweep back to its beginning.
-        scan_cursor.update(&visited_dirs, &non_barren_dirs, scan_timed_out);
+        // An unknown stop receipt or revoked scoring policy cannot certify
+        // barren entries. Still revoke stale hints from positive evidence.
+        scan_cursor.update(
+            &scan_safety,
+            &non_barren_dirs,
+            scan_timed_out && walk_stopped && !permission_withdrawn,
+        );
         scan_cursor.complete_scopes(
             root_stats_map
                 .values()
@@ -44305,6 +44426,72 @@ mod tests {
 
     fn path_set(paths: &[&str]) -> HashSet<PathBuf> {
         paths.iter().map(PathBuf::from).collect()
+    }
+
+    #[test]
+    fn cursor_uses_only_walked_directories_from_shared_safety_evidence() {
+        let mut pass = ScanSafety::default();
+        let id = |inode| FsIdentity {
+            device_id: 7,
+            inode,
+            kind: crate::scanner::walker::FsEntryKind::Directory,
+        };
+        pass.observe(Path::new("/r"), Some(id(1)), false);
+        pass.observe(Path::new("/r/shallow"), Some(id(2)), false);
+        pass.observe(Path::new("/r/marker"), None, true);
+        pass.observe_walk_entry(
+            Path::new("/r/file"),
+            FsIdentity {
+                kind: crate::scanner::walker::FsEntryKind::File,
+                ..id(3)
+            },
+            false,
+        );
+        for (path, inode) in [
+            ("/r/a", 4),
+            ("/r/a/child", 5),
+            ("/r/b", 6),
+            ("/r/unseen", 7),
+        ] {
+            pass.observe_walk_entry(Path::new(path), id(inode), true);
+        }
+        let non_barren = path_set(&["/r", "/r/unseen"]);
+        let mut cursor = scan_cursor(2, &[("/r/unseen", 1)]);
+        cursor.update(&pass, &non_barren, false);
+        assert!(
+            cursor.barren_dirs.is_empty(),
+            "no new hints without a stop receipt"
+        );
+        cursor.update(&pass, &non_barren, true);
+        assert_eq!(cursor.barren_exclusions(), path_set(&["/r/a", "/r/b"]));
+        assert!(!pass.visited_dir(Path::new("/r/shallow")));
+        assert!(!pass.visited_dir(Path::new("/r/file")));
+    }
+
+    #[test]
+    fn walk_keeps_all_bindings_and_vetoes_when_a_directory_changes_identity() {
+        let dir = Path::new("/r/target");
+        let first = FsIdentity {
+            device_id: 3,
+            inode: 1,
+            kind: crate::scanner::walker::FsEntryKind::Directory,
+        };
+        let next = FsIdentity { inode: 2, ..first };
+        let mut pass = ScanSafety::default();
+        pass.observe(dir, Some(first), true);
+        pass.observe_walk_entry(dir, next, true);
+        pass.observe(dir, None, true);
+        pass.observe_walk_verdict(dir, Some(next), false);
+        pass.observe(dir, Some(first), false);
+        assert!(pass.visited_dir(dir));
+        assert_eq!(pass.visited_dirs().count(), 1);
+        assert_eq!(pass.observed_scopes().count(), 3);
+        assert_eq!(pass.observed_scopes().filter(|row| row.vetoed).count(), 2);
+        assert!(pass.binding(dir, None).unwrap().vetoed);
+        let old = pass.binding(dir, Some(first)).unwrap();
+        assert!(old.vetoed && !old.walk_verdict);
+        let new = pass.binding(dir, Some(next)).unwrap();
+        assert!(!new.vetoed && new.walk_verdict);
     }
 
     #[test]
