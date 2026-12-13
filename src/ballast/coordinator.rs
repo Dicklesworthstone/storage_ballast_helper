@@ -138,9 +138,14 @@ impl BallastPool {
         self.manager.inventory().len()
     }
 
-    /// Number of files this pool is configured to hold.
+    /// Number of files this pool targets, including learned reserve demand.
     pub fn expected_count(&self) -> usize {
         self.manager.config().file_count
+    }
+
+    /// Uniform slot size used by this physical pool's effective configuration.
+    pub(crate) fn file_size_bytes(&self) -> u64 {
+        self.manager.config().file_size_bytes
     }
 }
 
@@ -234,6 +239,7 @@ pub enum BallastRefillBlocker {
     PressurePolicy,
     Forecast,
     RamPressure,
+    MemoryPressure,
     InodePressure,
     MountRecovery,
     MountInactive,
@@ -257,6 +263,7 @@ impl BallastRefillBlocker {
             Self::PressurePolicy => "pressure_policy",
             Self::Forecast => "forecast",
             Self::RamPressure => "ram_pressure",
+            Self::MemoryPressure => "memory_pressure",
             Self::InodePressure => "inode_pressure",
             Self::MountRecovery => "mount_recovery",
             Self::MountInactive => "mount_inactive",
@@ -282,6 +289,7 @@ impl BallastRefillBlocker {
             Self::PressurePolicy => "the current pressure policy suppresses refill",
             Self::Forecast => "the pressure forecast indicates imminent danger",
             Self::RamPressure => "RAM-backed pressure is being relieved",
+            Self::MemoryPressure => "critical system memory pressure suppresses reserve growth",
             Self::InodePressure => "inode pressure is being relieved",
             Self::MountRecovery => "the filesystem is in recovery",
             Self::MountInactive => "the mount is not eligible for reserve maintenance",
@@ -556,6 +564,13 @@ pub(crate) struct BallastReplenishment {
 impl BallastReplenishment {
     pub(crate) fn mount(&self) -> &Path {
         &self.pool.mount_point
+    }
+
+    /// The captured allocation surface, including the device on which a
+    /// missing pool directory may be created. Reading this performs no I/O;
+    /// the worker still revalidates the native binding before every write.
+    pub(crate) fn allocation_surface(&self) -> (&Path, Option<u64>) {
+        (&self.pool.ballast_dir, self.pool.refill_device)
     }
 
     pub(crate) fn run(&mut self, still_allowed: &dyn Fn() -> bool) -> Result<ProvisionReport> {
@@ -2066,6 +2081,30 @@ impl BallastPoolCoordinator {
         true
     }
 
+    /// Raise the live target from observed demand, preserving the configured
+    /// minimum and every existing file. Bound learned counts to the same
+    /// 100,000-slot ceiling as the global configuration. No native I/O occurs;
+    /// the ordinary worker still applies its per-file headroom floor.
+    pub(crate) fn raise_reserve_target(&mut self, mount: &Path, bytes: u64) -> bool {
+        let key = self.pool_key(mount).to_path_buf();
+        let Some(pool) = self.pools.get_mut(&key) else {
+            return false;
+        };
+        let size = pool.file_size_bytes();
+        if size == 0 {
+            return false;
+        }
+        let count = usize::try_from(bytes.div_ceil(size).min(100_000)).unwrap_or(100_000);
+        if !pool.manager.raise_file_count(count) {
+            return false;
+        }
+        // A previously prepared refill, release or observation cannot restore
+        // the smaller target when it eventually publishes its snapshot.
+        let revision = self.pool_revisions.entry(key).or_default();
+        *revision = revision.wrapping_add(1);
+        true
+    }
+
     /// Prepare one refill without probing storage on the monitoring thread.
     pub(crate) fn prepare_replenishment(&self, mount_path: &Path) -> Option<BallastReplenishment> {
         let key = self.pool_key(mount_path);
@@ -2351,6 +2390,18 @@ impl BallastPoolCoordinator {
         self.pools.get(self.pool_key(mount_path))
     }
 
+    /// Current physical-pool routes, without probing native filesystems.
+    pub(crate) fn mount_pool_routes(&self) -> impl Iterator<Item = (&Path, &Path)> {
+        self.pools
+            .keys()
+            .map(|pool| (pool.as_path(), pool.as_path()))
+            .chain(
+                self.aliases
+                    .iter()
+                    .map(|(alias, pool)| (alias.as_path(), pool.as_path())),
+            )
+    }
+
     /// Capture post-actuation inventory for native-action test fixtures.
     #[cfg(test)]
     pub(crate) fn observe_pool_inventory(
@@ -2433,6 +2484,73 @@ pub fn resolve_configured_pool_alias(path: &Path) -> PathBuf {
     } else {
         path.to_path_buf()
     }
+}
+
+/// The effective settings for the operator-selected pool on its actual volume.
+///
+/// Resolving these settings is read-only and does not enumerate other pools.
+/// A disabled volume still has readable/releasable reserve; `enabled` only
+/// determines whether a caller may provision or replenish it.
+pub struct ConfiguredPoolSettings {
+    /// The configured directory after binding a final symlink alias.
+    pub ballast_dir: PathBuf,
+    /// Native owner of the pool or its nearest existing ancestor.
+    pub mount: MountPoint,
+    /// Per-volume overrides applied to the global ballast defaults.
+    pub config: BallastConfig,
+    /// Whether the operator enabled growth on this volume.
+    pub enabled: bool,
+    /// The allocation strategy used by the daemon on this filesystem.
+    pub strategy: ProvisionStrategy,
+}
+
+/// Resolve the same native owner and volume overrides used by daemon pools.
+///
+/// Unprovisioned directories are resolved through their nearest existing
+/// ancestor. Permission/identity errors are returned rather than silently
+/// applying global defaults, which could prune another pool's valid reserve.
+pub fn resolve_configured_pool(
+    config: &BallastConfig,
+    configured_dir: &Path,
+    platform: &dyn Platform,
+) -> Result<ConfiguredPoolSettings> {
+    use crate::core::errors::SbhError;
+
+    let ballast_dir = resolve_configured_pool_alias(configured_dir);
+    let ancestor = ballast_dir
+        .ancestors()
+        // A relative path ends at the empty path, whose owner is the current
+        // directory even when every configured component is still absent.
+        .map(|path| {
+            if path.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                path
+            }
+        })
+        .find_map(|path| match std::fs::metadata(path) {
+            Ok(metadata) if metadata.is_dir() => Some(Ok(path)),
+            Ok(_) => Some(Err(SbhError::SafetyVeto {
+                path: path.to_path_buf(),
+                reason: "configured ballast path or ancestor is not a directory".to_owned(),
+            })),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => Some(Err(SbhError::io(path, error))),
+        })
+        .transpose()?
+        .ok_or_else(|| SbhError::FsStats {
+            path: ballast_dir.clone(),
+            details: "configured ballast directory has no existing ancestor".to_owned(),
+        })?;
+    let mount = platform.mount_identity(ancestor)?;
+    let mount_str = mount.path.to_string_lossy();
+    Ok(ConfiguredPoolSettings {
+        ballast_dir,
+        config: per_volume_config(config, &mount_str),
+        enabled: config.is_volume_enabled(&mount_str),
+        strategy: provision_strategy(&mount.fs_type),
+        mount,
+    })
 }
 
 /// Build the per-volume `BallastConfig` for one mount, applying any
@@ -2860,7 +2978,7 @@ mod tests {
         use crate::core::errors::SbhError;
         use crate::platform::pal::ServiceManager;
         use std::os::unix::fs::{MetadataExt, symlink};
-        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
         #[allow(clippy::struct_excessive_bools)]
         struct LocalOnlyPlatform {
@@ -2872,6 +2990,9 @@ mod tests {
             replace_directory: bool,
             observations: AtomicUsize,
             owner_queries: AtomicUsize,
+            /// Set once discovery returns. Later operations, such as a
+            /// release's best-effort snapshot warning, may ask for capacity.
+            bootstrapped: AtomicBool,
         }
 
         impl LocalOnlyPlatform {
@@ -2885,13 +3006,21 @@ mod tests {
                     replace_directory: false,
                     observations: AtomicUsize::new(0),
                     owner_queries: AtomicUsize::new(0),
+                    bootstrapped: AtomicBool::new(false),
                 }
             }
         }
 
         impl Platform for LocalOnlyPlatform {
-            fn fs_stats(&self, _path: &Path) -> Result<FsStats> {
-                panic!("bootstrap requested optional/global capacity metadata")
+            fn fs_stats(&self, path: &Path) -> Result<FsStats> {
+                assert!(
+                    self.bootstrapped.load(Ordering::SeqCst),
+                    "bootstrap requested optional/global capacity metadata"
+                );
+                Err(SbhError::io(
+                    path,
+                    std::io::Error::other("capacity metadata unavailable"),
+                ))
             }
 
             fn observe_fs_stats(&self, path: &Path) -> Result<FsStats> {
@@ -2948,6 +3077,102 @@ mod tests {
         }
 
         #[test]
+        fn configured_settings_resolve_missing_pool_from_native_ancestor_without_writes() {
+            let root = tempfile::tempdir().unwrap();
+            let directory = root.path().join("not-created").join("ballast");
+            // A native owner need not be a lexical ancestor (e.g. APFS
+            // firmlinks). Only its override may size the future pool.
+            let owner = Path::new("/native-volume");
+            let platform = LocalOnlyPlatform::new(owner, root.path());
+            let mut config = tiny_ballast_config();
+            config.overrides.insert(
+                owner.display().to_string(),
+                BallastVolumeOverride {
+                    file_count: Some(7),
+                    file_size_bytes: Some(12_288),
+                    ..BallastVolumeOverride::default()
+                },
+            );
+            let settings = resolve_configured_pool(&config, &directory, &platform).unwrap();
+            assert_eq!(settings.ballast_dir, directory);
+            assert_eq!(settings.mount.path, owner);
+            assert_eq!(settings.config.file_count, 7);
+            assert_eq!(settings.config.file_size_bytes, 12_288);
+            assert!(settings.config.overrides.is_empty());
+            assert!(settings.enabled);
+            assert!(!root.path().join("not-created").exists());
+            assert_eq!(platform.owner_queries.load(Ordering::SeqCst), 1);
+            assert_eq!(platform.observations.load(Ordering::SeqCst), 0);
+        }
+
+        #[test]
+        fn configured_settings_bind_alias_and_preserve_disabled_volume_inventory_settings() {
+            let root = tempfile::tempdir().unwrap();
+            let directory = root.path().join("reserve");
+            fs::create_dir(&directory).unwrap();
+            let alias = root.path().join("selected");
+            symlink(&directory, &alias).unwrap();
+            let mut platform = LocalOnlyPlatform::new(root.path(), &directory);
+            platform.owner.fs_type = "btrfs".into();
+            let mut config = tiny_ballast_config();
+            config.overrides.insert(
+                root.path().display().to_string(),
+                BallastVolumeOverride {
+                    enabled: false,
+                    file_count: Some(5),
+                    file_size_bytes: Some(16_384),
+                },
+            );
+            let settings = resolve_configured_pool(&config, &alias, &platform).unwrap();
+            assert_eq!(settings.ballast_dir, directory);
+            assert_eq!(settings.config.file_count, 5);
+            assert_eq!(settings.config.file_size_bytes, 16_384);
+            assert!(!settings.enabled);
+            assert_eq!(settings.strategy, ProvisionStrategy::RandomData);
+            assert_eq!(fs::read_dir(&directory).unwrap().count(), 0);
+        }
+
+        #[test]
+        fn configured_settings_resolve_missing_relative_pool_from_current_directory() {
+            let unique = tempfile::tempdir().unwrap();
+            let parent = PathBuf::from(format!(
+                "unprovisioned-{}",
+                unique.path().file_name().unwrap().to_string_lossy()
+            ));
+            assert!(!parent.exists());
+            let directory = parent.join("ballast");
+            let platform = LocalOnlyPlatform::new(Path::new("/"), Path::new("."));
+            let mut config = tiny_ballast_config();
+            config.overrides.insert(
+                "/".to_owned(),
+                BallastVolumeOverride {
+                    file_count: Some(7),
+                    ..BallastVolumeOverride::default()
+                },
+            );
+            let settings = resolve_configured_pool(&config, &directory, &platform).unwrap();
+            assert_eq!(settings.ballast_dir, directory);
+            assert_eq!(settings.config.file_count, 7);
+            assert_eq!(platform.owner_queries.load(Ordering::SeqCst), 1);
+            assert_eq!(platform.observations.load(Ordering::SeqCst), 0);
+            assert!(!parent.exists());
+        }
+
+        #[test]
+        fn configured_settings_do_not_fall_back_past_a_nondirectory_ancestor() {
+            let root = tempfile::tempdir().unwrap();
+            let file = root.path().join("file");
+            fs::write(&file, b"unrelated data").unwrap();
+            let platform = LocalOnlyPlatform::new(root.path(), root.path());
+            assert!(
+                resolve_configured_pool(&tiny_ballast_config(), &file.join("ballast"), &platform,)
+                    .is_err()
+            );
+            assert_eq!(platform.owner_queries.load(Ordering::SeqCst), 0);
+            assert_eq!(fs::read(&file).unwrap(), b"unrelated data");
+        }
+
+        #[test]
         fn configured_alias_opens_existing_reserve_without_global_or_legacy_probes() {
             let root = tempfile::tempdir().unwrap();
             let base = fs::canonicalize(root.path()).unwrap_or_else(|_| root.path().to_path_buf());
@@ -2957,7 +3182,8 @@ mod tests {
             provision(&directory);
             provision(&legacy);
             symlink(&directory, &alias).unwrap();
-            let platform: Arc<dyn Platform> = Arc::new(LocalOnlyPlatform::new(&base, &directory));
+            let local = Arc::new(LocalOnlyPlatform::new(&base, &directory));
+            let platform: Arc<dyn Platform> = local.clone();
             let mut config = tiny_ballast_config();
             config.overrides.insert(
                 base.display().to_string(),
@@ -2987,6 +3213,10 @@ mod tests {
                 "verified surplus stays releasable"
             );
             assert!(pool.stranded_files().is_empty());
+            // A completed release asks for capacity to warn about local
+            // snapshots; unavailable metadata only omits that warning.
+            // The pool is keyed by the canonical mount, not the temp path.
+            local.bootstrapped.store(true, Ordering::SeqCst);
             let mut release = coordinator.prepare_release(&base).unwrap();
             assert_eq!(release.run_manual(1, &|| true).files_released, 1);
             assert!(coordinator.finish_release(release));
@@ -4468,6 +4698,88 @@ mod tests {
             .unwrap();
             coordinator.set_provision_floor(0.0);
             (temp, platform, coordinator)
+        }
+
+        #[test]
+        fn adaptive_reserve_target_grows_one_slot_and_preserves_existing_reserve() {
+            let (temp, platform, mut coordinator) = fixture();
+            let mount = temp.path().join("first");
+            let size = tiny_ballast_config().file_size_bytes;
+            coordinator.provision_all(&platform).unwrap();
+            assert!(coordinator.raise_reserve_target(&mount, size * 5 + 1));
+            let pool = coordinator.pool_for_mount(&mount).unwrap();
+            assert_eq!(pool.expected_count(), 6);
+            assert_eq!(pool.available_count(), 3);
+            let mut task = coordinator.prepare_replenishment(&mount).unwrap();
+            let report = task.run(&|| true).unwrap();
+            assert_eq!(report.files_created, 1, "{report:?}");
+            assert!(coordinator.finish_replenishment(task));
+            assert!(!coordinator.raise_reserve_target(&mount, size * 2));
+            let pool = coordinator.pool_for_mount(&mount).unwrap();
+            assert_eq!(pool.expected_count(), 6);
+            assert_eq!(pool.available_count(), 4);
+            let other = coordinator
+                .pool_for_mount(&temp.path().join("second"))
+                .unwrap();
+            assert_eq!(other.expected_count(), 3);
+            assert_eq!(other.available_count(), 3);
+        }
+
+        #[test]
+        fn adaptive_reserve_target_rejects_old_receipts_and_remains_headroom_limited() {
+            let (temp, _platform, mut coordinator) = fixture();
+            let mount = temp.path().join("first");
+            let size = tiny_ballast_config().file_size_bytes;
+            let mut old = coordinator.prepare_replenishment(&mount).unwrap();
+            assert_eq!(old.run(&|| true).unwrap().files_created, 1);
+            assert!(coordinator.raise_reserve_target(&mount, size * 6));
+            assert!(!coordinator.finish_replenishment(old));
+            assert_eq!(
+                coordinator.pool_for_mount(&mount).unwrap().expected_count(),
+                6
+            );
+            coordinator.set_provision_floor(100.0);
+            let mut task = coordinator.prepare_replenishment(&mount).unwrap();
+            let report = task.run(&|| true).unwrap();
+            assert_eq!(report.files_created, 0);
+            assert!(report.skipped_for_floor > 0, "{report:?}");
+            assert!(coordinator.finish_replenishment(task));
+            assert_eq!(
+                coordinator
+                    .pool_for_mount(&mount)
+                    .unwrap()
+                    .available_count(),
+                1
+            );
+        }
+
+        #[test]
+        fn adaptive_reserve_target_is_bounded_and_does_not_enable_a_disabled_pool() {
+            let (temp, _platform, mut coordinator) = fixture();
+            let mount = temp.path().join("first");
+            assert!(coordinator.raise_reserve_target(&mount, u64::MAX));
+            assert_eq!(
+                coordinator.pool_for_mount(&mount).unwrap().expected_count(),
+                100_000
+            );
+            // This updates memory only: no directory or slots were allocated.
+            assert!(
+                !coordinator
+                    .pool_for_mount(&mount)
+                    .unwrap()
+                    .ballast_dir
+                    .exists()
+            );
+            let disabled = BallastConfig {
+                file_count: 0,
+                ..tiny_ballast_config()
+            };
+            coordinator.update_config(&disabled);
+            assert!(!coordinator.raise_reserve_target(&mount, u64::MAX));
+            assert_eq!(
+                coordinator.pool_for_mount(&mount).unwrap().expected_count(),
+                0
+            );
         }
 
         #[test]

@@ -243,7 +243,12 @@ fn render_at(state: &DaemonState, git_sha: &str, now: chrono::DateTime<chrono::U
     );
     let mut quarantined = Family::new(
         "sbh_quarantine_bytes",
-        "Bytes held in quarantine on the mount.",
+        "Estimated bytes held in the mount's last complete quarantine inventory; absent when unknown.",
+        "gauge",
+    );
+    let mut quarantine_known = Family::new(
+        "sbh_quarantine_inventory_known",
+        "1 when a live daemon publication has a complete quarantine inventory for this mount; 0 when unobserved or incomplete.",
         "gauge",
     );
     let mut reserve_recommended = Family::new(
@@ -317,16 +322,28 @@ fn render_at(state: &DaemonState, git_sha: &str, now: chrono::DateTime<chrono::U
                 u8::from(state_name == name),
             );
         }
-        if let Some(reserve) = &record.reserve_state {
-            quarantined.sample(&[("mount", &record.mount)], reserve.quarantined_bytes);
-            if let Some(burst) = &reserve.burst {
-                reserve_recommended.sample(&[("mount", &record.mount)], burst.recommended_bytes);
-                burst_q99.sample(&[("mount", &record.mount)], burst.q99_bytes);
-            }
+        let held = super::self_monitor::published_quarantine_bytes(
+            record
+                .reserve_state
+                .and_then(|reserve| reserve.quarantined_bytes),
+            &state.last_updated,
+            state.stopped_at.is_some(),
+            now,
+        );
+        quarantine_known.sample(&[("mount", &record.mount)], u8::from(held.is_some()));
+        if let Some(bytes) = held {
+            quarantined.sample(&[("mount", &record.mount)], bytes);
+        }
+        if let Some(reserve) = &record.reserve_state
+            && let Some(burst) = &reserve.burst
+        {
+            reserve_recommended.sample(&[("mount", &record.mount)], burst.recommended_bytes);
+            burst_q99.sample(&[("mount", &record.mount)], burst.q99_bytes);
         }
     }
     families.push(capability);
     families.push(controller_state);
+    families.push(quarantine_known);
     families.push(quarantined);
     families.push(reserve_recommended);
     families.push(burst_q99);
@@ -755,9 +772,11 @@ fn reserve_families(state: &DaemonState) -> Vec<Family> {
         );
         for reason in [
             BallastRefillBlocker::NotEvaluated,
+            BallastRefillBlocker::AutoProvisionDisabled,
             BallastRefillBlocker::PressurePolicy,
             BallastRefillBlocker::Forecast,
             BallastRefillBlocker::RamPressure,
+            BallastRefillBlocker::MemoryPressure,
             BallastRefillBlocker::InodePressure,
             BallastRefillBlocker::MountRecovery,
             BallastRefillBlocker::MountInactive,
@@ -1130,7 +1149,7 @@ mod tests {
                     target_bytes: 1 << 30,
                     horizon_minutes: Some(30.0),
                     floor_limited: false,
-                    quarantined_bytes: 0,
+                    quarantined_bytes: Some(0),
                     burst: Some(ReserveBurst {
                         recommended_bytes: 2 << 30,
                         q99_bytes: 1_500_000_000,
@@ -1196,6 +1215,7 @@ mod tests {
             status: TmpfsQuotaStatus::Known,
             sampled_at: Some(now),
             report: TmpfsQuotaReport {
+                restricted_to_uid: None,
                 mounts: vec![TmpfsQuotaMount {
                     mount_point: PathBuf::from("/data"),
                     device_id: Some(7),
@@ -1478,6 +1498,65 @@ mod tests {
     }
 
     #[test]
+    fn quarantine_metrics_distinguish_unknown_empty_and_live_held_inventory() {
+        let mut state = sample_state();
+        let now = chrono::DateTime::parse_from_rfc3339(&state.last_updated)
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let mut unknown = state.mount_controllers[0].clone();
+        unknown.mount = "/unknown".into();
+        unknown.reserve_state.as_mut().unwrap().quarantined_bytes = None;
+        let mut unobserved = unknown.clone();
+        unobserved.mount = "/unobserved".into();
+        unobserved.reserve_state = None;
+        let mut healthy = state.mount_controllers[0].clone();
+        healthy.mount = "/healthy".into();
+        healthy.reserve_state.as_mut().unwrap().quarantined_bytes = Some(4096);
+        state
+            .mount_controllers
+            .extend([unknown, unobserved, healthy]);
+        let text = render_at(&state, "fixture", now);
+        validate_exposition(&text).unwrap();
+        for expected in [
+            "sbh_quarantine_inventory_known{mount=\"/data\"} 1\n",
+            "sbh_quarantine_bytes{mount=\"/data\"} 0\n",
+            "sbh_quarantine_inventory_known{mount=\"/healthy\"} 1\n",
+            "sbh_quarantine_bytes{mount=\"/healthy\"} 4096\n",
+            "sbh_quarantine_inventory_known{mount=\"/unknown\"} 0\n",
+            "sbh_quarantine_inventory_known{mount=\"/unobserved\"} 0\n",
+        ] {
+            assert!(text.contains(expected), "missing {expected:?}\n{text}");
+        }
+        assert!(!text.contains("sbh_quarantine_bytes{mount=\"/unknown\"}"));
+        assert!(!text.contains("sbh_quarantine_bytes{mount=\"/unobserved\"}"));
+
+        for invalid in ["stale", "stopped", "future", "malformed"] {
+            let mut state = state.clone();
+            match invalid {
+                "stale" => state.last_updated = (now - chrono::Duration::hours(1)).to_rfc3339(),
+                "stopped" => state.stopped_at = Some(now.to_rfc3339()),
+                "future" => state.last_updated = (now + chrono::Duration::hours(1)).to_rfc3339(),
+                "malformed" => state.last_updated = "unreadable".into(),
+                _ => unreachable!(),
+            }
+            let text = render_at(&state, "fixture", now);
+            validate_exposition(&text).unwrap();
+            assert!(
+                !text.contains("sbh_quarantine_bytes{mount="),
+                "{invalid}\n{text}"
+            );
+            for mount in ["/data", "/unknown", "/unobserved", "/healthy"] {
+                assert!(
+                    text.contains(&format!(
+                        "sbh_quarantine_inventory_known{{mount=\"{mount}\"}} 0\n"
+                    )),
+                    "{invalid}: {mount}\n{text}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn reserve_metrics_distinguish_exhaustion_unknown_and_healthy_siblings() {
         let mut state = sample_state();
         let mut exhausted = observed_pool("/data", 0, 4, 0, 16_384);
@@ -1486,6 +1565,8 @@ mod tests {
         exhausted.available = 4;
         exhausted.releasable_bytes = 16_384;
         exhausted.reserve.as_mut().unwrap().refill_blockers = vec![
+            BallastRefillBlocker::AutoProvisionDisabled,
+            BallastRefillBlocker::MemoryPressure,
             BallastRefillBlocker::PressurePolicy,
             BallastRefillBlocker::SafetyFloor,
         ];
@@ -1508,6 +1589,10 @@ mod tests {
             "sbh_ballast_inventory_authoritative{mount=\"/data\",ballast_dir=\"/data/.sbh/ballast\"} 1\n",
             "sbh_ballast_refill_blocked{mount=\"/data\",ballast_dir=\"/data/.sbh/ballast\",reason=\"pressure_policy\"} 1\n",
             "sbh_ballast_refill_blocked{mount=\"/data\",ballast_dir=\"/data/.sbh/ballast\",reason=\"safety_floor\"} 1\n",
+            "sbh_ballast_refill_blocked{mount=\"/data\",ballast_dir=\"/data/.sbh/ballast\",reason=\"auto_provision_disabled\"} 1\n",
+            "sbh_ballast_refill_blocked{mount=\"/data\",ballast_dir=\"/data/.sbh/ballast\",reason=\"memory_pressure\"} 1\n",
+            "sbh_ballast_refill_blocked{mount=\"/healthy\",ballast_dir=\"/healthy/.sbh/ballast\",reason=\"auto_provision_disabled\"} 0\n",
+            "sbh_ballast_refill_blocked{mount=\"/healthy\",ballast_dir=\"/healthy/.sbh/ballast\",reason=\"memory_pressure\"} 0\n",
             "sbh_ballast_reserve_state{mount=\"/unreadable\",ballast_dir=\"/unreadable/.sbh/ballast\",state=\"unknown\"} 1\n",
             "sbh_ballast_inventory_authoritative{mount=\"/unreadable\",ballast_dir=\"/unreadable/.sbh/ballast\"} 0\n",
             "sbh_ballast_present_bytes{mount=\"/healthy\",ballast_dir=\"/healthy/.sbh/ballast\"} 16384\n",

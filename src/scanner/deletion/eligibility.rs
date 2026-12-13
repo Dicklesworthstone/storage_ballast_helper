@@ -9,6 +9,10 @@ use std::io::ErrorKind;
 use std::path::Path;
 
 use super::{CandidacyScore, DecisionAction, DeletionConfig, SkipReason};
+use crate::scanner::patterns::{
+    OpaqueTreeDisposition, SWIFTPM_BUILD_PRODUCTS, classify_swiftpm_tree,
+    is_cargo_registry_internal_path, is_uv_cache_internal_path, within_protected_swiftpm_store,
+};
 use crate::scanner::protection;
 
 pub(super) fn check(candidate: &CandidacyScore, config: &DeletionConfig) -> Result<(), SkipReason> {
@@ -80,6 +84,17 @@ fn check_path(candidate: &CandidacyScore, config: &DeletionConfig) -> Result<(),
     // hide the protected ancestors of the actual object. Failure to resolve
     // is missing safety evidence, never proof that the object is unprotected.
     let normalized = fs::canonicalize(path).map_err(|_| SkipReason::SacredStowaway)?;
+    // Direct/public plans and queued scores cannot bypass the walk's source
+    // store boundaries. Renew both spellings after preflight and callbacks:
+    // a package manifest or parent alias may have changed meanwhile. A live
+    // Cargo unit proof inside a dependency store does not grant an exception.
+    if [path.as_path(), normalized.as_path()].iter().any(|path| {
+        is_cargo_registry_internal_path(path)
+            || is_uv_cache_internal_path(path)
+            || within_protected_swiftpm_store(path)
+    }) {
+        return Err(SkipReason::Vetoed);
+    }
     // The immutable source-tree floor applies to the actual object, too.
     // A relative path or a parent symlink must not hide .git or a protected
     // project location. Re-resolve on every call: a parent alias can move
@@ -109,6 +124,39 @@ fn check_path(candidate: &CandidacyScore, config: &DeletionConfig) -> Result<(),
         {
             check_go_cache(&normalized)?;
         }
+    }
+    // This name-independent label derives its authority from the live tag,
+    // not the directory's basename. Removing or replacing the tag does not
+    // change the directory inode; queued scores must renew that proof too.
+    if candidate.classification.pattern_name == "cachedir-tagged-cache" {
+        if !metadata.is_dir() {
+            return Err(SkipReason::Vetoed);
+        }
+        check_tagged_cache(&normalized)?;
+    }
+    // A scored SwiftPM product can outlive its workspace or build plan. Bind
+    // approval to the physical product layout again at the mutation boundary.
+    if candidate.classification.pattern_name == SWIFTPM_BUILD_PRODUCTS
+        && !classify_swiftpm_tree(&normalized)
+            .is_some_and(|tree| tree.disposition == OpaqueTreeDisposition::CandidateOpaque)
+    {
+        return Err(SkipReason::Vetoed);
+    }
+    // Cargo's unit-layout classification depends on a live profile lock and
+    // completed fingerprint evidence. A queued label cannot retain that
+    // authority after its witnesses disappear or become symlinks.
+    if candidate.classification.pattern_name == crate::scanner::cargo_profile::PATTERN_NAME
+        && !crate::scanner::cargo_profile::is_profile(&normalized)
+    {
+        return Err(SkipReason::Vetoed);
+    }
+    // A whole Cargo root additionally depends on its compiler marker and
+    // allowed top-level contents. Renew both: a new user file or withdrawn
+    // child-profile proof must revoke a previously queued root nomination.
+    if candidate.classification.pattern_name == crate::scanner::cargo_profile::ROOT_PATTERN_NAME
+        && !crate::scanner::cargo_profile::is_build_root(&normalized)
+    {
+        return Err(SkipReason::Vetoed);
     }
     // A standalone incremental root needs a current structural proof and
     // idle compiler locks, regardless of a public candidate's supplied label.
@@ -201,6 +249,30 @@ fn check_go_cache(path: &Path) -> Result<(), SkipReason> {
     Ok(())
 }
 
+/// Renew the evidence behind an arbitrary cache name. A complete bounded
+/// root listing also keeps a newly-created uv venv or source marker from
+/// borrowing the old cache tag. Named artifact patterns keep their own rules.
+fn check_tagged_cache(path: &Path) -> Result<(), SkipReason> {
+    let mut remaining = 4096usize;
+    let signals = crate::scanner::walker::read_structural_signals_while(path, || {
+        let permitted = remaining > 0;
+        remaining = remaining.saturating_sub(1);
+        permitted
+    })
+    .map_err(|_| SkipReason::Vetoed)?;
+    if !signals.regenerable_cache_tag()
+        || signals.has_git
+        || signals.has_cargo_toml
+        || signals.has_package_swift
+        // The listing may itself be slow. Renew the no-follow signature
+        // check after it, rather than retaining its earlier tag observation.
+        || !crate::scanner::walker::is_valid_cachedir_tag(&path.join("CACHEDIR.TAG"))
+    {
+        return Err(SkipReason::Vetoed);
+    }
+    Ok(())
+}
+
 fn probability(value: f64) -> bool {
     value.is_finite() && (0.0..=1.0).contains(&value)
 }
@@ -216,7 +288,9 @@ mod tests {
     use std::os::unix::fs::symlink;
     use std::time::Duration;
 
-    use crate::scanner::deletion::{CheckedDeletion, DeletionExecutor, DeletionMode, DeletionPlan};
+    use crate::scanner::deletion::{
+        CheckedDeletion, DeletionExecutor, DeletionMode, DeletionPlan, ReferenceBudget,
+    };
     use crate::scanner::patterns::{ArtifactCategory, ArtifactClassification};
     use crate::scanner::quarantine::QuarantineStore;
     use crate::scanner::scoring::{
@@ -531,8 +605,9 @@ mod tests {
             check(&item, &executor.config),
             Err(SkipReason::SacredStowaway)
         );
-        assert!(executor.delete_path(&item).is_err());
-        assert!(executor.quarantine_path(&item).is_err());
+        let budget = ReferenceBudget::new(executor.config.reference_time_budget);
+        assert!(executor.delete_path(&item, &budget).is_err());
+        assert!(executor.quarantine_path(&item, &budget).is_err());
         assert!(
             fs::symlink_metadata(alias)
                 .unwrap()
@@ -660,8 +735,9 @@ mod tests {
         assert!(executor.explain_preflight(&item, None).is_ok());
         fs::write(dir.path().join(protection::MARKER_FILENAME), b"").unwrap();
         // Deliberately enter after preflight: both mutation helpers recheck.
-        assert!(executor.delete_path(&item).is_err());
-        assert!(executor.quarantine_path(&item).is_err());
+        let budget = ReferenceBudget::new(executor.config.reference_time_budget);
+        assert!(executor.delete_path(&item, &budget).is_err());
+        assert!(executor.quarantine_path(&item, &budget).is_err());
         assert_eq!(fs::read(path).unwrap(), PAYLOAD);
         assert!(!QuarantineStore::under(dir.path()).root().exists());
     }
@@ -758,9 +834,192 @@ mod tests {
         );
         // Direct entry after a previously successful preflight must not
         // avoid the same live evidence requirements in either backend.
-        assert!(executor.delete_path(item).is_err());
-        assert!(executor.quarantine_path(item).is_err());
+        let budget = ReferenceBudget::new(executor.config.reference_time_budget);
+        assert!(executor.delete_path(item, &budget).is_err());
+        assert!(executor.quarantine_path(item, &budget).is_err());
         assert!(item.path.exists());
+    }
+
+    fn tagged_cache(path: &Path) -> CandidacyScore {
+        fs::create_dir(path).unwrap();
+        fs::write(
+            path.join("CACHEDIR.TAG"),
+            b"Signature: 8a477f597d28d172789f06886806bc55\n",
+        )
+        .unwrap();
+        fs::write(path.join("artifact.bin"), PAYLOAD).unwrap();
+        let mut item = candidate(path);
+        item.classification = crate::scanner::patterns::ArtifactPatternRegistry::default()
+            .classify(
+                path,
+                crate::scanner::walker::structural_signals_for_path(path),
+            );
+        assert_eq!(item.classification.pattern_name, "cachedir-tagged-cache");
+        item
+    }
+
+    fn change_tagged_cache(path: &Path, change: &str) {
+        let tag = path.join("CACHEDIR.TAG");
+        match change {
+            "removed" => fs::rename(tag, path.join("saved-tag")).unwrap(),
+            "invalid" => fs::write(tag, b"this directory is no longer a cache\n").unwrap(),
+            "symlink" => {
+                let saved = path.join("saved-tag");
+                fs::rename(&tag, &saved).unwrap();
+                // Even a link to a valid signature cannot renew authority.
+                symlink(saved, tag).unwrap();
+            }
+            "venv" => fs::write(path.join("PYVENV.CFG"), b"home = /usr/bin\n").unwrap(),
+            _ => panic!("unknown cache change"),
+        }
+    }
+
+    #[test]
+    fn swift_manifest_entries_revoke_tagged_cache_authority_after_preflight() {
+        for mode in [DeletionMode::Unlink, DeletionMode::Quarantine] {
+            for kind in ["file", "symlink", "directory"] {
+                let directory = scratch();
+                let path = directory.path().join("arbitrary-store");
+                let item = tagged_cache(&path);
+                let executor = DeletionExecutor::new(config(directory.path(), mode), None);
+                assert!(executor.explain_preflight(&item, None).is_ok());
+                let manifest = path.join("Package.swift");
+                match kind {
+                    "file" => fs::write(&manifest, "// package\n").unwrap(),
+                    "symlink" => {
+                        let saved = directory.path().join("saved-manifest");
+                        fs::write(&saved, "// package\n").unwrap();
+                        symlink(saved, &manifest).unwrap();
+                    }
+                    "directory" => fs::create_dir(&manifest).unwrap(),
+                    _ => unreachable!(),
+                }
+                assert_eq!(
+                    item.identity,
+                    Some(identity_for_path(&path, false).unwrap())
+                );
+                assert_checked_refusal(&executor, &item, mode, SkipReason::LooksLikeSourceCode);
+                assert_eq!(fs::read(path.join("artifact.bin")).unwrap(), PAYLOAD);
+                assert!(!QuarantineStore::under(directory.path()).root().exists());
+            }
+        }
+    }
+
+    #[test]
+    fn tagged_cache_evidence_changes_after_preflight_block_both_mutations() {
+        for mode in [DeletionMode::Unlink, DeletionMode::Quarantine] {
+            for change in ["removed", "invalid", "symlink", "venv"] {
+                let dir = scratch();
+                let path = dir.path().join("arbitrary-store");
+                let item = tagged_cache(&path);
+                let executor = DeletionExecutor::new(config(dir.path(), mode), None);
+                assert!(executor.explain_preflight(&item, None).is_ok());
+                change_tagged_cache(&path, change);
+                assert_eq!(
+                    item.identity,
+                    Some(identity_for_path(&path, false).unwrap())
+                );
+
+                // Enter the actual mutation boundary before replanning. An
+                // unchanged directory inode cannot preserve a revoked tag.
+                let budget = ReferenceBudget::new(executor.config.reference_time_budget);
+                assert!(executor.delete_path(&item, &budget).is_err());
+                assert!(executor.quarantine_path(&item, &budget).is_err());
+                assert_checked_refusal(&executor, &item, mode, SkipReason::Vetoed);
+                assert_eq!(fs::read(path.join("artifact.bin")).unwrap(), PAYLOAD);
+                assert!(!QuarantineStore::under(dir.path()).root().exists());
+            }
+        }
+    }
+
+    #[test]
+    fn tagged_cache_evidence_is_renewed_after_live_authorization_callbacks() {
+        use std::cell::Cell;
+
+        for mode in [DeletionMode::Unlink, DeletionMode::Quarantine] {
+            for change in ["removed", "invalid", "symlink", "venv"] {
+                for change_on_call in [1, 3] {
+                    let dir = scratch();
+                    let path = dir.path().join("arbitrary-store");
+                    let item = tagged_cache(&path);
+                    let executor = DeletionExecutor::new(config(dir.path(), mode), None);
+                    let plan = executor.plan(vec![item.clone()]);
+                    assert_eq!(plan.candidates.len(), 1);
+                    let calls = Cell::new(0);
+                    let authorize = |_: &CandidacyScore| {
+                        calls.set(calls.get() + 1);
+                        if calls.get() == change_on_call {
+                            change_tagged_cache(&path, change);
+                        }
+                        Ok(())
+                    };
+                    let report = executor.execute_with_guard(&plan, None, Some(&authorize));
+                    assert_eq!(calls.get(), change_on_call);
+                    assert_eq!(
+                        item.identity,
+                        Some(identity_for_path(&path, false).unwrap())
+                    );
+                    assert_eq!(report.items_deleted, 0, "{mode:?} {change}: {report:?}");
+                    assert_eq!(report.items_failed, 0);
+                    assert_eq!(report.items_skipped, 1);
+                    assert_eq!(report.skipped_by_reason.get("vetoed"), Some(&1));
+                    assert_eq!(report.bytes_freed, 0);
+                    assert_eq!(report.bytes_quarantined, 0);
+                    assert_eq!(fs::read(path.join("artifact.bin")).unwrap(), PAYLOAD);
+                    assert!(!QuarantineStore::under(dir.path()).root().exists());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn valid_tagged_caches_and_independently_named_caches_keep_their_cleanup_rules() {
+        for mode in [DeletionMode::Unlink, DeletionMode::Quarantine] {
+            for tagged in [false, true] {
+                let dir = scratch();
+                let path = dir.path().join(if tagged {
+                    "arbitrary-store"
+                } else {
+                    ".pytest_cache"
+                });
+                let item = if tagged {
+                    tagged_cache(&path)
+                } else {
+                    fs::create_dir(&path).unwrap();
+                    fs::write(path.join("artifact.bin"), PAYLOAD).unwrap();
+                    let mut item = candidate(&path);
+                    item.classification =
+                        crate::scanner::patterns::ArtifactPatternRegistry::default().classify(
+                            &path,
+                            crate::scanner::patterns::StructuralSignals::default(),
+                        );
+                    assert_ne!(item.classification.pattern_name, "cachedir-tagged-cache");
+                    assert_eq!(item.classification.category, ArtifactCategory::PythonCache);
+                    item
+                };
+                let executor = DeletionExecutor::new(config(dir.path(), mode), None);
+                let plan = executor.plan(vec![item.clone()]);
+                assert_eq!(plan.candidates.len(), 1);
+                let report = executor.execute(&plan, None);
+                assert_eq!(report.items_deleted, 1, "{mode:?}: {report:?}");
+                assert_eq!(report.items_failed, 0);
+                assert_eq!(report.items_skipped, 0);
+                assert!(!path.exists());
+                if mode == DeletionMode::Quarantine {
+                    assert_eq!(report.bytes_freed, 0);
+                    assert_eq!(report.items_quarantined, 1);
+                    let id = crate::scanner::decision_record::stable_decision_id(
+                        &path,
+                        item.identity,
+                        item.size_bytes,
+                    );
+                    QuarantineStore::under(dir.path())
+                        .restore(&id, false)
+                        .unwrap();
+                    assert_eq!(fs::read(path.join("artifact.bin")).unwrap(), PAYLOAD);
+                }
+            }
+        }
     }
 
     #[test]
@@ -793,6 +1052,176 @@ mod tests {
                     0o444
                 );
                 assert!(!QuarantineStore::under(dir.path()).root().exists());
+            }
+        }
+    }
+
+    #[test]
+    fn swiftpm_layout_disappearing_after_preflight_blocks_both_mutations() {
+        for mode in [DeletionMode::Unlink, DeletionMode::Quarantine] {
+            for marker in [
+                "Package.swift",
+                ".build/debug.yaml",
+                ".build/arm64-apple-macosx/debug/description.json",
+            ] {
+                let dir = scratch();
+                let workspace = dir.path().join(".build");
+                let products = workspace.join("arm64-apple-macosx/debug");
+                fs::create_dir_all(&products).unwrap();
+                fs::write(
+                    dir.path().join("Package.swift"),
+                    "// swift-tools-version: 6.0",
+                )
+                .unwrap();
+                fs::write(workspace.join("debug.yaml"), "").unwrap();
+                fs::write(products.join("description.json"), "{}").unwrap();
+                let payload = products.join("program.o");
+                fs::write(&payload, PAYLOAD).unwrap();
+
+                let mut item = candidate(&products);
+                item.classification = classify_swiftpm_tree(&products).unwrap().classification;
+                let executor = DeletionExecutor::new(config(dir.path(), mode), None);
+                assert!(executor.explain_preflight(&item, None).is_ok());
+                let evidence = dir.path().join(marker);
+                fs::rename(&evidence, dir.path().join("saved-evidence")).unwrap();
+                assert_checked_refusal(&executor, &item, mode, SkipReason::Vetoed);
+                symlink(dir.path().join("saved-evidence"), &evidence).unwrap();
+                assert_checked_refusal(&executor, &item, mode, SkipReason::Vetoed);
+                assert_eq!(fs::read(payload).unwrap(), PAYLOAD);
+            }
+        }
+    }
+
+    #[test]
+    fn cargo_profile_evidence_is_renewed_after_final_authorization() {
+        use std::cell::Cell;
+
+        for mode in [DeletionMode::Unlink, DeletionMode::Quarantine] {
+            for witness in [
+                ".cargo-build-lock",
+                "build/example/0123456789abcdef/fingerprint",
+            ] {
+                for replace_with_symlink in [false, true] {
+                    let dir = scratch();
+                    let profile = dir.path().join("debug");
+                    let unit = profile.join("build/example/0123456789abcdef");
+                    fs::create_dir_all(unit.join("out")).unwrap();
+                    fs::create_dir(unit.join("fingerprint")).unwrap();
+                    fs::write(profile.join(".cargo-build-lock"), "").unwrap();
+                    fs::write(unit.join("fingerprint/lib-example"), "0123456789abcdef").unwrap();
+                    fs::write(unit.join("fingerprint/lib-example.json"), "{}").unwrap();
+                    let payload = unit.join("out/example.o");
+                    fs::write(&payload, PAYLOAD).unwrap();
+                    assert!(crate::scanner::cargo_profile::is_profile(&profile));
+                    let mut item = candidate(&profile);
+                    item.classification.pattern_name =
+                        Cow::Borrowed(crate::scanner::cargo_profile::PATTERN_NAME);
+                    let executor = DeletionExecutor::new(config(dir.path(), mode), None);
+                    let plan = executor.plan(vec![item.clone()]);
+                    assert_eq!(plan.candidates.len(), 1);
+                    let calls = Cell::new(0);
+                    let authorize = |_: &CandidacyScore| {
+                        calls.set(calls.get() + 1);
+                        if calls.get() == 3 {
+                            let evidence = profile.join(witness);
+                            let saved = dir.path().join("withdrawn-proof");
+                            fs::rename(&evidence, &saved).unwrap();
+                            if replace_with_symlink {
+                                symlink(saved, evidence).unwrap();
+                            }
+                        }
+                        Ok(())
+                    };
+                    let report = executor.execute_with_guard(&plan, None, Some(&authorize));
+                    assert_eq!(calls.get(), 3);
+                    assert_eq!(
+                        item.identity,
+                        Some(identity_for_path(&profile, false).unwrap())
+                    );
+                    assert_eq!(report.items_deleted, 0, "{mode:?}: {report:?}");
+                    assert_eq!(report.items_quarantined, 0);
+                    assert_eq!(report.items_failed, 0);
+                    assert_eq!(report.items_skipped, 1);
+                    assert_eq!(report.skipped_by_reason.get("vetoed"), Some(&1));
+                    assert_eq!(report.bytes_freed, 0);
+                    assert_eq!(report.bytes_quarantined, 0);
+                    // Like every veto at the mutation boundary, this one
+                    // backs the candidate off until its cooldown expires.
+                    assert_eq!(
+                        report
+                            .backoff_candidates
+                            .iter()
+                            .map(|candidate| &candidate.path)
+                            .collect::<Vec<_>>(),
+                        [&plan.candidates[0].path]
+                    );
+                    assert_eq!(fs::read(payload).unwrap(), PAYLOAD);
+                    assert!(!QuarantineStore::under(dir.path()).root().exists());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn swiftpm_store_protection_appearing_at_final_authorization_blocks_mutation() {
+        use std::cell::Cell;
+
+        for mode in [DeletionMode::Unlink, DeletionMode::Quarantine] {
+            for name in ["checkouts", "repositories", "artifacts", "plugins"] {
+                for through_alias in [false, true] {
+                    let dir = scratch();
+                    let package = dir.path().join("package");
+                    let dependency = package.join(".build").join(name).join("Dependency");
+                    let target = dependency.join("target");
+                    fs::create_dir_all(&target).unwrap();
+                    fs::write(target.join("artifact.bin"), PAYLOAD).unwrap();
+                    let path = if through_alias {
+                        let alias = dir.path().join("alias");
+                        symlink(&dependency, &alias).unwrap();
+                        alias.join("target")
+                    } else {
+                        target.clone()
+                    };
+                    let item = candidate(&path);
+                    let executor = DeletionExecutor::new(config(dir.path(), mode), None);
+                    let plan = executor.plan(vec![item.clone()]);
+                    assert_eq!(plan.candidates.len(), 1);
+                    let calls = Cell::new(0);
+                    let authorize = |_: &CandidacyScore| {
+                        calls.set(calls.get() + 1);
+                        if calls.get() == 3 {
+                            // This evidence appears after the recursive final
+                            // inspection; the candidate inode stays unchanged.
+                            fs::write(package.join("Package.swift"), "// package").unwrap();
+                        }
+                        Ok(())
+                    };
+                    let report = executor.execute_with_guard(&plan, None, Some(&authorize));
+                    assert_eq!(calls.get(), 3);
+                    assert_eq!(
+                        item.identity,
+                        Some(identity_for_path(&path, false).unwrap())
+                    );
+                    assert_eq!(report.items_deleted, 0, "{mode:?} {name}: {report:?}");
+                    assert_eq!(report.items_quarantined, 0);
+                    assert_eq!(report.items_failed, 0);
+                    assert_eq!(report.items_skipped, 1);
+                    assert_eq!(report.skipped_by_reason.get("vetoed"), Some(&1));
+                    assert_eq!(report.bytes_freed, 0);
+                    assert_eq!(report.bytes_quarantined, 0);
+                    // Like every veto at the mutation boundary, this one
+                    // backs the candidate off until its cooldown expires.
+                    assert_eq!(
+                        report
+                            .backoff_candidates
+                            .iter()
+                            .map(|candidate| &candidate.path)
+                            .collect::<Vec<_>>(),
+                        [&plan.candidates[0].path]
+                    );
+                    assert_eq!(fs::read(target.join("artifact.bin")).unwrap(), PAYLOAD);
+                    assert!(!QuarantineStore::under(dir.path()).root().exists());
+                }
             }
         }
     }
@@ -963,8 +1392,9 @@ mod tests {
                 Some(identity_for_path(&item.path, false).unwrap())
             );
             // Exercise the actual boundary, not only a fresh preflight.
-            assert!(executor.delete_path(&item).is_err());
-            assert!(executor.quarantine_path(&item).is_err());
+            let budget = ReferenceBudget::new(executor.config.reference_time_budget);
+            assert!(executor.delete_path(&item, &budget).is_err());
+            assert!(executor.quarantine_path(&item, &budget).is_err());
             assert_checked_refusal(&executor, &item, mode, SkipReason::HardcodedSourceTree);
             assert_eq!(fs::read(git.join("target/artifact.o")).unwrap(), PAYLOAD);
         }
@@ -1003,8 +1433,9 @@ mod tests {
                     item.identity,
                     Some(identity_for_path(&item.path, false).unwrap())
                 );
-                assert!(executor.delete_path(&item).is_err());
-                assert!(executor.quarantine_path(&item).is_err());
+                let budget = ReferenceBudget::new(executor.config.reference_time_budget);
+                assert!(executor.delete_path(&item, &budget).is_err());
+                assert!(executor.quarantine_path(&item, &budget).is_err());
                 assert_checked_refusal(&executor, &item, mode, SkipReason::SacredStowaway);
                 assert_eq!(
                     fs::read(protected.join("target/artifact.o")).unwrap(),
@@ -1087,8 +1518,9 @@ mod tests {
                 );
                 // Enter the mutation helpers FIRST so this proves the
                 // safety check is not merely a new planning filter.
-                assert!(executor.delete_path(&item).is_err());
-                assert!(executor.quarantine_path(&item).is_err());
+                let budget = ReferenceBudget::new(executor.config.reference_time_budget);
+                assert!(executor.delete_path(&item, &budget).is_err());
+                assert!(executor.quarantine_path(&item, &budget).is_err());
                 let report = executor.execute(&plan, None);
                 assert_eq!(report.items_deleted, 0);
                 assert_eq!(report.items_failed, 0);
@@ -1115,8 +1547,9 @@ mod tests {
             let executor = DeletionExecutor::new(config(dir.path(), mode), None);
             assert!(executor.explain_preflight(&item, None).is_ok());
             fs::write(path.join("Cargo.toml"), b"[package]\nname = \"keep-me\"\n").unwrap();
-            assert!(executor.delete_path(&item).is_err());
-            assert!(executor.quarantine_path(&item).is_err());
+            let budget = ReferenceBudget::new(executor.config.reference_time_budget);
+            assert!(executor.delete_path(&item, &budget).is_err());
+            assert!(executor.quarantine_path(&item, &budget).is_err());
             assert_checked_refusal(&executor, &item, mode, SkipReason::ContainsCargoManifest);
             assert!(path.join("Cargo.toml").exists());
             assert_eq!(fs::read(path.join("artifact.o")).unwrap(), PAYLOAD);
@@ -1159,8 +1592,9 @@ mod tests {
                     item.identity,
                     Some(identity_for_path(&path, false).unwrap())
                 );
-                assert!(executor.delete_path(&item).is_err());
-                assert!(executor.quarantine_path(&item).is_err());
+                let budget = ReferenceBudget::new(executor.config.reference_time_budget);
+                assert!(executor.delete_path(&item, &budget).is_err());
+                assert!(executor.quarantine_path(&item, &budget).is_err());
                 assert_checked_refusal(&executor, &item, mode, SkipReason::ContainsGit);
                 assert!(fs::symlink_metadata(&git).is_ok());
                 assert_eq!(fs::read(payload).unwrap(), PAYLOAD);

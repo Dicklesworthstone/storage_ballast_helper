@@ -339,6 +339,132 @@ fn check_predict_keeps_collapsed_bounds_conservative_without_claiming_zero_runwa
     );
 }
 
+/// bd-2k81: the daemon's unprotected-pressure verdict binds to the checked
+/// mount only through its current rate for that mount. Without one it is
+/// reported as unverified, with why, never as null, and it is not the exit-1
+/// unprotected condition; bound to a current rate it still fails the check.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn check_reports_an_unbound_unprotected_verdict_as_unverified() {
+    use storage_ballast_helper::core::config::PathsConfig;
+    use storage_ballast_helper::daemon::self_monitor::DaemonLock;
+    use storage_ballast_helper::scanner::walker::identity_for_path;
+
+    const TOTAL_BYTES: u64 = 100_000_000_000;
+    let fixture = tempfile::tempdir().unwrap();
+    let mount = fs::canonicalize(fixture.path()).unwrap();
+    let mount_key = mount.to_string_lossy().into_owned();
+    let identity = identity_for_path(&mount, true).unwrap();
+    let observation = |age: chrono::Duration| {
+        serde_json::json!({
+            "device_id": identity.device_id,
+            "mount_inode": identity.inode,
+            "total_bytes": TOTAL_BYTES,
+            "observed_at_unix_ms": (chrono::Utc::now() - age).timestamp_millis(),
+        })
+    };
+    let config = Config::with_paths(PathsConfig {
+        config_file: mount.join("config.toml"),
+        ballast_dir: mount.join("ballast"),
+        state_file: mount.join("state.json"),
+        sqlite_db: mount.join("activity.sqlite3"),
+        jsonl_log: mount.join("activity.jsonl"),
+    });
+    fs::write(&config.paths.config_file, toml::to_string(&config).unwrap()).unwrap();
+    let table = serde_json::json!({
+        "mounts": [{
+            "path": &mount,
+            "fs_type": "ext4",
+            "total": TOTAL_BYTES,
+            "free": 80_000_000_000_u64,
+        }],
+    })
+    .to_string();
+    // A live daemon: this process holds the lock and publishes as its pid.
+    let _lock = DaemonLock::acquire(&config.paths.state_file).unwrap();
+    let publish = |rates: Value| {
+        fs::write(
+            &config.paths.state_file,
+            serde_json::to_vec(&serde_json::json!({
+                "schema_version": 2,
+                "last_updated": chrono::Utc::now().to_rfc3339(),
+                "pid": std::process::id(),
+                "mount_controllers": [{
+                    "mount": &mount_key, "state": "observe_only",
+                    "idle_reason": "no_root_path_on_device", "surface": "none",
+                    "level": "orange", "urgency": 0.9, "reclaim_capability": "none"
+                }],
+                "rates": rates,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    };
+    let run = |json: bool| {
+        let mut command = Command::new(common::sbh_bin_path());
+        command
+            .arg("--config")
+            .arg(&config.paths.config_file)
+            .env("SBH_TEST_MODE", "1")
+            .env("SBH_TEST_FS_STATS", &table)
+            .env("SBH_OUTPUT_FORMAT", "human");
+        if json {
+            command.arg("--json");
+        }
+        command
+            .args(["check", "--target-free", "0"])
+            .arg(&mount)
+            .output()
+            .unwrap()
+    };
+    let rate = |observation: Option<Value>| {
+        let mut rate = serde_json::json!({ "bytes_per_sec": 0.0, "confidence": 1.0 });
+        if let Some(observation) = observation {
+            rate["observation"] = observation;
+        }
+        serde_json::json!({ (mount_key.clone()): rate })
+    };
+
+    for (rates, why) in [
+        (serde_json::json!({}), "daemon has no rate for this mount"),
+        (rate(None), "daemon rate lacks mount evidence"),
+        (
+            rate(Some(observation(chrono::Duration::hours(1)))),
+            "filesystem observation expired or target mount changed",
+        ),
+    ] {
+        publish(rates);
+        let output = run(true);
+        let payload: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(output.status.code(), Some(0), "{payload}");
+        assert_eq!(payload["status"], "ok", "{payload}");
+        let unprotected = &payload["unprotected"];
+        assert_eq!(unprotected["reason"], "unprotected_pressure", "{payload}");
+        assert_eq!(unprotected["level"], "orange", "{payload}");
+        assert_eq!(unprotected["reclaim_capability"], "none", "{payload}");
+        assert_eq!(unprotected["verified"], false, "{payload}");
+        assert_eq!(unprotected["why_unverified"], why, "{payload}");
+
+        let human = run(false);
+        let stderr = String::from_utf8_lossy(&human.stderr);
+        assert_eq!(human.status.code(), Some(0), "{stderr}");
+        assert!(stderr.contains(why), "{stderr}");
+        assert!(stderr.contains("not treated as unprotected"), "{stderr}");
+    }
+
+    // Bound to a current rate, the same verdict is the exit-1 condition.
+    publish(rate(Some(observation(chrono::Duration::milliseconds(250)))));
+    let output = run(true);
+    let payload: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(output.status.code(), Some(1), "{payload}");
+    assert_eq!(payload["status"], "unprotected", "{payload}");
+    assert_eq!(payload["unprotected"]["verified"], true, "{payload}");
+    assert!(
+        payload["unprotected"]["why_unverified"].is_null(),
+        "{payload}"
+    );
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn deleted_open_blame_finds_anonymous_allocations_without_daemon_config() {
@@ -1782,6 +1908,231 @@ fn release_doctor_json_failure_exits_nonzero_after_parseable_report() {
         "release doctor should include non-secret setup steps; payload={payload}; log={}",
         result.log_path.display()
     );
+}
+
+fn install_ballast_fixture() -> (
+    tempfile::TempDir,
+    storage_ballast_helper::cli::install::InstallOptions,
+    String,
+) {
+    use storage_ballast_helper::cli::install::InstallOptions;
+    use storage_ballast_helper::platform::pal::Platform as _;
+
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let mut config = Config::default();
+    config.paths.config_file = directory.path().join("config.toml");
+    config.paths.state_file = directory.path().join("data/state.json");
+    config.paths.ballast_dir = directory.path().join("ballast");
+    config.ballast.file_count = 2;
+    config.ballast.file_size_bytes = 12_288;
+    // The provision headroom gate follows the pressure thresholds, which these
+    // byte floors lower to about 2% on any real volume: the tests exercise
+    // placement and slot errors, not how full the build host happens to be.
+    config.pressure.green_min_free_bytes = 4;
+    config.pressure.yellow_min_free_bytes = 3;
+    config.pressure.orange_min_free_bytes = 2;
+    config.pressure.red_min_free_bytes = 1;
+    let mount = storage_ballast_helper::platform::current()
+        .mount_identity(directory.path())
+        .unwrap();
+    let opts = InstallOptions {
+        ballast_count: config.ballast.file_count,
+        ballast_size_bytes: config.ballast.file_size_bytes,
+        ballast_path: None,
+        preserve_existing_config: false,
+        dry_run: false,
+        config,
+    };
+    (directory, opts, mount.path.to_string_lossy().into_owned())
+}
+
+fn install_existing_reserve(path: &Path, count: usize, bytes: u64) -> Vec<(PathBuf, Vec<u8>)> {
+    let config = BallastConfig {
+        file_count: count,
+        file_size_bytes: bytes,
+        ..BallastConfig::default()
+    };
+    let mut manager = BallastManager::new(path.to_path_buf(), config).unwrap();
+    manager.set_provision_floor(0.0);
+    let report = manager.provision(None).unwrap();
+    assert_eq!(report.files_created, count, "{report:?}");
+    assert!(report.errors.is_empty(), "{report:?}");
+    manager
+        .inventory()
+        .iter()
+        .map(|file| (file.path.clone(), fs::read(&file.path).unwrap()))
+        .collect()
+}
+
+#[test]
+fn install_ballast_uses_the_volume_override_and_preserves_existing_reserve() {
+    use storage_ballast_helper::cli::install::run_install_sequence;
+    use storage_ballast_helper::core::config::BallastVolumeOverride;
+
+    for existing in [false, true] {
+        let (_directory, mut opts, mount) = install_ballast_fixture();
+        opts.ballast_count = 1;
+        opts.ballast_size_bytes = 4096;
+        opts.config.ballast.overrides.insert(
+            mount,
+            BallastVolumeOverride {
+                file_count: Some(3),
+                file_size_bytes: Some(12_288),
+                ..BallastVolumeOverride::default()
+            },
+        );
+        let pool = opts.config.paths.ballast_dir.clone();
+        let originals = if existing {
+            install_existing_reserve(&pool, 3, 12_288)
+        } else {
+            Vec::new()
+        };
+
+        opts.dry_run = true;
+        let preview = run_install_sequence(&opts);
+        assert!(preview.success, "{preview:?}");
+        assert!(preview.steps.iter().any(|step| {
+            !step.done && step.description.starts_with("Provision ballast: 3 files")
+        }));
+        assert!(!opts.config.paths.config_file.exists());
+        assert_eq!(pool.exists(), existing);
+
+        opts.dry_run = false;
+        let report = run_install_sequence(&opts);
+        assert!(report.success, "{report:?}");
+        assert_eq!(report.ballast_files_created, if existing { 0 } else { 3 });
+        assert_eq!(report.ballast_bytes, if existing { 0 } else { 3 * 12_288 });
+        for (path, bytes) in originals {
+            assert_eq!(fs::read(path).unwrap(), bytes, "existing reserve changed");
+        }
+        for index in 1..=3 {
+            assert_eq!(
+                fs::metadata(pool.join(format!("SBH_BALLAST_FILE_{index:05}.dat")))
+                    .unwrap()
+                    .len(),
+                12_288
+            );
+        }
+        let persisted: Config =
+            toml::from_str(&fs::read_to_string(&opts.config.paths.config_file).unwrap()).unwrap();
+        assert_eq!(persisted.ballast.file_count, 1);
+        assert_eq!(persisted.ballast.file_size_bytes, 4096);
+        assert_eq!(persisted.ballast.overrides, opts.config.ballast.overrides);
+    }
+}
+
+#[test]
+fn install_ballast_skips_disabled_volumes_without_modifying_the_pool() {
+    use storage_ballast_helper::cli::install::run_install_sequence;
+    use storage_ballast_helper::core::config::BallastVolumeOverride;
+
+    for existing in [false, true] {
+        let (_directory, mut opts, mount) = install_ballast_fixture();
+        opts.config.ballast.overrides.insert(
+            mount,
+            BallastVolumeOverride {
+                enabled: false,
+                ..BallastVolumeOverride::default()
+            },
+        );
+        let pool = opts.config.paths.ballast_dir.clone();
+        let originals = if existing {
+            install_existing_reserve(&pool, 3, 12_288)
+        } else {
+            Vec::new()
+        };
+        for dry_run in [true, false] {
+            opts.dry_run = dry_run;
+            let report = run_install_sequence(&opts);
+            assert!(report.success, "{report:?}");
+            assert_eq!(report.ballast_files_created, 0);
+            assert_eq!(report.ballast_bytes, 0);
+            assert!(report.ballast_dir.is_none());
+            assert!(report.steps.iter().any(|step| {
+                step.done != dry_run
+                    && step
+                        .description
+                        .contains("disabled via ballast volume override")
+            }));
+            assert_eq!(pool.exists(), existing);
+            for (path, bytes) in &originals {
+                assert_eq!(&fs::read(path).unwrap(), bytes);
+            }
+        }
+    }
+}
+
+#[test]
+fn install_ballast_reports_slot_errors_and_retains_completed_allocations() {
+    use storage_ballast_helper::cli::install::{format_install_report, run_install_sequence};
+
+    let (_directory, opts, _mount) = install_ballast_fixture();
+    let pool = &opts.config.paths.ballast_dir;
+    // A directory at a slot pathname must survive and make the native
+    // allocator report an error, even when an earlier slot was completed.
+    let occupied = pool.join("SBH_BALLAST_FILE_00002.dat");
+    fs::create_dir_all(&occupied).unwrap();
+    let retained = occupied.join("keep");
+    fs::write(&retained, b"not ballast").unwrap();
+
+    let report = run_install_sequence(&opts);
+    assert!(!report.success, "{report:?}");
+    assert_eq!(report.ballast_files_created, 1, "{report:?}");
+    assert_eq!(report.ballast_bytes, 12_288);
+    assert_eq!(report.ballast_dir.as_ref(), Some(pool));
+    assert!(report.steps.iter().any(|step| {
+        !step.done
+            && step
+                .error
+                .as_ref()
+                .is_some_and(|error| error.contains("file 2"))
+    }));
+    assert!(format_install_report(&report).contains("[FAIL]"));
+    assert!(opts.config.paths.config_file.is_file());
+    assert_eq!(fs::read(retained).unwrap(), b"not ballast");
+    assert_eq!(
+        fs::metadata(pool.join("SBH_BALLAST_FILE_00001.dat"))
+            .unwrap()
+            .len(),
+        12_288
+    );
+}
+
+#[test]
+fn install_ballast_reports_headroom_deferral_without_claiming_a_full_reserve() {
+    use storage_ballast_helper::cli::install::run_install_sequence;
+    use storage_ballast_helper::daemon::policy::BehaviorPreset;
+
+    let (_directory, mut opts, _mount) = install_ballast_fixture();
+    let pool = opts.config.paths.ballast_dir.clone();
+    let originals = install_existing_reserve(&pool, 1, 12_288);
+    opts.config.behavior.preset = BehaviorPreset::V0_5;
+    opts.config.pressure.green_min_free_pct = 99.0;
+    opts.config.pressure.controller.hysteresis_pct = 1.0;
+    opts.config.pressure.green_min_free_bytes = 0;
+    opts.config.pressure.yellow_min_free_bytes = 0;
+    opts.config.pressure.orange_min_free_bytes = 0;
+    opts.config.pressure.red_min_free_bytes = 0;
+    opts.config.validate().unwrap();
+
+    let report = run_install_sequence(&opts);
+    assert!(
+        report.success,
+        "a partial reserve is intentional: {report:?}"
+    );
+    assert_eq!(report.ballast_files_created, 0);
+    assert_eq!(report.ballast_bytes, 0);
+    assert!(report.steps.iter().any(|step| {
+        step.done
+            && step.error.is_none()
+            && step
+                .description
+                .contains("deferred 1 files at the 100.0% free-space floor")
+    }));
+    for (path, bytes) in originals {
+        assert_eq!(fs::read(path).unwrap(), bytes);
+    }
+    assert!(!pool.join("SBH_BALLAST_FILE_00002.dat").exists());
 }
 
 #[test]
@@ -6311,6 +6662,7 @@ proptest! {
             has_fingerprint,
             has_git: false,
             has_cargo_toml: false,
+            has_package_swift: false,
             mostly_object_files,
             has_cachedir_tag: false,
             has_pyvenv_cfg: false,
@@ -7654,6 +8006,7 @@ fn e2e_candidate(path: &str, size_gb: u64, age_hours: u64, confidence: f64) -> C
             has_fingerprint: confidence > 0.5,
             has_git: false,
             has_cargo_toml: false,
+            has_package_swift: false,
             mostly_object_files: true,
             has_cachedir_tag: false,
             has_pyvenv_cfg: false,

@@ -75,6 +75,508 @@ fn verified_ballast_fixture(root: &Path, count: usize) -> PathBuf {
 }
 
 #[cfg(unix)]
+fn ballast_doctor_finding(output: &Output) -> serde_json::Value {
+    // Other system checks depend on the host; the reserve finding must still
+    // be present in a complete diagnostic report, even if another check fails.
+    assert!(matches!(output.status.code(), Some(0 | 1)), "{output:?}");
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    report["system"]["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|finding| finding["id"] == "ballast.reserve")
+        .expect("ballast reserve diagnostic")
+        .clone()
+}
+
+#[cfg(unix)]
+#[test]
+fn configured_ballast_status_and_doctor_use_native_volume_targets_read_only() {
+    use std::os::unix::fs::{MetadataExt, symlink};
+    use storage_ballast_helper::core::config::{BallastVolumeOverride, Config};
+    use storage_ballast_helper::platform::pal::Platform;
+
+    // One file satisfies the global default but leaves two native-volume
+    // slots missing. A different global file size must not change that view.
+    for (present, global_size) in [(1, 12_288), (1, 8192), (3, 8192)] {
+        let dir = disk_tempdir();
+        let pool = verified_ballast_fixture(dir.path(), present);
+        let alias = dir.path().join("selected-reserve");
+        symlink(&pool, &alias).unwrap();
+        let mount = storage_ballast_helper::platform::current()
+            .mount_identity(&pool)
+            .unwrap();
+        let path = config_in(dir.path());
+        let mut config = Config::load(Some(&path)).unwrap();
+        config.paths.ballast_dir = alias;
+        config.ballast.file_count = 1;
+        config.ballast.file_size_bytes = global_size;
+        config.ballast.overrides.insert(
+            mount.path.display().to_string(),
+            BallastVolumeOverride {
+                file_count: Some(3),
+                file_size_bytes: Some(12_288),
+                ..BallastVolumeOverride::default()
+            },
+        );
+        let encoded = toml::to_string(&config).unwrap();
+        fs::write(&path, &encoded).unwrap();
+        let existing: Vec<_> = (1..=present)
+            .map(|index| {
+                let slot = pool.join(format!("SBH_BALLAST_FILE_{index:05}.dat"));
+                let bytes = fs::read(&slot).unwrap();
+                let inode = fs::metadata(&slot).unwrap().ino();
+                (slot, bytes, inode)
+            })
+            .collect();
+        let entries_before = fs::read_dir(&pool).unwrap().count();
+
+        let output = sbh(&path, &["--json", "status"]);
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let ballast = &report["ballast"];
+        assert_eq!(ballast["mount_point"], serde_json::json!(mount.path));
+        assert_eq!(ballast["file_count"], 3);
+        assert_eq!(ballast["file_size_bytes"], 12_288);
+        assert_eq!(ballast["total_pool_bytes"], 36_864);
+        assert_eq!(ballast["available_count"], present);
+        assert_eq!(ballast["releasable_bytes"], present * 12_288);
+        assert_eq!(ballast["missing_count"], 3 - present);
+        assert_eq!(ballast["authoritative"], true);
+        let health = if present == 3 { "ok" } else { "degraded" };
+        assert_eq!(ballast["health"], health);
+        assert!(ballast["error"].is_null());
+
+        let human = sbh(&path, &["status"]);
+        assert_eq!(human.status.code(), Some(0), "{human:?}");
+        let rendered = stdout(&human);
+        assert!(rendered.contains("Configured: 3 files x"), "{rendered}");
+        assert!(
+            rendered.contains(&format!("Health: {health}")),
+            "{rendered}"
+        );
+        let finding = ballast_doctor_finding(&sbh(&path, &["--json", "doctor", "--system"]));
+        assert_eq!(
+            finding["status"],
+            if present == 3 { "PASS" } else { "WARN" }
+        );
+        assert!(
+            finding["message"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("{present} of 3 configured files present")),
+            "{finding}"
+        );
+
+        for (slot, bytes, inode) in existing {
+            assert_eq!(fs::read(&slot).unwrap(), bytes);
+            assert_eq!(fs::metadata(slot).unwrap().ino(), inode);
+        }
+        assert_eq!(fs::read_dir(&pool).unwrap().count(), entries_before);
+        assert_eq!(fs::read_to_string(&path).unwrap(), encoded);
+        assert!(!config.paths.sqlite_db.exists());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn configured_ballast_status_and_doctor_explain_blocked_growth_without_provision_advice() {
+    use storage_ballast_helper::core::config::{BallastVolumeOverride, Config};
+    use storage_ballast_helper::platform::pal::Platform;
+
+    for (enabled, fs_type) in [(false, None), (true, Some("nfs"))] {
+        for present in [0, 1] {
+            let dir = disk_tempdir();
+            let pool = if present == 0 {
+                dir.path().join("missing-parent").join("reserve")
+            } else {
+                verified_ballast_fixture(dir.path(), present)
+            };
+            let mount_path = if fs_type.is_some() {
+                dir.path().to_path_buf()
+            } else {
+                storage_ballast_helper::platform::current()
+                    .mount_identity(dir.path())
+                    .unwrap()
+                    .path
+            };
+            let path = config_in(dir.path());
+            let mut config = Config::load(Some(&path)).unwrap();
+            config.paths.ballast_dir = pool.clone();
+            config.ballast.file_count = 1;
+            config.ballast.file_size_bytes = 12_288;
+            config.ballast.overrides.insert(
+                mount_path.display().to_string(),
+                BallastVolumeOverride {
+                    enabled,
+                    file_count: Some(3),
+                    file_size_bytes: Some(12_288),
+                },
+            );
+            fs::write(&path, toml::to_string(&config).unwrap()).unwrap();
+            let slot = pool.join("SBH_BALLAST_FILE_00001.dat");
+            let before = (present != 0).then(|| fs::read(&slot).unwrap());
+            let run = |args: &[&str]| {
+                let mut command = Command::new(common::sbh_bin_path());
+                command
+                    .arg("--config")
+                    .arg(&path)
+                    .args(args)
+                    .env_remove("SBH_TEST_MODE")
+                    .env("SBH_OUTPUT_FORMAT", "human");
+                if let Some(fs_type) = fs_type {
+                    let table = serde_json::json!({"mounts": [{
+                        "path": dir.path(),
+                        "fs_type": fs_type,
+                        "ram_backed": false,
+                        "total": 1_000_000,
+                        "free": 900_000,
+                    }]});
+                    command
+                        .env("SBH_TEST_MODE", "1")
+                        .env("SBH_TEST_FS_STATS", table.to_string());
+                }
+                command.output().expect("run reserve diagnostics")
+            };
+
+            let output = run(&["--json", "status"]);
+            assert_eq!(output.status.code(), Some(0), "{output:?}");
+            let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(report["ballast"]["enabled"], enabled);
+            assert_eq!(report["ballast"]["file_count"], 3);
+            assert_eq!(report["ballast"]["available_count"], present);
+            assert_eq!(report["ballast"]["missing_count"], 3 - present);
+            assert_eq!(report["ballast"]["authoritative"], true);
+            let reason = if enabled { "unsupported" } else { "disabled" };
+            let human = run(&["status"]);
+            assert_eq!(human.status.code(), Some(0), "{human:?}");
+            assert!(
+                stdout(&human).contains(&format!("Growth: {reason}")),
+                "{human:?}"
+            );
+            let finding = ballast_doctor_finding(&run(&["--json", "doctor", "--system"]));
+            assert_eq!(finding["status"], "WARN");
+            assert!(
+                finding["message"].as_str().unwrap().contains(reason),
+                "{finding}"
+            );
+            assert!(finding["remediation"].is_null(), "{finding}");
+            assert!(!finding.to_string().contains("sbh ballast provision"));
+            assert!(!finding.to_string().contains("sbh ballast replenish"));
+            if let Some(before) = before {
+                assert_eq!(fs::read(&slot).unwrap(), before);
+                assert!(!pool.join("SBH_BALLAST_FILE_00002.dat").exists());
+            } else {
+                assert!(!dir.path().join("missing-parent").exists());
+            }
+            assert!(!config.paths.sqlite_db.exists());
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn configured_ballast_status_and_doctor_keep_unknown_ownership_explicit() {
+    use storage_ballast_helper::core::config::Config;
+
+    let dir = disk_tempdir();
+    let file = dir.path().join("not-a-directory");
+    fs::write(&file, b"unrelated operator data").unwrap();
+    let path = config_in(dir.path());
+    let mut config = Config::load(Some(&path)).unwrap();
+    config.paths.ballast_dir = file.join("reserve");
+    config.ballast.file_count = 3;
+    config.ballast.file_size_bytes = 12_288;
+    fs::write(&path, toml::to_string(&config).unwrap()).unwrap();
+
+    let output = sbh(&path, &["--json", "status"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let ballast = &report["ballast"];
+    assert_eq!(ballast["health"], "indeterminate");
+    assert_eq!(ballast["authoritative"], false);
+    assert!(ballast["error"].is_string());
+    for field in [
+        "mount_point",
+        "enabled",
+        "filesystem",
+        "file_count",
+        "file_size_bytes",
+        "total_pool_bytes",
+        "available_count",
+        "releasable_bytes",
+        "missing_count",
+        "unreadable_count",
+    ] {
+        assert!(ballast[field].is_null(), "{field}: {ballast}");
+    }
+    assert!(!report["pressure"]["mounts"].as_array().unwrap().is_empty());
+    assert!(report["ram_scratch"].is_object());
+    let human = sbh(&path, &["status"]);
+    assert_eq!(human.status.code(), Some(0), "{human:?}");
+    assert!(stdout(&human).contains("Configured and releasable counts are unknown."));
+
+    let finding = ballast_doctor_finding(&sbh(&path, &["--json", "doctor", "--system"]));
+    assert_eq!(finding["status"], "WARN");
+    assert!(
+        finding["message"]
+            .as_str()
+            .unwrap()
+            .contains("reserve state is unknown")
+    );
+    assert!(!finding.to_string().contains("sbh ballast provision"));
+    assert!(!finding.to_string().contains("sbh ballast replenish"));
+    assert_eq!(fs::read(&file).unwrap(), b"unrelated operator data");
+    assert!(!config.paths.sqlite_db.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn configured_ballast_commands_preserve_native_volume_overrides() {
+    use std::os::unix::fs::{MetadataExt, symlink};
+    use storage_ballast_helper::core::config::{BallastVolumeOverride, Config};
+    use storage_ballast_helper::platform::pal::Platform;
+
+    let dir = disk_tempdir();
+    let pool = verified_ballast_fixture(dir.path(), 3);
+    let alias = dir.path().join("selected-reserve");
+    symlink(&pool, &alias).unwrap();
+    let mount = storage_ballast_helper::platform::current()
+        .mount_identity(&pool)
+        .unwrap();
+    let path = config_in(dir.path());
+    let mut config = Config::load(Some(&path)).unwrap();
+    config.paths.ballast_dir = alias;
+    config.ballast.file_count = 1;
+    config.ballast.file_size_bytes = 8192;
+    // Automatic provisioning is independent of explicit operator requests.
+    config.ballast.auto_provision = false;
+    config.ballast.overrides.insert(
+        mount.path.display().to_string(),
+        BallastVolumeOverride {
+            file_count: Some(3),
+            file_size_bytes: Some(12_288),
+            ..BallastVolumeOverride::default()
+        },
+    );
+    fs::write(&path, toml::to_string(&config).unwrap()).unwrap();
+    let existing: Vec<_> = (1..=3)
+        .map(|index| {
+            let slot = pool.join(format!("SBH_BALLAST_FILE_{index:05}.dat"));
+            let bytes = fs::read(&slot).unwrap();
+            let inode = fs::metadata(&slot).unwrap().ino();
+            (slot, bytes, inode)
+        })
+        .collect();
+
+    let status = sbh(&path, &["--json", "ballast", "status"]);
+    assert_eq!(status.status.code(), Some(0), "{status:?}");
+    let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(status["configured_count"], 3);
+    assert_eq!(status["configured_size_bytes"], 12_288);
+    assert_eq!(status["total_pool_bytes"], 36_864);
+    assert_eq!(status["missing_count"], 0);
+    assert!(status["orphans"].as_array().unwrap().is_empty());
+    assert!(
+        status["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|slot| slot["integrity_ok"] == true)
+    );
+
+    for command in ["verify", "provision", "replenish"] {
+        let output = sbh(&path, &["--json", "ballast", command]);
+        assert_eq!(output.status.code(), Some(0), "{command}: {output:?}");
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        if command == "verify" {
+            assert_eq!(report["files_ok"], 3);
+            assert_eq!(report["files_corrupted"], 0);
+            assert_eq!(report["files_missing"], 0);
+        } else {
+            assert_eq!(report["files_created"], 0);
+            assert_eq!(report["files_skipped"], 3);
+        }
+        for (slot, bytes, inode) in &existing {
+            assert_eq!(
+                fs::read(slot).unwrap(),
+                *bytes,
+                "{command} changed a valid slot"
+            );
+            assert_eq!(fs::metadata(slot).unwrap().ino(), *inode);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn configured_ballast_disabled_volume_refuses_growth_but_allows_reserve_release() {
+    use storage_ballast_helper::core::config::{BallastVolumeOverride, Config};
+    use storage_ballast_helper::platform::pal::Platform;
+
+    for existing in [false, true] {
+        let dir = disk_tempdir();
+        let pool = if existing {
+            verified_ballast_fixture(dir.path(), 2)
+        } else {
+            dir.path().join("missing-parent").join("ballast")
+        };
+        let mount = storage_ballast_helper::platform::current()
+            .mount_identity(dir.path())
+            .unwrap();
+        let path = config_in(dir.path());
+        let mut config = Config::load(Some(&path)).unwrap();
+        config.paths.ballast_dir = pool.clone();
+        config.ballast.file_count = 1;
+        config.ballast.file_size_bytes = 8192;
+        config.ballast.overrides.insert(
+            mount.path.display().to_string(),
+            BallastVolumeOverride {
+                enabled: false,
+                file_count: Some(2),
+                file_size_bytes: Some(12_288),
+            },
+        );
+        fs::write(&path, toml::to_string(&config).unwrap()).unwrap();
+        for command in ["provision", "replenish"] {
+            let output = sbh(&path, &["--json", "ballast", command]);
+            assert_eq!(output.status.code(), Some(1), "{output:?}");
+            let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(report["reason"], "volume_disabled");
+            assert_eq!(report["files_created"], 0);
+            assert_eq!(report["exit_code"], 1);
+            assert_eq!(pool.exists(), existing);
+        }
+        let output = sbh(&path, &["--json", "ballast", "status"]);
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        let status: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(status["enabled"], false);
+        assert_eq!(status["configured_count"], 2);
+        assert_eq!(status["available_count"], if existing { 2 } else { 0 });
+        if existing {
+            let output = sbh(&path, &["--json", "ballast", "release", "2"]);
+            assert_eq!(output.status.code(), Some(0), "{output:?}");
+            let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(report["files_released"], 2);
+            assert_eq!(report["remaining"], 0);
+        } else {
+            assert!(!dir.path().join("missing-parent").exists());
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn configured_ballast_unsupported_filesystems_refuse_growth_and_preserve_release() {
+    use storage_ballast_helper::core::config::Config;
+
+    for fs_type in ["tmpfs", "ramfs", "nfs", "nfs4"] {
+        for existing in [false, true] {
+            let dir = disk_tempdir();
+            let pool = if existing {
+                verified_ballast_fixture(dir.path(), 1)
+            } else {
+                dir.path().join("missing-parent").join("ballast")
+            };
+            let path = config_in(dir.path());
+            let mut config = Config::load(Some(&path)).unwrap();
+            config.paths.ballast_dir = pool.clone();
+            config.ballast.file_count = 1;
+            config.ballast.file_size_bytes = 12_288;
+            fs::write(&path, toml::to_string(&config).unwrap()).unwrap();
+            let table = serde_json::json!({"mounts": [{
+                "path": dir.path(),
+                "fs_type": fs_type,
+                "ram_backed": matches!(fs_type, "tmpfs" | "ramfs"),
+                "total": 1_000_000,
+                "free": 900_000,
+            }]});
+            let run = |args: &[&str]| {
+                Command::new(common::sbh_bin_path())
+                    .arg("--config")
+                    .arg(&path)
+                    .arg("--json")
+                    .args(args)
+                    .env("SBH_TEST_MODE", "1")
+                    .env("SBH_TEST_FS_STATS", table.to_string())
+                    .output()
+                    .expect("run ballast with injected filesystem type")
+            };
+            for command in ["provision", "replenish"] {
+                let output = run(&["ballast", command]);
+                assert_eq!(output.status.code(), Some(1), "{fs_type}: {output:?}");
+                let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+                assert_eq!(report["reason"], "filesystem_unsupported");
+                assert_eq!(report["filesystem"], fs_type);
+                assert_eq!(report["files_created"], 0);
+                assert_eq!(report["exit_code"], 1);
+                assert_eq!(pool.exists(), existing);
+            }
+            let output = run(&["ballast", "status"]);
+            assert_eq!(output.status.code(), Some(0), "{output:?}");
+            let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(report["available_count"], usize::from(existing));
+            if existing {
+                let output = run(&["ballast", "release", "1"]);
+                assert_eq!(output.status.code(), Some(0), "{output:?}");
+                let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+                assert_eq!(report["files_released"], 1);
+            } else {
+                assert!(!dir.path().join("missing-parent").exists());
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn configured_ballast_verify_fails_for_missing_or_corrupt_reserve() {
+    use storage_ballast_helper::core::config::Config;
+
+    for (present, corrupt, expected) in [(2, false, 0), (1, false, 4), (0, false, 4), (2, true, 4)]
+    {
+        for json in [false, true] {
+            let dir = disk_tempdir();
+            let pool = verified_ballast_fixture(dir.path(), present);
+            if corrupt {
+                fs::write(pool.join("SBH_BALLAST_FILE_00001.dat"), b"broken reserve").unwrap();
+            }
+            let path = config_in(dir.path());
+            let mut config = Config::load(Some(&path)).unwrap();
+            config.paths.ballast_dir = pool;
+            config.ballast.file_count = 2;
+            config.ballast.file_size_bytes = 12_288;
+            fs::write(&path, toml::to_string(&config).unwrap()).unwrap();
+            let mut args = vec!["ballast", "verify"];
+            if json {
+                args.push("--json");
+            }
+            let output = sbh(&path, &args);
+            assert_eq!(output.status.code(), Some(expected), "{output:?}");
+            if json {
+                let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+                assert_eq!(report["files_missing"], 2 - present);
+                assert_eq!(report["files_corrupted"], usize::from(corrupt));
+                assert_eq!(report["files_ok"], present - usize::from(corrupt));
+                assert_eq!(report["exit_code"], expected);
+                assert_eq!(report["error"].is_null(), expected == 0);
+            } else {
+                assert!(
+                    stdout(&output).contains("Ballast verification:"),
+                    "{output:?}"
+                );
+            }
+            if expected != 0 {
+                assert!(
+                    stderr(&output).contains("ballast verification found"),
+                    "{output:?}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
 #[test]
 fn configured_ballast_growth_reports_floor_refusal_and_existing_reserve() {
     use storage_ballast_helper::core::config::Config;
@@ -1214,6 +1716,7 @@ fn verified_emergency_skips_quarantine_and_walk_on_an_already_recovered_filesyst
         report["receipt_coverage"],
         serde_json::json!({
             "records_synced": 0, "records_unconfirmed": 0,
+            "records_buffered": 0, "records_dropped": 0,
             "directories": [], "first_error": null
         })
     );
@@ -1567,6 +2070,148 @@ fn undo_fixture_command(directory: &Path, config: &Path, args: &[&str]) -> Outpu
         .env_remove("SBH_TEST_MODE")
         .output()
         .expect("run fixture quarantine restore")
+}
+
+/// A damaged peer must stay visible as incomplete coverage while the user can
+/// discover and restore a healthy payload without repairing unrelated metadata.
+#[cfg(unix)]
+#[test]
+fn undo_partial_inventory_lists_healthy_entries_and_blocks_bulk_restore_before_mutation() {
+    use storage_ballast_helper::scanner::quarantine::QuarantineStore;
+
+    for (separate_store, missing_manifest) in [(false, false), (true, false), (true, true)] {
+        let directory = tempfile::tempdir().unwrap();
+        let (root, healthy) = quarantined_emergency_fixture(directory.path(), 3);
+        let damaged_root = if separate_store {
+            directory.path().join("damaged-root")
+        } else {
+            root.clone()
+        };
+        let source = damaged_root.join("damaged-artifact");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("keep.o"), b"retained damaged payload").unwrap();
+        let store = QuarantineStore::under(&damaged_root);
+        let damaged = store
+            .quarantine(
+                &source,
+                "damaged-held",
+                23,
+                std::time::Duration::from_hours(24),
+                None,
+            )
+            .unwrap();
+        let manifest = store.root().join("damaged-held.json");
+        if missing_manifest {
+            fs::rename(&manifest, directory.path().join("saved-manifest.json")).unwrap();
+        } else {
+            fs::write(&manifest, b"{damaged manifest").unwrap();
+        }
+        let config = directory.path().join("missing.toml");
+        let roots = [
+            "--root",
+            root.to_str().unwrap(),
+            "--root",
+            damaged_root.to_str().unwrap(),
+        ];
+        let mut listing_args = vec!["--list"];
+        listing_args.extend_from_slice(&roots);
+        let listing = undo_fixture_command(directory.path(), &config, &listing_args);
+        assert_eq!(listing.status.code(), Some(4), "{listing:?}");
+        let report: serde_json::Value = serde_json::from_slice(&listing.stdout).unwrap();
+        assert_eq!(report["inventory_complete"], false);
+        assert_eq!(report["exit_code"], 4);
+        assert!(report["held_bytes"].is_null());
+        assert_eq!(report["intact_estimated_bytes"], 3);
+        assert_eq!(report["held"].as_array().unwrap().len(), 1);
+        assert_eq!(report["held"][0]["decision_id"], healthy.decision_id);
+        assert!(!report["inventory_errors"].as_array().unwrap().is_empty());
+        assert!(stderr(&listing).contains("quarantine search incomplete"));
+
+        let mut bulk_args = vec!["--all-since", "1h"];
+        bulk_args.extend_from_slice(&roots);
+        let bulk = undo_fixture_command(directory.path(), &config, &bulk_args);
+        assert_eq!(bulk.status.code(), Some(2), "{bulk:?}");
+        assert!(stderr(&bulk).contains("quarantine search incomplete"));
+        assert!(
+            bulk.stdout.is_empty(),
+            "bulk selection must fail before a restore report"
+        );
+        assert!(!healthy.original_path.exists());
+        assert!(!damaged.original_path.exists());
+        assert_eq!(
+            fs::read(healthy.quarantine_path.join("a.o")).unwrap(),
+            b"obj"
+        );
+
+        let mut restore_args = if missing_manifest {
+            vec!["--path", healthy.original_path.to_str().unwrap()]
+        } else {
+            vec![healthy.decision_id.as_str()]
+        };
+        restore_args.extend_from_slice(&roots);
+        let restored = undo_fixture_command(directory.path(), &config, &restore_args);
+        assert_eq!(restored.status.code(), Some(0), "{restored:?}");
+        assert_eq!(fs::read(healthy.original_path.join("a.o")).unwrap(), b"obj");
+        assert_eq!(
+            fs::read(damaged.quarantine_path.join("keep.o")).unwrap(),
+            b"retained damaged payload"
+        );
+        assert!(!damaged.original_path.exists());
+
+        let remaining = undo_fixture_command(directory.path(), &config, &listing_args);
+        assert_eq!(remaining.status.code(), Some(4), "{remaining:?}");
+        let remaining: serde_json::Value = serde_json::from_slice(&remaining.stdout).unwrap();
+        assert!(remaining["held"].as_array().unwrap().is_empty());
+        assert_eq!(remaining["inventory_complete"], false);
+        assert!(remaining["held_bytes"].is_null());
+        if separate_store {
+            let scoped = undo_fixture_command(
+                directory.path(),
+                &config,
+                &["--list", "--root", root.to_str().unwrap()],
+            );
+            assert_eq!(scoped.status.code(), Some(0), "{scoped:?}");
+            let scoped: serde_json::Value = serde_json::from_slice(&scoped.stdout).unwrap();
+            assert_eq!(scoped["inventory_complete"], true);
+            assert_eq!(scoped["held_bytes"], 0);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn undo_partial_inventory_json_reports_non_utf8_metadata_names() {
+    use std::os::unix::ffi::OsStringExt;
+    use storage_ballast_helper::scanner::quarantine::QuarantineStore;
+
+    let directory = tempfile::tempdir().unwrap();
+    let (root, healthy) = quarantined_emergency_fixture(directory.path(), 3);
+    let malformed = QuarantineStore::under(&root)
+        .root()
+        .join(std::ffi::OsString::from_vec(b"invalid-\xff.json".to_vec()));
+    fs::write(&malformed, b"{}").unwrap();
+    let output = undo_fixture_command(
+        directory.path(),
+        &directory.path().join("missing.toml"),
+        &["--list", "--root", root.to_str().unwrap()],
+    );
+    assert_eq!(output.status.code(), Some(4), "{output:?}");
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["inventory_complete"], false);
+    assert_eq!(report["held"][0]["decision_id"], healthy.decision_id);
+    assert!(
+        report["inventory_errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|issue| issue["path"].as_str() == Some(malformed.to_string_lossy().as_ref()))
+    );
+    assert_eq!(fs::read(&malformed).unwrap(), b"{}");
+    assert_eq!(
+        fs::read(healthy.quarantine_path.join("a.o")).unwrap(),
+        b"obj"
+    );
+    assert!(!healthy.original_path.exists());
 }
 
 /// Bulk undo must return the original parent object before restoring a child
@@ -2173,6 +2818,8 @@ fn emergency_quarantine_only_recovery_reports_completed_items_and_estimates() {
         if blocked_store {
             assert_eq!(coverage["records_synced"], 0);
             assert_eq!(coverage["records_unconfirmed"], 2);
+            assert_eq!(coverage["records_buffered"], 2);
+            assert_eq!(coverage["records_dropped"], 0);
             assert_eq!(coverage["directories"], serde_json::json!([]));
             assert!(coverage["first_error"].is_string());
         } else {
@@ -2180,6 +2827,7 @@ fn emergency_quarantine_only_recovery_reports_completed_items_and_estimates() {
                 coverage,
                 &serde_json::json!({
                     "records_synced": 2, "records_unconfirmed": 0,
+                    "records_buffered": 0, "records_dropped": 0,
                     "directories": [{"path": receipts}], "first_error": null
                 })
             );

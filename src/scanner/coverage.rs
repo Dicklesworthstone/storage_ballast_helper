@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use crate::core::errors::Result;
 use crate::platform::pal::{Platform, detect_platform};
-use crate::scanner::planner::{SafetyObservation, hard_veto, rejected_scopes};
+use crate::scanner::planner::{SafetyObservation, hard_veto, rejected_with_evidence};
 use crate::scanner::protection::ProtectionRegistry;
 use crate::scanner::scoring::{CandidacyScore, WalkScore};
 use crate::scanner::walker::{
@@ -319,7 +319,7 @@ impl CleanupWalk {
         &'a self,
         scores: impl IntoIterator<Item = &'a CandidacyScore, IntoIter: Clone>,
     ) -> Vec<WalkRejection> {
-        self.rejections_with_markers(scores.into_iter().map(|score| (score, &[][..])))
+        self.rejections_with_markers(scores.into_iter().map(|score| (score, &[][..])), None)
     }
 
     /// Apply scoped source markers from the same scoring observation.
@@ -331,24 +331,79 @@ impl CleanupWalk {
             scores
                 .into_iter()
                 .map(|observation| (observation.score(), observation.source_markers.as_slice())),
+            None,
         )
+    }
+
+    /// Score a preview without retaining a full evidence ledger for every entry.
+    /// `retain` sees the score and its own hard-veto flag. It selects rows to
+    /// return, never the scope of the safety check. A retained row can still
+    /// be rejected by an omitted descendant, ancestor or identity alias.
+    pub fn score_preview<T>(
+        &self,
+        mut score_entry: impl FnMut(&WalkEntry) -> Option<(WalkScore, T)>,
+        retain: impl Fn(&CandidacyScore, bool) -> bool,
+    ) -> impl Iterator<Item = (CandidacyScore, T, WalkRejection)> {
+        let mut rows = Vec::new();
+        let mut omitted_vetoes = vec![false; self.entries.len()];
+        for (entry, veto) in self.entries.iter().zip(&mut omitted_vetoes) {
+            let Some((observation, detail)) = score_entry(entry) else {
+                continue;
+            };
+            let score = observation.score();
+            let held = hard_veto(score);
+            if retain(score, held) {
+                rows.push((observation, Some(detail)));
+            } else if observation.source_markers.is_empty()
+                && score.path == entry.path
+                && score.identity == Some(entry.metadata.identity())
+            {
+                // The walk already owns the exact path and identity. Fold
+                // the veto into that record instead of duplicating it.
+                *veto = held;
+            } else {
+                // Keep witnesses for revalidation at admission, including
+                // source markers that may narrow a recursive veto.
+                rows.push((observation, None));
+            }
+        }
+        let reasons = self.rejections_with_markers(
+            rows.iter()
+                .map(|(row, _)| (row.score(), row.source_markers.as_slice())),
+            Some(&omitted_vetoes),
+        );
+        rows.into_iter()
+            .zip(reasons)
+            .filter_map(|((row, detail), reason)| {
+                detail.map(|value| (row.into_score(), value, reason))
+            })
     }
 
     fn rejections_with_markers<'a>(
         &'a self,
         scores: impl Iterator<Item = (&'a CandidacyScore, &'a [(PathBuf, FsIdentity)])> + Clone,
+        omitted_vetoes: Option<&[bool]>,
     ) -> Vec<WalkRejection> {
-        let vetoes = if scores.clone().any(|(score, _)| hard_veto(score)) {
+        if scores.clone().next().is_none() {
+            return Vec::new();
+        }
+        let vetoes = if scores.clone().any(|(score, _)| hard_veto(score))
+            || omitted_vetoes.is_some_and(|vetoes| vetoes.contains(&true))
+        {
             let roots = self.roots.iter().map(|(path, identity)| SafetyObservation {
                 path,
                 identity: *identity,
                 vetoed: false,
             });
-            let entries = self.entries.iter().map(|entry| SafetyObservation {
-                path: &entry.path,
-                identity: Some(entry.metadata.identity()),
-                vetoed: false,
-            });
+            let entries = self
+                .entries
+                .iter()
+                .enumerate()
+                .map(|(index, entry)| SafetyObservation {
+                    path: &entry.path,
+                    identity: Some(entry.metadata.identity()),
+                    vetoed: omitted_vetoes.is_some_and(|vetoes| vetoes[index]),
+                });
             let mut local_vetoes = HashSet::new();
             let mut marker_observations = Vec::new();
             for (index, (score, markers)) in scores.clone().enumerate() {
@@ -386,9 +441,11 @@ impl CleanupWalk {
                 }
                 observation
             });
-            rejected_scopes(
-                observations
-                    .chain(marker_observations)
+            rejected_with_evidence(
+                observations,
+                marker_observations
+                    .iter()
+                    .copied()
                     .chain(roots)
                     .chain(entries),
             )
@@ -443,6 +500,167 @@ impl CleanupWalk {
 mod tests {
     use super::*;
     use crate::platform::pal::{MockPlatform, MountPoint, PlatformPaths};
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn bounded_walk_can_reclaim_one_arbitrarily_named_tagged_cache() {
+        use crate::core::config::ScoringConfig;
+        use crate::scanner::deletion::{DeletionConfig, DeletionExecutor};
+        use crate::scanner::patterns::{
+            ArtifactCategory, ArtifactPatternRegistry, CustomPattern, OpaqueTreeDisposition,
+        };
+        use crate::scanner::scoring::{
+            ActiveReferenceSummary, CandidateInput, DecisionAction, ScoringEngine,
+        };
+        use crate::scanner::walker::{classify_dir_as_walked, structural_signals_for_path};
+        use std::fs;
+
+        // Neither the basename nor the descendants are build-name patterns.
+        // The existing tag proof must make the entire tree one reclaim unit,
+        // including when a small pass cannot enumerate every descendant.
+        for late_marker in [None, Some(".sbh-protect"), Some(".git")] {
+            let tmp = tempfile::tempdir_in("/tmp").unwrap();
+            let cache = tmp.path().join("unfamiliar-store");
+            for index in 0..24 {
+                let leaf = cache.join(format!("bucket-{index:02}"));
+                fs::create_dir_all(&leaf).unwrap();
+                fs::write(leaf.join("payload.bin"), vec![7u8; 4096]).unwrap();
+            }
+            fs::write(
+                cache.join("CACHEDIR.TAG"),
+                "Signature: 8a477f597d28d172789f06886806bc55\n",
+            )
+            .unwrap();
+            let config = WalkerConfig {
+                root_paths: vec![tmp.path().to_path_buf()],
+                max_depth: 8,
+                follow_symlinks: false,
+                cross_devices: false,
+                parallelism: 1,
+                excluded_paths: HashSet::new(),
+                opaque_pruning: true,
+            };
+            let limits = CleanupWalkLimits {
+                max_entries: 2,
+                time_budget: Duration::from_secs(30),
+            };
+            let walk = CleanupWalk::collect_bounded(
+                config.clone(),
+                ProtectionRegistry::marker_only(),
+                limits,
+            )
+            .unwrap();
+            assert_eq!(walk.budget_stop, None);
+            assert_eq!(walk.entries.len(), 1);
+            let entry = &walk.entries[0];
+            assert_eq!(entry.path, cache);
+            assert_eq!(
+                entry.opaque_tree.as_ref().unwrap().disposition,
+                OpaqueTreeDisposition::CandidateOpaque
+            );
+            assert!(entry.metadata.content_size_bytes >= 24 * 4096);
+            let registry = ArtifactPatternRegistry::default();
+            let (classification, _) = entry.walk_classification(&registry).unwrap();
+            assert_eq!(
+                classify_dir_as_walked(&registry, &cache, structural_signals_for_path(&cache))
+                    .unwrap()
+                    .0,
+                classification,
+                "index replay and a live walk must retain the same classification"
+            );
+            let input = CandidateInput {
+                path: cache.clone(),
+                size_bytes: entry.metadata.content_size_bytes,
+                age: Duration::from_hours(48),
+                classification,
+                signals: entry.structural_signals,
+                active_references: ActiveReferenceSummary::default(),
+                is_open: false,
+                excluded: false,
+            };
+            let engine = ScoringEngine::from_config(&ScoringConfig::default(), 30);
+            let mut score = engine.score_candidate(&input, 0.9);
+            score.identity = Some(entry.metadata.identity());
+            assert!(!score.vetoed, "{:?}", score.veto_reason);
+            assert_eq!(score.decision.action, DecisionAction::Delete);
+            assert_eq!(walk.rejections([&score]), [WalkRejection::Admitted]);
+
+            let custom_registry = registry.clone().with_custom(vec![CustomPattern {
+                name: "operator-cache-policy".into(),
+                needle: "unfamiliar-store".into(),
+                confidence: 0.99,
+                category: ArtifactCategory::AgentWorkspace,
+            }]);
+            let custom_classification = entry.walk_classification(&custom_registry).unwrap().0;
+            assert_eq!(
+                custom_classification.category,
+                ArtifactCategory::AgentWorkspace
+            );
+            assert_eq!(
+                classify_dir_as_walked(
+                    &custom_registry,
+                    &cache,
+                    structural_signals_for_path(&cache),
+                )
+                .unwrap()
+                .0,
+                custom_classification,
+            );
+            let custom_input = CandidateInput {
+                classification: custom_classification,
+                ..input.clone()
+            };
+            let mut calibrated = ScoringEngine::from_config(&ScoringConfig::default(), 30);
+            calibrated.set_regret(
+                HashMap::new(),
+                HashSet::from(["AgentWorkspace".to_string()]),
+            );
+            let suspended = calibrated.score_candidate(&custom_input, 0.9);
+            assert!(suspended.decision.category_suspended);
+            assert_ne!(suspended.decision.action, DecisionAction::Delete);
+
+            // This same finite slice cannot authorize the root when the tag
+            // only influences scoring after ordinary recursive discovery.
+            let ordinary = CleanupWalk::collect_bounded(
+                WalkerConfig {
+                    opaque_pruning: false,
+                    ..config
+                },
+                ProtectionRegistry::marker_only(),
+                limits,
+            )
+            .unwrap();
+            assert_eq!(ordinary.budget_stop, Some(CleanupWalkStop::EntryLimit));
+            assert_eq!(ordinary.rejections([&score]), [WalkRejection::Uncovered]);
+
+            let executor = DeletionExecutor::new(
+                DeletionConfig {
+                    check_open_files: false,
+                    require_identity: true,
+                    quarantine_roots: vec![tmp.path().to_path_buf()],
+                    ..DeletionConfig::default()
+                },
+                None,
+            );
+            let plan = executor.plan(walk.admit(vec![score]));
+            assert_eq!(plan.candidates.len(), 1);
+            if let Some(marker) = late_marker {
+                fs::write(cache.join("bucket-23").join(marker), "preserve").unwrap();
+            }
+            let report = executor.execute(&plan, None);
+            if late_marker.is_some() {
+                assert_eq!(report.items_deleted, 0);
+                assert_eq!(report.items_skipped, 1);
+                assert_eq!(report.bytes_freed, 0);
+                assert!(cache.join("bucket-23/payload.bin").is_file());
+            } else {
+                assert_eq!(report.items_deleted, 1, "{report:?}");
+                assert_eq!(report.items_failed, 0);
+                assert!(report.bytes_freed >= 24 * 4096);
+                assert!(!cache.exists());
+            }
+        }
+    }
 
     #[test]
     fn nested_unreadable_mount_does_not_invalidate_unrelated_volume_isolation() {

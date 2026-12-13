@@ -23,10 +23,12 @@
 #![allow(missing_docs)]
 #![allow(clippy::cast_precision_loss)]
 
-use std::collections::{BTreeMap, HashSet};
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock, Weak, mpsc};
 use std::time::{Duration, Instant};
 
 use crate::core::errors::{Result, SbhError};
@@ -86,6 +88,11 @@ pub struct DeletionConfig {
     pub circuit_breaker_cooldown: Duration,
     /// Whether to check platform open-file evidence before deleting.
     pub check_open_files: bool,
+    /// Cumulative caller time allowed for fresh process-reference evidence in
+    /// one requested batch, shared by admission, mutation renewals and accepted
+    /// interactive items. Human confirmation and actual removals do not spend
+    /// this allowance. Exhaustion retains the remaining candidates.
+    pub reference_time_budget: Duration,
     /// Whether deletion candidates must carry a scanner-observed filesystem identity.
     pub require_identity: bool,
     /// Emergency escalation: also plan candidates whose decision-theoretic
@@ -142,6 +149,11 @@ impl Default for DeletionConfig {
             circuit_breaker_threshold: 5,
             circuit_breaker_cooldown: Duration::from_secs(30),
             check_open_files: true,
+            // A native survey can require descriptor/build, fresh build-scope,
+            // executable and mapping phases, each with a 30-second allowance.
+            // Bound their aggregate without reverting to the old 5-second
+            // limit that prevented useful work under background CPU quotas.
+            reference_time_budget: crate::platform::types::OPEN_FILES_SCAN_BUDGET * 4,
             require_identity: false,
             include_review: false,
             sacred_paths: cross_platform_sacred_paths().to_vec(),
@@ -267,7 +279,13 @@ static LAST_OPEN_SWEEP: std::sync::Mutex<Option<OpenSweep>> = std::sync::Mutex::
 /// fresh descriptor sweep; cached positives may only keep the entire batch.
 /// Build-scope discovery remains fresh even when all descriptors are vetoes.
 #[cfg(target_os = "linux")]
-fn open_paths_for_batch(roots: &[PathBuf]) -> (HashSet<PathBuf>, bool) {
+fn open_paths_for_batch(
+    roots: &[PathBuf],
+    continue_scan: &dyn Fn() -> bool,
+) -> (HashSet<PathBuf>, bool) {
+    if !continue_scan() {
+        return (HashSet::new(), false);
+    }
     let lock = || {
         LAST_OPEN_SWEEP
             .lock()
@@ -284,6 +302,9 @@ fn open_paths_for_batch(roots: &[PathBuf]) -> (HashSet<PathBuf>, bool) {
     }
     let started = Instant::now();
     let (targets, complete) = walker::collect_open_file_targets_linux();
+    if !continue_scan() {
+        return (HashSet::new(), false);
+    }
     let targets = Arc::new(targets);
     *lock() = complete.then(|| OpenSweep {
         started,
@@ -326,6 +347,10 @@ pub struct DeletionReport {
     pub dry_run: bool,
     pub circuit_breaker_tripped: bool,
     pub deleted_paths: Vec<PathBuf>,
+    /// A live gate stopped recursive removal after at least one successful
+    /// native unlink. These paths are a subset of `items_skipped`; their
+    /// remaining contents survive, and no whole-candidate size is credited.
+    pub interrupted_paths: Vec<PathBuf>,
     /// Paths skipped specifically because the executor cannot write to the
     /// parent directory. Almost always indicates a misconfigured systemd
     /// unit (`ProtectSystem=strict` + `ReadWritePaths=` whitelist that
@@ -353,6 +378,9 @@ pub struct DeletionReport {
     /// Candidates whose *deletion* failed with ENOSPC (no room for the
     /// metadata the removal needs): the mount needs recovery.
     pub no_space_paths: Vec<PathBuf>,
+    /// Native filesystem incidents, captured before receipts, logging or work
+    /// on another candidate. Their original timestamps survive batch delivery.
+    pub recovery_incidents: Vec<DeletionRecoveryIncident>,
     /// Of `items_deleted`, how many went into quarantine (bytes held, not
     /// freed: see `bytes_quarantined`).
     pub items_quarantined: usize,
@@ -561,6 +589,7 @@ impl DeletionReport {
             dry_run,
             circuit_breaker_tripped,
             deleted_paths,
+            interrupted_paths,
             not_writable_paths,
             backoff_candidates,
             skipped_by_reason,
@@ -568,6 +597,7 @@ impl DeletionReport {
             sacred_scan_ms,
             read_only_paths,
             no_space_paths,
+            recovery_incidents,
             items_quarantined,
             bytes_quarantined,
             quarantine_unavailable,
@@ -594,6 +624,7 @@ impl DeletionReport {
         self.errors.extend(errors);
         self.circuit_breaker_tripped |= circuit_breaker_tripped;
         self.deleted_paths.extend(deleted_paths);
+        self.interrupted_paths.extend(interrupted_paths);
         self.not_writable_paths.extend(not_writable_paths);
         self.backoff_candidates.extend(backoff_candidates);
         for (reason, count) in skipped_by_reason {
@@ -604,6 +635,7 @@ impl DeletionReport {
         self.sacred_scan_ms = self.sacred_scan_ms.saturating_add(sacred_scan_ms);
         self.read_only_paths.extend(read_only_paths);
         self.no_space_paths.extend(no_space_paths);
+        self.recovery_incidents.extend(recovery_incidents);
         self.items_quarantined = self.items_quarantined.saturating_add(items_quarantined);
         self.bytes_quarantined = self.bytes_quarantined.saturating_add(bytes_quarantined);
         self.quarantine_unavailable = self
@@ -621,6 +653,7 @@ impl DeletionReport {
     pub fn stalled(&self) -> bool {
         !self.dry_run
             && self.items_deleted == 0
+            && self.interrupted_paths.is_empty()
             && self.bytes_freed == 0
             && (self.items_skipped > 0 || self.items_failed > 0)
     }
@@ -746,6 +779,9 @@ pub enum SkipReason {
     /// Whole-root quarantine cannot exclude that session; only guarded direct
     /// removal can honor the verified entry set. Never fall back to unlink.
     IncrementalQuarantineUnsupported,
+    /// An earlier operation in this request found EROFS or ENOSPC on this
+    /// filesystem. Further mutations wait for a new recovery observation.
+    FilesystemRecovery,
 }
 
 impl SkipReason {
@@ -755,7 +791,7 @@ impl SkipReason {
     /// mapping a `skipped_by_reason` JSON key back to its prose. Previously this
     /// list was duplicated at each call site, so adding a variant silently left
     /// it unexplained. `all_covers_every_variant` guards completeness.
-    pub const ALL: [Self; 26] = [
+    pub const ALL: [Self; 27] = [
         Self::TargetFreeReached,
         Self::PathGone,
         Self::FileOpen,
@@ -782,6 +818,7 @@ impl SkipReason {
         Self::PressureUnavailable,
         Self::ContainmentIncomplete,
         Self::IncrementalQuarantineUnsupported,
+        Self::FilesystemRecovery,
     ];
 
     /// Resolve a `skipped_by_reason` key back to its variant.
@@ -822,6 +859,7 @@ impl SkipReason {
             Self::PressureUnavailable => "pressure_unavailable",
             Self::ContainmentIncomplete => "containment_incomplete",
             Self::IncrementalQuarantineUnsupported => "incremental_quarantine_unsupported",
+            Self::FilesystemRecovery => "filesystem_recovery",
         }
     }
 
@@ -881,6 +919,10 @@ impl SkipReason {
                 "standalone rustc incremental caches require guarded direct removal; \
                  quarantine retained the cache (review with clean --no-quarantine --dry-run)"
             }
+            Self::FilesystemRecovery => {
+                "an earlier operation found a read-only or metadata-exhausted filesystem — \
+                 further removals on it are paused for recovery"
+            }
         }
     }
 }
@@ -893,6 +935,80 @@ pub enum RecoveryCause {
     /// ENOSPC on a *deletion*: the filesystem has no room for the metadata
     /// the operation needs (the btrfs metadata-exhaustion profile).
     NoSpace,
+}
+
+/// A filesystem failure observed during one cleanup request. This is a
+/// revocation, never authority to remove more data or evidence of freed bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeletionRecoveryIncident {
+    pub path: PathBuf,
+    /// The device verified by the failed operation, if it reached that stage.
+    /// Unknown identity conservatively holds the rest of the current request.
+    pub device_id: Option<u64>,
+    pub cause: RecoveryCause,
+    pub failed_at: Instant,
+}
+
+/// Retain filesystem refusals across all items in one request, including
+/// separate interactive confirmations. Successful work on a peer filesystem
+/// cannot clear an incident or turn it into per-artifact failure debt.
+#[derive(Default)]
+struct BatchRecovery {
+    incidents: RefCell<Vec<DeletionRecoveryIncident>>,
+}
+
+impl BatchRecovery {
+    fn record(&self, incident: &DeletionRecoveryIncident) -> bool {
+        let mut incidents = self.incidents.borrow_mut();
+        if incidents.iter().any(|previous| {
+            previous.path == incident.path
+                || (incident.device_id.is_some() && previous.device_id == incident.device_id)
+        }) {
+            return false;
+        }
+        incidents.push(incident.clone());
+        true
+    }
+
+    fn reason(&self, path: &Path) -> Option<SkipReason> {
+        let incidents = self.incidents.borrow();
+        if incidents.is_empty() {
+            return None;
+        }
+        if incidents
+            .iter()
+            .any(|incident| incident.device_id.is_none())
+        {
+            return Some(SkipReason::FilesystemRecovery);
+        }
+        let metadata = match fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Some(SkipReason::PathGone);
+            }
+            Err(_) => return Some(SkipReason::PressureUnavailable),
+        };
+        Self::reason_for_metadata(&incidents, &metadata)
+    }
+
+    fn check_metadata(&self, metadata: &fs::Metadata) -> std::result::Result<(), SkipReason> {
+        Self::reason_for_metadata(&self.incidents.borrow(), metadata).map_or(Ok(()), Err)
+    }
+
+    fn reason_for_metadata(
+        incidents: &[DeletionRecoveryIncident],
+        metadata: &fs::Metadata,
+    ) -> Option<SkipReason> {
+        let identity = walker::entry_metadata(metadata).identity();
+        incidents
+            .iter()
+            .any(|incident| {
+                incident.device_id.is_none_or(|device| {
+                    device == identity.device_id || !identity_is_supported(identity)
+                })
+            })
+            .then_some(SkipReason::FilesystemRecovery)
+    }
 }
 
 /// Recovery cause carried by an I/O error, if any.
@@ -921,9 +1037,12 @@ fn should_backoff_skip(reason: SkipReason) -> bool {
     !matches!(
         reason,
         SkipReason::PathGone
+            | SkipReason::TargetFreeReached
             | SkipReason::BelowThreshold
             | SkipReason::UserDeclined
             | SkipReason::FilesystemReadOnly
+            | SkipReason::FilesystemRecovery
+            | SkipReason::OpenScanIncomplete
             | SkipReason::CategorySuspended
             | SkipReason::SourceRootDenied
             | SkipReason::ShuttingDown
@@ -948,19 +1067,258 @@ pub enum CheckedDeletion {
     Skipped(SkipReason),
 }
 
+/// Preserve the native classification across potentially blocking receipts.
+/// Re-reading the namespace after observers run could turn a mount incident
+/// into an artifact cooldown, or a sandbox refusal into a recovery hold.
+struct MutationFailure {
+    error: SbhError,
+    recovery_cause: Option<RecoveryCause>,
+}
+
+enum DirectDeletion {
+    Deleted,
+    Stopped {
+        reason: SkipReason,
+        unlinked_entries: usize,
+    },
+}
+
+/// Bound costly policy/capacity renewals independently of tree size. The
+/// confined backend also checks during descent, so a wide or changing
+/// directory cannot avoid renewal just by producing no successful unlinks.
+const DIRECT_AUTHORITY_RECHECK_STEPS: usize = 64;
+
+#[cfg(test)]
+pub(crate) fn with_native_mutation_error<T>(
+    mode: DeletionMode,
+    path: &Path,
+    errno: i32,
+    run: impl FnOnce() -> T,
+) -> T {
+    tests::with_mutation_error(mode, path, errno, run)
+}
+
 // ──────────────────── executor ────────────────────
 
 type AuthorizationCheck<'a> = &'a dyn Fn(&CandidacyScore) -> std::result::Result<(), SkipReason>;
 type UnlinkObserver<'a> = &'a dyn Fn(&CandidacyScore, Instant);
 /// A caller's per-candidate check run before preflight and renewed after
-/// recursive inspection.
+/// recursive inspection and during permanent recursive removal.
 ///
 /// Returns the reason to leave this path alone now (target free
 /// space reached, a protection refusal, a shutdown), or `None` to continue.
 /// Repeated checks must not consume permission or prompt for confirmation.
+/// Unless replaced by an explicit continuation in `execute_with_live_hooks`,
+/// they must tolerate the executor's own removal of descendants; checks that
+/// depend on the original artifact layout belong in admission authorization.
 pub type SkipCheck<'a> = &'a dyn Fn(&Path) -> Option<SkipReason>;
 
+type ReferenceStop<'a> = &'a dyn Fn() -> Option<SkipReason>;
+
+/// Process observation is read-only, but a native syscall can block indefinitely.
+/// A caller waits in short intervals and never joins a timed-out worker. Its
+/// private result channel cannot deliver an old observation to another request.
+const REFERENCE_WAIT_POLL: Duration = Duration::from_millis(100);
+
+struct ReferenceBudget {
+    remaining: Cell<Duration>,
+    now: Box<dyn Fn() -> Instant>,
+}
+
+impl ReferenceBudget {
+    fn new(allowance: Duration) -> Self {
+        Self {
+            remaining: Cell::new(allowance),
+            now: Box::new(Instant::now),
+        }
+    }
+
+    fn observe<T>(
+        &self,
+        collect: impl FnOnce(Instant) -> std::result::Result<T, SkipReason>,
+    ) -> std::result::Result<T, SkipReason> {
+        let allowance = self.remaining.get();
+        if allowance.is_zero() {
+            return Err(SkipReason::OpenScanIncomplete);
+        }
+        let started = (self.now)();
+        let deadline = Instant::now()
+            .checked_add(allowance)
+            .ok_or(SkipReason::OpenScanIncomplete)?;
+        let result = collect(deadline);
+        let elapsed = (self.now)().saturating_duration_since(started);
+        self.remaining.set(allowance.saturating_sub(elapsed));
+        result.and_then(|value| {
+            if elapsed >= allowance {
+                Err(SkipReason::OpenScanIncomplete)
+            } else {
+                Ok(value)
+            }
+        })
+    }
+}
+
+struct ReferenceSurvey {
+    deadline: Instant,
+    cancelled: AtomicBool,
+    completed: AtomicBool,
+}
+
+impl ReferenceSurvey {
+    fn allowed(&self) -> bool {
+        !self.cancelled.load(Ordering::Acquire) && Instant::now() < self.deadline
+    }
+}
+
+/// Keep an abandoned worker's slot across executor replacement. A normal peer
+/// may wait for the active request; a timed-out or cancelled native call cannot
+/// accumulate replacement workers while it is still inside the kernel.
+#[derive(Default)]
+struct ReferenceGate {
+    active: parking_lot::Mutex<Weak<ReferenceSurvey>>,
+}
+
+impl ReferenceGate {
+    fn admit(
+        &self,
+        deadline: Instant,
+    ) -> std::result::Result<Option<Arc<ReferenceSurvey>>, SkipReason> {
+        let mut slot = self.active.lock();
+        if let Some(active) = slot.upgrade()
+            && !active.completed.load(Ordering::Acquire)
+        {
+            return if active.allowed() {
+                Ok(None)
+            } else {
+                Err(SkipReason::OpenScanIncomplete)
+            };
+        }
+        let survey = Arc::new(ReferenceSurvey {
+            deadline,
+            cancelled: AtomicBool::new(false),
+            completed: AtomicBool::new(false),
+        });
+        *slot = Arc::downgrade(&survey);
+        drop(slot);
+        Ok(Some(survey))
+    }
+
+    fn collect(
+        self: &Arc<Self>,
+        deadline: Instant,
+        stop: Option<ReferenceStop<'_>>,
+        collect: impl FnOnce(&ReferenceSurvey) -> (HashSet<PathBuf>, bool) + Send + 'static,
+    ) -> std::result::Result<(HashSet<PathBuf>, bool), SkipReason> {
+        let survey = loop {
+            check_reference_wait(deadline, stop)?;
+            if let Some(survey) = self.admit(deadline)? {
+                break survey;
+            }
+            std::thread::sleep(
+                REFERENCE_WAIT_POLL.min(deadline.saturating_duration_since(Instant::now())),
+            );
+        };
+        let waiting = ReferenceWait(Arc::clone(&survey));
+        let retained_gate = Arc::clone(self);
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let worker = std::thread::Builder::new()
+            .name("sbh-mutation-references".to_owned())
+            .spawn(move || {
+                let result = if survey.allowed() {
+                    collect(&survey)
+                } else {
+                    (HashSet::new(), false)
+                };
+                // Native work and its captured data have finished. Release
+                // admission before publishing so the next fresh request need
+                // not wait for this thread's final channel teardown.
+                survey.completed.store(true, Ordering::Release);
+                drop(retained_gate);
+                let _ = sender.send(result);
+            })
+            .map_err(|_| SkipReason::OpenScanIncomplete)?;
+        drop(worker);
+        loop {
+            check_reference_wait(deadline, stop)?;
+            let wait = REFERENCE_WAIT_POLL.min(deadline.saturating_duration_since(Instant::now()));
+            match receiver.recv_timeout(wait) {
+                Ok(result) => {
+                    check_reference_wait(deadline, stop)?;
+                    return if waiting.0.allowed() {
+                        Ok(result)
+                    } else {
+                        Err(SkipReason::OpenScanIncomplete)
+                    };
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(SkipReason::OpenScanIncomplete);
+                }
+            }
+        }
+    }
+}
+
+struct ReferenceWait(Arc<ReferenceSurvey>);
+
+impl Drop for ReferenceWait {
+    fn drop(&mut self) {
+        self.0.cancelled.store(true, Ordering::Release);
+    }
+}
+
+fn check_reference_wait(
+    deadline: Instant,
+    stop: Option<ReferenceStop<'_>>,
+) -> std::result::Result<(), SkipReason> {
+    if let Some(reason) = stop.and_then(|stop| stop()) {
+        return Err(reason);
+    }
+    if Instant::now() >= deadline {
+        return Err(SkipReason::OpenScanIncomplete);
+    }
+    Ok(())
+}
+
+type ReferenceGates = parking_lot::Mutex<HashMap<usize, Weak<ReferenceGate>>>;
+static REFERENCE_GATES: OnceLock<ReferenceGates> = OnceLock::new();
+
+fn reference_gate(platform: Option<&Arc<dyn Platform>>) -> Arc<ReferenceGate> {
+    // Native executors share the zero key. Explicit platform instances have
+    // independent native namespaces/test fixtures, but reusing an Arc retains
+    // the same admission gate even after the old executor is dropped.
+    let key = platform.map_or(0, |platform| Arc::as_ptr(platform).cast::<()>() as usize);
+    let mut gates = REFERENCE_GATES.get_or_init(ReferenceGates::default).lock();
+    gates.retain(|_, gate| gate.strong_count() != 0);
+    if let Some(gate) = gates.get(&key).and_then(Weak::upgrade) {
+        return gate;
+    }
+    let gate = Arc::new(ReferenceGate::default());
+    gates.insert(key, Arc::downgrade(&gate));
+    gate
+}
+
+#[derive(Clone, Copy)]
+struct MutationChecks<'a> {
+    authorize: Option<AuthorizationCheck<'a>>,
+    stop_references: Option<ReferenceStop<'a>>,
+    reference_budget: &'a ReferenceBudget,
+    recovery: Option<&'a BatchRecovery>,
+}
+
+impl<'a> MutationChecks<'a> {
+    const fn standalone(reference_budget: &'a ReferenceBudget) -> Self {
+        Self {
+            authorize: None,
+            stop_references: None,
+            reference_budget,
+            recovery: None,
+        }
+    }
+}
+
 type ActivityObserver = Arc<dyn Fn(&ActivityEvent) + Send + Sync>;
+type RecoveryObserver = Arc<dyn Fn(&DeletionRecoveryIncident) + Send + Sync>;
 
 /// Auditable boundaries of one irreversible removal attempt.
 ///
@@ -983,8 +1341,10 @@ pub struct DeletionExecutor {
     config: DeletionConfig,
     logger: Option<ActivityLoggerHandle>,
     activity_observer: Option<ActivityObserver>,
+    recovery_observer: Option<RecoveryObserver>,
     unlink_receipt: Option<UnlinkReceipt>,
     platform: Option<Arc<dyn Platform>>,
+    reference_gate: Arc<ReferenceGate>,
 }
 
 /// Activity-log code for a deletion batch aborted because the open-file or
@@ -1024,8 +1384,10 @@ impl DeletionExecutor {
             config,
             logger,
             activity_observer: None,
+            recovery_observer: None,
             unlink_receipt: None,
             platform: None,
+            reference_gate: reference_gate(None),
         }
     }
 
@@ -1040,6 +1402,61 @@ impl DeletionExecutor {
     ) -> Self {
         self.activity_observer = Some(Arc::new(observer));
         self
+    }
+
+    /// Publish a native EROFS/ENOSPC incident before receipt or activity I/O
+    /// can delay revocation for concurrent workers. Read-only namespace binds
+    /// are permission refusals and never invoke this observer. The callback
+    /// must not perform native I/O; the completed report retains the same
+    /// incident for eventual monitor delivery.
+    #[must_use]
+    pub fn with_recovery_observer(
+        mut self,
+        observer: impl Fn(&DeletionRecoveryIncident) + Send + Sync + 'static,
+    ) -> Self {
+        self.recovery_observer = Some(Arc::new(observer));
+        self
+    }
+
+    // Recovery callbacks hand over owned incidents; this adapter only borrows them.
+    #[allow(clippy::needless_pass_by_value)]
+    fn note_recovery(&self, incident: DeletionRecoveryIncident, recovery: Option<&BatchRecovery>) {
+        if recovery.is_some_and(|recovery| !recovery.record(&incident)) {
+            return;
+        }
+        if let Some(observer) = &self.recovery_observer {
+            observer(&incident);
+        }
+    }
+
+    fn note_native_failure(
+        &self,
+        candidate: &CandidacyScore,
+        metadata: &fs::Metadata,
+        error: &SbhError,
+        failed_at: Instant,
+        recovery: Option<&BatchRecovery>,
+    ) -> Option<RecoveryCause> {
+        let cause = error_recovery_cause(error)?;
+        let SbhError::Io { path, .. } = error else {
+            return None;
+        };
+        if cause == RecoveryCause::ReadOnly && read_only_is_mount_local(path) {
+            return None;
+        }
+        let identity = walker::entry_metadata(metadata).identity();
+        let device_id = (path == &candidate.path && identity_is_supported(identity))
+            .then_some(identity.device_id);
+        self.note_recovery(
+            DeletionRecoveryIncident {
+                path: path.clone(),
+                device_id,
+                cause,
+                failed_at,
+            },
+            recovery,
+        );
+        Some(cause)
     }
 
     /// Observe irreversible attempts and their outcomes with checked metadata.
@@ -1091,6 +1508,7 @@ impl DeletionExecutor {
     /// Attach a platform instance to query open files, processes, and sacred paths.
     #[must_use]
     pub fn with_platform(mut self, platform: Arc<dyn Platform>) -> Self {
+        self.reference_gate = reference_gate(Some(&platform));
         self.platform = Some(platform);
         self
     }
@@ -1192,7 +1610,23 @@ impl DeletionExecutor {
         &self,
         plan: &DeletionPlan,
         should_skip: Option<SkipCheck<'_>>,
+        confirm: impl FnMut(usize, &CandidacyScore) -> std::result::Result<DeletionConfirmation, E>,
+    ) -> std::result::Result<DeletionReport, DeletionConfirmationError<E>> {
+        self.execute_confirmed_with_budget(
+            plan,
+            should_skip,
+            confirm,
+            &ReferenceBudget::new(self.config.reference_time_budget),
+        )
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn execute_confirmed_with_budget<E>(
+        &self,
+        plan: &DeletionPlan,
+        should_skip: Option<SkipCheck<'_>>,
         mut confirm: impl FnMut(usize, &CandidacyScore) -> std::result::Result<DeletionConfirmation, E>,
+        reference_budget: &ReferenceBudget,
     ) -> std::result::Result<DeletionReport, DeletionConfirmationError<E>> {
         if self.config.dry_run {
             return Ok(self.execute(plan, should_skip));
@@ -1205,10 +1639,13 @@ impl DeletionExecutor {
             mode: plan.mode,
             refused: plan.refused.clone(),
         };
-        let mut report = self.execute(&empty, None);
+        let recovery = BatchRecovery::default();
+        let mut report =
+            self.execute_with_budget(&empty, None, None, None, None, reference_budget, &recovery);
         let limit = plan.candidates.len().min(self.config.max_batch_size);
         let vetoes = plan.scope_vetoes();
         let mut consecutive_failures: u32 = 0;
+        let mut reference_coverage_lost = false;
         for (index, candidate) in plan.candidates.iter().take(limit).enumerate() {
             if consecutive_failures >= self.config.circuit_breaker_threshold {
                 report.circuit_breaker_tripped = true;
@@ -1223,6 +1660,14 @@ impl DeletionExecutor {
             if vetoes.get(index) == Some(&true) {
                 report.record_scope_veto(candidate);
                 consecutive_failures = 0;
+                continue;
+            }
+            if reference_coverage_lost {
+                report.record_skip(SkipReason::OpenScanIncomplete);
+                continue;
+            }
+            if let Some(reason) = recovery.reason(&candidate.path) {
+                report.record_skip(reason);
                 continue;
             }
             let bound_candidate = incremental::bind(candidate);
@@ -1266,12 +1711,29 @@ impl DeletionExecutor {
                 mode: plan.mode,
                 refused: Vec::new(),
             };
-            let outcome = self.execute(&one, should_skip);
-            consecutive_failures = if outcome.items_failed > 0 {
-                consecutive_failures.saturating_add(1)
-            } else {
-                0
-            };
+            let outcome = self.execute_with_budget(
+                &one,
+                should_skip,
+                None,
+                None,
+                None,
+                reference_budget,
+                &recovery,
+            );
+            // Per-item confirmation still belongs to one requested batch.
+            // Lost process visibility must not restart an expensive failing
+            // survey for every remaining accepted item.
+            reference_coverage_lost |= outcome
+                .skipped_by_reason
+                .contains_key("open_scan_incomplete");
+            consecutive_failures =
+                if outcome.items_failed > 0 && outcome.recovery_incidents.is_empty() {
+                    consecutive_failures.saturating_add(1)
+                } else if !outcome.interrupted_paths.is_empty() {
+                    consecutive_failures
+                } else {
+                    0
+                };
             report.append(outcome);
         }
         report.duration = started.elapsed();
@@ -1288,8 +1750,10 @@ impl DeletionExecutor {
     /// by the final source-root, direct-protection, lease and identity checks.
     /// Quarantine renews it again after durable store preparation and before
     /// moving the source, so a slow fsync cannot extend queued permission.
-    /// Guards may run more than once and must not consume quotas. An
-    /// already-started removal is not cancelled.
+    /// Guards may run more than once and must not consume quotas. They are
+    /// admission checks; use `execute_with_live_hooks` to renew independent
+    /// policy authority after recursive removal has begun. `should_skip`
+    /// continues to run during that removal.
     pub fn execute_with_guard(
         &self,
         plan: &DeletionPlan,
@@ -1307,7 +1771,6 @@ impl DeletionExecutor {
     ///
     /// Dry-runs, quarantines, refusals, and failed removals never notify the
     /// observer. It cannot change whether a completed removal succeeded.
-    #[allow(clippy::too_many_lines)]
     pub fn execute_with_hooks(
         &self,
         plan: &DeletionPlan,
@@ -1315,7 +1778,53 @@ impl DeletionExecutor {
         authorize: Option<AuthorizationCheck<'_>>,
         on_unlinked: Option<UnlinkObserver<'_>>,
     ) -> DeletionReport {
+        self.execute_with_live_hooks(plan, should_skip, authorize, None, on_unlinked)
+    }
+
+    /// Execute with separate admission evidence and ongoing mutation authority.
+    ///
+    /// When supplied, `during_removal` replaces `should_skip` during native
+    /// traversal and must carry all ongoing policy, namespace, pressure and
+    /// shutdown checks. Both original admission checks still run before any
+    /// removal. Without an explicit continuation, `should_skip` stays live.
+    /// Authority is renewed on the first checkpoint and after no more than
+    /// 64 traversal/mutation checkpoints. A continuation need not require the
+    /// original layout/mtime to survive its own successful child unlinks.
+    /// Admission and every existing content/reference veto remain unchanged.
+    /// A refusal preserves the remaining tree, records any partial removal,
+    /// and never credits a completed artifact or spends a failure cooldown.
+    pub fn execute_with_live_hooks(
+        &self,
+        plan: &DeletionPlan,
+        should_skip: Option<SkipCheck<'_>>,
+        authorize: Option<AuthorizationCheck<'_>>,
+        during_removal: Option<AuthorizationCheck<'_>>,
+        on_unlinked: Option<UnlinkObserver<'_>>,
+    ) -> DeletionReport {
+        self.execute_with_budget(
+            plan,
+            should_skip,
+            authorize,
+            during_removal,
+            on_unlinked,
+            &ReferenceBudget::new(self.config.reference_time_budget),
+            &BatchRecovery::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    fn execute_with_budget(
+        &self,
+        plan: &DeletionPlan,
+        should_skip: Option<SkipCheck<'_>>,
+        authorize: Option<AuthorizationCheck<'_>>,
+        during_removal: Option<AuthorizationCheck<'_>>,
+        on_unlinked: Option<UnlinkObserver<'_>>,
+        reference_budget: &ReferenceBudget,
+        recovery: &BatchRecovery,
+    ) -> DeletionReport {
         let start = Instant::now();
+        let first_incident = recovery.incidents.borrow().len();
         let mut report = DeletionReport {
             items_deleted: 0,
             items_failed: 0,
@@ -1332,6 +1841,7 @@ impl DeletionExecutor {
             dry_run: self.config.dry_run,
             circuit_breaker_tripped: false,
             deleted_paths: Vec::new(),
+            interrupted_paths: Vec::new(),
             not_writable_paths: Vec::new(),
             backoff_candidates: Vec::new(),
             skipped_by_reason: BTreeMap::new(),
@@ -1339,6 +1849,7 @@ impl DeletionExecutor {
             sacred_scan_ms: 0,
             read_only_paths: Vec::new(),
             no_space_paths: Vec::new(),
+            recovery_incidents: Vec::new(),
             items_quarantined: 0,
             bytes_quarantined: 0,
             quarantine_unavailable: 0,
@@ -1360,23 +1871,67 @@ impl DeletionExecutor {
         }
         let vetoes = plan.scope_vetoes();
         let batch = plan.candidates.iter().take(limit).enumerate();
+        // A stopped or already-satisfied caller owes no native process work.
+        // Preserve each refusal separately: one recovered filesystem must not
+        // stop candidates on another filesystem that still needs relief.
+        let early_skips: Vec<_> = if self.config.check_open_files && !self.config.dry_run {
+            batch
+                .clone()
+                .map(|(index, candidate)| {
+                    (vetoes.get(index) != Some(&true))
+                        .then(|| should_skip.and_then(|skip| skip(&candidate.path)))
+                        .flatten()
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         // Build an open-path ancestor index once per mutating batch to avoid
         // deep per-candidate inode-tree scans on large artifact directories.
         // Dry-run never mutates, so it must not pay a global process-fd scan
         // or fail a planning report because live process visibility was partial.
-        let all_vetoed = vetoes
-            .get(..limit)
-            .is_some_and(|mask| !mask.contains(&false));
-        let open_paths = if self.config.check_open_files && !self.config.dry_run && !all_vetoed {
+        let all_blocked = batch.clone().all(|(index, _)| {
+            vetoes.get(index) == Some(&true) || early_skips.get(index).is_some_and(Option::is_some)
+        });
+        let early_skips = std::cell::RefCell::new(early_skips);
+        let open_paths = if self.config.check_open_files && !self.config.dry_run && !all_blocked {
             let roots = batch
                 .clone()
-                .filter(|(index, _)| vetoes.get(*index) != Some(&true))
+                .filter(|(index, _)| {
+                    vetoes.get(*index) != Some(&true)
+                        && !early_skips
+                            .borrow()
+                            .get(*index)
+                            .is_some_and(Option::is_some)
+                })
                 .map(|(_, candidate)| candidate.path.clone())
                 .collect::<Vec<_>>();
-            let (paths, complete) = self.fresh_references_for_batch(&roots);
-
-            if !complete {
-                self.log_event(incomplete_scan_event(scans_without_root()));
+            let next_needed = Cell::new(0);
+            let stop = || {
+                let skip = should_skip?;
+                // Inspect only until one candidate still needs the survey.
+                // A global shutdown advances through the whole finite batch;
+                // recovery on one mount leaves other mounts eligible.
+                for (index, candidate) in batch.clone().skip(next_needed.get()) {
+                    if vetoes.get(index) == Some(&true) || early_skips.borrow()[index].is_some() {
+                        continue;
+                    }
+                    let Some(reason) = skip(&candidate.path) else {
+                        next_needed.set(index);
+                        return None;
+                    };
+                    early_skips.borrow_mut()[index] = Some(reason);
+                }
+                next_needed.set(limit);
+                Some(SkipReason::OpenScanIncomplete)
+            };
+            let Ok(paths) = self.fresh_references_for_batch(&roots, reference_budget, Some(&stop))
+            else {
+                if batch.clone().any(|(index, _)| {
+                    vetoes.get(index) != Some(&true) && early_skips.borrow()[index].is_none()
+                }) {
+                    self.log_event(incomplete_scan_event(scans_without_root()));
+                }
                 // Fail safe: abort the entire batch because we cannot guarantee
                 // that any candidate is safe to delete. Every candidate is a
                 // skip, not a failure, and is not backed off: the missing
@@ -1388,17 +1943,25 @@ impl DeletionExecutor {
                 for (index, candidate) in batch {
                     if vetoes.get(index) == Some(&true) {
                         report.record_scope_veto(candidate);
+                    } else if let Some(reason) = early_skips.borrow().get(index).copied().flatten()
+                    {
+                        report.record_skip(reason);
+                        if should_backoff_skip(reason) {
+                            report.backoff_candidates.push(candidate.clone());
+                        }
                     } else {
                         report.record_skip(SkipReason::OpenScanIncomplete);
                     }
                 }
                 return report;
-            }
+            };
             Some(paths)
         } else {
             None
         };
+        let early_skips = early_skips.into_inner();
 
+        let mut reference_coverage_lost = false;
         for (index, candidate) in batch {
             // Circuit breaker: stop immediately on consecutive failures.
             // The daemon's next scan cycle can retry with fresh candidates.
@@ -1417,6 +1980,24 @@ impl DeletionExecutor {
             if vetoes.get(index) == Some(&true) {
                 report.record_scope_veto(candidate);
                 consecutive_failures = 0;
+                continue;
+            }
+            if let Some(reason) = early_skips.get(index).copied().flatten() {
+                report.record_skip(reason);
+                if should_backoff_skip(reason) {
+                    report.backoff_candidates.push(candidate.clone());
+                }
+                continue;
+            }
+            // A late incomplete survey invalidates the remaining admission
+            // evidence. Preserve those candidates without repeating a native
+            // survey per item, including an unlimited emergency batch.
+            if reference_coverage_lost {
+                report.record_skip(SkipReason::OpenScanIncomplete);
+                continue;
+            }
+            if let Some(reason) = recovery.reason(&candidate.path) {
+                report.record_skip(reason);
                 continue;
             }
             let bound_candidate = incremental::bind(candidate);
@@ -1445,7 +2026,9 @@ impl DeletionExecutor {
             }
 
             // Pre-flight safety checks.
-            match self.preflight_check(candidate, open_paths.as_ref(), &mut sacred) {
+            let recover = |incident| self.note_recovery(incident, Some(recovery));
+            match self.preflight_check(candidate, open_paths.as_ref(), &mut sacred, Some(&recover))
+            {
                 Ok(()) => {}
                 Err(skip) => {
                     report.record_skip(skip);
@@ -1533,10 +2116,18 @@ impl DeletionExecutor {
                 } else {
                     None
                 };
+            let stop_references = || should_skip.and_then(|skip| skip(&candidate.path));
+            let checks = MutationChecks {
+                authorize: renewal,
+                stop_references: Some(&stop_references),
+                reference_budget,
+                recovery: Some(recovery),
+            };
             let (mut metadata, mut incremental_guard) =
-                match self.check_before_mutation(candidate, &mut sacred, renewal) {
+                match self.check_before_mutation(candidate, &mut sacred, checks) {
                     Ok(metadata) => metadata,
                     Err(reason) => {
+                        reference_coverage_lost |= reason == SkipReason::OpenScanIncomplete;
                         report.record_skip(reason);
                         consecutive_failures = 0;
                         if should_backoff_skip(reason) {
@@ -1573,7 +2164,7 @@ impl DeletionExecutor {
                 // object identified by the durable attempt.
                 drop(incremental_guard.take());
                 let renewed = self
-                    .check_before_mutation(candidate, &mut sacred, renewal)
+                    .check_before_mutation(candidate, &mut sacred, checks)
                     .and_then(|checked| {
                         if walker::entry_metadata(&metadata).identity()
                             == walker::entry_metadata(&checked.0).identity()
@@ -1589,6 +2180,7 @@ impl DeletionExecutor {
                         incremental_guard = guard;
                     }
                     Err(reason) => {
+                        reference_coverage_lost |= reason == SkipReason::OpenScanIncomplete;
                         self.finish_unlink_receipt(
                             candidate,
                             &metadata,
@@ -1607,18 +2199,101 @@ impl DeletionExecutor {
 
             // Actual deletion, or quarantine (Layer 7). Quarantine has no
             // successful-unlink outcome: failure cannot widen this plan.
+            let renew_during_removal = |candidate: &CandidacyScore| {
+                if let Some(authorize) = during_removal {
+                    authorize(candidate)?;
+                } else if let Some(reason) = should_skip.and_then(|skip| skip(&candidate.path)) {
+                    return Err(reason);
+                }
+                recovery.check_metadata(&metadata)
+            };
             let outcome = match plan.mode {
                 DeletionMode::Unlink => {
-                    Self::delete_after_check(candidate, &metadata, incremental_guard.as_ref())
-                        .map(|()| CheckedDeletion::Deleted)
+                    match Self::delete_after_check(
+                        candidate,
+                        &metadata,
+                        incremental_guard.as_ref(),
+                        Some(&renew_during_removal),
+                    ) {
+                        Ok(DirectDeletion::Deleted) => Ok(CheckedDeletion::Deleted),
+                        Ok(DirectDeletion::Stopped {
+                            reason,
+                            unlinked_entries,
+                        }) => {
+                            reference_coverage_lost |= reason == SkipReason::OpenScanIncomplete;
+                            report.record_skip(reason);
+                            if unlinked_entries == 0 {
+                                consecutive_failures = 0;
+                                self.finish_unlink_receipt(
+                                    candidate,
+                                    &metadata,
+                                    attempt_id.as_deref(),
+                                    UnlinkReceiptOutcome::Cancelled(reason),
+                                );
+                                if should_backoff_skip(reason) {
+                                    report.backoff_candidates.push(candidate.clone());
+                                }
+                            } else {
+                                // An interrupted tree is neither untouched nor
+                                // a completed removal. Preserve exact native
+                                // progress in both daemon and emergency trails.
+                                report.interrupted_paths.push(candidate.path.clone());
+                                report.bytes_freed_observed = None;
+                                let decision_id =
+                                    crate::scanner::decision_record::stable_decision_id(
+                                        &candidate.path,
+                                        candidate.identity,
+                                        candidate.size_bytes,
+                                    );
+                                let detail = format!(
+                                    "recursive removal interrupted after {unlinked_entries} native unlinks; \
+                                     remaining entries retained: {}",
+                                    reason.explanation(),
+                                );
+                                let error = SbhError::SafetyVeto {
+                                    path: candidate.path.clone(),
+                                    reason: detail.clone(),
+                                };
+                                self.finish_unlink_receipt(
+                                    candidate,
+                                    &metadata,
+                                    attempt_id.as_deref(),
+                                    UnlinkReceiptOutcome::Failed(&error),
+                                );
+                                self.log_event(ActivityEvent::Info {
+                                    message: format!(
+                                        "artifact_unlink_interrupted path={} decision_id={decision_id} \
+                                         reason={} unlinked_entries={unlinked_entries}: {detail}",
+                                        candidate.path.display(),
+                                        reason.as_str(),
+                                    ),
+                                });
+                            }
+                            continue;
+                        }
+                        Err(error) => {
+                            let recovery_cause = self.note_native_failure(
+                                candidate,
+                                &metadata,
+                                &error,
+                                Instant::now(),
+                                Some(recovery),
+                            );
+                            Err(MutationFailure {
+                                error,
+                                recovery_cause,
+                            })
+                        }
+                    }
                 }
                 DeletionMode::Quarantine => {
-                    self.quarantine_after_check(candidate, &metadata, &mut sacred, renewal)
+                    self.quarantine_after_check(candidate, &metadata, &mut sacred, checks)
                 }
             };
             let completed_at = Instant::now();
             match outcome {
                 Ok(CheckedDeletion::Skipped(reason)) => {
+                    reference_coverage_lost |= reason == SkipReason::OpenScanIncomplete;
                     report.record_skip(reason);
                     consecutive_failures = 0;
                     if should_backoff_skip(reason) {
@@ -1673,7 +2348,13 @@ impl DeletionExecutor {
                     }
                     consecutive_failures = 0;
                 }
-                Err(e) => {
+                Err(MutationFailure {
+                    error: e,
+                    recovery_cause,
+                }) => {
+                    // Revocation and namespace classification already happened
+                    // at the native failure, before quarantine rollback or any
+                    // durable observer could delay or change that evidence.
                     self.finish_unlink_receipt(
                         candidate,
                         &metadata,
@@ -1688,8 +2369,11 @@ impl DeletionExecutor {
                     let cause = error_recovery_cause(&e);
                     // EROFS from a read-only bind of this namespace (a systemd
                     // sandbox) is a unit fix, not a mount incident.
-                    let sandboxed = cause == Some(RecoveryCause::ReadOnly)
-                        && read_only_is_mount_local(&candidate.path);
+                    let sandboxed =
+                        cause == Some(RecoveryCause::ReadOnly) && recovery_cause.is_none();
+                    if recovery_cause.is_some() {
+                        consecutive_failures = 0;
+                    }
                     match cause {
                         Some(RecoveryCause::ReadOnly) if sandboxed => {
                             report.not_writable_paths.push(candidate.path.clone());
@@ -1726,6 +2410,7 @@ impl DeletionExecutor {
         }
 
         report.duration = start.elapsed();
+        report.recovery_incidents = recovery.incidents.borrow()[first_incident..].to_vec();
         report.sacred_scans = sacred.walks;
         #[allow(clippy::cast_possible_truncation)]
         {
@@ -1737,11 +2422,38 @@ impl DeletionExecutor {
     // The process inventory uses physical paths. Bind each candidate with a
     // fresh filesystem lookup so a scan-time cache of a retargeted ancestor
     // cannot turn a held subtree into a clear one. Pin refusals to both names.
-    fn fresh_references_for_batch(&self, roots: &[PathBuf]) -> (HashSet<PathBuf>, bool) {
+    fn fresh_references_for_batch(
+        &self,
+        roots: &[PathBuf],
+        budget: &ReferenceBudget,
+        stop: Option<ReferenceStop<'_>>,
+    ) -> std::result::Result<HashSet<PathBuf>, SkipReason> {
+        let roots = roots.to_vec();
+        let platform = self.platform.clone();
+        let (paths, complete) = budget.observe(|deadline| {
+            self.reference_gate.collect(deadline, stop, move |survey| {
+                Self::collect_fresh_references(platform.as_deref(), &roots, survey)
+            })
+        })?;
+        if complete {
+            Ok(paths)
+        } else {
+            Err(SkipReason::OpenScanIncomplete)
+        }
+    }
+
+    fn collect_fresh_references(
+        platform: Option<&dyn Platform>,
+        roots: &[PathBuf],
+        survey: &ReferenceSurvey,
+    ) -> (HashSet<PathBuf>, bool) {
         let mut held = HashSet::new();
         let mut bindings = Vec::with_capacity(roots.len());
         let mut physical = Vec::with_capacity(roots.len());
         for root in roots {
+            if !survey.allowed() {
+                return (held, false);
+            }
             match fs::canonicalize(root) {
                 Ok(path) if crate::core::paths::resolve_absolute_path(&path) == path => {
                     physical.push(path);
@@ -1761,30 +2473,39 @@ impl DeletionExecutor {
             }
         }
         if physical.is_empty() {
-            return (held, true);
+            return (held, survey.allowed());
         }
-        let descriptors = self.platform.as_ref().map_or_else(
+        let native = crate::platform::current();
+        let continue_scan = || survey.allowed();
+        let descriptors = platform.map_or_else(
             || {
                 #[cfg(target_os = "linux")]
                 {
-                    open_paths_for_batch(&physical)
+                    open_paths_for_batch(&physical, &continue_scan)
                 }
                 #[cfg(not(target_os = "linux"))]
                 {
-                    walker::collect_open_path_ancestors(&physical)
+                    walker::collect_open_path_ancestors_with_check(
+                        &native,
+                        &physical,
+                        &continue_scan,
+                    )
                 }
             },
             |platform| {
-                walker::collect_open_path_ancestors_with_platform(platform.as_ref(), &physical)
+                walker::collect_open_path_ancestors_with_check(platform, &physical, &continue_scan)
             },
         );
-        let native = crate::platform::current();
         let (mut paths, complete) = walker::mutation_reference_paths(
-            self.platform.as_deref().unwrap_or(&native),
+            platform.unwrap_or(&native),
             &physical,
             descriptors,
+            &continue_scan,
         );
         for (original, physical) in bindings.into_iter().zip(&physical) {
+            if !survey.allowed() {
+                return (held, false);
+            }
             if paths.contains(physical)
                 || !fs::canonicalize(original).is_ok_and(|current| current == *physical)
             {
@@ -1792,7 +2513,7 @@ impl DeletionExecutor {
             }
         }
         paths.extend(held);
-        (paths, complete)
+        (paths, complete && survey.allowed())
     }
 
     /// Delete one candidate through the full batch-mode safety stack: the
@@ -1821,24 +2542,30 @@ impl DeletionExecutor {
                 details: "delete_candidate_checked called on a dry-run executor".to_string(),
             });
         }
+        let reference_budget = ReferenceBudget::new(self.config.reference_time_budget);
         let bound_candidate = incremental::bind(candidate);
         let candidate = bound_candidate.as_ref();
         if let Err(reason) = incremental::check_mode(candidate, self.config.mode) {
             return Ok(CheckedDeletion::Skipped(reason));
         }
         let mut sacred = SacredScanStats::default();
-        if let Err(skip) = self.preflight_check(candidate, open_paths, &mut sacred) {
+        let recover = |incident| self.note_recovery(incident, None);
+        if let Err(skip) = self.preflight_check(candidate, open_paths, &mut sacred, Some(&recover))
+        {
             return Ok(CheckedDeletion::Skipped(skip));
         }
         if self.config.check_open_files {
             if open_paths.is_none() {
                 return Ok(CheckedDeletion::Skipped(SkipReason::OpenScanIncomplete));
             }
-            let (paths, complete) =
-                self.fresh_references_for_batch(std::slice::from_ref(&candidate.path));
-            if !complete {
-                return Ok(CheckedDeletion::Skipped(SkipReason::OpenScanIncomplete));
-            }
+            let paths = match self.fresh_references_for_batch(
+                std::slice::from_ref(&candidate.path),
+                &reference_budget,
+                None,
+            ) {
+                Ok(paths) => paths,
+                Err(reason) => return Ok(CheckedDeletion::Skipped(reason)),
+            };
             if walker::is_path_open_by_ancestor(&candidate.path, &paths) {
                 return Ok(CheckedDeletion::Skipped(SkipReason::FileOpen));
             }
@@ -1846,11 +2573,11 @@ impl DeletionExecutor {
         let started = Instant::now();
         let quarantined = match self.config.mode {
             DeletionMode::Quarantine => {
-                self.quarantine_path(candidate)?;
+                self.quarantine_path(candidate, &reference_budget)?;
                 true
             }
             DeletionMode::Unlink => {
-                self.delete_path(candidate)?;
+                self.delete_path(candidate, &reference_budget)?;
                 false
             }
         };
@@ -1875,7 +2602,7 @@ impl DeletionExecutor {
     ) -> std::result::Result<(), SkipReason> {
         incremental::check_mode(candidate, self.config.mode)?;
         let mut sacred = SacredScanStats::default();
-        self.preflight_check(candidate, open_paths, &mut sacred)
+        self.preflight_check(candidate, open_paths, &mut sacred, None)
     }
 
     fn preflight_check(
@@ -1883,6 +2610,7 @@ impl DeletionExecutor {
         candidate: &CandidacyScore,
         open_paths: Option<&HashSet<PathBuf>>,
         sacred: &mut SacredScanStats,
+        recovery: Option<&dyn Fn(DeletionRecoveryIncident)>,
     ) -> std::result::Result<(), SkipReason> {
         let path = &candidate.path;
         // 0. Hardcoded source-tree refusal — runs BEFORE the existence check
@@ -1940,9 +2668,34 @@ impl DeletionExecutor {
         //    permission or sandbox refusal: the former needs recovery, the
         //    latter a config fix.
         if let Some(parent) = path.parent() {
+            // Snapshot attribution before the native observation. Once it
+            // refuses a mutation, another potentially blocking stat must not
+            // delay revocation or adopt a replacement parent as its device.
+            let parent_device = (recovery.is_some() && !self.config.dry_run)
+                .then(|| fs::metadata(parent).ok())
+                .flatten()
+                .map(|metadata| walker::entry_metadata(&metadata).identity())
+                .filter(|identity| identity_is_supported(*identity))
+                .map(|identity| identity.device_id);
             match writability(parent) {
                 Writability::Writable => {}
-                Writability::ReadOnlyFilesystem => return Err(SkipReason::FilesystemReadOnly),
+                Writability::ReadOnlyFilesystem => {
+                    let failed_at = Instant::now();
+                    if !self.config.dry_run
+                        && let Some(recovery) = recovery
+                    {
+                        // Unlink changes the parent, which may be on a
+                        // different device when the candidate is a mount root.
+                        // Never assign this refusal the child's scan identity.
+                        recovery(DeletionRecoveryIncident {
+                            path: parent.to_path_buf(),
+                            device_id: parent_device,
+                            cause: RecoveryCause::ReadOnly,
+                            failed_at,
+                        });
+                    }
+                    return Err(SkipReason::FilesystemReadOnly);
+                }
                 Writability::NotWritable => return Err(SkipReason::NotWritable),
             }
         }
@@ -2082,8 +2835,9 @@ impl DeletionExecutor {
         &self,
         candidate: &CandidacyScore,
         sacred: &mut SacredScanStats,
-        renew_authority: Option<AuthorizationCheck<'_>>,
+        checks: MutationChecks<'_>,
     ) -> std::result::Result<(fs::Metadata, Option<incremental::Guard>), SkipReason> {
+        let renew_authority = checks.authorize;
         let path = &candidate.path;
         eligibility::check(candidate, &self.config)?;
         self.config
@@ -2103,11 +2857,33 @@ impl DeletionExecutor {
         // below: the renewal itself may also block or change the filesystem.
         if let Some(renew_authority) = renew_authority {
             renew_authority(candidate)?;
-            // Renew every content veto, including the bounded sacred
-            // catalog and tracked Git contents. Rechecking only repository,
-            // protection and lease markers would miss a database or a
-            // configured stowaway glob introduced by this last callback.
+        }
+        let renew_references = self.config.check_open_files && !self.config.dry_run;
+        if renew_references {
+            // Reopening an existing descendant need not change this root's
+            // identity or mtime. Batch admission cannot authorize mutation
+            // after a callback, receipt fsync, or quarantine preparation.
+            let paths = self.fresh_references_for_batch(
+                std::slice::from_ref(path),
+                checks.reference_budget,
+                checks.stop_references,
+            )?;
+            if walker::is_path_open_by_ancestor(path, &paths) {
+                return Err(SkipReason::FileOpen);
+            }
+        }
+        if renew_authority.is_some() || renew_references {
+            // The callback and process probe can both outlive content
+            // evidence. Renew every content veto before the final binding
+            // checks, including databases and configured stowaway globs.
             self.check_contents(candidate, &before, sacred)?;
+        }
+        // Native process observation and the renewed containment walk can
+        // outlive shutdown, pressure recovery, or policy demotion. Their
+        // success supplies filesystem evidence, never continuing permission.
+        // Keep the binding checks below after this potentially blocking hook.
+        if let Some(renew_authority) = renew_authority {
+            renew_authority(candidate)?;
         }
 
         // The shared policy can be replaced while the recursive work runs.
@@ -2142,27 +2918,44 @@ impl DeletionExecutor {
         if walker::entry_metadata(&before).identity() != walker::entry_metadata(&meta).identity() {
             return Err(SkipReason::IdentityMismatch);
         }
+        if let Some(recovery) = checks.recovery {
+            recovery.check_metadata(&meta)?;
+        }
         Ok((meta, incremental_guard))
     }
 
     fn recheck_before_mutation(
         &self,
         candidate: &CandidacyScore,
+        reference_budget: &ReferenceBudget,
     ) -> Result<(fs::Metadata, Option<incremental::Guard>)> {
-        self.check_before_mutation(candidate, &mut SacredScanStats::default(), None)
-            .map_err(|reason| SbhError::SafetyVeto {
-                path: candidate.path.clone(),
-                reason: reason.explanation().to_string(),
-            })
+        self.check_before_mutation(
+            candidate,
+            &mut SacredScanStats::default(),
+            MutationChecks::standalone(reference_budget),
+        )
+        .map_err(|reason| SbhError::SafetyVeto {
+            path: candidate.path.clone(),
+            reason: reason.explanation().to_string(),
+        })
     }
 
-    fn delete_path(&self, candidate: &CandidacyScore) -> Result<()> {
-        let (mut meta, mut incremental_guard) = self.recheck_before_mutation(candidate)?;
+    fn delete_path(
+        &self,
+        candidate: &CandidacyScore,
+        reference_budget: &ReferenceBudget,
+    ) -> Result<()> {
+        let (mut meta, mut incremental_guard) =
+            self.recheck_before_mutation(candidate, reference_budget)?;
         let attempt_id = self.begin_unlink_receipt(candidate, &meta);
         if attempt_id.is_some() {
             drop(incremental_guard.take());
             let renewed = self
-                .check_before_mutation(candidate, &mut SacredScanStats::default(), None)
+                .check_before_mutation(
+                    candidate,
+                    &mut SacredScanStats::default(),
+                    MutationChecks::standalone(reference_budget),
+                )
                 .and_then(|checked| {
                     if walker::entry_metadata(&meta).identity()
                         == walker::entry_metadata(&checked.0).identity()
@@ -2191,7 +2984,17 @@ impl DeletionExecutor {
                 }
             }
         }
-        let result = Self::delete_after_check(candidate, &meta, incremental_guard.as_ref());
+        let result = Self::delete_after_check(candidate, &meta, incremental_guard.as_ref(), None)
+            .and_then(|outcome| match outcome {
+                DirectDeletion::Deleted => Ok(()),
+                DirectDeletion::Stopped { reason, .. } => Err(SbhError::SafetyVeto {
+                    path: candidate.path.clone(),
+                    reason: reason.explanation().to_string(),
+                }),
+            });
+        if let Err(error) = &result {
+            let _ = self.note_native_failure(candidate, &meta, error, Instant::now(), None);
+        }
         let outcome = match &result {
             Ok(()) => UnlinkReceiptOutcome::Completed,
             Err(error) => UnlinkReceiptOutcome::Failed(error),
@@ -2204,33 +3007,64 @@ impl DeletionExecutor {
         candidate: &CandidacyScore,
         metadata: &fs::Metadata,
         incremental_guard: Option<&incremental::Guard>,
-    ) -> Result<()> {
+        during_removal: Option<AuthorizationCheck<'_>>,
+    ) -> Result<DirectDeletion> {
         let path = &candidate.path;
+        #[cfg(test)]
+        if let Some(error) = tests::injected_unlink_error(path) {
+            return Err(SbhError::io(path, error));
+        }
         // Reuse the confined quarantine traversal without creating a store or
         // recovery record: emergency removal must work at ENOSPC. The exact
         // metadata just checked remains the expected root identity. Only
         // recognized regenerable caches may widen directory permissions.
-        incremental_guard
-            .map_or_else(
-                || {
-                    quarantine::remove_direct(
-                        path,
-                        metadata,
-                        classification_allows_force_remove(&candidate.classification),
-                    )
-                },
-                |guard| {
-                    quarantine::remove_direct_guarded(
-                        path,
-                        metadata,
-                        false,
-                        &|relative, device, inode, is_directory| {
-                            guard.authorize_entry(relative, device, inode, is_directory)
-                        },
-                    )
-                },
+        let mut remaining = 0usize;
+        let mut stopped = None;
+        let mut gate = || {
+            if stopped.is_some() {
+                return false;
+            }
+            if remaining == 0 {
+                if let Some(authorize) = during_removal
+                    && let Err(reason) = authorize(candidate)
+                {
+                    stopped = Some(reason);
+                    return false;
+                }
+                remaining = DIRECT_AUTHORITY_RECHECK_STEPS;
+            }
+            remaining -= 1;
+            true
+        };
+        let outcome = if let Some(guard) = incremental_guard {
+            quarantine::remove_direct_with_authority(
+                path,
+                metadata,
+                false,
+                Some(&|relative, device, inode, is_directory| {
+                    guard.authorize_entry(relative, device, inode, is_directory)
+                }),
+                &mut gate,
             )
-            .map_err(|e| SbhError::io(path, e))?;
+        } else {
+            quarantine::remove_direct_with_authority(
+                path,
+                metadata,
+                classification_allows_force_remove(&candidate.classification),
+                None,
+                &mut gate,
+            )
+        }
+        .map_err(|e| SbhError::io(path, e))?;
+        if !outcome.completed {
+            let reason = stopped.ok_or_else(|| SbhError::Runtime {
+                details: "recursive removal paused without an authority refusal".to_string(),
+            })?;
+            return Ok(DirectDeletion::Stopped {
+                reason,
+                unlinked_entries: outcome.unlinked_entries,
+            });
+        }
 
         // Post-deletion verification (symlink_metadata to avoid following dangling symlinks).
         if fs::symlink_metadata(path).is_ok() {
@@ -2239,15 +3073,20 @@ impl DeletionExecutor {
             });
         }
 
-        Ok(())
+        Ok(DirectDeletion::Deleted)
     }
 
     /// Layer 7: move the candidate into the quarantine of the scan root it
     /// lives under (its mount point when no root matches). Failure never
     /// authorizes an unlink: a busy store or failed recovery record must not
     /// silently turn a recoverable cleanup into permanent data loss.
-    fn quarantine_path(&self, candidate: &CandidacyScore) -> Result<()> {
-        let (metadata, incremental_guard) = self.recheck_before_mutation(candidate)?;
+    fn quarantine_path(
+        &self,
+        candidate: &CandidacyScore,
+        reference_budget: &ReferenceBudget,
+    ) -> Result<()> {
+        let (metadata, incremental_guard) =
+            self.recheck_before_mutation(candidate, reference_budget)?;
         if incremental_guard.is_some() {
             return Err(SbhError::SafetyVeto {
                 path: candidate.path.clone(),
@@ -2256,12 +3095,15 @@ impl DeletionExecutor {
                     .to_string(),
             });
         }
-        match self.quarantine_after_check(
-            candidate,
-            &metadata,
-            &mut SacredScanStats::default(),
-            None,
-        )? {
+        match self
+            .quarantine_after_check(
+                candidate,
+                &metadata,
+                &mut SacredScanStats::default(),
+                MutationChecks::standalone(reference_budget),
+            )
+            .map_err(|failure| failure.error)?
+        {
             CheckedDeletion::Skipped(reason) => Err(SbhError::SafetyVeto {
                 path: candidate.path.clone(),
                 reason: reason.explanation().to_string(),
@@ -2275,8 +3117,8 @@ impl DeletionExecutor {
         candidate: &CandidacyScore,
         metadata: &fs::Metadata,
         sacred: &mut SacredScanStats,
-        authorize: Option<AuthorizationCheck<'_>>,
-    ) -> Result<CheckedDeletion> {
+        checks: MutationChecks<'_>,
+    ) -> std::result::Result<CheckedDeletion, MutationFailure> {
         // Even private callers arriving after a previously successful
         // preflight cannot rename a newly recognized incremental root.
         if let Err(reason) = incremental::check_mode(candidate, DeletionMode::Quarantine) {
@@ -2294,20 +3136,29 @@ impl DeletionExecutor {
         );
         let sacred = std::cell::RefCell::new(sacred);
         let renew_authority = || {
-            if let Some(authorize) = authorize {
-                authorize(candidate)?;
-            }
             // Store preparation and fsync can outlive both the open-file
             // sweep and every earlier protection check. Renew the complete
-            // mutation boundary, without calling the authorizer recursively:
+            // mutation boundary, renewing the caller's live permission after
+            // its process and containment observations as well:
             // a new ancestor marker, exclusion alias, nested database or
             // source-root restriction is just as binding as a new lease.
             let (_, incremental_guard) =
-                self.check_before_mutation(candidate, &mut sacred.borrow_mut(), None)?;
+                self.check_before_mutation(candidate, &mut sacred.borrow_mut(), checks)?;
             if incremental_guard.is_some() {
                 return Err(SkipReason::IncrementalQuarantineUnsupported);
             }
             Ok(())
+        };
+        let recover = |failure: &quarantine::QuarantineRecoveryFailure| {
+            self.note_recovery(
+                DeletionRecoveryIncident {
+                    path: failure.path.clone(),
+                    device_id: failure.device_id,
+                    cause: failure.cause,
+                    failed_at: failure.failed_at,
+                },
+                checks.recovery,
+            );
         };
         match store.quarantine_checked(
             path,
@@ -2323,6 +3174,7 @@ impl DeletionExecutor {
                 "score": candidate.total_score,
             })),
             Some(&renew_authority),
+            Some(&recover),
         ) {
             Ok(record) => {
                 eprintln!(
@@ -2334,6 +3186,18 @@ impl DeletionExecutor {
             }
             Err(QuarantineUnavailable::AuthorizationDenied(reason)) => {
                 Ok(CheckedDeletion::Skipped(reason))
+            }
+            Err(QuarantineUnavailable::FilesystemFailure {
+                path,
+                errno,
+                recovery_cause,
+                ..
+            }) => {
+                let error = std::io::Error::from_raw_os_error(errno);
+                Err(MutationFailure {
+                    error: SbhError::io(path, error),
+                    recovery_cause,
+                })
             }
             Err(reason) => {
                 let detail = match &reason {
@@ -2350,11 +3214,14 @@ impl DeletionExecutor {
                         path.display()
                     ),
                 });
-                Err(SbhError::Runtime {
-                    details: format!(
-                        "quarantine unavailable for {}: {detail}; candidate retained",
-                        path.display()
-                    ),
+                Err(MutationFailure {
+                    error: SbhError::Runtime {
+                        details: format!(
+                            "quarantine unavailable for {}: {detail}; candidate retained",
+                            path.display()
+                        ),
+                    },
+                    recovery_cause: None,
                 })
             }
         }
@@ -3535,35 +4402,6 @@ fn looks_like_source_code(path: &Path) -> bool {
 /// thousands of entries. Missing a marker there only costs a dispatch the
 /// executor's unbounded check then refuses.
 pub(crate) fn source_marker_within(path: &Path, max_entries: usize) -> bool {
-    // Manifest filenames — any one is a hard veto.
-    const MANIFEST_FILES: &[&str] = &[
-        "Cargo.toml",
-        "package.json",
-        "pyproject.toml",
-        "setup.py",
-        "setup.cfg",
-        "go.mod",
-        "pom.xml",
-        "build.gradle",
-        "build.gradle.kts",
-        "Gemfile",
-        "Pipfile",
-        "requirements.txt",
-        "tsconfig.json",
-        "deno.json",
-        "mix.exs",
-        "Project.toml",
-    ];
-
-    // Source-file extensions — any one direct-child source file vetos.
-    // `mjs`/`cjs`/`mts`/`cts` too: a tracked scripts/build holding only
-    // `.mjs` passed this veto and was deleted (ts2, 2026-10-16, bd-8nol).
-    const SOURCE_EXTS: &[&str] = &[
-        "rs", "py", "ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs", "go", "java", "kt", "rb",
-        "ex", "exs", "ml", "hs", "cpp", "cc", "c", "h", "hpp", "swift", "scala", "clj", "cljs",
-        "lua", "jl", "lean",
-    ];
-
     let Ok(entries) = fs::read_dir(path) else {
         return false;
     };
@@ -3572,18 +4410,13 @@ pub(crate) fn source_marker_within(path: &Path, max_entries: usize) -> bool {
         let name_os = entry.file_name();
         let name = name_os.to_string_lossy();
 
-        // Manifest match (case-insensitive for cross-platform safety).
-        if MANIFEST_FILES.iter().any(|m| name.eq_ignore_ascii_case(m)) {
+        if protection::is_source_entry(&name, false) {
             return true;
         }
 
         // Source extension match — only count regular files, never symlinks.
-        if let Ok(ft) = entry.file_type()
-            && ft.is_file()
-            && let Some(ext) = std::path::Path::new(name.as_ref())
-                .extension()
-                .and_then(|e| e.to_str())
-            && SOURCE_EXTS.iter().any(|s| ext.eq_ignore_ascii_case(s))
+        if protection::is_source_entry(&name, true)
+            && entry.file_type().is_ok_and(|file_type| file_type.is_file())
         {
             return true;
         }
@@ -3645,11 +4478,18 @@ fn factors_to_record(f: &ScoreFactors) -> ScoreFactorsRecord {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::platform::pal::{
+        FsStats, MemoryInfo, MockPlatform, MountPoint, PlatformPaths, ServiceManager,
+    };
+    use crate::platform::types::{
+        ExecutablesResult, MappedRegion, OpenFile, OpenFileKind, OpenFileMode, OpenFilesResult,
+    };
     use crate::scanner::active_lease::{ActiveLease, LeasePolicy};
     use crate::scanner::patterns::is_obvious_build_artifact_basename;
     use crate::scanner::patterns::{ArtifactCategory, ArtifactClassification};
     use crate::scanner::scoring::{DecisionOutcome, EvidenceLedger, ScoreFactors};
     use std::borrow::Cow;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     /// For tests about planning and execution, not live process evidence. The
     /// live sweep reads every process on the machine and holds the batch when
@@ -3660,6 +4500,413 @@ mod tests {
             check_open_files: false,
             ..Default::default()
         }
+    }
+
+    std::thread_local! {
+        static UNLINK_ERROR: RefCell<Option<(PathBuf, i32)>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn injected_unlink_error(path: &Path) -> Option<std::io::Error> {
+        UNLINK_ERROR.with(|fault| {
+            let mut fault = fault.borrow_mut();
+            if fault.as_ref().is_some_and(|(expected, _)| expected == path) {
+                fault
+                    .take()
+                    .map(|(_, errno)| std::io::Error::from_raw_os_error(errno))
+            } else {
+                None
+            }
+        })
+    }
+
+    pub(super) fn with_mutation_error<T>(
+        mode: DeletionMode,
+        path: &Path,
+        errno: i32,
+        run: impl FnOnce() -> T,
+    ) -> T {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                UNLINK_ERROR.with(|fault| *fault.borrow_mut() = None);
+            }
+        }
+        if mode == DeletionMode::Quarantine {
+            return quarantine::with_transfer_error(
+                path,
+                quarantine::TransferFailurePoint::PrepareSync,
+                errno,
+                run,
+            );
+        }
+        UNLINK_ERROR.with(|fault| {
+            assert!(fault.borrow().is_none(), "nested unlink fault");
+            *fault.borrow_mut() = Some((path.to_path_buf(), errno));
+        });
+        let _reset = Reset;
+        run()
+    }
+
+    fn recovery_candidate(root: &Path, name: &str, score: f64) -> CandidacyScore {
+        let path = root.join(name).join("target");
+        fs::create_dir_all(&path).unwrap();
+        fs::write(path.join("a.o"), b"obj").unwrap();
+        make_identity_candidate(&path, 3, score)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn filesystem_incidents_revoke_batch_and_interactive_work_before_receipts() {
+        for mode in [DeletionMode::Unlink, DeletionMode::Quarantine] {
+            for errno in [libc::EROFS, libc::ENOSPC] {
+                for confirmed in [false, true] {
+                    let dir = scratch_dir();
+                    let first = recovery_candidate(dir.path(), "first", 0.99);
+                    let second = recovery_candidate(dir.path(), "second", 0.98);
+                    let incidents = Arc::new(parking_lot::Mutex::new(Vec::new()));
+                    let observed = Arc::clone(&incidents);
+                    let receipt_observed = Arc::clone(&incidents);
+                    let activity_observed = Arc::clone(&incidents);
+                    let outcomes = Arc::new(parking_lot::Mutex::new(Vec::new()));
+                    let recorded = Arc::clone(&outcomes);
+                    let executor = DeletionExecutor::new(
+                        DeletionConfig {
+                            mode,
+                            require_identity: true,
+                            // Filesystem incidents must not spend this
+                            // independent per-artifact failure allowance.
+                            circuit_breaker_threshold: 1,
+                            quarantine_roots: vec![dir.path().to_path_buf()],
+                            ..offline_config()
+                        },
+                        None,
+                    )
+                    .with_recovery_observer(move |incident| {
+                        observed.lock().push(incident.clone());
+                    })
+                    .with_unlink_receipt(move |_, _, _, outcome| match outcome {
+                        UnlinkReceiptOutcome::Attempt => recorded.lock().push("attempt"),
+                        UnlinkReceiptOutcome::Failed(error) => {
+                            assert_eq!(receipt_observed.lock().len(), 1);
+                            assert!(error_recovery_cause(error).is_some());
+                            recorded.lock().push("failed");
+                        }
+                        other => panic!("unexpected receipt after injected failure: {other:?}"),
+                    })
+                    .with_activity_observer(move |event| {
+                        if matches!(event, ActivityEvent::ArtifactDeletionFailed { .. }) {
+                            assert_eq!(activity_observed.lock().len(), 1);
+                        }
+                    });
+                    let plan = executor.plan(vec![first.clone(), second.clone()]);
+                    let started = Instant::now();
+                    let mut prompts = Vec::new();
+                    let report = with_mutation_error(mode, &first.path, errno, || {
+                        if confirmed {
+                            executor
+                                .execute_confirmed(&plan, None, |_, candidate| {
+                                    prompts.push(candidate.path.clone());
+                                    Ok::<_, ()>(DeletionConfirmation::Accept)
+                                })
+                                .unwrap()
+                        } else {
+                            executor.execute(&plan, None)
+                        }
+                    });
+                    assert_eq!(report.items_failed, 1, "{mode:?}: {report:?}");
+                    assert_eq!(report.items_deleted, 0);
+                    assert_eq!(report.bytes_freed, 0);
+                    assert_eq!(report.items_skipped, 1);
+                    assert_eq!(
+                        report.skipped_by_reason.get("filesystem_recovery"),
+                        Some(&1)
+                    );
+                    assert_eq!(
+                        report.quarantine_unavailable,
+                        usize::from(mode == DeletionMode::Quarantine)
+                    );
+                    assert!(report.backoff_candidates.is_empty());
+                    assert!(!report.circuit_breaker_tripped);
+                    assert_eq!(report.recovery_incidents, *incidents.lock());
+                    assert_eq!(report.recovery_incidents.len(), 1);
+                    let incident = &report.recovery_incidents[0];
+                    assert_eq!(
+                        incident.device_id,
+                        first.identity.map(|identity| identity.device_id)
+                    );
+                    assert_eq!(
+                        incident.cause,
+                        if errno == libc::EROFS {
+                            RecoveryCause::ReadOnly
+                        } else {
+                            RecoveryCause::NoSpace
+                        }
+                    );
+                    assert!(incident.failed_at >= started && incident.failed_at <= Instant::now());
+                    if confirmed {
+                        assert_eq!(
+                            prompts,
+                            std::slice::from_ref(&first.path),
+                            "never ask about a held filesystem"
+                        );
+                    }
+                    assert_eq!(
+                        *outcomes.lock(),
+                        if mode == DeletionMode::Unlink {
+                            vec!["attempt", "failed"]
+                        } else {
+                            Vec::new()
+                        }
+                    );
+                    for candidate in [&first, &second] {
+                        assert_eq!(fs::read(candidate.path.join("a.o")).unwrap(), b"obj");
+                    }
+                    assert!(
+                        QuarantineStore::under(dir.path())
+                            .records()
+                            .unwrap()
+                            .is_empty()
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn filesystem_incidents_preserve_peer_mount_progress_in_both_execution_modes() {
+        let dir = scratch_dir();
+        let Ok(peer) = tempfile::tempdir_in("/dev/shm") else {
+            eprintln!("peer filesystem fixture requires writable /dev/shm");
+            return;
+        };
+        if walker::identity_for_path(dir.path(), false)
+            .unwrap()
+            .device_id
+            == walker::identity_for_path(peer.path(), false)
+                .unwrap()
+                .device_id
+        {
+            eprintln!("peer filesystem fixture requires distinct native devices");
+            return;
+        }
+        for mode in [DeletionMode::Unlink, DeletionMode::Quarantine] {
+            for confirmed in [false, true] {
+                let suffix = format!("{mode:?}-{confirmed}");
+                let first = recovery_candidate(dir.path(), &format!("first-{suffix}"), 0.99);
+                let held = recovery_candidate(dir.path(), &format!("held-{suffix}"), 0.98);
+                let other = recovery_candidate(peer.path(), &format!("peer-{suffix}"), 0.97);
+                let held_after = recovery_candidate(dir.path(), &format!("later-{suffix}"), 0.96);
+                let executor = DeletionExecutor::new(
+                    DeletionConfig {
+                        mode,
+                        require_identity: true,
+                        circuit_breaker_threshold: 1,
+                        quarantine_roots: vec![dir.path().to_path_buf(), peer.path().to_path_buf()],
+                        ..offline_config()
+                    },
+                    None,
+                );
+                let plan = executor.plan(vec![
+                    first.clone(),
+                    held.clone(),
+                    other.clone(),
+                    held_after.clone(),
+                ]);
+                let mut prompts = Vec::new();
+                let report = with_mutation_error(mode, &first.path, libc::ENOSPC, || {
+                    if confirmed {
+                        executor
+                            .execute_confirmed(&plan, None, |_, candidate| {
+                                prompts.push(candidate.path.clone());
+                                Ok::<_, ()>(DeletionConfirmation::Accept)
+                            })
+                            .unwrap()
+                    } else {
+                        executor.execute(&plan, None)
+                    }
+                });
+                assert_eq!(report.items_failed, 1, "{mode:?}: {report:?}");
+                assert_eq!(report.deleted_paths, std::slice::from_ref(&other.path));
+                assert_eq!(
+                    report.skipped_by_reason.get("filesystem_recovery"),
+                    Some(&2)
+                );
+                assert!(report.backoff_candidates.is_empty());
+                assert!(!report.circuit_breaker_tripped);
+                assert_eq!(report.recovery_incidents.len(), 1);
+                if confirmed {
+                    assert_eq!(prompts, [first.path.clone(), other.path.clone()]);
+                }
+                assert!(!other.path.exists());
+                for candidate in [&first, &held, &held_after] {
+                    assert_eq!(fs::read(candidate.path.join("a.o")).unwrap(), b"obj");
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn filesystem_incidents_reach_checked_entry_observers_without_losing_errno() {
+        for mode in [DeletionMode::Unlink, DeletionMode::Quarantine] {
+            for errno in [libc::EROFS, libc::ENOSPC] {
+                let dir = scratch_dir();
+                let candidate = recovery_candidate(dir.path(), "first", 0.99);
+                let incidents = Arc::new(parking_lot::Mutex::new(Vec::new()));
+                let observed = Arc::clone(&incidents);
+                let executor = DeletionExecutor::new(
+                    DeletionConfig {
+                        mode,
+                        require_identity: true,
+                        quarantine_roots: vec![dir.path().to_path_buf()],
+                        ..offline_config()
+                    },
+                    None,
+                )
+                .with_recovery_observer(move |incident| observed.lock().push(incident.clone()));
+                let result = with_mutation_error(mode, &candidate.path, errno, || {
+                    executor.delete_candidate_checked(&candidate, None)
+                });
+                let error = result.unwrap_err();
+                assert_eq!(
+                    error_recovery_cause(&error),
+                    io_error_recovery_cause(&std::io::Error::from_raw_os_error(errno))
+                );
+                assert_eq!(incidents.lock().len(), 1);
+                assert_eq!(fs::read(candidate.path.join("a.o")).unwrap(), b"obj");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn filesystem_incidents_after_quarantine_move_preserve_accounting_and_restore() {
+        for errno in [libc::EROFS, libc::ENOSPC] {
+            for confirmed in [false, true] {
+                let dir = scratch_dir();
+                let first = recovery_candidate(dir.path(), "first", 0.99);
+                let second = recovery_candidate(dir.path(), "second", 0.98);
+                let incidents = Arc::new(parking_lot::Mutex::new(Vec::new()));
+                let observed = Arc::clone(&incidents);
+                let success_observed = Arc::clone(&incidents);
+                let executor = DeletionExecutor::new(
+                    DeletionConfig {
+                        mode: DeletionMode::Quarantine,
+                        require_identity: true,
+                        quarantine_roots: vec![dir.path().to_path_buf()],
+                        ..offline_config()
+                    },
+                    None,
+                )
+                .with_recovery_observer(move |incident| observed.lock().push(incident.clone()))
+                .with_activity_observer(move |event| {
+                    if matches!(event, ActivityEvent::ArtifactDeleted { .. }) {
+                        assert_eq!(success_observed.lock().len(), 1);
+                    }
+                })
+                .with_unlink_receipt(|_, _, _, _| panic!("quarantine is not an unlink"));
+                let plan = executor.plan(vec![first.clone(), second.clone()]);
+                let mut prompts = Vec::new();
+                let report = quarantine::with_transfer_error(
+                    &first.path,
+                    quarantine::TransferFailurePoint::FinalizeSync,
+                    errno,
+                    || {
+                        if confirmed {
+                            executor
+                                .execute_confirmed(&plan, None, |_, candidate| {
+                                    prompts.push(candidate.path.clone());
+                                    Ok::<_, ()>(DeletionConfirmation::Accept)
+                                })
+                                .unwrap()
+                        } else {
+                            executor.execute(&plan, None)
+                        }
+                    },
+                );
+                assert_eq!(report.items_deleted, 1, "{report:?}");
+                assert_eq!(report.items_quarantined, 1);
+                assert_eq!(report.bytes_quarantined, first.size_bytes);
+                assert_eq!(report.bytes_freed, 0);
+                assert_eq!(report.items_failed, 0);
+                assert_eq!(report.quarantine_unavailable, 0);
+                assert_eq!(
+                    report.skipped_by_reason.get("filesystem_recovery"),
+                    Some(&1)
+                );
+                assert!(report.backoff_candidates.is_empty());
+                assert_eq!(report.recovery_incidents, *incidents.lock());
+                assert_eq!(report.recovery_incidents.len(), 1);
+                if confirmed {
+                    assert_eq!(prompts, std::slice::from_ref(&first.path));
+                }
+                assert!(!first.path.exists());
+                assert_eq!(fs::read(second.path.join("a.o")).unwrap(), b"obj");
+                let store = QuarantineStore::under(dir.path());
+                let records = store.records().unwrap();
+                assert_eq!(records.len(), 1, "pending metadata must remain usable");
+                assert_eq!(records[0].original_path, first.path);
+                assert_eq!(
+                    fs::read(records[0].quarantine_path.join("a.o")).unwrap(),
+                    b"obj"
+                );
+                store.restore(&records[0].decision_id, false).unwrap();
+                assert_eq!(fs::read(first.path.join("a.o")).unwrap(), b"obj");
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn filesystem_incidents_keep_native_classification_when_receipts_rebind_paths() {
+        let Some(read_only_bind) = [Path::new("/proc/sys"), Path::new("/sys")]
+            .into_iter()
+            .find(|path| read_only_is_mount_local(path))
+        else {
+            eprintln!("receipt rebind fixture requires a namespace-only read-only mount");
+            return;
+        };
+        let dir = scratch_dir();
+        let first = recovery_candidate(dir.path(), "first", 0.99);
+        let second = recovery_candidate(dir.path(), "second", 0.98);
+        let failed_path = first.path.clone();
+        let retained = dir.path().join("retained-original");
+        let saved = retained.clone();
+        let executor = DeletionExecutor::new(
+            DeletionConfig {
+                mode: DeletionMode::Unlink,
+                require_identity: true,
+                ..offline_config()
+            },
+            None,
+        )
+        .with_unlink_receipt(move |_, _, _, outcome| {
+            if matches!(outcome, UnlinkReceiptOutcome::Failed(_)) {
+                // A receipt is allowed to block while another actor changes
+                // the pathname. Its later namespace cannot rewrite the
+                // failure already observed on the admitted native object.
+                fs::rename(&failed_path, &saved).unwrap();
+                std::os::unix::fs::symlink(read_only_bind, &failed_path).unwrap();
+            }
+        });
+        let plan = executor.plan(vec![first.clone(), second.clone()]);
+        let report = with_mutation_error(DeletionMode::Unlink, &first.path, libc::EROFS, || {
+            executor.execute(&plan, None)
+        });
+        assert_eq!(report.items_failed, 1, "{report:?}");
+        assert_eq!(report.read_only_paths, [first.path]);
+        assert!(report.not_writable_paths.is_empty());
+        assert!(report.backoff_candidates.is_empty());
+        assert_eq!(
+            report.skipped_by_reason.get("filesystem_recovery"),
+            Some(&1)
+        );
+        assert_eq!(report.recovery_incidents.len(), 1);
+        assert_eq!(report.recovery_incidents[0].cause, RecoveryCause::ReadOnly);
+        assert_eq!(fs::read(retained.join("a.o")).unwrap(), b"obj");
+        assert_eq!(fs::read(second.path.join("a.o")).unwrap(), b"obj");
     }
 
     /// `len` bytes that a compressing filesystem cannot shrink (omarchy mounts
@@ -4224,6 +5471,7 @@ mod tests {
     #[test]
     fn mount_incidents_get_no_per_path_backoff() {
         assert!(!should_backoff_skip(SkipReason::FilesystemReadOnly));
+        assert!(!should_backoff_skip(SkipReason::FilesystemRecovery));
         assert!(!should_backoff_skip(SkipReason::CategorySuspended));
         assert!(!should_backoff_skip(SkipReason::PolicyChanged));
         assert!(!should_backoff_skip(SkipReason::CompressionFirst));
@@ -4270,6 +5518,7 @@ mod tests {
                 SkipReason::PressureUnavailable => 23,
                 SkipReason::ContainmentIncomplete => 24,
                 SkipReason::IncrementalQuarantineUnsupported => 25,
+                SkipReason::FilesystemRecovery => 26,
             }
         }
         let mut seen = [false; SkipReason::ALL.len()];
@@ -4313,6 +5562,7 @@ mod tests {
             dry_run: false,
             circuit_breaker_tripped: false,
             deleted_paths: Vec::new(),
+            interrupted_paths: Vec::new(),
             not_writable_paths: Vec::new(),
             backoff_candidates: Vec::new(),
             skipped_by_reason: BTreeMap::new(),
@@ -4320,6 +5570,7 @@ mod tests {
             sacred_scan_ms: 0,
             read_only_paths: Vec::new(),
             no_space_paths: Vec::new(),
+            recovery_incidents: Vec::new(),
             items_quarantined: 0,
             bytes_quarantined: 0,
             quarantine_unavailable: 0,
@@ -4392,6 +5643,7 @@ mod tests {
             dry_run: false,
             circuit_breaker_tripped: false,
             deleted_paths: Vec::new(),
+            interrupted_paths: Vec::new(),
             not_writable_paths: Vec::new(),
             backoff_candidates: Vec::new(),
             skipped_by_reason: BTreeMap::new(),
@@ -4399,6 +5651,7 @@ mod tests {
             sacred_scan_ms: 0,
             read_only_paths: Vec::new(),
             no_space_paths: Vec::new(),
+            recovery_incidents: Vec::new(),
             items_quarantined: 0,
             bytes_quarantined: 0,
             quarantine_unavailable: 0,
@@ -4520,6 +5773,276 @@ mod tests {
         assert_eq!(report.items_failed, 0);
         assert!(!file_path.exists());
         assert!(!dir_path.exists());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn recursive_unlink_renews_live_authority_and_records_partial_progress() {
+        const FILES: usize = 128;
+        for use_skip in [false, true] {
+            for reason in [
+                SkipReason::PolicyChanged,
+                SkipReason::ShuttingDown,
+                SkipReason::TargetFreeReached,
+                SkipReason::FilesystemRecovery,
+            ] {
+                let dir = scratch_dir();
+                let target = dir.path().join("target");
+                fs::create_dir(&target).unwrap();
+                for index in 0..FILES {
+                    fs::write(target.join(format!("object-{index}.o")), b"object").unwrap();
+                }
+                let candidate = make_identity_candidate(&target, 768, 0.95);
+                let receipts = Arc::new(parking_lot::Mutex::new(Vec::new()));
+                let captured = Arc::clone(&receipts);
+                let events = Arc::new(parking_lot::Mutex::new(Vec::new()));
+                let activity = Arc::clone(&events);
+                let executor = DeletionExecutor::new(offline_config(), None)
+                    .with_unlink_receipt(move |_, _, id, outcome| {
+                        let (phase, detail) = match outcome {
+                            UnlinkReceiptOutcome::Attempt => ("attempted", String::new()),
+                            UnlinkReceiptOutcome::Failed(error) => {
+                                ("interrupted", error.to_string())
+                            }
+                            other => panic!("partial removal cannot claim completion: {other:?}"),
+                        };
+                        captured.lock().push((id.to_owned(), phase, detail));
+                    })
+                    .with_activity_observer(move |event| activity.lock().push(event.clone()));
+                let admission_calls = Cell::new(0usize);
+                let admit = |_: &CandidacyScore| {
+                    admission_calls.set(admission_calls.get() + 1);
+                    assert_eq!(
+                        fs::read_dir(&target).unwrap().count(),
+                        FILES,
+                        "original-layout admission must not run after our own child unlinks"
+                    );
+                    Ok(())
+                };
+                // Permission changes only after an actual native unlink, so
+                // this cannot accidentally pass by refusing during preflight.
+                let skip =
+                    |_: &Path| (fs::read_dir(&target).unwrap().count() < FILES).then_some(reason);
+                let ongoing = |_: &CandidacyScore| skip(&target).map_or(Ok(()), Err);
+                let on_unlinked = |_: &CandidacyScore, _: Instant| {
+                    panic!("an interrupted root must not notify successful completion");
+                };
+                let plan = executor.plan(vec![candidate]);
+                let report = if use_skip {
+                    executor.execute_with_hooks(
+                        &plan,
+                        Some(&skip),
+                        Some(&admit),
+                        Some(&on_unlinked),
+                    )
+                } else {
+                    executor.execute_with_live_hooks(
+                        &plan,
+                        None,
+                        Some(&admit),
+                        Some(&ongoing),
+                        Some(&on_unlinked),
+                    )
+                };
+
+                let remaining = fs::read_dir(&target).unwrap().count();
+                let removed = FILES - remaining;
+                assert!(remaining > 0 && remaining < FILES, "{reason:?}: {report:?}");
+                assert!(
+                    removed <= DIRECT_AUTHORITY_RECHECK_STEPS,
+                    "revocation must bound subsequent native removals"
+                );
+                assert!(admission_calls.get() > 0);
+                assert_eq!(report.interrupted_paths, vec![target.clone()]);
+                assert_eq!(report.items_skipped, 1);
+                assert_eq!(report.skipped_by_reason.get(reason.as_str()), Some(&1));
+                assert_eq!(report.items_failed, 0);
+                assert_eq!(report.items_deleted, 0);
+                assert_eq!(report.bytes_freed, 0);
+                assert_eq!(report.bytes_freed_observed, None);
+                assert_eq!(report.reported_freed(), (0, FreedBasis::Estimated));
+                assert!(report.deleted_paths.is_empty());
+                assert!(report.errors.is_empty());
+                assert!(report.backoff_candidates.is_empty());
+                assert!(report.recovery_incidents.is_empty());
+                assert!(!report.circuit_breaker_tripped);
+                assert!(
+                    !report.stalled(),
+                    "partial removals must not claim no progress"
+                );
+                let receipts = receipts.lock();
+                assert_eq!(receipts.len(), 2);
+                assert_eq!(receipts[0].1, "attempted");
+                assert_eq!(receipts[1].1, "interrupted");
+                assert_eq!(receipts[0].0, receipts[1].0);
+                assert!(receipts[1].2.contains(&format!("{removed} native unlinks")));
+                drop(receipts);
+                let events = events.lock();
+                assert!(events.iter().any(|event| matches!(
+                    event,
+                    ActivityEvent::Info { message }
+                        if message.contains("artifact_unlink_interrupted")
+                            && message.contains(target.to_string_lossy().as_ref())
+                            && message.contains(reason.as_str())
+                            && message.contains(&format!("unlinked_entries={removed}"))
+                )));
+                assert!(
+                    !events
+                        .iter()
+                        .any(|event| matches!(event, ActivityEvent::ArtifactDeleted { .. }))
+                );
+                drop(events);
+            }
+        }
+    }
+
+    #[test]
+    fn recursive_unlink_refused_before_progress_is_cancelled_without_partial_credit() {
+        let dir = scratch_dir();
+        let target = dir.path().join("target");
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("a.o"), b"keep object").unwrap();
+        let receipts = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let captured = Arc::clone(&receipts);
+        let executor = DeletionExecutor::new(offline_config(), None).with_unlink_receipt(
+            move |_, _, id, outcome| {
+                let phase = match outcome {
+                    UnlinkReceiptOutcome::Attempt => "attempted",
+                    UnlinkReceiptOutcome::Cancelled(SkipReason::ShuttingDown) => "cancelled",
+                    other => panic!("no native progress was authorized: {other:?}"),
+                };
+                captured.lock().push((id.to_owned(), phase));
+            },
+        );
+        let plan = executor.plan(vec![make_identity_candidate(&target, 11, 0.95)]);
+        let report = executor.execute_with_live_hooks(
+            &plan,
+            None,
+            None,
+            Some(&|_| Err(SkipReason::ShuttingDown)),
+            None,
+        );
+
+        assert_eq!(fs::read(target.join("a.o")).unwrap(), b"keep object");
+        assert_eq!(report.items_skipped, 1);
+        assert_eq!(report.items_failed, 0);
+        assert_eq!(report.items_deleted, 0);
+        assert_eq!(report.bytes_freed, 0);
+        assert!(report.interrupted_paths.is_empty());
+        assert!(report.backoff_candidates.is_empty());
+        assert!(report.stalled());
+        let receipts = receipts.lock();
+        assert_eq!(receipts.len(), 2);
+        assert_eq!(receipts[0].1, "attempted");
+        assert_eq!(receipts[1].1, "cancelled");
+        assert_eq!(receipts[0].0, receipts[1].0);
+    }
+
+    #[test]
+    fn recursive_unlink_completes_without_reusing_destroyed_admission_evidence() {
+        let dir = scratch_dir();
+        let target = dir.path().join("target");
+        fs::create_dir(&target).unwrap();
+        for index in 0..128 {
+            fs::write(target.join(format!("object-{index}.o")), b"object").unwrap();
+        }
+        let executor = DeletionExecutor::new(offline_config(), None);
+        let plan = executor.plan(vec![make_identity_candidate(&target, 768, 0.95)]);
+        let content_checks = Cell::new(0usize);
+        let inspect_contents = |_: &Path| {
+            content_checks.set(content_checks.get() + 1);
+            assert_eq!(
+                fs::read_dir(&target).unwrap().count(),
+                128,
+                "full content inspection must remain before recursive removal"
+            );
+            None
+        };
+        let admit = |_: &CandidacyScore| {
+            assert_eq!(fs::read_dir(&target).unwrap().count(), 128);
+            Ok(())
+        };
+        let renewals = Cell::new(0usize);
+        let ongoing = |_: &CandidacyScore| {
+            assert!(
+                target.is_dir(),
+                "authority is renewed before the root unlink"
+            );
+            renewals.set(renewals.get() + 1);
+            Ok(())
+        };
+        let completed = Cell::new(0usize);
+        let on_unlinked = |_: &CandidacyScore, _: Instant| {
+            assert!(!target.exists());
+            completed.set(completed.get() + 1);
+        };
+        let report = executor.execute_with_live_hooks(
+            &plan,
+            Some(&inspect_contents),
+            Some(&admit),
+            Some(&ongoing),
+            Some(&on_unlinked),
+        );
+
+        assert!(!target.exists());
+        assert!(
+            content_checks.get() > 0,
+            "original content checks still run"
+        );
+        assert!(
+            renewals.get() > 1,
+            "the tree must span multiple authority renewals"
+        );
+        assert_eq!(completed.get(), 1);
+        assert_eq!(report.items_deleted, 1);
+        assert_eq!(report.items_failed, 0);
+        assert_eq!(report.items_skipped, 0);
+        assert_eq!(report.bytes_freed, 768);
+        assert!(report.interrupted_paths.is_empty());
+    }
+
+    #[test]
+    fn interrupted_recursive_unlink_preserves_independent_work_and_confirmed_reporting() {
+        for confirmed in [false, true] {
+            let dir = scratch_dir();
+            let target = dir.path().join("target");
+            fs::create_dir(&target).unwrap();
+            for index in 0..128 {
+                fs::write(target.join(format!("object-{index}.o")), b"object").unwrap();
+            }
+            let peer = dir.path().join("peer.o");
+            fs::write(&peer, b"peer").unwrap();
+            let executor = DeletionExecutor::new(offline_config(), None);
+            let plan = executor.plan(vec![
+                make_identity_candidate(&target, 768, 0.95),
+                make_identity_candidate(&peer, 4, 0.9),
+            ]);
+            let skip = |path: &Path| {
+                (path == target && fs::read_dir(&target).unwrap().count() < 128)
+                    .then_some(SkipReason::PolicyChanged)
+            };
+            let report = if confirmed {
+                executor
+                    .execute_confirmed(&plan, Some(&skip), |_, _| {
+                        Ok::<_, ()>(DeletionConfirmation::Accept)
+                    })
+                    .unwrap()
+            } else {
+                executor.execute(&plan, Some(&skip))
+            };
+
+            assert!(target.is_dir());
+            assert!(!peer.exists());
+            assert_eq!(report.interrupted_paths, vec![target]);
+            assert_eq!(report.deleted_paths, vec![peer]);
+            assert_eq!(report.items_skipped, 1);
+            assert_eq!(report.items_failed, 0);
+            assert_eq!(report.items_deleted, 1);
+            assert_eq!(report.bytes_freed, 4);
+            assert_eq!(report.bytes_freed_observed, None);
+            assert_eq!(report.reported_freed(), (4, FreedBasis::Estimated));
+            assert!(report.backoff_candidates.is_empty());
+        }
     }
 
     #[test]
@@ -5175,7 +6698,11 @@ mod tests {
             None,
         );
 
-        assert!(executor.delete_path(&candidate).is_err());
+        assert!(
+            executor
+                .delete_path(&candidate, &ReferenceBudget::new(Duration::from_secs(120)))
+                .is_err()
+        );
         assert!(file_path.exists());
         assert!(moved_path.exists());
     }
@@ -6825,6 +8352,10 @@ mod tests {
         // executor consults it before each candidate and again right before
         // the mutation (bd-h7ya), so key it on state, not on a call count.
         let first = plan.candidates[0].path.clone();
+        let retained: Vec<_> = plan.candidates[1..]
+            .iter()
+            .map(|candidate| (candidate.path.clone(), fs::read(&candidate.path).unwrap()))
+            .collect();
         let report = executor.execute(
             &plan,
             Some(&|_path| (!first.exists()).then_some(SkipReason::TargetFreeReached)),
@@ -6836,7 +8367,12 @@ mod tests {
             report.skipped_by_reason.get("target_free_reached"),
             Some(&4)
         );
-        assert_eq!(report.backoff_candidates.len(), 4);
+        // Recovery is not a defect in these artifacts. They stay available
+        // for a later pressure episode without a per-path failure cooldown.
+        assert!(report.backoff_candidates.is_empty());
+        for (path, contents) in retained {
+            assert_eq!(fs::read(path).unwrap(), contents);
+        }
     }
 
     /// A hook's refusal is recorded under the hook's own reason, and a
@@ -7229,7 +8765,8 @@ mod tests {
             1,
             1.0,
         );
-        let result = executor.preflight_check(&candidate, None, &mut SacredScanStats::default());
+        let result =
+            executor.preflight_check(&candidate, None, &mut SacredScanStats::default(), None);
         assert_eq!(result, Err(SkipReason::HardcodedSourceTree));
     }
 
@@ -7246,7 +8783,8 @@ mod tests {
 
         let executor = DeletionExecutor::new(DeletionConfig::default(), None);
         let candidate = make_candidate(dir.path(), 1, 1.0);
-        let result = executor.preflight_check(&candidate, None, &mut SacredScanStats::default());
+        let result =
+            executor.preflight_check(&candidate, None, &mut SacredScanStats::default(), None);
         assert_eq!(result, Err(SkipReason::LooksLikeSourceCode));
     }
 
@@ -7261,7 +8799,8 @@ mod tests {
 
         let executor = DeletionExecutor::new(DeletionConfig::default(), None);
         let candidate = make_candidate(dir.path(), 1, 1.0);
-        let result = executor.preflight_check(&candidate, None, &mut SacredScanStats::default());
+        let result =
+            executor.preflight_check(&candidate, None, &mut SacredScanStats::default(), None);
         assert_eq!(result, Err(SkipReason::ContainsCargoManifest));
     }
 
@@ -8259,7 +9798,7 @@ mod tests {
             fs::symlink_metadata(&target).unwrap().modified().unwrap(),
             root_mtime
         );
-        let (observed, complete) = open_paths_for_batch(std::slice::from_ref(&target));
+        let (observed, complete) = open_paths_for_batch(std::slice::from_ref(&target), &|| true);
         assert!(
             !complete || walker::is_path_open_by_ancestor(&artifact, &observed),
             "a completed observation must include the reopened descriptor, not reuse its earlier absence"
@@ -8346,6 +9885,1075 @@ mod tests {
         );
         assert!(second.exists());
         drop(handle);
+    }
+
+    struct LateReferenceState {
+        artifact: PathBuf,
+        held: parking_lot::Mutex<Option<fs::File>>,
+        incomplete: AtomicBool,
+        probes: AtomicUsize,
+        incomplete_probes: AtomicUsize,
+        executable_probes: AtomicUsize,
+        mapping_probes: AtomicUsize,
+    }
+
+    impl LateReferenceState {
+        fn reopen(&self) {
+            *self.held.lock() = Some(fs::File::open(&self.artifact).unwrap());
+        }
+    }
+
+    /// Supply deterministic process evidence while hooks open a real, existing
+    /// descendant. Native collector behavior is covered by the reopen tests
+    /// above; these tests isolate when the executor renews that evidence.
+    struct LateReferencePlatform {
+        inner: MockPlatform,
+        state: Arc<LateReferenceState>,
+        before_probe: Option<Box<dyn Fn(usize) + Send + Sync>>,
+    }
+
+    impl LateReferencePlatform {
+        fn on_probe(mut self, callback: impl Fn(usize) + Send + Sync + 'static) -> Self {
+            self.before_probe = Some(Box::new(callback));
+            self
+        }
+    }
+
+    impl Platform for LateReferencePlatform {
+        fn fs_stats(&self, path: &Path) -> Result<FsStats> {
+            self.inner.fs_stats(path)
+        }
+
+        fn mount_points(&self) -> Result<Vec<MountPoint>> {
+            self.inner.mount_points()
+        }
+
+        fn is_ram_backed(&self, path: &Path) -> Result<bool> {
+            self.inner.is_ram_backed(path)
+        }
+
+        fn default_paths(&self) -> PlatformPaths {
+            self.inner.default_paths()
+        }
+
+        fn memory_info(&self) -> Result<MemoryInfo> {
+            self.inner.memory_info()
+        }
+
+        fn service_manager(&self) -> Box<dyn ServiceManager> {
+            self.inner.service_manager()
+        }
+
+        fn open_files_under(&self, path: &Path) -> Result<OpenFilesResult> {
+            let probe = self.state.probes.fetch_add(1, Ordering::SeqCst) + 1;
+            if let Some(callback) = &self.before_probe {
+                callback(probe);
+            }
+            let files = if self.state.held.lock().is_some() && self.state.artifact.starts_with(path)
+            {
+                vec![OpenFile {
+                    pid: 42,
+                    path: self.state.artifact.clone(),
+                    fd: None,
+                    kind: OpenFileKind::Regular,
+                    mode: OpenFileMode::Read,
+                }]
+            } else {
+                Vec::new()
+            };
+            Ok(if self.state.incomplete.load(Ordering::SeqCst) {
+                self.state.incomplete_probes.fetch_add(1, Ordering::SeqCst);
+                OpenFilesResult::incomplete(files)
+            } else {
+                OpenFilesResult::complete(files)
+            })
+        }
+
+        fn executables_under(&self, path: &Path) -> Result<ExecutablesResult> {
+            self.state.executable_probes.fetch_add(1, Ordering::SeqCst);
+            self.inner.executables_under(path)
+        }
+
+        fn mmap_regions_under_fresh(&self, path: &Path) -> Result<Vec<MappedRegion>> {
+            self.state.mapping_probes.fetch_add(1, Ordering::SeqCst);
+            self.inner.mmap_regions_under_fresh(path)
+        }
+    }
+
+    fn late_reference_fixture() -> (tempfile::TempDir, CandidacyScore, LateReferencePlatform) {
+        let dir = scratch_dir();
+        let target = dir.path().join("target");
+        let artifact = target.join("debug/deps/existing.o");
+        fs::create_dir_all(artifact.parent().unwrap()).unwrap();
+        fs::write(&artifact, b"retain live artifact").unwrap();
+        let candidate = make_identity_candidate(&target, 20, 0.95);
+        let platform = LateReferencePlatform {
+            inner: MockPlatform::healthy(),
+            state: Arc::new(LateReferenceState {
+                artifact: fs::canonicalize(artifact).unwrap(),
+                held: parking_lot::Mutex::new(None),
+                incomplete: AtomicBool::new(false),
+                probes: AtomicUsize::new(0),
+                incomplete_probes: AtomicUsize::new(0),
+                executable_probes: AtomicUsize::new(0),
+                mapping_probes: AtomicUsize::new(0),
+            }),
+            before_probe: None,
+        };
+        (dir, candidate, platform)
+    }
+
+    fn assert_late_reference_retained(
+        candidate: &CandidacyScore,
+        state: &LateReferenceState,
+        root_mtime: std::time::SystemTime,
+    ) {
+        assert_eq!(fs::read(&state.artifact).unwrap(), b"retain live artifact");
+        assert_eq!(
+            walker::identity_for_path(&candidate.path, false).ok(),
+            candidate.identity,
+        );
+        assert_eq!(
+            fs::symlink_metadata(&candidate.path)
+                .unwrap()
+                .modified()
+                .unwrap(),
+            root_mtime,
+            "reopening a descendant must not rely on a root mtime change",
+        );
+    }
+
+    #[test]
+    fn mutation_reference_renewal_after_authorization_preserves_descendants() {
+        for mode in [DeletionMode::Unlink, DeletionMode::Quarantine] {
+            for incomplete in [false, true] {
+                let (dir, candidate, platform) = late_reference_fixture();
+                let state = Arc::clone(&platform.state);
+                let root_mtime = fs::symlink_metadata(&candidate.path)
+                    .unwrap()
+                    .modified()
+                    .unwrap();
+                let executor = DeletionExecutor::new(
+                    DeletionConfig {
+                        check_open_files: true,
+                        require_identity: true,
+                        mode,
+                        quarantine_roots: vec![dir.path().to_path_buf()],
+                        ..offline_config()
+                    },
+                    None,
+                )
+                .with_platform(Arc::new(platform));
+                let authorizations = std::cell::Cell::new(0);
+                let report = executor.execute_with_guard(
+                    &executor.plan(vec![candidate.clone()]),
+                    None,
+                    Some(&|_| {
+                        authorizations.set(authorizations.get() + 1);
+                        if authorizations.get() > 1 {
+                            if incomplete {
+                                state.incomplete.store(true, Ordering::SeqCst);
+                            } else {
+                                state.reopen();
+                            }
+                        }
+                        Ok(())
+                    }),
+                );
+                let reason = if incomplete {
+                    "open_scan_incomplete"
+                } else {
+                    "file_open"
+                };
+                assert!(authorizations.get() > 1);
+                assert_eq!(report.skipped_by_reason.get(reason), Some(&1), "{report:?}");
+                assert_eq!(report.items_deleted, 0);
+                assert_eq!(report.items_quarantined, 0);
+                assert_eq!(report.items_failed, 0);
+                assert_eq!(report.bytes_freed, 0);
+                assert_eq!(report.bytes_quarantined, 0);
+                assert!(report.errors.is_empty());
+                if incomplete {
+                    assert!(report.backoff_candidates.is_empty());
+                }
+                assert!(!QuarantineStore::under(dir.path()).root().exists());
+                assert_late_reference_retained(&candidate, &state, root_mtime);
+            }
+        }
+    }
+
+    #[test]
+    fn mutation_reference_renewal_rechecks_the_checked_entry() {
+        for mode in [DeletionMode::Unlink, DeletionMode::Quarantine] {
+            let (dir, candidate, platform) = late_reference_fixture();
+            let state = Arc::clone(&platform.state);
+            let reopened = Arc::clone(&state);
+            let platform = platform.on_probe(move |probe| {
+                if probe > 1 {
+                    reopened.reopen();
+                }
+            });
+            let root_mtime = fs::symlink_metadata(&candidate.path)
+                .unwrap()
+                .modified()
+                .unwrap();
+            let executor = DeletionExecutor::new(
+                DeletionConfig {
+                    check_open_files: true,
+                    require_identity: true,
+                    mode,
+                    quarantine_roots: vec![dir.path().to_path_buf()],
+                    ..offline_config()
+                },
+                None,
+            )
+            .with_platform(Arc::new(platform));
+            let error = executor
+                .delete_candidate_checked(&candidate, Some(&HashSet::new()))
+                .unwrap_err();
+            assert!(matches!(error, SbhError::SafetyVeto { reason, .. }
+                if reason == SkipReason::FileOpen.explanation()));
+            assert_late_reference_retained(&candidate, &state, root_mtime);
+            assert!(!QuarantineStore::under(dir.path()).root().exists());
+        }
+    }
+
+    #[test]
+    fn mutation_reference_renewal_cancels_receipts_after_descendants_reopen() {
+        for checked in [false, true] {
+            let (_dir, candidate, platform) = late_reference_fixture();
+            let state = Arc::clone(&platform.state);
+            let reopened = Arc::clone(&state);
+            let root_mtime = fs::symlink_metadata(&candidate.path)
+                .unwrap()
+                .modified()
+                .unwrap();
+            let events = Arc::new(parking_lot::Mutex::new(Vec::new()));
+            let captured = Arc::clone(&events);
+            let executor = DeletionExecutor::new(
+                DeletionConfig {
+                    check_open_files: true,
+                    require_identity: true,
+                    ..offline_config()
+                },
+                None,
+            )
+            .with_platform(Arc::new(platform))
+            .with_unlink_receipt(move |_, _, id, outcome| {
+                let phase = match outcome {
+                    UnlinkReceiptOutcome::Attempt => {
+                        reopened.reopen();
+                        "attempted"
+                    }
+                    UnlinkReceiptOutcome::Cancelled(SkipReason::FileOpen) => "cancelled",
+                    other => panic!("a reopened descendant must cancel the attempt: {other:?}"),
+                };
+                captured.lock().push((id.to_owned(), phase));
+            });
+            if checked {
+                assert!(matches!(
+                    executor.delete_candidate_checked(&candidate, Some(&HashSet::new())),
+                    Err(SbhError::SafetyVeto { reason, .. })
+                        if reason == SkipReason::FileOpen.explanation(),
+                ));
+            } else {
+                let report = executor.execute(&executor.plan(vec![candidate.clone()]), None);
+                assert_eq!(
+                    report.skipped_by_reason.get("file_open"),
+                    Some(&1),
+                    "{report:?}"
+                );
+                assert_eq!(report.items_deleted, 0);
+                assert_eq!(report.items_failed, 0);
+                assert_eq!(report.bytes_freed, 0);
+            }
+            let events = events.lock();
+            assert_eq!(events.len(), 2);
+            assert_eq!(events[0].1, "attempted");
+            assert_eq!(events[1].1, "cancelled");
+            assert_eq!(events[0].0, events[1].0);
+            assert_late_reference_retained(&candidate, &state, root_mtime);
+        }
+    }
+
+    #[test]
+    fn mutation_reference_renewal_after_quarantine_preparation_retains_source() {
+        let (dir, candidate, platform) = late_reference_fixture();
+        let state = Arc::clone(&platform.state);
+        let reopened = Arc::clone(&state);
+        let root_mtime = fs::symlink_metadata(&candidate.path)
+            .unwrap()
+            .modified()
+            .unwrap();
+        let store = QuarantineStore::under(dir.path());
+        let id = crate::scanner::decision_record::stable_decision_id(
+            &candidate.path,
+            candidate.identity,
+            candidate.size_bytes,
+        );
+        let pending = store.root().join(format!("{id}.pending"));
+        let prepared_seen = Arc::new(AtomicBool::new(false));
+        let prepared = Arc::clone(&prepared_seen);
+        let during_preparation = pending.clone();
+        let platform = platform.on_probe(move |_| {
+            if during_preparation.is_file() {
+                prepared.store(true, Ordering::SeqCst);
+                reopened.reopen();
+            }
+        });
+        let executor = DeletionExecutor::new(
+            DeletionConfig {
+                check_open_files: true,
+                require_identity: true,
+                mode: DeletionMode::Quarantine,
+                quarantine_roots: vec![dir.path().to_path_buf()],
+                ..offline_config()
+            },
+            None,
+        )
+        .with_platform(Arc::new(platform));
+        let report = executor.execute(&executor.plan(vec![candidate.clone()]), None);
+        assert!(prepared_seen.load(Ordering::SeqCst));
+        assert_eq!(
+            report.skipped_by_reason.get("file_open"),
+            Some(&1),
+            "{report:?}"
+        );
+        assert_eq!(report.items_deleted, 0);
+        assert_eq!(report.items_quarantined, 0);
+        assert_eq!(report.quarantine_unavailable, 0);
+        assert_eq!(report.items_failed, 0);
+        assert_eq!(report.bytes_freed, 0);
+        assert_eq!(report.bytes_quarantined, 0);
+        assert!(report.errors.is_empty());
+        assert!(store.records().unwrap().is_empty());
+        assert!(!pending.exists());
+        assert_late_reference_retained(&candidate, &state, root_mtime);
+    }
+
+    #[test]
+    fn mutation_authority_renewal_after_native_observation_preserves_source() {
+        for (mode, phase) in [
+            (DeletionMode::Unlink, "boundary"),
+            (DeletionMode::Quarantine, "boundary"),
+            (DeletionMode::Unlink, "receipt"),
+            (DeletionMode::Quarantine, "quarantine"),
+        ] {
+            for reason in [
+                SkipReason::PolicyChanged,
+                SkipReason::ShuttingDown,
+                SkipReason::TargetFreeReached,
+            ] {
+                assert_authority_withdrawn_during_reference_probe(mode, phase, reason);
+            }
+        }
+    }
+
+    fn assert_authority_withdrawn_during_reference_probe(
+        mode: DeletionMode,
+        phase: &'static str,
+        reason: SkipReason,
+    ) {
+        let (dir, candidate, platform) = late_reference_fixture();
+        let state = Arc::clone(&platform.state);
+        let root_mtime = fs::metadata(&candidate.path).unwrap().modified().unwrap();
+        let store = QuarantineStore::under(dir.path());
+        let id = crate::scanner::decision_record::stable_decision_id(
+            &candidate.path,
+            candidate.identity,
+            candidate.size_bytes,
+        );
+        let pending = store.root().join(format!("{id}.pending"));
+        let revoked = Arc::new(AtomicBool::new(false));
+        let observed = Arc::clone(&revoked);
+        let attempted = Arc::new(AtomicBool::new(false));
+        let attempted_probe = Arc::clone(&attempted);
+        let platform = platform.on_probe(move |probe| {
+            let at_boundary = match phase {
+                "receipt" => attempted_probe.load(Ordering::SeqCst),
+                "quarantine" => pending.is_file(),
+                _ => probe > 1,
+            };
+            if at_boundary {
+                observed.store(true, Ordering::SeqCst);
+            }
+        });
+        let mut executor = DeletionExecutor::new(
+            DeletionConfig {
+                check_open_files: true,
+                require_identity: true,
+                mode,
+                quarantine_roots: vec![dir.path().to_path_buf()],
+                ..offline_config()
+            },
+            None,
+        )
+        .with_platform(Arc::new(platform));
+        let receipts = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        if phase == "receipt" {
+            let captured = Arc::clone(&receipts);
+            executor = executor.with_unlink_receipt(move |_, _, id, outcome| {
+                let event = match outcome {
+                    UnlinkReceiptOutcome::Attempt => {
+                        attempted.store(true, Ordering::SeqCst);
+                        "attempted"
+                    }
+                    UnlinkReceiptOutcome::Cancelled(actual) if actual == reason => "cancelled",
+                    other => panic!("revoked authority must cancel the attempt: {other:?}"),
+                };
+                captured.lock().push((id.to_owned(), event));
+            });
+        }
+        let skip = |_: &Path| {
+            (reason != SkipReason::PolicyChanged && revoked.load(Ordering::SeqCst))
+                .then_some(reason)
+        };
+        let authorize = |_: &CandidacyScore| {
+            if reason == SkipReason::PolicyChanged && revoked.load(Ordering::SeqCst) {
+                Err(reason)
+            } else {
+                Ok(())
+            }
+        };
+        let report = executor.execute_with_guard(
+            &executor.plan(vec![candidate.clone()]),
+            Some(&skip),
+            Some(&authorize),
+        );
+        assert!(revoked.load(Ordering::SeqCst), "{mode:?}/{phase}");
+        assert_eq!(
+            report.skipped_by_reason.get(reason.as_str()),
+            Some(&1),
+            "{report:?}"
+        );
+        assert_eq!(report.items_deleted, 0);
+        assert_eq!(report.items_quarantined, 0);
+        assert_eq!(report.items_failed, 0);
+        assert_eq!(report.quarantine_unavailable, 0);
+        assert_eq!(report.bytes_freed, 0);
+        assert_eq!(report.bytes_quarantined, 0);
+        assert!(report.backoff_candidates.is_empty());
+        assert!(store.records().unwrap().is_empty());
+        assert_late_reference_retained(&candidate, &state, root_mtime);
+        if phase == "receipt" {
+            let receipts = receipts.lock();
+            assert_eq!(receipts.len(), 2);
+            assert_eq!(receipts[0].1, "attempted");
+            assert_eq!(receipts[1].1, "cancelled");
+            assert_eq!(receipts[0].0, receipts[1].0);
+        }
+    }
+
+    #[test]
+    fn mutation_authority_renewal_skips_native_work_for_initial_refusals() {
+        for include_live_candidate in [false, true] {
+            let (dir, candidate, platform) = late_reference_fixture();
+            let state = Arc::clone(&platform.state);
+            state.incomplete.store(true, Ordering::SeqCst);
+            let plan = late_coverage_plan(dir.path(), candidate, DeletionMode::Unlink);
+            let executor = DeletionExecutor::new(
+                DeletionConfig {
+                    check_open_files: true,
+                    require_identity: true,
+                    ..offline_config()
+                },
+                None,
+            )
+            .with_platform(Arc::new(platform));
+            let skip = |path: &Path| {
+                if include_live_candidate && path == plan.candidates[2].path {
+                    None
+                } else {
+                    Some(SkipReason::TargetFreeReached)
+                }
+            };
+            let report = executor.execute(&plan, Some(&skip));
+            assert_eq!(report.items_skipped, 4, "{report:?}");
+            assert_eq!(report.skipped_by_reason.get("vetoed"), Some(&1));
+            assert_eq!(
+                report.skipped_by_reason.get("target_free_reached"),
+                Some(&if include_live_candidate { 2 } else { 3 }),
+            );
+            assert_eq!(
+                report
+                    .skipped_by_reason
+                    .get("open_scan_incomplete")
+                    .copied()
+                    .unwrap_or(0),
+                usize::from(include_live_candidate),
+            );
+            assert_eq!(
+                state.probes.load(Ordering::SeqCst),
+                usize::from(include_live_candidate)
+            );
+            assert_eq!(report.items_deleted, 0);
+            assert_eq!(report.items_failed, 0);
+            assert_eq!(report.bytes_freed, 0);
+            assert_eq!(
+                report.backoff_candidates.len(),
+                1,
+                "only the hard veto backs off"
+            );
+            assert!(
+                plan.candidates
+                    .iter()
+                    .all(|candidate| candidate.path.is_dir())
+            );
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn mutation_reference_budget_counts_complete_surveys_across_the_requested_batch() {
+        for mode in [DeletionMode::Unlink, DeletionMode::Quarantine] {
+            for confirmed in [false, true] {
+                let (dir, candidate, platform) = late_reference_fixture();
+                let state = Arc::clone(&platform.state);
+                let elapsed_seconds = Arc::new(AtomicUsize::new(0));
+                let elapsed_probe = Arc::clone(&elapsed_seconds);
+                let platform = platform.on_probe(move |_| {
+                    // Charge a complete native observation without making the
+                    // test depend on scheduler speed or sleeping processes.
+                    elapsed_probe.fetch_add(1, Ordering::SeqCst);
+                });
+                let plan = late_coverage_plan(dir.path(), candidate, mode);
+                let executor = DeletionExecutor::new(
+                    DeletionConfig {
+                        max_batch_size: usize::MAX,
+                        circuit_breaker_threshold: u32::MAX,
+                        check_open_files: true,
+                        require_identity: true,
+                        mode,
+                        quarantine_roots: vec![dir.path().to_path_buf()],
+                        ..offline_config()
+                    },
+                    None,
+                )
+                .with_platform(Arc::new(platform));
+                let successful_surveys = if mode == DeletionMode::Quarantine {
+                    3
+                } else {
+                    2
+                };
+                let mut budget =
+                    ReferenceBudget::new(Duration::from_millis(successful_surveys * 1000 + 500));
+                let epoch = Instant::now();
+                let elapsed_clock = Arc::clone(&elapsed_seconds);
+                budget.now = Box::new(move || {
+                    epoch
+                        + Duration::from_secs(
+                            u64::try_from(elapsed_clock.load(Ordering::SeqCst)).unwrap(),
+                        )
+                });
+                let mut prompts = 0;
+                let report = if confirmed {
+                    executor
+                        .execute_confirmed_with_budget(
+                            &plan,
+                            None,
+                            |_, _| {
+                                prompts += 1;
+                                // Human think time lies outside observations
+                                // and must not exhaust a fresh safety survey.
+                                elapsed_seconds.fetch_add(1000, Ordering::SeqCst);
+                                Ok::<_, ()>(DeletionConfirmation::Accept)
+                            },
+                            &budget,
+                        )
+                        .unwrap()
+                } else {
+                    executor.execute_with_budget(
+                        &plan,
+                        None,
+                        None,
+                        None,
+                        None,
+                        &budget,
+                        &BatchRecovery::default(),
+                    )
+                };
+                assert_eq!(report.items_deleted, 1, "{mode:?}/{confirmed}: {report:?}");
+                assert_eq!(report.items_failed, 0);
+                assert_eq!(report.items_skipped, 3);
+                assert_eq!(
+                    report.skipped_by_reason.get("open_scan_incomplete"),
+                    Some(&2)
+                );
+                assert_eq!(report.skipped_by_reason.get("vetoed"), Some(&1));
+                assert_eq!(report.backoff_candidates.len(), 1);
+                assert!(!report.circuit_breaker_tripped);
+                assert_eq!(state.incomplete_probes.load(Ordering::SeqCst), 0);
+                assert_eq!(
+                    state.probes.load(Ordering::SeqCst),
+                    usize::try_from(successful_surveys + 1).unwrap(),
+                );
+                assert!(budget.remaining.get().is_zero());
+                assert!(!plan.candidates[0].path.exists());
+                assert!(
+                    plan.candidates[1..]
+                        .iter()
+                        .all(|candidate| candidate.path.is_dir())
+                );
+                if mode == DeletionMode::Quarantine {
+                    assert_eq!(report.items_quarantined, 1);
+                    assert_eq!(report.bytes_quarantined, 20);
+                    assert_eq!(report.bytes_freed, 0);
+                    assert_eq!(
+                        QuarantineStore::under(dir.path()).records().unwrap().len(),
+                        1
+                    );
+                } else {
+                    assert_eq!(report.bytes_freed, 20);
+                    assert_eq!(report.items_quarantined, 0);
+                }
+                if confirmed {
+                    assert_eq!(prompts, 2, "budget exhaustion stops later prompts");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mutation_reference_budget_never_starts_native_work_without_an_allowance() {
+        let (_dir, candidate, platform) = late_reference_fixture();
+        let state = Arc::clone(&platform.state);
+        let executor = DeletionExecutor::new(
+            DeletionConfig {
+                check_open_files: true,
+                reference_time_budget: Duration::ZERO,
+                ..offline_config()
+            },
+            None,
+        )
+        .with_platform(Arc::new(platform));
+        let report = executor.execute(&executor.plan(vec![candidate.clone()]), None);
+        assert_eq!(
+            report.skipped_by_reason.get("open_scan_incomplete"),
+            Some(&1)
+        );
+        assert_eq!(state.probes.load(Ordering::SeqCst), 0);
+        assert_eq!(report.items_failed, 0);
+        assert_eq!(report.bytes_freed, 0);
+        assert!(report.backoff_candidates.is_empty());
+        assert!(candidate.path.is_dir());
+    }
+
+    fn await_reference_worker(gate: &ReferenceGate) {
+        let Some(survey) = gate.active.lock().upgrade() else {
+            return;
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !survey.completed.load(Ordering::Acquire) {
+            assert!(
+                Instant::now() < deadline,
+                "released native worker did not finish"
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn mutation_reference_wait_timeout_retains_worker_and_discards_late_result() {
+        let gate = Arc::new(ReferenceGate::default());
+        let (release, blocked) = mpsc::sync_channel(1);
+        let entered = Arc::new(AtomicBool::new(false));
+        let observed = Arc::clone(&entered);
+        let started = Instant::now();
+        let result = gate.collect(started + Duration::from_secs(1), None, move |_| {
+            observed.store(true, Ordering::SeqCst);
+            // A native call may return a complete observation after its
+            // caller has already timed out. That success has no authority.
+            let _ = blocked.recv_timeout(Duration::from_secs(5));
+            (HashSet::from([PathBuf::from("/old-result")]), true)
+        });
+        assert_eq!(result, Err(SkipReason::OpenScanIncomplete));
+        assert!(entered.load(Ordering::SeqCst));
+        assert!(started.elapsed() < Duration::from_secs(3));
+        let next = gate.collect(Instant::now() + Duration::from_secs(5), None, |_| {
+            panic!("a cancelled native call must retain its worker slot")
+        });
+        assert_eq!(next, Err(SkipReason::OpenScanIncomplete));
+        release.send(()).unwrap();
+        await_reference_worker(&gate);
+        let (paths, complete) = gate
+            .collect(Instant::now() + Duration::from_secs(5), None, |_| {
+                (HashSet::from([PathBuf::from("/new-result")]), true)
+            })
+            .unwrap();
+        assert!(complete);
+        assert_eq!(paths, HashSet::from([PathBuf::from("/new-result")]));
+    }
+
+    #[test]
+    fn mutation_reference_wait_observes_stop_at_each_mutation_boundary() {
+        for (mode, phase) in [
+            (DeletionMode::Unlink, "admission"),
+            (DeletionMode::Unlink, "boundary"),
+            (DeletionMode::Unlink, "receipt"),
+            (DeletionMode::Quarantine, "boundary"),
+            (DeletionMode::Quarantine, "quarantine"),
+        ] {
+            for reason in [SkipReason::ShuttingDown, SkipReason::TargetFreeReached] {
+                assert_native_wait_cancellation(mode, phase, reason);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_lines)] // one blocked native operation through each real mutation route
+    fn assert_native_wait_cancellation(
+        mode: DeletionMode,
+        phase: &'static str,
+        reason: SkipReason,
+    ) {
+        let (dir, candidate, platform) = late_reference_fixture();
+        let state = Arc::clone(&platform.state);
+        let root_mtime = fs::metadata(&candidate.path).unwrap().modified().unwrap();
+        let store = QuarantineStore::under(dir.path());
+        let id = crate::scanner::decision_record::stable_decision_id(
+            &candidate.path,
+            candidate.identity,
+            candidate.size_bytes,
+        );
+        let pending = store.root().join(format!("{id}.pending"));
+        let entered = Arc::new(AtomicBool::new(false));
+        let observed = Arc::clone(&entered);
+        let attempted = Arc::new(AtomicBool::new(false));
+        let receipt_seen = Arc::clone(&attempted);
+        let (release, blocked) = mpsc::sync_channel(1);
+        let blocked = parking_lot::Mutex::new(blocked);
+        let platform: Arc<dyn Platform> = Arc::new(platform.on_probe(move |probe| {
+            let at_boundary = match phase {
+                "admission" => probe == 1,
+                "receipt" => receipt_seen.load(Ordering::SeqCst),
+                "quarantine" => pending.is_file(),
+                _ => probe == 2,
+            };
+            if at_boundary {
+                observed.store(true, Ordering::SeqCst);
+                let _ = blocked.lock().recv_timeout(Duration::from_secs(5));
+            }
+        }));
+        let config = DeletionConfig {
+            check_open_files: true,
+            require_identity: true,
+            mode,
+            quarantine_roots: vec![dir.path().to_path_buf()],
+            ..offline_config()
+        };
+        let mut executor =
+            DeletionExecutor::new(config.clone(), None).with_platform(Arc::clone(&platform));
+        let receipts = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        if phase == "receipt" {
+            let captured = Arc::clone(&receipts);
+            executor = executor.with_unlink_receipt(move |_, _, id, outcome| {
+                let event = match outcome {
+                    UnlinkReceiptOutcome::Attempt => {
+                        attempted.store(true, Ordering::SeqCst);
+                        "attempted"
+                    }
+                    UnlinkReceiptOutcome::Cancelled(actual) if actual == reason => "cancelled",
+                    other => panic!("a stopped observation must cancel its receipt: {other:?}"),
+                };
+                captured.lock().push((id.to_owned(), event));
+            });
+        }
+        let skip = |_: &Path| entered.load(Ordering::SeqCst).then_some(reason);
+        let started = Instant::now();
+        let report = executor.execute(&executor.plan(vec![candidate.clone()]), Some(&skip));
+        assert!(entered.load(Ordering::SeqCst));
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert_eq!(
+            report.skipped_by_reason.get(reason.as_str()),
+            Some(&1),
+            "{report:?}"
+        );
+        assert_eq!(report.items_deleted, 0);
+        assert_eq!(report.items_quarantined, 0);
+        assert_eq!(report.items_failed, 0);
+        assert_eq!(report.quarantine_unavailable, 0);
+        assert_eq!(report.bytes_freed, 0);
+        assert_eq!(report.bytes_quarantined, 0);
+        assert!(report.backoff_candidates.is_empty());
+        assert_late_reference_retained(&candidate, &state, root_mtime);
+        assert!(store.records().unwrap().is_empty());
+        if phase == "receipt" {
+            let receipts = receipts.lock();
+            assert_eq!(receipts.len(), 2);
+            assert_eq!(receipts[0].1, "attempted");
+            assert_eq!(receipts[1].1, "cancelled");
+            assert_eq!(receipts[0].0, receipts[1].0);
+        }
+        let probes = state.probes.load(Ordering::SeqCst);
+        let executable_probes = state.executable_probes.load(Ordering::SeqCst);
+        let mapping_probes = state.mapping_probes.load(Ordering::SeqCst);
+        drop(executor);
+        let replacement = DeletionExecutor::new(config, None).with_platform(platform);
+        let held = replacement.execute(&replacement.plan(vec![candidate]), None);
+        assert_eq!(held.skipped_by_reason.get("open_scan_incomplete"), Some(&1));
+        assert_eq!(state.probes.load(Ordering::SeqCst), probes);
+        release.send(()).unwrap();
+        await_reference_worker(&replacement.reference_gate);
+        assert_eq!(
+            state.executable_probes.load(Ordering::SeqCst),
+            executable_probes
+        );
+        assert_eq!(state.mapping_probes.load(Ordering::SeqCst), mapping_probes);
+    }
+
+    #[test]
+    fn mutation_reference_renewal_rechecks_content_after_the_probe() {
+        for mode in [DeletionMode::Unlink, DeletionMode::Quarantine] {
+            let (dir, candidate, platform) = late_reference_fixture();
+            let state = Arc::clone(&platform.state);
+            let database = state.artifact.parent().unwrap().join("operator.db");
+            let introduced = database.clone();
+            let platform = platform.on_probe(move |probe| {
+                if probe > 1 {
+                    fs::write(&introduced, b"operator database").unwrap();
+                }
+            });
+            let root_mtime = fs::symlink_metadata(&candidate.path)
+                .unwrap()
+                .modified()
+                .unwrap();
+            let executor = DeletionExecutor::new(
+                DeletionConfig {
+                    check_open_files: true,
+                    require_identity: true,
+                    mode,
+                    quarantine_roots: vec![dir.path().to_path_buf()],
+                    ..offline_config()
+                },
+                None,
+            )
+            .with_platform(Arc::new(platform));
+            let report = executor.execute(&executor.plan(vec![candidate.clone()]), None);
+            assert_eq!(
+                report.skipped_by_reason.get("sacred_stowaway"),
+                Some(&1),
+                "{report:?}"
+            );
+            assert_eq!(report.items_deleted, 0);
+            assert_eq!(report.items_failed, 0);
+            assert_eq!(report.bytes_freed, 0);
+            assert_eq!(fs::read(database).unwrap(), b"operator database");
+            assert_late_reference_retained(&candidate, &state, root_mtime);
+            assert!(!QuarantineStore::under(dir.path()).root().exists());
+        }
+    }
+
+    #[test]
+    fn mutation_reference_renewal_only_probes_enabled_mutations() {
+        for mode in [DeletionMode::Unlink, DeletionMode::Quarantine] {
+            for (check_open_files, dry_run) in [(false, false), (true, false), (true, true)] {
+                let (dir, candidate, platform) = late_reference_fixture();
+                let state = Arc::clone(&platform.state);
+                let executor = DeletionExecutor::new(
+                    DeletionConfig {
+                        check_open_files,
+                        dry_run,
+                        require_identity: true,
+                        mode,
+                        quarantine_roots: vec![dir.path().to_path_buf()],
+                        ..offline_config()
+                    },
+                    None,
+                )
+                .with_platform(Arc::new(platform));
+                let report = executor.execute(&executor.plan(vec![candidate.clone()]), None);
+                assert_eq!(report.items_failed, 0, "{report:?}");
+                assert_eq!(report.items_skipped, 0, "{report:?}");
+                if dry_run {
+                    assert_eq!(report.items_would_delete, 1);
+                    assert_eq!(report.items_deleted, 0);
+                    assert!(candidate.path.is_dir());
+                } else {
+                    assert_eq!(report.items_deleted, 1, "{report:?}");
+                    assert!(!candidate.path.exists());
+                }
+                let probes = state.probes.load(Ordering::SeqCst);
+                if check_open_files && !dry_run {
+                    assert!(probes > 1, "admission must be renewed before mutation");
+                } else {
+                    assert_eq!(
+                        probes, 0,
+                        "disabled checks and previews must not scan processes"
+                    );
+                }
+            }
+        }
+    }
+
+    fn late_coverage_plan(root: &Path, late: CandidacyScore, mode: DeletionMode) -> DeletionPlan {
+        let [first, later, mut vetoed] = ["first", "later", "vetoed"].map(|name| {
+            let target = root.join(name).join("target");
+            let artifact = target.join("debug/deps/existing.o");
+            fs::create_dir_all(artifact.parent().unwrap()).unwrap();
+            fs::write(artifact, b"retain live artifact").unwrap();
+            make_identity_candidate(&target, 20, 0.95)
+        });
+        vetoed.vetoed = true;
+        vetoed.veto_reason = Some("fixture hard veto".into());
+        DeletionPlan {
+            candidates: vec![first, late, later, vetoed],
+            total_reclaimable_bytes: 80,
+            estimated_items: 4,
+            mode,
+            refused: Vec::new(),
+        }
+    }
+
+    fn assert_late_coverage_report(
+        report: &DeletionReport,
+        plan: &DeletionPlan,
+        state: &LateReferenceState,
+    ) {
+        assert_eq!(report.items_deleted, 1, "{report:?}");
+        assert_eq!(report.items_skipped, 3);
+        assert_eq!(report.items_failed, 0);
+        assert_eq!(
+            report.skipped_by_reason.get("open_scan_incomplete"),
+            Some(&2)
+        );
+        assert_eq!(report.skipped_by_reason.get("vetoed"), Some(&1));
+        assert!(report.errors.is_empty());
+        assert!(!report.circuit_breaker_tripped);
+        assert_eq!(report.backoff_candidates.len(), 1);
+        assert_eq!(report.backoff_candidates[0].path, plan.candidates[3].path);
+        assert_eq!(
+            state.incomplete_probes.load(Ordering::SeqCst),
+            1,
+            "the batch must not repeat a native survey after coverage is lost",
+        );
+        assert!(!plan.candidates[0].path.exists());
+        for candidate in &plan.candidates[1..] {
+            assert_eq!(
+                fs::read(candidate.path.join("debug/deps/existing.o")).unwrap(),
+                b"retain live artifact",
+            );
+        }
+        if plan.mode == DeletionMode::Quarantine {
+            assert_eq!(report.items_quarantined, 1);
+            assert_eq!(report.bytes_quarantined, 20);
+            assert_eq!(report.bytes_freed, 0);
+            assert_eq!(report.quarantine_unavailable, 0);
+        } else {
+            assert_eq!(report.bytes_freed, 20);
+            assert_eq!(report.items_quarantined, 0);
+        }
+    }
+
+    fn with_coverage_loss_receipt(
+        executor: DeletionExecutor,
+        state: Arc<LateReferenceState>,
+        path: PathBuf,
+        cancelled: Arc<AtomicBool>,
+    ) -> DeletionExecutor {
+        executor.with_unlink_receipt(move |candidate, _, _, outcome| {
+            if candidate.path == path {
+                match outcome {
+                    UnlinkReceiptOutcome::Attempt => state.incomplete.store(true, Ordering::SeqCst),
+                    UnlinkReceiptOutcome::Cancelled(SkipReason::OpenScanIncomplete) => {
+                        cancelled.store(true, Ordering::SeqCst);
+                    }
+                    other => panic!("coverage loss must cancel this unlink: {other:?}"),
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn mutation_reference_renewal_stops_the_batch_after_late_coverage_loss() {
+        for (phase, confirmed) in [
+            ("authorization", false),
+            ("receipt", false),
+            ("quarantine", false),
+            ("receipt", true),
+            ("quarantine", true),
+        ] {
+            let (dir, candidate, platform) = late_reference_fixture();
+            let state = Arc::clone(&platform.state);
+            let mode = if phase == "quarantine" {
+                DeletionMode::Quarantine
+            } else {
+                DeletionMode::Unlink
+            };
+            let plan = late_coverage_plan(dir.path(), candidate.clone(), mode);
+            let store = QuarantineStore::under(dir.path());
+            let id = crate::scanner::decision_record::stable_decision_id(
+                &candidate.path,
+                candidate.identity,
+                candidate.size_bytes,
+            );
+            let pending = store.root().join(format!("{id}.pending"));
+            let observed_pending = pending.clone();
+            let probe_state = Arc::clone(&state);
+            let platform = platform.on_probe(move |_| {
+                if phase == "quarantine" && observed_pending.is_file() {
+                    probe_state.incomplete.store(true, Ordering::SeqCst);
+                }
+            });
+            let mut executor = DeletionExecutor::new(
+                DeletionConfig {
+                    check_open_files: true,
+                    require_identity: true,
+                    mode,
+                    max_batch_size: usize::MAX,
+                    quarantine_roots: vec![dir.path().to_path_buf()],
+                    ..offline_config()
+                },
+                None,
+            )
+            .with_platform(Arc::new(platform));
+            let cancelled = Arc::new(AtomicBool::new(false));
+            if phase == "receipt" {
+                executor = with_coverage_loss_receipt(
+                    executor,
+                    Arc::clone(&state),
+                    candidate.path.clone(),
+                    Arc::clone(&cancelled),
+                );
+            }
+            let authorizations = std::cell::Cell::new(0);
+            let confirmations = std::cell::Cell::new(0);
+            let report = if confirmed {
+                executor
+                    .execute_confirmed(&plan, None, |_, _| {
+                        confirmations.set(confirmations.get() + 1);
+                        Ok::<_, ()>(DeletionConfirmation::Accept)
+                    })
+                    .unwrap()
+            } else {
+                executor.execute_with_guard(
+                    &plan,
+                    None,
+                    Some(&|current| {
+                        if phase == "authorization" && current.path == candidate.path {
+                            authorizations.set(authorizations.get() + 1);
+                            if authorizations.get() > 1 {
+                                state.incomplete.store(true, Ordering::SeqCst);
+                            }
+                        }
+                        Ok(())
+                    }),
+                )
+            };
+            assert_late_coverage_report(&report, &plan, &state);
+            if confirmed {
+                assert_eq!(
+                    confirmations.get(),
+                    2,
+                    "lost coverage must not prompt for later items"
+                );
+            }
+            if phase == "receipt" {
+                assert!(cancelled.load(Ordering::SeqCst));
+            }
+            if phase == "quarantine" {
+                assert_eq!(store.records().unwrap().len(), 1);
+                assert!(!pending.exists());
+            }
+        }
     }
 
     #[test]

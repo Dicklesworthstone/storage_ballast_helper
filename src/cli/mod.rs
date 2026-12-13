@@ -327,6 +327,14 @@ pub struct ResolvedReleaseAsset {
     pub is_archive: bool,
 }
 
+impl ResolvedReleaseAsset {
+    /// Signature sidecar for the exact selected raw binary or archive.
+    #[must_use]
+    pub fn sigstore_bundle_name(&self) -> String {
+        format!("{}.sigstore.json", self.asset_name)
+    }
+}
+
 /// Find `asset_name`'s SHA-256 in an aggregate manifest.
 ///
 /// Accepts GNU `hash  name`, GNU binary-mode `hash *name`, and BSD
@@ -724,7 +732,7 @@ pub fn verify_artifact_supply_chain(
     })
 }
 
-/// Resolve sigstore policy/probe for offline bundle verification.
+/// Resolve signature policy for a downloaded release or offline bundle.
 ///
 /// If a bundle path is present, signature verification is required and a probe
 /// is executed immediately. If no bundle path is present, signature checks are

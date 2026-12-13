@@ -110,6 +110,53 @@ fn matches_filter(line: &str, filter: Option<&str>) -> bool {
     filter != "deletion" && line.to_lowercase().contains(filter)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LogSource {
+    Activity,
+    EmergencyReceipt,
+}
+
+impl LogSource {
+    // Keep one extra byte as the oversized-line marker until the delimiter.
+    // Receipt readers can then resume after damage without buffering its tail.
+    fn push_byte(self, line: &mut Vec<u8>, byte: u8) -> io::Result<()> {
+        if line.len() == MAX_RECORD_BYTES && self == Self::Activity {
+            return Err(oversized_record());
+        }
+        if line.len() <= MAX_RECORD_BYTES {
+            line.push(byte);
+        }
+        Ok(())
+    }
+
+    fn matching_line<'a>(
+        self,
+        bytes: &'a [u8],
+        filter: Option<&str>,
+    ) -> Option<std::borrow::Cow<'a, str>> {
+        if bytes.len() > MAX_RECORD_BYTES {
+            return None;
+        }
+        let end = bytes
+            .iter()
+            .rposition(|byte| *byte != b'\r')
+            .map_or(0, |i| i + 1);
+        let bytes = &bytes[..end];
+        match self {
+            Self::Activity => {
+                let line = String::from_utf8_lossy(bytes);
+                (!line.trim().is_empty() && matches_filter(&line, filter)).then_some(line)
+            }
+            Self::EmergencyReceipt => {
+                let line = std::str::from_utf8(bytes).ok()?;
+                let record = serde_json::from_str(line).ok()?;
+                super::emergency_receipt::matches_audit_filter(&record, filter)
+                    .then_some(std::borrow::Cow::Borrowed(line))
+            }
+        }
+    }
+}
+
 /// Find a byte boundary, keeping only one bounded record while walking back
 /// from a snapshot of EOF. A live final fragment is carried into follow mode
 /// but does not count as a completed entry in the requested tail.
@@ -119,6 +166,7 @@ fn tail_start<R: Read + Seek>(
     count: usize,
     follow: bool,
     filter: Option<&str>,
+    source: LogSource,
 ) -> io::Result<u64> {
     if count == 0 && !follow {
         return Ok(end);
@@ -136,10 +184,7 @@ fn tail_start<R: Read + Seek>(
         file.read_exact(&mut chunk[..size])?;
         for index in (0..size).rev() {
             if chunk[index] != b'\n' {
-                if reversed.len() == MAX_RECORD_BYTES {
-                    return Err(oversized_record());
-                }
-                reversed.push(chunk[index]);
+                source.push_byte(&mut reversed, chunk[index])?;
                 continue;
             }
             let start = position + index as u64 + 1;
@@ -147,10 +192,9 @@ fn tail_start<R: Read + Seek>(
                 if remaining == 0 {
                     return Ok(start);
                 }
-            } else {
+            } else if !at_eof || source == LogSource::Activity {
                 reversed.reverse();
-                let line = String::from_utf8_lossy(&reversed);
-                if !line.trim().is_empty() && matches_filter(&line, filter) {
+                if source.matching_line(&reversed, filter).is_some() {
                     remaining -= 1;
                     if remaining == 0 {
                         return Ok(start);
@@ -174,12 +218,21 @@ pub struct ActivityLogReader {
     pending: Vec<u8>,
     checkpoint: Vec<u8>,
     restart: bool,
+    source: LogSource,
 }
 
 impl ActivityLogReader {
     /// Open a regular log file; normalize the event filter once per reader.
     pub fn open(path: &Path, type_filter: Option<&str>) -> io::Result<Self> {
         Self::open_generation(path, type_filter, false)
+    }
+
+    /// Follow one explicitly selected JSONL receipt file. Only complete audit
+    /// records provide evidence, including when the selected file is replaced.
+    pub fn open_receipt(path: &Path, type_filter: Option<&str>) -> io::Result<Self> {
+        let mut reader = Self::open(path, type_filter)?;
+        reader.source = LogSource::EmergencyReceipt;
+        Ok(reader)
     }
 
     /// Open the active file and the numbered generations kept by the daemon.
@@ -229,6 +282,7 @@ impl ActivityLogReader {
             pending: Vec::new(),
             checkpoint: Vec::new(),
             restart: false,
+            source: LogSource::Activity,
         })
     }
 
@@ -250,14 +304,12 @@ impl ActivityLogReader {
             }
             if bytes.last() == Some(&b'\n') {
                 bytes.pop();
-            } else if bytes.len() > MAX_RECORD_BYTES {
+            } else if bytes.len() > MAX_RECORD_BYTES || self.source == LogSource::EmergencyReceipt {
                 input.skip_until(b'\n')?;
                 continue;
             }
-            let line = String::from_utf8_lossy(&bytes);
-            let line = line.trim_end_matches('\r');
-            if !line.trim().is_empty() && matches_filter(line, self.filter.as_deref()) {
-                visit(line);
+            if let Some(line) = self.source.matching_line(&bytes, self.filter.as_deref()) {
+                visit(&line);
             }
         }
     }
@@ -276,7 +328,14 @@ impl ActivityLogReader {
             // An all-record snapshot starts at zero without a reverse pass.
             0
         } else {
-            tail_start(&mut self.file, end, count, follow, self.filter.as_deref())?
+            tail_start(
+                &mut self.file,
+                end,
+                count,
+                follow,
+                self.filter.as_deref(),
+                self.source,
+            )?
         };
         self.file.seek(SeekFrom::Start(self.offset))?;
         self.pending.clear();
@@ -284,7 +343,7 @@ impl ActivityLogReader {
         self.save_checkpoint()?;
         self.read_until(end, emit)?;
         if !follow {
-            self.emit_pending(emit)?;
+            self.finish_fragment(emit)?;
         }
         Ok(())
     }
@@ -298,7 +357,7 @@ impl ActivityLogReader {
             // copytruncate can regrow past the cursor between polls. Comparing
             // bytes behind the cursor detects that case without retaining the
             // log. Seal the old fragment before beginning the new generation.
-            self.emit_pending(emit)?;
+            self.finish_fragment(emit)?;
             self.offset = 0;
             self.file.seek(SeekFrom::Start(0))?;
             self.checkpoint.clear();
@@ -338,7 +397,7 @@ impl ActivityLogReader {
             };
             let identity = FileIdentity::of(&metadata);
             if identity != self.identity {
-                self.emit_pending(emit)?;
+                self.finish_fragment(emit)?;
                 self.file = file;
                 self.identity = identity;
                 self.offset = 0;
@@ -380,10 +439,7 @@ impl ActivityLogReader {
                 if byte == b'\n' {
                     self.emit_pending(emit)?;
                 } else {
-                    if self.pending.len() == MAX_RECORD_BYTES {
-                        return Err(oversized_record());
-                    }
-                    self.pending.push(byte);
+                    self.source.push_byte(&mut self.pending, byte)?;
                 }
             }
         }
@@ -402,13 +458,23 @@ impl ActivityLogReader {
     }
 
     fn emit_pending(&mut self, emit: &mut impl FnMut(&str) -> io::Result<()>) -> io::Result<()> {
-        let line = String::from_utf8_lossy(&self.pending);
-        let line = line.trim_end_matches('\r');
-        if !line.trim().is_empty() && matches_filter(line, self.filter.as_deref()) {
-            emit(line)?;
+        if let Some(line) = self
+            .source
+            .matching_line(&self.pending, self.filter.as_deref())
+        {
+            emit(&line)?;
         }
         self.pending.clear();
         Ok(())
+    }
+
+    fn finish_fragment(&mut self, emit: &mut impl FnMut(&str) -> io::Result<()>) -> io::Result<()> {
+        if self.source == LogSource::EmergencyReceipt {
+            self.pending.clear();
+            Ok(())
+        } else {
+            self.emit_pending(emit)
+        }
     }
 
     fn save_checkpoint(&mut self) -> io::Result<()> {
@@ -579,6 +645,51 @@ mod tests {
     }
 
     #[test]
+    fn receipt_follow_tails_validated_audit_phases_and_resumes_after_damage() {
+        let fixture = tempfile::tempdir().unwrap();
+        let path = fixture.path().join("emergency.jsonl");
+        let first = r#"{"event":"emergency_deletion","decision_id":"first"}"#;
+        let attempt = r#"{"event":"emergency_deletion_attempt","decision_id":"second","attempt_id":"a","completed":false,"outcome":"attempted"}"#;
+        let second = r#"{"event":"emergency_deletion","decision_id":"second"}"#;
+        fs::write(&path, format!("{first}\n{attempt}\n")).unwrap();
+        append(&path, &vec![b'x'; MAX_RECORD_BYTES + 100]);
+        append(&path, b"\n{\"event\":\"deletion\",\"ok\":true}\n");
+        append(
+            &path,
+            b"{\"event\":\"emergency_deletion\",\"decision_id\":\"\xff\"}\n",
+        );
+        append(&path, second.as_bytes());
+
+        let mut all = ActivityLogReader::open_receipt(&path, None).unwrap();
+        let mut completions = ActivityLogReader::open_receipt(&path, Some("deletion")).unwrap();
+        assert_eq!(tail(&mut all, 2, true), [first, attempt]);
+        assert_eq!(tail(&mut completions, 1, true), [first]);
+        append(&path, b"\n");
+        assert_eq!(poll(&mut all), [second]);
+        assert_eq!(poll(&mut completions), [second]);
+        append(&path, &vec![b'!'; MAX_RECORD_BYTES + 100]);
+        append(&path, format!("\n{attempt}\n").as_bytes());
+        assert_eq!(poll(&mut all), [attempt]);
+        assert!(poll(&mut completions).is_empty());
+    }
+
+    #[test]
+    fn receipt_follow_never_promotes_a_fragment_on_rotation_or_copytruncate() {
+        let fixture = tempfile::tempdir().unwrap();
+        let path = fixture.path().join("emergency.jsonl");
+        let torn = r#"{"event":"emergency_deletion","decision_id":"torn"}"#;
+        let intact = r#"{"event":"emergency_deletion","decision_id":"intact"}"#;
+        fs::write(&path, torn).unwrap();
+        let mut reader = ActivityLogReader::open_receipt(&path, None).unwrap();
+        assert!(tail(&mut reader, 10, true).is_empty());
+        fs::rename(&path, fixture.path().join("old")).unwrap();
+        fs::write(&path, format!("{intact}\n{torn}")).unwrap();
+        assert_eq!(poll(&mut reader), [intact]);
+        fs::write(&path, format!("{intact}\n")).unwrap();
+        assert_eq!(poll(&mut reader), [intact]);
+    }
+
+    #[test]
     fn tail_zero_follow_retains_split_utf8_record_until_completed() {
         let fixture = tempfile::tempdir().unwrap();
         let path = fixture.path().join("activity.jsonl");
@@ -743,11 +854,27 @@ mod tests {
         let text = format!("old\n{record}\nlast\n");
         let mut cursor = Cursor::new(text.as_bytes());
         assert_eq!(
-            tail_start(&mut cursor, text.len() as u64, 2, false, None).unwrap(),
+            tail_start(
+                &mut cursor,
+                text.len() as u64,
+                2,
+                false,
+                None,
+                LogSource::Activity
+            )
+            .unwrap(),
             4
         );
         assert_eq!(
-            tail_start(&mut cursor, text.len() as u64, usize::MAX, false, None).unwrap(),
+            tail_start(
+                &mut cursor,
+                text.len() as u64,
+                usize::MAX,
+                false,
+                None,
+                LogSource::Activity
+            )
+            .unwrap(),
             0,
         );
     }
@@ -758,13 +885,28 @@ mod tests {
         text.push_str("\nrecent\n");
         let mut cursor = Cursor::new(text.as_bytes());
         assert_eq!(
-            tail_start(&mut cursor, text.len() as u64, 1, false, None).unwrap(),
+            tail_start(
+                &mut cursor,
+                text.len() as u64,
+                1,
+                false,
+                None,
+                LogSource::Activity
+            )
+            .unwrap(),
             (MAX_RECORD_BYTES + 2) as u64,
         );
         assert_eq!(
-            tail_start(&mut cursor, text.len() as u64, 2, false, None)
-                .unwrap_err()
-                .kind(),
+            tail_start(
+                &mut cursor,
+                text.len() as u64,
+                2,
+                false,
+                None,
+                LogSource::Activity
+            )
+            .unwrap_err()
+            .kind(),
             io::ErrorKind::InvalidData,
         );
     }

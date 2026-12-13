@@ -64,6 +64,7 @@ impl Fixture {
             candidates,
             reclaim_progress: None,
             admitted_scanner: Arc::new(self.scanner.clone()),
+            admitted_scoring: Arc::new(ScoringConfig::default()),
             pressure_level: PressureLevel::Green,
             urgency: 0.5,
             scan_now: None,
@@ -239,8 +240,12 @@ fn filesystem_authority_survives_event_templates_and_dispatch() {
     assert!(!event_request.permits_reclaim_candidate(&unrelated));
     let mut candidates = vec![unrelated.clone(), admitted.clone()];
     let (send, receive) = bounded(1);
-    let executor_config = SharedExecutorConfig::new(false, 10, 0.5, 60, 3600, false, 0);
-    let mut dispatched = PassDispatch::default();
+    let scoring = ScoringConfig {
+        min_score: 0.5,
+        ..ScoringConfig::default()
+    };
+    let executor_config = SharedExecutorConfig::new(false, 10, &scoring, 60, 3600, false, 0);
+    let mut dispatched = PassDispatch::new(&scoring);
     assert!(dispatch_top_candidates(
         &mut candidates,
         &event_request,

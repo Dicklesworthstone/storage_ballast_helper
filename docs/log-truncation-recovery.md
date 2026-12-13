@@ -94,6 +94,6 @@ exits 4 after emitting the full report, retaining any successful results from
 independent paths. Dry-run errors also exit 4 because the preview is incomplete;
 preview counts never become completed mutation counts.
 
-The real-binary tests in `tests/cli_exit_codes.rs::truncate_logs` exercise
+The real-binary tests in the `truncate_logs` module of `tests/cli_exit_codes.rs` exercise
 these results, disabled-policy overrides, file preservation during previews,
 successful in-place truncation, and mixed successful and failed patterns.

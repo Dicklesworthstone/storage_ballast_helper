@@ -442,11 +442,69 @@ impl DiskRateEstimator {
         let changed = recent_rate.signum() != net_rate.signum()
             || recent_rate.abs() > 2.0 * net_rate.abs()
             || 2.0 * recent_rate.abs() < net_rate.abs();
-        Some(if consistent && changed {
-            recent_rate
-        } else {
-            net_rate
-        })
+        if !consistent || !changed {
+            return Some(net_rate);
+        }
+        // Three quiet windows usually mean a stop. A periodic builder can
+        // repeatedly pause that long while still filling the disk (bd-hosd).
+        if recent_rate >= 0.0 && 2.0 * recent_rate < net_rate && self.recurring_pause(net_rate) {
+            return Some(net_rate);
+        }
+        Some(recent_rate)
+    }
+
+    /// Retain the measured trend only while the current lull fits *both*
+    /// preceding write cycles. Each must have resumed after at least this
+    /// much quiet time and consumed at the long-window rate (within 2x).
+    /// A single burst, unobserved interval or recovery cannot establish it.
+    fn recurring_pause(&self, net_rate: f64) -> bool {
+        let Some(mut previous) = self.last else {
+            return false;
+        };
+        let mut quiet = Duration::ZERO;
+        let mut current_pause = Duration::ZERO;
+        let mut next_stop: Option<SampleState> = None;
+        let mut cycles = 0;
+        for &older in self.forecast_history.iter().rev() {
+            let newer = previous;
+            previous = older;
+            let elapsed = newer.at.duration_since(older.at);
+            if elapsed.is_zero() {
+                continue;
+            }
+            if elapsed > FORECAST_CHANGE_INTERVAL || older.free_bytes < newer.free_bytes {
+                return false;
+            }
+            let consumed = (older.free_bytes - newer.free_bytes) as f64;
+            if 2.0 * consumed < net_rate * elapsed.as_secs_f64() {
+                quiet += elapsed;
+                continue;
+            }
+            // Walking backwards, the first active interval after a run of
+            // quiet ones identifies the start of that pause.
+            if let Some(stop) = next_stop {
+                if quiet.is_zero() {
+                    continue;
+                }
+                let bytes = (newer.free_bytes - stop.free_bytes) as f64;
+                let seconds = stop.at.duration_since(newer.at).as_secs_f64();
+                if quiet < current_pause || !(0.5..=2.0).contains(&(bytes / seconds / net_rate)) {
+                    return false;
+                }
+                cycles += 1;
+                if cycles == 2 {
+                    return true;
+                }
+            } else {
+                if quiet < FORECAST_CHANGE_INTERVAL * 3 {
+                    return false;
+                }
+                current_pause = quiet;
+            }
+            next_stop = Some(newer);
+            quiet = Duration::ZERO;
+        }
+        false
     }
 
     /// A least-squares consumption slope over elapsed time. Integrate each
@@ -1379,6 +1437,62 @@ mod tests {
         assert_eq!(estimate.forecast_rate_bytes_per_second, Some(100_000_000.0));
         assert!((estimate.seconds_to_exhaustion - free as f64 / 100_000_000.0).abs() < 1e-6);
         assert!(estimate.seconds_to_exhaustion < 15.0 * 60.0);
+    }
+
+    #[test]
+    fn recurring_build_pauses_preserve_net_runway_until_the_writer_really_stops() {
+        // bd-hosd: a build disk already in Red alternates between heavy
+        // writes and whole quiet minutes. Track its time to exhaustion.
+        for background in [0, 512] {
+            let mut estimator = DiskRateEstimator::new(0.3, 0.1, 0.8, 5);
+            let start = Instant::now();
+            let mut free = 82_000_000_000;
+            let threshold = 90_000_000_000;
+            estimator.update(free, start, threshold);
+            // 30 s writing, 90 s quiet: 2.8 MB/s net, hours of runway.
+            for seconds in (5..=1800_u64).step_by(5) {
+                let writing = (seconds - 1) % 120 < 30;
+                free -= 5 * if writing { 11_200_000 } else { background };
+                let at = start + Duration::from_secs(seconds);
+                let estimate = estimator.update(free, at, threshold);
+                if seconds >= 900 {
+                    let realized = free as f64 / 2_800_000.0;
+                    assert!(
+                        (0.5..=2.0).contains(&(estimate.seconds_to_exhaustion / realized)),
+                        "at {seconds}s with background {background}: {estimate:?}"
+                    );
+                }
+            }
+
+            // A pause longer than the previous cycles is new evidence.
+            free -= 5 * background;
+            let stopped = estimator.update(free, start + Duration::from_secs(1805), threshold);
+            let rate = stopped.forecast_rate_bytes_per_second;
+            assert_eq!(rate, Some(background as f64));
+        }
+    }
+
+    #[test]
+    fn unmatched_pauses_cannot_turn_a_stopped_burst_into_sustained_drain() {
+        // One prior pause, or two followed by writes at incompatible rates.
+        let fast = 11_200_000;
+        for bursts in [[0, fast, fast], [fast, fast, 500_000]] {
+            let mut estimator = DiskRateEstimator::new(0.3, 0.1, 0.8, 5);
+            let start = Instant::now();
+            let mut free = 82_000_000_000;
+            let mut estimate = estimator.update(free, start, 0);
+            for (index, burst) in (0_u64..).zip(bursts) {
+                for offset in (5..=120_u64).step_by(5) {
+                    if offset <= 30 {
+                        free -= 5 * burst;
+                    }
+                    let seconds = index * 120 + offset;
+                    estimate = estimator.update(free, start + Duration::from_secs(seconds), 0);
+                }
+            }
+            assert_eq!(estimate.forecast_rate_bytes_per_second, Some(0.0));
+            assert!(estimate.seconds_to_exhaustion.is_infinite());
+        }
     }
 
     #[test]

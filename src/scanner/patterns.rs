@@ -9,6 +9,9 @@ use std::time::SystemTime;
 
 use crate::platform::cleanup_catalog::{self, CleanupConfidence, CleanupRule, ReclaimCommand};
 
+/// Pattern used for a verified SwiftPM build configuration.
+pub const SWIFTPM_BUILD_PRODUCTS: &str = "swiftpm-build-products";
+
 /// High-level artifact category used by the scorer and CLI reports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArtifactCategory {
@@ -80,6 +83,10 @@ pub struct StructuralSignals {
     pub has_fingerprint: bool,
     pub has_git: bool,
     pub has_cargo_toml: bool,
+    /// A direct Swift package manifest is source evidence, never affirmative
+    /// cache evidence. Walk admission must bind a physical regular manifest
+    /// before narrowing this container's protection to its source marker.
+    pub has_package_swift: bool,
     pub mostly_object_files: bool,
     /// A validated `CACHEDIR.TAG` file (per the Cache Directory Tagging
     /// Standard, <https://bford.info/cachedir/>) sits at this directory's root.
@@ -104,7 +111,7 @@ impl StructuralSignals {
     /// failed with `ModuleNotFoundError`.
     #[must_use]
     pub fn regenerable_cache_tag(&self) -> bool {
-        self.has_cachedir_tag && !self.has_pyvenv_cfg
+        self.has_cachedir_tag && !self.has_pyvenv_cfg && !self.has_package_swift
     }
 
     /// Returns true if the signals strongly indicate a build artifact directory
@@ -147,6 +154,18 @@ pub struct ArtifactClassification {
 }
 
 impl ArtifactClassification {
+    /// Cargo's completed unit witness proves regenerability, but says
+    /// nothing about writes to other units or generated outputs. An
+    /// incomplete activity sample cannot establish idleness for this layout.
+    #[must_use]
+    pub fn requires_complete_tree_activity(&self) -> bool {
+        matches!(
+            self.pattern_name.as_ref(),
+            crate::scanner::cargo_profile::PATTERN_NAME
+                | crate::scanner::cargo_profile::ROOT_PATTERN_NAME
+        )
+    }
+
     #[must_use]
     pub fn unknown() -> Self {
         Self {
@@ -165,9 +184,16 @@ pub struct OpaqueTreeClassification {
     pub disposition: OpaqueTreeDisposition,
     pub reason: Cow<'static, str>,
     pub classification: ArtifactClassification,
+    /// A generic cache tag changes traversal, while the caller's registry
+    /// still owns classification, including custom categories and policies.
+    pub registry_classification: bool,
     /// Newest tree mtime from the same complete inspection that classified it.
     /// A bounded follow-up sample must never replace this freshness evidence.
     pub tree_last_modified: Option<SystemTime>,
+    /// A required activity observation stopped before covering the tree.
+    /// Keep this state through queueing: elapsed time cannot turn missing
+    /// evidence into idleness. A complete reassessment clears the flag.
+    pub tree_activity_incomplete: bool,
 }
 
 impl OpaqueTreeClassification {
@@ -187,7 +213,9 @@ impl OpaqueTreeClassification {
                 structural_confidence: 1.0,
                 combined_confidence: confidence,
             },
+            registry_classification: false,
             tree_last_modified: None,
+            tree_activity_incomplete: false,
         }
     }
 
@@ -196,7 +224,9 @@ impl OpaqueTreeClassification {
             disposition: OpaqueTreeDisposition::ProtectedOpaque,
             reason: Cow::Borrowed(reason),
             classification: ArtifactClassification::unknown(),
+            registry_classification: false,
             tree_last_modified: None,
+            tree_activity_incomplete: false,
         }
     }
 
@@ -205,7 +235,32 @@ impl OpaqueTreeClassification {
             disposition: OpaqueTreeDisposition::SignalOnly,
             reason: Cow::Borrowed(reason),
             classification: ArtifactClassification::unknown(),
+            registry_classification: false,
             tree_last_modified: None,
+            tree_activity_incomplete: false,
+        }
+    }
+
+    /// Resolve a traversal-only cache hint using the same registry as ordinary
+    /// discovery. Explicit tool/layout classifications retain their authority.
+    #[must_use]
+    pub fn classify_with_registry(
+        &self,
+        registry: &ArtifactPatternRegistry,
+        path: &Path,
+        mut signals: StructuralSignals,
+    ) -> (ArtifactClassification, Option<SystemTime>) {
+        if self.registry_classification {
+            // Classification already verified this root tag and its complete
+            // immediate marker listing. A bounded size probe may stop before
+            // seeing the tag again; it must not discard that positive proof.
+            // Later veto evidence in `signals` still wins, and generic-tag
+            // authority is renewed at the final mutation boundary.
+            signals.has_cachedir_tag = true;
+            let (classification, modified) = registry.classify_with_freshness(path, signals);
+            (classification, modified.max(self.tree_last_modified))
+        } else {
+            (self.classification.clone(), self.tree_last_modified)
         }
     }
 }
@@ -230,11 +285,26 @@ pub fn classify_opaque_tree(
 /// enumerating siblings. Most rules need no parent manifest. Looking it up
 /// eagerly for every candidate in a wide root can make replay quadratic.
 pub(crate) fn classify_opaque_tree_at(path: &Path) -> Option<OpaqueTreeClassification> {
-    classify_opaque_tree_with_context(path, || {
+    let opaque = classify_opaque_tree_with_context(path, || {
         crate::scanner::walker::opaque_context_for_path(path)
-    })
+    });
+    // A pre-scan or replay nomination can hide its store ancestry behind a
+    // parent alias. Resolve only a positive opaque nomination; ordinary
+    // registry/scoring observations keep their metadata-free name fast path.
+    if opaque
+        .as_ref()
+        .is_some_and(|tree| tree.disposition == OpaqueTreeDisposition::CandidateOpaque)
+        && std::fs::canonicalize(path)
+            .is_ok_and(|resolved| within_protected_swiftpm_store(&resolved))
+    {
+        return Some(OpaqueTreeClassification::protected(
+            "SwiftPM dependency storage is outside the product directory",
+        ));
+    }
+    opaque
 }
 
+#[allow(clippy::too_many_lines)]
 fn classify_opaque_tree_with_context(
     path: &Path,
     context: impl FnOnce() -> OpaqueTreeContext,
@@ -270,6 +340,23 @@ fn classify_opaque_tree_with_context(
         return Some(OpaqueTreeClassification::protected(
             "uv cache entry content is installed packages, managed by uv",
         ));
+    }
+    if within_protected_swiftpm_store(path) {
+        return Some(OpaqueTreeClassification::protected(
+            "SwiftPM dependency storage is outside the product directory",
+        ));
+    }
+
+    if let Some(opaque) = classify_swiftpm_tree(path) {
+        return Some(opaque);
+    }
+
+    if let Some(opaque) = classify_cargo_unit_profile(path) {
+        return Some(opaque);
+    }
+
+    if let Some(opaque) = classify_cargo_unit_build_root(path) {
+        return Some(opaque);
     }
 
     // A relocated CARGO_INCREMENTAL root has neither Cargo's target markers
@@ -365,7 +452,158 @@ fn classify_opaque_tree_with_context(
         }
     }
 
-    None
+    classify_tagged_cache_tree(path)
+}
+
+/// A tagged cache with an arbitrary name is the same reclaim unit as a named
+/// target. Ordinary descent leaves unfinished descendants behind in bounded
+/// passes, which prevents admitting the tagged root even after discovering it.
+/// Keep the registry's category and confidence; only the traversal changes.
+/// Explicit protected/signal-only rules above still take precedence.
+fn classify_tagged_cache_tree(path: &Path) -> Option<OpaqueTreeClassification> {
+    if !crate::scanner::walker::is_valid_cachedir_tag(&path.join("CACHEDIR.TAG")) {
+        return None;
+    }
+    // A tag may coexist with a real source tree or a uv virtual environment.
+    // Read every immediate name before pruning, with a bounded allowance and
+    // the same conservative marker spelling as replay. An incomplete listing
+    // keeps ordinary traversal; it cannot prove those markers absent.
+    let mut remaining = 4096usize;
+    let signals = crate::scanner::walker::read_structural_signals_while(path, || {
+        let permitted = remaining > 0;
+        remaining = remaining.saturating_sub(1);
+        permitted
+    })
+    .ok()?;
+    if !signals.regenerable_cache_tag()
+        || signals.has_git
+        || signals.has_cargo_toml
+        || signals.has_package_swift
+    {
+        return None;
+    }
+    let classification = ArtifactPatternRegistry::default().classify(path, signals);
+    if classification.category == ArtifactCategory::Unknown {
+        return None;
+    }
+    Some(OpaqueTreeClassification {
+        disposition: OpaqueTreeDisposition::CandidateOpaque,
+        reason: "validated cache tag without source or virtual-environment markers".into(),
+        classification,
+        registry_classification: true,
+        tree_last_modified: None,
+        tree_activity_incomplete: false,
+    })
+}
+
+/// SwiftPM keeps dependency checkouts, repositories and its build databases
+/// alongside the compiled products. Only a configuration's products are an
+/// opaque candidate. A plugin-tools.db at the workspace root consequently
+/// cannot masquerade as a database inside a compiled product.
+pub(super) fn classify_swiftpm_tree(path: &Path) -> Option<OpaqueTreeClassification> {
+    let name = path.file_name()?.to_str()?;
+    let is_products = matches!(name, "debug" | "release");
+    let workspace = match name {
+        ".build" => path,
+        "checkouts" | "repositories" | "artifacts" | "plugins" => path.parent()?,
+        "debug" | "release" => path.parent()?.parent()?,
+        _ => return None,
+    };
+    if workspace.file_name()? != ".build" {
+        return None;
+    }
+
+    let real_file = |file: &Path| file.symlink_metadata().is_ok_and(|meta| meta.is_file());
+    let real_dir = |dir: &Path| dir.symlink_metadata().is_ok_and(|meta| meta.is_dir());
+    if !real_dir(workspace) || !real_file(&workspace.parent()?.join("Package.swift")) {
+        return None;
+    }
+    if name == ".build" {
+        return Some(OpaqueTreeClassification::signal_only(
+            "SwiftPM workspace contains both build products and dependency state",
+        ));
+    }
+    if !is_products {
+        return Some(OpaqueTreeClassification::protected(
+            "SwiftPM dependency or plugin storage is outside the product directory",
+        ));
+    }
+    let triple = path.parent()?;
+    let triple_name = triple.file_name()?.to_str()?;
+    if triple_name.split('-').count() < 3
+        || !real_dir(triple)
+        || !real_dir(path)
+        || !real_file(&workspace.join(format!("{name}.yaml")))
+        || !real_file(&path.join("description.json"))
+    {
+        return None;
+    }
+    Some(OpaqueTreeClassification::candidate(
+        "SwiftPM build configuration with a package manifest, build plan and product description",
+        SWIFTPM_BUILD_PRODUCTS,
+        ArtifactCategory::BuildOutput,
+        0.93,
+    ))
+}
+
+/// A narrow source-store boundary, independent of the configured scan root.
+/// Ordinary ancestor names require no filesystem probes; only a SwiftPM
+/// dependency directory immediately under `.build` needs its manifest proof.
+pub(crate) fn within_protected_swiftpm_store(path: &Path) -> bool {
+    path.ancestors().any(|ancestor| {
+        matches!(
+            ancestor.file_name().and_then(|name| name.to_str()),
+            Some("checkouts" | "repositories" | "artifacts" | "plugins")
+        ) && ancestor
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|name| name == ".build")
+            && classify_swiftpm_tree(ancestor)
+                .is_some_and(|tree| tree.disposition == OpaqueTreeDisposition::ProtectedOpaque)
+    })
+}
+
+fn classify_cargo_unit_profile(path: &Path) -> Option<OpaqueTreeClassification> {
+    crate::scanner::cargo_profile::is_profile(path).then(|| {
+        OpaqueTreeClassification::candidate(
+            "Cargo build profile with a build lock and completed unit fingerprint",
+            crate::scanner::cargo_profile::PATTERN_NAME,
+            ArtifactCategory::RustTarget,
+            0.95,
+        )
+    })
+}
+
+fn classify_cargo_unit_build_root(path: &Path) -> Option<OpaqueTreeClassification> {
+    use crate::scanner::cargo_profile::BuildRootKind;
+
+    let kind = crate::scanner::cargo_profile::build_root_kind(path);
+    if kind.is_none() && !crate::scanner::cargo_profile::is_shared_target_container(path) {
+        return None;
+    }
+    // Parent aliases are allowed by the physical layout proof. They cannot
+    // hide the dependency-store boundary of the actual candidate, however.
+    let resolved = std::fs::canonicalize(path).ok()?;
+    if is_cargo_registry_internal_path(&resolved)
+        || is_uv_cache_internal_path(&resolved)
+        || within_protected_swiftpm_store(&resolved)
+    {
+        return None;
+    }
+    if kind != Some(BuildRootKind::SingleProfile) {
+        let mut opaque = OpaqueTreeClassification::signal_only(
+            "Cargo profiles are independent reclaim units inside this shared build container",
+        );
+        opaque.classification.pattern_name =
+            Cow::Borrowed(crate::scanner::cargo_profile::CONTAINER_PATTERN_NAME);
+        return Some(opaque);
+    }
+    Some(OpaqueTreeClassification::candidate(
+        "Pure Cargo build root with compiler metadata and a completed unit profile",
+        crate::scanner::cargo_profile::ROOT_PATTERN_NAME,
+        ArtifactCategory::RustTarget,
+        0.95,
+    ))
 }
 
 fn classify_rustc_incremental_cache(path: &Path) -> Option<OpaqueTreeClassification> {
@@ -671,8 +909,33 @@ pub(crate) fn is_obvious_build_artifact_basename_given(path: &Path, cargo_eviden
         return false;
     };
 
+    // Cargo supports custom profile names and independently located build
+    // directories. A whole root also needs its complete purity proof; one
+    // valid child cannot make an arbitrary parent disposable. Legacy profiles
+    // below a shared root need their own bound marker and parent-purity proof.
+    if !is_cargo_registry_internal_path(path)
+        && !is_uv_cache_internal_path(path)
+        && !within_protected_swiftpm_store(path)
+        && (crate::scanner::cargo_profile::is_profile(path)
+            || crate::scanner::cargo_profile::owned_profile_root(path).is_some()
+            || classify_cargo_unit_build_root(path)
+                .is_some_and(|tree| tree.disposition == OpaqueTreeDisposition::CandidateOpaque))
+    {
+        return true;
+    }
+
     if is_obvious_artifact_name(name) {
         return cargo_evidence || is_corroborated_artifact_dir(path, name);
+    }
+
+    // SwiftPM's workspace mixes compiled products with dependency sources and
+    // databases. Only a product leaf whose manifest, plan and description still
+    // verify can cross this floor; the executor repeats the live proof.
+    if matches!(name, "debug" | "release")
+        && classify_swiftpm_tree(path)
+            .is_some_and(|tree| tree.disposition == OpaqueTreeDisposition::CandidateOpaque)
+    {
+        return true;
     }
 
     // Build-profile, output, and target-triple subdirectories produced by cargo or
@@ -871,13 +1134,20 @@ fn is_temp_root_dir(path: &Path) -> bool {
 }
 
 fn is_tmp_like_path(path: &Path) -> bool {
-    ["/tmp", "/var/tmp", "/data/tmp", "/private/tmp"]
-        .iter()
-        .any(|root| {
-            let root = Path::new(root);
-            path == root || path.starts_with(root)
-        })
-        || is_darwin_user_temp_path(path)
+    // `/private/var/tmp` is how macOS spells `/var/tmp` once resolved, and the
+    // form sbh's macOS scanner roots use; is_temp_root_dir already lists it.
+    [
+        "/tmp",
+        "/var/tmp",
+        "/data/tmp",
+        "/private/tmp",
+        "/private/var/tmp",
+    ]
+    .iter()
+    .any(|root| {
+        let root = Path::new(root);
+        path == root || path.starts_with(root)
+    }) || is_darwin_user_temp_path(path)
 }
 
 /// Anything inside a macOS per-user temp dir, `$TMPDIR` =
@@ -1198,6 +1468,7 @@ impl ArtifactPatternRegistry {
             .0
     }
 
+    #[allow(clippy::too_many_lines)]
     fn classify_with_cleanup_rules_inner(
         &self,
         path: &Path,
@@ -1211,7 +1482,10 @@ impl ArtifactPatternRegistry {
         // Crate source unpacked under a cargo store is never an artifact,
         // whatever its basename looks like (`target-triple-1.0.0`), and
         // neither is a package uv unpacked or installed in its cache.
-        if is_cargo_registry_internal_path(path) || is_uv_cache_internal_path(path) {
+        if is_cargo_registry_internal_path(path)
+            || is_uv_cache_internal_path(path)
+            || within_protected_swiftpm_store(path)
+        {
             return (ArtifactClassification::unknown(), None);
         }
         let normalized = name_os.to_string_lossy().to_lowercase();
@@ -1219,11 +1493,35 @@ impl ArtifactPatternRegistry {
             return (ArtifactClassification::unknown(), None);
         }
 
+        if let Some(opaque) = classify_swiftpm_tree(path) {
+            return (opaque.classification, None);
+        }
+
+        if !signals.has_git
+            && !signals.has_cargo_toml
+            && !signals.has_package_swift
+            && signals.has_build
+            && let Some(opaque) = classify_cargo_unit_profile(path)
+        {
+            return (opaque.classification, None);
+        }
+
+        // Target-only discovery can nominate a tagless root from its compiler
+        // metadata. Its unit fingerprints belong to child profiles, sometimes
+        // below a target triple, beyond the walker's shallow marker sample.
+        if let Some(opaque) = classify_cargo_unit_build_root(path)
+            && (opaque.disposition == OpaqueTreeDisposition::SignalOnly
+                || (!signals.has_git && !signals.has_cargo_toml && !signals.has_package_swift))
+        {
+            return (opaque.classification, None);
+        }
+
         // The legacy walker and direct registry callers need the same
         // structural rescue as opaque discovery. Source evidence remains a
         // veto even if a caller supplies signals from an earlier observation.
         if !signals.has_git
             && !signals.has_cargo_toml
+            && !signals.has_package_swift
             && let Some(opaque) = classify_rustc_incremental_cache(path)
         {
             return (opaque.classification, opaque.tree_last_modified);
@@ -1507,7 +1805,7 @@ fn cleanup_rule_category(rule: &CleanupRule) -> ArtifactCategory {
 }
 
 fn structural_score(category: ArtifactCategory, signals: StructuralSignals) -> f64 {
-    if signals.has_git {
+    if signals.has_git || signals.has_package_swift {
         return 0.0;
     }
     // A validated CACHEDIR.TAG at the root is a definitive, name-independent
@@ -2115,6 +2413,362 @@ mod tests {
     use crate::platform::{linux, macos};
     use std::path::{Path, PathBuf};
 
+    fn cargo_unit_profile(parent: &Path, name: &str) -> PathBuf {
+        let root = parent.join(name);
+        let unit = root.join("build/example/0123456789abcdef");
+        std::fs::create_dir_all(unit.join("out")).unwrap();
+        std::fs::create_dir_all(unit.join("fingerprint")).unwrap();
+        std::fs::write(root.join(".cargo-build-lock"), "").unwrap();
+        std::fs::write(unit.join("fingerprint/lib-example"), "0123456789abcdef").unwrap();
+        std::fs::write(unit.join("fingerprint/lib-example.json"), "{}").unwrap();
+        root
+    }
+
+    #[test]
+    fn cargo_unit_profiles_share_live_registry_opaque_and_source_floor_proof() {
+        let temp = tempfile::tempdir().unwrap();
+        let registry = ArtifactPatternRegistry::default();
+        for name in [
+            "debug",
+            "release",
+            "custom-ci",
+            "build",
+            "aarch64-apple-darwin/custom-ci",
+        ] {
+            let root = cargo_unit_profile(temp.path(), name);
+            let signals = crate::scanner::walker::structural_signals_for_path(&root);
+            assert!(signals.has_build);
+            assert!(!signals.has_deps && !signals.has_fingerprint && !signals.has_incremental);
+            let classification = registry.classify(&root, signals);
+            assert_eq!(
+                classification.pattern_name,
+                crate::scanner::cargo_profile::PATTERN_NAME
+            );
+            assert_eq!(classification.category, ArtifactCategory::RustTarget);
+            let opaque = classify_opaque_tree(&root, OpaqueTreeContext::default()).unwrap();
+            assert_eq!(opaque.disposition, OpaqueTreeDisposition::CandidateOpaque);
+            assert_eq!(opaque.classification, classification);
+            assert!(is_obvious_build_artifact_basename(&root));
+            std::fs::rename(root.join(".cargo-build-lock"), root.join("old-lock")).unwrap();
+            assert_ne!(
+                registry.classify(&root, signals).pattern_name,
+                crate::scanner::cargo_profile::PATTERN_NAME
+            );
+        }
+    }
+
+    #[test]
+    fn cargo_unit_layout_does_not_override_dependency_storage_or_source_markers() {
+        let temp = tempfile::tempdir().unwrap();
+        let registry = ArtifactPatternRegistry::default();
+        for store in [
+            ".cargo/registry/src/index/package",
+            ".build/checkouts/dependency",
+        ] {
+            std::fs::write(temp.path().join("Package.swift"), "// package").unwrap();
+            let root = cargo_unit_profile(&temp.path().join(store), "custom-profile");
+            let signals = crate::scanner::walker::structural_signals_for_path(&root);
+            assert_eq!(
+                registry.classify(&root, signals).category,
+                ArtifactCategory::Unknown
+            );
+            assert_eq!(
+                classify_opaque_tree(&root, OpaqueTreeContext::default())
+                    .unwrap()
+                    .disposition,
+                OpaqueTreeDisposition::ProtectedOpaque
+            );
+            assert!(!is_obvious_build_artifact_basename(&root));
+        }
+        let root = cargo_unit_profile(temp.path(), "source-profile");
+        std::fs::write(root.join("Cargo.toml"), "[package]").unwrap();
+        let signals = crate::scanner::walker::structural_signals_for_path(&root);
+        assert_ne!(
+            registry.classify(&root, signals).pattern_name,
+            crate::scanner::cargo_profile::PATTERN_NAME
+        );
+        assert!(!is_obvious_build_artifact_basename(&root));
+    }
+
+    #[test]
+    fn tagless_cargo_roots_share_live_classification_without_synthetic_markers() {
+        use crate::scanner::scoring::{ArtifactCertainty, classify_certainty};
+
+        let temp = tempfile::tempdir().unwrap();
+        let registry = ArtifactPatternRegistry::default();
+        for (index, profile) in ["debug", "release", "x86_64-unknown-linux-gnu/release-lto"]
+            .into_iter()
+            .enumerate()
+        {
+            let root = temp.path().join(format!("shared-output-{index}"));
+            cargo_unit_profile(&root, profile);
+            std::fs::write(root.join(".rustc_info.json"), "{}").unwrap();
+            // A triple's unit fingerprints lie beyond the shallow walker
+            // sample. The classifier must establish its own physical proof.
+            let signals = StructuralSignals::default();
+            let classification = registry.classify(&root, signals);
+            assert_eq!(
+                classification.pattern_name,
+                crate::scanner::cargo_profile::ROOT_PATTERN_NAME
+            );
+            assert_eq!(classification.category, ArtifactCategory::RustTarget);
+            assert_eq!(
+                classify_certainty(&classification, signals, 0.4),
+                ArtifactCertainty::Definite
+            );
+            assert_eq!(
+                classify_opaque_tree(&root, OpaqueTreeContext::default())
+                    .unwrap()
+                    .classification,
+                classification
+            );
+            assert!(is_obvious_build_artifact_basename(&root));
+            let mut name_only = classification;
+            name_only.structural_confidence = 0.0;
+            assert_ne!(
+                classify_certainty(&name_only, signals, 0.4),
+                ArtifactCertainty::Definite
+            );
+
+            // One valid child must not grant permission over a mixed parent.
+            std::fs::write(root.join("benchmark-results.txt"), "keep this evidence").unwrap();
+            assert_ne!(
+                registry.classify(&root, signals).pattern_name,
+                crate::scanner::cargo_profile::ROOT_PATTERN_NAME
+            );
+            assert!(!is_obvious_build_artifact_basename(&root));
+        }
+    }
+
+    #[test]
+    fn shared_cargo_containers_precede_target_names_and_cache_tags() {
+        let temp = tempfile::tempdir().unwrap();
+        let registry = ArtifactPatternRegistry::default();
+        for (index, (first, second)) in [
+            ("release", "debug"),
+            ("wasm32-wasip1/release", "wasm32-wasip1/debug"),
+            ("release", "aarch64-apple-darwin/debug"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for (name, tagged) in [("shared-output", false), ("target", false), ("cache", true)] {
+                let root = temp.path().join(index.to_string()).join(name);
+                cargo_unit_profile(&root, first);
+                cargo_unit_profile(&root, second);
+                std::fs::write(root.join(".rustc_info.json"), "{}").unwrap();
+                if tagged {
+                    std::fs::write(
+                        root.join("CACHEDIR.TAG"),
+                        "Signature: 8a477f597d28d172789f06886806bc55\n",
+                    )
+                    .unwrap();
+                }
+                let mut containers = vec![root.clone()];
+                for profile in [first, second] {
+                    if let Some((triple, _)) = profile.split_once('/') {
+                        containers.push(root.join(triple));
+                    }
+                }
+                for container in containers {
+                    let opaque =
+                        classify_opaque_tree(&container, OpaqueTreeContext::default()).unwrap();
+                    assert_eq!(opaque.disposition, OpaqueTreeDisposition::SignalOnly);
+                    assert_eq!(
+                        opaque.classification.pattern_name,
+                        crate::scanner::cargo_profile::CONTAINER_PATTERN_NAME
+                    );
+                    let signals = crate::scanner::walker::structural_signals_for_path(&container);
+                    let classification = registry.classify(&container, signals);
+                    assert_eq!(classification.category, ArtifactCategory::Unknown);
+                    assert_eq!(
+                        classification.pattern_name,
+                        crate::scanner::cargo_profile::CONTAINER_PATTERN_NAME
+                    );
+                    assert!(
+                        crate::scanner::walker::classify_dir_as_walked(
+                            &registry, &container, signals,
+                        )
+                        .is_none()
+                    );
+                }
+                for profile in [first, second] {
+                    let profile = root.join(profile);
+                    assert_eq!(
+                        classify_opaque_tree(&profile, OpaqueTreeContext::default())
+                            .unwrap()
+                            .classification
+                            .pattern_name,
+                        crate::scanner::cargo_profile::PATTERN_NAME
+                    );
+                }
+                if name == "shared-output" {
+                    assert!(!is_obvious_build_artifact_basename(&root));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tagless_cargo_root_proof_cannot_cross_dependency_store_boundaries() {
+        let temp = tempfile::tempdir().unwrap();
+        let registry = ArtifactPatternRegistry::default();
+        std::fs::write(temp.path().join("Package.swift"), "// package").unwrap();
+        for store in [
+            ".cargo/registry/src/index/package",
+            ".build/checkouts/dependency",
+            "uv/archive-v0/package",
+        ] {
+            let root = temp.path().join(store).join("shared-output");
+            cargo_unit_profile(&root, "release");
+            std::fs::write(root.join(".rustc_info.json"), "{}").unwrap();
+            assert_eq!(
+                registry
+                    .classify(&root, StructuralSignals::default())
+                    .category,
+                ArtifactCategory::Unknown
+            );
+            assert_eq!(
+                classify_opaque_tree(&root, OpaqueTreeContext::default())
+                    .unwrap()
+                    .disposition,
+                OpaqueTreeDisposition::ProtectedOpaque
+            );
+            assert!(!is_obvious_build_artifact_basename(&root));
+            #[cfg(unix)]
+            {
+                let alias = temp.path().join(format!("alias-{}", store.len()));
+                std::os::unix::fs::symlink(root.parent().unwrap(), &alias).unwrap();
+                let aliased = alias.join("shared-output");
+                assert_ne!(
+                    registry
+                        .classify(&aliased, StructuralSignals::default())
+                        .pattern_name,
+                    crate::scanner::cargo_profile::ROOT_PATTERN_NAME
+                );
+                assert!(!is_obvious_build_artifact_basename(&aliased));
+                assert!(
+                    classify_opaque_tree(&aliased, OpaqueTreeContext::default())
+                        .is_none_or(|opaque| opaque.classification.pattern_name
+                            != crate::scanner::cargo_profile::ROOT_PATTERN_NAME)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_cargo_profiles_keep_their_existing_classification_and_reclaim_decision() {
+        use crate::scanner::scoring::{
+            ActiveReferenceSummary, ArtifactCertainty, CandidateInput, DecisionAction,
+            ScoringEngine,
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("release");
+        for marker in [".fingerprint", "deps", "incremental", "build"] {
+            std::fs::create_dir_all(root.join(marker)).unwrap();
+        }
+        let signals = crate::scanner::walker::structural_signals_for_path(&root);
+        let classification = ArtifactPatternRegistry::default().classify(&root, signals);
+        assert_eq!(classification.pattern_name, "structural-rust-target");
+        assert_eq!(classification.category, ArtifactCategory::RustTarget);
+        let input = CandidateInput {
+            path: root,
+            size_bytes: 1024 * 1024 * 1024,
+            age: std::time::Duration::from_hours(48),
+            classification,
+            signals,
+            active_references: ActiveReferenceSummary::default(),
+            is_open: false,
+            excluded: false,
+        };
+        let config = crate::core::config::ScoringConfig::default();
+        for maintenance in [false, true] {
+            let mut engine = ScoringEngine::from_config(&config, 30);
+            engine.set_maintenance_pass(maintenance);
+            let score = engine.score_candidate(&input, 0.0);
+            assert!(!score.vetoed);
+            assert_eq!(score.decision.certainty, ArtifactCertainty::Definite);
+            assert_eq!(score.decision.action, DecisionAction::Delete);
+        }
+    }
+
+    #[test]
+    fn legacy_owned_profiles_share_the_live_protected_source_floor() {
+        use crate::scanner::cargo_profile::{BuildRootKind, build_root_kind};
+        use std::fs;
+
+        let temp = tempfile::tempdir().unwrap();
+        for (profile_index, relative) in ["release", "release-lto", "wasm32-wasip1/release-lto"]
+            .into_iter()
+            .enumerate()
+        {
+            for (index, change) in ["parent-notes", "sibling-source", "profile-source", "marker"]
+                .into_iter()
+                .enumerate()
+            {
+                let root = temp
+                    .path()
+                    .join(format!("shared-output-{profile_index}-{index}"));
+                cargo_unit_profile(&root, "debug");
+                let legacy = root.join(relative);
+                fs::create_dir_all(legacy.join("deps")).unwrap();
+                fs::create_dir(legacy.join(".fingerprint")).unwrap();
+                fs::write(root.join(".rustc_info.json"), "{}").unwrap();
+                assert_eq!(build_root_kind(&root), Some(BuildRootKind::SharedProfiles));
+                let signals = crate::scanner::walker::structural_signals_for_path(&legacy);
+                assert_eq!(
+                    ArtifactPatternRegistry::default()
+                        .classify(&legacy, signals)
+                        .pattern_name,
+                    "structural-rust-target"
+                );
+                // This is the exact live carve-out used by the hardcoded
+                // /data/projects, /home/*/projects and /Users/*/projects floor.
+                // The owning shared root receives no deletion permission.
+                for cargo_evidence in [false, true] {
+                    assert!(is_obvious_build_artifact_basename_given(
+                        &legacy,
+                        cargo_evidence
+                    ));
+                    assert!(!is_obvious_build_artifact_basename_given(
+                        &root,
+                        cargo_evidence
+                    ));
+                }
+                match change {
+                    "parent-notes" => fs::write(root.join("notes.txt"), "keep").unwrap(),
+                    "sibling-source" => {
+                        fs::write(root.join("debug/Cargo.toml"), "[package]").unwrap();
+                    }
+                    "profile-source" => fs::write(legacy.join("Cargo.toml"), "[package]").unwrap(),
+                    "marker" => {
+                        fs::rename(legacy.join("deps"), legacy.join("former-deps")).unwrap();
+                    }
+                    _ => unreachable!(),
+                }
+                for cargo_evidence in [false, true] {
+                    assert!(!is_obvious_build_artifact_basename_given(
+                        &legacy,
+                        cargo_evidence
+                    ));
+                }
+            }
+        }
+        for root in [
+            "/data/projects",
+            "/home/operator/projects",
+            "/Users/operator/projects",
+        ] {
+            for profile in ["release", "release-lto"] {
+                let unproved = Path::new(root).join("unproved-shared-output").join(profile);
+                assert!(crate::scanner::deletion::is_hardcoded_source_tree_given(
+                    &unproved, true
+                ));
+            }
+        }
+    }
+
     #[test]
     fn only_manifest_dependent_opaque_rules_inspect_the_parent() {
         use super::classify_opaque_tree_with_context;
@@ -2333,6 +2987,37 @@ mod tests {
     }
 
     #[test]
+    fn swift_package_source_signal_survives_serialization_and_defeats_cache_tags() {
+        let legacy: StructuralSignals =
+            serde_json::from_str(r#"{"has_cachedir_tag":true}"#).unwrap();
+        assert!(!legacy.has_package_swift);
+        assert!(legacy.regenerable_cache_tag());
+        let source = StructuralSignals {
+            has_package_swift: true,
+            ..legacy
+        };
+        assert!(!source.regenerable_cache_tag());
+        assert!(!source.has_strong_signal());
+        assert_eq!(structural_score(ArtifactCategory::CacheDir, source), 0.0);
+        let encoded = serde_json::to_string(&source).unwrap();
+        assert_eq!(
+            serde_json::from_str::<StructuralSignals>(&encoded).unwrap(),
+            source
+        );
+
+        let temporary = tempfile::tempdir().unwrap();
+        let package = temporary.path().join("package");
+        std::fs::create_dir(&package).unwrap();
+        std::fs::write(package.join("Package.swift"), "// package\n").unwrap();
+        std::fs::write(
+            package.join("CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        )
+        .unwrap();
+        assert!(super::classify_tagged_cache_tree(&package).is_none());
+    }
+
+    #[test]
     fn cachedir_tag_rescues_arbitrarily_named_dir_as_cachedir() {
         let registry = ArtifactPatternRegistry::default();
         // A name that matches no artifact pattern, but the dir carries a
@@ -2390,6 +3075,126 @@ mod tests {
     }
 
     #[test]
+    fn opaque_tagged_caches_keep_registry_categories_and_prior_boundaries() {
+        use std::fs;
+        const TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n";
+        let tmp = tempfile::tempdir_in("/tmp").unwrap();
+        let registry = ArtifactPatternRegistry::default();
+        for (name, category) in [
+            ("unfamiliar-store", ArtifactCategory::CacheDir),
+            (".pytest_cache", ArtifactCategory::PythonCache),
+        ] {
+            let path = tmp.path().join(name);
+            fs::create_dir(&path).unwrap();
+            fs::write(path.join("CACHEDIR.TAG"), TAG).unwrap();
+            let expected = registry.classify(
+                &path,
+                StructuralSignals {
+                    has_cachedir_tag: true,
+                    ..StructuralSignals::default()
+                },
+            );
+            let opaque = classify_opaque_tree(&path, OpaqueTreeContext::default()).unwrap();
+            assert_eq!(opaque.disposition, OpaqueTreeDisposition::CandidateOpaque);
+            assert_eq!(opaque.classification, expected);
+            assert_eq!(opaque.classification.category, category);
+            assert!(opaque.registry_classification);
+            let custom = registry.clone().with_custom(vec![CustomPattern {
+                name: "operator-cache-policy".into(),
+                needle: name.into(),
+                confidence: 0.99,
+                category: ArtifactCategory::AgentWorkspace,
+            }]);
+            let signals = StructuralSignals {
+                has_cachedir_tag: true,
+                ..StructuralSignals::default()
+            };
+            let resolved = opaque.classify_with_registry(&custom, &path, signals).0;
+            assert_eq!(resolved, custom.classify(&path, signals));
+            assert_eq!(resolved.category, ArtifactCategory::AgentWorkspace);
+        }
+        let target = tmp.path().join("target");
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("CACHEDIR.TAG"), TAG).unwrap();
+        let opaque = classify_opaque_tree(&target, OpaqueTreeContext::default()).unwrap();
+        assert!(!opaque.registry_classification);
+        let custom = registry.with_custom(vec![CustomPattern {
+            name: "operator-target-pattern".into(),
+            needle: "target".into(),
+            confidence: 0.99,
+            category: ArtifactCategory::AgentWorkspace,
+        }]);
+        assert_eq!(
+            opaque
+                .classify_with_registry(&custom, &target, StructuralSignals::default())
+                .0,
+            opaque.classification,
+            "existing explicit opaque layout rules retain their classification"
+        );
+        for name in [".venv", "vendor", ".cargo"] {
+            let path = tmp.path().join(name);
+            fs::create_dir(&path).unwrap();
+            fs::write(path.join("CACHEDIR.TAG"), TAG).unwrap();
+            assert_eq!(
+                classify_opaque_tree(&path, OpaqueTreeContext::default())
+                    .unwrap()
+                    .disposition,
+                OpaqueTreeDisposition::SignalOnly,
+                "a tag must not override the existing boundary for {name}"
+            );
+        }
+        let internal = tmp.path().join(".cargo/registry/src/unfamiliar-store");
+        fs::create_dir_all(&internal).unwrap();
+        fs::write(internal.join("CACHEDIR.TAG"), TAG).unwrap();
+        assert_eq!(
+            classify_opaque_tree(&internal, OpaqueTreeContext::default())
+                .unwrap()
+                .disposition,
+            OpaqueTreeDisposition::ProtectedOpaque
+        );
+    }
+
+    #[test]
+    fn opaque_cache_tag_never_hides_a_source_root_venv_or_incomplete_listing() {
+        use std::fs;
+        const TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n";
+        let tmp = tempfile::tempdir_in("/tmp").unwrap();
+        for (index, marker) in [".git", "Cargo.toml", "pyvenv.cfg", "PYVENV.CFG"]
+            .into_iter()
+            .enumerate()
+        {
+            let path = tmp.path().join(format!("unfamiliar-{index}"));
+            fs::create_dir(&path).unwrap();
+            fs::write(path.join("CACHEDIR.TAG"), TAG).unwrap();
+            fs::write(path.join(marker), "present").unwrap();
+            assert!(
+                classify_opaque_tree(&path, OpaqueTreeContext::default()).is_none(),
+                "{marker} must retain ordinary discovery of safe descendants"
+            );
+        }
+        let wide = tmp.path().join("unfamiliar-wide");
+        fs::create_dir(&wide).unwrap();
+        fs::write(wide.join("CACHEDIR.TAG"), TAG).unwrap();
+        for index in 0..4096 {
+            fs::write(wide.join(format!("entry-{index:04}")), []).unwrap();
+        }
+        assert!(classify_opaque_tree(&wide, OpaqueTreeContext::default()).is_none());
+
+        let invalid = tmp.path().join("unfamiliar-invalid");
+        fs::create_dir(&invalid).unwrap();
+        fs::write(invalid.join("CACHEDIR.TAG"), "not a cache tag").unwrap();
+        assert!(classify_opaque_tree(&invalid, OpaqueTreeContext::default()).is_none());
+        #[cfg(unix)]
+        {
+            let linked = tmp.path().join("unfamiliar-linked");
+            fs::create_dir(&linked).unwrap();
+            std::os::unix::fs::symlink(wide.join("CACHEDIR.TAG"), linked.join("CACHEDIR.TAG"))
+                .unwrap();
+            assert!(classify_opaque_tree(&linked, OpaqueTreeContext::default()).is_none());
+        }
+    }
+
+    #[test]
     fn target_underscore_prefix_classifies_as_rust_target() {
         let registry = ArtifactPatternRegistry::default();
         let classification = registry.classify(
@@ -2412,6 +3217,240 @@ mod tests {
             registry.classify(Path::new("node_modules"), StructuralSignals::default());
         assert_eq!(classification.category, ArtifactCategory::NodeModules);
         assert!(classification.combined_confidence > 0.60);
+    }
+
+    #[test]
+    fn swiftpm_reports_product_directories_apart_from_workspace_databases_and_checkouts() {
+        use std::fs;
+
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join(".build");
+        let triple = workspace.join("arm64-apple-macosx");
+        let products = triple.join("debug");
+        fs::create_dir_all(&products).unwrap();
+        fs::write(
+            temp.path().join("Package.swift"),
+            "// swift-tools-version: 6.0",
+        )
+        .unwrap();
+        fs::write(workspace.join("plugin-tools.db"), "").unwrap();
+        fs::write(workspace.join("debug.yaml"), "").unwrap();
+        fs::write(products.join("description.json"), "{}").unwrap();
+        let classify = |path: &Path| classify_opaque_tree(path, OpaqueTreeContext::default());
+        assert_eq!(
+            classify(&workspace).unwrap().disposition,
+            OpaqueTreeDisposition::SignalOnly
+        );
+        for name in ["checkouts", "repositories", "artifacts", "plugins"] {
+            let store = workspace.join(name);
+            fs::create_dir(&store).unwrap();
+            assert_eq!(
+                classify(&store).unwrap().disposition,
+                OpaqueTreeDisposition::ProtectedOpaque
+            );
+        }
+        let candidate = classify(&products).unwrap();
+        assert_eq!(
+            candidate.disposition,
+            OpaqueTreeDisposition::CandidateOpaque
+        );
+        assert_eq!(
+            candidate.classification.category,
+            ArtifactCategory::BuildOutput
+        );
+        let registry = ArtifactPatternRegistry::default();
+        assert_eq!(
+            registry.classify(&products, StructuralSignals::default()),
+            candidate.classification
+        );
+
+        let catalog = crate::platform::sacred_catalog::cross_platform_sacred_paths();
+        assert!(
+            crate::scanner::protection::find_sacred_overlaps(&products, catalog)
+                .unwrap()
+                .is_empty()
+        );
+        fs::write(products.join("customer.db"), "").unwrap();
+        assert!(
+            !crate::scanner::protection::find_sacred_overlaps(&products, catalog)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            !crate::scanner::protection::find_sacred_overlaps(&workspace, catalog)
+                .unwrap()
+                .is_empty()
+        );
+
+        fs::rename(
+            products.join("description.json"),
+            products.join("other.json"),
+        )
+        .unwrap();
+        assert!(classify(&products).is_none());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("other.json", products.join("description.json")).unwrap();
+            assert!(classify(&products).is_none());
+        }
+    }
+
+    #[test]
+    fn swiftpm_source_floor_requires_live_product_evidence() {
+        use std::fs;
+
+        for (target, profile) in [
+            ("arm64-apple-macosx", "debug"),
+            ("x86_64-unknown-linux-gnu", "release"),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let workspace = temp.path().join(".build");
+            let triple = workspace.join(target);
+            let products = triple.join(profile);
+            let manifest = temp.path().join("Package.swift");
+            let plan = workspace.join(format!("{profile}.yaml"));
+            let description = products.join("description.json");
+            fs::create_dir_all(&products).unwrap();
+            fs::write(&plan, "").unwrap();
+            fs::write(&description, "{}").unwrap();
+            for cargo_evidence in [false, true] {
+                assert!(!is_obvious_build_artifact_basename_given(
+                    &products,
+                    cargo_evidence
+                ));
+            }
+            fs::write(&manifest, "// swift-tools-version: 6.0").unwrap();
+            assert!(is_obvious_build_artifact_basename(&products));
+
+            // Permission belongs only to the proved configuration leaf.
+            for protected in [
+                workspace.clone(),
+                triple,
+                workspace.join("checkouts"),
+                workspace.join("repositories"),
+                workspace.join("artifacts"),
+                workspace.join("plugins"),
+            ] {
+                for cargo_evidence in [false, true] {
+                    assert!(
+                        !is_obvious_build_artifact_basename_given(&protected, cargo_evidence),
+                        "{} must retain its source-root floor",
+                        protected.display(),
+                    );
+                }
+            }
+            for marker in [manifest, plan, description] {
+                let saved = marker.with_extension("saved");
+                fs::rename(&marker, &saved).unwrap();
+                assert!(!is_obvious_build_artifact_basename(&products));
+                assert!(!is_obvious_build_artifact_basename_given(&products, true));
+                fs::rename(saved, marker).unwrap();
+                assert!(is_obvious_build_artifact_basename(&products));
+            }
+        }
+    }
+
+    #[test]
+    fn swiftpm_dependency_ancestry_overrides_nested_product_proofs() {
+        use std::fs;
+
+        for name in ["checkouts", "repositories", "artifacts", "plugins"] {
+            let temp = tempfile::tempdir().unwrap();
+            let store = temp.path().join(".build").join(name);
+            let dependency = store.join("Dependency");
+            let workspace = dependency.join(".build");
+            let products = workspace.join("arm64-apple-macosx/debug");
+            fs::create_dir_all(&products).unwrap();
+            fs::write(dependency.join("Package.swift"), "// nested package").unwrap();
+            fs::write(workspace.join("debug.yaml"), "").unwrap();
+            fs::write(products.join("description.json"), "{}").unwrap();
+            let registry = ArtifactPatternRegistry::default();
+            assert_eq!(
+                registry
+                    .classify(&products, StructuralSignals::default())
+                    .category,
+                ArtifactCategory::BuildOutput,
+            );
+
+            // Discovering the outer package changes the same nested product
+            // into dependency storage. Its own valid proof cannot override it.
+            fs::write(temp.path().join("Package.swift"), "// outer package").unwrap();
+            for path in [&store, &dependency, &products] {
+                assert!(super::within_protected_swiftpm_store(path));
+                assert_eq!(
+                    classify_opaque_tree(path, OpaqueTreeContext::default())
+                        .unwrap()
+                        .disposition,
+                    OpaqueTreeDisposition::ProtectedOpaque,
+                );
+                assert_eq!(
+                    registry
+                        .classify(path, StructuralSignals::default())
+                        .category,
+                    ArtifactCategory::Unknown,
+                );
+                assert!(
+                    crate::scanner::walker::classify_dir_as_walked(
+                        &registry,
+                        path,
+                        StructuralSignals::default(),
+                    )
+                    .is_none()
+                );
+            }
+            #[cfg(unix)]
+            {
+                let alias = temp.path().join("alias");
+                std::os::unix::fs::symlink(&dependency, &alias).unwrap();
+                let aliased_products = alias.join(".build/arm64-apple-macosx/debug");
+                assert_eq!(
+                    super::classify_opaque_tree_at(&aliased_products)
+                        .unwrap()
+                        .disposition,
+                    OpaqueTreeDisposition::ProtectedOpaque,
+                );
+                assert!(
+                    crate::scanner::walker::classify_dir_as_walked(
+                        &registry,
+                        &aliased_products,
+                        StructuralSignals::default(),
+                    )
+                    .is_none()
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn swiftpm_source_floor_rejects_replaced_product_leaves() {
+        use std::fs;
+
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join(".build");
+        let triple = workspace.join("arm64-apple-macosx");
+        let products = triple.join("debug");
+        fs::create_dir_all(&products).unwrap();
+        fs::write(
+            temp.path().join("Package.swift"),
+            "// swift-tools-version: 6.0",
+        )
+        .unwrap();
+        fs::write(workspace.join("debug.yaml"), "").unwrap();
+        fs::write(products.join("description.json"), "{}").unwrap();
+        assert!(is_obvious_build_artifact_basename(&products));
+
+        fs::rename(&products, triple.join("previous-products")).unwrap();
+        fs::create_dir(&products).unwrap();
+        fs::write(products.join("Customer.swift"), "struct Customer {}").unwrap();
+        assert!(!is_obvious_build_artifact_basename(&products));
+        assert!(!is_obvious_build_artifact_basename_given(&products, true));
+
+        fs::rename(&products, triple.join("replacement-source")).unwrap();
+        std::os::unix::fs::symlink("previous-products", &products).unwrap();
+        assert!(products.join("description.json").is_file());
+        assert!(!is_obvious_build_artifact_basename(&products));
+        assert!(!is_obvious_build_artifact_basename_given(&products, true));
     }
 
     #[test]
@@ -2815,6 +3854,7 @@ mod tests {
             "/data/tmp/bl/fsfs-quickstart.ZH7Q3npF",
             "/tmp/tmp.AbC123xyzQ",
             "/var/tmp/build.Xy9kLmNo",
+            "/private/var/tmp/build.Xy9kLmNo",
             "/tmp/com.google.Chrome.LiO3XR",
             "/private/tmp/TemporaryDirectory.QLWPkT",
             "/tmp/com.openai.codex.RdtJFb",
@@ -2826,6 +3866,8 @@ mod tests {
         for path in [
             // Outside a temp tree the same name is someone's data.
             "/data/projects/app/fsfs-quickstart.ZH7Q3npF",
+            "/private/var/db/build.Xy9kLmNo",
+            "/private/var/tmpx/build.Xy9kLmNo",
             // Words and extensions are not random suffixes.
             "/tmp/archive.backup1",
             "/tmp/site.config",

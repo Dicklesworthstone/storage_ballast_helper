@@ -801,10 +801,11 @@ pub struct ReserveState {
     /// The reserve is short of its target because the headroom floor refused
     /// further files (not because files were released).
     pub floor_limited: bool,
-    /// Bytes held in the mount's quarantine (Layer 7): reclaimable on
-    /// demand, drained oldest-first before any new deletion at Orange+.
+    /// Estimated bytes held in the mount's quarantine (Layer 7), from its
+    /// last complete inventory. `None` means unobserved or incomplete;
+    /// `Some(0)` is a verified empty inventory, not a missing observation.
     #[serde(default)]
-    pub quarantined_bytes: u64,
+    pub quarantined_bytes: Option<u64>,
     /// What the observed write bursts say the reserve should be
     /// (bd-rc-master-ajg1.2.18); absent until the mount has been observed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1721,7 +1722,7 @@ mod tests {
                     target_bytes: 1 << 30,
                     horizon_minutes: None,
                     floor_limited: false,
-                    quarantined_bytes: 0,
+                    quarantined_bytes: Some(0),
                     burst: None,
                     release_efficiency: None,
                 }),

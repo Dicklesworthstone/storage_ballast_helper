@@ -141,10 +141,28 @@ pub fn daemon_lock_path(state_file: &Path) -> PathBuf {
 #[derive(Debug)]
 pub struct DaemonLock {
     #[cfg(unix)]
-    _lock: nix::fcntl::Flock<fs::File>,
+    lock: nix::fcntl::Flock<fs::File>,
+    #[cfg(unix)]
+    pending_metadata: parking_lot::Mutex<Option<PendingLockMetadata>>,
     path: PathBuf,
     token: String,
     control_socket: PathBuf,
+}
+
+#[cfg(unix)]
+#[derive(Debug)]
+struct PendingLockMetadata {
+    payload: String,
+    last_warning: Instant,
+}
+
+/// Write only after the caller has invalidated the previous boot's record.
+fn write_lock_metadata(file: &fs::File, payload: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+
+    let mut handle = file;
+    handle.write_all(payload)?;
+    handle.sync_all()
 }
 
 /// A fresh per-boot control token: 32 hex characters from the process RNG.
@@ -158,6 +176,14 @@ impl DaemonLock {
     /// The file is created world-readable so an unprivileged `sbh status`
     /// can probe a root daemon's lock (flock works on a read-only handle).
     pub fn acquire(state_file: &Path) -> Result<Self> {
+        Self::acquire_with_metadata_io(state_file, |file| file.set_len(0), write_lock_metadata)
+    }
+
+    fn acquire_with_metadata_io(
+        state_file: &Path,
+        truncate_metadata: impl FnOnce(&fs::File) -> std::io::Result<()>,
+        write_metadata: impl FnOnce(&fs::File, &[u8]) -> std::io::Result<()>,
+    ) -> Result<Self> {
         let path = daemon_lock_path(state_file);
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|source| SbhError::Io {
@@ -179,10 +205,8 @@ impl DaemonLock {
 
         #[cfg(unix)]
         {
-            use std::io::Write as _;
-
             #[allow(deprecated)]
-            let mut lock = nix::fcntl::Flock::lock(
+            let lock = nix::fcntl::Flock::lock(
                 file,
                 nix::fcntl::FlockArg::LockExclusiveNonblock,
             )
@@ -220,18 +244,37 @@ impl DaemonLock {
                 context: "daemon lock",
                 details: e.to_string(),
             })?;
-            let write = (|| {
-                lock.set_len(0)?;
-                lock.write_all(payload.as_bytes())?;
-                lock.sync_all()
-            })();
-            write.map_err(|source| SbhError::Io {
+            // Never retain a valid record from an earlier boot. If truncation
+            // fails, startup still fails even when the error is ENOSPC/EDQUOT.
+            truncate_metadata(&lock).map_err(|source| SbhError::Io {
                 path: path.clone(),
                 source,
             })?;
+            let pending_metadata = match write_metadata(&lock, payload.as_bytes()) {
+                Ok(()) => None,
+                Err(source)
+                    if matches!(source.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT)) =>
+                {
+                    // The kernel lease is already held and the old identity is
+                    // gone. Keep recovery available until ballast can make room
+                    // for the optional human/control-client metadata.
+                    eprintln!(
+                        "[SBH-SELFMON] daemon lock metadata is pending; retaining ownership of {}: {source}",
+                        path.display()
+                    );
+                    Some(PendingLockMetadata {
+                        payload,
+                        last_warning: Instant::now(),
+                    })
+                }
+                Err(source) => {
+                    return Err(SbhError::Io { path, source });
+                }
+            };
 
             Ok(Self {
-                _lock: lock,
+                lock,
+                pending_metadata: parking_lot::Mutex::new(pending_metadata),
                 path,
                 token,
                 control_socket,
@@ -239,13 +282,59 @@ impl DaemonLock {
         }
         #[cfg(not(unix))]
         {
-            let _ = file;
+            let _ = (file, truncate_metadata, write_metadata);
             Ok(Self {
                 control_socket: crate::daemon::control::resolve_control_socket_path(state_file),
                 path,
                 token: new_control_token(),
             })
         }
+    }
+
+    /// Retry on the retained descriptor from the existing publication worker.
+    /// Failure must not prevent the worker from publishing its state snapshot.
+    fn retry_metadata(&self) {
+        self.retry_metadata_with(write_lock_metadata);
+    }
+
+    fn retry_metadata_with(
+        &self,
+        write_metadata: impl FnOnce(&fs::File, &[u8]) -> std::io::Result<()>,
+    ) {
+        #[cfg(unix)]
+        {
+            use std::io::Seek as _;
+
+            let mut pending = self.pending_metadata.lock();
+            let Some(record) = pending.as_mut() else {
+                return;
+            };
+            // Serialize the shared descriptor's offset as well as its payload.
+            // Never replace or unlink the inode that holds the flock.
+            let mut file = &*self.lock;
+            let result = (|| {
+                file.seek(std::io::SeekFrom::Start(0))?;
+                // Initial truncation removed the previous boot's bytes. Every
+                // retry writes the same payload, so keep its allocated blocks
+                // and any readable current identity after a sync-only failure.
+                write_metadata(file, record.payload.as_bytes())
+            })();
+            match result {
+                Ok(()) => *pending = None,
+                Err(source) => {
+                    let now = Instant::now();
+                    if now.duration_since(record.last_warning) >= Duration::from_secs(60) {
+                        eprintln!(
+                            "[SBH-SELFMON] daemon lock metadata is still pending for {}: {source}",
+                            self.path.display()
+                        );
+                        record.last_warning = now;
+                    }
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = write_metadata;
     }
 
     /// Where the control socket is (or would be) bound for this daemon.
@@ -420,16 +509,172 @@ mod daemon_lock_tests {
             other => panic!("expected Held while locked, got {other:?}"),
         }
 
-        let second = DaemonLock::acquire(&state_file);
+        let owner_record = fs::read(lock.path()).unwrap();
+        let second = DaemonLock::acquire_with_metadata_io(
+            &state_file,
+            |_| panic!("a second daemon must not truncate the owner's record"),
+            |_, _| panic!("a second daemon must not write the owner's record"),
+        );
         let err = second.expect_err("second acquire must fail").to_string();
         assert!(
             err.contains(&format!("pid {}", std::process::id())),
             "error should name the owner, got: {err}"
         );
+        assert_eq!(fs::read(lock.path()).unwrap(), owner_record);
 
         drop(lock);
         assert_eq!(probe_daemon_lock(&state_file), DaemonLockProbe::Free);
         let _relock = DaemonLock::acquire(&state_file).expect("re-acquire after release");
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn capacity_metadata_failures_keep_real_lock_and_retry_current_boot_identity() {
+        use std::io::Write as _;
+        use std::os::unix::fs::MetadataExt as _;
+
+        for errno in [libc::ENOSPC, libc::EDQUOT] {
+            for fail_after_full_write in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let state_file = state_file_in(&dir);
+                let path = daemon_lock_path(&state_file);
+                let stale = DaemonLockInfo {
+                    pid: 1,
+                    token: "previous-boot-token".into(),
+                    control_socket: "/previous-boot.sock".into(),
+                    ..DaemonLockInfo::default()
+                };
+                fs::write(&path, serde_json::to_vec(&stale).unwrap()).unwrap();
+                let original = fs::metadata(&path).unwrap();
+                let lock = DaemonLock::acquire_with_metadata_io(
+                    &state_file,
+                    |file| file.set_len(0),
+                    |file, payload| {
+                        assert_eq!(file.metadata()?.len(), 0, "old identity was invalidated");
+                        let length = if fail_after_full_write {
+                            payload.len()
+                        } else {
+                            payload.len() / 2
+                        };
+                        let mut handle = file;
+                        handle.write_all(&payload[..length])?;
+                        Err(std::io::Error::from_raw_os_error(errno))
+                    },
+                )
+                .expect("capacity-only metadata failure must retain the acquired lease");
+                let payload = lock
+                    .pending_metadata
+                    .lock()
+                    .as_ref()
+                    .unwrap()
+                    .payload
+                    .clone();
+                let expected: DaemonLockInfo = serde_json::from_str(&payload).unwrap();
+                assert_eq!(expected.pid, std::process::id());
+                assert_eq!(expected.token, lock.token());
+                assert_ne!(expected.token, stale.token);
+                assert_eq!(
+                    Path::new(&expected.control_socket),
+                    lock.control_socket_path()
+                );
+                assert!(matches!(
+                    probe_daemon_lock(&state_file),
+                    DaemonLockProbe::Held(_)
+                ));
+                assert!(detect_daemon_liveness(&state_file, Some(false)).running);
+                let endpoint = crate::daemon::control::read_endpoint(&state_file);
+                if fail_after_full_write {
+                    assert_eq!(endpoint.unwrap().token, expected.token);
+                } else {
+                    assert!(
+                        endpoint.is_none(),
+                        "partial metadata must not expose a token"
+                    );
+                }
+                assert!(DaemonLock::acquire(&state_file).is_err());
+
+                let before_retry = fs::metadata(&path).unwrap();
+                let warning = lock.pending_metadata.lock().as_ref().unwrap().last_warning;
+                lock.retry_metadata_with(|file, bytes| {
+                    assert_eq!(
+                        bytes,
+                        payload.as_bytes(),
+                        "retry must keep this boot's identity"
+                    );
+                    assert_eq!(file.metadata()?.len(), before_retry.len());
+                    let mut handle = file;
+                    handle.write_all(&bytes[..bytes.len() / 4])?;
+                    Err(std::io::Error::from_raw_os_error(errno))
+                });
+                let pending = lock.pending_metadata.lock();
+                let record = pending.as_ref().expect("failed retry remains pending");
+                assert_eq!(record.payload, payload);
+                assert_eq!(
+                    record.last_warning, warning,
+                    "forced retries are rate limited"
+                );
+                drop(pending);
+                assert_eq!(fs::metadata(&path).unwrap().len(), before_retry.len());
+                assert!(DaemonLock::acquire(&state_file).is_err());
+
+                lock.retry_metadata();
+                assert!(lock.pending_metadata.lock().is_none());
+                assert_eq!(fs::read(&path).unwrap(), payload.as_bytes());
+                assert_eq!(
+                    probe_daemon_lock(&state_file),
+                    DaemonLockProbe::Held(expected.clone())
+                );
+                let endpoint = crate::daemon::control::read_endpoint(&state_file).unwrap();
+                assert_eq!(endpoint.token, expected.token);
+                assert_eq!(endpoint.socket.as_path(), lock.control_socket_path());
+                let after = fs::metadata(&path).unwrap();
+                assert_eq!((after.dev(), after.ino()), (original.dev(), original.ino()));
+                lock.retry_metadata_with(|_, _| panic!("published metadata needs no more I/O"));
+                drop(lock);
+                assert_eq!(probe_daemon_lock(&state_file), DaemonLockProbe::Free);
+            }
+        }
+    }
+
+    #[test]
+    fn capacity_failure_before_initial_truncation_remains_fatal() {
+        for errno in [libc::ENOSPC, libc::EDQUOT] {
+            let dir = tempfile::tempdir().unwrap();
+            let state_file = state_file_in(&dir);
+            let path = daemon_lock_path(&state_file);
+            let previous = br#"{"pid":1,"token":"previous-boot"}"#;
+            fs::write(&path, previous).unwrap();
+            let result = DaemonLock::acquire_with_metadata_io(
+                &state_file,
+                |_| Err(std::io::Error::from_raw_os_error(errno)),
+                |_, _| panic!("failed invalidation must never reach metadata publication"),
+            );
+            assert!(matches!(
+                result,
+                Err(SbhError::Io { source, .. }) if source.raw_os_error() == Some(errno)
+            ));
+            assert_eq!(fs::read(&path).unwrap(), previous);
+            assert_eq!(probe_daemon_lock(&state_file), DaemonLockProbe::Free);
+        }
+    }
+
+    #[test]
+    fn unrelated_metadata_write_errors_remain_fatal() {
+        for errno in [libc::EACCES, libc::EIO, libc::EROFS] {
+            let dir = tempfile::tempdir().unwrap();
+            let state_file = state_file_in(&dir);
+            let result = DaemonLock::acquire_with_metadata_io(
+                &state_file,
+                |file| file.set_len(0),
+                |_, _| Err(std::io::Error::from_raw_os_error(errno)),
+            );
+            assert!(matches!(
+                result,
+                Err(SbhError::Io { source, .. }) if source.raw_os_error() == Some(errno)
+            ));
+            assert_eq!(probe_daemon_lock(&state_file), DaemonLockProbe::Free);
+            assert!(DaemonLock::acquire(&state_file).is_ok());
+        }
     }
 
     #[test]
@@ -607,6 +852,26 @@ pub struct DaemonState {
     pub stopped_at: Option<String>,
     /// Why the daemon stopped (final write only).
     pub exit_reason: Option<String>,
+}
+
+/// Project a complete quarantine inventory through a live daemon publication.
+///
+/// A stale, stopped, malformed or future-dated document cannot restore old
+/// capacity claims. This validates the publication, not a new inventory probe.
+#[must_use]
+pub fn published_quarantine_bytes(
+    bytes: Option<u64>,
+    last_updated: &str,
+    stopped: bool,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<u64> {
+    let bytes = bytes?;
+    if stopped {
+        return None;
+    }
+    let updated = chrono::DateTime::parse_from_rfc3339(last_updated).ok()?;
+    let age = now.signed_duration_since(updated).to_std().ok()?;
+    (age < Duration::from_secs(DAEMON_STATE_STALE_THRESHOLD_SECS)).then_some(bytes)
 }
 
 /// Current state file schema version.
@@ -1271,6 +1536,10 @@ pub struct SelfMonitor {
     /// When the RSS warning was last logged, and the RSS it reported; `None`
     /// while RSS is under the warning level.
     rss_warned: Option<(Instant, u64)>,
+    /// When freed heap was last handed back to the system.
+    last_heap_release: Option<Instant>,
+    /// When the stderr log file was last checked against its cap.
+    last_stderr_cap: Option<Instant>,
 
     // Mutable counters updated by the main loop.
     pub scan_count: u64,
@@ -1555,7 +1824,7 @@ impl SelfMonitor {
         );
         monitor.state_writer = Some(LatestWriter::start(
             move |publication| {
-                let _held = &daemon_lock;
+                daemon_lock.retry_metadata();
                 publish_state(&state_file_path, &publication)
             },
             crate::daemon::control::STATUS_REPLY_BUDGET,
@@ -1598,6 +1867,8 @@ impl SelfMonitor {
             rss_warning_bytes,
             rss_hard_limit_bytes,
             rss_warned: None,
+            last_heap_release: None,
+            last_stderr_cap: None,
             mount_snapshot: Vec::new(),
             pressure_observation_gaps_snapshot: Vec::new(),
             tmpfs_quota_snapshot: TmpfsQuotaState::default(),
@@ -1684,7 +1955,8 @@ impl SelfMonitor {
         policy_mode: &str,
     ) -> SelfMonitorTick {
         let now = Instant::now();
-        let rss = self.current_rss_bytes();
+        let rss = self.live_rss_bytes(now);
+        self.cap_stderr_log(now);
         let mut tick = SelfMonitorTick {
             rss_bytes: rss,
             rss_warning_bytes: self.rss_warning_bytes,
@@ -1697,9 +1969,17 @@ impl SelfMonitor {
         // Poll even when a new snapshot is not due. Error feedback and status
         // acknowledgements must not wait for the next 30-second write slot.
         if let Some(error) = self.poll_state_writes() {
-            eprintln!("[SBH-SELFMON] failed to publish state file: {error}");
-            tick.state_write_failed = true;
-            tick.state_write_errno = error.raw_os_error();
+            if crate::daemon::state_writer::is_publication_stall(&error) {
+                // Slow, not failed: the write may still land. Demoting policy
+                // on it flapped enforce <-> fallback_safe under build I/O.
+                eprintln!(
+                    "[SBH-SELFMON] state publication slow: {error} (not counted as a failed write)"
+                );
+            } else {
+                eprintln!("[SBH-SELFMON] failed to publish state file: {error}");
+                tick.state_write_failed = true;
+                tick.state_write_errno = error.raw_os_error();
+            }
         }
 
         let write_due = self
@@ -1937,6 +2217,48 @@ impl SelfMonitor {
         }
     }
 
+    /// RSS once memory the allocator only keeps for reuse has been returned,
+    /// so the limits judge live memory (bd-af3g).
+    fn live_rss_bytes(&mut self, now: Instant) -> u64 {
+        let rss = self.current_rss_bytes();
+        if heap_release_due(
+            rss,
+            self.rss_warning_bytes,
+            self.rss_hard_limit_bytes,
+            self.last_heap_release,
+            now,
+        ) && release_retained_heap()
+        {
+            self.last_heap_release = Some(now);
+            return self.current_rss_bytes();
+        }
+        rss
+    }
+
+    /// Trim the launchd stderr log once it outgrows its cap (bd-af3g).
+    fn cap_stderr_log(&mut self, now: Instant) {
+        if self
+            .last_stderr_cap
+            .is_some_and(|last| now.saturating_duration_since(last) < STDERR_CAP_INTERVAL)
+        {
+            return;
+        }
+        self.last_stderr_cap = Some(now);
+        #[cfg(unix)]
+        {
+            use crate::daemon::stderr_cap;
+            let paths = stderr_cap::launchd_stderr_paths();
+            if paths.is_empty() {
+                return;
+            }
+            if let Err(error) =
+                stderr_cap::cap_own_stderr(&paths, stderr_cap::CAP_BYTES, stderr_cap::KEEP_BYTES)
+            {
+                eprintln!("[SBH-SELFMON] could not trim the stderr log: {error}");
+            }
+        }
+    }
+
     fn current_rss_bytes(&self) -> u64 {
         self.current_self_stats().rss_bytes
     }
@@ -2096,6 +2418,42 @@ fn empty_self_stats() -> SelfStats {
         idle_wakeups: None,
         bytes_read: None,
         bytes_written: None,
+    }
+}
+
+/// How often the stderr log's size is checked.
+const STDERR_CAP_INTERVAL: Duration = Duration::from_mins(10);
+
+/// Shortest gap between two heap releases while RSS stays above the
+/// warning level. Crossing the hard limit releases at once.
+const HEAP_RELEASE_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Whether to return freed heap to the system before judging `rss`.
+fn heap_release_due(
+    rss: u64,
+    warning_bytes: u64,
+    hard_limit_bytes: u64,
+    last_release: Option<Instant>,
+    now: Instant,
+) -> bool {
+    rss > hard_limit_bytes
+        || (rss > warning_bytes
+            && last_release
+                .is_none_or(|last| now.saturating_duration_since(last) >= HEAP_RELEASE_INTERVAL))
+}
+
+/// Hand memory the allocator retains after frees back to the system, where
+/// the platform has a way to; whether it did. macOS malloc keeps large freed
+/// blocks resident, which alone pushed the daemon over its RSS limit.
+fn release_retained_heap() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let _released = sbh_mach::release_unused_heap();
+        true
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
     }
 }
 
@@ -2264,6 +2622,21 @@ mod tests {
     use super::*;
 
     use crate::platform::pal::MockPlatform;
+
+    #[test]
+    fn freed_heap_is_released_before_the_rss_limit_is_judged() {
+        let now = Instant::now();
+        let (warn, hard) = (300, 500);
+        // Below the warning level nothing is released.
+        assert!(!heap_release_due(299, warn, hard, None, now));
+        // Above it, at most once a minute.
+        assert!(heap_release_due(301, warn, hard, None, now));
+        assert!(!heap_release_due(301, warn, hard, Some(now), now));
+        let later = now + HEAP_RELEASE_INTERVAL;
+        assert!(heap_release_due(301, warn, hard, Some(now), later));
+        // Over the hard limit, always: the verdict may end the process.
+        assert!(heap_release_due(501, warn, hard, Some(now), now));
+    }
 
     #[test]
     fn run_ids_distinguish_rapid_restarts_of_the_same_process() {
@@ -2795,6 +3168,53 @@ mod tests {
     }
 
     #[test]
+    fn stalled_publication_is_not_a_failed_state_write_but_its_failure_is() {
+        // bd-mdkk: a slow write under build I/O flapped policy into
+        // fallback_safe. The stall is logged only; the eventual completion
+        // decides whether evidence was lost.
+        let directory = tempfile::tempdir().unwrap();
+        let (entered, observed) = std::sync::mpsc::channel();
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let mut monitor = test_monitor(directory.path().join("state.json"));
+        monitor.state_writer = Some(
+            LatestWriter::start(
+                move |_| {
+                    let _ = entered.send(());
+                    let _ = wait.recv();
+                    Err(std::io::Error::from_raw_os_error(libc::EIO))
+                },
+                Duration::ZERO,
+            )
+            .unwrap(),
+        );
+        let first = monitor.maybe_write_state(PressureLevel::Orange, 12.0, "/", 0, 0, 0, "enforce");
+        assert!(!first.state_write_failed);
+        observed.recv_timeout(Duration::from_secs(5)).unwrap();
+        for _ in 0..5 {
+            let tick =
+                monitor.maybe_write_state(PressureLevel::Orange, 12.0, "/", 0, 0, 0, "enforce");
+            assert!(
+                !tick.state_write_failed,
+                "a stall alone is not a failed write"
+            );
+        }
+        release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let tick =
+                monitor.maybe_write_state(PressureLevel::Orange, 12.0, "/", 0, 0, 0, "enforce");
+            if tick.state_write_failed {
+                assert_eq!(tick.state_write_errno, Some(libc::EIO));
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        drop(release);
+        assert!(monitor.finish_state_writes(Duration::from_secs(1)));
+    }
+
+    #[test]
     fn background_publication_preserves_failures_between_write_intervals() {
         let directory = tempfile::tempdir().unwrap();
         let mut monitor = test_monitor(directory.path().join("state.json"));
@@ -3105,6 +3525,7 @@ mod tests {
             status: TmpfsQuotaStatus::Partial,
             sampled_at: Some(sampled_at),
             report: TmpfsQuotaReport {
+                restricted_to_uid: None,
                 mounts: vec![TmpfsQuotaMount {
                     mount_point: "/dev/shm".into(),
                     device_id: Some(7),

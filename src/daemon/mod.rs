@@ -48,5 +48,7 @@ pub mod service;
 #[cfg(feature = "daemon")]
 pub mod signals;
 mod state_writer;
+#[cfg(unix)]
+pub mod stderr_cap;
 #[cfg(feature = "daemon")]
 pub mod target_tier;

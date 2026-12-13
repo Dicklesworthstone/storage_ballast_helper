@@ -486,6 +486,26 @@ pub fn current_thread_basic_info() -> Result<ThreadBasicInfo, MachError> {
     result
 }
 
+#[allow(unsafe_code)]
+unsafe extern "C" {
+    fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
+}
+
+/// Hand memory the allocator holds but no allocation uses back to the
+/// system, across every malloc zone. Returns the bytes released.
+///
+/// macOS malloc keeps freed large blocks resident for reuse ("Malloc Large
+/// (empty)" in `vmmap`); on one host 131 MB of a 456 MB footprint was such
+/// memory, enough to cross the daemon's RSS limit without any live growth.
+#[allow(unsafe_code)]
+#[must_use]
+pub fn release_unused_heap() -> usize {
+    // SAFETY: a null zone asks malloc to relieve every registered zone and a
+    // zero goal asks for as much as it can; the call takes no Rust-owned
+    // memory and only returns free pages to the kernel.
+    unsafe { malloc_zone_pressure_relief(std::ptr::null_mut(), 0) }
+}
+
 /// Return combined current-task counters.
 pub fn current_task_usage() -> Result<CurrentTaskUsage, MachError> {
     let basic = current_task_basic_info()?;
@@ -1048,4 +1068,13 @@ mod tests {
             }
         }
     }
+}
+
+#[test]
+fn releasing_unused_heap_keeps_live_allocations_intact() {
+    let live = vec![7u8; 4 << 20];
+    drop(vec![1u8; 64 << 20]);
+    let _released = release_unused_heap();
+    assert!(live.iter().all(|&byte| byte == 7));
+    assert!(current_task_usage().unwrap().rss_bytes > 0);
 }

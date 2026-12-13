@@ -33,6 +33,7 @@ pub struct Evidence {
     pub complete: bool,
     /// The first reason the observation is incomplete, for the operator: it
     /// may name a configuration path but never configuration bytes.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub incomplete: Option<String>,
 }
 
@@ -728,6 +729,196 @@ mod tests {
                 Some(1000),
                 |path, limit| self.read(path, limit),
             )
+        }
+    }
+
+    #[test]
+    fn nextest_targets_and_remapped_outputs_combine_with_cargo_configuration() {
+        use crate::platform::build_environment::{CacheLayout, Tool};
+        use crate::platform::build_invocation;
+
+        for (argv, targets, explicit) in [
+            (
+                b"cargo-nextest\0nextest\0run\0--target-dir\0/shared/targets\0".as_slice(),
+                vec!["/shared/targets"],
+                true,
+            ),
+            (
+                b"/tools/cargo-nextest\0nextest\0list\0--target-dir=objects\0",
+                vec!["/work/project/objects"],
+                true,
+            ),
+            (
+                b"cargo-nextest\0nextest\0run\0--target-dir=/actual\0--\0--target-dir=/decoy\0",
+                vec!["/actual"],
+                true,
+            ),
+            (
+                b"cargo-nextest\0nextest\0run\0--\0--target-dir=/decoy\0",
+                vec!["/work/project/target"],
+                false,
+            ),
+            (
+                b"cargo-nextest\0nextest\0run\0--binaries-metadata=/metadata.json\0--target-dir-remap\0/remapped-final\0--build-dir-remap=/remapped-build\0--\0--build-dir-remap=/decoy\0",
+                vec!["/work/project/target", "/remapped-final", "/remapped-build"],
+                false,
+            ),
+            (
+                b"/tools/cargo-nextest\0nextest\0run\0--binaries-metadata=/metadata.json\0--target-dir-remap=remapped\0--build-dir-remap\0../objects\0",
+                vec![
+                    "/work/project/target",
+                    "/work/project/remapped",
+                    "/work/project/../objects",
+                ],
+                false,
+            ),
+        ] {
+            let mut files = Files::default();
+            files.put("/work/project/Cargo.toml", "[workspace]");
+            files.put(
+                "/work/project/.cargo/config.toml",
+                "[build]\nbuild-dir='/intermediate'",
+            );
+            let configured = files.observe(&mut Resolver::default(), argv, b"");
+            assert!(configured.complete, "{:?}", configured.incomplete);
+            assert_eq!(
+                files
+                    .reads
+                    .contains(&PathBuf::from("/work/project/Cargo.toml")),
+                !explicit,
+                "an explicit target suppresses manifest-based defaults"
+            );
+            for layout in [CacheLayout::Linux, CacheLayout::MacOs] {
+                // The collectors merge these two independent observations.
+                // Nextest keeps using its target after its Cargo child exits;
+                // no environment override or open artifact is needed here.
+                let mut paths = build_invocation::references(
+                    layout,
+                    Tool::Rust,
+                    argv,
+                    b"",
+                    Some(Path::new("/work/project")),
+                );
+                paths.extend(configured.directories.iter().cloned());
+                assert_eq!(
+                    paths.into_iter().collect::<BTreeSet<_>>(),
+                    targets
+                        .iter()
+                        .copied()
+                        .chain(["/intermediate"])
+                        .map(PathBuf::from)
+                        .collect::<BTreeSet<_>>(),
+                    "{layout:?}: {}",
+                    String::from_utf8_lossy(argv)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn darwin_records_preserve_cargo_cwd_manifest_and_config_scopes() {
+        use crate::platform::process_arguments::darwin_arguments;
+
+        for (args, environment, expected) in [
+            (
+                vec!["cargo", "build", "--manifest-path=/selected/Cargo.toml"],
+                b"HOME=/builder\0".as_slice(),
+                vec![
+                    "/home-objects",
+                    "/selected/target",
+                    "/workspace/cwd-objects",
+                ],
+            ),
+            (
+                vec![
+                    "cargo",
+                    "build",
+                    "--manifest-path=/selected/Cargo.toml",
+                    "--config",
+                    ".cargo/extra.toml",
+                    "--config=build.target-dir='cli-output'",
+                ],
+                b"HOME=/builder\0",
+                vec![
+                    "/home-objects",
+                    "/workspace/cwd-objects",
+                    "/workspace/file-objects",
+                    "/workspace/cli-output",
+                ],
+            ),
+            (
+                vec!["cargo", "build", "--manifest-path=/selected/Cargo.toml"],
+                b"HOME=/builder\0CARGO_HOME=private-cargo\0CARGO_TARGET_DIR=/external\0",
+                vec!["/workspace/cwd-objects", "/workspace/account-objects"],
+            ),
+            (
+                vec![
+                    "cargo",
+                    "run",
+                    "--manifest-path=/selected/Cargo.toml",
+                    "--",
+                    "--config=build.build-dir='/forwarded'",
+                ],
+                b"HOME=/builder\0",
+                vec![
+                    "/home-objects",
+                    "/selected/target",
+                    "/workspace/cwd-objects",
+                ],
+            ),
+        ] {
+            let mut files = Files::default();
+            files.put(
+                "/workspace/.cargo/config.toml",
+                "[build]\nbuild-dir='cwd-objects'",
+            );
+            files.put(
+                "/workspace/.cargo/extra.toml",
+                "[build]\nbuild-dir='file-objects'",
+            );
+            files.put(
+                "/builder/.cargo/config.toml",
+                "[build]\nbuild-dir='/home-objects'",
+            );
+            files.put(
+                "/workspace/private-cargo/config.toml",
+                "[build]\nbuild-dir='account-objects'",
+            );
+            files.put(
+                "/selected/Cargo.toml",
+                "[package]\nname='selected'\nversion='0.1.0'",
+            );
+            // --manifest-path selects the workspace's default target, not
+            // Cargo's configuration hierarchy, which remains rooted at cwd.
+            files.put(
+                "/selected/.cargo/config.toml",
+                "[build]\nbuild-dir='/wrong-config-base'",
+            );
+            let mut raw = i32::try_from(args.len()).unwrap().to_ne_bytes().to_vec();
+            raw.extend_from_slice(b"/usr/bin/cargo\0\0");
+            for arg in args {
+                raw.extend_from_slice(arg.as_bytes());
+                raw.push(0);
+            }
+            raw.extend_from_slice(environment);
+            let observed = darwin_arguments(&raw).unwrap();
+            let evidence = Resolver::default().observe(
+                observed.argv,
+                observed.environment,
+                Some(Path::new("/workspace")),
+                Some(501),
+                |path, limit| files.read(path, limit),
+            );
+            assert!(evidence.complete, "{:?}", evidence.incomplete);
+            assert_eq!(
+                evidence.directories.into_iter().collect::<BTreeSet<_>>(),
+                expected.into_iter().map(PathBuf::from).collect()
+            );
+            assert!(
+                !files
+                    .reads
+                    .contains(&PathBuf::from("/selected/.cargo/config.toml"))
+            );
         }
     }
 

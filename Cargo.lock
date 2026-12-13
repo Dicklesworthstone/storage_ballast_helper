@@ -1713,7 +1713,7 @@ dependencies = [
 
 [[package]]
 name = "storage_ballast_helper"
-version = "0.8.0"
+version = "0.9.6"
 dependencies = [
  "bincode",
  "chrono",
@@ -1752,6 +1752,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "toml",
+ "toml_edit",
  "whichdisk",
 ]
 
@@ -1909,6 +1910,7 @@ dependencies = [
  "indexmap",
  "toml_datetime",
  "toml_parser",
+ "toml_writer",
  "winnow",
 ]
 

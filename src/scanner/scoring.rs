@@ -13,13 +13,16 @@ use std::time::Duration;
 
 use crate::core::config::ScoringConfig;
 use crate::platform::cleanup_catalog::{CleanupConfidence, CleanupRule, ReclaimCommand};
+use crate::platform::types::{SacredPath, SacredPathSource};
 use crate::platform::{linux, macos};
 use crate::scanner::patterns::{
     ArtifactCategory, ArtifactClassification, StructuralSignals, is_cargo_registry_internal_path,
-    is_obvious_build_artifact_basename, is_uv_cache_internal_path,
+    is_obvious_build_artifact_basename, is_uv_cache_internal_path, within_protected_swiftpm_store,
 };
-use crate::scanner::protection::SacredOverlap;
-use crate::scanner::walker::FsIdentity;
+use crate::scanner::protection::{
+    SacredOverlap, SacredOverlapKind, StowawayScanConfig, find_sacred_overlaps_with_config,
+};
+use crate::scanner::walker::{FsEntryKind, FsIdentity, identity_for_path};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ScoringWeights {
@@ -64,9 +67,10 @@ pub enum ArtifactCertainty {
     /// A confident name match backed by at least one structural marker, or a
     /// recognized artifact category inside a temporary root.
     Likely,
-    /// A validated `CACHEDIR.TAG`, two or more Rust build markers, a Go build
-    /// cache layout, `node_modules` under a temporary root, or a macOS
-    /// regenerable-cache catalog rule (DerivedData, Electron caches).
+    /// A validated `CACHEDIR.TAG`, two or more Rust build markers, a verified
+    /// Cargo unit layout, a Go build cache layout, SwiftPM build products,
+    /// `node_modules` under a temporary root, or a macOS regenerable-cache
+    /// catalog rule (DerivedData, Electron caches).
     Definite,
 }
 
@@ -129,6 +133,16 @@ pub fn classify_certainty(
             && classification.structural_confidence >= 0.9)
         || (classification.category == ArtifactCategory::RustTarget
             && pattern == crate::scanner::rustc_incremental::PATTERN_NAME
+            && classification.structural_confidence >= 0.9)
+        || (classification.category == ArtifactCategory::RustTarget
+            && matches!(
+                pattern,
+                crate::scanner::cargo_profile::PATTERN_NAME
+                    | crate::scanner::cargo_profile::ROOT_PATTERN_NAME
+            )
+            && classification.structural_confidence >= 0.9)
+        || (classification.category == ArtifactCategory::BuildOutput
+            && pattern == crate::scanner::patterns::SWIFTPM_BUILD_PRODUCTS
             && classification.structural_confidence >= 0.9)
         || (classification.category == ArtifactCategory::NodeModules && in_temp_root)
         || pattern == "xcode-derived-data"
@@ -270,20 +284,35 @@ impl ActiveReferenceSummary {
         )))
     }
 
+    /// The private walk index owns its summaries from construction and keeps
+    /// them in PID order. Borrow names until a process actually needs one.
+    /// Public callers can supply an unsorted list, so their mutators retain
+    /// the general lookup below.
+    pub(super) fn indexed_process_mut(
+        &mut self,
+        pid: i32,
+        name: Option<&str>,
+    ) -> &mut ActiveReferenceProcess {
+        let index = match self.processes.binary_search_by_key(&pid, |p| p.pid) {
+            Ok(index) => index,
+            Err(index) => {
+                self.processes
+                    .insert(index, ActiveReferenceProcess::new(pid));
+                index
+            }
+        };
+        let process = &mut self.processes[index];
+        if process.name.is_none() {
+            process.name = name.filter(|value| !value.is_empty()).map(str::to_owned);
+        }
+        process
+    }
+
     fn process_mut(&mut self, pid: i32, name: Option<String>) -> &mut ActiveReferenceProcess {
         let index = if let Some(index) = self.processes.iter().position(|p| p.pid == pid) {
             index
         } else {
-            self.processes.push(ActiveReferenceProcess {
-                pid,
-                name: None,
-                open_file_descriptors: 0,
-                running_executable: false,
-                mmap_regions: 0,
-                working_directory: false,
-                build_directory: false,
-                app_instance: false,
-            });
+            self.processes.push(ActiveReferenceProcess::new(pid));
             self.processes.sort_by_key(|p| p.pid);
             self.processes
                 .iter()
@@ -302,6 +331,19 @@ impl ActiveReferenceSummary {
 }
 
 impl ActiveReferenceProcess {
+    fn new(pid: i32) -> Self {
+        Self {
+            pid,
+            name: None,
+            open_file_descriptors: 0,
+            running_executable: false,
+            mmap_regions: 0,
+            working_directory: false,
+            build_directory: false,
+            app_instance: false,
+        }
+    }
+
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.open_file_descriptors == 0
@@ -557,20 +599,98 @@ impl ScoringEngine {
         sacred_overlaps: &[SacredOverlap],
     ) -> WalkScore {
         let markers = entry.source_container_markers(&input.classification);
+        self.score_walked_source_container_with_markers(
+            entry,
+            input,
+            urgency,
+            sacred_overlaps,
+            markers,
+        )
+    }
+
+    /// Inspect the supplied protection catalog before scoring a walked entry.
+    /// A verified SwiftPM workspace database can have a narrower boundary only
+    /// after a full bounded probe retains all independent protection rules.
+    /// The overlap-only API cannot establish that evidence and stays conservative.
+    pub fn score_walked_with_sacred_catalog(
+        &self,
+        entry: &crate::scanner::walker::WalkEntry,
+        input: &CandidateInput,
+        urgency: f64,
+        sacred_paths: &[SacredPath],
+        containment_config: StowawayScanConfig,
+    ) -> crate::core::errors::Result<(WalkScore, Vec<SacredOverlap>)> {
+        let mut overlaps =
+            find_sacred_overlaps_with_config(&input.path, sacred_paths, containment_config)?;
+        let mut markers = entry.source_container_markers(&input.classification);
+        if entry.path == input.path && !markers.is_empty() {
+            let workspace = input.path.join(".build");
+            let manifest = input.path.join("Package.swift");
+            let databases = ["build.db", "plugin-tools.db"].map(|name| workspace.join(name));
+            let workspace_database_match = overlaps.iter().any(|overlap| {
+                overlap.kind == SacredOverlapKind::ContainsSacred
+                    && overlap.source == SacredPathSource::Builtin
+                    && overlap.pattern == "*.db"
+                    && databases.contains(&overlap.matched_path)
+            });
+            if workspace_database_match
+                && crate::scanner::patterns::classify_swiftpm_tree(&workspace).is_some()
+                && let Ok(manifest_id) = identity_for_path(&manifest, false)
+                && manifest_id.kind == FsEntryKind::File
+            {
+                // The initial first-match result may hide customer databases,
+                // operator rules on the same path, or a truncated remainder.
+                // Keep the original entry/directory budgets and fail closed on
+                // every independent match from this complete bounded probe.
+                overlaps = find_sacred_overlaps_with_config(
+                    &input.path,
+                    sacred_paths,
+                    StowawayScanConfig {
+                        stop_after_first: false,
+                        ..containment_config
+                    },
+                )?;
+                // Only these two SwiftPM-owned databases have a known sibling
+                // boundary. A symlink, unreadable file, or any other database
+                // remains an independent veto of the entire source container.
+                for database in databases {
+                    if let Ok(identity) = identity_for_path(&database, false)
+                        && identity.kind == FsEntryKind::File
+                    {
+                        markers.push((database, identity));
+                    }
+                }
+                markers.push((manifest, manifest_id));
+            }
+        }
+        let score = self
+            .score_walked_source_container_with_markers(entry, input, urgency, &overlaps, markers);
+        Ok((score, overlaps))
+    }
+
+    fn score_walked_source_container_with_markers(
+        &self,
+        entry: &crate::scanner::walker::WalkEntry,
+        input: &CandidateInput,
+        urgency: f64,
+        sacred_overlaps: &[SacredOverlap],
+        markers: Vec<(PathBuf, FsIdentity)>,
+    ) -> WalkScore {
         if entry.path != input.path || markers.is_empty() {
             return WalkScore::new(
                 self.score_candidate_with_sacred_overlaps(input, urgency, sacred_overlaps),
                 entry,
             );
         }
-        // A built-in match on the directly observed marker has the identical
-        // boundary. All other sacred matches, including truncated scans and
-        // protected ancestors, retain their recursive protection.
+        // A built-in match on a directly observed marker, or a workspace file
+        // witnessed after the full catalog probe, has the identical boundary.
+        // All other sacred matches, including truncated scans and protected
+        // ancestors, retain their recursive protection.
         let independent = sacred_overlaps
             .iter()
             .filter(|overlap| {
-                !(overlap.kind == crate::scanner::protection::SacredOverlapKind::ContainsSacred
-                    && overlap.source == crate::platform::types::SacredPathSource::Builtin
+                !(overlap.kind == SacredOverlapKind::ContainsSacred
+                    && overlap.source == SacredPathSource::Builtin
                     && markers
                         .iter()
                         .any(|(path, _)| path == &overlap.matched_path))
@@ -591,8 +711,10 @@ impl ScoringEngine {
         }
         let reason = if entry.structural_signals.has_git {
             "path contains .git"
-        } else {
+        } else if entry.structural_signals.has_cargo_toml {
             "contains Cargo.toml without build-artifact markers"
+        } else {
+            "contains Package.swift"
         };
         let mut observation = WalkScore::new(self.hard_veto(input, reason), entry);
         observation.source_markers = markers;
@@ -805,6 +927,7 @@ impl ScoringEngine {
         scores
     }
 
+    #[allow(clippy::too_many_lines)]
     fn veto_reason(
         &self,
         input: &CandidateInput,
@@ -814,6 +937,9 @@ impl ScoringEngine {
     ) -> Option<Cow<'static, str>> {
         if has_git_component(&input.path) || (!source_container && input.signals.has_git) {
             return Some(Cow::Borrowed("path contains .git"));
+        }
+        if !source_container && input.signals.has_package_swift {
+            return Some(Cow::Borrowed("contains Package.swift"));
         }
         if let Some(reason) = report_only_cleanup_rule_veto_reason(input) {
             return Some(reason);
@@ -829,6 +955,11 @@ impl ScoringEngine {
         if is_uv_cache_internal_path(&input.path) {
             return Some(Cow::Borrowed(
                 "inside a uv cache entry: installed packages, managed by uv",
+            ));
+        }
+        if within_protected_swiftpm_store(&input.path) {
+            return Some(Cow::Borrowed(
+                "inside SwiftPM dependency storage, outside the product directory",
             ));
         }
         let earlier_deletions = self
@@ -1636,7 +1767,7 @@ fn factor_size(size_bytes: u64) -> f64 {
 }
 
 fn factor_structure(signals: StructuralSignals) -> f64 {
-    if signals.has_git {
+    if signals.has_git || signals.has_package_swift {
         return 0.0;
     }
     // A validated CACHEDIR.TAG root marker is a definitive regenerable-cache
@@ -3074,6 +3205,31 @@ mod tests {
     }
 
     #[test]
+    fn indexed_references_match_public_aggregation_with_repeated_and_late_names() {
+        let mut indexed = ActiveReferenceSummary::default();
+        let mut ordinary = ActiveReferenceSummary::default();
+        for round in 0..8 {
+            for pid in (0..128).rev() {
+                let name = match round {
+                    0 => None,
+                    1 => Some(""),
+                    2 => Some("builder"),
+                    _ => Some("later"),
+                };
+                indexed.indexed_process_mut(pid, name).mmap_regions += 1;
+                ordinary.add_mmap_region(pid, name.map(str::to_owned));
+                indexed.indexed_process_mut(pid, None).open_file_descriptors += 1;
+                ordinary.add_open_file_descriptor(pid, None);
+            }
+        }
+        assert_eq!(indexed, ordinary);
+        assert_eq!(
+            indexed.safe_reclaim_reason(),
+            ordinary.safe_reclaim_reason()
+        );
+    }
+
+    #[test]
     fn active_references_are_hard_vetoed_with_structured_reason() {
         let engine = default_engine();
         let mut active_references = ActiveReferenceSummary::default();
@@ -3199,6 +3355,7 @@ mod tests {
                     has_fingerprint: true,
                     has_git: false,
                     has_cargo_toml: false,
+                    has_package_swift: false,
                     mostly_object_files: true,
                     has_cachedir_tag: false,
                     has_pyvenv_cfg: false,
@@ -3710,6 +3867,242 @@ mod tests {
         );
     }
 
+    #[test]
+    fn cargo_unit_profile_certainty_enables_default_reclaim_and_preserves_vetoes() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("custom-profile");
+        let unit = root.join("build/example/0123456789abcdef");
+        std::fs::create_dir_all(unit.join("out")).unwrap();
+        std::fs::create_dir_all(unit.join("fingerprint")).unwrap();
+        std::fs::write(root.join(".cargo-build-lock"), "").unwrap();
+        std::fs::write(unit.join("fingerprint/lib-example"), "0123456789abcdef").unwrap();
+        std::fs::write(unit.join("fingerprint/lib-example.json"), "{}").unwrap();
+        let signals = crate::scanner::walker::structural_signals_for_path(&root);
+        let classification =
+            crate::scanner::patterns::ArtifactPatternRegistry::default().classify(&root, signals);
+        let input = CandidateInput {
+            path: root,
+            size_bytes: 4096,
+            age: Duration::from_hours(24),
+            classification,
+            signals,
+            active_references: ActiveReferenceSummary::default(),
+            is_open: false,
+            excluded: false,
+        };
+        for maintenance in [false, true] {
+            let mut engine = default_engine();
+            engine.set_maintenance_pass(maintenance);
+            for urgency in [0.0, 0.99] {
+                let score = engine.score_candidate(&input, urgency);
+                assert!(!score.vetoed, "{:?}", score.veto_reason);
+                assert_eq!(score.decision.certainty, ArtifactCertainty::Definite);
+                assert_eq!(score.decision.action, DecisionAction::Delete);
+            }
+        }
+        let mut fresh = input.clone();
+        fresh.age = Duration::from_mins(5);
+        let mut excluded = input.clone();
+        excluded.excluded = true;
+        let mut incomplete = input.clone();
+        incomplete
+            .active_references
+            .mark_incomplete("other-user processes not visible");
+        let mut active = input.clone();
+        active
+            .active_references
+            .add_mmap_region(7, Some("rustc".into()));
+        for held in [fresh, excluded, incomplete, active] {
+            let score = default_engine().score_candidate(&held, 0.99);
+            assert!(score.vetoed);
+            assert_eq!(score.decision.action, DecisionAction::Keep);
+        }
+        for variant in 0..3 {
+            let mut classification = input.classification.clone();
+            match variant {
+                0 => classification.pattern_name = Cow::Borrowed("build"),
+                1 => classification.structural_confidence = 0.89,
+                _ => classification.category = ArtifactCategory::Unknown,
+            }
+            assert_ne!(
+                classify_certainty(&classification, signals, 0.4),
+                ArtifactCertainty::Definite
+            );
+        }
+    }
+
+    fn swiftpm_product_candidate(profile: &str) -> (tempfile::TempDir, CandidateInput) {
+        use std::fs;
+
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let workspace = temp.path().join(".build");
+        let products = workspace.join("arm64-apple-macosx").join(profile);
+        fs::create_dir_all(products.join("Modules")).unwrap();
+        fs::write(
+            temp.path().join("Package.swift"),
+            "// swift-tools-version: 6.0",
+        )
+        .unwrap();
+        fs::write(workspace.join(format!("{profile}.yaml")), "").unwrap();
+        fs::write(workspace.join("plugin-tools.db"), "workspace state").unwrap();
+        fs::write(products.join("description.json"), "{}").unwrap();
+        fs::write(
+            products.join("Modules/Example.swiftmodule"),
+            "compiled module",
+        )
+        .unwrap();
+        let signals = crate::scanner::walker::structural_signals_for_path(&products);
+        let (classification, _) = crate::scanner::walker::classify_dir_as_walked(
+            &crate::scanner::patterns::ArtifactPatternRegistry::default(),
+            &products,
+            signals,
+        )
+        .expect("verified SwiftPM products must be a walker candidate");
+        let input = CandidateInput {
+            path: products,
+            size_bytes: 4096,
+            age: Duration::from_hours(24),
+            classification,
+            signals,
+            active_references: ActiveReferenceSummary::default(),
+            is_open: false,
+            excluded: false,
+        };
+        (temp, input)
+    }
+
+    #[test]
+    fn verified_swiftpm_products_are_actionable_with_default_policy() {
+        for profile in ["debug", "release"] {
+            let (_temp, input) = swiftpm_product_candidate(profile);
+            for location in [0.40, 0.95] {
+                assert_eq!(
+                    classify_certainty(&input.classification, input.signals, location),
+                    ArtifactCertainty::Definite,
+                );
+            }
+            for maintenance in [false, true] {
+                let mut engine = default_engine();
+                engine.set_maintenance_pass(maintenance);
+                for urgency in [0.0, 0.05, 0.55, 0.93] {
+                    let score = engine.score_candidate(&input, urgency);
+                    assert!(!score.vetoed, "{profile}: {:?}", score.veto_reason);
+                    assert_eq!(score.decision.certainty, ArtifactCertainty::Definite);
+                    assert_eq!(
+                        score.decision.action,
+                        DecisionAction::Delete,
+                        "{profile}, maintenance={maintenance}, urgency={urgency}: {}",
+                        score.ledger.summary,
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn swiftpm_definite_certainty_requires_specific_structural_proof() {
+        let (_temp, input) = swiftpm_product_candidate("debug");
+        for location in [0.40, 0.95] {
+            for confidence in [0.0, 0.89] {
+                let mut classification = input.classification.clone();
+                classification.structural_confidence = confidence;
+                assert_ne!(
+                    classify_certainty(&classification, input.signals, location),
+                    ArtifactCertainty::Definite,
+                );
+            }
+            for category in [ArtifactCategory::Unknown, ArtifactCategory::CacheDir] {
+                let mut classification = input.classification.clone();
+                classification.category = category;
+                assert_ne!(
+                    classify_certainty(&classification, input.signals, location),
+                    ArtifactCertainty::Definite,
+                );
+            }
+            let mut classification = input.classification.clone();
+            classification.pattern_name = Cow::Borrowed("build");
+            assert_ne!(
+                classify_certainty(&classification, input.signals, location),
+                ArtifactCertainty::Definite,
+            );
+        }
+    }
+
+    #[test]
+    fn swiftpm_dependency_storage_vetoes_stale_product_scores() {
+        let (_temp, input) = swiftpm_product_candidate("debug");
+        let engine = default_engine();
+        assert_eq!(
+            engine.score_candidate(&input, 0.99).decision.action,
+            DecisionAction::Delete
+        );
+        let workspace = input.path.parent().unwrap().parent().unwrap();
+        for name in ["checkouts", "repositories", "artifacts", "plugins"] {
+            let mut stale = input.clone();
+            stale.path = workspace.join(name).join("Dependency/target");
+            std::fs::create_dir_all(&stale.path).unwrap();
+            // Keep all previously definite evidence: storage ancestry wins
+            // before any posterior floor, score or pressure policy.
+            let score = engine.score_candidate(&stale, 0.99);
+            assert!(score.vetoed);
+            assert_eq!(score.decision.action, DecisionAction::Keep);
+            assert!(!score.decision.posterior_floor_applied);
+            assert!(
+                score
+                    .veto_reason
+                    .unwrap()
+                    .contains("SwiftPM dependency storage")
+            );
+        }
+    }
+
+    #[test]
+    fn swiftpm_product_certainty_preserves_independent_safety_vetoes() {
+        let (_temp, input) = swiftpm_product_candidate("debug");
+        let engine = default_engine();
+        let mut fresh = input.clone();
+        fresh.age = Duration::from_mins(5);
+        let mut excluded = input.clone();
+        excluded.excluded = true;
+        let mut incomplete = input.clone();
+        incomplete
+            .active_references
+            .mark_incomplete("other-user processes are not visible");
+        let mut in_use = input.clone();
+        in_use
+            .active_references
+            .add_mmap_region(7, Some("swift-frontend".into()));
+        for held in [fresh, excluded, incomplete, in_use] {
+            let score = engine.score_candidate(&held, 0.99);
+            assert!(score.vetoed, "{}", score.ledger.summary);
+            assert_eq!(score.decision.action, DecisionAction::Keep);
+            assert!(!score.decision.posterior_floor_applied);
+        }
+        let mut maintenance = default_engine();
+        maintenance.set_maintenance_pass(true);
+        let mut recent = input.clone();
+        recent.age = Duration::from_hours(2);
+        assert_eq!(
+            maintenance.score_candidate(&recent, 0.99).decision.action,
+            DecisionAction::Review,
+        );
+
+        let catalog = crate::platform::sacred_catalog::cross_platform_sacred_paths();
+        assert!(
+            crate::scanner::protection::find_sacred_overlaps(&input.path, catalog)
+                .unwrap()
+                .is_empty(),
+        );
+        std::fs::write(input.path.join("customer.db"), "user database").unwrap();
+        let overlaps =
+            crate::scanner::protection::find_sacred_overlaps(&input.path, catalog).unwrap();
+        let score = engine.score_candidate_with_sacred_overlaps(&input, 0.99, &overlaps);
+        assert!(score.vetoed);
+        assert_eq!(score.decision.action, DecisionAction::Keep);
+        std::fs::write(input.path.join("Customer.swift"), "struct Customer {}").unwrap();
+        assert!(engine.score_candidate(&input, 0.99).vetoed);
+    }
+
     fn cachedir_tagged_candidate(path: &str, is_open: bool, age: Duration) -> CandidateInput {
         CandidateInput {
             path: PathBuf::from(path),
@@ -3977,6 +4370,7 @@ mod tests {
                 has_fingerprint: false,
                 has_git: false,
                 has_cargo_toml: false,
+                has_package_swift: false,
                 mostly_object_files: true,
                 has_cachedir_tag: false,
                 has_pyvenv_cfg: false,
@@ -4021,6 +4415,7 @@ mod tests {
                 has_fingerprint: true,
                 has_git: false,
                 has_cargo_toml: false,
+                has_package_swift: false,
                 mostly_object_files: false,
                 has_cachedir_tag: false,
                 has_pyvenv_cfg: false,
@@ -4168,6 +4563,7 @@ mod tests {
                 has_fingerprint: true,
                 has_git: false,
                 has_cargo_toml: false,
+                has_package_swift: false,
                 mostly_object_files: false,
                 has_cachedir_tag: false,
                 has_pyvenv_cfg: false,
@@ -4348,6 +4744,7 @@ mod tests {
                     has_fingerprint: true,
                     has_git: false,
                     has_cargo_toml: false,
+                    has_package_swift: false,
                     mostly_object_files: false,
                     has_cachedir_tag: false,
                     has_pyvenv_cfg: false,

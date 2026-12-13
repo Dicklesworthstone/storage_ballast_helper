@@ -18,8 +18,8 @@ use serde_json::{Value, json};
 use thiserror::Error;
 
 use storage_ballast_helper::ballast::coordinator::{
-    BallastRefillBlocker, BallastReserveSnapshot, BallastReserveState,
-    resolve_configured_pool_alias,
+    BallastRefillBlocker, BallastReserveSnapshot, BallastReserveState, ProvisionStrategy,
+    resolve_configured_pool,
 };
 use storage_ballast_helper::ballast::manager::{
     BallastAvailability, BallastHealth, BallastManager, ProvisionReport, ReleaseReport,
@@ -64,7 +64,7 @@ use storage_ballast_helper::platform::pal::{
     BlockDeviceInfo, FsStats, InodeStats, MemoryInfo, Platform, ServiceManager, detect_platform,
 };
 use storage_ballast_helper::platform::quota::{
-    TMPFS_QUOTA_FRESHNESS_SECS, TmpfsQuotaMount, TmpfsQuotaReport, quota_level,
+    TMPFS_QUOTA_FRESHNESS_SECS, TmpfsQuotaMount, TmpfsQuotaReport, TmpfsQuotaState, quota_level,
 };
 use storage_ballast_helper::platform::types::{
     Capacity, DELETED_OPEN_DEFAULT_TIMEOUT_SECS, DELETED_OPEN_MAX_TIMEOUT_SECS,
@@ -83,6 +83,7 @@ use storage_ballast_helper::scanner::deletion::{
     DeletionExecutor, DeletionMode, DeletionPlan, DeletionReport, SkipCheck, SkipReason,
 };
 use storage_ballast_helper::scanner::engine::{ScannerEngine, SelectedScannerEngine};
+use storage_ballast_helper::scanner::patterns::SWIFTPM_BUILD_PRODUCTS;
 use storage_ballast_helper::scanner::patterns::{
     ArtifactCategory, ArtifactPatternRegistry, OpaqueTreeDisposition,
 };
@@ -91,8 +92,8 @@ use storage_ballast_helper::scanner::planner::{
 };
 use storage_ballast_helper::scanner::protection::{self, ProtectionRegistry};
 use storage_ballast_helper::scanner::quarantine::{
-    QuarantineCompletion, QuarantineReceiptOutcome, QuarantineRecord, QuarantineStore,
-    RecoveryState, RestoreOutcome, StuckEntry,
+    QuarantineCompletion, QuarantineInventory, QuarantineReceiptOutcome, QuarantineRecord,
+    QuarantineStore, RecoveryState, RestoreOutcome, StuckEntry,
 };
 use storage_ballast_helper::scanner::scoring::{
     ActiveReferenceSummary, CandidacyScore, CandidateInput, ScoringEngine, WalkScore,
@@ -1347,8 +1348,34 @@ pub fn run(cli: &Cli) -> Result<(), CliError> {
 enum ExplainSelector {
     Id(String),
     Last(usize),
-    Path(PathBuf),
+    Path(ExplainPath),
     Since(chrono::DateTime<chrono::Utc>),
+}
+
+/// An `explain --path` query. The ledger keeps the path the scanner walked,
+/// in the spelling of its configured root, so a decision may be recorded
+/// under either the given or the resolved spelling: on macOS /tmp and /var
+/// are links into /private.
+struct ExplainPath {
+    resolved: PathBuf,
+    lexical: PathBuf,
+}
+
+impl ExplainPath {
+    fn new(path: &Path) -> Self {
+        let resolved = storage_ballast_helper::core::paths::resolve_absolute_path(path);
+        let lexical = std::path::absolute(path).unwrap_or_else(|_| resolved.clone());
+        Self { resolved, lexical }
+    }
+
+    fn spellings(&self) -> impl Iterator<Item = &Path> {
+        std::iter::once(self.resolved.as_path())
+            .chain((self.lexical != self.resolved).then_some(self.lexical.as_path()))
+    }
+
+    fn matches(&self, path: &Path) -> bool {
+        self.spellings().any(|spelling| spelling == path)
+    }
 }
 
 fn explain_since(window: &str) -> Result<chrono::DateTime<chrono::Utc>, CliError> {
@@ -1421,15 +1448,24 @@ impl ExplainSource {
                         .map_err(runtime)?,
                     None,
                 ),
-                ExplainSelector::Path(path) => (
-                    match path.to_str() {
-                        Some(path) => db
-                            .decision_history(Some(path), None, limit)
-                            .map_err(runtime)?,
-                        None => Vec::new(),
-                    },
-                    None,
-                ),
+                ExplainSelector::Path(path) => {
+                    let mut records = Vec::new();
+                    for spelling in path.spellings().filter_map(Path::to_str) {
+                        records.extend(
+                            db.decision_history(Some(spelling), None, limit)
+                                .map_err(runtime)?,
+                        );
+                    }
+                    // Each spelling's rows arrive newest first; merge them.
+                    records.sort_by(|a, b| {
+                        let time = |record: &storage_ballast_helper::scanner::decision_record::DecisionRecord| {
+                            record.timestamp.parse::<chrono::DateTime<chrono::Utc>>().ok()
+                        };
+                        time(b).cmp(&time(a))
+                    });
+                    records.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+                    (records, None)
+                }
                 ExplainSelector::Since(start) => (
                     db.decision_history(None, Some(*start), limit)
                         .map_err(runtime)?,
@@ -1496,7 +1532,7 @@ fn select_jsonl_decisions(
             }
             let matches = match selector {
                 ExplainSelector::Id(id) => &record.id == id,
-                ExplainSelector::Path(path) => &record.path == path,
+                ExplainSelector::Path(path) => path.matches(&record.path),
                 ExplainSelector::Since(start) => timestamp.is_some_and(|time| time >= *start),
                 ExplainSelector::Last(_) => true,
             };
@@ -1594,33 +1630,95 @@ fn open_explain_source(cli: &Cli, config: &Config) -> Result<ExplainSource, CliE
 }
 
 fn audit_receipt_for_id(id: &str, location: Option<&Path>) -> Result<Option<Value>, CliError> {
-    use storage_ballast_helper::cli::emergency_receipt::{
-        visit_audit_receipt_directory, visit_default_audit_receipts, visit_imported_audit_receipts,
-    };
     use storage_ballast_helper::scanner::decision_record::is_decision_id;
 
     let id = id.trim();
     let modern = is_decision_id(&id.to_ascii_lowercase());
-    let mut latest = None;
-    let mut select = |time: Option<chrono::DateTime<chrono::Utc>>, record: Value| {
-        if record["decision_id"]
+    let matches_id = |record: &Value| {
+        record["decision_id"]
             .as_str()
             .is_some_and(|found| found == id || (modern && found.eq_ignore_ascii_case(id)))
+    };
+    let mut latest = None;
+    visit_emergency_audit_receipts(location, |time, record| {
+        if matches_id(&record)
             && latest
                 .as_ref()
                 .is_none_or(|(previous, _)| time >= *previous)
         {
             latest = Some((time, record));
         }
+    })?;
+    let Some((_, selected)) = latest else {
+        return Ok(None);
+    };
+    if selected["outcome"].as_str() != Some("attempted") {
+        return Ok(Some(selected));
+    }
+    let Some(attempt_id) = selected["attempt_id"].as_str() else {
+        return Ok(Some(selected));
+    };
+    let terminal_events = match selected["event"]
+        .as_str()
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("emergency_deletion_attempt") => [
+            "emergency_deletion",
+            "emergency_deletion_failed",
+            "emergency_deletion_cancelled",
+        ],
+        Some("emergency_quarantine_deletion_attempt") => [
+            "emergency_quarantine_deletion",
+            "emergency_quarantine_deletion_failed",
+            "emergency_quarantine_deletion_cancelled",
+        ],
+        _ => return Ok(Some(selected)),
+    };
+
+    // Wall time still orders distinct attempts, but cannot order an attempt
+    // against its own outcome: the clock can move backwards during removal,
+    // and failover stores can enumerate equal-time phases in either order.
+    // Resolve only this attempt, so an earlier success never hides a newer
+    // unfinished retry. A second streaming pass bounds memory independently
+    // of the number of receipts and also finds outcomes visited before the
+    // winning attempt in the first pass.
+    let mut outcome = None;
+    visit_emergency_audit_receipts(location, |time, record| {
+        if matches_id(&record)
+            && record["attempt_id"].as_str() == Some(attempt_id)
+            && record.get("invocation") == selected.get("invocation")
+            && record["event"].as_str().is_some_and(|event| {
+                terminal_events
+                    .iter()
+                    .any(|terminal| event.eq_ignore_ascii_case(terminal))
+            })
+            && record["outcome"].as_str() != Some("attempted")
+            && outcome
+                .as_ref()
+                .is_none_or(|(previous, _)| time >= *previous)
+        {
+            outcome = Some((time, record));
+        }
+    })?;
+    Ok(Some(outcome.map_or(selected, |(_, record)| record)))
+}
+
+fn visit_emergency_audit_receipts(
+    location: Option<&Path>,
+    mut visit: impl FnMut(Option<chrono::DateTime<chrono::Utc>>, Value),
+) -> Result<(), CliError> {
+    use storage_ballast_helper::cli::emergency_receipt::{
+        visit_audit_receipt_directory, visit_default_audit_receipts, visit_imported_audit_receipts,
     };
 
     if let Some(path) = location {
         let result = if path.is_dir() {
-            visit_audit_receipt_directory(path, |_, time, record| select(Some(time), record))
+            visit_audit_receipt_directory(path, |_, time, record| visit(Some(time), record))
         } else {
             visit_imported_audit_receipts(path, |record| {
                 let time = record["timestamp"].as_str().and_then(|s| s.parse().ok());
-                select(time, record);
+                visit(time, record);
             })
         };
         result.map_err(|error| {
@@ -1630,11 +1728,11 @@ fn audit_receipt_for_id(id: &str, location: Option<&Path>) -> Result<Option<Valu
             ))
         })?;
     } else if let Err(error) = visit_default_audit_receipts(|_, time, record| {
-        select(Some(time), record);
+        visit(Some(time), record);
     }) {
         eprintln!("[SBH-EXPLAIN] could not read all emergency receipts: {error}");
     }
-    Ok(latest.map(|(_, record)| record))
+    Ok(())
 }
 
 fn print_emergency_explanation(cli: &Cli, receipt: &Value) -> Result<(), CliError> {
@@ -1690,7 +1788,9 @@ fn select_emergency_explanations(
     let result = visit_default_audit_receipts(|_, timestamp, receipt| {
         let matches = match selector {
             ExplainSelector::Last(_) => true,
-            ExplainSelector::Path(path) => receipt_matches_path(&receipt, path),
+            ExplainSelector::Path(path) => path
+                .spellings()
+                .any(|spelling| receipt_matches_path(&receipt, spelling)),
             ExplainSelector::Since(start) => timestamp >= *start,
             ExplainSelector::Id(id) => receipt["decision_id"].as_str() == Some(id.as_str()),
         };
@@ -1733,9 +1833,7 @@ fn emit_emergency_explain_history(cli: &Cli, args: &ExplainArgs) -> Result<bool,
         (ExplainSelector::Last(count), count.max(1))
     } else if let Some(path) = &args.path {
         (
-            ExplainSelector::Path(storage_ballast_helper::core::paths::resolve_absolute_path(
-                path,
-            )),
+            ExplainSelector::Path(ExplainPath::new(path)),
             args.limit.max(1),
         )
     } else if let Some(window) = &args.since {
@@ -1979,9 +2077,7 @@ fn run_explain(cli: &Cli, args: &ExplainArgs) -> Result<(), CliError> {
     } else if let Some(n) = args.last {
         ExplainSelector::Last(n)
     } else if let Some(path) = &args.path {
-        ExplainSelector::Path(storage_ballast_helper::core::paths::resolve_absolute_path(
-            path,
-        ))
+        ExplainSelector::Path(ExplainPath::new(path))
     } else if let Some(window) = &args.since {
         ExplainSelector::Since(explain_since(window)?)
     } else {
@@ -2018,7 +2114,9 @@ fn run_explain(cli: &Cli, args: &ExplainArgs) -> Result<(), CliError> {
         let what = match &selector {
             ExplainSelector::Id(id) => format!("no decision with id {id}"),
             ExplainSelector::Last(_) => "no decisions recorded".to_string(),
-            ExplainSelector::Path(path) => format!("no decision for path {}", path.display()),
+            ExplainSelector::Path(path) => {
+                format!("no decision for path {}", path.resolved.display())
+            }
             ExplainSelector::Since(_) => "no decisions in that window".to_string(),
         };
         if output_mode(cli) == OutputMode::Json {
@@ -2738,8 +2836,8 @@ fn why_not_report(
         min_score,
     ) else {
         report.scanner_note = entry.opaque_tree.as_ref().map(|opaque| format!(
-            "part of an opaque tree ({:?}): the scanner scores the tree as a whole, not this directory",
-            opaque.disposition
+            "part of an opaque tree ({:?}: {}): the scanner scores the tree as a whole, not this directory",
+            opaque.disposition, opaque.reason
         ));
         report.verdict = report.scanner_note.clone().unwrap_or_default();
         return Ok(report);
@@ -6822,8 +6920,9 @@ fn run_stats(cli: &Cli, args: &StatsArgs) -> Result<(), CliError> {
 
         println!("Pressure History (last {}):", window_label(window));
         println!(
-            "  Current:     {} ({:.1}% free)",
-            ws.pressure.current_level, ws.pressure.current_free_pct
+            "  Current:     {} ({})",
+            ws.pressure.current_level,
+            ws.pressure.current_free_display()
         );
         println!("  Worst:       {}", ws.pressure.worst_level_reached);
         println!("  Transitions: {}", ws.pressure.transitions);
@@ -6872,6 +6971,7 @@ fn run_stats_json(
                 "deletions": {
                     "count": ws.deletions.count,
                     "total_bytes_freed": ws.deletions.total_bytes_freed,
+                    "total_bytes_freed_basis": FREED_BYTES_BASIS,
                     "purged_count": ws.deletions.purged_count,
                     "purged_bytes": ws.deletions.purged_bytes,
                     "avg_size": ws.deletions.avg_size,
@@ -6959,11 +7059,17 @@ fn run_stats_json(
     Ok(())
 }
 
+/// What the recorded freed bytes measure: each deletion's apparent size at
+/// decision time. APFS clones, hard links and snapshots release less: 54
+/// Chrome code-sign clones counted 17.5 GiB while the volume gained about
+/// 150 MB (bd-f2w1). The daemon's `[SBH-SUMMARY]` line has the observed bytes.
+const FREED_BYTES_BASIS: &str = "estimated_apparent_size";
+
 fn print_window_stats_human(ws: &storage_ballast_helper::logger::stats::WindowStats) {
     println!("  Deletions:");
     println!("    Count:       {}", ws.deletions.count);
     println!(
-        "    Bytes freed: {}",
+        "    Bytes freed: {} (estimated from apparent sizes; clones and hard links free less)",
         format_bytes(ws.deletions.total_bytes_freed)
     );
     println!(
@@ -7010,8 +7116,9 @@ fn print_window_stats_human(ws: &storage_ballast_helper::logger::stats::WindowSt
 
     println!("  Pressure:");
     println!(
-        "    Current:     {} ({:.1}% free)",
-        ws.pressure.current_level, ws.pressure.current_free_pct,
+        "    Current:     {} ({})",
+        ws.pressure.current_level,
+        ws.pressure.current_free_display(),
     );
     println!("    Worst:       {}", ws.pressure.worst_level_reached);
     println!("    Transitions: {}", ws.pressure.transitions);
@@ -8378,19 +8485,16 @@ fn run_tune(cli: &Cli, args: &TuneArgs) -> Result<(), CliError> {
     } else {
         let transaction = ConfigWriteTransaction::acquire(&config_path)
             .map_err(|e| CliError::Runtime(format!("write config: {e}")))?;
-        let mut toml_value: toml::Value = if let Some(raw) = transaction
-            .contents()
-            .map_err(|e| CliError::Runtime(format!("read config: {e}")))?
-        {
-            toml::from_str(raw).map_err(|e| CliError::Runtime(format!("parse config: {e}")))?
-        } else {
-            toml::Value::Table(toml::map::Map::new())
-        };
-        for rec in &config_recs {
-            set_toml_value(&mut toml_value, &rec.config_key, &rec.suggested_value)?;
-        }
-        let toml_str = toml::to_string_pretty(&toml_value)
-            .map_err(|e| CliError::Runtime(format!("serialize config: {e}")))?;
+        let edits: Vec<(&str, &str)> = config_recs
+            .iter()
+            .map(|rec| (rec.config_key.as_str(), rec.suggested_value.as_str()))
+            .collect();
+        let toml_str = edit_config_document(
+            transaction
+                .contents()
+                .map_err(|e| CliError::Runtime(format!("read config: {e}")))?,
+            &edits,
+        )?;
         transaction
             .publish(&toml_str, |staged| {
                 let raw = std::fs::read_to_string(staged)?;
@@ -8722,20 +8826,14 @@ fn run_config(cli: &Cli, args: &ConfigArgs) -> Result<(), CliError> {
             // previously accepted edit rather than publishing a stale document.
             let transaction = ConfigWriteTransaction::acquire(&config_path)
                 .map_err(|e| CliError::Runtime(format!("write config: {e}")))?;
-            let mut toml_value: toml::Value = if let Some(raw) = transaction
-                .contents()
-                .map_err(|e| CliError::Runtime(format!("read config: {e}")))?
-            {
-                toml::from_str(raw).map_err(|e| CliError::Runtime(format!("parse config: {e}")))?
-            } else {
-                toml::Value::Table(toml::map::Map::new())
-            };
-
-            // Navigate dot-path and set value.
-            set_toml_value(&mut toml_value, &set_args.key, &set_args.value)?;
-
-            let toml_str = toml::to_string_pretty(&toml_value)
-                .map_err(|e| CliError::Runtime(format!("serialize config: {e}")))?;
+            // Edit the document in place: an operator's comments, blank lines
+            // and key order survive, and only this key changes (bd-dpef).
+            let toml_str = edit_config_document(
+                transaction
+                    .contents()
+                    .map_err(|e| CliError::Runtime(format!("read config: {e}")))?,
+                &[(set_args.key.as_str(), set_args.value.as_str())],
+            )?;
 
             // Validate this invocation's exclusively created staging file in
             // the real destination's context, then publish the complete file.
@@ -8865,27 +8963,57 @@ fn sync_systemd_sandbox_after_config_change(cli: &Cli, config_path: &Path) -> Op
 }
 
 /// Set a value in a TOML table using a dot-separated path.
-fn set_toml_value(root: &mut toml::Value, dot_path: &str, raw_value: &str) -> Result<(), CliError> {
+/// Apply `dot.path = value` edits to a config document (`None`: no file yet)
+/// and return the new text. The document is edited in place, so comments,
+/// blank lines, key order and formatting survive and only the edited values
+/// change. Re-serializing the parsed table instead dropped every comment and
+/// sorted every key, losing operators' provenance notes (bd-dpef).
+fn edit_config_document(raw: Option<&str>, edits: &[(&str, &str)]) -> Result<String, CliError> {
+    let mut document: toml_edit::DocumentMut = match raw {
+        Some(raw) => raw
+            .parse()
+            .map_err(|e| CliError::Runtime(format!("parse config: {e}")))?,
+        None => toml_edit::DocumentMut::new(),
+    };
+    for (key, value) in edits {
+        set_document_value(&mut document, key, value)?;
+    }
+    Ok(document.to_string())
+}
+
+fn set_document_value(
+    document: &mut toml_edit::DocumentMut,
+    dot_path: &str,
+    raw_value: &str,
+) -> Result<(), CliError> {
     let parts: Vec<&str> = dot_path.split('.').collect();
-    if parts.is_empty() {
+    let Some((key, parents)) = parts.split_last() else {
         return Err(CliError::User("empty config key".to_string()));
-    }
+    };
+    let rendered = parse_toml_value(raw_value).to_string();
+    let mut value: toml_edit::Value = rendered
+        .parse()
+        .map_err(|e| CliError::Runtime(format!("render config value {rendered}: {e}")))?;
 
-    let mut current = root;
-    for &part in &parts[..parts.len() - 1] {
-        current = current
-            .as_table_mut()
-            .ok_or_else(|| CliError::User(format!("key path component is not a table: {part}")))?
+    let mut table: &mut dyn toml_edit::TableLike = document.as_table_mut();
+    for part in parents {
+        table = table
             .entry(part)
-            .or_insert_with(|| toml::Value::Table(toml::map::Map::new()));
+            .or_insert(toml_edit::Item::Table(toml_edit::Table::new()))
+            .as_table_like_mut()
+            .ok_or_else(|| CliError::User(format!("key path component is not a table: {part}")))?;
     }
-
-    let table = current
-        .as_table_mut()
-        .ok_or_else(|| CliError::User("parent is not a table".to_string()))?;
-    let key = &parts[parts.len() - 1];
-    table.insert((*key).to_string(), parse_toml_value(raw_value));
-
+    match table.get_mut(key) {
+        // Keep the old value's surrounding whitespace and trailing comment.
+        Some(toml_edit::Item::Value(existing)) => {
+            *value.decor_mut() = existing.decor().clone();
+            *existing = value;
+        }
+        Some(item) => *item = toml_edit::Item::Value(value),
+        None => {
+            table.insert(key, toml_edit::Item::Value(value));
+        }
+    }
     Ok(())
 }
 
@@ -9364,11 +9492,65 @@ fn run_ballast(cli: &Cli, args: &BallastArgs) -> Result<(), CliError> {
     let config =
         Config::load(cli.config.as_deref()).map_err(|e| CliError::Runtime(e.to_string()))?;
 
-    let mut manager = BallastManager::new(
-        resolve_configured_pool_alias(&config.paths.ballast_dir),
-        config.ballast.clone(),
+    let platform = detect_platform().map_err(|e| CliError::Runtime(e.to_string()))?;
+    let settings = resolve_configured_pool(
+        &config.ballast,
+        &config.paths.ballast_dir,
+        platform.as_ref(),
     )
     .map_err(|e| CliError::Runtime(e.to_string()))?;
+    if (!settings.enabled || settings.strategy == ProvisionStrategy::Skip)
+        && matches!(
+            &args.command,
+            Some(BallastCommand::Provision | BallastCommand::Replenish(_))
+        )
+    {
+        let command = if matches!(&args.command, Some(BallastCommand::Provision)) {
+            "ballast provision"
+        } else {
+            "ballast replenish"
+        };
+        let (reason, message) = if settings.enabled {
+            (
+                "filesystem_unsupported",
+                format!(
+                    "ballast growth is unsupported on {} ({})",
+                    settings.mount.path.display(),
+                    settings.mount.fs_type
+                ),
+            )
+        } else {
+            (
+                "volume_disabled",
+                format!(
+                    "ballast growth is disabled for {} by its volume override",
+                    settings.mount.path.display()
+                ),
+            )
+        };
+        if output_mode(cli) == OutputMode::Json {
+            write_json_line(&json!({
+                "command": command,
+                "ballast_dir": settings.ballast_dir.to_string_lossy(),
+                "mount_point": settings.mount.path.to_string_lossy(),
+                "filesystem": settings.mount.fs_type,
+                "files_created": 0,
+                "total_bytes": 0,
+                "reason": reason,
+                "error": message,
+                "exit_code": 1,
+            }))?;
+        }
+        return Err(CliError::User(message));
+    }
+    let pool_config = settings.config;
+    let mut manager = BallastManager::with_platform(
+        settings.ballast_dir,
+        pool_config.clone(),
+        std::sync::Arc::clone(&platform),
+    )
+    .map_err(|e| CliError::Runtime(e.to_string()))?;
+    manager.set_skip_fallocate(settings.strategy == ProvisionStrategy::RandomData);
     manager.set_provision_floor_rule(config.ballast_provision_floor());
 
     match &args.command {
@@ -9387,14 +9569,14 @@ fn run_ballast(cli: &Cli, args: &BallastArgs) -> Result<(), CliError> {
                     println!("  Directory: {}", config.paths.ballast_dir.display());
                     println!(
                         "  Configured: {} files x {}",
-                        config.ballast.file_count,
-                        format_bytes(config.ballast.file_size_bytes)
+                        pool_config.file_count,
+                        format_bytes(pool_config.file_size_bytes)
                     );
                     println!(
                         "  Total pool: {}",
                         format_bytes(ballast_total_pool_bytes(
-                            config.ballast.file_count,
-                            config.ballast.file_size_bytes,
+                            pool_config.file_count,
+                            pool_config.file_size_bytes,
                         ))
                     );
                     println!(
@@ -9403,7 +9585,7 @@ fn run_ballast(cli: &Cli, args: &BallastArgs) -> Result<(), CliError> {
                     );
                     println!(
                         "  Missing: {} files",
-                        config.ballast.file_count.saturating_sub(inventory.len())
+                        pool_config.file_count.saturating_sub(inventory.len())
                     );
                     println!("  Health: {}", manager.health());
                     if manager.health() == BallastHealth::Empty {
@@ -9498,16 +9680,18 @@ fn run_ballast(cli: &Cli, args: &BallastArgs) -> Result<(), CliError> {
                     let payload = json!({
                         "command": "ballast status",
                         "directory": config.paths.ballast_dir.to_string_lossy(),
-                        "configured_count": config.ballast.file_count,
-                        "configured_size_bytes": config.ballast.file_size_bytes,
+                        "mount_point": settings.mount.path.to_string_lossy(),
+                        "enabled": settings.enabled,
+                        "configured_count": pool_config.file_count,
+                        "configured_size_bytes": pool_config.file_size_bytes,
                         "total_pool_bytes": ballast_total_pool_bytes(
-                            config.ballast.file_count,
-                            config.ballast.file_size_bytes,
+                            pool_config.file_count,
+                            pool_config.file_size_bytes,
                         ),
                         "available_count": available,
                         "releasable_bytes": releasable,
                         "missing_count":
-                            config.ballast.file_count.saturating_sub(inventory.len()),
+                            pool_config.file_count.saturating_sub(inventory.len()),
                         "health": manager.health().as_str(),
                         "files": files,
                         "orphans": orphans
@@ -9522,10 +9706,11 @@ fn run_ballast(cli: &Cli, args: &BallastArgs) -> Result<(), CliError> {
             Ok(())
         }
         Some(BallastCommand::Provision) => {
-            let platform = detect_platform().map_err(|e| CliError::Runtime(e.to_string()))?;
-            let collector = FsStatsCollector::new(platform, std::time::Duration::from_millis(500));
-            #[allow(clippy::redundant_clone)]
-            let ballast_dir = config.paths.ballast_dir.clone();
+            let collector = FsStatsCollector::new(
+                std::sync::Arc::clone(&platform),
+                std::time::Duration::from_millis(500),
+            );
+            let ballast_dir = manager.ballast_dir().to_path_buf();
             #[allow(clippy::cast_precision_loss)]
             let free_check = move || -> f64 {
                 collector.collect(&ballast_dir).map_or(0.0, |s| {
@@ -9648,10 +9833,11 @@ fn run_ballast(cli: &Cli, args: &BallastArgs) -> Result<(), CliError> {
             result
         }
         Some(BallastCommand::Replenish(_)) => {
-            let platform = detect_platform().map_err(|e| CliError::Runtime(e.to_string()))?;
-            let collector = FsStatsCollector::new(platform, std::time::Duration::from_millis(500));
-            #[allow(clippy::redundant_clone)]
-            let ballast_dir = config.paths.ballast_dir.clone();
+            let collector = FsStatsCollector::new(
+                std::sync::Arc::clone(&platform),
+                std::time::Duration::from_millis(500),
+            );
+            let ballast_dir = manager.ballast_dir().to_path_buf();
             #[allow(clippy::cast_precision_loss)]
             let free_check = move || -> f64 {
                 collector.collect(&ballast_dir).map_or(0.0, |s| {
@@ -9716,6 +9902,14 @@ fn run_ballast(cli: &Cli, args: &BallastArgs) -> Result<(), CliError> {
             let report = manager
                 .verify()
                 .map_err(|e| CliError::Runtime(e.to_string()))?;
+            let result = if report.files_corrupted > 0 || report.files_missing > 0 {
+                Err(CliError::Partial(format!(
+                    "ballast verification found {} corrupted and {} missing files",
+                    report.files_corrupted, report.files_missing
+                )))
+            } else {
+                Ok(())
+            };
 
             match output_mode(cli) {
                 OutputMode::Human => {
@@ -9746,19 +9940,14 @@ fn run_ballast(cli: &Cli, args: &BallastArgs) -> Result<(), CliError> {
                         "files_corrupted": report.files_corrupted,
                         "files_missing": report.files_missing,
                         "details": report.details,
+                        "error": result.as_ref().err().map(ToString::to_string),
+                        "exit_code": result.as_ref().err().map_or(0, CliError::exit_code),
                     });
                     write_json_line(&payload)?;
                 }
             }
 
-            if report.files_corrupted > 0 {
-                Err(CliError::Partial(format!(
-                    "{} corrupted ballast files",
-                    report.files_corrupted
-                )))
-            } else {
-                Ok(())
-            }
+            result
         }
     }
 }
@@ -10552,7 +10741,7 @@ fn reserve_coverage_doctor_checks(
                     format!(
                         "{mount_key}: no reaction windows observed yet; the daemon sizes the \
                          reserve after its first {}-second window",
-                        bursts.reaction_window().secs().round()
+                        bursts.reaction_window(&pool.mount).secs().round()
                     ),
                     None,
                 );
@@ -10754,16 +10943,77 @@ fn quarantine_stuck_doctor_check(config: &Config) -> DoctorCheck {
 }
 
 fn ballast_reserve_doctor_check(platform: &dyn Platform, config: &Config) -> DoctorCheck {
-    let pool_dir = resolve_configured_pool_alias(&config.paths.ballast_dir);
-    let availability = BallastAvailability::observe(&pool_dir, &config.ballast);
+    let settings =
+        match resolve_configured_pool(&config.ballast, &config.paths.ballast_dir, platform) {
+            Ok(settings) => settings,
+            Err(error) => {
+                return doctor_check(
+                "ballast.reserve",
+                "Ballast emergency reserve",
+                "WARN",
+                format!(
+                    "could not resolve the configured ballast filesystem for {}: {error}; \
+                     reserve state is unknown",
+                    config.paths.ballast_dir.display(),
+                ),
+                Some(
+                    "Check the configured ballast path, mount availability and access permissions, \
+                     then re-run `sbh ballast status`."
+                        .to_owned(),
+                ),
+            );
+            }
+        };
+    let availability = BallastAvailability::observe(&settings.ballast_dir, &settings.config);
+    let growth_blocker = if !settings.enabled {
+        Some(format!(
+            "ballast growth is disabled for {} by its volume override",
+            settings.mount.path.display(),
+        ))
+    } else if settings.strategy == ProvisionStrategy::Skip {
+        Some(format!(
+            "ballast growth is unsupported on {} ({})",
+            settings.mount.path.display(),
+            settings.mount.fs_type,
+        ))
+    } else {
+        None
+    };
+    if let Some(reason) = growth_blocker
+        && matches!(
+            availability.health,
+            BallastHealth::Empty | BallastHealth::Degraded
+        )
+    {
+        return doctor_check(
+            "ballast.reserve",
+            "Ballast emergency reserve",
+            "WARN",
+            format!(
+                "{} of {} configured files present ({} releasable); {reason}",
+                availability.available_count,
+                availability.configured_count,
+                format_bytes(availability.releasable_bytes),
+            ),
+            None,
+        );
+    }
     // The floor in force on the pool's volume (absolute byte floors lower it on
     // a large volume); the percentage floor if the volume cannot be read.
     let floor_pct = platform
-        .fs_stats(&nearest_existing_ancestor(&pool_dir))
+        .fs_stats(&nearest_existing_ancestor(&settings.ballast_dir))
         .map_or_else(
             |_| config.ballast_provision_floor_pct(),
             |stats| config.ballast_provision_floor().pct_on(stats.total_bytes),
         );
+    ballast_availability_doctor_check(&availability, &config.paths.ballast_dir, floor_pct)
+}
+
+fn ballast_availability_doctor_check(
+    availability: &BallastAvailability,
+    ballast_dir: &Path,
+    floor_pct: f64,
+) -> DoctorCheck {
     match availability.health {
         BallastHealth::Unconfigured => doctor_check(
             "ballast.reserve",
@@ -10829,15 +11079,14 @@ fn ballast_reserve_doctor_check(platform: &dyn Platform, config: &Config) -> Doc
                  is unknown, not necessarily missing",
                 availability.unreadable_count,
                 availability.configured_count,
-                config.paths.ballast_dir.display(),
+                ballast_dir.display(),
             ),
-            Some(format!(
-                "The ballast directory is usually root-owned (mode 700), so an unprivileged \
-                 caller cannot stat it. Re-run as root to get an authoritative answer: \
-                 `sudo sbh ballast status`. The daemon runs as root and is unaffected by \
-                 this — it can still see and release {} files.",
-                availability.configured_count,
-            )),
+            Some(
+                "Check the ballast path, access permissions and filesystem health; run \
+                 `sudo sbh ballast status` if elevated access is required. The unreadable \
+                 files are not confirmed reserve until they can be inspected."
+                    .to_owned(),
+            ),
         ),
     }
 }
@@ -12462,12 +12711,7 @@ fn daemon_reserve_state_is_current(
     now: chrono::DateTime<chrono::Utc>,
     current_pid: Option<u32>,
 ) -> bool {
-    if state
-        .get("stopped_at")
-        .is_some_and(|value| !value.is_null())
-        || current_pid
-            .is_some_and(|pid| state.get("pid").and_then(Value::as_u64) != Some(u64::from(pid)))
-    {
+    if !daemon_state_matches_run(state, current_pid) {
         return false;
     }
     state
@@ -12476,6 +12720,12 @@ fn daemon_reserve_state_is_current(
         .and_then(|updated| chrono::DateTime::parse_from_rfc3339(updated).ok())
         .and_then(|updated| now.signed_duration_since(updated).to_std().ok())
         .is_some_and(|age| age < Duration::from_secs(DAEMON_STATE_STALE_THRESHOLD_SECS))
+}
+
+fn daemon_state_matches_run(state: &Value, current_pid: Option<u32>) -> bool {
+    state.get("stopped_at").is_none_or(Value::is_null)
+        && current_pid
+            .is_none_or(|pid| state.get("pid").and_then(Value::as_u64) == Some(u64::from(pid)))
 }
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -12543,6 +12793,7 @@ struct ControllerReserveView {
     target_bytes: Option<u64>,
     horizon_minutes: Option<f64>,
     floor_limited: Option<bool>,
+    quarantined_bytes: Option<u64>,
 }
 
 fn controller_reserve_view(
@@ -12587,6 +12838,31 @@ fn controller_reserve_view(
         .as_ref()
         .filter(|reserve| reserve.inventory_authoritative)
         .map(|reserve| reserve.releasable_bytes);
+    let quarantined_bytes = state.and_then(|state| {
+        // The caller may retain an older controller for its configuration.
+        // Read inventory only from this live document's matching row.
+        let mount = mount?;
+        let mut matches = state
+            .get("mount_controllers")?
+            .as_array()?
+            .iter()
+            .filter(|record| record.get("mount").and_then(Value::as_str) == Some(mount));
+        let current = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        storage_ballast_helper::daemon::self_monitor::published_quarantine_bytes(
+            current
+                .get("reserve_state")?
+                .get("quarantined_bytes")?
+                .as_u64(),
+            state.get("last_updated")?.as_str()?,
+            state
+                .get("stopped_at")
+                .is_some_and(|value| !value.is_null()),
+            now,
+        )
+    });
     let horizon_minutes = present_bytes.filter(|bytes| *bytes > 0).and_then(|bytes| {
         let rate = state?
             .get("rates")?
@@ -12619,6 +12895,7 @@ fn controller_reserve_view(
         target_bytes,
         horizon_minutes,
         floor_limited,
+        quarantined_bytes,
     }
 }
 
@@ -12637,6 +12914,11 @@ impl ControllerReserveView {
             text.push_str(" floor");
         }
         if let Some(history) = controller.get("reserve_state") {
+            text = match self.quarantined_bytes {
+                Some(0) => format!("{text} quarantine empty"),
+                Some(bytes) => format!("{text} quarantine {} held", format_bytes(bytes)),
+                None => format!("{text} quarantine unknown"),
+            };
             if let Some(eta) = history.get("release_efficiency").and_then(Value::as_f64) {
                 text = format!("{text} (eta {eta:.2})");
             }
@@ -12675,6 +12957,7 @@ impl ControllerReserveView {
             ("target_bytes", json!(self.target_bytes)),
             ("horizon_minutes", json!(self.horizon_minutes)),
             ("floor_limited", json!(self.floor_limited)),
+            ("quarantined_bytes", json!(self.quarantined_bytes)),
         ] {
             reserve.insert(field.into(), value);
         }
@@ -12809,6 +13092,7 @@ impl StatusQuotaIssue {
 }
 
 type StatusQuotaSample = (std::time::Instant, Result<TmpfsQuotaReport, String>);
+type StatusQuotaDeviceSample = (std::time::Instant, HashMap<PathBuf, u64>);
 
 /// A status session owns one reader, including while a native quota call is
 /// blocked. Other status sections can be assembled while this reader runs.
@@ -12817,6 +13101,7 @@ struct StatusQuotaProbe {
     pending: Option<std::sync::mpsc::Receiver<StatusQuotaSample>>,
     cached: Option<StatusQuotaSample>,
     next_refresh: Option<std::time::Instant>,
+    device_pending: Option<std::sync::mpsc::Receiver<StatusQuotaDeviceSample>>,
 }
 
 /// A mount path may be reused during the cache interval. Keep each row only
@@ -12853,6 +13138,46 @@ fn retain_current_quota_mounts(
 impl StatusQuotaProbe {
     const MAX_AGE: Duration = Duration::from_secs(TMPFS_QUOTA_FRESHNESS_SECS);
     const REFRESH_INTERVAL: Duration = Duration::from_secs(TMPFS_QUOTA_FRESHNESS_SECS / 2);
+
+    /// A stalled native quota query cannot prevent independent verification of
+    /// daemon observations. Keep one additional identity reader across watch
+    /// frames, and never wait for it on the foreground status path.
+    fn start_device_probe(
+        &mut self,
+        read: impl FnOnce() -> HashMap<PathBuf, u64> + Send + 'static,
+    ) {
+        if self.device_pending.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let started = std::time::Instant::now();
+        if std::thread::Builder::new()
+            .name("sbh-status-quota-devices".into())
+            .spawn(move || {
+                let _ = tx.send((started, read()));
+            })
+            .is_ok()
+        {
+            self.device_pending = Some(rx);
+        }
+    }
+
+    fn device_observation(&mut self) -> Option<StatusQuotaDeviceSample> {
+        use std::sync::mpsc::TryRecvError;
+
+        let sample = self.device_pending.as_ref()?.try_recv();
+        match sample {
+            Ok(sample) => {
+                self.device_pending = None;
+                (sample.0.elapsed() < Self::MAX_AGE).then_some(sample)
+            }
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => {
+                self.device_pending = None;
+                None
+            }
+        }
+    }
 
     fn start(&mut self, read: impl FnOnce() -> Result<TmpfsQuotaReport, String> + Send + 'static) {
         let started = std::time::Instant::now();
@@ -12891,12 +13216,7 @@ impl StatusQuotaProbe {
         self.cached = Some(sample);
     }
 
-    fn observation(
-        &mut self,
-        wait: Duration,
-        mounts: &[storage_ballast_helper::platform::pal::MountPoint],
-    ) -> Result<&TmpfsQuotaReport, StatusQuotaIssue> {
-        use std::os::unix::fs::MetadataExt as _;
+    fn poll(&mut self, wait: Duration) {
         use std::sync::mpsc::RecvTimeoutError;
 
         if let Some(rx) = &self.pending {
@@ -12913,6 +13233,16 @@ impl StatusQuotaProbe {
                 self.pending = None;
             }
         }
+    }
+
+    fn observation(
+        &mut self,
+        wait: Duration,
+        mounts: &[storage_ballast_helper::platform::pal::MountPoint],
+    ) -> Result<&TmpfsQuotaReport, StatusQuotaIssue> {
+        use std::os::unix::fs::MetadataExt as _;
+
+        self.poll(wait);
         let (started, result) = self.cached.as_mut().ok_or(StatusQuotaIssue::Pending)?;
         // Age the report from the start of enumeration. A reader that spent
         // minutes between UIDs cannot establish current pressure on a mount.
@@ -12942,6 +13272,17 @@ fn render_status(
     let config =
         Config::load(cli.config.as_deref()).map_err(|e| CliError::Runtime(e.to_string()))?;
     let platform = detect_platform().map_err(|e| CliError::Runtime(e.to_string()))?;
+    // A missing/unreadable owner makes this pool's target unknown. Keep the
+    // error local so disk, daemon and activity diagnostics remain available.
+    let configured_ballast = resolve_configured_pool(
+        &config.ballast,
+        &config.paths.ballast_dir,
+        platform.as_ref(),
+    )
+    .map(|settings| {
+        let availability = BallastAvailability::observe(&settings.ballast_dir, &settings.config);
+        (settings, availability)
+    });
     let quota_platform = std::sync::Arc::clone(&platform);
     quotas.start(move || {
         quota_platform
@@ -12951,10 +13292,17 @@ fn render_status(
     let version = env!("CARGO_PKG_VERSION");
     let service_scope = installed_service_scope_check(platform.as_ref(), &config, None);
 
-    // Gather filesystem stats for all root paths + standard mounts.
-    let mounts = platform
+    // Gather filesystem stats for all root paths + standard mounts. Kernel
+    // pseudo filesystems hold nothing to reclaim; macOS `devfs` always reads
+    // full and made every Mac's overall level Critical (bd-f2w1).
+    let mounts: Vec<_> = platform
         .mount_points()
-        .map_err(|e| CliError::Runtime(e.to_string()))?;
+        .map_err(|e| CliError::Runtime(e.to_string()))?
+        .into_iter()
+        .filter(|mount| {
+            !storage_ballast_helper::daemon::coverage::is_kernel_pseudo_fs(&mount.fs_type)
+        })
+        .collect();
 
     // Liveness: the daemon's exclusive lock next to state.json is
     // authoritative; state-file age and the service manager's view of the
@@ -12989,6 +13337,44 @@ fn render_status(
         .ok()
         .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
     let observation_now = chrono::Utc::now();
+    let daemon_quota_state = daemon_state
+        .as_ref()
+        .filter(|_| daemon_running)
+        .and_then(|state| {
+            current_status_daemon_quotas(
+                state,
+                liveness.lock.as_ref().map(|lock| lock.pid),
+                observation_now,
+            )
+        });
+    if let Some(state) = &daemon_quota_state {
+        let paths: Vec<_> = state
+            .report
+            .mounts
+            .iter()
+            .filter(|row| {
+                row.device_id.is_some()
+                    && mounts
+                        .iter()
+                        .any(|mount| mount.fs_type == "tmpfs" && mount.path == row.mount_point)
+            })
+            .map(|row| row.mount_point.clone())
+            .collect();
+        if !paths.is_empty() {
+            quotas.start_device_probe(move || {
+                use std::os::unix::fs::MetadataExt as _;
+
+                paths
+                    .into_iter()
+                    .filter_map(|path| {
+                        std::fs::metadata(&path)
+                            .ok()
+                            .map(|metadata| (path, metadata.dev()))
+                    })
+                    .collect()
+            });
+        }
+    }
     let live_reserve_state =
         read_live_daemon_state(&config.paths.state_file, observation_now, service_active).ok();
     let reserve_status = live_reserve_state
@@ -13030,7 +13416,21 @@ fn render_status(
         .count();
     let memory_info = platform.memory_info().ok();
     let memory_pressure = platform.memory_pressure().ok();
-    let tmpfs_quotas = quotas.observation(quota_wait, &mounts);
+    quotas.poll(quota_wait);
+    let quota_devices = quotas.device_observation();
+    let local_quotas = quotas.observation(Duration::ZERO, &mounts);
+    let daemon_quotas = daemon_quota_state.as_ref().and_then(|state| {
+        status_daemon_quotas(
+            &local_quotas,
+            state,
+            chrono::Utc::now(),
+            &mounts,
+            quota_devices.as_ref(),
+        )
+    });
+    let tmpfs_quotas = daemon_quotas
+        .as_ref()
+        .map_or(local_quotas, |evidence| Ok(&evidence.report));
     let process_visibility =
         process_attribution_visibility(platform.name(), &config.paths.state_file);
     // Inode limits also apply to tmpfs. Keep their counters explicit and
@@ -13175,6 +13575,12 @@ fn render_status(
 
             for line in tmpfs_quota_status_lines(&tmpfs_quotas) {
                 println!("{line}");
+            }
+            if let Some(evidence) = &daemon_quotas {
+                println!(
+                    "  Quota counters include fresh daemon observations from {}.",
+                    evidence.sampled_at,
+                );
             }
 
             if !snapshot_warnings.is_empty() {
@@ -13471,65 +13877,73 @@ fn render_status(
             }
 
             // Ballast info: configured pool vs actually releasable reserve (#16).
-            let ballast = BallastAvailability::observe(
-                &resolve_configured_pool_alias(&config.paths.ballast_dir),
-                &config.ballast,
-            );
             println!("\nBallast (configured directory only):");
-            println!(
-                "  Configured: {} files x {}",
-                config.ballast.file_count,
-                format_bytes(config.ballast.file_size_bytes),
-            );
-            println!(
-                "  Total pool: {}",
-                format_bytes(ballast_total_pool_bytes(
-                    config.ballast.file_count,
-                    config.ballast.file_size_bytes,
-                )),
-            );
-            // Include the unreadable tally when non-zero: without it the line
-            // reads "0 files (0 B), 0 missing" for a 10-file pool, and the
-            // numbers visibly fail to add up to the configured count.
-            if ballast.is_authoritative() {
-                println!(
-                    "  Releasable: {} files ({}), {} missing",
-                    ballast.available_count,
-                    format_bytes(ballast.releasable_bytes),
-                    ballast.missing_count,
-                );
-            } else {
-                println!(
-                    "  Releasable: {} files ({}), {} missing, {} unreadable",
-                    ballast.available_count,
-                    format_bytes(ballast.releasable_bytes),
-                    ballast.missing_count,
-                    ballast.unreadable_count,
-                );
-            }
-            println!("  Health: {}", ballast.health);
-            if ballast.health == BallastHealth::Empty {
-                println!(
-                    "  This directory has 0 bytes releasable of {} configured. See Reserve \
-                     Availability above for per-volume protection and refill conditions.",
-                    format_bytes(ballast.configured_pool_bytes),
-                );
-            }
-            if !ballast.is_authoritative() {
-                println!(
-                    "  NOTE: {} of {} ballast files could not be inspected (permission \
-                     denied or I/O error), so the counts above are not authoritative. \
-                     The ballast dir is normally root-owned mode 700; re-run as \
-                     `sudo sbh ballast status` for the real state.",
-                    ballast.unreadable_count, ballast.configured_count,
-                );
+            match &configured_ballast {
+                Ok((settings, ballast)) => {
+                    println!(
+                        "  Configured: {} files x {}",
+                        ballast.configured_count,
+                        format_bytes(ballast.configured_file_size_bytes),
+                    );
+                    println!(
+                        "  Total pool: {}",
+                        format_bytes(ballast.configured_pool_bytes),
+                    );
+                    if !settings.enabled {
+                        println!("  Growth: disabled by this volume's override");
+                    } else if settings.strategy == ProvisionStrategy::Skip {
+                        println!("  Growth: unsupported on {}", settings.mount.fs_type);
+                    }
+                    // Include unreadable slots so the counts still add up
+                    // when permissions prevent a complete observation.
+                    if ballast.is_authoritative() {
+                        println!(
+                            "  Releasable: {} files ({}), {} missing",
+                            ballast.available_count,
+                            format_bytes(ballast.releasable_bytes),
+                            ballast.missing_count,
+                        );
+                    } else {
+                        println!(
+                            "  Releasable: {} files ({}), {} missing, {} unreadable",
+                            ballast.available_count,
+                            format_bytes(ballast.releasable_bytes),
+                            ballast.missing_count,
+                            ballast.unreadable_count,
+                        );
+                    }
+                    println!("  Health: {}", ballast.health);
+                    if ballast.health == BallastHealth::Empty {
+                        println!(
+                            "  This directory has 0 bytes releasable of {} configured. See Reserve \
+                             Availability above for per-volume protection and refill conditions.",
+                            format_bytes(ballast.configured_pool_bytes),
+                        );
+                    }
+                    if !ballast.is_authoritative() {
+                        println!(
+                            "  NOTE: {} of {} ballast files could not be inspected (permission \
+                             denied or I/O error), so the counts above are not authoritative. \
+                             The ballast dir is normally root-owned mode 700; re-run as \
+                             `sudo sbh ballast status` for the real state.",
+                            ballast.unreadable_count, ballast.configured_count,
+                        );
+                    }
+                }
+                Err(error) => {
+                    println!("  Health: {}", BallastHealth::Indeterminate);
+                    println!(
+                        "  Could not resolve the configured ballast filesystem: {error}. \
+                         Configured and releasable counts are unknown."
+                    );
+                }
             }
 
             // Recent activity from database.
             if let Some(stats) = &db_stats {
                 println!("\nRecent Activity (last hour):");
                 println!(
-                    "  Deletions: {} items, {} freed",
+                    "  Deletions: {} items, ~{} freed (apparent size)",
                     stats.deletions.count,
                     format_bytes(stats.deletions.total_bytes_freed),
                 );
@@ -13549,11 +13963,16 @@ fn render_status(
             }
         }
         OutputMode::Json => {
+            let mut quota_json = tmpfs_quota_status_json(&tmpfs_quotas);
+            if let Some(evidence) = &daemon_quotas {
+                quota_json["daemon_sampled_at"] = json!(evidence.sampled_at);
+                quota_json["source"] = json!(evidence.source);
+            }
             // #16: actual ballast availability, not just configured totals.
-            let ballast_availability = BallastAvailability::observe(
-                &resolve_configured_pool_alias(&config.paths.ballast_dir),
-                &config.ballast,
-            );
+            let ballast_availability = configured_ballast
+                .as_ref()
+                .ok()
+                .map(|(_, availability)| availability);
             let mut mounts_json: Vec<Value> = Vec::new();
             let mut overall_level = "green";
 
@@ -13604,6 +14023,7 @@ fn render_status(
                 json!({
                     "deletions": s.deletions.count,
                     "bytes_freed": s.deletions.total_bytes_freed,
+                    "bytes_freed_basis": FREED_BYTES_BASIS,
                     "purged_count": s.deletions.purged_count,
                     "purged_bytes": s.deletions.purged_bytes,
                     "failures": s.deletions.failures,
@@ -13673,7 +14093,7 @@ fn render_status(
             "pressure": {
                 "mounts": mounts_json,
                 "overall": overall_level,
-                "tmpfs_quotas": tmpfs_quota_status_json(&tmpfs_quotas),
+                "tmpfs_quotas": quota_json,
                 "inode_mounts": inode_mounts.iter().map(|(path, inodes)| json!({
                     "path": path,
                     "inodes": inodes,
@@ -13693,24 +14113,25 @@ fn render_status(
             },
                 "ballast": {
                     "inventory_scope": "configured_directory",
-                    "file_count": config.ballast.file_count,
-                    "file_size_bytes": config.ballast.file_size_bytes,
-                    "total_pool_bytes": ballast_total_pool_bytes(
-                        config.ballast.file_count,
-                        config.ballast.file_size_bytes,
-                    ),
+                    "mount_point": configured_ballast.as_ref().ok().map(|(settings, _)| &settings.mount.path),
+                    "enabled": configured_ballast.as_ref().ok().map(|(settings, _)| settings.enabled),
+                    "filesystem": configured_ballast.as_ref().ok().map(|(settings, _)| &settings.mount.fs_type),
+                    "file_count": ballast_availability.map(|ballast| ballast.configured_count),
+                    "file_size_bytes": ballast_availability.map(|ballast| ballast.configured_file_size_bytes),
+                    "total_pool_bytes": ballast_availability.map(|ballast| ballast.configured_pool_bytes),
                     // #16: actual inventory state, so automation can tell a
                     // configured reserve from a releasable one.
-                    "available_count": ballast_availability.available_count,
-                    "releasable_bytes": ballast_availability.releasable_bytes,
-                    "missing_count": ballast_availability.missing_count,
+                    "available_count": ballast_availability.map(|ballast| ballast.available_count),
+                    "releasable_bytes": ballast_availability.map(|ballast| ballast.releasable_bytes),
+                    "missing_count": ballast_availability.map(|ballast| ballast.missing_count),
                     // Non-zero means this snapshot is NOT authoritative — the
                     // usual cause is an unprivileged caller against a root-owned
                     // mode-700 ballast dir. Automation must not read
                     // `missing_count` as a real absence while this is > 0.
-                    "unreadable_count": ballast_availability.unreadable_count,
-                    "authoritative": ballast_availability.is_authoritative(),
-                    "health": ballast_availability.health.as_str(),
+                    "unreadable_count": ballast_availability.map(|ballast| ballast.unreadable_count),
+                    "authoritative": ballast_availability.is_some_and(BallastAvailability::is_authoritative),
+                    "health": ballast_availability.map_or(BallastHealth::Indeterminate, |ballast| ballast.health).as_str(),
+                    "error": configured_ballast.as_ref().err().map(ToString::to_string),
                     "reserves": reserve_status,
                 },
                 "memory": memory_info.as_ref().map(|memory| {
@@ -13779,7 +14200,11 @@ fn run_log(cli: &Cli, args: &LogArgs) -> Result<(), CliError> {
     // Read-side command on a system install: the daemon's log usually lives
     // in the system data dir and belongs to another user. Say so instead of
     // failing with a bare "not found"/EACCES.
-    let reader = ActivityLogReader::open(log_path, args.r#type.as_deref());
+    let reader = if args.emergency_receipt.is_some() {
+        ActivityLogReader::open_receipt(log_path, args.r#type.as_deref())
+    } else {
+        ActivityLogReader::open(log_path, args.r#type.as_deref())
+    };
     if args.emergency_receipt.is_some()
         && let Err(error) = &reader
     {
@@ -13876,7 +14301,7 @@ fn run_log(cli: &Cli, args: &LogArgs) -> Result<(), CliError> {
 
 fn emit_emergency_snapshot(cli: &Cli, args: &LogArgs, path: &Path) -> Result<(), CliError> {
     use storage_ballast_helper::cli::emergency_receipt::{
-        is_emergency_completion, visit_audit_receipt_directory, visit_imported_audit_receipts,
+        matches_audit_filter, visit_audit_receipt_directory, visit_imported_audit_receipts,
     };
 
     if args.follow {
@@ -13888,15 +14313,7 @@ fn emit_emergency_snapshot(cli: &Cli, args: &LogArgs, path: &Path) -> Result<(),
     let filter = args.r#type.as_deref().map(str::to_ascii_lowercase);
     let mut recent = RecentDeletionEntries::new(args.tail);
     let mut insert = |time, record: Value| {
-        if filter.as_deref().is_none_or(|kind| {
-            if kind == "deletion" {
-                is_emergency_completion(&record)
-            } else {
-                record["event"]
-                    .as_str()
-                    .is_some_and(|event| event.to_ascii_lowercase().contains(kind))
-            }
-        }) {
+        if matches_audit_filter(&record, filter.as_deref()) {
             recent.insert_receipt(time, &record);
         }
     };
@@ -14274,6 +14691,137 @@ fn status_mount_json(capacity: &Capacity, level: &str, free_pct: f64) -> Value {
         );
     }
     mount
+}
+
+struct StatusDaemonQuotas {
+    report: TmpfsQuotaReport,
+    sampled_at: chrono::DateTime<chrono::Utc>,
+    source: &'static str,
+}
+
+fn current_status_daemon_quotas(
+    live_state: &Value,
+    current_pid: Option<u32>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<TmpfsQuotaState> {
+    // Quota-only publications during a monitor sleep deliberately preserve
+    // last_updated. Require a live lock identity and the quota sample's own age.
+    if !daemon_state_matches_run(live_state, Some(current_pid?)) {
+        return None;
+    }
+    let state: TmpfsQuotaState =
+        serde_json::from_value(live_state.get("tmpfs_quotas")?.clone()).ok()?;
+    state.fresh_report_at(now)?;
+    Some(state)
+}
+
+/// Use fresh observations from the daemon when the local quota reader is still
+/// pending, failed or incomplete. Every successful local row stays authoritative,
+/// including a measured unlimited quota. Missing rows can supplement limited UID
+/// visibility or explicit coverage gaps. Daemon-only mounts require verification
+/// from the retained background reader; this function performs no native I/O.
+fn status_daemon_quotas(
+    local: &Result<&TmpfsQuotaReport, StatusQuotaIssue>,
+    state: &TmpfsQuotaState,
+    now: chrono::DateTime<chrono::Utc>,
+    mounts: &[storage_ballast_helper::platform::pal::MountPoint],
+    devices: Option<&StatusQuotaDeviceSample>,
+) -> Option<StatusDaemonQuotas> {
+    let daemon = state.fresh_report_at(now)?;
+    let sampled_at = state.sampled_at?;
+    // The local observer can spend time revalidating its own mount identities
+    // after this sample was delivered. Check its original clock at actual use.
+    let devices = devices
+        .filter(|(started, _)| started.elapsed() < StatusQuotaProbe::MAX_AGE)
+        .map(|(_, devices)| devices);
+    let local = match local {
+        Ok(local) => *local,
+        Err(issue) => {
+            return Some(StatusDaemonQuotas {
+                report: status_daemon_quota_fallback(daemon, issue, mounts, devices?)?,
+                sampled_at,
+                source: "daemon_observation",
+            });
+        }
+    };
+    let inventory_incomplete = !local.issues.is_empty();
+    let mut combined = local.clone();
+    let mut added = false;
+    for mount in &mut combined.mounts {
+        let incomplete = inventory_incomplete || !mount.issues.is_empty();
+        if local.restricted_to_uid.is_none() && !incomplete {
+            continue;
+        }
+        let Some(remote) = daemon
+            .mounts
+            .iter()
+            .find(|row| row.mount_point == mount.mount_point)
+        else {
+            continue;
+        };
+        let Some(remote_device) = remote.device_id else {
+            continue;
+        };
+        match mount.device_id {
+            Some(device) if device != remote_device => continue,
+            None => {
+                if !incomplete
+                    || !mount.users.is_empty()
+                    || devices
+                        .and_then(|rows| rows.get(&mount.mount_point))
+                        .copied()
+                        != Some(remote_device)
+                    || !mounts.iter().any(|current| {
+                        current.fs_type == "tmpfs" && current.path == mount.mount_point
+                    })
+                {
+                    continue;
+                }
+                mount.device_id = Some(remote_device);
+            }
+            Some(_) => {}
+        }
+        let mut seen: HashSet<_> = mount.users.iter().map(|user| user.uid).collect();
+        for user in &remote.users {
+            if seen.insert(user.uid) {
+                mount.users.push(user.clone());
+                added = true;
+            }
+        }
+    }
+    added.then_some(StatusDaemonQuotas {
+        report: combined,
+        sampled_at,
+        source: "native_and_daemon",
+    })
+}
+
+fn status_daemon_quota_fallback(
+    daemon: &TmpfsQuotaReport,
+    issue: &StatusQuotaIssue,
+    mounts: &[storage_ballast_helper::platform::pal::MountPoint],
+    devices: &HashMap<PathBuf, u64>,
+) -> Option<TmpfsQuotaReport> {
+    let mut report = daemon.clone();
+    report.mounts.retain(|mount| {
+        if mount.device_id.is_some() {
+            return true;
+        }
+        report.issues.push(format!(
+            "{}: daemon quota observation has no verified device identity",
+            mount.mount_point.display(),
+        ));
+        false
+    });
+    retain_current_quota_mounts(&mut report, mounts, |path| devices.get(path).copied());
+    if report.mounts.is_empty() {
+        return None;
+    }
+    report.issues.push(format!(
+        "local quota observation {}: {issue}; using independently fresh daemon counters",
+        issue.status(),
+    ));
+    Some(report)
 }
 
 fn status_quota_mount<'a>(
@@ -15567,7 +16115,13 @@ fn run_lease_watch(_args: &LeaseWatchArgs) -> Result<(), CliError> {
 #[derive(Debug, Clone)]
 struct ScoredScanEntry {
     score: CandidacyScore,
-    trace: ScanTrace,
+    trace: Option<Box<ScanTrace>>,
+}
+
+impl ScoredScanEntry {
+    fn explanation(&self) -> &ScanTrace {
+        self.trace.as_deref().expect("trace requested by --explain")
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -15768,11 +16322,14 @@ where
         return (WalkScore::new(base_score, entry), Vec::new());
     }
 
-    match protection::find_sacred_overlaps(&input.path, sacred_paths) {
-        Ok(overlaps) => {
-            let score = engine.score_walked_source_container(entry, input, urgency, &overlaps);
-            (score, overlaps)
-        }
+    match engine.score_walked_with_sacred_catalog(
+        entry,
+        input,
+        urgency,
+        sacred_paths,
+        protection::StowawayScanConfig::default(),
+    ) {
+        Ok(result) => result,
         Err(err) => (
             WalkScore::new(
                 engine.hard_veto(input, format!("sacred overlap check failed: {err}")),
@@ -15799,21 +16356,19 @@ fn scan_trace_json(trace: &ScanTrace) -> Value {
 }
 
 fn print_scan_trace(entry: &ScoredScanEntry) {
+    let trace = entry.explanation();
     println!("    {}", entry.score.path.display());
-    println!(
-        "      pattern: {} ({})",
-        entry.trace.pattern_name, entry.trace.category
-    );
-    println!("      mtime: {}", entry.trace.mtime_check);
-    println!("      fd: {}", entry.trace.fd_check);
-    println!("      exec: {}", entry.trace.exec_check);
-    println!("      mmap: {}", entry.trace.mmap_check);
-    println!("      sacred: {}", entry.trace.sacred_overlap_check);
+    println!("      pattern: {} ({})", trace.pattern_name, trace.category);
+    println!("      mtime: {}", trace.mtime_check);
+    println!("      fd: {}", trace.fd_check);
+    println!("      exec: {}", trace.exec_check);
+    println!("      mmap: {}", trace.mmap_check);
+    println!("      sacred: {}", trace.sacred_overlap_check);
     println!(
         "      final: action={}, confidence={:.3}, score={:.2}",
-        entry.trace.final_action, entry.trace.final_confidence, entry.score.total_score
+        trace.final_action, trace.final_confidence, entry.score.total_score
     );
-    if let Some(reason) = &entry.trace.veto_reason {
+    if let Some(reason) = &trace.veto_reason {
         println!("      veto: {reason}");
     }
 }
@@ -15829,12 +16384,19 @@ fn truncate_str(value: &str, max_len: usize) -> String {
     truncated
 }
 
-fn is_report_only_scan_entry(entry: &ScoredScanEntry) -> bool {
-    entry
-        .score
-        .veto_reason
-        .as_deref()
-        .is_some_and(|reason| reason.contains("cleanup rule is report-only"))
+fn report_if_held(score: &CandidacyScore) -> bool {
+    score.classification.pattern_name == SWIFTPM_BUILD_PRODUCTS
+        || score
+            .veto_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("cleanup rule is report-only"))
+}
+
+fn retain_scan_row(score: &CandidacyScore, held: bool, args: &ScanArgs) -> bool {
+    // --top limits display, not the set fed into per-filesystem planning.
+    // A held SwiftPM product or a report-only rule bypasses the score floor.
+    (!held && score.total_score >= args.min_score)
+        || (args.top != 0 && (args.explain || report_if_held(score)))
 }
 
 struct ScanReportRows {
@@ -15850,8 +16412,7 @@ impl ScanReportRows {
 }
 
 fn scan_report_rows(
-    entries: Vec<ScoredScanEntry>,
-    rejections: Vec<WalkRejection>,
+    entries: impl IntoIterator<Item = (ScoredScanEntry, WalkRejection)>,
     min_score: f64,
     top: usize,
     explain: bool,
@@ -15861,11 +16422,10 @@ fn scan_report_rows(
         report_only: Vec::new(),
         rejected: Vec::new(),
     };
-    for (mut entry, rejection) in entries.into_iter().zip(rejections) {
+    for (mut entry, rejection) in entries {
         if rejection != WalkRejection::Admitted {
-            if is_report_only_scan_entry(&entry) {
-                rows.report_only.push(entry);
-            } else if explain {
+            let report_only = report_if_held(&entry.score);
+            if report_only || explain {
                 let reason = entry.score.veto_reason.get_or_insert_with(|| {
                     if rejection == WalkRejection::Uncovered {
                         "cleanup scope contains a directory the scan could not cover".into()
@@ -15877,9 +16437,17 @@ fn scan_report_rows(
                         "cleanup scope overlaps a vetoed or suspended observation, directly or through an identity alias".into()
                     }
                 });
-                entry.trace.veto_reason = Some(reason.to_string());
-                entry.trace.final_action = "Keep".to_string();
-                rows.rejected.push(entry);
+                if let Some(trace) = &mut entry.trace {
+                    trace.veto_reason = Some(reason.to_string());
+                    trace.final_action = "Keep".to_string();
+                }
+                if report_only {
+                    entry.score.decision.action =
+                        storage_ballast_helper::scanner::scoring::DecisionAction::Keep;
+                    rows.report_only.push(entry);
+                } else {
+                    rows.rejected.push(entry);
+                }
             }
         } else if entry.score.total_score >= min_score {
             rows.candidates.push(entry);
@@ -15929,7 +16497,10 @@ fn scan_entry_json(entry: &ScoredScanEntry, explain: bool) -> Value {
         },
     });
     if explain && let Some(obj) = item.as_object_mut() {
-        obj.insert("explanation".to_string(), scan_trace_json(&entry.trace));
+        obj.insert(
+            "explanation".to_string(),
+            scan_trace_json(entry.explanation()),
+        );
     }
     item
 }
@@ -16181,9 +16752,9 @@ fn run_scan(cli: &Cli, args: &ScanArgs) -> Result<(), CliError> {
         })
         .count();
 
-    let scored_entries = entries
-        .iter()
-        .filter_map(|entry| {
+    let visibility_gap = cli_visibility_gap();
+    let scored_entries = walk.score_preview(
+        |entry| {
             let (mut candidate, cheap_score, reference_size) =
                 nominate_cli_entry(entry, &registry, &engine, now, 0.0, args.min_score)?;
             // A low-scoring child can still veto a higher-scoring parent or alias.
@@ -16213,6 +16784,14 @@ fn run_scan(cli: &Cli, args: &ScanArgs) -> Result<(), CliError> {
                 false
             };
 
+            // A plain inventory can measure products without a process survey,
+            // but known missing visibility must not turn them into reclaimable bytes.
+            if candidate.classification.pattern_name == SWIFTPM_BUILD_PRODUCTS
+                && let Some(reason) = visibility_gap
+            {
+                candidate.active_references.mark_incomplete(reason);
+            }
+
             let (observation, sacred_overlaps) = score_candidate_with_deferred_sacred_check(
                 entry,
                 &engine,
@@ -16221,33 +16800,28 @@ fn run_scan(cli: &Cli, args: &ScanArgs) -> Result<(), CliError> {
                 &sacred_paths,
                 |_| args.explain,
             );
-            let trace = build_scan_trace(
-                &candidate,
-                observation.score(),
-                min_file_age_seconds,
-                active_reference_checked,
-                &sacred_overlaps,
-            );
+            let trace = (args.explain && args.top != 0).then(|| {
+                Box::new(build_scan_trace(
+                    &candidate,
+                    observation.score(),
+                    min_file_age_seconds,
+                    active_reference_checked,
+                    &sacred_overlaps,
+                ))
+            });
             Some((observation, trace))
-        })
-        .collect::<Vec<_>>();
-
-    let rejections =
-        walk.walk_rejections(scored_entries.iter().map(|(observation, _)| observation));
-    let scored_entries = scored_entries
-        .into_iter()
-        .map(|(observation, trace)| ScoredScanEntry {
-            score: observation.into_score(),
-            trace,
-        })
-        .collect();
+        },
+        |score, held| retain_scan_row(score, held, args),
+    );
     let rows = scan_report_rows(
-        scored_entries,
-        rejections,
+        scored_entries.map(|(score, trace, reason)| (ScoredScanEntry { score, trace }, reason)),
         args.min_score,
         args.top,
         args.explain,
     );
+    // Admission has resolved every scope, including omitted rows. Release
+    // walk storage before constructing the JSON plan and its output arrays.
+    drop(walk.entries);
     let candidates = rows.displayed_candidates(args.top);
     let report_only = &rows.report_only;
     let rejected = &rows.rejected;
@@ -16417,7 +16991,7 @@ fn run_scan(cli: &Cli, args: &ScanArgs) -> Result<(), CliError> {
                         json!({
                             "path": entry.score.path.to_string_lossy(),
                             "veto_reason": entry.score.veto_reason.as_deref(),
-                            "explanation": scan_trace_json(&entry.trace),
+                            "explanation": scan_trace_json(entry.explanation()),
                         })
                     })
                     .collect::<Vec<_>>();
@@ -16963,7 +17537,11 @@ fn undo_recovery_totals(
     })
 }
 
-fn undo_list_report(roots: &[PathBuf], held: &[(QuarantineStore, QuarantineRecord)]) -> Value {
+fn undo_list_report(
+    roots: &[PathBuf],
+    held: &[(QuarantineStore, QuarantineRecord)],
+    inventory_errors: &[(PathBuf, String)],
+) -> Value {
     let (intact_estimated_bytes, uncertain_entries) = undo_recovery_totals(
         held.iter()
             .map(|(_, record)| (record.recovery_state, Some(record.size_bytes))),
@@ -16971,9 +17549,14 @@ fn undo_list_report(roots: &[PathBuf], held: &[(QuarantineStore, QuarantineRecor
     json!({
         "command": "undo",
         "roots": roots,
-        "held_bytes": (uncertain_entries == 0).then_some(intact_estimated_bytes),
+        "held_bytes": (uncertain_entries == 0 && inventory_errors.is_empty()).then_some(intact_estimated_bytes),
         "intact_estimated_bytes": intact_estimated_bytes,
         "uncertain_entries": uncertain_entries,
+        "inventory_complete": inventory_errors.is_empty(),
+        "inventory_errors": inventory_errors.iter().map(|(path, error)| json!({
+            "path": path.to_string_lossy(),
+            "error": error,
+        })).collect::<Vec<_>>(),
         "held": held.iter().map(|(store, record)| json!({
             "decision_id": record.decision_id,
             "original_path": record.original_path,
@@ -16986,7 +17569,7 @@ fn undo_list_report(roots: &[PathBuf], held: &[(QuarantineStore, QuarantineRecor
             "expires_at": record.expires_at,
             "store": store.root(),
         })).collect::<Vec<_>>(),
-        "exit_code": 0,
+        "exit_code": if inventory_errors.is_empty() { 0 } else { 4 },
     })
 }
 
@@ -17107,14 +17690,18 @@ impl UndoInventory {
         if self.errors.is_empty() {
             return Ok(());
         }
-        Err(CliError::Runtime(format!(
-            "quarantine search incomplete: {}; use --root to select an accessible store scope",
+        Err(CliError::Runtime(self.incomplete_description()))
+    }
+
+    fn incomplete_description(&self) -> String {
+        format!(
+            "quarantine search incomplete: {}; inspect the reported entries or use --root to narrow the store scope",
             self.errors
                 .iter()
                 .map(|(path, error)| format!("{}: {error}", path.display()))
                 .collect::<Vec<_>>()
                 .join("; ")
-        )))
+        )
     }
 }
 
@@ -17184,7 +17771,8 @@ fn discover_undo_entries(roots: &[PathBuf], exact_hint: Option<&Path>) -> UndoIn
         }
         scopes.push((resolved, lexical, exact));
     }
-    let mut seen = BTreeSet::new();
+    let mut physical: BTreeMap<PathBuf, Vec<(QuarantineStore, QuarantineInventory)>> =
+        BTreeMap::new();
     for path in stores {
         // An alias in an ordinary scan root is fine; a store symlink is not.
         // Do not follow a .sbh redirect while probing broader ancestors.
@@ -17197,8 +17785,8 @@ fn discover_undo_entries(roots: &[PathBuf], exact_hint: Option<&Path>) -> UndoIn
             }
         }
         let store = QuarantineStore::at(path.clone());
-        let records = match store.records() {
-            Ok(records) => records,
+        let inspected = match store.inventory() {
+            Ok(inspected) => inspected,
             Err(error) => {
                 inventory.errors.push((path, error.to_string()));
                 continue;
@@ -17210,39 +17798,24 @@ fn discover_undo_entries(roots: &[PathBuf], exact_hint: Option<&Path>) -> UndoIn
                 .push((path, "quarantine location changed during search".into()));
             continue;
         };
-        for record in records {
-            let original = match resolve_undo_origin(&record.original_path) {
-                Ok(original) => original,
-                Err(error) => {
-                    // A broken descendant of an aliased root may prevent
-                    // canonicalization. Keep that scope's original spelling
-                    // for error reporting; it grants no restore authority.
-                    let original = std::path::absolute(&record.original_path)
-                        .unwrap_or_else(|_| record.original_path.clone());
-                    if scopes.iter().any(|(scope, lexical, exact)| {
-                        if *exact {
-                            original == *scope || original == *lexical
-                        } else {
-                            original.starts_with(scope) || original.starts_with(lexical)
-                        }
-                    }) {
-                        inventory
-                            .errors
-                            .push((record.original_path, error.to_string()));
-                    }
-                    continue;
-                }
-            };
-            if scopes.iter().any(|(scope, _, exact)| {
-                if *exact {
-                    original == *scope
-                } else {
-                    original.starts_with(scope)
-                }
-            }) && seen.insert((canonical_store.clone(), record.decision_id.clone()))
-            {
-                inventory.held.push((store.clone(), record));
-            }
+        physical
+            .entry(canonical_store)
+            .or_default()
+            .push((store, inspected));
+    }
+    let mut seen = BTreeSet::new();
+    let mut reported = BTreeSet::new();
+    for (canonical_store, spellings) in physical {
+        push_undo_issues(&mut inventory, &mut reported, &canonical_store, &spellings);
+        for (store, inspected) in spellings {
+            push_undo_records(
+                &mut inventory,
+                &mut seen,
+                &scopes,
+                &store,
+                &canonical_store,
+                inspected.records,
+            );
         }
     }
     inventory.held.sort_by(|a, b| {
@@ -17251,6 +17824,90 @@ fn discover_undo_entries(roots: &[PathBuf], exact_hint: Option<&Path>) -> UndoIn
             .then_with(|| a.1.decision_id.cmp(&b.1.decision_id))
     });
     inventory
+}
+
+/// Report inventory issues once per physical store. A manifest holds its
+/// payload path in the spelling it was written through, so reading the same
+/// store through an alias reports that payload as escaping its decision
+/// directory: an issue is real only when every spelling of the store reports it.
+fn push_undo_issues(
+    inventory: &mut UndoInventory,
+    reported: &mut BTreeSet<(PathBuf, PathBuf)>,
+    canonical_store: &Path,
+    spellings: &[(QuarantineStore, QuarantineInventory)],
+) {
+    let issue_key = |store: &QuarantineStore, path: &Path| {
+        path.strip_prefix(store.root())
+            .unwrap_or(path)
+            .to_path_buf()
+    };
+    let reported_by: Vec<BTreeSet<PathBuf>> = spellings
+        .iter()
+        .map(|(store, inspected)| {
+            inspected
+                .issues
+                .iter()
+                .map(|issue| issue_key(store, &issue.path))
+                .collect()
+        })
+        .collect();
+    for (store, inspected) in spellings {
+        for issue in &inspected.issues {
+            let key = issue_key(store, &issue.path);
+            if reported_by.iter().all(|keys| keys.contains(&key))
+                && reported.insert((canonical_store.to_path_buf(), key))
+            {
+                inventory
+                    .errors
+                    .push((issue.path.clone(), issue.error.clone()));
+            }
+        }
+    }
+}
+
+/// Hold in-scope records once per physical store and decision.
+fn push_undo_records(
+    inventory: &mut UndoInventory,
+    seen: &mut BTreeSet<(PathBuf, String)>,
+    scopes: &[(PathBuf, PathBuf, bool)],
+    store: &QuarantineStore,
+    canonical_store: &Path,
+    records: Vec<QuarantineRecord>,
+) {
+    for record in records {
+        let original = match resolve_undo_origin(&record.original_path) {
+            Ok(original) => original,
+            Err(error) => {
+                // A broken descendant of an aliased root may prevent
+                // canonicalization. Keep that scope's original spelling
+                // for error reporting; it grants no restore authority.
+                let original = std::path::absolute(&record.original_path)
+                    .unwrap_or_else(|_| record.original_path.clone());
+                if scopes.iter().any(|(scope, lexical, exact)| {
+                    if *exact {
+                        original == *scope || original == *lexical
+                    } else {
+                        original.starts_with(scope) || original.starts_with(lexical)
+                    }
+                }) {
+                    inventory
+                        .errors
+                        .push((record.original_path, error.to_string()));
+                }
+                continue;
+            }
+        };
+        if scopes.iter().any(|(scope, _, exact)| {
+            if *exact {
+                original == *scope
+            } else {
+                original.starts_with(scope)
+            }
+        }) && seen.insert((canonical_store.to_path_buf(), record.decision_id.clone()))
+        {
+            inventory.held.push((store.clone(), record));
+        }
+    }
 }
 
 struct UndoRestoreStep<'a> {
@@ -17405,11 +18062,14 @@ fn run_undo(cli: &Cli, args: &UndoArgs) -> Result<(), CliError> {
         .map_or(0, |d| d.as_secs());
 
     if args.list {
-        inventory.require_complete()?;
         match output_mode(cli) {
-            OutputMode::Json => write_json_line(&undo_list_report(&roots, held))?,
+            OutputMode::Json => {
+                write_json_line(&undo_list_report(&roots, held, &inventory.errors))?;
+            }
             OutputMode::Human => {
-                if held.is_empty() {
+                if held.is_empty() && !inventory.errors.is_empty() {
+                    println!("No readable quarantine entries found; the search is incomplete.");
+                } else if held.is_empty() {
                     println!(
                         "Quarantine is empty ({} root{} checked).",
                         roots.len(),
@@ -17433,6 +18093,9 @@ fn run_undo(cli: &Cli, args: &UndoArgs) -> Result<(), CliError> {
                     }
                 }
             }
+        }
+        if !inventory.errors.is_empty() {
+            return Err(CliError::Partial(inventory.incomplete_description()));
         }
         return Ok(());
     }
@@ -17903,6 +18566,7 @@ fn run_clean(cli: &Cli, args: &CleanArgs) -> Result<(), CliError> {
                 error,
                 report.items_deleted,
                 report.items_failed,
+                report.interrupted_paths.len(),
             ))
         },
     );
@@ -18462,20 +19126,26 @@ fn clean_mount_goal_roots<'a>(
 /// C-EXIT applies equally to --yes and per-item confirmation. Emit the full
 /// report before returning the partial-success error to the CLI dispatcher.
 fn clean_completion_result(report: &DeletionReport) -> Result<(), CliError> {
-    if report.items_failed > 0 {
+    if report.items_failed > 0 || !report.interrupted_paths.is_empty() {
         return Err(CliError::Partial(format!(
-            "{} of {} deletion(s) failed",
+            "{} deletion(s) failed and {} were interrupted; {} completed",
             report.items_failed,
-            report.items_failed.saturating_add(report.items_deleted)
+            report.interrupted_paths.len(),
+            report.items_deleted,
         )));
     }
     Ok(())
 }
 
-fn cleanup_confirmation_error(error: CliError, completed: usize, failed: usize) -> CliError {
-    if completed > 0 || failed > 0 {
+fn cleanup_confirmation_error(
+    error: CliError,
+    completed: usize,
+    failed: usize,
+    interrupted: usize,
+) -> CliError {
+    if completed > 0 || failed > 0 || interrupted > 0 {
         CliError::Partial(format!(
-            "cleanup confirmation stopped after {completed} completed and {failed} failed item(s): {error}"
+            "cleanup confirmation stopped after {completed} completed, {failed} failed and {interrupted} interrupted item(s): {error}"
         ))
     } else {
         error
@@ -18592,7 +19262,11 @@ fn print_clean_summary(report: &storage_ballast_helper::scanner::deletion::Delet
             format_bytes(report.bytes_would_free),
         );
     } else {
-        println!("Cleanup complete:");
+        if report.interrupted_paths.is_empty() {
+            println!("Cleanup complete:");
+        } else {
+            println!("Cleanup interrupted:");
+        }
         println!(
             "  Deleted: {} items, {} freed in {:.1}s",
             report
@@ -18615,7 +19289,11 @@ fn print_clean_summary(report: &storage_ballast_helper::scanner::deletion::Delet
             );
         }
         if report.items_skipped > 0 {
-            println!("  Skipped: {} items", report.items_skipped);
+            if report.interrupted_paths.is_empty() {
+                println!("  Skipped: {} items", report.items_skipped);
+            } else {
+                println!("  Skipped or interrupted: {} items", report.items_skipped);
+            }
             // Always attribute skips. An unexplained skip count on a full disk
             // is indistinguishable from a malfunction, even when every skip was
             // a deliberate safety refusal.
@@ -18624,6 +19302,15 @@ fn print_clean_summary(report: &storage_ballast_helper::scanner::deletion::Delet
                     "    {count:>6}  {reason}  ({})",
                     skip_reason_explanation(reason)
                 );
+            }
+        }
+        if !report.interrupted_paths.is_empty() {
+            println!(
+                "  Interrupted: {} item(s); some contents were removed and the remaining contents were retained. No full-tree reclaimed bytes are credited.",
+                report.interrupted_paths.len(),
+            );
+            for path in &report.interrupted_paths {
+                println!("    {}", path.display());
             }
         }
         if report.stalled() {
@@ -18724,6 +19411,9 @@ fn clean_report_payload(
         "items_would_delete": report.items_would_delete,
         "items_skipped": report.items_skipped,
         "items_failed": report.items_failed,
+        "items_interrupted": report.interrupted_paths.len(),
+        "interrupted_paths": report.interrupted_paths.iter()
+            .map(|path| path.to_string_lossy()).collect::<Vec<_>>(),
         "bytes_freed": report.bytes_freed,
         "items_quarantined": report.items_quarantined,
         "bytes_quarantined": report.bytes_quarantined,
@@ -18846,19 +19536,39 @@ fn run_check(cli: &Cli, args: &CheckArgs) -> Result<(), CliError> {
     // failure of its own once the plain threshold passes (Check 2.7).
     let observed_at = chrono::Utc::now();
     let daemon_state = read_live_daemon_state(&config.paths.state_file, observed_at, None);
-    let unprotected = daemon_state.as_ref().ok().and_then(|state| {
+    // The verdict binds to this mount only through the daemon's current rate
+    // for it. Without one (just after a start, after a stall, on a mount it
+    // does not observe) the verdict is reported as unverified, with why,
+    // instead of vanishing; it is not the exit-1 condition below (bd-2k81).
+    let reported = daemon_state.as_ref().ok().and_then(|state| {
         let incident = unprotected_pressure_at(state, &capacity.mount_point, observed_at)?;
-        check_mount_rate(state, &check_path, &capacity, observed_at).ok()?;
-        Some(incident)
+        let unverified = check_mount_rate(state, &check_path, &capacity, observed_at).err();
+        Some((incident, unverified))
     });
-    let unprotected_json = unprotected.as_ref().map_or(Value::Null, |u| {
+    let unprotected = reported
+        .as_ref()
+        .and_then(|(incident, unverified)| unverified.is_none().then_some(incident));
+    let unprotected_json = reported.as_ref().map_or(Value::Null, |(u, unverified)| {
         json!({
             "reason": UNPROTECTED_PRESSURE,
             "level": u.level,
             "reclaim_capability": u.capability,
             "allowed": args.allow_unprotected,
+            "verified": unverified.is_none(),
+            "why_unverified": unverified,
         })
     });
+    if let Some((u, Some(why))) = &reported
+        && output_mode(cli) == OutputMode::Human
+    {
+        eprintln!(
+            "sbh: note: the daemon reports nothing to reclaim on {} at {} \
+             (reclaim_capability={}), but {why}; not treated as unprotected",
+            capacity.mount_point.display(),
+            u.level,
+            u.capability,
+        );
+    }
 
     // Check 2: percentage threshold.
     if free_pct < threshold_pct {
@@ -21052,11 +21762,15 @@ fn finish_emergency_report(
             if report.items_deleted > 0
                 || ballast.files_released > 0
                 || report.items_failed > 0
+                || !report.interrupted_paths.is_empty()
                 || quarantine.metadata_only_entries > 0 =>
         {
             Err(CliError::Partial(format!(
-                "emergency recovery stopped during {stage} after {} completed artifact removals, {} reserve releases and {} failed removal(s): {error}",
-                report.items_deleted, ballast.files_released, report.items_failed
+                "emergency recovery stopped during {stage} after {} completed artifact removals, {} reserve releases, {} failed and {} interrupted removal(s): {error}",
+                report.items_deleted,
+                ballast.files_released,
+                report.items_failed,
+                report.interrupted_paths.len(),
             )))
         }
         Some((_, error)) => Err(error),
@@ -21087,11 +21801,17 @@ fn finish_emergency_report(
                 "  Emergency audit records synced: {}; unconfirmed: {}.",
                 coverage.records_synced, coverage.records_unconfirmed
             );
+            if coverage.records_unconfirmed > 0 {
+                println!(
+                    "    Unsynced records retained in memory: {}; dropped at retry limits: {}.",
+                    coverage.records_buffered, coverage.records_dropped
+                );
+            }
             for directory in &coverage.directories {
                 println!("    Receipt directory: {}", directory.display());
             }
             if let Some(error) = &coverage.first_error {
-                println!("    First unconfirmed receipt: {error}");
+                println!("    First receipt write failure: {error}");
             }
             if !quarantine.removals.is_empty() {
                 println!(
@@ -21234,10 +21954,12 @@ fn emergency_completion_result(
     quarantine: &EmergencyQuarantineReport,
     goals: &[RecoveryGoal],
 ) -> Result<(), CliError> {
-    if report.items_failed > 0 {
+    if report.items_failed > 0 || !report.interrupted_paths.is_empty() {
         return Err(CliError::Partial(format!(
-            "{} emergency removal(s) failed; {} completed",
-            report.items_failed, report.items_deleted,
+            "{} emergency removal(s) failed and {} were interrupted; {} completed",
+            report.items_failed,
+            report.interrupted_paths.len(),
+            report.items_deleted,
         )));
     }
     if quarantine.unfinished {
@@ -21344,8 +22066,13 @@ fn run_emergency(cli: &Cli, args: &EmergencyArgs) -> Result<(), CliError> {
             Some((root.requested.clone(), *identity))
         }),
     ));
-    let recovery_goals =
-        || emergency_recovery_goals(&recovery_roots, args, &collector, platform.as_ref());
+    let recovery_goals = || {
+        // Recovery may have restored audit storage after an earlier ENOSPC.
+        // Retry even without a later mutation, then observe capacity: persisting
+        // retained receipts can consume part of the newly recovered headroom.
+        receipts.flush_pending();
+        emergency_recovery_goals(&recovery_roots, args, &collector, platform.as_ref())
+    };
     let finish_before_plan = |quarantine: &EmergencyQuarantineReport,
                               ballast: &EmergencyBallastReport,
                               goals: &[RecoveryGoal],
@@ -22861,6 +23588,428 @@ mod tests {
     }
 
     #[test]
+    fn status_supplements_only_other_users_on_a_current_matching_tmpfs() {
+        use storage_ballast_helper::platform::quota::{TmpfsQuotaStatus, UserQuotaUsage};
+
+        let now = chrono::Utc::now();
+        let mut local = TmpfsQuotaReport {
+            restricted_to_uid: Some(1000),
+            mounts: vec![TmpfsQuotaMount {
+                mount_point: "/dev/shm".into(),
+                device_id: Some(7),
+                users: vec![UserQuotaUsage {
+                    uid: 1000,
+                    user: "1000".into(),
+                    used_bytes: 1000,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            issues: vec!["local probe limited to uid 1000".into()],
+        };
+        let state = TmpfsQuotaState {
+            status: TmpfsQuotaStatus::Known,
+            sampled_at: Some(now),
+            report: TmpfsQuotaReport {
+                mounts: vec![TmpfsQuotaMount {
+                    users: [1000, 1001]
+                        .map(|uid| UserQuotaUsage {
+                            uid,
+                            user: uid.to_string(),
+                            used_bytes: 1_000,
+                            block_hard_limit_bytes: 1_000,
+                            ..Default::default()
+                        })
+                        .to_vec(),
+                    ..local.mounts[0].clone()
+                }],
+                ..Default::default()
+            },
+            observation_issue: None,
+        };
+        let mut publication = json!({
+            "pid": 42,
+            "last_updated": now - chrono::TimeDelta::hours(2),
+            "tmpfs_quotas": state,
+        });
+        let pid = Some(42);
+        let supplement = |local: &TmpfsQuotaReport, publication: &Value, pid, now| {
+            let state = current_status_daemon_quotas(publication, pid, now)?;
+            status_daemon_quotas(&Ok(local), &state, now, &[], None)
+        };
+        let evidence = supplement(&local, &publication, pid, now).unwrap();
+        assert_eq!(evidence.sampled_at, now);
+        assert_eq!(evidence.source, "native_and_daemon");
+        let combined = evidence.report;
+        assert_eq!(combined.issues, local.issues);
+        // The caller's local unlimited result overrides its older daemon alarm.
+        assert_eq!(combined.mounts[0].users.len(), 2);
+        assert_eq!(combined.mounts[0].users[0], local.mounts[0].users[0]);
+        assert!(!combined.mounts[0].users[0].pressured());
+        assert_eq!(combined.mounts[0].users[1].uid, 1001);
+        assert!(combined.mounts[0].pressured());
+        assert_eq!(
+            local.mounts[0].users.len(),
+            1,
+            "the local cache stays native"
+        );
+
+        let expiry = now + chrono::TimeDelta::seconds(30);
+        assert!(supplement(&local, &publication, pid, expiry).is_none());
+        assert!(supplement(&local, &publication, Some(43), now).is_none());
+        assert!(supplement(&local, &publication, None, now).is_none());
+        publication["stopped_at"] = json!(now);
+        assert!(supplement(&local, &publication, pid, now).is_none());
+        publication["stopped_at"] = Value::Null;
+        for id in [Some(8), None] {
+            local.mounts[0].device_id = id;
+            assert!(supplement(&local, &publication, pid, now).is_none());
+        }
+        local.mounts[0].device_id = Some(7);
+        local.restricted_to_uid = None;
+        local.issues.clear();
+        assert!(supplement(&local, &publication, pid, now).is_none());
+    }
+
+    fn status_daemon_quota_fixture(now: chrono::DateTime<chrono::Utc>) -> (Value, Vec<MountPoint>) {
+        let publication = json!({
+            "pid": 42,
+            // Quota-only publications need not refresh physical pressure.
+            "last_updated": now - chrono::TimeDelta::hours(2),
+            "tmpfs_quotas": {
+                "status": "known",
+                "sampled_at": now,
+                "report": {
+                    "mounts": [{
+                        "mount_point": "/dev/shm",
+                        "device_id": 7,
+                        "users": [{
+                            "uid": 1000,
+                            "user": "dev",
+                            "used_bytes": 1000,
+                            "block_hard_limit_bytes": 1000,
+                        }],
+                        "issues": [],
+                    }],
+                    "issues": [],
+                },
+            },
+        });
+        let mounts = vec![MountPoint {
+            path: "/dev/shm".into(),
+            device: "tmpfs".into(),
+            fs_type: "tmpfs".into(),
+            is_ram_backed: true,
+        }];
+        (publication, mounts)
+    }
+
+    #[test]
+    fn status_retains_daemon_quota_alarm_during_blocked_native_collection() {
+        use std::sync::mpsc;
+        use std::time::Instant;
+
+        let now = chrono::Utc::now();
+        let (publication, mounts) = status_daemon_quota_fixture(now);
+        let state = current_status_daemon_quotas(&publication, Some(42), now).unwrap();
+        let mut probe = StatusQuotaProbe::default();
+        let (release, blocked) = mpsc::channel();
+        probe.start(move || {
+            blocked.recv().unwrap();
+            Ok(TmpfsQuotaReport::default())
+        });
+        // The identity reader completed while native quota enumeration is
+        // still blocked. Feed its completed channel through the real consumer.
+        let (tx, rx) = mpsc::channel();
+        probe.device_pending = Some(rx);
+        tx.send((
+            Instant::now(),
+            HashMap::from([(PathBuf::from("/dev/shm"), 7)]),
+        ))
+        .unwrap();
+        probe.poll(Duration::ZERO);
+        let devices = probe.device_observation().unwrap();
+        let local = probe.observation(Duration::ZERO, &mounts);
+        assert!(matches!(&local, Err(StatusQuotaIssue::Pending)));
+        let evidence = status_daemon_quotas(&local, &state, now, &mounts, Some(&devices)).unwrap();
+        assert_eq!(evidence.sampled_at, now);
+        assert_eq!(evidence.source, "daemon_observation");
+        let view = Ok(&evidence.report);
+        let json = tmpfs_quota_status_json(&view);
+        assert_eq!(json["status"], "partial");
+        assert_eq!(json["mounts"][0]["users"][0]["uid"], 1000);
+        assert_eq!(json["mounts"][0]["users"][0]["used_bytes"], 1000);
+        assert!(json["issues"][0].as_str().unwrap().contains("pending"));
+        let quota = status_quota_mount(&view, Path::new("/dev/shm"), "tmpfs").unwrap();
+        let capacity = Capacity::from(FsStats {
+            mount_point: "/dev/shm".into(),
+            fs_type: "tmpfs".into(),
+            total_bytes: 1_000_000,
+            free_bytes: 900_000,
+            available_bytes: 900_000,
+            is_readonly: false,
+        });
+        assert_eq!(
+            status_mount_pressure(&capacity, true, None, Some(quota), &Config::default()),
+            Some(("green", "critical")),
+        );
+        assert!(tmpfs_quota_status_lines(&view).iter().any(|line| {
+            line.contains("/dev/shm") && line.contains("CRITICAL") && line.contains("uid 1000")
+        }));
+
+        // Once native collection completes, an old daemon alarm cannot replace
+        // its successful no-finite-quota observation.
+        release.send(()).unwrap();
+        let local = probe.observation(Duration::from_secs(5), &mounts);
+        assert!(local.as_ref().unwrap().mounts.is_empty());
+        assert!(status_daemon_quotas(&local, &state, now, &mounts, Some(&devices)).is_none());
+    }
+
+    #[test]
+    fn status_daemon_quota_fallback_requires_current_run_sample_and_device() {
+        let now = chrono::Utc::now();
+        let (mut publication, mut mounts) = status_daemon_quota_fixture(now);
+        let state = current_status_daemon_quotas(&publication, Some(42), now).unwrap();
+        let devices = (
+            std::time::Instant::now(),
+            HashMap::from([(PathBuf::from("/dev/shm"), 7)]),
+        );
+        for issue in [
+            StatusQuotaIssue::Pending,
+            StatusQuotaIssue::RefreshPending,
+            StatusQuotaIssue::Expired,
+            StatusQuotaIssue::Unavailable("permission denied".into()),
+        ] {
+            let issue_text = issue.to_string();
+            let local = Err(issue);
+            let evidence =
+                status_daemon_quotas(&local, &state, now, &mounts, Some(&devices)).unwrap();
+            assert!(evidence.report.mounts[0].pressured());
+            assert!(
+                evidence
+                    .report
+                    .issues
+                    .iter()
+                    .any(|issue| issue.contains(&issue_text))
+            );
+            assert!(status_daemon_quotas(&local, &state, now, &mounts, None).is_none());
+        }
+        let local = Err(StatusQuotaIssue::Pending);
+        for devices in [
+            HashMap::new(),
+            HashMap::from([(PathBuf::from("/dev/shm"), 8)]),
+        ] {
+            let devices = (std::time::Instant::now(), devices);
+            assert!(status_daemon_quotas(&local, &state, now, &mounts, Some(&devices)).is_none());
+        }
+        assert!(status_daemon_quotas(&local, &state, now, &[], Some(&devices)).is_none());
+        mounts[0].fs_type = "ext4".into();
+        assert!(status_daemon_quotas(&local, &state, now, &mounts, Some(&devices)).is_none());
+        mounts[0].fs_type = "tmpfs".into();
+        let mut unverified = state.clone();
+        unverified.report.mounts[0].device_id = None;
+        assert!(status_daemon_quotas(&local, &unverified, now, &mounts, Some(&devices)).is_none());
+
+        for invalid_time in [
+            now - chrono::TimeDelta::milliseconds(1),
+            now + chrono::TimeDelta::seconds(30),
+        ] {
+            assert!(current_status_daemon_quotas(&publication, Some(42), invalid_time).is_none());
+            assert!(
+                status_daemon_quotas(&local, &state, invalid_time, &mounts, Some(&devices))
+                    .is_none()
+            );
+        }
+        for pid in [None, Some(43)] {
+            assert!(current_status_daemon_quotas(&publication, pid, now).is_none());
+        }
+        publication["stopped_at"] = json!(now);
+        assert!(current_status_daemon_quotas(&publication, Some(42), now).is_none());
+        publication["stopped_at"] = Value::Null;
+        for status in ["pending", "unavailable", "stale"] {
+            publication["tmpfs_quotas"]["status"] = json!(status);
+            assert!(current_status_daemon_quotas(&publication, Some(42), now).is_none());
+        }
+    }
+
+    #[test]
+    fn status_quota_device_reader_is_nonblocking_single_slot_and_expires() {
+        use std::sync::mpsc;
+        use std::time::Instant;
+
+        let mut probe = StatusQuotaProbe::default();
+        let (release, blocked) = mpsc::channel();
+        probe.start_device_probe(move || {
+            blocked.recv().unwrap();
+            HashMap::from([(PathBuf::from("/dev/shm"), 7)])
+        });
+        for _ in 0..3 {
+            probe.start_device_probe(|| panic!("a blocked identity reader retains its slot"));
+            assert!(probe.device_observation().is_none());
+            assert!(probe.device_pending.is_some());
+        }
+        release.send(()).unwrap();
+        let (_, devices) = probe
+            .device_pending
+            .take()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(devices.get(Path::new("/dev/shm")), Some(&7));
+
+        let (tx, rx) = mpsc::channel();
+        probe.device_pending = Some(rx);
+        tx.send((
+            Instant::now()
+                .checked_sub(StatusQuotaProbe::MAX_AGE)
+                .unwrap(),
+            devices,
+        ))
+        .unwrap();
+        assert!(
+            probe.device_observation().is_none(),
+            "late identity checks cannot renew old evidence"
+        );
+        assert!(probe.device_pending.is_none());
+    }
+
+    #[test]
+    fn status_partial_quota_reads_fill_missing_users_and_preserve_native_success() {
+        use storage_ballast_helper::platform::quota::UserQuotaUsage;
+
+        let now = chrono::Utc::now();
+        let (publication, mounts) = status_daemon_quota_fixture(now);
+        let mut state = current_status_daemon_quotas(&publication, Some(42), now).unwrap();
+        let alarm = state.report.mounts[0].users[0].clone();
+        state.report.mounts[0].users = (1000..1004)
+            .map(|uid| UserQuotaUsage {
+                uid,
+                user: uid.to_string(),
+                ..alarm.clone()
+            })
+            .collect();
+        for inventory_gap in [false, true] {
+            let mut local = TmpfsQuotaReport {
+                mounts: vec![TmpfsQuotaMount {
+                    mount_point: "/dev/shm".into(),
+                    device_id: Some(7),
+                    users: vec![
+                        UserQuotaUsage {
+                            uid: 1001,
+                            user: "unlimited".into(),
+                            used_bytes: 9000,
+                            ..Default::default()
+                        },
+                        UserQuotaUsage {
+                            uid: 1002,
+                            user: "healthy".into(),
+                            used_bytes: 10,
+                            block_hard_limit_bytes: 1000,
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            if inventory_gap {
+                local.issues.push("user inventory deadline reached".into());
+            } else {
+                local.mounts[0]
+                    .issues
+                    .push("uid 1000 quota read failed; query budget exhausted".into());
+            }
+            let evidence = status_daemon_quotas(&Ok(&local), &state, now, &mounts, None).unwrap();
+            assert_eq!(evidence.source, "native_and_daemon");
+            let combined = &evidence.report.mounts[0];
+            assert_eq!(combined.users.len(), 4);
+            assert_eq!(combined.users[0], local.mounts[0].users[0]);
+            assert_eq!(combined.users[1], local.mounts[0].users[1]);
+            assert_eq!(combined.users[2].uid, 1000);
+            assert_eq!(combined.users[3].uid, 1003);
+            assert_eq!(local.mounts[0].users.len(), 2);
+            let json = tmpfs_quota_status_json(&Ok(&evidence.report));
+            assert_eq!(json["status"], "partial");
+            assert_eq!(json["mounts"][0]["users"][0]["used_bytes"], 9000);
+            assert!(json["mounts"][0]["users"][0]["block_limit_bytes"].is_null());
+            assert_eq!(json["mounts"][0]["users"][0]["pressured"], false);
+            assert_eq!(json["mounts"][0]["users"][1]["level"], "green");
+            let lines = tmpfs_quota_status_lines(&Ok(&evidence.report));
+            assert!(!lines.iter().any(|line| line.contains("uid 1001")));
+            assert!(!lines.iter().any(|line| line.contains("uid 1002")));
+            assert!(lines.iter().any(|line| line.contains("uid 1000")));
+
+            local.issues.clear();
+            local.mounts[0].issues.clear();
+            assert!(status_daemon_quotas(&Ok(&local), &state, now, &mounts, None).is_none());
+        }
+    }
+
+    #[test]
+    fn status_partial_mount_failure_needs_fresh_device_proof_and_keeps_own_uid_alarm() {
+        use std::time::Instant;
+
+        let now = chrono::Utc::now();
+        let (publication, mut mounts) = status_daemon_quota_fixture(now);
+        let state = current_status_daemon_quotas(&publication, Some(42), now).unwrap();
+        let mut local = TmpfsQuotaReport {
+            restricted_to_uid: Some(1000),
+            mounts: vec![TmpfsQuotaMount {
+                mount_point: "/dev/shm".into(),
+                issues: vec!["quota mount could not be opened".into()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut devices = (
+            Instant::now(),
+            HashMap::from([(PathBuf::from("/dev/shm"), 7)]),
+        );
+        let evidence =
+            status_daemon_quotas(&Ok(&local), &state, now, &mounts, Some(&devices)).unwrap();
+        assert_eq!(evidence.report.mounts[0].device_id, Some(7));
+        assert_eq!(evidence.report.mounts[0].users[0].uid, 1000);
+        assert!(evidence.report.mounts[0].pressured());
+        assert_eq!(evidence.report.mounts[0].issues, local.mounts[0].issues);
+        assert!(local.mounts[0].users.is_empty());
+        assert!(status_daemon_quotas(&Ok(&local), &state, now, &mounts, None).is_none());
+
+        // Delivery cannot freeze the identity sample's age while foreground
+        // native validation waits. Recheck its original Instant at selection.
+        devices.0 = Instant::now()
+            .checked_sub(StatusQuotaProbe::MAX_AGE)
+            .unwrap();
+        assert!(status_daemon_quotas(&Ok(&local), &state, now, &mounts, Some(&devices)).is_none());
+        assert!(
+            status_daemon_quotas(
+                &Err(StatusQuotaIssue::Pending),
+                &state,
+                now,
+                &mounts,
+                Some(&devices)
+            )
+            .is_none()
+        );
+        devices.0 = Instant::now();
+        mounts[0].fs_type = "ext4".into();
+        assert!(status_daemon_quotas(&Ok(&local), &state, now, &mounts, Some(&devices)).is_none());
+        mounts[0].fs_type = "tmpfs".into();
+        local.mounts[0].device_id = Some(8);
+        assert!(status_daemon_quotas(&Ok(&local), &state, now, &mounts, Some(&devices)).is_none());
+
+        // A verified native mount may still fail its caller's quota read.
+        // Its own current device evidence supports that missing user's alarm.
+        local.mounts[0].device_id = Some(7);
+        local.mounts[0].issues = vec!["uid 1000 quota could not be read".into()];
+        let evidence = status_daemon_quotas(&Ok(&local), &state, now, &mounts, None).unwrap();
+        assert_eq!(evidence.report.mounts[0].users[0].uid, 1000);
+        assert!(evidence.report.mounts[0].pressured());
+        local.mounts.clear();
+        local.issues.push("another mount is incomplete".into());
+        assert!(status_daemon_quotas(&Ok(&local), &state, now, &mounts, Some(&devices)).is_none());
+    }
+
+    #[test]
     fn status_quota_failed_refresh_preserves_only_unexpired_observations() {
         use std::time::Instant;
 
@@ -23246,6 +24395,15 @@ mod tests {
         let inventory = discover_undo_entries(std::slice::from_ref(&known), None);
         assert_eq!(inventory.held.len(), 1);
         assert!(inventory.require_complete().is_err());
+        let listing = undo_list_report(
+            std::slice::from_ref(&known),
+            &inventory.held,
+            &inventory.errors,
+        );
+        assert_eq!(listing["inventory_complete"], false);
+        assert_eq!(listing["held"][0]["decision_id"], "known-entry");
+        assert!(listing["held_bytes"].is_null());
+        assert_eq!(listing["exit_code"], 4);
         let (_, config) = undo_test_config(&root, vec![known]);
         let absent = Cli::try_parse_from([
             "sbh",
@@ -23344,9 +24502,9 @@ mod tests {
                 selector,
             ])
             .unwrap();
-            assert!(
-                matches!(run(&cli), Err(CliError::Runtime(message)) if message.contains("quarantine search incomplete"))
-            );
+            let error = run(&cli).unwrap_err();
+            assert_eq!(error.exit_code(), if selector == "--list" { 4 } else { 2 });
+            assert!(error.to_string().contains("quarantine search incomplete"));
         }
         assert!(store.record("aliased-entry").unwrap().is_some());
         assert!(store.record("sibling-entry").unwrap().is_some());
@@ -23410,7 +24568,7 @@ mod tests {
             .into_iter()
             .map(|record| (store.clone(), record))
             .collect();
-        let list = undo_list_report(std::slice::from_ref(&root), &held);
+        let list = undo_list_report(std::slice::from_ref(&root), &held, &[]);
         assert_eq!(list["exit_code"], 0);
         assert!(list["held_bytes"].is_null());
         assert_eq!(list["intact_estimated_bytes"], 3);
@@ -23427,7 +24585,7 @@ mod tests {
             .cloned()
             .collect();
         assert_eq!(
-            undo_list_report(std::slice::from_ref(&root), &intact_only)["held_bytes"],
+            undo_list_report(std::slice::from_ref(&root), &intact_only, &[])["held_bytes"],
             3
         );
 
@@ -23977,17 +25135,16 @@ mod tests {
     /// list; scalars keep their inferred types and anything else is a string.
     #[test]
     fn config_set_parses_arrays_and_inline_tables() {
-        let mut root = toml::Value::Table(toml::map::Map::new());
-        set_toml_value(&mut root, "scanner.root_paths", r#"["/tmp", "/data/tmp"]"#).unwrap();
-        set_toml_value(
-            &mut root,
-            "ballast.overrides",
-            r#"{ "/data" = { file_count = 5 } }"#,
+        let text = edit_config_document(
+            None,
+            &[
+                ("scanner.root_paths", r#"["/tmp", "/data/tmp"]"#),
+                ("ballast.overrides", r#"{ "/data" = { file_count = 5 } }"#),
+                ("scanner.dry_run", "false"),
+                ("paths.ballast_dir", "[not toml"),
+            ],
         )
         .unwrap();
-        set_toml_value(&mut root, "scanner.dry_run", "false").unwrap();
-        set_toml_value(&mut root, "paths.ballast_dir", "[not toml").unwrap();
-        let text = toml::to_string(&root).unwrap();
         let parsed: toml::Table = toml::from_str(&text).unwrap();
         assert_eq!(
             parsed["scanner"]["root_paths"],
@@ -23999,6 +25156,55 @@ mod tests {
         );
         assert_eq!(parsed["scanner"]["dry_run"], false.into());
         assert_eq!(parsed["paths"]["ballast_dir"], "[not toml".into());
+    }
+
+    /// bd-dpef: `config set` changes one value and nothing else. The file's
+    /// comments (operator provenance), blank lines, key order and a value's
+    /// trailing comment survive; new keys and tables are added, not merged
+    /// into a re-sorted document.
+    #[test]
+    fn config_set_edits_one_value_and_keeps_the_rest_of_the_file() {
+        let original = "\
+# Floors approved by the operator on 2026-10-14; see the incident notes.
+[pressure]
+red_min_free_pct = 6.0
+green_min_free_pct = 17.0   # keep in step with the dashboard
+
+[telemetry]
+# This host has 256 GiB of RAM.
+daemon_rss_warning_bytes = 268435456
+daemon_rss_hard_limit_bytes = 524288000 # raised once already
+";
+        let edited = edit_config_document(
+            Some(original),
+            &[("telemetry.daemon_rss_hard_limit_bytes", "1073741824")],
+        )
+        .unwrap();
+        assert_eq!(edited, original.replace("524288000", "1073741824"));
+
+        let extended = edit_config_document(
+            Some(original),
+            &[
+                ("pressure.yellow_min_free_pct", "14.0"),
+                ("scanner.root_paths", r#"["/data/tmp"]"#),
+            ],
+        )
+        .unwrap();
+        assert!(extended.starts_with(&original[..original.find("[telemetry]").unwrap() - 1]));
+        for line in original.lines() {
+            assert!(extended.contains(line), "lost {line:?} in:\n{extended}");
+        }
+        let parsed: toml::Table = toml::from_str(&extended).unwrap();
+        assert_eq!(parsed["pressure"]["yellow_min_free_pct"], 14.0.into());
+        assert_eq!(parsed["pressure"]["red_min_free_pct"], 6.0.into());
+        assert_eq!(
+            parsed["scanner"]["root_paths"],
+            toml::Value::Array(vec!["/data/tmp".into()])
+        );
+        assert!(
+            edit_config_document(Some("[telemetry]\nx = 1\n"), &[("telemetry.x.y", "2")]).is_err(),
+            "a scalar on the key path is not silently replaced by a table"
+        );
     }
 
     #[test]
@@ -28421,6 +29627,46 @@ mod tests {
         );
     }
 
+    #[test]
+    fn interrupted_native_cleanup_is_partial_even_without_completed_candidates() {
+        let (plan, mut report) = empty_cleanup_batch(DeletionMode::Unlink);
+        let path = PathBuf::from("/tmp/interrupted-target");
+        report.interrupted_paths.push(path.clone());
+        report.items_skipped = 1;
+        report.skipped_by_reason.insert("policy_changed", 1);
+
+        assert_eq!(clean_completion_result(&report).unwrap_err().exit_code(), 4);
+        assert_eq!(
+            emergency_completion_result(&report, &EmergencyQuarantineReport::default(), &[])
+                .unwrap_err()
+                .exit_code(),
+            4,
+        );
+        assert_eq!(
+            cleanup_confirmation_error(
+                CliError::Io(io::Error::other("input disconnected")),
+                report.items_deleted,
+                report.items_failed,
+                report.interrupted_paths.len(),
+            )
+            .exit_code(),
+            4,
+            "confirmation failure after partial mutation must retain partial-success status",
+        );
+
+        for command in ["clean", "emergency"] {
+            let payload = clean_report_payload(&plan, &report, 1, Duration::ZERO, 0, command, None);
+            assert_eq!(payload["items_interrupted"], 1);
+            assert_eq!(payload["interrupted_paths"], json!([path]));
+            assert_eq!(payload["items_deleted"], 0);
+            assert_eq!(payload["items_failed"], 0);
+            assert_eq!(payload["items_skipped"], 1);
+            assert_eq!(payload["skipped_by_reason"]["policy_changed"], 1);
+            assert_eq!(payload["bytes_freed"], 0);
+            assert_eq!(payload["stalled"], false);
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn interactive_cleanup_keeps_completed_work_after_input_disconnects() {
@@ -28466,10 +29712,11 @@ mod tests {
             failure.error,
             failure.report.items_deleted,
             failure.report.items_failed,
+            failure.report.interrupted_paths.len(),
         );
         assert_eq!(error.exit_code(), 4);
         assert!(error.to_string().contains("input disconnected"));
-        let error = cleanup_confirmation_error(CliError::Io(io::Error::other("input")), 0, 0);
+        let error = cleanup_confirmation_error(CliError::Io(io::Error::other("input")), 0, 0, 0);
         assert_eq!(error.exit_code(), 2, "no work completed is an I/O failure");
     }
 
@@ -29403,7 +30650,117 @@ mod tests {
             excluded: false,
         };
         let trace = build_scan_trace(&input, &score, 0, false, &[]);
-        ScoredScanEntry { score, trace }
+        ScoredScanEntry {
+            score,
+            trace: Some(Box::new(trace)),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_preview_discards_low_scores_without_losing_alias_vetoes() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let parent = root.join("parent");
+        let clear = parent.join("clear");
+        let alias = root.join("alias");
+        let held = alias.join("active");
+        std::fs::create_dir_all(&clear).unwrap();
+        std::fs::create_dir_all(&held).unwrap();
+        for index in 0..64 {
+            std::fs::create_dir(root.join(format!("ordinary-{index}"))).unwrap();
+        }
+        let mut walk = CleanupWalk::collect(
+            WalkerConfig {
+                root_paths: vec![root],
+                max_depth: 8,
+                follow_symlinks: false,
+                cross_devices: false,
+                parallelism: 1,
+                excluded_paths: HashSet::new(),
+                opaque_pruning: false,
+            },
+            ProtectionRegistry::marker_only(),
+        )
+        .unwrap();
+        // Simulate a second spelling of parent without a privileged bind mount.
+        let inode = clean_receipt_candidate(&parent).identity.unwrap().inode;
+        walk.entries
+            .iter_mut()
+            .find(|entry| entry.path == alias)
+            .unwrap()
+            .metadata
+            .inode = inode;
+        let args = ScanArgs {
+            min_score: 0.7,
+            top: 1,
+            ..ScanArgs::default()
+        };
+        for suspended in [false, true] {
+            let details = std::rc::Rc::new(());
+            let mut observed = 0;
+            let results = walk
+                .score_preview(
+                    |entry| {
+                        // At most the two reportable rows retain detail.
+                        assert!(std::rc::Rc::strong_count(&details) <= 3);
+                        observed += 1;
+                        let mut score = clean_receipt_candidate(&entry.path);
+                        if entry.path != parent && entry.path != clear {
+                            score.total_score = 0.01;
+                        }
+                        if entry.path == held {
+                            score.vetoed = !suspended;
+                            score.decision.category_suspended = suspended;
+                        }
+                        Some((WalkScore::new(score, entry), std::rc::Rc::clone(&details)))
+                    },
+                    |score, held| retain_scan_row(score, held, &args),
+                )
+                .map(|(score, _, reason)| (score.path, reason))
+                .collect::<HashMap<_, _>>();
+            assert_eq!(observed, walk.entries.len());
+            assert_eq!(results.len(), 2);
+            assert_eq!(results[&parent], WalkRejection::Veto);
+            assert_eq!(results[&clear], WalkRejection::Admitted);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn swiftpm_held_products_are_reported_separately_from_reclaimable_capacity() {
+        use storage_ballast_helper::scanner::scoring::DecisionAction;
+
+        let mut products =
+            cli_filesystem_candidate("/pkg/.build/arm64-apple-macosx/debug", 1, 7, 900);
+        products.classification.pattern_name = SWIFTPM_BUILD_PRODUCTS.into();
+        assert!(retain_scan_row(
+            &products,
+            true,
+            &ScanArgs {
+                min_score: 1.0,
+                top: 10,
+                ..ScanArgs::default()
+            }
+        ));
+        // The candidate itself scored well, but the completed walk held its scope.
+        let rows = scan_report_rows(
+            [(observed_scan_entry(products), WalkRejection::Veto)],
+            0.0,
+            10,
+            false,
+        );
+        assert!(rows.candidates.is_empty());
+        assert_eq!(rows.report_only.len(), 1);
+        let report = &rows.report_only[0].score;
+        assert_eq!(report.size_bytes, 900);
+        assert_eq!(report.decision.action, DecisionAction::Keep);
+        assert!(
+            report
+                .veto_reason
+                .as_deref()
+                .is_some_and(|why| why.contains("overlaps"))
+        );
     }
 
     #[cfg(unix)]
@@ -29428,17 +30785,14 @@ mod tests {
             let vetoes = storage_ballast_helper::scanner::planner::rejected_observations(
                 entries.iter().map(|entry| &entry.score),
             );
-            let rejections = vetoes
-                .into_iter()
-                .map(|held| {
-                    if held {
-                        WalkRejection::Veto
-                    } else {
-                        WalkRejection::Admitted
-                    }
-                })
-                .collect();
-            let rows = scan_report_rows(entries.clone(), rejections, 0.5, 1, explain);
+            let rejections = vetoes.into_iter().map(|held| {
+                if held {
+                    WalkRejection::Veto
+                } else {
+                    WalkRejection::Admitted
+                }
+            });
+            let rows = scan_report_rows(entries.iter().cloned().zip(rejections), 0.5, 1, explain);
             assert_eq!(rows.candidates.len(), 1);
             assert_eq!(rows.candidates[0].score.path, Path::new("/a/clear"));
             assert_eq!(rows.candidates[0].score.size_bytes, 80);
@@ -29452,7 +30806,7 @@ mod tests {
             if explain {
                 assert_eq!(rows.rejected.len(), 1);
                 assert_eq!(rows.rejected[0].score.path, Path::new("/a"));
-                let trace = scan_trace_json(&rows.rejected[0].trace);
+                let trace = scan_trace_json(rows.rejected[0].explanation());
                 assert_eq!(trace["final_action"], "Keep");
                 assert!(
                     trace["veto_reason"]
@@ -29473,8 +30827,9 @@ mod tests {
         let clear = cli_filesystem_candidate("/b", 2, 11, 80);
         let entries = vec![observed_scan_entry(held), observed_scan_entry(clear)];
         let rows = scan_report_rows(
-            entries,
-            vec![WalkRejection::Uncovered, WalkRejection::Admitted],
+            entries
+                .into_iter()
+                .zip([WalkRejection::Uncovered, WalkRejection::Admitted]),
             0.0,
             5,
             true,
@@ -29482,10 +30837,10 @@ mod tests {
         assert_eq!(rows.candidates.len(), 1);
         assert_eq!(rows.candidates[0].score.path, Path::new("/b"));
         assert_eq!(rows.rejected.len(), 1);
-        assert_eq!(rows.rejected[0].trace.final_action, "Keep");
+        assert_eq!(rows.rejected[0].explanation().final_action, "Keep");
         assert!(
             rows.rejected[0]
-                .trace
+                .explanation()
                 .veto_reason
                 .as_deref()
                 .unwrap()
@@ -29504,8 +30859,8 @@ mod tests {
         let small = cli_filesystem_candidate("/full/small", 2, 1, 150);
         let scores = vec![large, small];
         for top in [0, 1, 2] {
-            let entries = scores.iter().cloned().map(observed_scan_entry).collect();
-            let rows = scan_report_rows(entries, vec![WalkRejection::Admitted; 2], 0.5, top, false);
+            let entries = scores.iter().cloned().map(observed_scan_entry);
+            let rows = scan_report_rows(entries.zip([WalkRejection::Admitted; 2]), 0.5, top, false);
             let displayed = rows.displayed_candidates(top);
             assert_eq!(displayed.len(), top);
             let displayed_bytes: u64 = displayed.iter().map(|entry| entry.score.size_bytes).sum();
@@ -31826,7 +33181,16 @@ mod tests {
         // 2026-09-03: 103 after the first marking pass (bd-rc-master-ajg1.12.4);
         // the rest are illustrative examples, formula coefficients that are
         // not named constants, or external facts (Time Machine, kernel).
-        const UNMARKED_NUMBER_BUDGET: usize = 103;
+        // 2026-12-09: 113. Prose added since v0.8.0 brought 25 bare numbers;
+        // 8 are now claims. Of the other 17: 8 are not constants (exit codes
+        // 1/2/4, "Cargo 1.100" twice, an illustrative 99%, the derived 60 s
+        // first breaker trip); 3 are binary-crate CLI defaults the docs table
+        // cannot read (the 10% emergency target twice, emergency discovery's
+        // 100,000 entries); 1 is two platform constants (the 30 s absent-root
+        // retry); 5 are inline literals with no named constant yet (tmpfs
+        // quota 97%, its 500 ms probe and 15 s refresh, the 5-minute breaker
+        // cap, the 100,000 ballast file-count cap). Name those to lower this.
+        const UNMARKED_NUMBER_BUDGET: usize = 113;
         let readme =
             std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("README.md"))
                 .expect("README.md");
@@ -34595,6 +35959,95 @@ mod tests {
                     .is_none()
             );
         }
+    }
+
+    #[test]
+    fn controller_quarantine_inventory_never_reuses_old_or_unrelated_totals() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-11-12T12:06:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let controller = reserve_controller_fixture("/data");
+        let healthy = reserve_controller_fixture("/healthy");
+        let mut state = json!({
+            "pid": 42,
+            "last_updated": now.to_rfc3339(),
+            "mount_controllers": [controller, healthy],
+        });
+        for held in [Value::Null, json!(0), json!(123)] {
+            state["mount_controllers"][0]["reserve_state"]["quarantined_bytes"] = held.clone();
+            let view = controller_reserve_view(&controller, Some(&state), now, Some(42));
+            assert_eq!(view.quarantined_bytes, held.as_u64());
+            let output = view.to_controller_json(&controller);
+            assert_eq!(output["reserve_state"]["quarantined_bytes"], held);
+            assert!(output["reserve_state"]["burst"]["horizon_minutes"].is_null());
+            assert_eq!(output["reserve_state"]["burst"]["recommended_bytes"], 2048);
+            let expected = match held.as_u64() {
+                None => "quarantine unknown",
+                Some(0) => "quarantine empty",
+                Some(_) => "quarantine 123 B held",
+            };
+            assert!(view.summary(&controller).contains(expected));
+            assert_eq!(
+                controller_reserve_view(&healthy, Some(&state), now, Some(42)).quarantined_bytes,
+                Some(456),
+                "an incomplete mount cannot erase the healthy peer's last complete inventory"
+            );
+        }
+        let complete = state.clone();
+        for invalid in [
+            "stale",
+            "stopped",
+            "future",
+            "malformed",
+            "restarted",
+            "missing",
+            "duplicate",
+        ] {
+            let mut state = complete.clone();
+            match invalid {
+                "stale" => {
+                    state["last_updated"] = json!((now - chrono::Duration::hours(1)).to_rfc3339());
+                }
+                "stopped" => state["stopped_at"] = json!(now.to_rfc3339()),
+                "future" => {
+                    state["last_updated"] = json!((now + chrono::Duration::hours(1)).to_rfc3339());
+                }
+                "malformed" => state["last_updated"] = json!("unreadable"),
+                "restarted" => state["pid"] = json!(99),
+                "missing" => {
+                    state["mount_controllers"].as_array_mut().unwrap().remove(0);
+                }
+                "duplicate" => state["mount_controllers"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(controller.clone()),
+                _ => unreachable!(),
+            }
+            let view = controller_reserve_view(&controller, Some(&state), now, Some(42));
+            assert_eq!(view.quarantined_bytes, None, "{invalid}");
+            assert!(
+                view.to_controller_json(&controller)["reserve_state"]["quarantined_bytes"]
+                    .is_null(),
+                "{invalid}"
+            );
+            assert!(
+                view.summary(&controller).contains("quarantine unknown"),
+                "{invalid}"
+            );
+        }
+        let mut malformed = controller.clone();
+        malformed.as_object_mut().unwrap().remove("mount");
+        state["mount_controllers"] = json!([malformed]);
+        assert!(
+            controller_reserve_view(&malformed, Some(&state), now, Some(42))
+                .quarantined_bytes
+                .is_none()
+        );
+        assert!(
+            controller_reserve_view(&controller, None, now, Some(42))
+                .quarantined_bytes
+                .is_none()
+        );
     }
 
     #[test]

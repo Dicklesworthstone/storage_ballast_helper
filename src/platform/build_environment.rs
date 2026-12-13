@@ -19,6 +19,8 @@ use std::path::{Path, PathBuf};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tool {
     Rust,
+    Swift,
+    SwiftPm,
     Go,
     Node,
     Npm,
@@ -58,6 +60,15 @@ pub fn tool(comm: &[u8]) -> Option<Tool> {
             Some(Tool::Rust)
         }
         "go" | "compile" | "link" | "cgo" => Some(Tool::Go),
+        // The unified SwiftPM executable is truncated in Linux comm. Its argv
+        // must still identify SwiftPM; plain Swift scripts imply no output.
+        "swift" => Some(Tool::Swift),
+        "swift-build"
+        | "swift-test"
+        | "swift-run"
+        | "swift-package"
+        | "swift-package-manager"
+        | "swift-package-m" => Some(Tool::SwiftPm),
         "node" | "nodejs" | "pnpm" | "yarn" | "bun" => Some(Tool::Node),
         "npm" | "npx" => Some(Tool::Npm),
         "uv" | "uvx" => Some(Tool::Uv),
@@ -196,7 +207,16 @@ pub fn references_with_layout(
                 }
             }
         }
-        Tool::Compiler => {}
+        Tool::SwiftPm => {
+            // This absolute override remains positive even if argv is denied.
+            // Relative overrides need the pre--package-path cwd from the
+            // invocation resolver; never resolve them from cwd alone here.
+            if value(environ, b"SWIFTPM_TESTS_MODULECACHE").is_none() {
+                add(&mut paths, environ, b"SWIFTPM_BUILD_DIR", None);
+            }
+        }
+        // A generic swift process might be an interpreter, not SwiftPM.
+        Tool::Swift | Tool::Compiler => {}
     }
     if matches!(tool, Tool::Rust | Tool::Compiler) {
         add(&mut paths, environ, b"SCCACHE_DIR", cwd);
@@ -210,7 +230,6 @@ pub fn references_with_layout(
 
 /// `CARGO_BUILD_BUILD_DIR` names a template only Cargo can expand. Observers
 /// count it as missing evidence, as they do the same template in a config file.
-#[cfg(target_os = "linux")]
 pub fn unresolved_cargo_build_directory(environ: &[u8]) -> bool {
     nonempty(environ, b"CARGO_BUILD_BUILD_DIR")
         .is_some_and(|value| value.contains(&b'{') || value.contains(&b'}'))
@@ -283,7 +302,7 @@ fn entries(raw: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
     })
 }
 
-fn value<'a>(raw: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
+pub(super) fn value<'a>(raw: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
     // Match getenv's first entry, not every duplicate in a hostile buffer.
     entries(raw).find_map(|(name, value)| (name == key).then_some(value))
 }
@@ -319,6 +338,50 @@ fn push_unique(paths: &mut Vec<PathBuf>, path: PathBuf) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn swiftpm_tool_identity_preserves_only_independent_absolute_environment() {
+        assert_eq!(tool(b"swift"), Some(Tool::Swift));
+        for name in [
+            "swift-build",
+            "swift-test",
+            "swift-run",
+            "swift-package",
+            "swift-package-manager",
+            "swift-package-m",
+        ] {
+            assert_eq!(tool(name.as_bytes()), Some(Tool::SwiftPm));
+        }
+        for name in ["swiftc", "swift-frontend", "swift-build-other"] {
+            assert_eq!(tool(name.as_bytes()), None);
+        }
+        for layout in [CacheLayout::Linux, CacheLayout::MacOs] {
+            let absolute = b"SWIFTPM_BUILD_DIR=/explicit\0";
+            assert_eq!(
+                references_with_layout(layout, Tool::SwiftPm, absolute, None),
+                vec![PathBuf::from("/explicit")]
+            );
+            assert!(references_with_layout(layout, Tool::Swift, absolute, None).is_empty());
+            assert!(
+                references_with_layout(
+                    layout,
+                    Tool::SwiftPm,
+                    b"SWIFTPM_BUILD_DIR=relative\0",
+                    Some(Path::new("/cwd"))
+                )
+                .is_empty()
+            );
+            assert!(
+                references_with_layout(
+                    layout,
+                    Tool::SwiftPm,
+                    b"SWIFTPM_BUILD_DIR=/ignored\0SWIFTPM_TESTS_MODULECACHE=1\0",
+                    None
+                )
+                .is_empty()
+            );
+        }
+    }
 
     // Keep the original Linux contract independently testable on macOS too.
     fn references(tool: Tool, environ: &[u8], cwd: Option<&Path>) -> Vec<PathBuf> {
@@ -717,14 +780,26 @@ mod tests {
             let env = format!(
                 "CARGO_BUILD_BUILD_DIR={template}\0CARGO_TARGET_DIR=/final\0OUT_DIR=/resolved-output\0"
             );
-            assert_eq!(
-                references(
-                    Tool::Rust,
-                    env.as_bytes(),
-                    Some(Path::new("/not-the-workspace"))
-                ),
-                paths(&["/final", "/resolved-output"])
-            );
+            assert!(unresolved_cargo_build_directory(env.as_bytes()));
+            for layout in [CacheLayout::Linux, CacheLayout::MacOs] {
+                assert_eq!(
+                    references_with_layout(
+                        layout,
+                        Tool::Rust,
+                        env.as_bytes(),
+                        Some(Path::new("/not-the-workspace"))
+                    ),
+                    paths(&["/final", "/resolved-output"])
+                );
+            }
+        }
+        for env in [
+            b"CARGO_BUILD_BUILD_DIR=/resolved\0".as_slice(),
+            b"CARGO_BUILD_BUILD_DIR=\0CARGO_BUILD_BUILD_DIR={ignored}\0",
+            b"CARGO_BUILD_BUILD_DIR=/first\0CARGO_BUILD_BUILD_DIR={ignored}\0",
+            b"CARGO_BUILD_BUILD_DIR={unfinished}",
+        ] {
+            assert!(!unresolved_cargo_build_directory(env));
         }
     }
 

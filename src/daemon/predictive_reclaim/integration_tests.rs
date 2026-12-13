@@ -64,13 +64,7 @@ impl Fixture {
         let scoring = ScoringConfig::default();
         let prediction = PredictionConfig::default();
         let shared = Arc::new(SharedExecutorConfig::new(
-            false,
-            10,
-            scoring.min_score,
-            60,
-            3600,
-            false,
-            0,
+            false, 10, &scoring, 60, 3600, false, 0,
         ));
         *shared.predictive_reclaim.write() = PredictiveReclaimPolicy::new(&prediction, &scoring);
         Self {
@@ -189,6 +183,7 @@ fn batch(request: &ScanRequest, candidates: Vec<CandidacyScore>) -> DeletionBatc
         candidates,
         reclaim_progress: None,
         admitted_scanner: Arc::clone(&request.admitted_scanner),
+        admitted_scoring: Arc::new(ScoringConfig::default()),
         filesystem_reclaim: request.filesystem_reclaim.clone(),
         predictive_reclaim: request.predictive_reclaim.clone(),
         pressure_level: request.pressure_level,
@@ -326,7 +321,7 @@ fn predictive_dispatch_carries_authority_without_charging_withdrawn_or_expired_w
         let selected = candidate(fixture.root.join("selected.o"));
         let retained = candidate(fixture.peer_root.join("retained.o"));
         let mut scored = vec![selected.clone(), retained.clone()];
-        let mut dispatched = PassDispatch::default();
+        let mut dispatched = PassDispatch::new(&fixture.scoring);
         let (send, receive) = bounded(2);
         assert!(dispatch_with_behavior_gate(
             &mut scored,

@@ -5,6 +5,7 @@
 //! which its caller could mistake for a complete inventory. Native termination
 //! is an observation, not an atomic VM snapshot or a reservation against exec.
 
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -146,27 +147,39 @@ fn collect_with(
         return Err(invalid("mapping roots could not be resolved"));
     }
     let started = access.now();
+    // Where the walk was when the deadline passed: processes finished, listed,
+    // the one in progress and since when, and the slowest finished so far.
+    // Without it a miss cannot tell a slow walk from one blocked process.
+    let progress = Cell::new((0_usize, 0_usize, 0_i32, started));
+    let slowest = Cell::new((Duration::ZERO, 0_i32));
     let check_time = || {
-        if access
-            .now()
-            .checked_duration_since(started)
-            .is_some_and(|age| age < limits.time)
-        {
-            Ok(())
-        } else {
-            Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "mapping inspection deadline exhausted",
-            ))
+        let now = access.now();
+        let elapsed = now.checked_duration_since(started);
+        if elapsed.is_some_and(|age| age < limits.time) {
+            return Ok(());
         }
+        let (done, listed, pid, pid_started) = progress.get();
+        let (longest, longest_pid) = slowest.get();
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!(
+                "mapping inspection deadline exhausted after {done} of {listed} processes in \
+                 {:.1?} (at pid {pid} for {:.1?}; slowest finished pid {longest_pid} took \
+                 {longest:.1?})",
+                elapsed.unwrap_or_default(),
+                now.checked_duration_since(pid_started).unwrap_or_default(),
+            ),
+        ))
     };
     check_time()?;
     let pids = access.pids()?;
+    let listed = pids.len();
     let mut visited = BTreeSet::new();
     let mut regions = Vec::new();
     let mut queries = 0_usize;
     let mut bytes = 0_usize;
     for (seen, pid) in pids.into_iter().enumerate() {
+        progress.set((seen, listed, pid, access.now()));
         check_time()?;
         if seen >= limits.pids {
             return Err(exhausted("mapping process budget exhausted"));
@@ -245,6 +258,13 @@ fn collect_with(
             // Do not attribute a dead process's earlier records to a reused PID.
             regions.truncate(first);
             bytes = bytes_before;
+        }
+        let took = access
+            .now()
+            .checked_duration_since(progress.get().3)
+            .unwrap_or_default();
+        if took > slowest.get().0 {
+            slowest.set((took, pid));
         }
     }
     regions.sort_by(|left, right| {
@@ -658,6 +678,30 @@ mod tests {
                     ..Limits::default()
                 })
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn a_missed_deadline_says_where_the_walk_was() {
+        let fixture = Fixture {
+            pids: vec![41, 42],
+            step: Duration::from_secs(1),
+            ..Fixture::default()
+        };
+        let message = fixture
+            .scan(Limits {
+                time: Duration::from_secs(5),
+                ..Limits::default()
+            })
+            .unwrap_err()
+            .to_string();
+        assert!(
+            message.starts_with("mapping inspection deadline exhausted after 1 of 2 processes in 5.0s (at pid 42 for "),
+            "{message}"
+        );
+        assert!(
+            message.contains("slowest finished pid 41 took "),
+            "{message}"
         );
     }
 

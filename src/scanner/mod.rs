@@ -1,6 +1,7 @@
 //! Artifact scanner: directory walker, pattern matching, multi-factor scoring, deletion.
 
 pub mod active_lease;
+pub(crate) mod cargo_profile;
 pub mod compression;
 pub mod coverage;
 pub mod decision_record;

@@ -1414,6 +1414,18 @@ The age-to-score curve is monotonic, capping at 1.0 (older artifacts are always 
 
 **Structure** (default weight <!-- claim:scoring.structure -->0.15<!-- /claim -->) examines directory contents for signals: presence of `.git/` (score 0.0, never delete), Cargo fingerprint/incremental directories (0.95), `deps` + `build` directories together (0.85), or mostly object files (0.90).
 
+Cargo 1.100 build profiles are recognized from a physical `.cargo-build-lock`
+and a completed unit fingerprint under `build/<package>/<unit-hash>/fingerprint`,
+including profiles without top-level `deps` or `.fingerprint` directories.
+A pure build root also needs `.rustc_info.json` and a complete bounded purity
+check. Roots containing multiple supported profiles (`debug`, `release`, or
+`release-*`, including profiles under target triples) are traversed so each
+profile receives its own age, activity, and protection checks. A fresh `debug`
+profile therefore does not hide an independently idle `release` profile.
+Single-profile roots remain eligible for whole-root cleanup; adding another
+profile revokes a queued whole-root nomination. The candidate index rebuilds
+once on upgrade to retire whole-root vetoes recorded under the earlier policy.
+
 #### Pressure Multiplier
 
 The composite score is scaled by current urgency to make the system more aggressive under pressure:
@@ -1625,6 +1637,16 @@ retry registration. Marker protection needs no daemon reload and lasts while
 the marker is present. See [Protection command outcomes](docs/sacred-paths.md#protection-command-outcomes)
 for the complete result contract and a release-automation example.
 
+When a verified Cargo 1.100 target contains several standard profiles, the
+target-only tier evaluates the profiles independently, including profiles
+under recognized target triples. Each profile must remain bound to the same
+pure `.rustc_info.json` root and carry either completed unit evidence or the
+physical legacy Cargo marker pair. An idle profile can therefore remain
+eligible beside a fresh or busy sibling, including targets containing both
+old and new Cargo layouts. The profile and its owning target's purity are
+checked again before removal. During removal, permission stays bound to the
+original directory identities as Cargo's own marker files are consumed.
+
 For target-only batches, the executor renews the exception immediately before
 each real deletion. A trace directory or session log added while earlier batch
 entries are being removed revokes eligibility even if the target's inode stays
@@ -1750,7 +1772,7 @@ Quarantined space is reclaimable on demand:
 
 | Condition | What happens |
 | --- | --- |
-| Green or Yellow | Background sweeps are due once a minute. They remove entries older than `scanner.quarantine_ttl_hours` and cap the store at `scanner.quarantine_max_bytes_pct` of the volume (oldest first). |
+| Green or Yellow | Background sweeps are due once a minute. They remove entries older than `scanner.quarantine_ttl_hours`, then apply one `scanner.quarantine_max_bytes_pct` limit across discovered stores on the same filesystem, including stores reached through different mount paths (oldest first across stores). |
 | Orange, Red, Critical | A bounded background sweep gives existing quarantine the first opportunity to reclaim space on its filesystem. Fresh cleanup resumes when that opportunity ends; new candidates are removed for good (`Unlink`). |
 | `sbh emergency` | Drains selected quarantined artifacts before scanning, including matching entries in same-filesystem ancestor stores. |
 
@@ -1759,6 +1781,25 @@ Observe, FallbackSafe, and dry-run retain quarantined payloads while still
 reporting their held bytes. Normal TTL/cap and pressure-driven purges require
 Enforce mode.
 
+The daemon also checks same-filesystem ancestor stores. An entire configured
+scan root held in a fallback store remains discoverable even though its
+original directory is gone. Discovery retains both the supplied source alias
+and its resolved path, so entries placed through an alias remain reachable.
+Purges remain limited to recorded original paths
+within the current configured scope; sharing a store does not authorize
+removing an unselected sibling.
+
+Aliases of the same physical quarantine store count once; distinct nested
+stores contribute separately. Expiry and capacity cleanup share one traversal
+budget, and successive sweeps rotate the first store considered for expiry.
+Unreadable or damaged inventory leaves the total unknown and defers capacity
+cleanup, while independently verified expired entries remain eligible. Each
+capacity purge renews the peer inventory before admission, so a concurrent
+restore cannot authorize the next purge using stale retained-byte estimates.
+The shared cap applies to ordinary Green/Yellow maintenance. If another mount
+path on that filesystem has byte, RAM or inode pressure, or its observation
+is missing, capacity cleanup is deferred; verified expiry remains independent.
+
 Automatic inventory and purge use one retained worker. Only its admitted
 filesystem receives a cleanup hold; queued sweeps cannot hold other disks.
 The hold expires after `QUARANTINE_FIRST_CHANCE_SECS` (see
@@ -1766,8 +1807,10 @@ The hold expires after `QUARANTINE_FIRST_CHANCE_SECS` (see
 proceeds. Reload, failed pressure sampling, policy revocation, recovery and
 shutdown can cancel it sooner. A blocked native operation keeps its worker
 slot without blocking pressure monitoring or creating replacement threads.
-Completed observations update held inventory; unavailable observations retain
-the last measured value. See [quarantine recovery](docs/quarantine-recovery.md)
+Complete observations update held inventory; incomplete or unavailable
+observations invalidate its previous total. Reload and filesystem replacement
+also require a new inventory before held bytes are reported again. See
+[quarantine recovery](docs/quarantine-recovery.md)
 for the cancellation and shared resource-allowance rules.
 
 Queued deletion batches also recheck policy and dry-run before each candidate
@@ -1832,6 +1875,13 @@ before using an ID, `--list`, or `--all-since`. Legacy IDs retain their exact ca
 uppercase input for a generated hexadecimal ID is accepted only if there is no
 exact matching held entry.
 
+Damaged metadata does not hide healthy recovery choices. `undo --list` shows
+the readable entries, reports inspection errors, and exits **4** when coverage
+is incomplete. Its JSON includes `inventory_complete` and `inventory_errors`,
+with `held_bytes: null` when the total is unknown. `--all-since` requires a
+complete inventory before restoring anything; an explicit healthy decision ID
+or original path can still be restored despite an unrelated damaged entry.
+
 Recovery completeness survives daemon restarts. New entries start with a
 durable intact witness; before a purge may unlink anything, the store records
 that purging has started. A bounded or interrupted purge can therefore leave
@@ -1860,9 +1910,12 @@ does not overwrite an older partial annotation.
 
 A candidate that cannot be quarantined (different filesystem from the root,
 unusable store) is retained, and `quarantine_unavailable` records the reason.
-That refusal does not authorize permanent deletion. `status` shows the bytes
-held per mount in the Reserve column; `stats` reports `quarantined_count` and
-`quarantined_bytes` and excludes held bytes from `total_bytes_freed`.
+That refusal does not authorize permanent deletion. `status` shows each
+mount's last complete estimated quarantine total in the Reserve column.
+Unknown inventory is shown as `quarantine unknown`; a verified empty inventory
+is shown as `quarantine empty`. Dashboard volume details make the same
+distinction. `stats` reports `quarantined_count` and `quarantined_bytes` and
+excludes held bytes from `total_bytes_freed`.
 
 | Parameter | Config Key | Default |
 | --- | --- | --- |
@@ -1914,12 +1967,27 @@ not renew that timestamp. The dashboard places a separate quota badge first
 in the pressure pane, including when a fresh quota result arrives during a long
 filesystem-monitor sleep. Quota pressure never changes physical free-space
 measurements or authorizes cleanup. Incomplete coverage stays explicit as
-`partial`, and observations at least 30 seconds old are `stale`.
+`partial`, and observations at least <!-- claim:constants.quota.TMPFS_QUOTA_FRESHNESS_SECS.raw -->30<!-- /claim --> seconds old are `stale`.
 The daemon and `sbh status --watch` start refreshes every 15 seconds while
 retaining the previous observation until its original 30-second freshness
 deadline. A blocked refresh never extends that deadline or starts a second
 reader. A failed status refresh preserves an unexpired warning and reports the
 refresh failure as partial coverage.
+
+When the local quota probe can read only the calling user's counters,
+`sbh status` also shows other users observed by the running daemon on the
+same tmpfs device. The quota section identifies the daemon sample time.
+Completed local counters take precedence, including an unlimited quota for the
+caller. If the local probe is still pending, has expired, or fails, status can
+use the running daemon's independently fresh counters after checking the
+current tmpfs mount and device identity. This fallback retains the local
+observation gap as partial coverage and identifies its source and sample time
+in JSON. It never extends the original 30-second freshness deadline.
+Partial local reports can also borrow missing users from the fresh daemon
+observation while retaining every successful local reading. Native collection
+keeps successful unlimited readings explicitly, so a prior finite-quota alarm
+cannot override them. These rows retain their measured usage in JSON with null
+effective limits and never create a quota warning or finite-limit metric.
 
 Quota collection stops admitting new inventory and quota reads after a
 10-second budget, preserving already verified counters and naming the mounts
@@ -2136,7 +2204,7 @@ When local snapshots are present, `sbh ballast release` emits a warning for the 
 
 #### Replenishment
 
-When a mount has been Green for the full `ballast.replenish_cooldown_minutes`, the replenishment controller rebuilds its missing ballast files one per cycle, at most one every five minutes, while the volume stays above the headroom floor. The cooldown is observed on every daemon tick, whatever the mount is doing: a Yellow or Orange excursion of more than three ticks (a compilation burst is forgiven, a real pressure episode is not) restarts it, and any release resets it. The controller also counts the files it released on each mount since the last completed Green cooldown, so the reserve being rebuilt is visible; a reserve that is short for any other reason (an operator deleted files, a floor-limited provision) is rebuilt the same way, up to the configured count.
+When a mount has been Green for the full `ballast.replenish_cooldown_minutes`, the replenishment controller rebuilds its missing ballast files one per cycle, at most one every five minutes, while the volume stays above the headroom floor. The cooldown is observed on every daemon tick, whatever the mount is doing: a Yellow or Orange excursion of more than three ticks (a compilation burst is forgiven, a real pressure episode is not) restarts it, and any release resets it. The controller also counts the files it released on each mount since the last completed Green cooldown, so the reserve being rebuilt is visible; a reserve that is short for any other reason (an operator deleted files, a floor-limited provision) is rebuilt the same way. The configured count is the minimum target; measured write bursts can raise the live target as described below.
 
 `ballast.auto_provision = false` disables both startup provisioning and periodic
 automatic refill. Status and reserve alerts report `auto_provision_disabled`
@@ -2144,6 +2212,14 @@ instead of promising an automatic rebuild. Existing reserve remains available
 for pressure relief, and explicit `sbh ballast provision` or dashboard refill
 commands can still rebuild it. Re-enabling the setting resumes automatic
 refill through the ordinary pressure and cooldown checks.
+
+Critical system memory pressure also pauses automatic reserve growth, including
+initial provisioning on otherwise healthy disks. A memory event immediately
+cancels running refill permits, and `memory_pressure` appears among the reserve
+refill blockers. Growth resumes after memory recovers through the behavior
+hysteresis, using the ordinary pressure and cooldown checks. Existing reserve
+remains available for emergency release; explicit operator ballast commands
+keep their existing controls.
 
 Automatic refill runs on one background worker across all pools, so writing and syncing a reserve file does not stall the pressure monitor. Each allocation boundary renews permission, file identity and the headroom needed for the remaining bytes. Renewed pressure, missing monitor evidence, a config reload or shutdown cancels the attempt; a cancelled worker keeps its slot until native I/O returns. Emergency release never waits for its pool lock and retries after the writer stops. Only completed files receive replenishment credit, and a late worker result cannot overwrite inventory from a newer release or reload.
 
@@ -2523,7 +2599,7 @@ If the SQLite backend fails (disk full, corruption, permission error), the logge
 1. Track consecutive SQLite write failures (events that produce no SQLite row do not reset the count).
 2. After <!-- claim:constants.logger.SQLITE_FAILURE_TRIP -->3<!-- /claim --> consecutive failures, disable SQLite and log only to JSONL.
 3. Every 50 events while disabled, attempt to reopen the SQLite connection; on success the counter resets and rows resume from the next event.
-4. If the JSONL file cannot be written, fall back to a RAM-backed file: `/dev/shm/sbh-<uid>.jsonl` on Linux, `$TMPDIR/sbh.jsonl` on macOS. The fallback is never rotated; it is truncated when it would exceed <!-- claim:constants.logger.FALLBACK_MAX_BYTES -->16 MiB<!-- /claim -->, so a long outage of the primary path cannot fill `/dev/shm`. The primary path is retried periodically and writing returns to it as soon as it works.
+4. If the JSONL file cannot be written, fall back to a RAM-backed file: `/dev/shm/sbh-<uid>.jsonl` on Linux, `$TMPDIR/sbh.jsonl` on macOS. The fallback is never rotated; it is truncated when it would exceed <!-- claim:constants.logger.FALLBACK_MAX_BYTES -->16 MiB<!-- /claim -->, so a long outage of the primary path cannot fill `/dev/shm`. The primary path is retried periodically and writing returns to it as soon as it works. On Linux the fallback must also fit every finite cgroup-v2 `memory.high` and `memory.max` above the daemon with a margin to spare. Clean, unmapped file cache and reclaimable slab in that scope's `memory.stat` count as free, because the kernel reclaims them before it throttles or OOM-kills, so a scanner-warmed page cache does not refuse the fallback. Anonymous and shared memory, the fallback file's own tmpfs pages included, never count as free.
 5. If that fails, write to stderr with `[SBH-JSONL]` prefix.
 6. If even stderr fails, silently discard (the daemon never blocks on logging).
 
@@ -2598,6 +2674,8 @@ After a quarantine drain physically removes payloads and finalizes their recover
 Independently of SQLite, emergency unlinks and quarantine purges write a private JSONL audit record before attempting irreversible work, then a correlated completion, cancellation, or incomplete outcome. A recursive removal can fail after deleting some children: incomplete records keep reclaimed bytes unknown and never count as successful deletions. An attempt with no terminal record means the outcome is unknown, including after a crash. Receipt I/O is advisory; failed writes cannot prevent emergency recovery. The executor renews live deletion authority after the attempt is written. Declined prompts, previews, and candidates refused before an attempt do not create receipts.
 
 Receipt destinations are `/var/lib/sbh/emergency` for root, then `$XDG_STATE_HOME/sbh/emergency` and `$HOME/.local/state/sbh/emergency`. If these locations cannot accept a record, the command tries the originally requested directories in order and writes to `<target>/.sbh-emergency-<effective-uid>/`. The target must still identify the original directory and protect its children against removal by other users. The private receipt directory carries a `.sbh-protect` marker. Use `--receipt-dir DIR` to select a single destination, including one on another filesystem. A receipt destination inside the payload being removed is refused. Stderr prints the selected file. Records include the decision ID, attempt ID, path, size estimate, classification, score, outcome time, and invoking process. Artifact unlinks include the checked identity and modification time. Each record is synchronized. Creating a receipt store also synchronizes every new directory entry before writing records; a retry repairs any interrupted directory synchronization before claiming durable coverage.
+
+When every destination fails, the run retains up to <!-- claim:constants.emergency.MAX_PENDING_RECEIPTS -->256<!-- /claim --> records and <!-- claim:constants.emergency.MAX_PENDING_RECEIPT_BYTES -->4 MiB<!-- /claim --> of receipt and path data in memory. Later appends and the final recovery report retry those records in their original order, so restoring free space can also recover the earlier audit trail. Original timestamps and attempt IDs remain unchanged. The final `receipt_coverage` separates synchronized records from unconfirmed records, and reports how many unconfirmed records remain buffered or exceeded the retry limits. Buffering is temporary: a crash or exit before synchronization still leaves an audit gap. Destinations inside any queued or previously refused mutation scope stay excluded, including after an artifact disappears. Unresolved or retargeted destination aliases also remain excluded for that run.
 
 Use `sbh explain --id ID` to inspect the latest emergency audit record in the default private receipt directories, even if the configuration or activity ledger is unreadable. To recover the history without knowing a decision ID, use `sbh explain --last 20`, `sbh explain --path /path/to/removed/target`, or `sbh explain --since 2h --limit 50`. These selectors combine the default emergency audit stores with the available SQLite or retained JSONL decision ledger, sort by the recorded instant, and apply one limit across both sources. Each audit phase is a separate history row with its original receipt; attempted or incomplete work is never presented as a completed deletion. Identical copies of the same identified attempt's record, left by a retry in another store, count once before history limits apply. Different outcomes and older receipts without attempt IDs remain separate. Scored decisions retain their factors, recovery state, outcomes, and planner evidence. Relative paths still work after an artifact is removed, and recorded raw path bytes distinguish non-UTF-8 names.
 
@@ -2705,7 +2783,7 @@ The live daemon has two index-related code paths:
 
 v2 uses the candidate index to avoid cold full walks under pressure. At Green or Yellow pressure with no dirty event roots, it can report a no-op scan without recursively walking configured roots. Under Orange or higher pressure, it ranks persisted candidates first and only runs bounded reconciliation when the index or event state requires it. All deletion still goes through the same policy engine and final pre-flight safety checks.
 
-Completed scanner passes also check up to 256 indexed path bindings for confirmed
+Completed scanner passes also check up to <!-- claim:constants.scanner.STALE_OBSERVATION_PROBE_BUDGET -->256<!-- /claim --> indexed path bindings for confirmed
 disappearance or replacement, advancing across candidates and their aliases on
 successive passes. This retires deleted event-invalidated entries even when the
 event generation has not changed or a pass finds no new candidates. Unreadable
@@ -2940,6 +3018,14 @@ configured total to distinguish intentionally unconfigured ballast from missing
 observations; do not replace an absent availability sample with zero or a saved
 positive value.
 
+Quarantine has separate per-mount metrics:
+`sbh_quarantine_inventory_known` is `1` for a known inventory and `0` when it
+is unobserved or incomplete. `sbh_quarantine_bytes` reports the last complete
+estimated total, including a real zero, and omits the sample when unknown.
+Rendering a stale or stopped daemon publication also withholds those bytes.
+These are inventory estimates, not bytes already freed; textfile consumers
+must still check the publication timestamp.
+
 Inode metrics remain independent: `sbh_mount_inode_accounting_known` distinguishes
 available evidence from unavailable or disabled accounting;
 `sbh_mount_inodes_total`, `sbh_mount_inodes_available`,
@@ -2989,7 +3075,7 @@ The top-level fields of the state document, generated from `DaemonState` by `sbh
 | `uptime_seconds` | number | Seconds since start |
 | `last_updated` | string | RFC 3339 time of this write |
 | `pressure` | object | Per-mount pressure levels and free space |
-| `tmpfs_quotas` | object | Per-mount Linux tmpfs user-quota usage and pressure |
+| `tmpfs_quotas` | object | Per-user tmpfs quota evidence with its own probe time (reporting only) |
 | `ballast` | object | Ballast summary: provisioned and released counts |
 | `ballast_pools` | array | One record per managed pool (mount, directory, counts) |
 | `voi` | object | VOI scan scheduler snapshot as of the last plan |
@@ -3029,7 +3115,13 @@ In `sbh status --json`,
 fill rate, and `floor_limited` is `null` when the current floor result is
 unknown. Consumers must accept these nullable presentation fields. Burst
 sizing history remains available, but its cached `horizon_minutes` is cleared.
-The daemon's internal `state.json` controller schema remains unchanged.
+
+`quarantined_bytes` is independent of the ballast inventory: a number,
+including zero, means the last complete estimated total; `null` means the
+inventory is unknown or the daemon publication is no longer current. The
+same field in the daemon's `state.json` is now nullable. Unknown quarantine
+inventory also suppresses the daemon's combined ballast/quarantine burst
+horizon while preserving its sizing recommendation and history.
 
 For mounts under pressure, doctor reports confirmed exhausted or critically
 depleted reserves as `FAIL`, and partial depletion or unknown availability as
@@ -3126,7 +3218,17 @@ Configure under `[system_tuning]` (see the config example) or via `SBH_SYSTEM_TU
 
 `sbh uninstall` deliberately does **not** revert this tuning — the byte limits are a beneficial host setting that should outlive sbh, and undoing them would silently reintroduce the write-burst stalls. Run `sudo sbh tune --revert-writeback` first if you want the original `vm.dirty_*` behavior back.
 
-**Reserve sizing from observed bursts.** The daemon also measures, per mount, how much used space grows inside each *reaction window* (an EWMA of poll + scan + reclaim latency, five-minute prior) and keeps those samples in a t-digest persisted as `burst_stats.bin` beside `state.json`. The reserve a mount needs is the 0.99 quantile of the windows: the digest's quantile after 50 windows, a generalized Pareto tail extrapolated from the exceedances above the 0.9 quantile from 10 windows, and never less than two ballast files. `sbh tune` turns it into `file_count = ceil(reserve / file_size)` (`ballast.file_count` for a single pool without an override, otherwise `ballast.overrides.<mount>.file_count`, which `--apply` writes), `sbh doctor --system` reports `ballast.reserve_coverage` and FAILs when a pool's releasable bytes fall short, `sbh status` shows the required bytes with the estimate method and window count, and `state.json` carries `reserve_state.burst` per mount (`recommended_bytes`, `q99_bytes`, `windows`, `reaction_window_secs`, `method`, and `horizon_minutes`, how long the present reserve buys at the burst rate).
+**Reserve sizing from observed bursts.** The daemon also measures, per mount, how much used space grows inside each *reaction window* (a separate per-mount EWMA of poll + queued scan + completed reclaim latency, five-minute prior) and keeps those samples in a t-digest persisted as `burst_stats.bin` beside `state.json`. The reserve a mount needs is the <!-- claim:constants.burst.RESERVE_QUANTILE -->0.99<!-- /claim --> quantile of the windows: the digest's quantile after <!-- claim:constants.burst.QUANTILE_WINDOWS -->50<!-- /claim --> windows, a generalized Pareto tail extrapolated from the exceedances above the <!-- claim:constants.burst.TAIL_THRESHOLD_QUANTILE -->0.9<!-- /claim --> quantile from <!-- claim:constants.burst.TAIL_WINDOWS -->10<!-- /claim --> windows, and never less than two ballast files. `sbh tune` turns it into `file_count = ceil(reserve / file_size)` (`ballast.file_count` for a single pool without an override, otherwise `ballast.overrides.<mount>.file_count`, which `--apply` writes), `sbh doctor --system` reports `ballast.reserve_coverage` and FAILs when a pool's releasable bytes fall short, `sbh status` shows the required bytes with the estimate method and window count, and `state.json` carries `reserve_state.burst` per mount (`recommended_bytes`, `q99_bytes`, `windows`, `reaction_window_secs`, `method`, and `horizon_minutes`, how long the present reserve buys at the burst rate).
+
+Reaction timing follows the original automatic pressure request through its
+queue and accepts at most one sample after a completed native removal batch
+reports positive measured free-space gain on that same mount. Preview,
+quarantine, failed, interrupted, and unmeasured batches do not shorten the
+window. Full batch completion conservatively bounds the time to first relief.
+The older cache format with one global timing window is ignored on upgrade;
+each mount starts from the prior until it has its own accepted measurements.
+
+With `ballast.auto_provision = true`, completed native windows from the current daemon run also raise the physical pool's live provisioning target. The configured count remains a minimum, learned counts are capped at 100,000 files, and aliases of the same filesystem contribute their largest estimate rather than separate reserves. Growth uses the existing cooldown, one-file refill pacing, and per-file headroom checks. A smaller estimate does not remove existing reserve files or rewrite the configuration. Historical snapshots remain advisory until the current process has measured its own windows, so old mounts or older uncensored samples cannot automatically allocate space. Samples pause during reserve work; actual or uncertain allocations discard the unfinished window, while proven no-op validations preserve it. Delayed samples and telemetry outages cannot turn the daemon's own refill into another demand for reserve.
 
 Source: `src/tuning/writeback.rs`, `src/tuning/bandwidth.rs`, `src/platform/linux/writeback.rs`
 

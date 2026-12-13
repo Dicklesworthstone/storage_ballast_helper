@@ -25,6 +25,7 @@ use crate::platform::pal::Platform;
 use crate::scanner::patterns::{
     ArtifactClassification, ArtifactPatternRegistry, OpaqueTreeClassification, OpaqueTreeContext,
     OpaqueTreeDisposition, StructuralSignals, classify_opaque_tree, classify_opaque_tree_at,
+    classify_swiftpm_tree, within_protected_swiftpm_store,
 };
 use crate::scanner::protection::ProtectionRegistry;
 use crate::scanner::scoring::ActiveReferenceSummary;
@@ -287,7 +288,10 @@ struct WorkItem {
     path: PathBuf,
     depth: usize,
     root_device_id: u64,
-    opaque_tree: Option<OpaqueTreeClassification>,
+    // A wide listing can enqueue a whole window of ordinary directories.
+    // Keep the classification payload only for children with a verdict,
+    // including while they wait for device admission or a parent turn.
+    opaque_tree: Option<Box<OpaqueTreeClassification>>,
     filesystem: WalkFilesystem,
     /// Roots, opaque candidates, and crossed mounts retain their observed
     /// identity while waiting. Admission refuses a changed object.
@@ -755,6 +759,9 @@ fn note_opaque_signal(
             }
             "pyvenv.cfg" => signals.has_pyvenv_cfg = true,
             "Cargo.toml" => signals.has_cargo_toml = true,
+            name if name.eq_ignore_ascii_case("Package.swift") => {
+                signals.has_package_swift = true;
+            }
             _ => {}
         }
     }
@@ -947,7 +954,14 @@ pub(crate) fn measure_directory_nomination_while(
     input.size_bytes = metadata.size_bytes.saturating_add(probe.allocated_bytes);
     input.signals.has_git |= probe.signals.has_git;
     input.signals.has_cargo_toml |= probe.signals.has_cargo_toml;
+    input.signals.has_package_swift |= probe.signals.has_package_swift;
     input.signals.has_pyvenv_cfg |= probe.signals.has_pyvenv_cfg;
+    // A completed Cargo unit establishes the layout, not the last write
+    // anywhere in its profile. Preserve unknown activity as age zero when
+    // measurement runs out of evidence; later rescoring may only lower age.
+    if input.classification.requires_complete_tree_activity() && !probe.complete {
+        input.age = Duration::ZERO;
+    }
     probe
 }
 
@@ -1094,7 +1108,9 @@ impl WalkEntry {
         self.metadata.is_dir
             && self.opaque_tree.is_none()
             && classification.category == crate::scanner::patterns::ArtifactCategory::Unknown
-            && (self.structural_signals.has_git || self.structural_signals.has_cargo_toml)
+            && (self.structural_signals.has_git
+                || self.structural_signals.has_cargo_toml
+                || self.structural_signals.has_package_swift)
     }
 
     /// Direct source markers of an ordinary, unclassified project directory.
@@ -1131,6 +1147,16 @@ impl WalkEntry {
                 return Vec::new();
             }
         }
+        if self.structural_signals.has_package_swift {
+            let manifest = self.path.join("Package.swift");
+            let Ok(identity) = identity_for_path(&manifest, false) else {
+                return Vec::new();
+            };
+            if identity.kind != FsEntryKind::File {
+                return Vec::new();
+            }
+            markers.push((manifest, identity));
+        }
         markers
     }
 
@@ -1155,6 +1181,15 @@ impl WalkEntry {
             return base;
         }
         let base = classified_tree_modified.map_or(base, |modified| base.max(modified));
+        if self
+            .opaque_tree
+            .as_ref()
+            .is_some_and(|opaque| opaque.tree_activity_incomplete)
+        {
+            // Evaluate unknown activity now, not when the result entered a
+            // queue. Waiting cannot make an incomplete observation idle.
+            return base.max(SystemTime::now());
+        }
         if classified_tree_modified.is_some()
             || self.metadata.tree_last_modified.is_some()
             || !probe_tree
@@ -1195,10 +1230,32 @@ impl WalkEntry {
         registry: &ArtifactPatternRegistry,
     ) -> Option<(ArtifactClassification, Option<SystemTime>)> {
         self.opaque_tree.as_ref().map_or_else(
-            || Some(registry.classify_with_freshness(&self.path, self.structural_signals)),
+            || {
+                // Legacy traversal still needs SwiftPM's workspace boundary.
+                // Scoring its mixed .build container as Unknown can make a
+                // workspace database veto otherwise separate product leaves.
+                // Retain registry classification for products and other paths,
+                // including its independent registry/source-store protections.
+                if self.metadata.is_dir
+                    && classify_swiftpm_tree(&self.path).is_some_and(|tree| {
+                        tree.disposition != OpaqueTreeDisposition::CandidateOpaque
+                    })
+                {
+                    return None;
+                }
+                let classification =
+                    registry.classify_with_freshness(&self.path, self.structural_signals);
+                // The registry has already proved a shared Cargo container.
+                // Do not score its aggregate activity or repeat the bounded
+                // native proof merely to preserve this traversal boundary.
+                (classification.0.pattern_name
+                    != crate::scanner::cargo_profile::CONTAINER_PATTERN_NAME)
+                    .then_some(classification)
+            },
             |opaque| {
-                (opaque.disposition == OpaqueTreeDisposition::CandidateOpaque)
-                    .then(|| (opaque.classification.clone(), opaque.tree_last_modified))
+                (opaque.disposition == OpaqueTreeDisposition::CandidateOpaque).then(|| {
+                    opaque.classify_with_registry(registry, &self.path, self.structural_signals)
+                })
             },
         )
     }
@@ -1221,7 +1278,7 @@ pub fn classify_dir_as_walked(
 ) -> Option<(ArtifactClassification, Option<SystemTime>)> {
     match classify_opaque_tree_at(path) {
         Some(opaque) => (opaque.disposition == OpaqueTreeDisposition::CandidateOpaque)
-            .then_some((opaque.classification, opaque.tree_last_modified)),
+            .then(|| opaque.classify_with_registry(registry, path, signals)),
         None => Some(registry.classify_with_freshness(path, signals)),
     }
 }
@@ -1690,7 +1747,7 @@ fn process_directory(
             return;
         }
         ExclusionRelation::ContainsExcluded => {
-            opaque_tree = Some(excluded_descendant_signal());
+            opaque_tree = Some(Box::new(excluded_descendant_signal()));
         }
         ExclusionRelation::Clear => {}
     }
@@ -1725,6 +1782,26 @@ fn process_directory(
     {
         windows.reads.lock().forget(dir_path);
         results.mark_unfinished(dir_path);
+        return;
+    }
+
+    // Dependency storage stays outside both walkers' candidate discovery.
+    // A configured root can start below the protected boundary, and root
+    // aliases (or explicitly followed child links) can hide that ancestry.
+    // Record the omission rather than letting coverage certify this subtree.
+    let protected_swiftpm_store = if depth == 0 || config.follow_symlinks {
+        let Ok(resolved) = fs::canonicalize(dir_path) else {
+            windows.reads.lock().forget(dir_path);
+            results.mark_unfinished(dir_path);
+            return;
+        };
+        within_protected_swiftpm_store(dir_path) || within_protected_swiftpm_store(&resolved)
+    } else {
+        within_protected_swiftpm_store(dir_path)
+    };
+    if protected_swiftpm_store {
+        windows.omit(dir_path);
+        windows.reads.lock().forget(dir_path);
         return;
     }
     let dir_meta = Some(meta);
@@ -1775,7 +1852,7 @@ fn process_directory(
                 path,
                 depth,
                 root_dev,
-                opaque_tree,
+                opaque_tree.map(|tree| *tree),
                 &meta,
                 config,
                 results,
@@ -1947,6 +2024,9 @@ fn process_directory(
             }
             "pyvenv.cfg" => read.signals.has_pyvenv_cfg = true,
             "cargo.toml" | "Cargo.toml" => read.signals.has_cargo_toml = true,
+            name if name.eq_ignore_ascii_case("Package.swift") => {
+                read.signals.has_package_swift = true;
+            }
             "package.json"
             | "package-lock.json"
             | "npm-shrinkwrap.json"
@@ -1967,7 +2047,6 @@ fn process_directory(
         if !window.contains(&index) {
             continue;
         }
-        let child_path = entry.path();
 
         // ─── Type Check & Symlink Handling ───
         // Use file_type() which is often free (cached in directory entry).
@@ -1986,7 +2065,7 @@ fn process_directory(
         // Determine if we should recurse.
         // If following symlinks, we must stat to see if the target is a dir.
         let is_dir = if config.follow_symlinks && ft.is_symlink() {
-            if let Ok(meta) = metadata_for_path(&child_path, true) {
+            if let Ok(meta) = metadata_for_path(&entry.path(), true) {
                 meta.is_dir()
             } else {
                 read.entries_incomplete = true;
@@ -2251,7 +2330,7 @@ fn process_directory(
             depth,
             structural_signals: read.signals,
             is_open: false, // Caller sets this after walk using /proc scan.
-            opaque_tree,
+            opaque_tree: opaque_tree.map(|tree| *tree),
         };
 
         if !results.push_observed(
@@ -2408,7 +2487,7 @@ fn emit_dispatch_parent(
             depth: parent.depth,
             structural_signals: read.signals,
             is_open: false,
-            opaque_tree: parent.opaque_tree.clone(),
+            opaque_tree: parent.opaque_tree.as_deref().cloned(),
         },
         completion,
         Some(Arc::clone(&read.observed)),
@@ -2432,10 +2511,14 @@ fn child_work_item(
         windows.omit(&path);
         return None;
     }
-    let mut opaque_tree = config
-        .opaque_pruning
-        .then(|| classify_opaque_tree(&path, context))
-        .flatten();
+    let mut opaque_tree = if config.opaque_pruning {
+        classify_opaque_tree(&path, context)
+    } else {
+        // V1 recursively measures products, but dependency storage is a
+        // protection boundary rather than an optional traversal shortcut.
+        classify_swiftpm_tree(&path)
+            .filter(|tree| tree.disposition == OpaqueTreeDisposition::ProtectedOpaque)
+    };
     if opaque_tree
         .as_ref()
         .is_some_and(|opaque| opaque.disposition == OpaqueTreeDisposition::ProtectedOpaque)
@@ -2467,7 +2550,7 @@ fn child_work_item(
         path,
         depth,
         root_device_id,
-        opaque_tree,
+        opaque_tree: opaque_tree.map(Box::new),
         filesystem,
         expected_metadata,
         dispatch: None,
@@ -2480,7 +2563,9 @@ fn excluded_descendant_signal() -> OpaqueTreeClassification {
         disposition: OpaqueTreeDisposition::SignalOnly,
         reason: "contains an excluded path".into(),
         classification: ArtifactClassification::unknown(),
+        registry_classification: false,
         tree_last_modified: None,
+        tree_activity_incomplete: false,
     }
 }
 
@@ -2491,7 +2576,7 @@ fn emit_opaque_candidate(
     path: PathBuf,
     depth: usize,
     root_dev: u64,
-    opaque_tree: Option<OpaqueTreeClassification>,
+    mut opaque_tree: Option<OpaqueTreeClassification>,
     meta: &fs::Metadata,
     config: &WalkerConfig,
     results: &mut ResultBatch<'_>,
@@ -2515,6 +2600,12 @@ fn emit_opaque_candidate(
                 .as_ref()
                 .and_then(|opaque| opaque.tree_last_modified),
         );
+        if let Some(opaque) = opaque_tree.as_mut() {
+            // The normal walk has a larger allowance than index replay,
+            // but its own partial sample still cannot establish idleness.
+            opaque.tree_activity_incomplete =
+                opaque.classification.requires_complete_tree_activity() && !probe.complete;
+        }
         probe_signals = probe.signals;
         let measured = emeta
             .content_size_bytes
@@ -2675,6 +2766,8 @@ fn try_signals_from_children<E>(
             signals.has_git = true;
         } else if spelling.eq_ignore_ascii_case("cargo.toml") {
             signals.has_cargo_toml = true;
+        } else if spelling.eq_ignore_ascii_case("Package.swift") {
+            signals.has_package_swift = true;
         } else if spelling.eq_ignore_ascii_case("pyvenv.cfg") {
             signals.has_pyvenv_cfg = true;
         } else if spelling == "CACHEDIR.TAG" {
@@ -3194,8 +3287,9 @@ pub(crate) fn mutation_reference_paths(
     platform: &dyn crate::platform::pal::Platform,
     roots: &[PathBuf],
     (mut paths, complete): (HashSet<PathBuf>, bool),
+    continue_scan: &dyn Fn() -> bool,
 ) -> (HashSet<PathBuf>, bool) {
-    if !complete {
+    if !complete || !continue_scan() {
         return (paths, false);
     }
     let mut unchecked: Vec<_> = roots
@@ -3208,21 +3302,30 @@ pub(crate) fn mutation_reference_paths(
     }
 
     let normalized = normalized_open_roots(&unchecked);
+    if !continue_scan() {
+        return (paths, false);
+    }
     let Ok(images) = platform.executables_under_roots(&unchecked) else {
         return (paths, false);
     };
     for process in images.processes {
+        if !continue_scan() {
+            return (paths, false);
+        }
         let Some(image) = process.executable.filter(|path| path.is_absolute()) else {
             return (paths, false);
         };
         add_open_path_ancestor_chain(&mut paths, &image, &normalized);
     }
-    if !images.complete {
+    if !images.complete || !continue_scan() {
         return (paths, false);
     }
     unchecked.retain(|root| !is_path_open_by_ancestor(root, &paths));
     if unchecked.is_empty() {
         return (paths, true);
+    }
+    if !continue_scan() {
+        return (paths, false);
     }
     let Ok(regions) = platform.mmap_regions_under_roots_fresh(&unchecked) else {
         return (paths, false);
@@ -3230,12 +3333,15 @@ pub(crate) fn mutation_reference_paths(
     // One shared library can occur in thousands of regions across processes.
     let files: HashSet<_> = regions.into_iter().map(|region| region.path).collect();
     for file in files {
+        if !continue_scan() {
+            return (paths, false);
+        }
         if !file.is_absolute() {
             return (paths, false);
         }
         add_open_path_ancestor_chain(&mut paths, &file, &normalized);
     }
-    (paths, true)
+    (paths, continue_scan())
 }
 
 /// Refresh build declarations independently of a reusable descriptor snapshot.
@@ -3279,6 +3385,20 @@ pub fn collect_open_path_ancestors_with_platform(
     platform: &dyn crate::platform::pal::Platform,
     root_paths: &[PathBuf],
 ) -> (HashSet<PathBuf>, bool) {
+    collect_open_path_ancestors_with_check(platform, root_paths, &|| true)
+}
+
+/// The mutation observer retains its own deadline and cancellation permit.
+/// Check it between native phases; a stopped worker must not begin another
+/// whole-process survey after the caller has already retained the candidates.
+pub(crate) fn collect_open_path_ancestors_with_check(
+    platform: &dyn crate::platform::pal::Platform,
+    root_paths: &[PathBuf],
+    continue_scan: &dyn Fn() -> bool,
+) -> (HashSet<PathBuf>, bool) {
+    if !continue_scan() {
+        return (HashSet::new(), false);
+    }
     let normalized_roots = normalized_open_roots(root_paths);
     if normalized_roots.is_empty() {
         return (HashSet::new(), true);
@@ -3289,6 +3409,9 @@ pub fn collect_open_path_ancestors_with_platform(
     // a later fd query is incomplete. Either missing source revokes coverage.
     let (build_directories, build_complete) = platform.build_directories_in_use_checked();
     build_scopes::add_candidate_scopes(build_directories, &normalized_roots, &mut ancestors);
+    if !continue_scan() {
+        return (ancestors, false);
+    }
     let mut incomplete = !build_complete;
     let probe_roots = common_open_file_probe_root(&normalized_roots).map_or_else(
         || {
@@ -3299,6 +3422,9 @@ pub fn collect_open_path_ancestors_with_platform(
         },
         |root| vec![root],
     );
+    if !continue_scan() {
+        return (ancestors, false);
+    }
     let Ok(result) = platform.open_files_under_roots(&probe_roots) else {
         return (ancestors, false);
     };
@@ -3306,13 +3432,16 @@ pub fn collect_open_path_ancestors_with_platform(
         incomplete = true;
     }
     for open_file in result.files {
+        if !continue_scan() {
+            return (ancestors, false);
+        }
         if own_directory_handle(&open_file) {
             continue;
         }
         add_open_path_ancestor_chain(&mut ancestors, &open_file.path, &normalized_roots);
     }
 
-    (ancestors, !incomplete)
+    (ancestors, !incomplete && continue_scan())
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -3345,11 +3474,19 @@ fn normalized_root_cache_key(root_paths: &[PathBuf]) -> Vec<PathBuf> {
     roots
 }
 
-#[derive(Debug, Clone)]
-pub struct ActiveReferenceIndex {
+// The cache and its consumers read the same snapshot. Share all three
+// projections together so a cache fill or hit never copies every path,
+// process name, identity and declared build directory under the cache lock.
+#[derive(Debug, Clone, Default)]
+struct ReferenceEvidence {
     references: HashMap<PathBuf, ActiveReferenceSummary>,
     references_by_identity: HashMap<FsIdentity, ActiveReferenceSummary>,
     build_scopes: BuildDirectoryScopes,
+}
+
+#[derive(Debug, Clone)]
+pub struct ActiveReferenceIndex {
+    evidence: Arc<ReferenceEvidence>,
     complete: bool,
     incomplete_reason: Option<String>,
 }
@@ -3364,9 +3501,7 @@ impl ActiveReferenceIndex {
     #[must_use]
     pub fn empty() -> Self {
         Self {
-            references: HashMap::new(),
-            references_by_identity: HashMap::new(),
-            build_scopes: BuildDirectoryScopes::default(),
+            evidence: Arc::default(),
             complete: true,
             incomplete_reason: None,
         }
@@ -3375,9 +3510,7 @@ impl ActiveReferenceIndex {
     #[must_use]
     pub fn incomplete(reason: impl Into<String>) -> Self {
         Self {
-            references: HashMap::new(),
-            references_by_identity: HashMap::new(),
-            build_scopes: BuildDirectoryScopes::default(),
+            evidence: Arc::default(),
             complete: false,
             incomplete_reason: Some(reason.into()),
         }
@@ -3408,8 +3541,15 @@ impl ActiveReferenceIndex {
 
     #[must_use]
     pub fn summary_for(&self, path: &Path) -> ActiveReferenceSummary {
-        let mut summary = self.references.get(path).cloned().unwrap_or_default();
-        self.build_scopes.extend_summary(path, &mut summary);
+        let mut summary = self
+            .evidence
+            .references
+            .get(path)
+            .cloned()
+            .unwrap_or_default();
+        self.evidence
+            .build_scopes
+            .extend_summary(path, &mut summary);
         if let Some(reason) = self.incomplete_reason() {
             summary.mark_incomplete(reason.to_string());
         }
@@ -3419,6 +3559,7 @@ impl ActiveReferenceIndex {
     #[must_use]
     pub fn summary_for_identity(&self, identity: FsIdentity) -> ActiveReferenceSummary {
         let mut summary = self
+            .evidence
             .references_by_identity
             .get(&identity)
             .cloned()
@@ -3443,11 +3584,20 @@ impl ActiveReferenceIndex {
             return;
         };
 
+        let evidence = Arc::make_mut(&mut self.evidence);
         let mut current = Some(normalized.as_path());
         while let Some(path) = current {
-            add(self.references.entry(path.to_path_buf()).or_default());
+            // Busy ancestors recur across descriptors, executables and
+            // mappings. Own each spelling only on its first observation.
+            if let Some(summary) = evidence.references.get_mut(path) {
+                add(summary);
+            } else {
+                let mut summary = ActiveReferenceSummary::default();
+                add(&mut summary);
+                evidence.references.insert(path.to_path_buf(), summary);
+            }
             if let Ok(meta) = fs::symlink_metadata(path) {
-                add(self
+                add(evidence
                     .references_by_identity
                     .entry(entry_metadata(&meta).identity())
                     .or_default());
@@ -3464,6 +3614,40 @@ impl ActiveReferenceIndex {
             current = Some(parent);
         }
     }
+}
+
+fn collect_process_owners(
+    platform: &dyn Platform,
+    roots: &[PathBuf],
+    index: &mut ActiveReferenceIndex,
+) -> HashMap<i32, String> {
+    let mut process_names = HashMap::new();
+    let mut app_instances = Vec::new();
+    // Names and working directories only: an argv read can block behind a
+    // process wedged in mmap, and that would hold the scan with it.
+    match platform.process_list_without_command_lines() {
+        Ok(processes) => {
+            let own = i32::try_from(std::process::id()).ok();
+            for process in processes {
+                // A process working in the tree uses it even without an open
+                // handle (bd-d1kt). Exclude sbh's own working directory.
+                if Some(process.pid) != own
+                    && let Some(cwd) = &process.cwd
+                {
+                    index.add_reference(roots, cwd, |summary| {
+                        summary
+                            .indexed_process_mut(process.pid, Some(&process.name))
+                            .working_directory = true;
+                    });
+                }
+                app_instances.extend(AppInstance::of_process(&process));
+                process_names.insert(process.pid, process.name);
+            }
+        }
+        Err(error) => index.note_incomplete(|| format!("process list unavailable: {error}")),
+    }
+    code_sign_clones::add_owners(index, roots, &app_instances);
+    process_names
 }
 
 /// Collect structured active-reference evidence under scan roots using the PAL.
@@ -3484,42 +3668,17 @@ pub fn collect_active_reference_index(
     }
 
     let mut index = ActiveReferenceIndex {
-        references: HashMap::new(),
-        references_by_identity: HashMap::new(),
-        build_scopes: BuildDirectoryScopes::new(root_paths),
+        evidence: Arc::new(ReferenceEvidence {
+            build_scopes: BuildDirectoryScopes::new(root_paths),
+            ..ReferenceEvidence::default()
+        }),
         complete: true,
         incomplete_reason: active_reference_visibility_warning(platform).map(str::to_string),
     };
     if index.incomplete_reason.is_some() {
         index.complete = false;
     }
-    let mut process_names = HashMap::new();
-    let mut app_instances = Vec::new();
-    // Names and working directories only: an argv read can block behind a
-    // process wedged in mmap, and that would hold the scan with it.
-    match platform.process_list_without_command_lines() {
-        Ok(processes) => {
-            let own = i32::try_from(std::process::id()).ok();
-            for process in processes {
-                // A process working inside a tree is using it, whatever it
-                // holds open at this instant (bd-d1kt). sbh's own working
-                // directory is no more a reference than its own handles.
-                if Some(process.pid) != own
-                    && let Some(cwd) = &process.cwd
-                {
-                    let name = Some(process.name.clone());
-                    index.add_reference(&roots, cwd, |summary| {
-                        summary.add_working_directory(process.pid, name.clone());
-                    });
-                }
-                app_instances.extend(AppInstance::of_process(&process));
-                process_names.insert(process.pid, process.name);
-            }
-        }
-        Err(error) => index.note_incomplete(|| format!("process list unavailable: {error}")),
-    }
-
-    code_sign_clones::add_owners(&mut index, &roots, &app_instances);
+    let process_names = collect_process_owners(platform, &roots, &mut index);
 
     // The cargo home and target directory a live build names are in use for
     // as long as it runs, whatever it holds open (bd-d1kt). Coverage matters:
@@ -3529,13 +3688,17 @@ pub fn collect_active_reference_index(
         index.note_incomplete(|| fell_short("build-directory sweep"));
     }
     for (pid, directory) in build_directories {
-        let name = process_names.get(&pid).cloned();
+        let name = process_names.get(&pid);
         index.add_reference(&roots, &directory, |summary| {
-            summary.add_build_directory(pid, name.clone());
+            summary
+                .indexed_process_mut(pid, name.map(String::as_str))
+                .build_directory = true;
         });
         // Unlike an open-file point, a cache declaration also protects every
         // candidate below it, even when the scan root is itself inside it.
-        index.build_scopes.insert(pid, &directory, name);
+        Arc::make_mut(&mut index.evidence)
+            .build_scopes
+            .insert(pid, &directory, name.cloned());
     }
 
     // One query for all roots: a catalog pass hands over ~170 of them, and
@@ -3554,9 +3717,11 @@ pub fn collect_active_reference_index(
                 if own_directory_handle(&open_file) {
                     continue;
                 }
-                let name = process_names.get(&open_file.pid).cloned();
+                let name = process_names.get(&open_file.pid).map(String::as_str);
                 index.add_reference(&roots, &open_file.path, |summary| {
-                    summary.add_open_file_descriptor(open_file.pid, name.clone());
+                    summary
+                        .indexed_process_mut(open_file.pid, name)
+                        .open_file_descriptors += 1;
                 });
             }
         }
@@ -3570,9 +3735,10 @@ pub fn collect_active_reference_index(
             }
             for process in result.processes {
                 if let Some(executable) = process.executable.as_deref() {
-                    let name = Some(process.name.clone());
                     index.add_reference(&roots, executable, |summary| {
-                        summary.add_running_executable(process.pid, name.clone());
+                        summary
+                            .indexed_process_mut(process.pid, Some(&process.name))
+                            .running_executable = true;
                     });
                 }
             }
@@ -3583,9 +3749,9 @@ pub fn collect_active_reference_index(
     match platform.mmap_regions_under_roots(&roots) {
         Ok(regions) => {
             for region in regions {
-                let name = process_names.get(&region.pid).cloned();
+                let name = process_names.get(&region.pid).map(String::as_str);
                 index.add_reference(&roots, &region.path, |summary| {
-                    summary.add_mmap_region(region.pid, name.clone());
+                    summary.indexed_process_mut(region.pid, name).mmap_regions += 1;
                 });
             }
         }
@@ -3665,13 +3831,16 @@ pub fn collect_active_reference_index_cached(
     }
 
     let index = collect_active_reference_index(platform, root_paths);
-    *cache.lock() = Some(CachedActiveReferenceIndex {
+    let snapshot = CachedActiveReferenceIndex {
         platform_name,
         roots,
         input_roots: root_paths.to_vec(),
         collected_at: now,
         index: index.clone(),
-    });
+    };
+    // The last owner may release many allocations. Do so after unlocking.
+    let previous = cache.lock().replace(snapshot);
+    drop(previous);
     index
 }
 
@@ -4634,6 +4803,7 @@ mod tests {
             assert!(!first.summary_for_identity(candidate_identity).is_empty());
             assert!(!second.summary_for_identity(candidate_identity).is_empty());
             if platform.probe_calls.load(Ordering::SeqCst) <= 1 {
+                assert!(Arc::ptr_eq(&first.evidence, &second.evidence));
                 shared = true;
                 break;
             }
@@ -4642,6 +4812,37 @@ mod tests {
             shared,
             "two collections within the TTL never shared a probe"
         );
+    }
+
+    #[test]
+    fn additional_references_and_visibility_failures_stay_local_to_one_snapshot() {
+        let tmp = TempDir::new().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let path = root.join("object.o");
+        fs::write(&path, b"object").unwrap();
+        let identity = identity_for_path(&path, false).unwrap();
+        let mut index = ActiveReferenceIndex::empty();
+        index.add_reference(std::slice::from_ref(&root), &path, |summary| {
+            summary.add_open_file_descriptor(42, None);
+        });
+        let snapshot = index.clone();
+        assert!(Arc::ptr_eq(&index.evidence, &snapshot.evidence));
+
+        index.add_reference(std::slice::from_ref(&root), &path, |summary| {
+            summary.add_mmap_region(77, None);
+        });
+        index.note_incomplete(|| "later sweep failed".to_string());
+        assert!(snapshot.is_complete());
+        assert!(!index.is_complete());
+        for summary in [
+            snapshot.summary_for(&root),
+            snapshot.summary_for_identity(identity),
+        ] {
+            assert_eq!(summary.processes.len(), 1);
+            assert_eq!(summary.processes[0].pid, 42);
+        }
+        assert_eq!(index.summary_for(&root).processes.len(), 2);
+        assert_eq!(index.summary_for_identity(identity).processes.len(), 2);
     }
 
     #[cfg(unix)]
@@ -6305,6 +6506,92 @@ mod tests {
     }
 
     #[test]
+    fn swiftpm_store_omissions_preserve_legacy_product_traversal() {
+        let tmp = TempDir::new().unwrap();
+        fs::write(tmp.path().join("Package.swift"), "// package").unwrap();
+        let workspace = tmp.path().join(".build");
+        let products = workspace.join("arm64-apple-macosx/debug");
+        fs::create_dir_all(products.join("Modules")).unwrap();
+        fs::write(workspace.join("debug.yaml"), "").unwrap();
+        fs::write(products.join("description.json"), "{}").unwrap();
+        let stores: Vec<_> = ["checkouts", "repositories", "artifacts", "plugins"]
+            .into_iter()
+            .map(|name| workspace.join(name))
+            .collect();
+        for store in &stores {
+            fs::create_dir_all(store.join("nested/node_modules/generated")).unwrap();
+        }
+        // A similarly named tree without its own package manifest is not
+        // SwiftPM dependency storage and keeps its prior traversal behavior.
+        let lookalike = tmp.path().join("ordinary/.build/artifacts");
+        fs::create_dir_all(lookalike.join("nested")).unwrap();
+
+        for opaque_pruning in [false, true] {
+            let mut config = test_config(tmp.path());
+            config.opaque_pruning = opaque_pruning;
+            let walker = DirectoryWalker::new(config, ProtectionRegistry::marker_only());
+            let mut stream = walker.stream().unwrap();
+            let omissions = stream.omitted_scopes();
+            let entries: Vec<_> = stream.by_ref().collect();
+            for store in &stores {
+                assert!(!entries.iter().any(|entry| entry.path.starts_with(store)));
+                assert!(omissions.lock().as_ref().unwrap().contains(store));
+            }
+            assert!(entries.iter().any(|entry| entry.path == lookalike));
+            let product = entries.iter().find(|entry| entry.path == products).unwrap();
+            assert_eq!(product.opaque_tree.is_some(), opaque_pruning);
+            assert_eq!(
+                entries
+                    .iter()
+                    .any(|entry| entry.path == products.join("Modules")),
+                !opaque_pruning,
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn swiftpm_store_alias_roots_and_followed_children_are_omitted() {
+        let tmp = TempDir::new().unwrap();
+        let package = tmp.path().join("package");
+        fs::create_dir(&package).unwrap();
+        fs::write(package.join("Package.swift"), "// package").unwrap();
+        let links = tmp.path().join("links");
+        fs::create_dir(&links).unwrap();
+        let mut aliases = Vec::new();
+        for name in ["checkouts", "repositories", "artifacts", "plugins"] {
+            let nested = package.join(".build").join(name).join("nested");
+            fs::create_dir_all(nested.join("node_modules/generated")).unwrap();
+            let alias = links.join(name);
+            std::os::unix::fs::symlink(&nested, &alias).unwrap();
+            aliases.push(alias);
+        }
+
+        for opaque_pruning in [false, true] {
+            for root in &aliases {
+                let mut config = test_config(root);
+                config.opaque_pruning = opaque_pruning;
+                let walker = DirectoryWalker::new(config, ProtectionRegistry::marker_only());
+                let mut stream = walker.stream().unwrap();
+                let omissions = stream.omitted_scopes();
+                assert!(stream.next().is_none());
+                assert!(omissions.lock().as_ref().unwrap().contains(root));
+            }
+
+            let mut config = test_config(&links);
+            config.opaque_pruning = opaque_pruning;
+            config.follow_symlinks = true;
+            let walker = DirectoryWalker::new(config, ProtectionRegistry::marker_only());
+            let mut stream = walker.stream().unwrap();
+            let omissions = stream.omitted_scopes();
+            assert!(stream.next().is_none());
+            for alias in &aliases {
+                assert!(omissions.lock().as_ref().unwrap().contains(alias));
+            }
+        }
+    }
+
+    #[test]
     fn opaque_signal_only_dependency_dir_is_not_marked_candidate() {
         let tmp = TempDir::new().unwrap();
         let vendor_dir = tmp.path().join("project").join("vendor");
@@ -7041,7 +7328,7 @@ mod tests {
             path: target.clone(),
             depth: 1,
             root_device_id: parent_dev,
-            opaque_tree: opaque,
+            opaque_tree: opaque.map(Box::new),
             filesystem: parent_filesystem,
             expected_metadata: None,
             dispatch: None,
@@ -8001,6 +8288,80 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn swift_package_source_markers_survive_all_observers_and_require_regular_files() {
+        for opaque_pruning in [false, true] {
+            let temporary = TempDir::new().unwrap();
+            let package = temporary.path().join("package");
+            fs::create_dir(&package).unwrap();
+            let manifest = package.join("Package.swift");
+            fs::write(&manifest, "// package\n").unwrap();
+            let mut config = test_config(temporary.path());
+            config.opaque_pruning = opaque_pruning;
+            let entries = DirectoryWalker::new(config, ProtectionRegistry::marker_only())
+                .walk()
+                .unwrap();
+            let entry = entries.iter().find(|entry| entry.path == package).unwrap();
+            let classification = ArtifactClassification::unknown();
+            assert!(entry.structural_signals.has_package_swift);
+            assert!(entry.is_source_container(&classification));
+            assert_eq!(entry.source_container_markers(&classification).len(), 1);
+            assert!(structural_signals_for_path(&package).has_package_swift);
+            assert!(
+                read_structural_signals_while(&package, || true)
+                    .unwrap()
+                    .has_package_swift
+            );
+            let metadata = fs::metadata(&package).unwrap();
+            assert!(
+                replay_opaque_tree_probe(&package, &metadata, false)
+                    .signals
+                    .has_package_swift
+            );
+            let mut input = CandidateInput {
+                path: package.clone(),
+                size_bytes: 0,
+                age: Duration::from_hours(48),
+                classification,
+                signals: StructuralSignals::default(),
+                active_references: ActiveReferenceSummary::default(),
+                is_open: false,
+                excluded: false,
+            };
+            measure_directory_nomination_while(&mut input, &entry.metadata, false, || true);
+            assert!(input.signals.has_package_swift);
+            let engine = ScoringEngine::from_config(&ScoringConfig::default(), 0);
+            assert!(engine.score_candidate(&input, 1.0).vetoed);
+
+            let saved = temporary.path().join("saved-manifest");
+            fs::rename(&manifest, &saved).unwrap();
+            for kind in ["absent", "symlink", "directory"] {
+                match kind {
+                    "symlink" => std::os::unix::fs::symlink(&saved, &manifest).unwrap(),
+                    "directory" => fs::create_dir(&manifest).unwrap(),
+                    _ => {}
+                }
+                assert!(
+                    entry
+                        .source_container_markers(&input.classification)
+                        .is_empty()
+                );
+                let observation = engine.score_walked_source_container(entry, &input, 1.0, &[]);
+                assert!(observation.score().vetoed, "{kind}");
+                assert_eq!(
+                    observation.score().veto_reason.as_deref(),
+                    Some("contains Package.swift")
+                );
+                match kind {
+                    "symlink" => fs::remove_file(&manifest).unwrap(),
+                    "directory" => fs::remove_dir(&manifest).unwrap(),
+                    _ => {}
+                }
+            }
+        }
+    }
+
     #[test]
     fn source_container_boundary_requires_unchanged_markers_and_independent_clearance() {
         use crate::scanner::coverage::{CleanupWalk, WalkRejection};
@@ -8100,7 +8461,7 @@ mod tests {
             assert!(index.is_complete());
             for path in [&child, &child.join("object.o")] {
                 // These paths were not individually declared or held open.
-                assert!(!index.references.contains_key(path));
+                assert!(!index.evidence.references.contains_key(path));
                 let summary = index.summary_for(path);
                 assert_eq!(summary.processes.len(), 1);
                 assert_eq!(summary.processes[0].pid, 42);

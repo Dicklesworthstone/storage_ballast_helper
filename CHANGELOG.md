@@ -4,6 +4,387 @@ All notable changes to `storage_ballast_helper` (`sbh`) are documented here.
 
 Versions with published GitHub Release assets are marked **[release]**. Versions without that marker were tagged or referenced in commit messages but not published as GitHub Releases. `scripts/changelog_check.sh --all` audits the markers against GitHub, and `scripts/dsr_release.sh publish` refuses to publish a tag that has no section here. Commit links point to the canonical repository at `https://github.com/Dicklesworthstone/storage_ballast_helper`.
 
+## v0.9.6 **[release]**
+
+Compare: [`v0.9.5...v0.9.6`](https://github.com/Dicklesworthstone/storage_ballast_helper/compare/v0.9.5...v0.9.6)
+
+Three fixes. On a busy Mac, a process caught between fork and exec no longer
+stops every deletion batch, and scratch under macOS's `/var/tmp` is treated as
+temporary. On every platform, `sbh config set` and `sbh tune --apply` change
+only the values they set and keep the rest of the file.
+
+### Fixed
+
+- **macOS: a briefly unreadable process no longer stops deletion batches**
+  (bd-pfh7). Before deleting, the executor checks which build processes are
+  using the candidates. A process whose arguments or working directory could
+  not be read counted as an unknown builder, and the whole batch was refused as
+  `open_scan_incomplete`. On a Mac Studio running about 4,100 processes that
+  refused about a quarter of batches; the unreadable processes were exiting, or
+  between fork and exec. Running as root, sbh now reads such a process again,
+  up to 10 times 50 ms apart and within the check's own deadline. One that has
+  exited held nothing; one that has become readable is checked normally; one
+  still unreadable after the last try blocks the batch as before. Without root
+  nothing is retried, because other users' processes stay unreadable. When the
+  memory-map check misses its deadline, the error now says how far it got and
+  which process it was on.
+- **macOS: `/private/var/tmp` is a temporary root** (bd-qwe3). macOS spells
+  `/var/tmp` as `/private/var/tmp`, which is also how sbh's macOS scanner roots
+  name it, but two checks knew only `/private/tmp`. Scratch directories there
+  were classified as unknown instead of temporary scratch, and the daemon never
+  sped up the age threshold for old temporary trees there. Both checks now
+  include it. `/private/var/tmpx` is still not a temporary root.
+- **`sbh config set` and `sbh tune --apply` keep the rest of the file**
+  (bd-dpef). Both commands rewrote the whole config from the parsed values,
+  dropping every comment and re-sorting every table and key. They now edit the
+  file in place and change only the keys they set. A replaced value keeps its
+  trailing comment; a new key goes at the end of its table. The backup and the
+  validate-before-write check are unchanged.
+
+### Tests
+
+- The macOS library suite no longer fails on Linux-shaped fixtures (bd-qwe3):
+  five fixtures now use macOS file-system facts (APFS mounts and allocation, no
+  `/dev/shm`, UTF-8-only names, no renaming a read-only directory), and two
+  executor tests that sweep the real host's processes are skipped on macOS
+  unless run with root and `--ignored`. Two intermittent macOS failures remain
+  open.
+
+## v0.9.5 **[release]**
+
+Compare: [`v0.9.4...v0.9.5`](https://github.com/Dicklesworthstone/storage_ballast_helper/compare/v0.9.4...v0.9.5)
+
+Two scanner fixes. On macOS a slow `diskutil` no longer piles up: sbh runs at
+most one at a time and backs off after a failure. On every platform, passes
+that walk only the roots with filesystem events no longer delay the next pass
+over every root when they find nothing.
+
+### Fixed
+
+- **macOS: one `diskutil` at a time, with a backoff after a failure**
+  (bd-rju2). APFS capacity metadata comes from `diskutil apfs list`, cached for
+  5 minutes. When `diskutil` ran past its 5 s timeout, nothing remembered the
+  failure, so every filesystem-stats call started another one. On a host with
+  many mounted disk images the daemon kept several running at once, which made
+  `diskutil` slower still for everything else on the host. Now at most one
+  runs. After a failure none starts for 30 s, doubling with each further
+  failure up to the 5-minute cache lifetime; a success ends the backoff. A
+  caller that would have waited uses statfs figures at once, and the warning
+  says how long the backoff lasts. The CLI keeps its on-disk copy of the
+  inventory only in the per-user temporary directory (`TMPDIR`), never in a
+  shared one and never when running as root, and creates the file exclusively
+  before renaming it into place.
+- **Empty event-scoped passes no longer push out the next full walk**
+  (bd-3hw8). At Green and Yellow a pass walks only the roots that have
+  filesystem events. When such a pass found nothing, it grew the backoff that
+  also paces passes over every root, so the next full walk at Orange and above
+  could wait out a streak built by passes that never looked at most roots, and
+  a run of them could count toward Red's terminal idle. Passes that walk every
+  root now keep their own streak of empty results, and a request that will walk
+  every root waits only on that streak. Dirty-root passes are paced as before.
+  The empty-pass log line says which kind of pass it was and when the next full
+  walk may run.
+
+### Tests
+
+- macOS: the test that the mount-list hot path spawns no child process counts
+  spawns per thread, so a child spawned by a test running in parallel no longer
+  fails it.
+
+## v0.9.4 **[release]**
+
+Compare: [`v0.9.3...v0.9.4`](https://github.com/Dicklesworthstone/storage_ballast_helper/compare/v0.9.3...v0.9.4)
+
+Two fixes to the rch staging tier, both found with the stop reasons 0.9.3
+added. The tier refuses an rch too old to keep source custody, which could
+remove source content rch had retained, and a brief memory-pressure reading no
+longer ends a pass whose cleanup authority it does not change.
+
+### Fixed
+
+- **The rch staging tier never runs an rch that predates source custody**
+  (bd-ttxc). The tier carries out rch's own plan: `rch cache clean` dry runs,
+  then `--execute` per project. rch keeps source-content containers, including
+  retained pairs, and retention-held trees out of `cache clean` from 2.1.38.
+  Older releases plan them as ordinary staging and remove them. Hosts whose
+  root-visible rch was 2.1.37 lost retained source content this way, even
+  where the build workers had been upgraded. Admission now runs `rch --version`
+  on each trusted candidate. It refuses one older than 2.1.38, or whose
+  version cannot be read, and says why in the existing "no usable rch" note.
+  A refused rch runs nothing.
+- **A memory-pressure blip no longer ends an rch staging pass** (bd-ayby).
+  Every applied change of the memory row stopped a running pass. In the
+  default matrix all memory rows share one cleanup column, so the stop removed
+  no authority. A pass now stops on a memory change only when that change
+  alters the cleanup action at some disk level. On one host, 4 of 7 passes in
+  a day had ended this way, each having listed no trees. The brief Warn
+  readings there came mostly from sbh.service's own cgroup reclaiming at its
+  memory limit; they still lighten the scan.
+
+### Tests
+
+- The CPU-budget daemon test names where an excess went when it fails
+  (bd-skat). A release-worker test waits for the worker's own stall rather
+  than the first stall on the mount (bd-1yxo).
+
+## v0.9.3 **[release]**
+
+Compare: [`v0.9.2...v0.9.3`](https://github.com/Dicklesworthstone/storage_ballast_helper/compare/v0.9.2...v0.9.3)
+
+Follow-up to 0.9.2 from its rollout. The RAM log mirror is no longer refused
+by mount churn elsewhere on the host or by CPU-quota throttling; the rch
+staging tier says why a pass stopped and how long it ran; `sbh check` reports
+an unbound unprotected verdict as unverified instead of dropping it.
+
+### Fixed
+
+- **The RAM log mirror is no longer refused by unrelated mount churn or CPU
+  throttling** (bd-0b7u). Before mirroring the log into RAM, sbh observes its
+  cgroup's memory limits. That observation failed when any mount on the host
+  changed while it ran (ZFS datasets, overlays and network namespaces churn
+  all the time on some hosts), and when it took over 100 ms of wall time,
+  which one CFS throttle stall of sbh.service's CPU quota can cause. It now
+  compares only the cgroup2 mount records between its two reads, and allows
+  500 ms. On 0.9.1 these refusals came to 13 a day on one host and 5 on another.
+- **`sbh check` reports an unbound unprotected verdict as unverified**
+  (bd-2k81). The daemon's "nothing to reclaim" verdict for the checked mount
+  counted only when the daemon also held a current rate for that mount; with
+  none (just after a start, after a stall, on a mount it does not observe)
+  the verdict vanished from the output. It now appears in the JSON with
+  `"verified": false` and `"why_unverified"`, and a human-mode note on stderr
+  says why; it still does not make the check fail.
+
+### Added
+
+- **The rch staging tier logs why a pass stopped and how long it ran**
+  (bd-ayby). A pass ended early logged only "rch stopped with the pass". The
+  pass line now ends with `; ran <N>s` and, when stopped, `; stopped: <reason>`
+  (`mount_absent`, `level_eased`, `disabled`, `not_enforcing`, `no_pressure`,
+  `config_changed`, `policy_revoked`, `observation_gap`,
+  `memory_level_changed`, `pressure_observations_lost`, `shutdown`, or
+  `policy_or_recovery_hold` when a recovery hold or the policy engine stopped
+  it). The first reason given wins.
+
+## v0.9.2 **[release]**
+
+Compare: [`v0.9.1...v0.9.2`](https://github.com/Dicklesworthstone/storage_ballast_helper/compare/v0.9.1...v0.9.2)
+
+Fleet-findings release for 0.9.1. A quarantine purge no longer discards the
+batch it overlaps or cuts a removal in half; an idle Yellow mount gets a scan
+verdict, so it can park and refill its reserve; the RAM log fallback is no
+longer refused by page cache; bind aliases with differently aged readings no
+longer flap their mount's alert.
+
+### Fixed
+
+- **Quarantine first chance no longer refuses the batch** (bd-0zty). While a
+  quarantine purge held a mount (at most 5 s), every candidate admitted on it
+  was refused with its whole batch, and the hold was re-checked between
+  unlinks, so a purge that started mid-removal left half a tree (one canary:
+  1554 entries into a cargo target). An admitted candidate now waits out the
+  hold, bounded by its lease, and then meets the pressure the purge left; the
+  quarantine and compression first-chance checks gate admission only.
+- **Idle Yellow mounts get a verdict** (bd-e4zs). At Green/Yellow a root with
+  no filesystem events was skipped and reported unvisited, so a woken mount
+  with nothing changed never got a verdict, stayed in Reclaim, logged an empty
+  scan every tick and never refilled its ballast. Each root is now walked
+  whole once under the current configuration (again after a reload). When a
+  root whose walk completed is later skipped with nothing changed, its mount
+  takes a verdict from the skip; the skip does not count as a scan for the
+  scan scheduler.
+- **RAM log fallback counts reclaimable cache** (bd-7x2a). The fallback to
+  `/dev/shm` needs headroom under every finite cgroup `memory.high` /
+  `memory.max`, measured against `memory.current`, which includes the page
+  cache and dentries the scanner itself warms (sbh.service at 738 of 768 MiB
+  with 59 MiB anonymous). It was refused 5 to 77 times a day per host, when
+  the disk was under pressure. Clean, unmapped file cache and reclaimable slab
+  from `memory.stat` now count as free; anonymous and shared memory, the
+  fallback's own tmpfs pages included, do not.
+- **Bind aliases keep their mount in every tick** (bd-svk7). A reading older
+  than one already accepted for the same filesystem through another mount
+  point (a bind alias) was dropped, taking its mount out of that tick, so an
+  uncovered alert there alternated with "pressure on ... cleared" every 0.5 to
+  1 s. That mount now uses the newer reading's counters for the tick; with no
+  current reading of the filesystem it still fails. Only a mount point of the
+  same size borrows them: a same-device mount with its own capacity (a project
+  quota directory) is a separate capacity domain and fails that tick as before.
+- **`explain --why-not` names why a tree is opaque** (bd-t73s). The note said
+  only "part of an opaque tree (SignalOnly)"; it now carries the reason too,
+  for example "target-like directory lacks cargo/temp context".
+
+## v0.9.1 **[release]**
+
+Compare: [`v0.9.0...v0.9.1`](https://github.com/Dicklesworthstone/storage_ballast_helper/compare/v0.9.0...v0.9.1)
+
+Fleet-findings release for 0.9.0. A protected tree no longer keeps every
+other off-root rch staging tree from being pruned; ZFS datasets keep their
+mount state across ticks; slow state writes no longer demote the policy; the
+macOS daemon stops exiting on allocator-retained memory and bounds its own
+stderr log; `sbh stats` and `sbh status` report pressure and freed bytes as
+they are.
+
+### Fixed
+
+- **rch staging: one refused tree no longer keeps its siblings** (bd-rizv).
+  rch prunes whole projects, and every off-root build lands in one project
+  (`offroot/<hash>`), so a `.sbh-protect` committed inside one copy of a repo
+  kept 130 GiB of idle siblings on a Critical worker. When a project cannot be
+  pruned whole, each of its trees that passes the marker, path and process
+  checks on its own is now pruned separately, after an rch dry run shows the
+  whole tree idle. Works with the deployed rch (nested `--base`).
+- **ZFS mounts no longer reset every tick** (bd-3ljr). A ZFS dataset's
+  reported size is `used + pool available` and moves whenever any dataset in
+  the pool writes; sbh read that as a replaced filesystem and, on nearly every
+  tick, dropped the mount's controller, rates and forecast and cancelled the
+  quarantine sweep (3,443 resets in 10 h on one host). A pooled filesystem's
+  identity is now its mount binding.
+- **A slow state write is not a failed one** (bd-mdkk). A publication still
+  in flight past its 10 s stall budget was counted as a serialization failure,
+  which demoted the policy from enforce to fallback_safe and back dozens of
+  times an hour under build I/O. It is now logged as slow; a write that does
+  fail still counts.
+- **macOS daemon RSS exits** (bd-af3g). Before judging RSS against its
+  limits the daemon returns memory that malloc keeps only for reuse
+  (`malloc_zone_pressure_relief`; 131 MB of a 456 MB footprint on one host)
+  and measures again.
+- **Unbounded macOS stderr log** (bd-af3g). launchd's `sbh.err` is never
+  rotated (one host: 399 MB, 1.25 million lines). The daemon now trims it in
+  place to its newest 8 MiB once it passes 64 MiB, logs the special-location
+  "scan channel full" line at most hourly with a count, and the forecast
+  calibration line every 10 minutes instead of every minute.
+- **`sbh stats` pressure** (bd-f2w1). A level held since before the window
+  is carried into it, so a host that has been Critical all window no longer
+  reads green with 100% free; a window with no sample at all reports unknown.
+- **`sbh status` on macOS** (bd-f2w1) no longer lists `devfs` (always full)
+  as a Critical mount, which made every Mac's overall level Critical.
+- **Freed bytes are labelled as estimates** (bd-f2w1). `stats` and `status`
+  freed bytes are apparent sizes at decision time; APFS clones, hard links
+  and snapshots free less (54 Chrome code-sign clones counted 17.5 GiB while
+  the volume gained about 150 MB). JSON adds `total_bytes_freed_basis` /
+  `bytes_freed_basis`.
+
+### Changed
+
+- **Default walker threads capped at 8** (bd-3ljr). The default was
+  `nproc / 2`; on a 64-thread host 32 threads spent 68.9 CPU-s on a scan that
+  4 threads finished in 25.1 CPU-s and nearly the same wall time (12.9 s vs
+  11.2 s), and under the daemon's CPU budget the extra threads only shortened
+  each pass. An explicit `scanner.parallelism` is unchanged.
+
+## v0.9.0 **[release]**
+
+Compare: [`v0.8.0...v0.9.0`](https://github.com/Dicklesworthstone/storage_ballast_helper/compare/v0.8.0...v0.9.0)
+
+Reclaim-effectiveness and recovery-audit release. Bounded scans now keep
+tagged caches, Cargo unit-layout profiles (including Cargo 1.100 build roots,
+`#45`) and SwiftPM products reclaimable within their budgets, while every
+Cargo profile, configured build directory and nextest output directory is
+protected before its build root is touched. `sbh emergency` records each
+removal in private JSONL receipts, can require verified free-space and inode
+targets, and releases verified ballast before cleaning artifacts. Per-user
+tmpfs quota pressure is reported in status, the dashboard, metrics and alerts.
+Ballast, quarantine and notification state is now kept per filesystem, so one
+stalled or replaced mount no longer blocks recovery on the others.
+
+### Added
+
+- **Emergency recovery receipts and audit history** (bd-e7rx). Every
+  `sbh emergency` removal attempt, completion and incomplete removal is written
+  to private, independently readable JSONL receipts, kept on a recovery root
+  when state storage fails, included in chronological deletion history,
+  searchable across runs and decision ledgers, and resolved by `explain`.
+- **Verified emergency targets.** `sbh emergency` reports, and can require,
+  verified free-space and inode recovery targets, stops walking once they are
+  met, releases verified ballast before artifact cleanup, and focuses on the
+  pressured roots. Extended targets require explicit force.
+- **Per-user tmpfs quota pressure** (bd-z7zu). Byte and inode quota exhaustion
+  appears in `sbh status`, the dashboard and Prometheus output, raises daemon
+  alerts, and is checked for the caller before a requested write is admitted.
+- **SwiftPM build products** are recognized, measured separately from
+  dependency state, and reclaimable (including in Git worktrees and exported
+  source packages); dependency stores are preserved.
+- **Cargo reclaim coverage.** Untracked Cargo output under a scanned workspace
+  parent, completed Cargo Git checkouts (local work preserved), unit-layout
+  build profiles and shared multi-profile build roots are reclaimable.
+- **Offline ballast release.** A selected filesystem's ballast can be released
+  while the daemon is offline, and verified ballast can be released without
+  loading the configuration.
+- **Updates verify published Sigstore bundles** when a release advertises them.
+- **Linux scanner watches configured directory symlinks.**
+
+### Changed
+
+- **Strict daemon reloads reject unknown settings atomically.** Validate a
+  host's configuration with the new binary (`sbh --config <path> config
+  validate`) before upgrading a running daemon.
+- **Extended emergency recovery targets require explicit force.**
+- **Scans are paced** and a pause token stops the walker between directories;
+  live scan budgets apply while deep reclaim candidates are measured.
+
+### Fixed
+
+- **Cargo build protection.** Every Cargo profile is protected before its
+  build root is reclaimed; configured build directories (Linux and macOS) and
+  nextest's explicit and remapped output directories are protected; incomplete
+  Cargo activity observations never look idle.
+- **Ballast reserves per filesystem.** Refill and repair bind to the discovered
+  filesystem and locked pool directory; independent pools rebuild when one
+  filesystem stalls; growth pauses under Critical memory pressure and on native
+  filesystem recovery; recovery timing is learned from successful reclaim;
+  configured ballast is released before full startup discovery; disabled
+  automatic provisioning is honored throughout maintenance (bd-v6qn); release
+  and restoration outcomes are reported accurately.
+- **Quarantine.** One retention cap applies across configured mount stores,
+  fallback stores are reclaimed under shared-device budgets, held payloads are
+  recovered after device renumbering (bd-q3dv), failed automatic purges back off
+  and surface operator holds, and inventory uncertainty shows in status and the
+  dashboard.
+- **Daemon resilience.** Pressure is resolved and reported per filesystem and
+  exhausted resource; deletion failures are isolated by filesystem; telemetry,
+  burst-history, operator ballast and scan-admission I/O stay off the
+  pressure-monitoring loop; failed workers are detected before pressure
+  sampling; recovery stays active during lock metadata exhaustion; live reloads
+  stay bound to the active persistence owners (bd-rldp); a recovery incident
+  re-queued while its mount lookup was in flight is admitted once.
+- **Deletion safety.** Running executables and file mappings are rechecked
+  before removal; safety vetoes persist across aliases, invalidation and
+  restarts; bare Git repositories and linked worktree metadata are protected
+  (`#33`); Git markers observed anywhere inside a candidate are honored;
+  queued and active reclamation stays bound to its original namespace and live
+  policy; recursive reclamation is cancellable and reports partial removal.
+- **macOS paths in history and recovery.** `sbh explain --path` finds
+  decisions recorded under a linked spelling such as `/tmp` or
+  `/var/folders`, which resolve into `/private`; a quarantine entry that
+  kept only its protection marker after a restore no longer blocks
+  `sbh undo` for every path beneath its store.
+- **Notifications** retry every destination until accepted, rearm when
+  destinations or mounts change, and keep quota alert bursts from crowding out
+  filesystem pressure notifications.
+- **Newly eligible targets are reclaimed on the pass that finds them.** A
+  target refused on an earlier pass (for example, while still too young) kept
+  that stored refusal until the next pass ended, so every target that became
+  eligible waited one more backed-off pass (up to about 80 s under pressure).
+  The walk's fresh verdict on the same object now decides; stored vetoes on
+  descendants and other spellings of the path, and fresh refusals, still hold.
+- **A pass whose every candidate is refused at execution says why**
+  (`executor reclaimed nothing: all N candidate(s) were refused at execution
+  (reason=count)`) instead of logging nothing.
+- **Build hygiene.** The macOS test build compiles again and `clippy -D
+  warnings` is clean on Linux and macOS for both shipped feature sets.
+
+### Known limitations
+
+- While the quarantine purge has its first chance on a mount, every deletion
+  there is refused for that pass, and the scanner backs off as if the pass
+  found nothing (bd-0zty).
+- A Yellow mount woken (for example by a configuration reload) while no file
+  under its roots has changed stays in reclaim, scanning nothing each tick,
+  until a change arrives (bd-e4zs).
+- Two mount points of one filesystem whose readings were taken at different
+  times can drop one of them from a pressure tick; an uncovered, pressured
+  alias can then alternate between "reclaim unavailable" and "cleared"
+  (bd-svk7). No such layout was found on the hosts checked.
+
 ## v0.8.0 **[release]**
 
 Compare: [`v0.7.17...v0.8.0`](https://github.com/Dicklesworthstone/storage_ballast_helper/compare/v0.7.17...v0.8.0)

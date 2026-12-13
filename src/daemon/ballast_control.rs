@@ -14,6 +14,7 @@ use std::time::Instant;
 use crate::ballast::coordinator::{BallastRelease, BallastReplenishment};
 use crate::ballast::manager::{ProvisionReport, ReleaseReport};
 use crate::core::errors::Result;
+use crate::daemon::recovery_probe::RecoveryHolds;
 
 const WORKER_LIMIT: usize = 2;
 
@@ -66,6 +67,7 @@ pub(super) struct ControlBallastCompletion {
 
 struct Permission {
     cancelled: AtomicBool,
+    recovery_cancelled: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
     deadline: Instant,
 }
@@ -73,12 +75,19 @@ struct Permission {
 impl Permission {
     fn allowed(&self) -> bool {
         !self.cancelled.load(Ordering::Acquire)
+            && !self.recovery_cancelled.load(Ordering::Acquire)
             && !self.shutdown.load(Ordering::Acquire)
             && Instant::now() < self.deadline
     }
 
     fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
+    }
+
+    fn recovery_refusal(&self) -> Option<&'static str> {
+        self.recovery_cancelled
+            .load(Ordering::Acquire)
+            .then_some("filesystem recovery stopped ballast replenishment; retry after a successful recovery probe")
     }
 }
 
@@ -195,9 +204,15 @@ impl<F: FnOnce()> Drop for WakeOnDrop<F> {
 pub(super) struct BallastControlWorkers {
     workers: Vec<Worker>,
     intervention_since_sample: bool,
+    recovery_holds: Arc<RecoveryHolds>,
 }
 
 impl BallastControlWorkers {
+    pub(super) fn with_recovery_holds(mut self, recovery_holds: Arc<RecoveryHolds>) -> Self {
+        self.recovery_holds = recovery_holds;
+        self
+    }
+
     pub(super) fn capacity_available(&self) -> bool {
         self.workers.len() < WORKER_LIMIT
     }
@@ -229,9 +244,27 @@ impl BallastControlWorkers {
         let mount = task.mount().to_path_buf();
         let permission = Arc::new(Permission {
             cancelled: AtomicBool::new(false),
+            recovery_cancelled: Arc::new(AtomicBool::new(false)),
             shutdown,
             deadline,
         });
+        // An explicit refill still consumes space on the failing filesystem.
+        // Release remains available to restore headroom during recovery.
+        if let ControlBallastTask::Replenish(refill) = &task {
+            let (directory, device_id) = refill.allocation_surface();
+            if !self.recovery_holds.register_stop(
+                &[(directory.to_path_buf(), device_id)],
+                &permission.recovery_cancelled,
+            ) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    format!(
+                        "filesystem recovery blocks ballast replenishment at {}; retry after a successful recovery probe",
+                        directory.display(),
+                    ),
+                ));
+            }
+        }
         let worker_permission = Arc::clone(&permission);
         let worker_requested_mount = requested_mount.clone();
         let worker_pool_mount = mount.clone();
@@ -247,13 +280,19 @@ impl BallastControlWorkers {
                     &worker_permission,
                 ) {
                     Ok(binding) => binding,
-                    Err(error) => return ControlBallastOutcome::Refused(error),
+                    Err(error) => {
+                        return ControlBallastOutcome::Refused(
+                            worker_permission.recovery_refusal().map_or(error, str::to_owned),
+                        );
+                    }
                 };
                 let mut outcome = task.run(&|| binding.allowed(&worker_permission));
-                if binding.revoked.get() {
+                if binding.revoked.get() || worker_permission.recovery_refusal().is_some() {
                     // Keep completed file receipts even if a later guard
                     // withdraws the alias or command's remaining authority.
-                    let error = "operator ballast permission or requested mount binding changed during native work".to_string();
+                    let error = worker_permission.recovery_refusal().unwrap_or(
+                        "operator ballast permission or requested mount binding changed during native work",
+                    ).to_string();
                     match &mut outcome {
                         ControlBallastOutcome::Release { report, .. } => report.errors.push(error),
                         ControlBallastOutcome::Replenish { result: Ok(report), .. } => report.errors.push(error),
@@ -345,6 +384,7 @@ mod tests {
     struct BlockingPlatform {
         inner: MockPlatform,
         block_next: AtomicBool,
+        block_allocation: AtomicBool,
         panic_next: AtomicBool,
         calls: AtomicUsize,
         entered: crossbeam_channel::Sender<()>,
@@ -383,6 +423,19 @@ mod tests {
 
         fn service_manager(&self) -> Box<dyn ServiceManager> {
             self.inner.service_manager()
+        }
+
+        fn preallocate_open_file(
+            &self,
+            file: &std::fs::File,
+            path: &Path,
+            size: u64,
+        ) -> Result<()> {
+            if self.block_allocation.swap(false, Ordering::AcqRel) {
+                let _ = self.entered.send(());
+                let _ = self.release.recv();
+            }
+            crate::platform::current().preallocate_open_file(file, path, size)
         }
     }
 
@@ -423,6 +476,7 @@ mod tests {
                     PlatformPaths::default(),
                 ),
                 block_next: AtomicBool::new(false),
+                block_allocation: AtomicBool::new(false),
                 panic_next: AtomicBool::new(false),
                 calls: AtomicUsize::new(0),
                 entered: entered_tx,
@@ -489,6 +543,163 @@ mod tests {
             panic!("expected a refill receipt");
         };
         result.unwrap()
+    }
+
+    #[test]
+    fn recovery_refuses_operator_growth_but_keeps_explicit_release_available() {
+        for known_device in [false, true] {
+            let mut fixture = Fixture::new();
+            assert_eq!(
+                fixture
+                    .coordinator
+                    .provision_all(fixture.platform.as_ref())
+                    .unwrap()
+                    .total_files_created(),
+                2,
+            );
+            let task = fixture.task();
+            let ControlBallastTask::Replenish(refill) = &task else {
+                unreachable!();
+            };
+            let (directory, device) = refill.allocation_surface();
+            let holds = Arc::new(RecoveryHolds::default());
+            assert!(holds.note_failure(
+                &directory.join("failed-entry"),
+                known_device.then(|| device.unwrap()),
+                Instant::now(),
+            ));
+            let mut workers = BallastControlWorkers::default().with_recovery_holds(holds);
+            let calls = fixture.platform.calls.load(Ordering::Relaxed);
+            let error = workers
+                .start(
+                    1,
+                    fixture.directory.path().to_path_buf(),
+                    task,
+                    Arc::new(AtomicBool::new(false)),
+                    Instant::now() + Duration::from_secs(60),
+                    || panic!("a rejected command does not start a worker"),
+                )
+                .unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+            assert!(error.to_string().contains("filesystem recovery"));
+            assert!(!workers.busy());
+            assert!(!workers.take_forecast_intervention());
+            assert_eq!(fixture.platform.calls.load(Ordering::Relaxed), calls);
+
+            let task = fixture
+                .coordinator
+                .prepare_release(fixture.directory.path())
+                .unwrap();
+            assert!(
+                workers
+                    .start(
+                        2,
+                        fixture.directory.path().to_path_buf(),
+                        ControlBallastTask::Release { task, count: 1 },
+                        Arc::new(AtomicBool::new(false)),
+                        Instant::now() + Duration::from_secs(60),
+                        || {},
+                    )
+                    .unwrap()
+            );
+            let ControlBallastOutcome::Release { report, .. } =
+                finish(&mut workers).outcome.unwrap()
+            else {
+                panic!("reserve relief must remain available during recovery");
+            };
+            assert_eq!(report.files_released, 1);
+            assert!(report.errors.is_empty());
+        }
+    }
+
+    #[test]
+    fn native_recovery_cancels_operator_growth_until_a_fresh_command() {
+        for allocation in [false, true] {
+            let fixture = Fixture::new();
+            let task = fixture.task();
+            let ControlBallastTask::Replenish(refill) = &task else {
+                unreachable!();
+            };
+            let (directory, device) = refill.allocation_surface();
+            let directory = directory.to_path_buf();
+            let device = device.unwrap();
+            let holds = Arc::new(RecoveryHolds::default());
+            let mut workers =
+                BallastControlWorkers::default().with_recovery_holds(Arc::clone(&holds));
+            if allocation {
+                fixture
+                    .platform
+                    .block_allocation
+                    .store(true, Ordering::Release);
+            } else {
+                fixture.block();
+            }
+            assert!(
+                workers
+                    .start(
+                        1,
+                        fixture.directory.path().to_path_buf(),
+                        task,
+                        Arc::new(AtomicBool::new(false)),
+                        Instant::now() + Duration::from_secs(60),
+                        || {},
+                    )
+                    .unwrap()
+            );
+            fixture.wait_for_probe();
+            assert!(
+                holds.note_failure(
+                    &fixture
+                        .directory
+                        .path()
+                        .join("different-alias/failed-entry"),
+                    Some(device),
+                    Instant::now(),
+                )
+            );
+            assert!(!workers.workers[0].permission.allowed());
+            assert!(workers.busy_mount(fixture.directory.path()));
+            assert!(workers.poll().is_empty());
+            assert!(holds.release(holds.generation(device)));
+            assert!(!workers.workers[0].permission.allowed());
+            assert!(
+                !workers
+                    .start(
+                        2,
+                        fixture.directory.path().to_path_buf(),
+                        fixture.task(),
+                        Arc::new(AtomicBool::new(false)),
+                        Instant::now() + Duration::from_secs(60),
+                        || {},
+                    )
+                    .unwrap(),
+                "recovery cannot release a still-occupied native slot",
+            );
+            fixture.release.send(()).unwrap();
+            let report = created(finish(&mut workers));
+            assert_eq!(report.files_created, 0);
+            assert!(
+                report
+                    .errors
+                    .iter()
+                    .any(|error| error.contains("filesystem recovery"))
+            );
+            assert!(!directory.join("SBH_BALLAST_FILE_00001.dat").exists());
+
+            assert!(
+                workers
+                    .start(
+                        3,
+                        fixture.directory.path().to_path_buf(),
+                        fixture.task(),
+                        Arc::new(AtomicBool::new(false)),
+                        Instant::now() + Duration::from_secs(60),
+                        || {},
+                    )
+                    .unwrap()
+            );
+            assert_eq!(created(finish(&mut workers)).files_created, 1);
+        }
     }
 
     #[test]
@@ -614,6 +825,7 @@ mod tests {
         assert!(!workers.busy());
         let expired = Permission {
             cancelled: AtomicBool::new(false),
+            recovery_cancelled: Arc::new(AtomicBool::new(false)),
             shutdown: Arc::new(AtomicBool::new(false)),
             deadline: Instant::now(),
         };
@@ -802,6 +1014,7 @@ mod tests {
         symlink(fixture.directory.path(), &alias).unwrap();
         let permission = Permission {
             cancelled: AtomicBool::new(false),
+            recovery_cancelled: Arc::new(AtomicBool::new(false)),
             shutdown: Arc::new(AtomicBool::new(false)),
             deadline: Instant::now() + Duration::from_secs(60),
         };

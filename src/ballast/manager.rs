@@ -687,6 +687,19 @@ impl BallastManager {
         &self.config
     }
 
+    /// Raise the live reserve target without probing storage on the monitor.
+    /// Worker admission still validates inventory, headroom and authority.
+    pub(crate) fn raise_file_count(&mut self, count: usize) -> bool {
+        if self.config.file_count == 0
+            || self.config.file_size_bytes == 0
+            || count <= self.config.file_count
+        {
+            return false;
+        }
+        self.config.file_count = count;
+        true
+    }
+
     /// Current inventory of releasable files, including verified Unix surplus.
     pub fn inventory(&self) -> &[BallastFile] {
         &self.inventory
@@ -1674,7 +1687,9 @@ mod tests {
         fs::hard_link(slot(3), &linked).unwrap();
         let linked_bytes = fs::read(&linked).unwrap();
         fs::copy(slot(1), slot(4)).unwrap(); // The header belongs to index 1.
-        let sparse_size = 8 * 1024 * 1024;
+        // APFS allocates holes of up to 16 MiB in full (measured on macOS 26.2),
+        // so a smaller fixture is not sparse there.
+        let sparse_size = 64 * 1024 * 1024;
         let mut sparse = File::create(slot(5)).unwrap();
         sparse
             .write_all(&ballast_header_buffer(5, sparse_size).unwrap())

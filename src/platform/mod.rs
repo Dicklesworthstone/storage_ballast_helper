@@ -2,7 +2,6 @@
 
 pub(crate) mod build_environment;
 pub(crate) mod build_invocation;
-#[cfg(any(target_os = "linux", test))]
 pub(crate) mod cargo_config;
 pub mod cleanup_catalog;
 pub mod linux;
@@ -12,6 +11,7 @@ pub mod pal;
 pub(crate) mod process_arguments;
 pub mod quota;
 pub mod sacred_catalog;
+pub(crate) mod swiftpm;
 pub mod test_overlay;
 pub mod types;
 

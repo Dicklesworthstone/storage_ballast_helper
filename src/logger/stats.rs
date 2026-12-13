@@ -160,6 +160,36 @@ impl Default for PressureStats {
     }
 }
 
+impl PressureStats {
+    /// No pressure sample exists for the window or before it: nothing is
+    /// known, so no level is claimed and the free percentage is NaN
+    /// (rendered as `null` in JSON).
+    #[must_use]
+    pub fn unknown() -> Self {
+        Self {
+            time_in_green_pct: 0.0,
+            time_in_yellow_pct: 0.0,
+            time_in_orange_pct: 0.0,
+            time_in_red_pct: 0.0,
+            time_in_critical_pct: 0.0,
+            transitions: 0,
+            worst_level_reached: PressureLevel::Unknown,
+            current_level: PressureLevel::Unknown,
+            current_free_pct: f64::NAN,
+        }
+    }
+
+    /// The current free percentage for display, or "no samples".
+    #[must_use]
+    pub fn current_free_display(&self) -> String {
+        if self.current_free_pct.is_finite() {
+            format!("{:.1}% free", self.current_free_pct)
+        } else {
+            "no samples".to_string()
+        }
+    }
+}
+
 /// Pressure severity levels, ordered from least to most severe.
 /// Explicit discriminants ensure `Unknown` sorts below `Green`
 /// so it never accidentally registers as worst-level-reached.
@@ -794,6 +824,7 @@ impl<'a> StatsEngine<'a> {
                     "deletions": {
                         "count": w.deletions.count,
                         "total_bytes_freed": w.deletions.total_bytes_freed,
+                        "total_bytes_freed_basis": "estimated_apparent_size",
                         "quarantined_count": w.deletions.quarantined_count,
                         "quarantined_bytes": w.deletions.quarantined_bytes,
                         "purged_count": w.deletions.purged_count,
@@ -1123,14 +1154,32 @@ impl<'a> StatsEngine<'a> {
         )?;
 
         let mount_param = primary_mount.as_deref();
-        let samples: Vec<(String, String, f64)> = stmt
+        let mut samples: Vec<(String, String, f64)> = stmt
             .query_map(params![since, mount_param], |row| {
                 Ok((row.get(0)?, row.get(1)?, row.get(2)?))
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
 
+        // History rows are written on transitions, so a volume that held one
+        // level for the whole window has no row inside it. Carry the last
+        // earlier row forward as the state at the window start; without one,
+        // the level is unknown, never a default Green (bd-f2w1: hosts Critical
+        // all window reported "green, 100% free").
+        let carried: Option<(String, f64)> = conn
+            .query_row(
+                "SELECT pressure_level, free_pct FROM pressure_history
+                 WHERE timestamp < ?1 AND (?2 IS NULL OR mount_point = ?2)
+                 ORDER BY timestamp DESC LIMIT 1",
+                params![since, mount_param],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .ok();
+        if let Some((level, free_pct)) = carried {
+            samples.insert(0, (since.to_string(), level, free_pct));
+        }
+
         if samples.is_empty() {
-            return Ok(PressureStats::default());
+            return Ok(PressureStats::unknown());
         }
 
         // Compute time-in-level by assuming each sample represents the state
@@ -2237,6 +2286,47 @@ mod tests {
         assert_eq!(ws.ballast.files_released, 1);
         assert_eq!(ws.ballast.current_inventory, 2);
         assert_eq!(ws.ballast.bytes_available, 2 * 1_073_741_824);
+    }
+
+    #[test]
+    fn pressure_stats_carries_a_level_held_since_before_the_window() {
+        // bd-f2w1: history rows are transition-only, so a volume Critical
+        // for hours has no row inside a short window.
+        let (_dir, db) = temp_db();
+        for &(mins_ago, level, free_pct) in &[(300_i64, "red", 6.0_f64), (240, "critical", 1.2)] {
+            db.log_pressure(&PressureRow {
+                timestamp: ts(mins_ago),
+                mount_point: "/".to_string(),
+                total_bytes: 1_000_000_000_000,
+                free_bytes: 12_000_000_000,
+                free_pct,
+                rate_bytes_per_sec: None,
+                pressure_level: level.to_string(),
+                ewma_rate: None,
+                pid_output: None,
+            })
+            .unwrap();
+        }
+        let engine = StatsEngine::new(&db);
+        let ws = engine.window_stats(Duration::from_mins(60)).unwrap();
+        assert_eq!(ws.pressure.current_level, PressureLevel::Critical);
+        assert_eq!(ws.pressure.worst_level_reached, PressureLevel::Critical);
+        assert_eq!(ws.pressure.transitions, 0);
+        assert!((ws.pressure.current_free_pct - 1.2).abs() < 1e-9);
+        assert!(ws.pressure.time_in_critical_pct > 99.0);
+        assert!(ws.pressure.time_in_green_pct < 1e-9);
+    }
+
+    #[test]
+    fn pressure_stats_without_any_sample_is_unknown_not_green() {
+        let (_dir, db) = temp_db();
+        let engine = StatsEngine::new(&db);
+        let ws = engine.window_stats(Duration::from_mins(60)).unwrap();
+        assert_eq!(ws.pressure.current_level, PressureLevel::Unknown);
+        assert_eq!(ws.pressure.worst_level_reached, PressureLevel::Unknown);
+        assert!(ws.pressure.time_in_green_pct < 1e-9);
+        assert!(!ws.pressure.current_free_pct.is_finite());
+        assert_eq!(ws.pressure.current_free_display(), "no samples");
     }
 
     #[test]

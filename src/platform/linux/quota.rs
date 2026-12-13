@@ -50,7 +50,7 @@ pub fn read_tmpfs_user_quotas() -> Result<TmpfsQuotaReport> {
     // Leave most of the collection window for querying known users, even
     // when the active-process inventory is too slow to finish.
     let inventory_deadline = started_at + COLLECTION_TIME_BUDGET / 3;
-    let users = quota_users(&mut report.issues, &|| Instant::now() < inventory_deadline);
+    let users = quota_users(&mut report, &|| Instant::now() < inventory_deadline);
     collect_mounts(
         mounts,
         &users,
@@ -159,13 +159,10 @@ fn collect_mount_users(
         }
         match read_user(*uid) {
             Ok(usage) => {
-                // Successful unlimited rows neither warn nor prove recovery
-                // of a previously finite quota boundary.
-                if usage.bytes.effective_limit().is_some()
-                    || usage.inodes.effective_limit().is_some()
-                {
-                    mount.users.push(user_usage(usage, user.clone()));
-                }
+                // Preserve success separately from an unreadable/missing UID.
+                // Unlimited rows still produce no pressure or recovery signal,
+                // but stop an older daemon alarm replacing fresh native facts.
+                mount.users.push(user_usage(usage, user.clone()));
             }
             Err(error) => mount
                 .issues
@@ -258,9 +255,10 @@ pub fn read_tmpfs_quota_for_user(
 }
 
 fn quota_users(
-    issues: &mut Vec<String>,
+    report: &mut TmpfsQuotaReport,
     within_deadline: &impl Fn() -> bool,
 ) -> Vec<(u32, String)> {
+    let issues = &mut report.issues;
     let effective_uid = nix::unistd::geteuid().as_raw();
     let can_query_others = match read_inventory(Path::new("/proc/self/status"), within_deadline) {
         Ok(raw) => has_admin_capability(&raw).unwrap_or_else(|| {
@@ -292,8 +290,9 @@ fn quota_users(
     let process_users = if can_query_others {
         process_users(Path::new("/proc"), issues, within_deadline)
     } else {
+        report.restricted_to_uid = Some(effective_uid);
         issues.push(format!(
-            "quota visibility is limited to effective uid {effective_uid}; \
+            "local quota visibility is limited to effective uid {effective_uid}; \
              inspecting other users requires CAP_SYS_ADMIN"
         ));
         BTreeSet::new()
@@ -660,11 +659,12 @@ mod tests {
         assert!(issues[0].contains("deadline"));
         assert!(!issues[0].contains("could not inspect"));
 
-        issues.clear();
-        let users = quota_users(&mut issues, &|| false);
+        let mut report = TmpfsQuotaReport::default();
+        let users = quota_users(&mut report, &|| false);
         let effective_uid = nix::unistd::geteuid().as_raw();
         assert_eq!(users, [(effective_uid, effective_uid.to_string())]);
-        assert!(issues.iter().any(|issue| issue.contains("deadline")));
+        assert_eq!(report.restricted_to_uid, Some(effective_uid));
+        assert!(report.issues.iter().any(|issue| issue.contains("deadline")));
     }
 
     #[test]
@@ -734,7 +734,7 @@ mod tests {
     }
 
     #[test]
-    fn quota_enumeration_verifies_identity_after_all_users_and_preserves_finite_evidence() {
+    fn quota_enumeration_preserves_finite_and_unlimited_success_after_identity_check() {
         let mut mount = TmpfsQuotaMount {
             mount_point: "/tmp".into(),
             issues: vec!["selected user coverage is partial".into()],
@@ -773,7 +773,7 @@ mod tests {
             },
         );
         assert_eq!(mount.device_id, Some(7));
-        assert_eq!(mount.users.len(), 2);
+        assert_eq!(mount.users.len(), 3);
         assert_eq!(mount.users[0].user, "byte-user");
         assert_eq!(mount.users[0].used_bytes, 970);
         assert_eq!(mount.users[0].block_limit_bytes(), Some(1000));
@@ -782,6 +782,13 @@ mod tests {
         assert_eq!(mount.users[1].used_inodes, 100);
         assert_eq!(mount.users[1].inode_limit(), Some(100));
         assert_eq!(mount.users[1].level(), "critical");
+        assert_eq!(mount.users[2].uid, 1002);
+        assert_eq!(mount.users[2].used_bytes, 1000);
+        assert_eq!(mount.users[2].used_inodes, 100);
+        assert_eq!(mount.users[2].block_limit_bytes(), None);
+        assert_eq!(mount.users[2].inode_limit(), None);
+        assert_eq!(mount.users[2].level(), "unknown");
+        assert!(!mount.users[2].pressured());
         assert_eq!(mount.issues.len(), 2);
         assert!(mount.issues[0].contains("coverage is partial"));
         assert!(mount.issues[1].contains("uid 1003"));

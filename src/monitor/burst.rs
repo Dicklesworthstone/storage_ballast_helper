@@ -14,8 +14,8 @@
 //! per-process I/O counters: used-bytes growth is exactly what the reserve
 //! must cover, it is free (the daemon already polls it), and it sees every
 //! writer, including ones without `/proc` I/O accounting. The reaction window
-//! is a daemon-wide EWMA of the observed cycle latency (poll interval plus
-//! scan duration plus scan-to-reclaim latency), with a five-minute prior.
+//! is each mount's EWMA of positively observed native reclaim latency
+//! (poll interval plus admission-to-completion time), with a five-minute prior.
 
 #![allow(missing_docs)]
 
@@ -29,7 +29,9 @@ mod snapshot;
 
 /// File beside `state.json` that carries the digests across restarts.
 pub const SNAPSHOT_FILE_NAME: &str = "burst_stats.bin";
-const SNAPSHOT_VERSION: u32 = 1;
+// Version 1 mixed every mount's timing and learned from unsuccessful batches.
+// Its optional history cannot supply the scoped reaction evidence used here.
+const SNAPSHOT_VERSION: u32 = 2;
 /// t-digest compression: the centroid budget is about this many.
 pub const DIGEST_COMPRESSION: usize = 100;
 /// Unmerged samples buffered before a compaction.
@@ -367,8 +369,8 @@ impl TailFit {
 
 // ──────────────────── reaction window ────────────────────
 
-/// EWMA of the observed cycle latency: poll interval plus scan duration plus
-/// the scan-to-reclaim latency, clamped to `[5 s, 30 min]`.
+/// EWMA of one mount's observed cycle latency: poll interval plus the original
+/// request's queue, scan, preflight and reclaim time, clamped to `[5 s, 30 min]`.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ReactionWindow {
     ewma_secs: f64,
@@ -476,12 +478,17 @@ impl ReserveEstimate {
 /// One mount's window samples.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MountBurstTracker {
+    reaction: ReactionWindow,
     digest: TDigest,
     #[serde(deserialize_with = "snapshot::deserialize_raw")]
     raw: VecDeque<f64>,
     windows: u64,
     #[serde(skip)]
     window: Option<OpenWindow>,
+    /// Native readings predating a completed reserve allocation cannot seed
+    /// a new workload window, even when delivered after that allocation.
+    #[serde(skip)]
+    resume_after: Option<Instant>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -508,10 +515,12 @@ impl OpenWindow {
 impl Default for MountBurstTracker {
     fn default() -> Self {
         Self {
+            reaction: ReactionWindow::default(),
             digest: TDigest::default(),
             raw: VecDeque::with_capacity(RAW_WINDOWS_KEPT),
             windows: 0,
             window: None,
+            resume_after: None,
         }
     }
 }
@@ -523,6 +532,10 @@ impl MountBurstTracker {
     /// earlier peak or make an earlier high followed by a low count as growth.
     /// This measures peak headroom demand, not the sum of positive I/O deltas.
     pub fn observe(&mut self, now: Instant, used_bytes: u64, window_secs: f64) {
+        if self.resume_after.is_some_and(|after| now <= after) {
+            return;
+        }
+        self.resume_after = None;
         let Some(open) = self.window.as_mut() else {
             self.window = Some(OpenWindow::new(now, used_bytes));
             return;
@@ -546,6 +559,34 @@ impl MountBurstTracker {
         self.window = Some(OpenWindow::new(now, used_bytes));
     }
 
+    /// Exclude a window containing sbh's own reserve allocation. Retain
+    /// completed workload history, and require a new native baseline after
+    /// the intervention; otherwise refill growth feeds back into its target.
+    fn interrupt(&mut self, now: Instant) {
+        self.window = None;
+        self.resume_after = Some(self.resume_after.map_or(now, |old| old.max(now)));
+    }
+
+    fn observe_with_max_gap(
+        &mut self,
+        now: Instant,
+        used_bytes: u64,
+        window_secs: f64,
+        max_gap: Option<Duration>,
+    ) {
+        if max_gap.is_some_and(|limit| {
+            self.window.as_ref().is_some_and(|window| {
+                now.checked_duration_since(window.last_observed)
+                    .is_some_and(|gap| gap > limit)
+            })
+        }) {
+            // Growth during an observation outage is not a measured burst
+            // within one reaction window. Start again from this native sample.
+            self.window = None;
+        }
+        self.observe(now, used_bytes, window_secs);
+    }
+
     /// Record a closed window's growth directly (tests and replays).
     pub fn push_sample(&mut self, growth_bytes: f64) {
         if !growth_bytes.is_finite() || growth_bytes < 0.0 {
@@ -567,11 +608,17 @@ impl MountBurstTracker {
     /// A slow startup read may finish after live windows have closed. Keep
     /// their samples and active window, and retain only the bounded raw tail.
     fn merge_older(&mut self, mut older: Self) {
+        // Live feedback wins over an optional older cache for this mount.
+        if self.reaction.observations() == 0 {
+            self.reaction = older.reaction;
+        }
+        older.reaction = self.reaction;
         if older.windows == 0 {
             return;
         }
         if self.windows == 0 {
             older.window = self.window;
+            older.resume_after = self.resume_after;
             *self = older;
             return;
         }
@@ -625,7 +672,6 @@ impl MountBurstTracker {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct BurstSnapshot {
     version: u32,
-    reaction: ReactionWindow,
     #[serde(deserialize_with = "snapshot::deserialize_mounts")]
     mounts: Vec<(PathBuf, MountBurstTracker)>,
 }
@@ -635,8 +681,11 @@ struct BurstSnapshot {
 #[derive(Debug)]
 pub struct BurstStats {
     snapshot_path: PathBuf,
-    reaction: ReactionWindow,
     mounts: BTreeMap<PathBuf, MountBurstTracker>,
+    /// Only uninterrupted native windows collected in this process may drive
+    /// automatic allocations. Historical snapshots remain useful advice, but
+    /// cannot prove filesystem identity or exclude older sbh-generated writes.
+    automatic_mounts: BTreeMap<PathBuf, MountBurstTracker>,
     last_persist: Option<Instant>,
     dirty: bool,
     background: Option<snapshot::Background>,
@@ -650,8 +699,8 @@ impl BurstStats {
     pub fn new(snapshot_path: PathBuf) -> Self {
         Self {
             snapshot_path,
-            reaction: ReactionWindow::default(),
             mounts: BTreeMap::new(),
+            automatic_mounts: BTreeMap::new(),
             last_persist: None,
             dirty: false,
             background: None,
@@ -673,7 +722,6 @@ impl BurstStats {
     pub fn load_or_new(snapshot_path: PathBuf) -> Self {
         let mut stats = Self::new(snapshot_path);
         if let Some(snapshot) = snapshot::read(&stats.snapshot_path) {
-            stats.reaction = snapshot.reaction;
             stats.mounts = snapshot.mounts.into_iter().collect();
         }
         stats
@@ -699,10 +747,6 @@ impl BurstStats {
             return;
         };
         if let Some(loaded) = loaded {
-            // A measured live cycle takes precedence over the older EWMA.
-            if self.reaction.observations() == 0 {
-                self.reaction = loaded.reaction;
-            }
             for (mount, older) in loaded.mounts {
                 if self.load_invalidated.contains(&mount) {
                     continue;
@@ -721,26 +765,65 @@ impl BurstStats {
     }
 
     #[must_use]
-    pub fn reaction_window(&self) -> ReactionWindow {
-        self.reaction
+    pub fn reaction_window(&self, mount: &Path) -> ReactionWindow {
+        self.mounts
+            .get(mount)
+            .map_or_else(ReactionWindow::default, |tracker| tracker.reaction)
     }
 
-    pub fn record_cycle(&mut self, cycle: Duration) {
-        self.reaction.record(cycle);
+    /// Record only a positively observed native reclaim from this mount's
+    /// original admitted work. Other mounts keep their own conservative prior.
+    pub fn record_cycle(&mut self, mount: &Path, cycle: Duration) {
+        self.mounts
+            .entry(mount.to_path_buf())
+            .or_default()
+            .reaction
+            .record(cycle);
+        self.automatic_mounts
+            .entry(mount.to_path_buf())
+            .or_default()
+            .reaction
+            .record(cycle);
         self.dirty = true;
     }
 
     /// Feed one mount's reading; persists every five minutes while windows
     /// keep closing.
     pub fn observe(&mut self, mount: &Path, now: Instant, used_bytes: u64) {
+        self.observe_inner(mount, now, used_bytes, None);
+    }
+
+    /// Native daemon sampling, with the same maximum telemetry gap used by
+    /// pressure forecasting. Outages cannot become artificial write bursts.
+    pub fn observe_with_max_gap(
+        &mut self,
+        mount: &Path,
+        now: Instant,
+        used_bytes: u64,
+        max_gap: Duration,
+    ) {
+        self.observe_inner(mount, now, used_bytes, Some(max_gap));
+    }
+
+    fn observe_inner(
+        &mut self,
+        mount: &Path,
+        now: Instant,
+        used_bytes: u64,
+        max_gap: Option<Duration>,
+    ) {
         self.poll_background();
-        let window_secs = self.reaction.secs();
         let tracker = self.mounts.entry(mount.to_path_buf()).or_default();
         let windows_before = tracker.windows;
-        tracker.observe(now, used_bytes, window_secs);
+        tracker.observe_with_max_gap(now, used_bytes, tracker.reaction.secs(), max_gap);
         if tracker.windows != windows_before {
             self.dirty = true;
         }
+        let automatic = self
+            .automatic_mounts
+            .entry(mount.to_path_buf())
+            .or_default();
+        automatic.observe_with_max_gap(now, used_bytes, automatic.reaction.secs(), max_gap);
         if self.dirty
             && self
                 .last_persist
@@ -757,6 +840,9 @@ impl BurstStats {
     }
 
     pub fn mount_mut(&mut self, mount: &Path) -> &mut MountBurstTracker {
+        // Replacing filesystem history or importing a replay supplies no
+        // continuing native authority for automatic reserve growth.
+        self.automatic_mounts.remove(mount);
         self.dirty = true;
         if self
             .background
@@ -768,13 +854,41 @@ impl BurstStats {
         self.mounts.entry(mount.to_path_buf()).or_default()
     }
 
+    /// Discard only this mount's unfinished window after reserve growth.
+    /// Unlike replacing a tracker, this preserves older measured demand and
+    /// permits the background cache to merge its completed windows normally.
+    pub fn interrupt_window(&mut self, mount: &Path, now: Instant) {
+        self.mounts
+            .entry(mount.to_path_buf())
+            .or_default()
+            .interrupt(now);
+        self.automatic_mounts
+            .entry(mount.to_path_buf())
+            .or_default()
+            .interrupt(now);
+    }
+
+    /// A target derived exclusively from completed native windows in this
+    /// daemon lifetime, with no allocation authority inherited from a cache.
+    #[must_use]
+    pub fn automatic_estimate(
+        &self,
+        mount: &Path,
+        file_size_bytes: u64,
+    ) -> Option<ReserveEstimate> {
+        self.automatic_mounts
+            .get(mount)
+            .filter(|tracker| tracker.windows() > 0)
+            .map(|tracker| tracker.estimate(file_size_bytes, tracker.reaction.secs()))
+    }
+
     /// The reserve estimate for `mount`, or `None` when the mount has never
     /// been observed.
     #[must_use]
     pub fn estimate(&self, mount: &Path, file_size_bytes: u64) -> Option<ReserveEstimate> {
         self.mounts
             .get(mount)
-            .map(|tracker| tracker.estimate(file_size_bytes, self.reaction.secs()))
+            .map(|tracker| tracker.estimate(file_size_bytes, tracker.reaction.secs()))
     }
 
     pub fn mounts(&self) -> impl Iterator<Item = (&Path, &MountBurstTracker)> {
@@ -786,7 +900,6 @@ impl BurstStats {
     fn snapshot(&self) -> BurstSnapshot {
         BurstSnapshot {
             version: SNAPSHOT_VERSION,
-            reaction: self.reaction,
             mounts: self
                 .mounts
                 .iter()
@@ -917,6 +1030,51 @@ mod tests {
     }
 
     #[test]
+    fn reaction_windows_and_automatic_reserve_samples_belong_to_each_mount() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut stats = BurstStats::new(dir.path().join(SNAPSHOT_FILE_NAME));
+        let fast = Path::new("/fast");
+        let slow = Path::new("/slow");
+        let start = Instant::now();
+        stats.record_cycle(fast, Duration::from_secs(5));
+        for mount in [fast, slow] {
+            stats.observe(mount, start, 0);
+            stats.observe(mount, start + Duration::from_secs(6), 1_000);
+        }
+        assert_eq!(stats.reaction_window(fast).secs(), 5.0);
+        assert_eq!(stats.reaction_window(slow).secs(), 300.0);
+        assert_eq!(stats.reaction_window(slow).observations(), 0);
+        assert_eq!(stats.mount(fast).unwrap().windows(), 1);
+        assert_eq!(stats.mount(slow).unwrap().windows(), 0);
+        assert_eq!(
+            stats.automatic_estimate(fast, 100).unwrap().window_secs,
+            5.0
+        );
+        assert!(stats.automatic_estimate(slow, 100).is_none());
+
+        stats.record_cycle(slow, Duration::from_secs(60));
+        stats.observe(slow, start + Duration::from_secs(60), 9_000);
+        assert_eq!(
+            stats.automatic_estimate(slow, 100).unwrap().window_secs,
+            60.0
+        );
+        assert_eq!(stats.reaction_window(fast).observations(), 1);
+        assert_eq!(stats.reaction_window(fast).secs(), 5.0);
+
+        stats.persist();
+        let mut loaded = BurstStats::load_or_new(stats.snapshot_path.clone());
+        assert_eq!(loaded.reaction_window(fast).secs(), 5.0);
+        assert_eq!(loaded.reaction_window(slow).secs(), 60.0);
+        // Cached reaction timings remain advice; automatic allocation needs
+        // a successful current-process reaction on this exact filesystem.
+        for mount in [fast, slow] {
+            loaded.observe(mount, start, 0);
+            loaded.observe(mount, start + Duration::from_secs(60), 1_000);
+            assert!(loaded.automatic_estimate(mount, 100).is_none());
+        }
+    }
+
+    #[test]
     fn windows_close_on_the_reaction_window_and_take_the_peak() {
         let mut tracker = MountBurstTracker::default();
         let t0 = Instant::now();
@@ -937,6 +1095,97 @@ mod tests {
         assert_eq!(estimate.bytes, 8192);
         assert_eq!(estimate.file_count(4096), 2);
         assert_eq!(estimate.horizon_minutes(8192), None);
+    }
+
+    #[test]
+    fn adaptive_reserve_automatic_demand_does_not_inherit_saved_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let mount = Path::new("/data");
+        let mut stats = BurstStats::new(dir.path().join(SNAPSHOT_FILE_NAME));
+        for _ in 0..60 {
+            stats.mount_mut(mount).push_sample(1_000_000_000.0);
+        }
+        assert!(stats.persist_current());
+        let mut loaded = BurstStats::load_or_new(stats.snapshot_path.clone());
+        assert!(loaded.estimate(mount, 8192).unwrap().bytes >= 1_000_000_000);
+        assert!(loaded.automatic_estimate(mount, 8192).is_none());
+        loaded.record_cycle(mount, Duration::from_secs(5));
+        let start = Instant::now();
+        for step in 0..=60 {
+            loaded.observe_with_max_gap(
+                mount,
+                start + Duration::from_secs(step * 6),
+                step * 100,
+                Duration::from_secs(30),
+            );
+        }
+        assert_eq!(
+            loaded.automatic_estimate(mount, 8192).unwrap().bytes,
+            16_384
+        );
+        *loaded.mount_mut(mount) = MountBurstTracker::default();
+        assert!(
+            loaded.automatic_estimate(mount, 8192).is_none(),
+            "a replacement filesystem starts fresh"
+        );
+    }
+
+    #[test]
+    fn adaptive_reserve_telemetry_outage_is_not_a_reaction_window_burst() {
+        let mut tracker = MountBurstTracker::default();
+        let start = Instant::now();
+        let gap = Some(Duration::from_secs(30));
+        tracker.observe_with_max_gap(start, 0, 60.0, gap);
+        tracker.observe_with_max_gap(start + Duration::from_secs(15), 100, 60.0, gap);
+        tracker.observe_with_max_gap(start + Duration::from_secs(3600), 1_000_000, 60.0, gap);
+        assert_eq!(tracker.windows(), 0);
+        for step in 1..=4 {
+            tracker.observe_with_max_gap(
+                start + Duration::from_secs(3600 + step * 15),
+                1_000_000 + step * 100,
+                60.0,
+                gap,
+            );
+        }
+        assert_eq!(tracker.raw.back(), Some(&400.0));
+    }
+
+    #[test]
+    fn adaptive_reserve_windows_exclude_own_growth_and_delayed_samples() {
+        let mut tracker = MountBurstTracker::default();
+        let t0 = Instant::now();
+        tracker.push_sample(4_000.0);
+        tracker.observe(t0, 1_000, 60.0);
+        tracker.observe(t0 + Duration::from_secs(10), 5_000, 60.0);
+        tracker.interrupt(t0 + Duration::from_secs(20));
+        // These native observations completed before the allocation receipt.
+        tracker.observe(t0 + Duration::from_secs(15), 1_000, 60.0);
+        tracker.observe(t0 + Duration::from_secs(20), 1_000, 60.0);
+        assert!(tracker.window.is_none());
+        // The 1 MB reserve itself must never become a workload burst.
+        tracker.observe(t0 + Duration::from_secs(21), 1_001_000, 60.0);
+        tracker.observe(t0 + Duration::from_secs(82), 1_001_500, 60.0);
+        assert_eq!(tracker.windows(), 2);
+        assert_eq!(
+            tracker.raw.iter().copied().collect::<Vec<_>>(),
+            [4_000.0, 500.0]
+        );
+    }
+
+    #[test]
+    fn adaptive_reserve_window_interruption_survives_history_merge() {
+        let t0 = Instant::now();
+        let mut live = MountBurstTracker::default();
+        live.interrupt(t0);
+        let mut older = MountBurstTracker::default();
+        older.push_sample(500.0);
+        live.merge_older(older);
+        live.observe(t0, 0, 60.0);
+        assert!(live.window.is_none());
+        live.observe(t0 + Duration::from_secs(1), 1_000_000, 60.0);
+        live.observe(t0 + Duration::from_secs(62), 1_000_000, 60.0);
+        assert_eq!(live.windows(), 2);
+        assert_eq!(live.raw.back(), Some(&0.0));
     }
 
     fn window_sample(readings: &[u64]) -> f64 {
@@ -1029,8 +1278,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(SNAPSHOT_FILE_NAME);
         let mut stats = BurstStats::new(path.clone());
-        stats.record_cycle(Duration::from_secs(60));
         let mount = Path::new("/data");
+        stats.record_cycle(mount, Duration::from_secs(60));
         let now = Instant::now();
         let gib = 1u64 << 30;
         stats.observe(mount, now, 100 * gib);
@@ -1114,8 +1363,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(SNAPSHOT_FILE_NAME);
         let mut stats = BurstStats::new(path.clone());
-        stats.record_cycle(Duration::from_secs(120));
         let mount = Path::new("/data");
+        stats.record_cycle(mount, Duration::from_secs(120));
         for i in 0..20 {
             stats.mount_mut(mount).push_sample(f64::from(i) * 1e6);
         }
@@ -1123,7 +1372,7 @@ mod tests {
         assert!(path.exists());
 
         let loaded = BurstStats::load_or_new(path.clone());
-        assert_eq!(loaded.reaction_window().observations(), 1);
+        assert_eq!(loaded.reaction_window(mount).observations(), 1);
         assert_eq!(
             loaded.mount(mount).map(MountBurstTracker::windows),
             Some(20)

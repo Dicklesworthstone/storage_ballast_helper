@@ -27,6 +27,51 @@ pub const MARKER_FILENAME: &str = ".sbh-protect";
 pub(crate) const EMERGENCY_RECEIPT_SUFFIX: &str = ".sbh-emergency.jsonl";
 pub const DEFAULT_STOWAWAY_SCAN_DEPTH: usize = 3;
 
+/// Shared source evidence for a directory entry. Manifests protect regardless
+/// of entry type; source extensions protect regular files only. Structural
+/// Cargo proofs and final deletion checks must apply the same source policy.
+pub(crate) fn is_source_entry(name: &str, is_regular_file: bool) -> bool {
+    const MANIFEST_FILES: &[&str] = &[
+        "Cargo.toml",
+        "Package.swift",
+        "package.json",
+        "pyproject.toml",
+        "setup.py",
+        "setup.cfg",
+        "go.mod",
+        "pom.xml",
+        "build.gradle",
+        "build.gradle.kts",
+        "Gemfile",
+        "Pipfile",
+        "requirements.txt",
+        "tsconfig.json",
+        "deno.json",
+        "mix.exs",
+        "Project.toml",
+    ];
+    // Include the ESM/CommonJS variants: source containing only .mjs files
+    // previously passed the final source veto (bd-8nol).
+    const SOURCE_EXTS: &[&str] = &[
+        "rs", "py", "ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs", "go", "java", "kt", "rb",
+        "ex", "exs", "ml", "hs", "cpp", "cc", "c", "h", "hpp", "swift", "scala", "clj", "cljs",
+        "lua", "jl", "lean",
+    ];
+
+    MANIFEST_FILES
+        .iter()
+        .any(|marker| name.eq_ignore_ascii_case(marker))
+        || (is_regular_file
+            && Path::new(name)
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .is_some_and(|extension| {
+                    SOURCE_EXTS
+                        .iter()
+                        .any(|source| extension.eq_ignore_ascii_case(source))
+                }))
+}
+
 pub(crate) fn is_emergency_receipt_name(name: &std::ffi::OsStr) -> bool {
     let bytes = name.as_encoded_bytes();
     if bytes.ends_with(EMERGENCY_RECEIPT_SUFFIX.as_bytes()) {
@@ -369,7 +414,7 @@ impl SacredOverlap {
 /// User-configured path globs must also protect descendants below the
 /// shallow stowaway scan, using full path spellings rather than basenames.
 pub(crate) struct DescendantGlobMatcher {
-    patterns: Vec<Regex>,
+    patterns: Vec<(Regex, SacredPath)>,
     root: PathBuf,
     canonical_root: PathBuf,
 }
@@ -441,7 +486,7 @@ impl DescendantGlobMatcher {
             }) {
                 continue;
             }
-            patterns.push(glob_to_regex(&normalized)?);
+            patterns.push((glob_to_regex(&normalized)?, entry.clone()));
         }
         Ok(Self {
             patterns,
@@ -462,36 +507,45 @@ impl DescendantGlobMatcher {
         if self.patterns.is_empty() {
             return false;
         }
-        let Ok(relative) = path.strip_prefix(&self.root) else {
-            // The walk must stay bound to the root whose aliases were proved.
-            return true;
-        };
-        if self.matches_spelling(path, is_directory) {
-            return true;
-        }
-        if self.canonical_root.as_os_str() == self.root.as_os_str() {
-            return false;
-        }
-        if relative.as_os_str().is_empty() {
-            self.matches_spelling(&self.canonical_root, is_directory)
-        } else {
-            self.matches_spelling(&self.canonical_root.join(relative), is_directory)
-        }
+        self.matching_rules(path, is_directory).next().is_some()
     }
 
-    fn matches_spelling(&self, path: &Path, is_directory: bool) -> bool {
-        let mut text = normalize_path_for_matching(path);
-        if self.patterns.iter().any(|pattern| pattern.is_match(&text)) {
-            return true;
-        }
-        // A subtree glob such as **/keep/** protects keep even when empty.
-        // Only actual directories receive this spelling; no symlink target
-        // is followed to decide whether an entry is a directory.
-        if is_directory {
-            text.push('/');
-            return self.patterns.iter().any(|pattern| pattern.is_match(&text));
-        }
-        false
+    fn matching_rules(&self, path: &Path, is_directory: bool) -> impl Iterator<Item = &SacredPath> {
+        let relative = path.strip_prefix(&self.root);
+        // The walk must stay bound to the root whose aliases were proved.
+        let outside_root = relative.is_err();
+        let spelling = |path: &Path| {
+            let mut text = normalize_path_for_matching(path);
+            // A subtree glob such as **/keep/** protects keep even when empty.
+            // Only actual directories receive this spelling; no symlink target
+            // is followed to decide whether an entry is a directory.
+            if is_directory {
+                text.push('/');
+            }
+            text
+        };
+        let logical = spelling(path);
+        let canonical = (self.canonical_root.as_os_str() != self.root.as_os_str())
+            .then(|| {
+                relative.ok().map(|relative| {
+                    if relative.as_os_str().is_empty() {
+                        spelling(&self.canonical_root)
+                    } else {
+                        spelling(&self.canonical_root.join(relative))
+                    }
+                })
+            })
+            .flatten();
+        self.patterns.iter().filter_map(move |(pattern, rule)| {
+            let matches_spelling = |text: &str| {
+                let original_len = text.len() - usize::from(is_directory);
+                pattern.is_match(&text[..original_len]) || (is_directory && pattern.is_match(text))
+            };
+            (outside_root
+                || matches_spelling(&logical)
+                || canonical.as_deref().is_some_and(matches_spelling))
+            .then_some(rule)
+        })
     }
 }
 
@@ -823,6 +877,15 @@ impl ProtectionRegistry {
     /// ancestor has a marker, the candidate and all descendants are protected.
     pub fn discover_ancestor_markers(&mut self, path: &Path) -> Result<usize> {
         let normalized = normalize_path_for_protection(path);
+        // A regular file belongs to its parent's protection scope; probing
+        // file/.sbh-protect fails with ENOTDIR even when the file is safe.
+        // Only a proved file changes the starting point. Missing, unreadable
+        // or unresolved paths retain the existing fail-closed marker probes.
+        let marker_root = if fs::symlink_metadata(&normalized).is_ok_and(|meta| meta.is_file()) {
+            normalized.parent().unwrap_or(normalized.as_path())
+        } else {
+            normalized.as_path()
+        };
         let mut found = 0usize;
         // Every entry under one root shares its ancestors: a prescan over a
         // large $TMPDIR repeated the same five `.sbh-protect` probes per entry
@@ -830,7 +893,7 @@ impl ProtectionRegistry {
         // walk already completed; only a walk that finished is remembered.
         let mut walked = Vec::new();
 
-        for ancestor in normalized.ancestors() {
+        for ancestor in marker_root.ancestors() {
             if self.ancestors_probed.contains(ancestor) {
                 break;
             }
@@ -1195,11 +1258,44 @@ pub fn scan_stowaways_bounded(
 
     let managed_git_deadline = crate::scanner::deletion::managed_checkout_deadline();
 
+    // The root is the one entry we have no `DirEntry` for, so it costs the
+    // walk's single unavoidable `lstat`.
+    let root_type = match fs::symlink_metadata(&root) {
+        Ok(metadata) => metadata.file_type(),
+        Err(err)
+            if err.kind() == ErrorKind::NotFound || err.kind() == ErrorKind::PermissionDenied =>
+        {
+            return Ok(StowawayScanResult {
+                matches,
+                truncated: false,
+            });
+        }
+        Err(source) => return Err(SbhError::Io { path: root, source }),
+    };
+    // Resolve operator glob aliases once for this bounded pass. Each inspected
+    // entry uses these same full-path spellings without another filesystem probe.
+    let descendant_globs = DescendantGlobMatcher::for_root(&root, catalog)?;
+
     // Test one entry against every rule, recording a match. Returns `true` when
     // the caller should stop the whole walk (definitive positive under
     // `stop_after_first`).
     let record_match =
         |path: &Path, depth: usize, is_dir: bool, matches: &mut Vec<StowawayMatch>| -> bool {
+            if !descendant_globs.is_empty() {
+                for rule in descendant_globs.matching_rules(path, is_dir) {
+                    matches.push(StowawayMatch {
+                        path: path.to_path_buf(),
+                        depth,
+                        pattern: rule.pattern.clone(),
+                        kind: rule.kind,
+                        source: rule.source,
+                        reason: rule.reason.clone(),
+                    });
+                    if config.stop_after_first {
+                        return true;
+                    }
+                }
+            }
             let file_name = path
                 .file_name()
                 .map(|name| name.to_string_lossy().to_string())
@@ -1227,26 +1323,14 @@ pub fn scan_stowaways_bounded(
                         source: rule.source,
                         reason: rule.reason.clone(),
                     });
-                    return config.stop_after_first;
+                    if config.stop_after_first {
+                        return true;
+                    }
                 }
             }
             false
         };
 
-    // The root is the one entry we have no `DirEntry` for, so it costs the
-    // walk's single unavoidable `lstat`.
-    let root_type = match fs::symlink_metadata(&root) {
-        Ok(metadata) => metadata.file_type(),
-        Err(err)
-            if err.kind() == ErrorKind::NotFound || err.kind() == ErrorKind::PermissionDenied =>
-        {
-            return Ok(StowawayScanResult {
-                matches,
-                truncated: false,
-            });
-        }
-        Err(source) => return Err(SbhError::Io { path: root, source }),
-    };
     entries_examined = entries_examined.saturating_add(1);
     if record_match(&root, 0, root_type.is_dir(), &mut matches) {
         return Ok(StowawayScanResult {
@@ -2246,6 +2330,61 @@ mod tests {
     }
 
     #[test]
+    fn ancestor_marker_discovery_handles_files_and_directory_root_markers() {
+        let tmp = TempDir::new().unwrap();
+        for directory in [false, true] {
+            let parent = tmp
+                .path()
+                .join(if directory { "directory" } else { "file" });
+            let candidate = parent.join("artifact");
+            fs::create_dir_all(&parent).unwrap();
+            if directory {
+                fs::create_dir(&candidate).unwrap();
+            } else {
+                fs::write(&candidate, b"build output").unwrap();
+            }
+            let mut clean = ProtectionRegistry::marker_only();
+            assert_eq!(clean.discover_ancestor_markers(&candidate).unwrap(), 0);
+            assert!(!clean.is_protected(&candidate));
+
+            // Directories own their marker; a regular file inherits its
+            // parent's marker. A new registry represents the next scan pass.
+            create_marker(if directory { &candidate } else { &parent }, None).unwrap();
+            let mut protected = ProtectionRegistry::marker_only();
+            assert_eq!(protected.discover_ancestor_markers(&candidate).unwrap(), 1);
+            assert!(protected.is_protected(&candidate));
+            if !directory {
+                assert_eq!(fs::read(&candidate).unwrap(), b"build output");
+            }
+        }
+    }
+
+    #[test]
+    fn ancestor_marker_discovery_preserves_missing_and_invalid_path_semantics() {
+        let tmp = TempDir::new().unwrap();
+        let protected = tmp.path().join("protected");
+        fs::create_dir(&protected).unwrap();
+        create_marker(&protected, None).unwrap();
+        let missing = protected.join("not-created/child");
+        let mut reg = ProtectionRegistry::marker_only();
+        assert_eq!(reg.discover_ancestor_markers(&missing).unwrap(), 1);
+        assert!(reg.is_protected(&missing));
+
+        // ENOTDIR is still an error when an ancestor, rather than the
+        // candidate itself, is a file. Unknown scope must not be approved.
+        let file = tmp.path().join("file");
+        fs::write(&file, b"ordinary file").unwrap();
+        let mut unknown = ProtectionRegistry::marker_only();
+        assert!(
+            unknown
+                .discover_ancestor_markers(&file.join("child"))
+                .is_err()
+        );
+        assert!(unknown.ancestors_probed.is_empty());
+        assert_eq!(fs::read(&file).unwrap(), b"ordinary file");
+    }
+
+    #[test]
     fn discover_respects_max_depth() {
         let tmp = TempDir::new().unwrap();
 
@@ -2851,7 +2990,8 @@ protected_at = "2026-05-07T03:50:00Z"
         let candidate = tmp.path().join("cache");
         let deep = candidate.join("a").join("b").join("c").join("d");
         fs::create_dir_all(&deep).unwrap();
-        fs::write(deep.join("beads.db"), b"db").unwrap();
+        let database = deep.join("beads.db");
+        fs::write(&database, b"db").unwrap();
 
         let shallow = scan_stowaways_with_config(
             &candidate,
@@ -2880,8 +3020,11 @@ protected_at = "2026-05-07T03:50:00Z"
             },
         )
         .unwrap();
-        assert_eq!(deep.len(), 1);
-        assert_eq!(deep[0].pattern, "beads.db");
+        // Every rule matching a path is reported (9f742a08): beads.db also
+        // matches the generic *.db rule. All name the one file below the limit.
+        assert!(!deep.is_empty());
+        assert!(deep.iter().all(|found| found.path == database));
+        assert!(deep.iter().any(|found| found.pattern == "beads.db"));
     }
 
     #[test]

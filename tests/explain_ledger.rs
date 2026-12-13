@@ -59,12 +59,25 @@ fn set_mtime_recursive(path: &Path, mtime: filetime::FileTime) {
     let _ = filetime::set_file_mtime(path, mtime);
 }
 
+/// A scratch directory under a temp root. The fixtures' cargo targets have no
+/// `Cargo.toml` beside them, so only temp placement makes them regenerable
+/// output; under a `TMPDIR` outside every temp root (a build lane's own
+/// `tmp`) the scanner rightly leaves them unscored and every why-not here
+/// reads "part of an opaque tree" (bd-t73s).
 fn scratch() -> tempfile::TempDir {
+    let temp = std::env::temp_dir();
+    let temp_root = ["/tmp", "/var/tmp", "/data/tmp", "/private/tmp"]
+        .iter()
+        .any(|root| temp.starts_with(root))
+        || storage_ballast_helper::scanner::patterns::is_darwin_user_temp_path(&temp);
     let preferred = PathBuf::from("/data/tmp");
     if preferred.is_dir() {
         tempfile::tempdir_in(preferred).unwrap()
-    } else {
+    } else if temp_root {
         tempfile::tempdir().unwrap()
+    } else {
+        // Canonical, as the injected mounts are: /tmp is /private/tmp on macOS.
+        tempfile::tempdir_in(fs::canonicalize("/tmp").unwrap()).unwrap()
     }
 }
 
@@ -858,6 +871,13 @@ fn emergency_discovery_limit_reports_partial_without_deleting_an_uninspected_cac
     fs::create_dir(&hidden).unwrap();
     let marker = hidden.join(".sbh-protect");
     fs::write(&marker, b"keep this subtree").unwrap();
+    // Bounded discovery measures a tagged cache as one opaque unit, so
+    // ordinary peers give it more than its one-entry budget to observe.
+    for index in 0..4 {
+        let peer = root.join(format!("peer-{index}"));
+        fs::create_dir(&peer).unwrap();
+        fs::write(peer.join("notes.txt"), b"ordinary retained data").unwrap();
+    }
     set_mtime_recursive(
         &enclosing,
         filetime::FileTime::from_system_time(SystemTime::now() - Duration::from_hours(48)),
@@ -1262,6 +1282,177 @@ fn explain_uses_the_latest_private_audit_record_across_runs() {
     assert!(!query(&alias).status.success());
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
     assert!(!query(&dir).status.success());
+}
+
+#[test]
+fn explain_resolves_each_emergency_outcome_after_clock_rollback_or_equal_timestamps() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = scratch();
+    let broken = tmp.path().join("bad.toml");
+    fs::write(&broken, "[").unwrap();
+    let id = "012345abcdef";
+    let attempted = json!({
+        "event": "emergency_deletion_attempt", "decision_id": id,
+        "attempt_id": "one-removal", "outcome": "attempted", "completed": false,
+        "timestamp": "2026-12-01T12:00:00Z",
+    });
+    for (suffix, outcome) in [
+        ("", "completed"),
+        ("", "legacy"),
+        ("_failed", "incomplete"),
+        ("_cancelled", "cancelled"),
+    ] {
+        for (clock, timestamp) in [
+            ("rollback", "2026-12-01T11:59:00Z"),
+            ("equal", "2026-12-01T12:00:00Z"),
+        ] {
+            let mut terminal = json!({
+                "event": format!("emergency_deletion{suffix}"), "decision_id": id,
+                "attempt_id": "one-removal", "outcome": outcome,
+                "completed": suffix.is_empty(), "ok": suffix.is_empty(),
+                "timestamp": timestamp,
+            });
+            if outcome == "legacy" {
+                terminal.as_object_mut().unwrap().remove("outcome");
+            }
+            for terminal_first in [false, true] {
+                let root = tmp
+                    .path()
+                    .join(format!("{outcome}-{clock}-{terminal_first}"));
+                let state = root.join("state");
+                let dir = state.join("sbh/emergency");
+                fs::create_dir_all(&dir).unwrap();
+                fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+                let records = if terminal_first {
+                    [&terminal, &attempted]
+                } else {
+                    [&attempted, &terminal]
+                };
+                // Failover can put the outcome in a different file. Exercise
+                // both placements and both append orders for imported copies.
+                for (index, record) in records.iter().enumerate() {
+                    let path = dir.join(format!("{index}.jsonl"));
+                    fs::write(&path, format!("{record}\n")).unwrap();
+                    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+                }
+                let imported = root.join("imported.jsonl");
+                fs::write(&imported, format!("{}\n{}\n", records[0], records[1])).unwrap();
+                for location in [Some(dir.as_path()), Some(imported.as_path()), None] {
+                    let mut command = Command::new(common::sbh_bin_path());
+                    command
+                        .args(["--json", "--config"])
+                        .arg(&broken)
+                        .args(["explain", "--id", "012345ABCDEF"])
+                        .env("XDG_STATE_HOME", &state)
+                        .env("HOME", &root);
+                    if let Some(path) = location {
+                        command.arg("--emergency-receipt").arg(path);
+                    }
+                    let result = command.output().unwrap();
+                    assert!(
+                        result.status.success(),
+                        "{}",
+                        String::from_utf8_lossy(&result.stderr)
+                    );
+                    assert_eq!(
+                        stdout_json(&result)["receipt"],
+                        terminal,
+                        "{outcome}, {clock}, terminal_first={terminal_first}, location={location:?}",
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn explain_keeps_distinct_retries_separate_when_resolving_terminal_receipts() {
+    let tmp = scratch();
+    let broken = tmp.path().join("bad.toml");
+    fs::write(&broken, "[").unwrap();
+    let id = "012345abcdef";
+    let old_completion = json!({
+        "event": "emergency_deletion", "decision_id": id, "attempt_id": "older",
+        "outcome": "completed", "completed": true, "ok": true,
+        "timestamp": "2026-12-01T12:00:00Z",
+    });
+    let new_attempt = json!({
+        "event": "emergency_deletion_attempt", "decision_id": id, "attempt_id": "newer",
+        "outcome": "attempted", "completed": false,
+        "invocation": {"pid": 42},
+        "timestamp": "2026-12-01T12:02:00Z",
+    });
+    let new_failure = json!({
+        "event": "emergency_deletion_failed", "decision_id": id, "attempt_id": "newer",
+        "outcome": "incomplete", "completed": false, "ok": false,
+        "invocation": {"pid": 42},
+        "timestamp": "2026-12-01T12:01:00Z",
+    });
+    let unrelated = json!({
+        "event": "emergency_deletion", "decision_id": "fedcba543210", "attempt_id": "newer",
+        "outcome": "completed", "completed": true, "ok": true,
+        "timestamp": "2026-12-01T12:03:00Z",
+    });
+    let wrong_family = json!({
+        "event": "emergency_quarantine_deletion", "decision_id": id, "attempt_id": "newer",
+        "outcome": "completed", "completed": true, "ok": true,
+        "invocation": {"pid": 42},
+        "timestamp": "2026-12-01T12:01:30Z",
+    });
+    let wrong_invocation = json!({
+        "event": "emergency_deletion", "decision_id": id, "attempt_id": "newer",
+        "outcome": "completed", "completed": true, "ok": true,
+        "invocation": {"pid": 43},
+        "timestamp": "2026-12-01T12:01:30Z",
+    });
+    let malformed_attempt = json!({
+        "event": "emergency_deletion_attempt", "decision_id": id, "attempt_id": "newer",
+        "completed": false, "invocation": {"pid": 42},
+        "timestamp": "2026-12-01T12:04:00Z",
+    });
+    for failed in [false, true] {
+        for reversed in [false, true] {
+            let mut records = vec![
+                &old_completion,
+                &new_attempt,
+                &unrelated,
+                &wrong_family,
+                &wrong_invocation,
+                &malformed_attempt,
+            ];
+            if failed {
+                records.push(&new_failure);
+            }
+            if reversed {
+                records.reverse();
+            }
+            let path = tmp.path().join(format!("{failed}-{reversed}.jsonl"));
+            let mut contents = String::new();
+            for record in records {
+                writeln!(contents, "{record}").unwrap();
+            }
+            fs::write(&path, contents).unwrap();
+            let result = Command::new(common::sbh_bin_path())
+                .args(["--json", "--config"])
+                .arg(&broken)
+                .args(["explain", "--id", id, "--emergency-receipt"])
+                .arg(path)
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            let expected = if failed { &new_failure } else { &new_attempt };
+            assert_eq!(
+                &stdout_json(&result)["receipt"],
+                expected,
+                "failed={failed}, reversed={reversed}",
+            );
+        }
+    }
 }
 
 #[test]
@@ -1975,6 +2166,75 @@ fn explain_queries_rotated_decisions_after_an_oversized_row_without_sqlite() {
     let last = query(&["--last", "2"]);
     assert_eq!(last["decisions"][1]["size_bytes"], 10);
     assert!(!data.join("activity.sqlite3").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn explain_path_finds_decisions_recorded_through_a_linked_directory() {
+    // The ledger keeps the spelling of the scanner's configured root. On
+    // macOS /tmp and /var are links into /private, so a query resolved to
+    // its physical path alone found nothing recorded under /tmp.
+    let dir = scratch();
+    let config = explain_config(dir.path(), "");
+    let data = dir.path().join("data");
+    // Build from the physical scratch path, so the link below is the only
+    // second spelling (a macOS scratch dir is itself beneath /var).
+    let base = dir.path().canonicalize().unwrap();
+    let physical = base.join("physical");
+    fs::create_dir(&physical).unwrap();
+    let linked = base.join("linked");
+    std::os::unix::fs::symlink(&physical, &linked).unwrap();
+    let decision = |path: &Path, size: u64| {
+        let record = json!({
+            "id": format!("ab{size:010}"), "decision_id": size, "trace_id": "test",
+            "timestamp": format!("2099-01-01T00:00:{size:02}.000Z"), "policy_mode": "live",
+            "path": path, "age_secs": 100, "size_bytes": size,
+            "classification": {"pattern_name": "target", "category": "RustTarget", "combined_confidence": 1.0},
+            "factors": {"location": 1, "name": 1, "age": 1, "size": 1, "structure": 1, "pressure_multiplier": 1},
+            "factor_contributions": [], "total_score": 1, "posterior_abandoned": 1,
+            "expected_loss_keep": 1, "expected_loss_delete": 0, "calibration_score": 1,
+            "fallback_active": false, "vetoed": false, "action": "delete", "summary": "fixture",
+        });
+        json!({"event": "decision", "details": record.to_string()}).to_string()
+    };
+    let through_link = linked.join("build");
+    fs::write(
+        data.join("activity.jsonl"),
+        format!(
+            "{}\n{}\n",
+            decision(&through_link, 1),
+            decision(&physical.join("build"), 2)
+        ),
+    )
+    .unwrap();
+    for query in [&through_link, &physical.join("build")] {
+        let output = sbh(
+            &config,
+            &[
+                "--json",
+                "explain",
+                "--path",
+                query.to_str().unwrap(),
+                "--limit",
+                "5",
+            ],
+        );
+        assert!(output.status.success(), "{output:?}");
+        let report = stdout_json(&output);
+        let sizes: Vec<_> = report["decisions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|decision| decision["size_bytes"].as_u64().unwrap())
+            .collect();
+        // Both spellings name one directory; a query by the physical path
+        // has no link spelling to add and finds only its own record.
+        if query == &through_link {
+            assert_eq!(sizes, vec![2, 1], "{report}");
+        } else {
+            assert_eq!(sizes, vec![2], "{report}");
+        }
+    }
 }
 
 fn why_not(config: &Path, path: &Path, counterfactual: bool) -> Value {

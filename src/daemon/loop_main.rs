@@ -81,7 +81,8 @@ use crate::daemon::self_monitor::{
 use crate::daemon::signals::{SignalHandler, WatchdogHeartbeat, resolve_watchdog_sec};
 use crate::daemon::target_tier::TargetTier;
 use crate::logger::dual::{
-    ActivityEvent, ActivityLoggerHandle, DualLoggerConfig, ScanCompletionTelemetry, spawn_logger,
+    ActivityEvent, ActivityLoggerHandle, DualLoggerConfig, LoggerShutdownStatus,
+    ScanCompletionTelemetry, spawn_logger,
 };
 use crate::logger::jsonl::JsonlConfig;
 use crate::logger::sqlite::{HistoryPage, HistoryWatermark, SqliteLogger};
@@ -89,7 +90,7 @@ use crate::monitor::burst::BurstStats;
 use crate::monitor::conformal::{ConformalCalibrator, ConformalConfig, TteInterval};
 use crate::monitor::ewma::{DiskRateEstimator, RateEstimate};
 use crate::monitor::fs_stats::background::BoundedObserver;
-use crate::monitor::fs_stats::{FsStatsCollector, FsStatsSample};
+use crate::monitor::fs_stats::{FsStatsCollector, FsStatsSample, ObservedDirectory};
 use crate::monitor::guardrails::ForecastSnapshot;
 use crate::monitor::guardrails::{
     AdaptiveGuard, CalibrationObservation, DeletionFailureMonitor, GuardDiagnostics, GuardStatus,
@@ -130,7 +131,7 @@ use crate::scanner::patterns::{
 };
 use crate::scanner::planner::{
     PlanObjective, PlanRequest, RiskBudgetByLevel, SafetyObservation, partition_batch, plan_batch,
-    rejected_scopes,
+    rejected_with_evidence,
 };
 use crate::scanner::prescan_cursor::{PrescanCursor, RootPage, ShallowDisposition, ShallowPoll};
 use crate::scanner::protection::{self, ProtectionRegistry};
@@ -260,6 +261,9 @@ struct SharedExecutorConfig {
     max_batch_size: AtomicUsize,
     /// f64 stored as u64 bits (to_bits/from_bits).
     min_score_bits: AtomicU64,
+    /// Scores and posterior verdicts authorize deletion only under the model
+    /// that produced them. A scalar floor alone cannot renew an old verdict.
+    scoring_config: RwLock<ScoringConfig>,
     /// Forecast permissions retain their exact scoring policy and can be
     /// withdrawn from queued requests without changing the shared score floor.
     predictive_reclaim: RwLock<PredictiveReclaimPolicy>,
@@ -289,9 +293,8 @@ struct SharedExecutorConfig {
     disk_pressure: RwLock<PidConfig>,
     /// Inode relief cannot borrow RAM's exception to a memory/behavior hold.
     inode_cleanup_enabled: AtomicBool,
-    /// Layer 7: Green batches quarantine instead of removing.
-    quarantine_enabled: AtomicBool,
-    quarantine_ttl_secs: AtomicU64,
+    /// Green batches read the quarantine decision and retention as one policy.
+    quarantine_retention: RwLock<Option<Duration>>,
     /// W1 planner: the risk budget table and one false-positive loss.
     planner: RwLock<(RiskBudgetByLevel, f64)>,
     /// A live, bounded first chance for lossless reclaim on a pressured mount.
@@ -300,14 +303,14 @@ struct SharedExecutorConfig {
     quarantine_first: Arc<QuarantineFirst>,
     /// Filesystem failures revoke already queued work before the monitor can
     /// consume their receipts. Only a current write probe releases a hold.
-    recovery_holds: RecoveryHolds,
+    recovery_holds: Arc<RecoveryHolds>,
 }
 
 impl SharedExecutorConfig {
     fn new(
         dry_run: bool,
         max_batch_size: usize,
-        min_score: f64,
+        scoring: &ScoringConfig,
         repeat_base_cooldown: u64,
         repeat_max_cooldown: u64,
         quarantine_enabled: bool,
@@ -316,13 +319,11 @@ impl SharedExecutorConfig {
         Self {
             dry_run: AtomicBool::new(dry_run),
             max_batch_size: AtomicUsize::new(max_batch_size),
-            min_score_bits: AtomicU64::new(min_score.to_bits()),
+            min_score_bits: AtomicU64::new(scoring.min_score.to_bits()),
+            scoring_config: RwLock::new(scoring.clone()),
             predictive_reclaim: RwLock::new(PredictiveReclaimPolicy::new(
                 &PredictionConfig::default(),
-                &ScoringConfig {
-                    min_score,
-                    ..ScoringConfig::default()
-                },
+                scoring,
             )),
             repeat_base_cooldown_secs: AtomicU64::new(repeat_base_cooldown),
             repeat_max_cooldown_secs: AtomicU64::new(repeat_max_cooldown),
@@ -338,12 +339,13 @@ impl SharedExecutorConfig {
             inode_pressure: RwLock::new(InodePressureConfig::default()),
             disk_pressure: RwLock::new(PidConfig::default()),
             inode_cleanup_enabled: AtomicBool::new(true),
-            quarantine_enabled: AtomicBool::new(quarantine_enabled),
-            quarantine_ttl_secs: AtomicU64::new(quarantine_ttl_secs),
+            quarantine_retention: RwLock::new(
+                quarantine_enabled.then(|| Duration::from_secs(quarantine_ttl_secs)),
+            ),
             planner: RwLock::new((RiskBudgetByLevel::default(), 50.0)),
             compression_first: Arc::new(CompressionFirst::default()),
             quarantine_first: Arc::new(QuarantineFirst::default()),
-            recovery_holds: RecoveryHolds::default(),
+            recovery_holds: Arc::new(RecoveryHolds::default()),
         }
     }
 
@@ -489,6 +491,22 @@ impl SharedExecutorConfig {
 
     fn set_min_score(&self, val: f64) {
         self.min_score_bits.store(val.to_bits(), Ordering::Relaxed);
+    }
+
+    fn set_scoring_config(&self, scoring: &ScoringConfig) {
+        *self.scoring_config.write() = scoring.clone();
+        self.set_min_score(scoring.min_score);
+    }
+
+    fn authorize_scoring_config(
+        &self,
+        admitted: &ScoringConfig,
+    ) -> std::result::Result<(), SkipReason> {
+        if *admitted == *self.scoring_config.read() {
+            Ok(())
+        } else {
+            Err(SkipReason::PolicyChanged)
+        }
     }
 
     fn authorize_mutation(
@@ -1178,7 +1196,8 @@ pub const MAX_RESPAWNS: u32 = 3;
 pub const RESPAWN_WINDOW: Duration = Duration::from_mins(5);
 pub const THREAD_HEALTH_CHECK_INTERVAL: Duration = Duration::from_secs(10);
 /// How often a filling mount logs its `[SBH-FORECAST]` calibration line.
-const FORECAST_LOG_INTERVAL: Duration = Duration::from_secs(60);
+/// Once a minute was a fifth of a 1.25-million-line stderr log (bd-af3g).
+const FORECAST_LOG_INTERVAL: Duration = Duration::from_mins(10);
 /// How often calm mounts have their quarantine expired and capped (Layer 7).
 const QUARANTINE_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 /// Maximum exclusive first chance for one asynchronous quarantine sweep.
@@ -1204,6 +1223,67 @@ impl ThreadHealth {
             .retain(|t| now.duration_since(*t) < RESPAWN_WINDOW);
         self.panic_times.push(now);
         self.panic_times.len() <= MAX_RESPAWNS as usize
+    }
+
+    /// A live worker keeps its slot. A confirmed exit is reaped before any
+    /// replacement is started; exhausted restart credit and failed spawning
+    /// are fatal daemon errors so the service manager can restore protection.
+    fn respawn_if_finished(
+        &mut self,
+        name: &str,
+        worker: &mut Option<thread::JoinHandle<()>>,
+        spawn: impl FnOnce() -> Result<thread::JoinHandle<()>>,
+    ) -> Result<()> {
+        let Some(handle) = worker.as_ref() else {
+            return Err(SbhError::Runtime {
+                details: format!("{name} thread handle is missing"),
+            });
+        };
+        if !handle.is_finished() {
+            return Ok(());
+        }
+
+        if let Some(handle) = worker.take() {
+            let _ = handle.join();
+        }
+        if !self.record_panic() {
+            return Err(SbhError::Runtime {
+                details: format!("{name} thread exceeded respawn limit"),
+            });
+        }
+
+        *worker = Some(spawn().map_err(|error| SbhError::Runtime {
+            details: format!("failed to respawn {name} thread: {error}"),
+        })?);
+        // A failed restart must reach the daemon's cancellation boundary
+        // before any diagnostic can block on a stalled stderr destination.
+        eprintln!("[SBH-DAEMON] {name} thread exited unexpectedly; replacement started");
+        Ok(())
+    }
+}
+
+/// Carry the exit class through bounded worker draining and final publication.
+/// A graceful drain does not turn a failed protection worker into a clean stop.
+enum DaemonExit {
+    Requested,
+    RssHardLimit(SbhError),
+    WorkerFailure(SbhError),
+}
+
+impl DaemonExit {
+    fn reason(&self) -> String {
+        match self {
+            Self::Requested => "clean shutdown".to_owned(),
+            Self::RssHardLimit(_) => "rss hard limit exceeded".to_owned(),
+            Self::WorkerFailure(error) => error.to_string(),
+        }
+    }
+
+    fn into_result(self) -> Result<()> {
+        match self {
+            Self::Requested => Ok(()),
+            Self::RssHardLimit(error) | Self::WorkerFailure(error) => Err(error),
+        }
     }
 }
 
@@ -1923,6 +2003,9 @@ pub struct DeletionBatch {
     /// The scanner admission that produced these candidates, shared by every
     /// batch from the pass and checked before policy and each mutation.
     pub admitted_scanner: Arc<ScannerConfig>,
+    /// Original configured model captured before scoring. Predictive passes
+    /// retain this base model separately from their locally relaxed floor.
+    pub admitted_scoring: Arc<ScoringConfig>,
     /// Filesystem and root identities captured before the pass was admitted.
     pub filesystem_reclaim: Option<Arc<FilesystemReclaimScope>>,
     /// The original forecast permission, renewed before policy and mutation.
@@ -1950,11 +2033,20 @@ pub struct DeletionBatch {
 }
 
 impl DeletionBatch {
+    fn quarantine_retention(&self, shared: &SharedExecutorConfig) -> Option<Duration> {
+        if self.pressure_level == PressureLevel::Green && self.inode_reclaim.is_none() {
+            *shared.quarantine_retention.read()
+        } else {
+            None
+        }
+    }
+
     fn min_score(
         &self,
         shared: &SharedExecutorConfig,
         now: Instant,
     ) -> std::result::Result<f64, SkipReason> {
+        shared.authorize_scoring_config(&self.admitted_scoring)?;
         let Some(admission) = &self.predictive_reclaim else {
             return Ok(shared.min_score());
         };
@@ -2015,7 +2107,9 @@ impl DeletionBatch {
         {
             return Err(SkipReason::PolicyChanged);
         }
-        Ok(())
+        // Certainty renewal may have waited behind a behavior-policy writer.
+        // A model replaced during that wait must not preserve this verdict.
+        shared.authorize_scoring_config(&self.admitted_scoring)
     }
 
     /// Both dispatch selection and execution use the same objective and live
@@ -2063,6 +2157,11 @@ struct RootScanResult {
     /// with no unfinished path overlapping this root. Attempt completion alone
     /// is not proof.
     coverage_complete: bool,
+    /// Skipped with no event since a whole walk of it finished with complete
+    /// coverage under this config (bd-e4zs). Its mount may take a verdict
+    /// from the pass, but nothing was scanned: it trains no forecast, moves
+    /// no last-scanned time and clears no pending work.
+    unchanged_since_walk: bool,
 }
 
 impl RootScanResult {
@@ -2075,6 +2174,7 @@ impl RootScanResult {
             duration: Duration::ZERO,
             dirty,
             coverage_complete: false,
+            unchanged_since_walk: false,
         }
     }
 
@@ -2155,6 +2255,40 @@ struct RecoveryIncident {
 /// existing bounded worker channel until the monitor can admit their incidents.
 const MAX_PENDING_RECOVERY_INCIDENTS: usize = 256;
 
+/// Positive native byte relief from one original pressure request. The full
+/// batch completion is an upper bound on first relief, including queue waits;
+/// unrelated scan reports and reporting estimates supply no timing authority.
+#[derive(Debug)]
+struct ReclaimReactionFeedback {
+    scope: Arc<FilesystemReclaimScope>,
+    completed_at: Instant,
+}
+
+impl ReclaimReactionFeedback {
+    fn from_completed_batch(
+        scope: Option<&Arc<FilesystemReclaimScope>>,
+        mode: DeletionMode,
+        report: &DeletionReport,
+        completed_at: Instant,
+    ) -> Option<Self> {
+        if mode != DeletionMode::Unlink
+            || report.dry_run
+            || report.items_deleted == 0
+            || report.items_quarantined != 0
+            || report.items_failed != 0
+            || !report.interrupted_paths.is_empty()
+            || report.bytes_freed_observed.is_none_or(|bytes| bytes == 0)
+        {
+            return None;
+        }
+        let scope = scope.filter(|scope| scope.has_reaction_origin())?;
+        Some(Self {
+            scope: Arc::clone(scope),
+            completed_at,
+        })
+    }
+}
+
 #[derive(Debug)]
 enum WorkerReport {
     /// Scanner completed a scan pass.
@@ -2183,6 +2317,9 @@ enum WorkerReport {
         freed_basis: FreedBasis,
         /// The free space measured around the removals, when every one was.
         bytes_freed_observed: Option<u64>,
+        /// Separate typed provenance for reserve sizing; aggregate reporting
+        /// totals alone never prove a successful reaction on any mount.
+        reaction: Option<ReclaimReactionFeedback>,
         failed: u64,
         /// Candidates whose filesystem answered EROFS or ENOSPC: their
         /// mounts need recovery, not another attempt.
@@ -2699,6 +2836,18 @@ impl PressureObservationKey {
     }
 }
 
+/// How a query's native reading stands against what is already on record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SourceFreshness {
+    /// The newest reading of its filesystem, which may set or clear pressure.
+    Current,
+    /// Older than this query's own last reading, or from a superseded owner.
+    Delayed,
+    /// This query's newest reading, but older than a reading of the same
+    /// filesystem already accepted through another query.
+    OlderThanAlias,
+}
+
 #[derive(Debug, Clone)]
 struct PressureObservationSource {
     key: PressureObservationKey,
@@ -2743,7 +2892,12 @@ impl PressureObservationRecovery {
         self.observed_level = None;
     }
 
+    #[cfg(test)]
     fn observe_source(&mut self, path: &Path, sample: &FsStatsSample) -> bool {
+        self.classify_source(path, sample) == SourceFreshness::Current
+    }
+
+    fn classify_source(&mut self, path: &Path, sample: &FsStatsSample) -> SourceFreshness {
         let key = PressureObservationKey::of(sample);
         let previous = self.sources.get(path);
         let owner_changed = previous
@@ -2753,7 +2907,7 @@ impl PressureObservationRecovery {
             source.observed_at > sample.collected_at
                 || (owner_changed && source.observed_at == sample.collected_at)
         }) {
-            return false;
+            return SourceFreshness::Delayed;
         }
         let current = self
             .known
@@ -2772,7 +2926,11 @@ impl PressureObservationRecovery {
                 observed_at: sample.collected_at,
             },
         );
-        current
+        if current {
+            SourceFreshness::Current
+        } else {
+            SourceFreshness::OlderThanAlias
+        }
     }
 
     fn fail_source(&mut self, path: &Path, reason: String) {
@@ -3149,6 +3307,9 @@ struct MountMonitor {
     /// not independent evidence that the filesystem has been sampled again.
     last_observation: Option<MountObservation>,
     forecast_needs_refresh: bool,
+    /// Reserve allocations are controlled writes, not workload evidence.
+    ballast_growth: BallastGrowth,
+    forecast_reset_at: Option<Instant>,
     pressure_controller: PidPressureController,
     /// Swap has its own capacity and percentage thresholds. Disk byte floors,
     /// forecasts and filesystem fill-rate observations never apply to it.
@@ -3174,7 +3335,23 @@ struct MountObservation {
 struct MountSampleUpdate {
     observation: MountObservation,
     fresh: bool,
+    forecast_fresh: bool,
     filesystem_changed: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+struct BallastGrowth {
+    active: bool,
+    completed_at: Option<Instant>,
+}
+
+impl BallastGrowth {
+    fn obscures(self, observed_at: Instant) -> bool {
+        self.active
+            || self
+                .completed_at
+                .is_some_and(|completed| observed_at <= completed)
+    }
 }
 
 /// One mount's reading from `check_pressure`, kept so `handle_pressure` can
@@ -3538,6 +3715,150 @@ struct RecoveryProbeKey {
     roots: Vec<PathBuf>,
     catalog_paths: Vec<PathBuf>,
     cross_device_fallback: bool,
+    compression: CompressionRecoverySurfaces,
+}
+
+/// Compression and its durable journal have their own write authority. These
+/// paths never become ordinary scanner roots or authorize reclaim there.
+#[derive(Clone, Default, PartialEq, Eq)]
+struct CompressionRecoverySurfaces {
+    roots: Vec<PathBuf>,
+    journal: Option<PathBuf>,
+    state_parent: Option<PathBuf>,
+}
+
+impl CompressionRecoverySurfaces {
+    fn from_config(config: &Config) -> Self {
+        if !config.compress.enabled {
+            return Self::default();
+        }
+        let journal = config
+            .paths
+            .state_file
+            .with_file_name("compression-journal");
+        if !journal.is_absolute()
+            || journal
+                .components()
+                .any(|part| matches!(part, std::path::Component::ParentDir))
+        {
+            return Self {
+                roots: config.compress.roots.clone(),
+                ..Self::default()
+            };
+        }
+        Self {
+            roots: config.compress.roots.clone(),
+            state_parent: journal.parent().map(Path::to_path_buf),
+            journal: Some(journal),
+        }
+    }
+
+    fn observation_paths(&self) -> impl Iterator<Item = &PathBuf> {
+        self.roots
+            .iter()
+            .chain(self.journal.iter())
+            .chain(self.state_parent.iter())
+    }
+
+    fn permits_missing_journal_leaf(&self, path: &Path) -> bool {
+        self.journal
+            .as_deref()
+            .is_some_and(|journal| path == journal || path.parent() == Some(journal))
+    }
+
+    fn probe_writable(
+        &self,
+        mount: &Path,
+        scanner: &ScannerConfig,
+        continuing: impl Fn() -> bool,
+    ) -> bool {
+        use crate::daemon::recovery_probe::probe_writable_surface_guarded;
+
+        self.roots.iter().any(|root| {
+            probe_writable_surface_guarded(
+                mount,
+                root,
+                |resolved| recovery_probe_surface_allowed(root, resolved, scanner),
+                &continuing,
+            )
+        }) || self.journal.as_ref().is_some_and(|journal| {
+            probe_writable_surface_guarded(
+                mount,
+                journal,
+                |_| {
+                    self.state_parent
+                        .as_deref()
+                        .is_some_and(|parent| journal_probe_surface_allowed(parent, false))
+                        && journal_probe_surface_allowed(journal, true)
+                },
+                &continuing,
+            )
+        }) || self.state_parent.as_ref().is_some_and(|parent| {
+            probe_writable_surface_guarded(
+                mount,
+                parent,
+                |_| journal_probe_surface_allowed(parent, false),
+                &continuing,
+            )
+        })
+    }
+}
+
+fn journal_probe_surface_allowed(path: &Path, journal_directory: bool) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+
+        std::fs::symlink_metadata(path).is_ok_and(|metadata| {
+            metadata.is_dir()
+                && !metadata.file_type().is_symlink()
+                && (!journal_directory
+                    || (metadata.uid() == nix::unistd::geteuid().as_raw()
+                        // No group or other permission bits: `mode & 0o077 == 0`.
+                        && metadata.mode().trailing_zeros() >= 6))
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, journal_directory);
+        false
+    }
+}
+
+type JournalParentObserver = BoundedObserver<PathBuf, ObservedDirectory>;
+
+/// A missing journal leaf can only inherit its own already-existing parent.
+/// An existing journal may be a separate mount; neither it nor a symlink can
+/// be mapped to the state filesystem merely because an exact lookup failed.
+fn missing_journal_parent(path: &Path) -> std::result::Result<ObservedDirectory, String> {
+    let absent = || {
+        std::fs::symlink_metadata(path)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    };
+    let parent_path = path.parent().ok_or("journal leaf has no parent")?;
+    if !journal_probe_surface_allowed(parent_path, false) {
+        return Err("journal parent is not a real directory".to_string());
+    }
+    let parent = ObservedDirectory::collect(parent_path)
+        .ok_or("journal parent has no stable directory identity")?;
+    if !absent()
+        || ObservedDirectory::collect(parent_path).as_ref() != Some(&parent)
+        || !journal_probe_surface_allowed(parent_path, false)
+        || !absent()
+    {
+        return Err("journal leaf exists or its parent changed".to_string());
+    }
+    Ok(parent)
+}
+
+fn journal_parent_observer(max_age: Duration) -> JournalParentObserver {
+    BoundedObserver::new(
+        Arc::new(|path| missing_journal_parent(path)),
+        max_age / 2,
+        max_age,
+        2,
+        32,
+    )
 }
 
 #[derive(Clone)]
@@ -3682,7 +4003,9 @@ fn catalog_walk_entries(roots: &[ExpandedCatalogRoot]) -> (Vec<WalkEntry>, usize
                 disposition: OpaqueTreeDisposition::CandidateOpaque,
                 reason: Cow::Owned(format!("catalog root ({})", root.rule)),
                 classification,
+                registry_classification: false,
                 tree_last_modified: None,
+                tree_activity_incomplete: false,
             }),
         });
     }
@@ -4027,6 +4350,8 @@ impl MountMonitor {
             rate_estimator: Self::rate_estimator(config),
             last_observation: None,
             forecast_needs_refresh: false,
+            ballast_growth: BallastGrowth::default(),
+            forecast_reset_at: None,
             pressure_controller,
             swap_pressure_controller: Self::swap_controller(config),
             inode_pressure_level: PressureLevel::Green,
@@ -4117,7 +4442,9 @@ impl MountMonitor {
                 .as_ref()
                 .is_some_and(|last| !sample.same_filesystem_as(&last.sample));
         if filesystem_changed {
+            let ballast_growth = self.ballast_growth;
             *self = Self::new(config);
+            self.ballast_growth = ballast_growth;
         } else if let Some(previous) = &self.last_observation {
             // Even an unchanged mount can resume after an observation outage.
             // Allow two normal collection periods, including throttled ticks.
@@ -4136,12 +4463,93 @@ impl MountMonitor {
             }
         }
 
+        let observed_at = if fresh {
+            sample.collected_at
+        } else {
+            self.last_observation
+                .as_ref()
+                .expect("cached filesystem observation")
+                .sample
+                .collected_at
+        };
+        let forecast_paused = self.prepare_ballast_forecast(observed_at, config);
+        self.refresh_cached_forecast(config, forecast_paused);
+
+        if fresh {
+            let threshold_bytes = Self::red_threshold(config, sample.stats.total_bytes);
+            let rate = if forecast_paused {
+                Self::unobserved_rate(sample.stats.available_bytes, config)
+            } else {
+                let rate = self.rate_estimator.update_with_max_gap(
+                    sample.stats.available_bytes,
+                    sample.collected_at,
+                    threshold_bytes,
+                    max_gap,
+                );
+                self.observe_guard(
+                    sample.collected_at,
+                    sample.stats.available_bytes,
+                    threshold_bytes,
+                    &rate,
+                );
+                rate
+            };
+            self.last_observation = Some(MountObservation {
+                sample,
+                rate,
+                threshold_bytes,
+            });
+        }
+
+        MountSampleUpdate {
+            // The first observation is always fresh and seeds the history.
+            observation: self
+                .last_observation
+                .as_ref()
+                .expect("observed filesystem")
+                .clone(),
+            fresh,
+            forecast_fresh: fresh && !forecast_paused,
+            filesystem_changed,
+        }
+    }
+
+    fn prepare_ballast_forecast(&mut self, observed_at: Instant, config: &Config) -> bool {
+        if let Some(completed) = self.ballast_growth.completed_at
+            && self.forecast_reset_at.is_none_or(|reset| completed > reset)
+        {
+            self.interrupt_forecast(completed, config);
+        }
+        // Keep the cutoff even if discovery retires the pool or changes its
+        // aliases before a delayed native observation is delivered.
+        let growth = BallastGrowth {
+            active: self.ballast_growth.active,
+            completed_at: self.ballast_growth.completed_at.max(self.forecast_reset_at),
+        };
+        let forecast_paused = growth.obscures(observed_at);
+        if forecast_paused {
+            // Keep completed calibration evidence and the pre-job rate
+            // estimator until the receipt distinguishes growth from a no-op.
+            // Pending predictions cannot be labelled across our own writes.
+            self.last_guard_sample = None;
+            self.conformal.discard_pending();
+            self.prediction_scorecard.discard_pending();
+            self.guard.set_forecast(None);
+        }
+        forecast_paused
+    }
+
+    fn refresh_cached_forecast(&mut self, config: &Config, forecast_paused: bool) {
         // Apply the current boundary even when collection returns the same
         // cached sample immediately after reload. This changes a projection,
         // not the amount of calibration evidence supporting that projection.
         if let Some(previous) = self.last_observation.as_mut() {
             let threshold = Self::red_threshold(config, previous.sample.stats.total_bytes);
-            if self.forecast_needs_refresh || previous.threshold_bytes != threshold {
+            if forecast_paused {
+                previous.rate =
+                    Self::unobserved_rate(previous.sample.stats.available_bytes, config);
+                previous.threshold_bytes = threshold;
+            } else if self.forecast_needs_refresh || previous.threshold_bytes != threshold {
                 if previous.threshold_bytes != threshold {
                     self.last_guard_sample = None;
                     self.conformal.discard_pending();
@@ -4169,37 +4577,37 @@ impl MountMonitor {
             }
         }
         self.forecast_needs_refresh = false;
+    }
 
-        if fresh {
-            let threshold_bytes = Self::red_threshold(config, sample.stats.total_bytes);
-            let rate = self.rate_estimator.update_with_max_gap(
-                sample.stats.available_bytes,
-                sample.collected_at,
-                threshold_bytes,
-                max_gap,
-            );
-            self.observe_guard(
-                sample.collected_at,
-                sample.stats.available_bytes,
-                threshold_bytes,
-                &rate,
-            );
-            self.last_observation = Some(MountObservation {
-                sample,
-                rate,
-                threshold_bytes,
-            });
+    fn unobserved_rate(free_bytes: u64, config: &Config) -> RateEstimate {
+        RateEstimate {
+            bytes_per_second: 0.0,
+            forecast_rate_bytes_per_second: None,
+            acceleration: 0.0,
+            seconds_to_exhaustion: f64::INFINITY,
+            seconds_to_threshold: f64::INFINITY,
+            sample_count: 0,
+            confidence: 0.0,
+            trend: crate::monitor::ewma::Trend::Stable,
+            alpha_used: config.telemetry.ewma_base_alpha,
+            fallback_active: true,
+            burst_state: crate::monitor::ewma::BurstState::default(),
+            free_bytes,
         }
+    }
 
-        MountSampleUpdate {
-            // The first observation is always fresh and seeds the history.
-            observation: self
-                .last_observation
-                .as_ref()
-                .expect("observed filesystem")
-                .clone(),
-            fresh,
-            filesystem_changed,
+    /// A completed allocation may fall entirely between native samples. Do
+    /// not bridge that write into the next interval, even when its result was
+    /// an error or panic and the amount written is unknown.
+    fn interrupt_forecast(&mut self, completed_at: Instant, config: &Config) {
+        self.forecast_reset_at = Some(completed_at);
+        self.rate_estimator = Self::rate_estimator(config);
+        self.last_guard_sample = None;
+        self.conformal.discard_pending();
+        self.prediction_scorecard.discard_pending();
+        self.guard.set_forecast(None);
+        if let Some(previous) = self.last_observation.as_mut() {
+            previous.rate = Self::unobserved_rate(previous.sample.stats.available_bytes, config);
         }
     }
 
@@ -4321,6 +4729,11 @@ impl MountMonitor {
 
 // ──────────────────── main daemon struct ────────────────────
 
+struct MountRecoveryNotification {
+    event: NotificationEvent,
+    accepted: bool,
+}
+
 /// The monitoring daemon: orchestrates all sbh components.
 // Discovery, cleanup, swap pressure, and permission logging have independent lifecycles.
 #[allow(clippy::struct_excessive_bools)]
@@ -4368,6 +4781,12 @@ pub struct MonitoringDaemon {
     deferred_quarantine_recovery_incidents: Vec<RecoveryIncident>,
     /// One retained native recovery probe per mount, with a fixed global cap.
     recovery_probes: BackgroundProbes<RecoveryProbeKey>,
+    /// Read-only, bounded identity proofs for missing leaves of our journal.
+    journal_parent_observer: JournalParentObserver,
+    /// Recovery incidents stay eligible until every notification queue accepts
+    /// them. Keep accepted episodes for destination reloads, without relogging
+    /// the incident or repeating its reserve-release action.
+    recovery_notifications: HashMap<PathBuf, MountRecoveryNotification>,
     /// Policy transitions already logged as `policy_transition` events
     /// (a cursor into `PolicyEngine::transitions_total`).
     policy_transitions_seen: u64,
@@ -4432,7 +4851,8 @@ pub struct MonitoringDaemon {
     quarantine_sweeper: QuarantineSweeper,
     /// When each mount's `[SBH-FORECAST]` calibration line was last logged.
     last_forecast_log: HashMap<PathBuf, Instant>,
-    /// Bytes held in quarantine per mount, from the last sweep
+    /// Last complete quarantine inventory per mount. Missing entries are
+    /// unknown; an incomplete sweep invalidates an earlier known total.
     /// (`state.json` `reserve_state.quarantined_bytes`).
     quarantine_held: HashMap<PathBuf, u64>,
     special_locations: SpecialLocationRegistry,
@@ -4456,6 +4876,12 @@ pub struct MonitoringDaemon {
     ballast_releaser: BallastReleaser,
     /// One retained worker keeps reserve allocation off the pressure monitor.
     ballast_replenisher: BallastReplenisher,
+    /// Last possible reserve write per physical pool. Delayed native samples
+    /// must not seed a workload forecast from before that completion.
+    ballast_growth_completed: HashMap<PathBuf, Instant>,
+    /// Forecast-only routes survive retiring a mount binding until retained
+    /// native growth workers finish and discovery adopts their replacement.
+    ballast_growth_routes: HashMap<PathBuf, PathBuf>,
     /// Explicit operator work shares the pool exclusion and publication rules
     /// while retaining separate, bounded native workers.
     ballast_control: BallastControlWorkers,
@@ -4553,9 +4979,6 @@ pub struct MonitoringDaemon {
     /// Per-mount write-burst windows and the reserve they imply
     /// (bd-rc-master-ajg1.2.18), persisted beside `state.json`.
     burst_stats: BurstStats,
-    /// When the last scan pass completed and how long it took, so the next
-    /// deletion report can close a reaction-window cycle.
-    last_scan_completed: Option<(Instant, Duration)>,
     self_monitor: SelfMonitor,
     tick_throttle: AdaptiveTickThrottle,
     policy_engine: Arc<Mutex<PolicyEngine>>,
@@ -4659,6 +5082,9 @@ fn is_tmp_like_path(path: &Path) -> bool {
         || text.starts_with("/data/tmp/")
         || text == "/private/tmp"
         || text.starts_with("/private/tmp/")
+        // macOS's resolved spelling of /var/tmp, used by its scanner roots.
+        || text == "/private/var/tmp"
+        || text.starts_with("/private/var/tmp/")
         || crate::scanner::patterns::is_darwin_user_temp_path(path)
 }
 
@@ -5373,6 +5799,40 @@ fn dirty_under(dirty_roots: &BTreeSet<PathBuf>, path: &Path) -> bool {
     dirty_roots.contains(path) || dirty_roots.iter().any(|dirty| dirty.starts_with(path))
 }
 
+/// Adds every root of an event-scoped Green/Yellow pass that has had no whole
+/// walk under the current config, replacing its event paths. Absence of
+/// events proves nothing about a root never walked whole; walking it once
+/// gives a woken mount a verdict, so it parks instead of skipping every tick
+/// (bd-e4zs). `attempted` holds roots already walked whole, finished or not.
+fn with_unwalked_roots(
+    scoped: Vec<PathBuf>,
+    roots: &[PathBuf],
+    attempted: &HashSet<PathBuf>,
+) -> Vec<PathBuf> {
+    let unwalked: Vec<&PathBuf> = roots
+        .iter()
+        .filter(|root| !attempted.contains(*root))
+        .collect();
+    if unwalked.is_empty() {
+        return scoped;
+    }
+    let mut paths: Vec<PathBuf> = scoped
+        .into_iter()
+        .filter(|path| !unwalked.iter().any(|root| path.starts_with(root)))
+        .collect();
+    paths.extend(unwalked.into_iter().cloned());
+    paths
+}
+
+/// Whether a pass for `request` will walk every requested root whole. Under the
+/// v2 engine a Green/Yellow pass that is not forced, maintenance, predictive or a
+/// catalog probe walks only its dirty roots ([`v2_active_scan_paths`]). A root not
+/// yet walked under the current config is walked whole even then, but that pass
+/// is still paced as an event pass (bd-3hw8).
+fn request_walks_every_root(request: &ScanRequest, v2_engine: bool) -> bool {
+    !v2_engine || v2_active_scan_paths(request, &BTreeSet::new()).is_none()
+}
+
 fn v2_active_scan_paths(
     request: &ScanRequest,
     dirty_roots: &BTreeSet<PathBuf>,
@@ -5466,7 +5926,7 @@ enum PassStop {
     Wall,
     /// A live scan posture leaves broader discovery for a later pass.
     ScanPosture,
-    /// The forecast that admitted this pass expired or was withdrawn.
+    /// The scoring model changed or the pass's forecast permission expired.
     PolicyChanged,
     /// The daemon's measured CPU allowance for this pass (Q7).
     Cpu,
@@ -5480,7 +5940,7 @@ impl PassStop {
             Self::PrescanCpuShare => "prescan cpu share",
             Self::Wall => "scan wall budget",
             Self::ScanPosture => "restricted scan posture",
-            Self::PolicyChanged => "withdrawn predictive permission",
+            Self::PolicyChanged => "changed scoring or predictive policy",
             Self::Cpu => "daemon cpu budget",
         }
     }
@@ -5578,6 +6038,7 @@ struct PassLimits {
     cpu: PassCpuGuard,
     history: Option<Arc<SharedRegret>>,
     history_poll_at: Instant,
+    scoring_authority: Option<(ScoringConfig, Arc<SharedExecutorConfig>)>,
     predictive_authority: Option<(ScanRequest, Arc<SharedExecutorConfig>)>,
     policy_changed: bool,
     pace: Option<PaceControls>,
@@ -5603,6 +6064,7 @@ impl PassLimits {
             cpu,
             history: None,
             history_poll_at: scan_start,
+            scoring_authority: None,
             predictive_authority: None,
             policy_changed: false,
             pace: None,
@@ -5684,6 +6146,15 @@ impl PassLimits {
         self
     }
 
+    fn with_scoring_authority(
+        mut self,
+        scoring: &ScoringConfig,
+        config: &Arc<SharedExecutorConfig>,
+    ) -> Self {
+        self.scoring_authority = Some((scoring.clone(), Arc::clone(config)));
+        self
+    }
+
     fn with_predictive_authority(
         mut self,
         request: &ScanRequest,
@@ -5698,6 +6169,10 @@ impl PassLimits {
     /// Withdrawal stays latched for this pass. A fresh forecast belongs to a
     /// later request; it cannot turn interrupted work into a complete survey.
     fn policy_changed_at(&mut self, now: Instant) -> bool {
+        self.policy_changed |= self
+            .scoring_authority
+            .as_ref()
+            .is_some_and(|(scoring, config)| config.authorize_scoring_config(scoring).is_err());
         self.policy_changed |= self
             .predictive_authority
             .as_ref()
@@ -6616,6 +7091,9 @@ impl MonitoringDaemon {
         for path in self.target_tier.observation_paths() {
             push_unique_path(&mut paths, path);
         }
+        for path in CompressionRecoverySurfaces::from_config(&self.config).observation_paths() {
+            push_unique_path(&mut paths, path.clone());
+        }
         for path in &paths {
             let _ = self.fs_collector.collect_sample(path);
         }
@@ -6769,7 +7247,7 @@ impl MonitoringDaemon {
         let shared_executor_config = Arc::new(SharedExecutorConfig::new(
             config.scanner.dry_run,
             config.scanner.max_delete_batch,
-            config.scoring.min_score,
+            &config.scoring,
             config.scanner.repeat_deletion_base_cooldown_secs,
             config.scanner.repeat_deletion_max_cooldown_secs,
             config.scanner.quarantine_enabled,
@@ -6786,7 +7264,10 @@ impl MonitoringDaemon {
         *shared_executor_config.inode_pressure.write() = config.pressure.inodes.clone();
         *shared_executor_config.disk_pressure.write() = PidConfig::from(&config.pressure);
         let compress_tier =
-            CompressTier::with_first(Arc::clone(&shared_executor_config.compression_first));
+            CompressTier::with_first(Arc::clone(&shared_executor_config.compression_first))
+                .with_recovery_holds(Arc::clone(&shared_executor_config.recovery_holds));
+        let rch_staging = RchStagingTier::default()
+            .with_recovery_holds(Arc::clone(&shared_executor_config.recovery_holds));
 
         let shared_scoring_config = Arc::new(RwLock::new(config.scoring.clone()));
         let shared_scanner_config = Arc::new(RwLock::new(config.scanner.clone()));
@@ -6862,6 +7343,8 @@ impl MonitoringDaemon {
             .with_burst_secs(config.telemetry.cpu_budget_burst_secs),
         ));
 
+        let journal_parent_observer =
+            journal_parent_observer(Self::filesystem_observation_max_age(&config));
         let mut daemon = Self {
             config,
             platform,
@@ -6883,6 +7366,8 @@ impl MonitoringDaemon {
             deferred_worker_report: None,
             deferred_quarantine_recovery_incidents: Vec::new(),
             recovery_probes: BackgroundProbes::default(),
+            journal_parent_observer,
+            recovery_notifications: HashMap::new(),
             policy_transitions_seen: 0,
             floor_limited: HashSet::new(),
             reclaim_alerts: AlertThrottle::default(),
@@ -6919,8 +7404,12 @@ impl MonitoringDaemon {
             startup_pool_history,
             initial_provision: HashSet::new(),
             ballast_releaser: BallastReleaser::default(),
-            ballast_replenisher: BallastReplenisher::default(),
-            ballast_control: BallastControlWorkers::default(),
+            ballast_replenisher: BallastReplenisher::default()
+                .with_recovery_holds(Arc::clone(&shared_executor_config.recovery_holds)),
+            ballast_growth_completed: HashMap::new(),
+            ballast_growth_routes: HashMap::new(),
+            ballast_control: BallastControlWorkers::default()
+                .with_recovery_holds(Arc::clone(&shared_executor_config.recovery_holds)),
             ballast_reserve_monitor: BallastReserveMonitor::default(),
             ballast_refill_blockers: HashMap::new(),
             release_controller,
@@ -6960,7 +7449,7 @@ impl MonitoringDaemon {
             attribution_pressured_since: HashMap::new(),
             compress_tier,
             target_tier,
-            rch_staging: RchStagingTier::default(),
+            rch_staging,
             last_summary_report: Instant::now(),
             summary_scans: 0,
             summary_scan_timeouts: 0,
@@ -6976,7 +7465,6 @@ impl MonitoringDaemon {
             full_disk_access_granted_logged: false,
             process_io_history,
             burst_stats,
-            last_scan_completed: None,
             self_monitor,
             tick_throttle: AdaptiveTickThrottle::default(),
             control_tx,
@@ -7118,6 +7606,7 @@ impl MonitoringDaemon {
             .adopt_discovery_history(snapshot.release_controller);
         self.bootstrap_owner = Some(snapshot.owner);
         self.ballast_coordinator = snapshot.ballast_coordinator;
+        self.reconcile_ballast_growth_completed();
         self.ballast_reserve_monitor.invalidate_all();
         self.prime_filesystem_observations();
         // Keep initial discovery and its allocation hold active. A complete
@@ -7209,6 +7698,7 @@ impl MonitoringDaemon {
                     self.bootstrap_owner = None;
                 }
                 self.ballast_coordinator = snapshot.ballast_coordinator;
+                self.reconcile_ballast_growth_completed();
                 self.replace_special_locations(snapshot.special_locations);
                 self.invalidate_logging_ram_observations();
                 self.logging_placement = snapshot.logging_placement;
@@ -7506,21 +7996,64 @@ impl MonitoringDaemon {
     }
 
     fn publish_behavior_policy(&self) {
+        const DISK_LEVELS: [PressureLevel; 5] = [
+            PressureLevel::Green,
+            PressureLevel::Yellow,
+            PressureLevel::Orange,
+            PressureLevel::Red,
+            PressureLevel::Critical,
+        ];
+        // Revoke optional reserve writes at the memory event, including a
+        // Critical observation still waiting on behavior hysteresis. Emergency
+        // reserve release and explicit operator controls keep their own policy.
+        self.ballast_replenisher.observe_memory_pressure(
+            self.behavior_state.memory_level,
+            self.behavior_state.latest_memory_level(),
+        );
         let mode = self.action_behavior_mode();
         let observations = &self.pressure_observation_recovery;
         let gap_blocks_deletion = (observations.holds_recovery()
             || (observations.initialized && observations.observed_level.is_none()))
             && !behavior_allows_delete_dispatch(mode);
-        let previous_memory_level = self.shared_executor_config.behavior_policy.read().1;
+        // A direct-prune pass holds a filesystem's cleanup authority, which is
+        // the cell's cleanup action. A memory row that changes only scan,
+        // ballast or notify posture leaves that authority intact: the v0.6
+        // rows share one cleanup column, and revoking on every row change
+        // ended 4 of 7 trj passes in a day at brief Normal -> Warn PSI blips
+        // (bd-ayby).
+        let (previous_memory_level, previous_cleanup) = {
+            let published = self.shared_executor_config.behavior_policy.read();
+            (
+                published.1,
+                DISK_LEVELS.map(|level| published.0.mode_for(published.1, level).cleanup_action),
+            )
+        };
+        let cleanup_authority_changed = previous_memory_level != self.behavior_state.memory_level
+            && DISK_LEVELS
+                .into_iter()
+                .zip(previous_cleanup)
+                .any(|(level, previous)| {
+                    self.behavior_state
+                        .table()
+                        .mode_for(self.behavior_state.memory_level, level)
+                        .cleanup_action
+                        != previous
+                });
         let new_gap_veto = gap_blocks_deletion
             && !self
                 .shared_executor_config
                 .observation_gap_blocks_deletion
                 .load(Ordering::Acquire);
-        if previous_memory_level != self.behavior_state.memory_level || new_gap_veto {
-            // Neither a memory event nor newly unresolved pressure may leave
-            // an old direct-prune pass authorized until the next disk tick.
-            self.rch_staging.stop_running_pass();
+        if cleanup_authority_changed || new_gap_veto {
+            // Neither a memory event that changes cleanup authority nor newly
+            // unresolved pressure may leave an old direct-prune pass
+            // authorized until the next disk tick.
+            self.rch_staging
+                .stop_running_pass(if cleanup_authority_changed {
+                    "memory_level_changed"
+                } else {
+                    "observation_gap"
+                });
         }
         self.shared_executor_config.set_behavior_policy_mode(
             self.behavior_state.table(),
@@ -7799,8 +8332,14 @@ impl MonitoringDaemon {
             // Poll publication without resampling or accelerating the pressure
             // loop; queued state is never acknowledged as already on disk.
             if let Some(error) = self.self_monitor.poll_state_writes() {
-                eprintln!("[SBH-SELFMON] failed to publish state file: {error}");
-                self.note_failed_state_write(error.raw_os_error());
+                if crate::daemon::state_writer::is_publication_stall(&error) {
+                    eprintln!(
+                        "[SBH-SELFMON] state publication slow: {error} (not counted as a failed write)"
+                    );
+                } else {
+                    eprintln!("[SBH-SELFMON] failed to publish state file: {error}");
+                    self.note_failed_state_write(error.raw_os_error());
+                }
             }
             self.flush_state_replies();
             let Some(remaining) = deadline.checked_duration_since(now) else {
@@ -8269,6 +8808,7 @@ impl MonitoringDaemon {
                         .map_err(|error| error.to_string())
                 }
                 Err(_) => {
+                    self.interrupt_ballast_workload_windows(&completed.pool_mount);
                     self.ballast_coordinator
                         .invalidate_pool_inventory(&completed.pool_mount);
                     self.ballast_reserve_monitor
@@ -8794,36 +9334,50 @@ impl MonitoringDaemon {
                 .iter()
                 .find(|tick| tick.response.causing_mount == mount)
                 .and_then(|tick| tick.inode_pressure.clone());
-            let quarantined_bytes = self.quarantine_held.get(&mount).copied().unwrap_or(0);
+            let quarantined_bytes = self.quarantine_held.get(&mount).copied();
             let Some(pool) = inventory
                 .iter()
                 .find(|item| item.mount_point == mount && !item.skipped)
             else {
-                // No ballast pool here; the quarantine is still reserve.
-                let burst = self.burst_reserve(&mount, quarantined_bytes);
-                if quarantined_bytes > 0 || burst.is_some() {
-                    record.reserve_state = Some(ReserveState {
-                        present_bytes: 0,
-                        target_bytes: 0,
-                        horizon_minutes: None,
-                        floor_limited: false,
-                        quarantined_bytes,
-                        burst,
-                        release_efficiency: None,
-                    });
+                // Absence of a ballast pool says nothing about quarantine.
+                // Keep unknown inventory explicit instead of manufacturing 0.
+                let mut burst = self.burst_reserve(&mount, quarantined_bytes.unwrap_or(0));
+                if quarantined_bytes.is_none()
+                    && let Some(burst) = &mut burst
+                {
+                    burst.horizon_minutes = None;
                 }
+                record.reserve_state = Some(ReserveState {
+                    present_bytes: 0,
+                    target_bytes: 0,
+                    horizon_minutes: None,
+                    floor_limited: false,
+                    quarantined_bytes,
+                    burst,
+                    release_efficiency: None,
+                });
                 continue;
             };
             let rate = self.mount_rates.get(&mount).copied().unwrap_or(0.0);
             #[allow(clippy::cast_precision_loss)]
             let horizon_minutes = (rate > 0.0).then(|| pool.releasable_bytes as f64 / rate / 60.0);
+            let mut burst = self.burst_reserve(
+                &mount,
+                pool.releasable_bytes
+                    .saturating_add(quarantined_bytes.unwrap_or(0)),
+            );
+            if quarantined_bytes.is_none()
+                && let Some(burst) = &mut burst
+            {
+                burst.horizon_minutes = None;
+            }
             record.reserve_state = Some(ReserveState {
                 present_bytes: pool.releasable_bytes,
                 target_bytes: pool.configured_bytes,
                 horizon_minutes,
                 floor_limited: self.floor_limited.contains(&mount),
                 quarantined_bytes,
-                burst: self.burst_reserve(&mount, pool.releasable_bytes + quarantined_bytes),
+                burst,
                 release_efficiency: Some(self.release_controller.release_efficiency(&mount)),
             });
         }
@@ -8901,6 +9455,30 @@ impl MonitoringDaemon {
         }
     }
 
+    /// A stopped audit writer cannot be replaced while its native I/O may
+    /// still be alive. End this daemon run so the service manager can recover
+    /// the whole process; a requested stop always keeps its successful exit.
+    fn pre_pressure_lifecycle_exit(&self) -> Option<DaemonExit> {
+        if self.signal_handler.should_shutdown() {
+            return Some(DaemonExit::Requested);
+        }
+        let status = self.logger_handle.shutdown_status();
+        let supervisor = match self.logger_join.as_ref() {
+            None => "missing",
+            Some(handle) if handle.is_finished() => "finished",
+            Some(_) => "running",
+        };
+        if status == LoggerShutdownStatus::Running && supervisor == "running" {
+            return None;
+        }
+        Some(DaemonExit::WorkerFailure(SbhError::Runtime {
+            details: format!(
+                "activity logger unavailable: lifecycle={status:?}, supervisor={supervisor}; \
+                 stopping because cleanup audit admission is no longer reliable"
+            ),
+        }))
+    }
+
     /// Run the monitoring loop until shutdown is requested.
     ///
     /// This is the main entry point for `sbh daemon`.
@@ -8936,6 +9514,7 @@ impl MonitoringDaemon {
         let Some(initial_response) = self.first_pressure_response()? else {
             // Workers and channels do not exist yet: only the tail of the
             // shutdown sequence applies.
+            self.begin_shutdown();
             if let Err(error) = self.platform.service_manager().notify_stopping() {
                 eprintln!("[SBH-DAEMON] sd_notify STOPPING=1 failed: {error}");
             }
@@ -8951,6 +9530,7 @@ impl MonitoringDaemon {
         }
         let startup_monitor_tick = self.maybe_write_self_monitor_state(&initial_response);
         if startup_monitor_tick.should_exit_for_rss_hard_limit() {
+            self.begin_shutdown();
             // The state writer is asynchronous, so returning here would exit
             // before the fatal RSS sample reached the state file. Build (and
             // log) the error while the logger is alive, then run the tail of
@@ -9011,21 +9591,71 @@ impl MonitoringDaemon {
         self.watchdog.notify_now("startup complete");
 
         let mut last_health_check = Instant::now();
-        let mut shutdown_result = Ok(());
 
         // ──────── main monitoring loop ────────
-        loop {
+        let exit = loop {
             let tick_start = Instant::now();
-            self.watchdog.maybe_notify("tick start");
 
             // 1. Check shutdown signal.
             if self.signal_handler.should_shutdown() {
+                self.begin_shutdown();
                 eprintln!("[SBH-DAEMON] shutdown requested");
-                break;
+                break DaemonExit::Requested;
             }
+            self.watchdog.maybe_notify("tick start");
             self.poll_ballast_replenishment();
             self.poll_ballast_releases();
             self.drain_control_commands();
+
+            // Control commands may have requested shutdown after the first
+            // flag check. Check lifecycle before any pressure read: a total
+            // observation outage must not skip worker recovery indefinitely.
+            if let Some(exit) = self.pre_pressure_lifecycle_exit() {
+                // Revoke in-flight mutation before a diagnostic can block.
+                self.begin_shutdown();
+                eprintln!("[SBH-DAEMON] {}; stopping", exit.reason());
+                break exit;
+            }
+            if last_health_check.elapsed() >= THREAD_HEALTH_CHECK_INTERVAL {
+                last_health_check = Instant::now();
+                let health_result = scanner_health
+                    .respawn_if_finished("scanner", &mut scanner_join, || {
+                        self.scanner_heartbeat = ThreadHeartbeat::new("sbh-scanner");
+                        self.spawn_scanner_thread(
+                            scan_rx.clone(),
+                            del_tx.clone(),
+                            self.logger_handle.clone(),
+                            Arc::clone(&self.scanner_heartbeat),
+                            report_tx.clone(),
+                            index_feedback_rx.clone(),
+                        )
+                    })
+                    .and_then(|()| {
+                        executor_health.respawn_if_finished("executor", &mut executor_join, || {
+                            self.executor_heartbeat = ThreadHeartbeat::new("sbh-executor");
+                            self.spawn_executor_thread(
+                                del_rx.clone(),
+                                self.logger_handle.clone(),
+                                Arc::clone(&self.executor_heartbeat),
+                                report_tx.clone(),
+                                index_feedback_tx.clone(),
+                            )
+                        })
+                    });
+                if let Err(error) = health_result {
+                    let requested = self.signal_handler.should_shutdown();
+                    self.begin_shutdown();
+                    if requested {
+                        break DaemonExit::Requested;
+                    }
+                    self.logger_handle.send(ActivityEvent::Error {
+                        code: error.code().to_string(),
+                        message: error.to_string(),
+                    });
+                    eprintln!("[SBH-DAEMON] {error}; shutting down for service-manager recovery");
+                    break DaemonExit::WorkerFailure(error);
+                }
+            }
             self.poll_quota_notifications();
 
             // 2. Check config reload signal.
@@ -9053,15 +9683,20 @@ impl MonitoringDaemon {
                     // authority before any diagnostic or retry can block.
                     self.report_ballast_reserves_without_pressure(Instant::now());
                     let self_monitor_tick = self.maybe_write_pressure_state(None);
+                    if self_monitor_tick.should_exit_for_rss_hard_limit() {
+                        self.begin_shutdown();
+                    }
                     if !self_monitor_tick.state_write_failed {
                         self.flush_state_replies();
                     }
                     self.note_state_write_failure(self_monitor_tick);
                     if self_monitor_tick.should_exit_for_rss_hard_limit() {
-                        shutdown_result = Err(self.rss_hard_limit_error(self_monitor_tick));
-                        break;
+                        break DaemonExit::RssHardLimit(
+                            self.rss_hard_limit_error(self_monitor_tick),
+                        );
                     }
                     self.report_pressure_outage_alerts();
+                    self.retry_mount_recovery_notifications();
                     self.sleep_with_memory_pressure_events(
                         &memory_pressure_rx,
                         self.last_pressure_level,
@@ -9099,14 +9734,16 @@ impl MonitoringDaemon {
             // RSS breach should exit promptly for the service manager restart
             // path instead of spending another tick on scans or deletions.
             let self_monitor_tick = self.maybe_write_self_monitor_state(&response);
+            if self_monitor_tick.should_exit_for_rss_hard_limit() {
+                self.begin_shutdown();
+            }
             self.flush_state_replies();
             // Evidence that cannot be persisted must not keep driving
             // deletions: the policy engine decides what a failed state
             // write means (`policy.serialization_failure_action`).
             self.note_state_write_failure(self_monitor_tick);
             if self_monitor_tick.should_exit_for_rss_hard_limit() {
-                shutdown_result = Err(self.rss_hard_limit_error(self_monitor_tick));
-                break;
+                break DaemonExit::RssHardLimit(self.rss_hard_limit_error(self_monitor_tick));
             }
             self.watchdog.maybe_notify("io and state sampled");
 
@@ -9141,90 +9778,6 @@ impl MonitoringDaemon {
             self.queue_signal_scans(signaled, &operator_scan_responses, CONTROL_CHANNEL_CAP);
             self.refresh_operator_scans(&operator_scan_responses);
             self.wake_next_tick.forced_scan |= signaled;
-
-            // 10. Thread health check.
-            if last_health_check.elapsed() >= THREAD_HEALTH_CHECK_INTERVAL
-                && !self.signal_handler.should_shutdown()
-            {
-                last_health_check = Instant::now();
-
-                let scanner_dead = scanner_join
-                    .as_ref()
-                    .is_some_and(std::thread::JoinHandle::is_finished);
-                if scanner_dead {
-                    eprintln!("[SBH-DAEMON] scanner thread exited unexpectedly");
-                    if let Some(handle) = scanner_join.take() {
-                        let _ = handle.join();
-                    }
-                    if scanner_health.record_panic() {
-                        eprintln!("[SBH-DAEMON] respawning scanner thread");
-                        self.scanner_heartbeat = ThreadHeartbeat::new("sbh-scanner");
-                        match self.spawn_scanner_thread(
-                            scan_rx.clone(),
-                            del_tx.clone(),
-                            self.logger_handle.clone(),
-                            Arc::clone(&self.scanner_heartbeat),
-                            report_tx.clone(),
-                            index_feedback_rx.clone(),
-                        ) {
-                            Ok(handle) => scanner_join = Some(handle),
-                            Err(err) => {
-                                self.logger_handle.send(ActivityEvent::Error {
-                                    code: err.code().to_string(),
-                                    message: format!("failed to respawn scanner thread: {err}"),
-                                });
-                                eprintln!("[SBH-DAEMON] scanner respawn failed: {err}");
-                                break;
-                            }
-                        }
-                    } else {
-                        self.logger_handle.send(ActivityEvent::Error {
-                            code: "SBH-3900".to_string(),
-                            message: "scanner thread exceeded respawn limit".to_string(),
-                        });
-                        eprintln!("[SBH-DAEMON] scanner exceeded respawn limit, shutting down");
-                        break;
-                    }
-                }
-
-                let executor_dead = executor_join
-                    .as_ref()
-                    .is_some_and(std::thread::JoinHandle::is_finished);
-                if executor_dead {
-                    eprintln!("[SBH-DAEMON] executor thread exited unexpectedly");
-                    if let Some(handle) = executor_join.take() {
-                        let _ = handle.join();
-                    }
-                    if executor_health.record_panic() {
-                        eprintln!("[SBH-DAEMON] respawning executor thread");
-                        self.executor_heartbeat = ThreadHeartbeat::new("sbh-executor");
-                        match self.spawn_executor_thread(
-                            del_rx.clone(),
-                            self.logger_handle.clone(),
-                            Arc::clone(&self.executor_heartbeat),
-                            report_tx.clone(),
-                            index_feedback_tx.clone(),
-                        ) {
-                            Ok(handle) => executor_join = Some(handle),
-                            Err(err) => {
-                                self.logger_handle.send(ActivityEvent::Error {
-                                    code: err.code().to_string(),
-                                    message: format!("failed to respawn executor thread: {err}"),
-                                });
-                                eprintln!("[SBH-DAEMON] executor respawn failed: {err}");
-                                break;
-                            }
-                        }
-                    } else {
-                        self.logger_handle.send(ActivityEvent::Error {
-                            code: "SBH-3900".to_string(),
-                            message: "executor thread exceeded respawn limit".to_string(),
-                        });
-                        eprintln!("[SBH-DAEMON] executor exceeded respawn limit, shutting down");
-                        break;
-                    }
-                }
-            }
 
             // 11. Periodic summary report (every 5 minutes).
             if self.last_summary_report.elapsed() >= Duration::from_mins(5) {
@@ -9317,16 +9870,10 @@ impl MonitoringDaemon {
                 response.level,
                 throttle_decision.interval + budget_yield,
             );
-        }
+        };
 
         // ──────── shutdown sequence ────────
-        let exit_reason = if shutdown_result.is_err() {
-            "rss hard limit exceeded"
-        } else {
-            "clean shutdown"
-        };
-        self.shutdown(scan_tx, del_tx, scanner_join, executor_join, exit_reason);
-        shutdown_result
+        self.shutdown(scan_tx, del_tx, scanner_join, executor_join, exit)
     }
 
     // ──────────────────── helpers ────────────────────
@@ -9370,6 +9917,7 @@ impl MonitoringDaemon {
                             == Some(device)
                     })
             })
+            .or_else(|| self.compression_journal_parent_sample(incident))
             .map_or_else(Vec::new, |sample| {
                 if incident.device_id.is_none() {
                     let Some(device) =
@@ -9387,6 +9935,39 @@ impl MonitoringDaemon {
                 }
                 vec![sample.stats.mount_point]
             })
+    }
+
+    fn compression_journal_parent_sample(
+        &self,
+        incident: &RecoveryIncident,
+    ) -> Option<FsStatsSample> {
+        let surfaces = CompressionRecoverySurfaces::from_config(&self.config);
+        if !surfaces.permits_missing_journal_leaf(&incident.path) {
+            return None;
+        }
+        // The observer only reads native identity on retained workers. The
+        // monitor never canonicalizes/stats an unavailable journal itself.
+        let parent = self
+            .journal_parent_observer
+            .observe(&incident.path, false)
+            .ok()?;
+        if parent.collected_at < incident.failed_at {
+            return None;
+        }
+        let sample = self
+            .fs_collector
+            .collect_admission_sample(&parent.value.original)
+            .ok()?;
+        if sample.collected_at < incident.failed_at
+            || sample.query_directory() != Some(&parent.value)
+            || sample.mount_device_id() != Some(parent.value.identity.device_id)
+            || incident
+                .device_id
+                .is_some_and(|device| device != parent.value.identity.device_id)
+        {
+            return None;
+        }
+        Some(sample)
     }
 
     fn note_recovery_mounts(&mut self, mounts: Vec<PathBuf>) {
@@ -9453,6 +10034,12 @@ impl MonitoringDaemon {
             // fresh lookup resolves them; unrelated probes remain useful.
             let mounts = self.recovery_incident_mounts(incident);
             if !mounts.is_empty() {
+                // This drain may already have re-queued the same incident
+                // before its fresh lookup arrived. Recovery holds stay the
+                // source of truth and are republished on every drain.
+                self.pending_recovery_incidents.retain(|pending| {
+                    pending.path != incident.path || pending.device_id != incident.device_id
+                });
                 self.note_recovery_mounts(mounts);
                 return false;
             }
@@ -9474,6 +10061,21 @@ impl MonitoringDaemon {
     #[allow(clippy::too_many_lines)]
     fn drain_worker_reports(&mut self, reports: &Receiver<WorkerReport>) {
         self.resolve_pending_recovery_incidents();
+        // Direct tiers publish native failures before any report exists.
+        // Snapshot active unknown holds fairly without consuming them: if
+        // admission is full, the original hold remains available next tick.
+        let mut published: Vec<_> = self
+            .shared_executor_config
+            .recovery_holds
+            .unresolved_failures(MAX_PENDING_RECOVERY_INCIDENTS)
+            .into_iter()
+            .map(|(path, failed_at)| RecoveryIncident {
+                path,
+                device_id: None,
+                failed_at,
+            })
+            .collect();
+        self.admit_recovery_incidents(&mut published);
         while let Some(mut report) = self
             .deferred_worker_report
             .take()
@@ -9504,7 +10106,6 @@ impl MonitoringDaemon {
                     }
                     self.summary_candidates += candidates as u64;
                     self.self_monitor.record_scan(candidates, 0, duration);
-                    self.last_scan_completed = Some((Instant::now(), duration));
                     let now = Instant::now();
                     for stat in &root_stats {
                         stat.record_scheduler_feedback(&mut self.voi_scheduler, now);
@@ -9524,6 +10125,7 @@ impl MonitoringDaemon {
                     bytes_freed,
                     freed_basis,
                     bytes_freed_observed,
+                    reaction,
                     failed,
                     recovery_incidents: _,
                     failure_alarms,
@@ -9539,12 +10141,15 @@ impl MonitoringDaemon {
                     self.self_monitor.record_deletions(deleted, bytes_freed);
                     self.self_monitor
                         .record_freed_basis(freed_basis, bytes_freed_observed);
-                    if let Some((scan_completed_at, scan_duration)) =
-                        self.last_scan_completed.take()
+                    if let Some(reaction) = reaction
+                        && self
+                            .mount_monitors
+                            .get(reaction.scope.mount())
+                            .and_then(|monitor| monitor.last_observation.as_ref())
+                            .is_some_and(|observed| reaction.scope.matches_sample(&observed.sample))
+                        && let Some(cycle) = reaction.scope.accept_reaction(reaction.completed_at)
                     {
-                        let poll = Duration::from_millis(self.config.pressure.poll_interval_ms);
-                        self.burst_stats
-                            .record_cycle(poll + scan_duration + scan_completed_at.elapsed());
+                        self.burst_stats.record_cycle(reaction.scope.mount(), cycle);
                     }
                     for alarm in failure_alarms {
                         let message = format!(
@@ -9617,7 +10222,8 @@ impl MonitoringDaemon {
         self.ballast_releaser.cancel();
         self.ballast_refill_blockers.clear();
         self.quarantine_sweeper.cancel();
-        self.rch_staging.stop_running_pass();
+        self.rch_staging
+            .stop_running_pass("pressure_observations_lost");
         self.target_tier.withdraw_pressure();
         self.scan_now_queue.lock().withdraw_pressure();
         self.mount_responses.clear();
@@ -9662,6 +10268,12 @@ impl MonitoringDaemon {
         for path in &self.config.scanner.rch_staging_bases {
             push_unique_path(&mut paths, path.clone());
         }
+        // These remain observed after Recovery exits. Compression remembers
+        // globally monitored mounts and requires their fresh tick forever;
+        // incident-only seeds would otherwise strand a recovered own volume.
+        for path in CompressionRecoverySurfaces::from_config(&self.config).observation_paths() {
+            push_unique_path(&mut paths, path.clone());
+        }
         // A failed nested filesystem can be outside the ordinary observation
         // set. Keep its existing incident/recovery controller observable until
         // a fresh write probe decides whether it may resume.
@@ -9686,8 +10298,6 @@ impl MonitoringDaemon {
             }
         }
 
-        // Group paths by mount point to avoid redundant updates.
-        let mut stats_by_mount: HashMap<PathBuf, FsStatsSample> = HashMap::new();
         // Background observations refresh only when asked and expire after
         // `filesystem_observation_max_age`. After a sleep longer than that
         // (the tick throttle backs off to 30-60 s, the CPU budget adds up to
@@ -9703,41 +10313,7 @@ impl MonitoringDaemon {
         let (samples, waited) =
             self.fs_collector
                 .pressure_samples(&paths, PRESSURE_SAMPLE_GRACE, PRESSURE_SAMPLE_POLL);
-        let mut failures = Vec::new();
-        for (path, sample) in paths.iter().zip(samples) {
-            match sample {
-                Ok(sample) => {
-                    if !self
-                        .pressure_observation_recovery
-                        .observe_source(path, &sample)
-                    {
-                        let reason = format!(
-                            "{}: native observation predates newer query or filesystem evidence",
-                            path.display()
-                        );
-                        self.pressure_observation_recovery
-                            .fail_source(path, reason.clone());
-                        failures.push(reason);
-                        continue;
-                    }
-                    // Keep the newest native reading if configured roots share a mount.
-                    stats_by_mount
-                        .entry(sample.stats.mount_point.clone())
-                        .and_modify(|previous| {
-                            if sample.collected_at > previous.collected_at {
-                                *previous = sample.clone();
-                            }
-                        })
-                        .or_insert(sample);
-                }
-                Err(error) => {
-                    let reason = sample_failure(path, &error);
-                    self.pressure_observation_recovery
-                        .fail_source(path, reason.clone());
-                    failures.push(reason);
-                }
-            }
-        }
+        let (stats_by_mount, failures) = self.accept_pressure_samples(&paths, samples);
         // The wait is not the daemon's own work; the tick throttle excludes it.
         self.pressure_sample_wait = waited;
 
@@ -9754,6 +10330,93 @@ impl MonitoringDaemon {
                 }
                 other => other,
             })
+    }
+
+    /// Groups one tick's native readings by mount, keeping the newest when
+    /// configured roots share a mount, and records each query's freshness.
+    /// Returns the readings to evaluate and the failures to report.
+    fn accept_pressure_samples(
+        &mut self,
+        paths: &[PathBuf],
+        samples: Vec<Result<FsStatsSample>>,
+    ) -> (HashMap<PathBuf, FsStatsSample>, Vec<String>) {
+        fn keep_newest(
+            stats_by_mount: &mut HashMap<PathBuf, FsStatsSample>,
+            sample: FsStatsSample,
+        ) {
+            stats_by_mount
+                .entry(sample.stats.mount_point.clone())
+                .and_modify(|previous| {
+                    if sample.collected_at > previous.collected_at {
+                        *previous = sample.clone();
+                    }
+                })
+                .or_insert(sample);
+        }
+        let mut stats_by_mount: HashMap<PathBuf, FsStatsSample> = HashMap::new();
+        let mut failures = Vec::new();
+        let mut behind_alias = Vec::new();
+        for (path, sample) in paths.iter().zip(samples) {
+            match sample {
+                Ok(sample) => match self
+                    .pressure_observation_recovery
+                    .classify_source(path, &sample)
+                {
+                    SourceFreshness::Current => keep_newest(&mut stats_by_mount, sample),
+                    SourceFreshness::OlderThanAlias => behind_alias.push((path, sample)),
+                    SourceFreshness::Delayed => {
+                        let reason = format!(
+                            "{}: native observation predates newer query or filesystem evidence",
+                            path.display()
+                        );
+                        self.pressure_observation_recovery
+                            .fail_source(path, reason.clone());
+                        failures.push(reason);
+                    }
+                },
+                Err(error) => {
+                    let reason = sample_failure(path, &error);
+                    self.pressure_observation_recovery
+                        .fail_source(path, reason.clone());
+                    failures.push(reason);
+                }
+            }
+        }
+        // Bind aliases of one filesystem refresh their cached readings on
+        // their own schedules. A reading older only than another alias's
+        // already accepted one keeps its mount in this tick with this tick's
+        // newer counters for that filesystem. Dropping it took the mount out
+        // of the tick's responses, so an uncovered alert there alternated
+        // with "cleared" as the cache ages leapfrogged (bd-svk7). With no
+        // current reading of the filesystem this tick it still fails: an
+        // older reading never stands in for newer pressure. Only a reading
+        // of the same capacity lends its counters: a same-device mount with
+        // its own size (a quota directory) is a different capacity domain,
+        // and its size changing would read as a different filesystem.
+        for (path, sample) in behind_alias {
+            let key = PressureObservationKey::of(&sample);
+            let newer = stats_by_mount
+                .values()
+                .filter(|current| {
+                    current.collected_at > sample.collected_at
+                        && PressureObservationKey::of(current) == key
+                        && current.same_capacity_as(&sample)
+                })
+                .max_by_key(|current| current.collected_at)
+                .cloned();
+            if let Some(newer) = newer {
+                keep_newest(&mut stats_by_mount, sample.with_newer_counters_of(&newer));
+            } else {
+                let reason = format!(
+                    "{}: native observation predates newer query or filesystem evidence",
+                    path.display()
+                );
+                self.pressure_observation_recovery
+                    .fail_source(path, reason.clone());
+                failures.push(reason);
+            }
+        }
+        (stats_by_mount, failures)
     }
 
     /// Observation timestamps describe the filesystem; `now` describes the
@@ -9924,17 +10587,27 @@ impl MonitoringDaemon {
             {
                 mounts_changed = true;
             }
+            let previous = self
+                .mount_monitors
+                .get(&mount_path)
+                .and_then(|monitor| monitor.last_observation.as_ref());
+            let binding_changed =
+                previous.is_some_and(|old| !sample.same_mount_binding_as(&old.sample));
+            if binding_changed
+                && previous.is_some_and(|old| sample.collected_at > old.sample.collected_at)
+            {
+                self.retain_ballast_growth_routes(&mount_path);
+            }
+            let ballast_growth = self.ballast_growth_for_mount(&mount_path);
             let monitor = self
                 .mount_monitors
                 .entry(mount_path.clone())
                 .or_insert_with(|| MountMonitor::new(&self.config));
-            let binding_changed = monitor
-                .last_observation
-                .as_ref()
-                .is_some_and(|old| !sample.same_mount_binding_as(&old.sample));
+            monitor.ballast_growth = ballast_growth;
             let MountSampleUpdate {
                 observation,
                 fresh,
+                forecast_fresh,
                 filesystem_changed,
             } = monitor.observe_filesystem(sample, &self.config);
             let MountObservation {
@@ -9944,6 +10617,10 @@ impl MonitoringDaemon {
             } = observation;
             let stats = &sample.stats;
             if filesystem_changed {
+                // A finished worker may still be waiting for its poll. Retire
+                // its generation before it can republish the old inventory.
+                self.quarantine_sweeper.cancel();
+                self.quarantine_held.remove(&mount_path);
                 self.shared_executor_config
                     .predictive_reclaim
                     .write()
@@ -9973,6 +10650,8 @@ impl MonitoringDaemon {
                 self.ballast_reserve_monitor.invalidate(&pool_mount);
                 self.release_controller.reset_effectiveness(&pool_mount);
                 self.mount_controllers.remove(&mount_path);
+                self.recovery_notifications.remove(&mount_path);
+                self.notification_manager.forget_mount_recovery(&mount_path);
                 self.pending_recovery.remove(&mount_path);
                 self.recovery_probes.cancel_mount(&mount_path);
                 self.catalog_root_cache.remove(&mount_path);
@@ -10084,7 +10763,7 @@ impl MonitoringDaemon {
                 worst_filesystem_level = response.level;
                 worst_filesystem_urgency = response.urgency;
                 worst_guard_diag = Some(guard_diag);
-                worst_guard_fresh = fresh;
+                worst_guard_fresh = forecast_fresh;
             }
             let filesystem_response = response.clone();
 
@@ -10093,7 +10772,7 @@ impl MonitoringDaemon {
             let observation_recent = now
                 .checked_duration_since(sample.collected_at)
                 .is_some_and(|age| age <= prediction_max_gap);
-            if fresh {
+            if forecast_fresh {
                 if observation_recent {
                     monitor.prediction_scorecard.observe(
                         sample.collected_at,
@@ -10253,7 +10932,7 @@ impl MonitoringDaemon {
             }
             let imminent_danger = matches!(pred_action, PredictiveAction::ImminentDanger { .. });
 
-            if fresh && observation_recent && !self.last_tick_cleanup_ran {
+            if forecast_fresh && observation_recent && !self.last_tick_cleanup_ran {
                 // The action's calibrated/burst-adjusted runway is time to
                 // full. The existing success criterion is danger reached
                 // (Red or worse) within that runway, not full exhaustion.
@@ -10291,11 +10970,7 @@ impl MonitoringDaemon {
             // Native sample times, not cache-hit ticks, delimit the measured
             // peak-growth windows used for reserve sizing.
             if fresh {
-                self.burst_stats.observe(
-                    &mount_path,
-                    sample.collected_at,
-                    stats.total_bytes.saturating_sub(stats.available_bytes),
-                );
+                self.observe_burst_sample(&mount_path, &sample);
             }
             self.pressure_observation_recovery
                 .observe_level(&sample, response.level);
@@ -10514,6 +11189,7 @@ impl MonitoringDaemon {
         catalog: &[ExpandedCatalogRoot],
         cross_device_fallback: bool,
     ) -> Option<bool> {
+        let compression = CompressionRecoverySurfaces::from_config(&self.config);
         if !self.fs_collector.is_background() {
             let device = crate::scanner::walker::identity_for_path(mount, false)
                 .ok()?
@@ -10529,7 +11205,7 @@ impl MonitoringDaemon {
                 catalog,
                 cross_device_fallback,
                 &self.config.scanner,
-            );
+            ) || compression.probe_writable(mount, &self.config.scanner, || true);
             return Some(
                 success
                     && self
@@ -10561,6 +11237,7 @@ impl MonitoringDaemon {
             roots: roots.to_vec(),
             catalog_paths: catalog.iter().map(|root| root.path.clone()).collect(),
             cross_device_fallback,
+            compression,
         };
         let scanner = self.config.scanner.clone();
         let platform = Arc::clone(&self.platform);
@@ -10568,6 +11245,7 @@ impl MonitoringDaemon {
         let roots = key.roots.clone();
         let catalog = catalog.to_vec();
         let generation = key.generation;
+        let compression = key.compression.clone();
         let result = self.recovery_probes.poll_or_start(
             mount,
             key,
@@ -10575,7 +11253,7 @@ impl MonitoringDaemon {
             self.signal_handler.shutdown_token(),
             move |permit| {
                 catalog_mount_matches(&binding, platform.as_ref())
-                    && probe_mount_writable_guarded(
+                    && (probe_mount_writable_guarded(
                         &binding.mount,
                         ballast_dir.as_deref(),
                         &roots,
@@ -10583,7 +11261,8 @@ impl MonitoringDaemon {
                         cross_device_fallback,
                         &scanner,
                         || permit.allowed(),
-                    )
+                    ) || compression
+                        .probe_writable(&binding.mount, &scanner, || permit.allowed()))
                     && catalog_mount_matches(&binding, platform.as_ref())
             },
         );
@@ -11124,6 +11803,8 @@ impl MonitoringDaemon {
             }
         }
 
+        self.retry_mount_recovery_notifications();
+
         // Collect predictive reserve intents at every physical level before
         // starting workers or same-pool cleanup. Yellow's ordinary behavior
         // cell may hold ballast even when this mount's own forecast is imminent.
@@ -11176,6 +11857,10 @@ impl MonitoringDaemon {
                     BallastRefillBlocker::AutoProvisionDisabled,
                 ),
                 (
+                    self.ballast_replenisher.memory_suppressed(),
+                    BallastRefillBlocker::MemoryPressure,
+                ),
+                (
                     self.config.policy.kill_switch,
                     BallastRefillBlocker::KillSwitch,
                 ),
@@ -11191,6 +11876,7 @@ impl MonitoringDaemon {
             }
         }
         let global_refill_blocked = !self.config.ballast.auto_provision
+            || self.ballast_replenisher.memory_suppressed()
             || self.config.policy.kill_switch
             || self.config.scanner.dry_run
             || self.signal_handler.should_shutdown()
@@ -11235,15 +11921,7 @@ impl MonitoringDaemon {
         // Ballast workers have a finite first chance before new same-pool
         // scans. Refresh compression holds even when that tier is stopping,
         // so live emergencies release older batches scored at a lower level.
-        let mount_levels: HashMap<PathBuf, PressureLevel> = responses
-            .iter()
-            .map(|tick| {
-                (
-                    tick.filesystem_response.causing_mount.clone(),
-                    tick.filesystem_response.level,
-                )
-            })
-            .collect();
+        let mount_levels = self.compression_tier_levels(&responses);
         self.shared_executor_config
             .compression_first
             .update_levels(&mount_levels);
@@ -11643,6 +12321,50 @@ impl MonitoringDaemon {
             .cloned()
     }
 
+    /// Native recovery holds can arrive before the worker's receipt, and a
+    /// controller may retain Recovery after its original path is no longer
+    /// sampled. All aliases of its reserve must retain that restriction.
+    fn filesystem_in_recovery(&self, tick: &MountTickResponse) -> bool {
+        let mount = &tick.filesystem_response.causing_mount;
+        if self
+            .shared_executor_config
+            .recovery_holds
+            .blocks(mount, tick.device_id)
+        {
+            return true;
+        }
+        let pool = self.pool_mount(mount);
+        self.pending_recovery
+            .iter()
+            .any(|pending| self.pool_mount(pending) == pool)
+            || self.mount_controllers.iter().any(|(observed, controller)| {
+                controller.state() == MountState::Recovery && self.pool_mount(observed) == pool
+            })
+    }
+
+    /// Keep recovering mounts in the compression monitor's observed scope,
+    /// but withdraw their rewrite authority. Omitting them could let a first
+    /// root probe mistake one for an independently monitored compression root.
+    /// This local scheduling view never changes the reported physical pressure.
+    fn compression_tier_levels(
+        &self,
+        responses: &[MountTickResponse],
+    ) -> HashMap<PathBuf, PressureLevel> {
+        responses
+            .iter()
+            .map(|tick| {
+                (
+                    tick.filesystem_response.causing_mount.clone(),
+                    if self.filesystem_in_recovery(tick) {
+                        PressureLevel::Green
+                    } else {
+                        tick.filesystem_response.level
+                    },
+                )
+            })
+            .collect()
+    }
+
     /// Dedicated cleanup tiers do not carry RAM relief's finite allowance or
     /// live swap checks. Admit them only from this tick's filesystem pressure,
     /// preserving its level and urgency even when backing pressure raises the
@@ -11657,9 +12379,11 @@ impl MonitoringDaemon {
             .filter(|tick| {
                 // These tiers have no RAM/inode exception. A pressured peer
                 // cannot authorize direct pruning through a held local cell.
-                self.shared_executor_config
-                    .dispatch_certainty_for(tick.filesystem_response.level, false, false)
-                    .is_ok()
+                !self.filesystem_in_recovery(tick)
+                    && self
+                        .shared_executor_config
+                        .dispatch_certainty_for(tick.filesystem_response.level, false, false)
+                        .is_ok()
                     && !self.shared_executor_config.compression_first.defers_mount(
                         &tick.filesystem_response.causing_mount,
                         tick.filesystem_response.level,
@@ -12036,11 +12760,42 @@ impl MonitoringDaemon {
             code: "SBH-2004".to_string(),
             message: message.clone(),
         });
-        self.notification_manager.notify(&NotificationEvent::Error {
-            code: "SBH-2004".to_string(),
-            message,
-        });
+        self.notification_manager.forget_mount_recovery(mount);
+        self.recovery_notifications.insert(
+            mount.to_path_buf(),
+            MountRecoveryNotification {
+                event: NotificationEvent::Error {
+                    code: "SBH-2004".to_string(),
+                    message,
+                },
+                accepted: false,
+            },
+        );
         released
+    }
+
+    /// Missing samples do not prove recovery. The controller's confirmed
+    /// transition retires its episode; retries only enqueue its original alert.
+    fn retry_mount_recovery_notifications(&mut self) {
+        use crate::daemon::notifications::NotificationDispatchOutcome;
+
+        self.recovery_notifications.retain(|mount, notification| {
+            if !self
+                .mount_controllers
+                .get(mount)
+                .is_some_and(|controller| controller.state() == MountState::Recovery)
+            {
+                self.notification_manager.forget_mount_recovery(mount);
+                return false;
+            }
+            if !notification.accepted {
+                notification.accepted = self
+                    .notification_manager
+                    .notify_mount_recovery(mount, &notification.event)
+                    == NotificationDispatchOutcome::Accepted;
+            }
+            true
+        });
     }
 
     /// Recovery may outlive a busy pool lock or an initially empty inventory.
@@ -12090,7 +12845,9 @@ impl MonitoringDaemon {
             };
             let (found, complete) = found_by_mount.entry(stats.mount_point).or_insert((0, true));
             *found = found.saturating_add(stat.candidates_found);
-            *complete &= stat.coverage_complete;
+            // A root unchanged since its complete walk has nothing new to
+            // find, which is enough for the mount's verdict (bd-e4zs).
+            *complete &= stat.coverage_complete || stat.unchanged_since_walk;
         }
         for (mount, (found, complete)) in found_by_mount {
             if found == 0 && (!complete || unresolved_root) {
@@ -12133,6 +12890,68 @@ impl MonitoringDaemon {
             .map_or_else(|| mount.to_path_buf(), |pool| pool.mount_point.clone())
     }
 
+    fn ballast_growth_for_mount(&self, mount: &Path) -> BallastGrowth {
+        let pool = self.ballast_workload_pool_mount(mount);
+        BallastGrowth {
+            // A cancelled or finished-but-unpolled native job retains its
+            // slot. It can still have written before returning its receipt.
+            active: self.ballast_replenisher.busy_mount(&pool)
+                || self.ballast_control.busy_mount(&pool),
+            completed_at: self.ballast_growth_completed.get(&pool).copied(),
+        }
+    }
+
+    fn reconcile_ballast_growth_completed(&mut self) {
+        // Discovery can choose another writable alias as a physical pool's
+        // owner. Carry its cutoff to the new key, including for observers
+        // first created after the handoff, and retire absent pools.
+        let retained_routes = std::mem::take(&mut self.ballast_growth_routes);
+        for (previous, completed) in std::mem::take(&mut self.ballast_growth_completed) {
+            let current_pools: HashSet<_> = std::iter::once(previous.as_path())
+                .chain(
+                    retained_routes
+                        .iter()
+                        .filter_map(|(alias, pool)| (pool == &previous).then_some(alias.as_path())),
+                )
+                .filter_map(|mount| self.ballast_coordinator.pool_for_mount(mount))
+                .map(|pool| pool.mount_point.clone())
+                .collect();
+            for pool in current_pools {
+                self.ballast_growth_completed
+                    .entry(pool)
+                    .and_modify(|cutoff| *cutoff = (*cutoff).max(completed))
+                    .or_insert(completed);
+            }
+        }
+    }
+
+    fn ballast_workload_pool_mount(&self, mount: &Path) -> PathBuf {
+        self.ballast_growth_routes
+            .get(mount)
+            .cloned()
+            .unwrap_or_else(|| self.pool_mount(mount))
+    }
+
+    fn retain_ballast_growth_routes(&mut self, mount: &Path) {
+        let pool = self.pool_mount(mount);
+        if !self.ballast_replenisher.busy_mount(&pool)
+            && !self.ballast_control.busy_mount(&pool)
+            && !self.ballast_growth_completed.contains_key(&pool)
+        {
+            return;
+        }
+        // Cancellation cannot stop a syscall already in progress. Preserve
+        // every known alias before retiring its actuator route, including an
+        // alias whose first pressure reading has not arrived yet.
+        for (alias, owner) in self.ballast_coordinator.mount_pool_routes() {
+            if owner == pool.as_path() {
+                self.ballast_growth_routes
+                    .entry(alias.to_path_buf())
+                    .or_insert_with(|| pool.clone());
+            }
+        }
+    }
+
     /// Reuse a current observer's count to notice externally provisioned
     /// reserve without native inventory work on every pressure tick. Keep
     /// cached actuator inventory only when no current observation exists.
@@ -12158,6 +12977,87 @@ impl MonitoringDaemon {
         }
     }
 
+    /// Learn workload growth only outside our own reserve allocations. Busy
+    /// workers retain their slots even after cancellation; a delayed native
+    /// result must not turn ballast writes into demand for more ballast.
+    fn observe_burst_sample(&mut self, mount: &Path, sample: &FsStatsSample) {
+        let pool = self.ballast_workload_pool_mount(mount);
+        if self.ballast_replenisher.busy_mount(&pool) || self.ballast_control.busy_mount(&pool) {
+            // Pause until the receipt says whether any growth happened. A
+            // proved no-op must not erase a window on each full-pool check.
+            return;
+        }
+        self.burst_stats.observe_with_max_gap(
+            mount,
+            sample.collected_at,
+            sample
+                .stats
+                .total_bytes
+                .saturating_sub(sample.stats.available_bytes),
+            Self::filesystem_observation_max_age(&self.config),
+        );
+    }
+
+    /// An allocation can finish entirely between pressure samples. Invalidate
+    /// unfinished reserve-sizing and predictive trajectories on every alias,
+    /// then require a baseline collected after completion, including when the
+    /// worker failed or panicked. Completed calibration outcomes survive.
+    fn interrupt_ballast_workload_windows(&mut self, pool: &Path) {
+        let mounts: HashSet<_> = self
+            .burst_stats
+            .mounts()
+            .map(|(mount, _)| mount)
+            .chain(self.mount_monitors.keys().map(PathBuf::as_path))
+            .chain(self.ballast_growth_routes.keys().map(PathBuf::as_path))
+            .chain(self.last_special_scan.values().filter_map(|scan| {
+                scan.observation
+                    .as_ref()
+                    .map(|sample| sample.stats.mount_point.as_path())
+            }))
+            .filter(|mount| self.ballast_workload_pool_mount(mount) == pool)
+            .map(Path::to_path_buf)
+            .chain(std::iter::once(pool.to_path_buf()))
+            .collect();
+        let now = Instant::now();
+        self.ballast_growth_completed
+            .insert(pool.to_path_buf(), now);
+        for mount in mounts {
+            self.burst_stats.interrupt_window(&mount, now);
+            if let Some(monitor) = self.mount_monitors.get_mut(&mount) {
+                monitor.interrupt_forecast(now, &self.config);
+            }
+            self.shared_executor_config
+                .predictive_reclaim
+                .write()
+                .revoke_mount(&mount);
+            self.special_rates.interrupt_mount(&mount, now);
+        }
+    }
+
+    /// The configured size remains a minimum. Completed burst windows can
+    /// raise a physical pool's live target, using the largest estimate among
+    /// aliases rather than summing several views of the same filesystem.
+    fn refresh_burst_reserve_target(&mut self, pool: &Path) {
+        let Some(file_size) = self
+            .ballast_coordinator
+            .pool_for_mount(pool)
+            .map(crate::ballast::coordinator::BallastPool::file_size_bytes)
+        else {
+            return;
+        };
+        let target = self
+            .burst_stats
+            .mounts()
+            .filter(|(mount, _)| self.pool_mount(mount) == pool)
+            .filter_map(|(mount, _)| self.burst_stats.automatic_estimate(mount, file_size))
+            .map(|estimate| estimate.bytes)
+            .max();
+        if target.is_some_and(|bytes| self.ballast_coordinator.raise_reserve_target(pool, bytes)) {
+            self.ballast_reserve_monitor.invalidate(pool);
+            self.self_monitor.force_next_write();
+        }
+    }
+
     /// Admit one background reserve validation/refill after the pool's cooldown.
     /// Returns whether the worker started, never speculative creation credit.
     fn maybe_replenish_pool(
@@ -12170,6 +13070,7 @@ impl MonitoringDaemon {
         // the initial startup fill. Explicit operator commands use their own
         // worker and remain available while automatic provisioning is disabled.
         if !self.config.ballast.auto_provision
+            || self.ballast_replenisher.memory_suppressed()
             || self.ballast_replenisher.at_capacity()
             || self.config.policy.kill_switch
             || self.config.scanner.dry_run
@@ -12194,6 +13095,7 @@ impl MonitoringDaemon {
                 .push(BallastRefillBlocker::WorkerBusy);
             return false;
         }
+        self.refresh_burst_reserve_target(&pool_mount);
         let Some(pool) = self.ballast_coordinator.pool_for_mount(&pool_mount) else {
             return false;
         };
@@ -12246,6 +13148,7 @@ impl MonitoringDaemon {
         while let Some((mount, completed)) = self.ballast_replenisher.poll() {
             self.initial_provision.remove(&mount);
             let Ok((task, result)) = completed else {
+                self.interrupt_ballast_workload_windows(&mount);
                 eprintln!(
                     "[SBH-BALLAST] refill worker panicked; the next paced attempt will revalidate the pool"
                 );
@@ -12263,6 +13166,12 @@ impl MonitoringDaemon {
         result: &Result<ProvisionReport>,
     ) {
         let pool_mount = task.mount().to_path_buf();
+        if !result
+            .as_ref()
+            .is_ok_and(|report| report.files_created == 0 && report.errors.is_empty())
+        {
+            self.interrupt_ballast_workload_windows(&pool_mount);
+        }
         let initial = task.is_initial_provision();
         let observation = task.inventory_observation();
         let current = self.ballast_coordinator.finish_replenishment(task);
@@ -12939,8 +13848,24 @@ impl MonitoringDaemon {
         scan_tx: &Sender<ScanRequest>,
         scan_rx: &Receiver<ScanRequest>,
         response: &crate::monitor::pid::PressureResponse,
-        request: ScanRequest,
+        mut request: ScanRequest,
     ) -> ScanEnqueueStatus {
+        let record_reaction = !request.maintenance
+            && !request.force_full_scan
+            && request.scan_now.is_none()
+            && !request.has_resource_reclaim()
+            && (request.pressure_level >= PressureLevel::Yellow
+                || request.predictive_reclaim.is_some());
+        if let Some(scope) = request.filesystem_reclaim.as_mut() {
+            let scope = Arc::make_mut(scope);
+            scope.forget_reaction();
+            if record_reaction {
+                scope.start_reaction(
+                    Instant::now(),
+                    Duration::from_millis(self.config.pressure.poll_interval_ms),
+                );
+            }
+        }
         let replace_on_full = response.level >= PressureLevel::Red || response.urgency >= 0.90;
         let status = enqueue_scan_request(scan_tx, scan_rx, request, replace_on_full);
         if matches!(
@@ -13113,6 +14038,9 @@ impl MonitoringDaemon {
         self.pressure_notifications.rearm_notifications();
         self.quota_notifications.rearm_notifications();
         self.last_reclaim_notify.clear();
+        for notification in self.recovery_notifications.values_mut() {
+            notification.accepted = false;
+        }
         for (notified, _) in self.last_special_notify.values_mut() {
             *notified = PressureLevel::Green;
         }
@@ -13377,6 +14305,7 @@ impl MonitoringDaemon {
             };
             let stats = &sample.stats;
 
+            let ballast_growth = self.ballast_growth_for_mount(&stats.mount_point);
             let scan = self
                 .last_special_scan
                 .entry(location.path.clone())
@@ -13415,6 +14344,7 @@ impl MonitoringDaemon {
                 Instant::now(),
                 Duration::from_millis(self.config.pressure.poll_interval_ms.max(1)),
                 &self.config.telemetry,
+                ballast_growth.obscures(sample.collected_at),
             ) else {
                 continue;
             };
@@ -13571,9 +14501,22 @@ impl MonitoringDaemon {
                 match enqueue_scan_request(scan_tx, scan_rx, request, true) {
                     ScanEnqueueStatus::Queued | ScanEnqueueStatus::ReplacedStale => {}
                     ScanEnqueueStatus::DeferredFull => {
-                        eprintln!(
-                            "[SBH-DAEMON] scan channel full (special location trigger), deferred"
-                        );
+                        // A pass is already queued; this repeats every tick
+                        // while a special location stays low (1602 lines in
+                        // 10 h on one host). Log as the main path does.
+                        let now = Instant::now();
+                        if self
+                            .last_scan_channel_warn
+                            .is_none_or(|last| now.duration_since(last) >= Duration::from_hours(1))
+                        {
+                            let suppressed = std::mem::take(&mut self.scan_channel_warn_suppressed);
+                            self.last_scan_channel_warn = Some(now);
+                            eprintln!(
+                                "[SBH-DAEMON] scan channel full (special location trigger), deferred ({suppressed} earlier deferrals since last log)"
+                            );
+                        } else {
+                            self.scan_channel_warn_suppressed += 1;
+                        }
                     }
                     ScanEnqueueStatus::Disconnected => {
                         eprintln!(
@@ -13609,6 +14552,10 @@ impl MonitoringDaemon {
             (
                 !self.config.ballast.auto_provision,
                 BallastRefillBlocker::AutoProvisionDisabled,
+            ),
+            (
+                self.ballast_replenisher.memory_suppressed(),
+                BallastRefillBlocker::MemoryPressure,
             ),
             (
                 self.config.policy.kill_switch,
@@ -13793,6 +14740,29 @@ impl MonitoringDaemon {
     #[allow(clippy::too_many_lines)]
     fn apply_config_reload(&mut self, loaded: Result<Config>) {
         let validated = loaded.and_then(|requested| {
+            if !requested.unknown_keys.is_empty() {
+                let keys = requested
+                    .unknown_keys
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                // A typo in strict_config itself must not turn off the running
+                // daemon's protection. A clean reload can still disable it.
+                if self.config.core.strict_config || requested.core.strict_config {
+                    return Err(SbhError::InvalidConfig {
+                        details: format!("strict config reload rejected: {keys}"),
+                    });
+                }
+                // Unknown keys are omitted from stable_hash. Report them even
+                // when every recognized setting is unchanged.
+                let message = format!("config reload ignored {keys}");
+                eprintln!("[SBH-CONFIG] {message}");
+                self.logger_handle.send(ActivityEvent::Warning {
+                    code: "SBH-1001".into(),
+                    message,
+                });
+            }
             self.validate_reload_bindings(&requested)?;
             Ok(requested)
         });
@@ -13804,11 +14774,20 @@ impl MonitoringDaemon {
                 if old_hash == new_hash {
                     eprintln!("[SBH-DAEMON] config unchanged, skipping reload");
                 } else {
+                    // Revoke verdicts from a replaced model before reload
+                    // waits on worker locks or filesystem rediscovery.
+                    self.shared_executor_config
+                        .set_scoring_config(&new_config.scoring);
                     // A rewritten root or new protection takes effect before
                     // ballast rediscovery can block in native filesystem I/O.
                     // Keep occupied observation workers accounted for, while
                     // rejecting any result started under the old config.
                     self.recovery_probes.cancel_all();
+                    self.journal_parent_observer.invalidate();
+                    let recovery_max_age = Self::filesystem_observation_max_age(&new_config);
+                    self.journal_parent_observer.set_max_age(recovery_max_age);
+                    self.journal_parent_observer
+                        .set_refresh_after(recovery_max_age / 2);
                     self.fs_collector.invalidate_observations();
                     self.invalidate_logging_ram_observations();
                     self.invalidate_catalog_observations(&new_config);
@@ -13832,6 +14811,7 @@ impl MonitoringDaemon {
                             SpecialLocationRegistry::from_mounts(Vec::new(), &[]);
                     }
                     self.quarantine_sweeper.cancel();
+                    self.quarantine_held.clear();
                     self.compress_tier.update_config(&new_config);
                     // Update components that can be reconfigured at runtime.
                     self.scoring_engine = ScoringEngine::from_config(
@@ -13864,8 +14844,6 @@ impl MonitoringDaemon {
                         .max_batch_size
                         .store(new_config.scanner.max_delete_batch, Ordering::Relaxed);
                     self.shared_executor_config
-                        .set_min_score(new_config.scoring.min_score);
-                    self.shared_executor_config
                         .predictive_reclaim
                         .write()
                         .update(&new_config.pressure.prediction, &new_config.scoring);
@@ -13877,13 +14855,12 @@ impl MonitoringDaemon {
                         new_config.scanner.repeat_deletion_max_cooldown_secs,
                         Ordering::Relaxed,
                     );
-                    self.shared_executor_config
-                        .quarantine_enabled
-                        .store(new_config.scanner.quarantine_enabled, Ordering::Relaxed);
-                    self.shared_executor_config.quarantine_ttl_secs.store(
-                        new_config.scanner.quarantine_ttl_hours.saturating_mul(3600),
-                        Ordering::Relaxed,
-                    );
+                    *self.shared_executor_config.quarantine_retention.write() =
+                        new_config.scanner.quarantine_enabled.then(|| {
+                            Duration::from_secs(
+                                new_config.scanner.quarantine_ttl_hours.saturating_mul(3600),
+                            )
+                        });
                     self.shared_executor_config.set_planner(
                         new_config.scoring.batch_risk_budget_by_level,
                         new_config.scoring.false_positive_loss,
@@ -14001,6 +14978,7 @@ impl MonitoringDaemon {
                         ) {
                             Ok(coordinator) => {
                                 self.ballast_coordinator = coordinator;
+                                self.reconcile_ballast_growth_completed();
                                 self.ballast_coordinator.set_provision_floor_rule(
                                     self.config.ballast_provision_floor(),
                                 );
@@ -14162,8 +15140,14 @@ impl MonitoringDaemon {
             // over delayed delivery of the same incident.
             self.admit_recovery_incidents(&mut completed.recovery_incidents);
             self.deferred_quarantine_recovery_incidents = completed.recovery_incidents;
-            if let Some(bytes) = completed.held_bytes {
-                self.quarantine_held.insert(completed.mount, bytes);
+            for (mount, held) in std::iter::once((completed.mount, completed.held_bytes))
+                .chain(completed.peer_held_bytes)
+            {
+                if let Some(bytes) = held {
+                    self.quarantine_held.insert(mount, bytes);
+                } else {
+                    self.quarantine_held.remove(&mount);
+                }
             }
             if completed.attempted {
                 self.last_quarantine_sweep = Some(now);
@@ -14260,8 +15244,14 @@ impl MonitoringDaemon {
             let completion =
                 QuarantineSweepContext::new(self).run_inline(tick, roots, &self.config);
             attempted_sweep |= completion.attempted;
-            if let Some(held) = completion.held_bytes {
-                self.quarantine_held.insert(mount.clone(), held);
+            for (mount, held) in std::iter::once((completion.mount, completion.held_bytes))
+                .chain(completion.peer_held_bytes)
+            {
+                if let Some(bytes) = held {
+                    self.quarantine_held.insert(mount, bytes);
+                } else {
+                    self.quarantine_held.remove(&mount);
+                }
             }
         }
         attempted_sweep
@@ -14310,21 +15300,38 @@ impl MonitoringDaemon {
 
     // ──────────────────── shutdown ────────────────────
 
+    /// Revoke every native mutation lane before diagnostics or shutdown I/O.
+    /// The shared signal covers scanner/executor work, including queued target
+    /// and operator scans; direct workers retain their own cancellation tokens.
+    /// Cancellation never frees a slot still occupied by a native syscall.
+    fn begin_shutdown(&mut self) {
+        self.signal_handler.request_shutdown();
+        self.cancel_ballast_control("daemon is shutting down");
+        self.recovery_probes.cancel_all();
+        self.process_io_history.stop();
+        self.ballast_replenisher.cancel();
+        self.ballast_releaser.cancel();
+        self.quarantine_sweeper.cancel();
+        self.rch_staging.stop_running_pass("shutdown");
+        // Compression sets its stop token before a best-effort diagnostic.
+        // Every other lane must already be revoked if that stderr write stalls.
+        self.compress_tier.stop_running_pass();
+    }
+
     fn shutdown(
         &mut self,
         scan_tx: Sender<ScanRequest>,
         del_tx: Sender<DeletionBatch>,
         scanner_join: Option<thread::JoinHandle<()>>,
         executor_join: Option<thread::JoinHandle<()>>,
-        exit_reason: &str,
-    ) {
+        exit: DaemonExit,
+    ) -> Result<()> {
         let uptime_secs = self.start_time.elapsed().as_secs();
 
-        // Revoke native operator work before waiting for socket handlers.
+        // Revoke native work before persistence or waiting for socket handlers.
         // Waiting clients receive a bounded failure even if a native call is
         // stuck and must retain its worker slot until process exit.
-        self.signal_handler.request_shutdown();
-        self.cancel_ballast_control("daemon is shutting down");
+        self.begin_shutdown();
         for command in self.pending_ballast_control.drain(..) {
             let _ = command.reply.try_send(ControlResponse::failure(
                 "ballast_failed",
@@ -14341,21 +15348,14 @@ impl MonitoringDaemon {
             server.stop();
         }
 
-        // 0. Tell the service manager an orderly stop has begun so it does not
-        // count the exit against Restart=on-failure while workers drain.
+        // 0. Tell the service manager that draining has begun. The eventual
+        // exit status still distinguishes an operator stop from failed workers
+        // and resource limits, allowing Restart=on-failure to restore service.
         if let Err(error) = self.platform.service_manager().notify_stopping() {
             eprintln!("[SBH-DAEMON] sd_notify STOPPING=1 failed: {error}");
         }
 
-        // 1. Broadcast cancellation, then drop channel senders to signal worker threads to exit.
-        self.signal_handler.request_shutdown();
-        self.recovery_probes.cancel_all();
-        self.process_io_history.stop();
-        self.ballast_replenisher.cancel();
-        self.ballast_releaser.cancel();
-        self.quarantine_sweeper.cancel();
-        self.compress_tier.stop_running_pass();
-        self.rch_staging.stop_running_pass();
+        // 1. Permission was already revoked at entry; close queued work now.
         drop(scan_tx);
         drop(del_tx);
 
@@ -14380,7 +15380,8 @@ impl MonitoringDaemon {
             );
         }
 
-        self.finish_shutdown(exit_reason, uptime_secs);
+        self.finish_shutdown(&exit.reason(), uptime_secs);
+        exit.into_result()
     }
 
     /// Steps 3-4 of the shutdown sequence, which also end a stop requested
@@ -14476,8 +15477,10 @@ fn join_worker_with_timeout(name: &str, handle: thread::JoinHandle<()>, timeout:
 // ──────────────────── scanner thread ────────────────────
 
 /// What one scan pass has handed to the executor.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct PassDispatch {
+    /// Captured before scoring, never refreshed while publishing a slow pass.
+    admitted_scoring: Arc<ScoringConfig>,
     /// Candidates handed to the executor, not a claim of actual reclaim.
     count: usize,
     /// Receipts are exposed to backoff only after the last dispatch.
@@ -14497,12 +15500,112 @@ struct PassDispatch {
     bytes: u64,
 }
 
+impl PassDispatch {
+    fn new(admitted_scoring: &ScoringConfig) -> Self {
+        Self {
+            admitted_scoring: Arc::new(admitted_scoring.clone()),
+            count: 0,
+            progress: Arc::new(ScanDispatchProgress::default()),
+            paths: HashSet::new(),
+            identities: HashSet::new(),
+            bytes: 0,
+        }
+    }
+}
+
+/// A path can be replaced between shallow discovery, replay and the walk.
+/// Never transfer a veto or supersede an index row across that boundary.
+#[derive(Clone, Copy)]
+struct ObservedBinding {
+    identity: Option<FsIdentity>,
+    vetoed: bool,
+    walk_verdict: bool,
+}
+
+/// Almost every path has exactly one binding. Keep that case inline, and
+/// retain *all* bindings (including unbound vetoes) when the path changes.
+enum PathBindings {
+    One(ObservedBinding),
+    Several(Vec<ObservedBinding>),
+}
+
+impl PathBindings {
+    fn all(&self) -> &[ObservedBinding] {
+        match self {
+            Self::One(binding) => std::slice::from_ref(binding),
+            Self::Several(bindings) => bindings,
+        }
+    }
+
+    fn record(&mut self, new: ObservedBinding) {
+        let existing = match self {
+            Self::One(binding) if binding.identity == new.identity => binding,
+            Self::One(binding) => {
+                *self = Self::Several(vec![*binding, new]);
+                return;
+            }
+            Self::Several(bindings) => {
+                let Some(binding) = bindings.iter_mut().find(|b| b.identity == new.identity) else {
+                    bindings.push(new);
+                    return;
+                };
+                binding
+            }
+        };
+        existing.vetoed |= new.vetoed;
+        existing.walk_verdict |= new.walk_verdict;
+    }
+}
+
+struct PathEvidence {
+    bindings: PathBindings,
+    /// Only an actual recursive directory entry counts for the cursor or
+    /// supersedes a shallow hint. A root, replay or marker alone never does.
+    visited_dir: bool,
+}
+
+/// Each path has at least one binding. Keep that lower bound visible to
+/// consumers so a wide walk can reserve its identity table once. Flattening
+/// the slices with flat_map would give a zero lower bound even at 400k paths.
+#[derive(Clone)]
+struct ObservedScopes<'a> {
+    paths: std::collections::hash_map::Iter<'a, Box<Path>, PathEvidence>,
+    current: Option<(&'a Path, std::slice::Iter<'a, ObservedBinding>)>,
+}
+
+impl<'a> Iterator for ObservedScopes<'a> {
+    type Item = SafetyObservation<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Some((path, bindings)) = &mut self.current
+                && let Some(binding) = bindings.next()
+            {
+                return Some(SafetyObservation {
+                    path,
+                    identity: binding.identity,
+                    vetoed: binding.vetoed,
+                });
+            }
+            let (path, evidence) = self.paths.next()?;
+            self.current = Some((path, evidence.bindings.all().iter()));
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let pending = self.current.as_ref().map_or(0, |(_, rows)| rows.len());
+        (self.paths.len().saturating_add(pending), None)
+    }
+}
+
 /// Safety observations outlive ranking windows, queue retries and the transition
 /// from shallow discovery to the recursive walk. A low-ranking observation
 /// can connect a veto to a different spelling of the same subtree.
 #[derive(Default)]
 struct ScanSafety {
-    observations: HashMap<(PathBuf, Option<FsIdentity>), bool>,
+    // Share a single owned spelling with the scan cursor. Two full path
+    // tables were kept live even on complete 400k-directory passes (bd-af3g).
+    observations: HashMap<Box<Path>, PathEvidence>,
     // A no-follow walk through disjoint canonical roots on one mount per device has a
     // unique spelling for each directory. Otherwise an unfinished branch
     // could reveal an alias of any candidate on the same filesystem.
@@ -14536,11 +15639,68 @@ impl ScanSafety {
         result
     }
 
+    fn record(&mut self, path: &Path, binding: ObservedBinding, visited_dir: bool) {
+        match self.observations.entry(path.into()) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(PathEvidence {
+                    bindings: PathBindings::One(binding),
+                    visited_dir,
+                });
+            }
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                let evidence = entry.get_mut();
+                evidence.visited_dir |= visited_dir;
+                evidence.bindings.record(binding);
+            }
+        }
+    }
+
+    fn binding(&self, path: &Path, identity: Option<FsIdentity>) -> Option<&ObservedBinding> {
+        self.observations
+            .get(path)?
+            .bindings
+            .all()
+            .iter()
+            .find(|b| b.identity == identity)
+    }
+
     fn observe(&mut self, path: &Path, identity: Option<FsIdentity>, vetoed: bool) {
-        *self
-            .observations
-            .entry((path.to_owned(), identity))
-            .or_default() |= vetoed;
+        self.record(
+            path,
+            ObservedBinding {
+                identity,
+                vetoed,
+                walk_verdict: false,
+            },
+            false,
+        );
+    }
+
+    fn observe_walk_entry(&mut self, path: &Path, identity: FsIdentity, is_dir: bool) {
+        self.record(
+            path,
+            ObservedBinding {
+                identity: Some(identity),
+                vetoed: false,
+                walk_verdict: false,
+            },
+            is_dir,
+        );
+    }
+
+    /// A verdict the recursive walk computed in this pass. Its observation
+    /// keeps any veto it carries; it only supersedes the persisted index row
+    /// for the identical binding.
+    fn observe_walk_verdict(&mut self, path: &Path, identity: Option<FsIdentity>, vetoed: bool) {
+        self.record(
+            path,
+            ObservedBinding {
+                identity,
+                vetoed,
+                walk_verdict: true,
+            },
+            false,
+        );
     }
 
     fn observe_source_marker(&mut self, marker: &Path) {
@@ -14554,14 +15714,11 @@ impl ScanSafety {
         );
     }
 
-    fn observed_scopes(&self) -> impl Iterator<Item = SafetyObservation<'_>> + Clone {
-        self.observations
-            .iter()
-            .map(|((path, identity), vetoed)| SafetyObservation {
-                path,
-                identity: *identity,
-                vetoed: *vetoed,
-            })
+    fn observed_scopes(&self) -> ObservedScopes<'_> {
+        ObservedScopes {
+            paths: self.observations.iter(),
+            current: None,
+        }
     }
 
     /// The recursive walker does not score roots, Git projects or unclassified
@@ -14629,11 +15786,21 @@ impl ScanSafety {
             return;
         }
         let latest = self.observed_scopes();
+        // A persisted row this pass's walk re-scored at the same spelling and
+        // identity is about to be replaced by that verdict. Other spellings,
+        // descendants and unscored rows keep their persisted evidence.
         let persisted = index
             .into_iter()
-            .flat_map(ScannerCandidateIndex::safety_observations);
+            .flat_map(ScannerCandidateIndex::safety_observations)
+            .filter(|row| {
+                row.identity.is_none_or(|identity| {
+                    !self
+                        .binding(row.path, Some(identity))
+                        .is_some_and(|binding| binding.walk_verdict)
+                })
+            });
         let candidates = rows.iter().map(SafetyObservation::from);
-        let rejected = rejected_scopes(candidates.chain(latest).chain(persisted));
+        let rejected = rejected_with_evidence(candidates, latest.chain(persisted));
         let mut mask = rejected.into_iter();
         rows.retain(|_| !mask.next().expect("one scope decision per candidate"));
     }
@@ -14717,12 +15884,15 @@ fn dispatch_top_candidates(
     dispatched: &mut PassDispatch,
     executor_config: &SharedExecutorConfig,
 ) -> bool {
-    if request
-        .authorize_predictive(executor_config, Instant::now())
+    if executor_config
+        .authorize_scoring_config(&dispatched.admitted_scoring)
         .is_err()
+        || request
+            .authorize_predictive(executor_config, Instant::now())
+            .is_err()
     {
-        // An expired/withdrawn forecast contributes neither queue work nor
-        // reclaimed-byte progress. A fresh pass must score these artifacts.
+        // Changed policy contributes neither queue work nor reclaim progress.
+        // A fresh pass must score these artifacts under the current model.
         scored.clear();
         return true;
     }
@@ -14767,6 +15937,7 @@ fn dispatch_top_candidates(
         candidates: Vec::new(),
         reclaim_progress: None,
         admitted_scanner: Arc::clone(&request.admitted_scanner),
+        admitted_scoring: Arc::clone(&dispatched.admitted_scoring),
         filesystem_reclaim: request.filesystem_reclaim.clone(),
         predictive_reclaim: request.predictive_reclaim.clone(),
         pressure_level: request.pressure_level,
@@ -14797,6 +15968,11 @@ fn dispatch_top_candidates(
     *scored = deferred;
     batch.candidates = selected;
     if batch.candidates.is_empty() {
+        return true;
+    }
+    // Write-access preflight and planner locks may have waited on a reload.
+    if batch.min_score(executor_config, Instant::now()).is_err() {
+        scored.clear();
         return true;
     }
     let batch_len = batch.candidates.len();
@@ -14956,19 +16132,22 @@ fn drain_scanner_index_feedback(
 
 fn persist_scanner_index_records(
     index: &mut ScannerCandidateIndex,
-    records: &mut Vec<CandidateIndexRecord>,
+    records: Vec<CandidateIndexRecord>,
     scanner_index_path: &Path,
     logger: &ActivityLoggerHandle,
-    safety: &ScanSafety,
+    safety: ScanSafety,
 ) {
     let mut dirty = !records.is_empty();
-    for record in records.drain(..) {
+    for record in records {
         index.upsert(record);
     }
     // Priority, replay and recursive scoring may disagree about the same
     // binding in one pass. Keep its direct refusal after all upserts; a
     // separately rescored safe sibling stays independently replayable.
     dirty |= index.remember_pass_safety(safety.observed_scopes());
+    // The index now owns the vetoes and alias bridges it needs. Free the
+    // full pass table before checkpoint serialization allocates its buffers.
+    drop(safety);
     // A pass without new candidates must still retire proven-dead event
     // invalidations. The index limits native probes and retains its cursor.
     dirty |= index.evict_stale(SystemTime::now()) > 0;
@@ -15042,6 +16221,9 @@ enum ReplayDrop {
     /// The replay allowance could not establish a decision. Let the normal
     /// walk evaluate this object without backing it off in the index.
     NeedsWalk,
+    /// A verified Cargo root now contains independent cleanup profiles.
+    /// Retire its nomination without turning the container into a veto.
+    CargoContainer,
     /// Fresh evidence vetoed it (protection, `.git`, lease, open file,
     /// classification, scoring vetoes).
     Vetoed(String),
@@ -15067,9 +16249,56 @@ impl ReplayDrop {
             Self::IdentityChanged => "identity_changed".to_string(),
             Self::GenerationAdvanced => "generation_advanced".to_string(),
             Self::NeedsWalk => "needs_walk".to_string(),
+            Self::CargoContainer => "cargo_container".to_string(),
             Self::Vetoed(reason) => format!("vetoed:{reason}"),
             Self::NotDelete(action) => format!("not_delete:{action}"),
         }
+    }
+}
+
+/// Supersede only this freshly verified container's old candidate scope. A
+/// current-pass refusal still wins, as do separately observed aliases and
+/// descendants. Child profiles must establish their own current safety before
+/// dispatch; this unrankable observation never authorizes a deletion.
+#[allow(clippy::too_many_arguments)]
+fn renew_cargo_container_record(
+    path: &Path,
+    identity: FsIdentity,
+    scanner: &ScannerConfig,
+    safety: &ScanSafety,
+    index: &mut ScannerCandidateIndex,
+    records: &mut Vec<CandidateIndexRecord>,
+    logger: &ActivityLoggerHandle,
+) {
+    if index.get(identity.into()).is_none() {
+        return;
+    }
+    let directly_vetoed = [Some(identity), None].into_iter().any(|id| {
+        safety
+            .binding(path, id)
+            .is_some_and(|binding| binding.vetoed)
+    });
+    if directly_vetoed
+        || protection::path_overlaps_exclusion(path, &scanner.excluded_paths)
+        || crate::scanner::active_lease::path_is_actively_leased(path)
+        || !crate::scanner::patterns::classify_opaque_tree_at(path).is_some_and(|tree| {
+            tree.disposition == OpaqueTreeDisposition::SignalOnly
+                && tree.classification.pattern_name
+                    == crate::scanner::cargo_profile::CONTAINER_PATTERN_NAME
+        })
+    {
+        return;
+    }
+    match index.observe_cargo_container(path, identity.into()) {
+        Ok(Some(container)) => records.push(container),
+        Ok(None) => {}
+        Err(error) => logger.send(ActivityEvent::Error {
+            code: error.code().to_string(),
+            message: format!(
+                "scanner_index: could not renew Cargo container {}: {error}",
+                path.display()
+            ),
+        }),
     }
 }
 
@@ -15154,8 +16383,10 @@ fn replay_indexed_record(
     // walk. Keep recorded source vetoes until a new walk replaces them.
     if signals.has_git
         || signals.has_cargo_toml
+        || signals.has_package_swift
         || record.structural_signals.has_git
         || record.structural_signals.has_cargo_toml
+        || record.structural_signals.has_package_swift
     {
         return Err(ReplayDrop::Vetoed("source tree markers".to_string()));
     }
@@ -15163,7 +16394,14 @@ fn replay_indexed_record(
     let renew_structure = opaque.is_some();
     let (classification, classified_tree_modified) = match opaque {
         Some(opaque) if opaque.disposition == OpaqueTreeDisposition::CandidateOpaque => {
-            (opaque.classification, opaque.tree_last_modified)
+            opaque.classify_with_registry(registry, path, signals)
+        }
+        Some(opaque)
+            if opaque.disposition == OpaqueTreeDisposition::SignalOnly
+                && opaque.classification.pattern_name
+                    == crate::scanner::cargo_profile::CONTAINER_PATTERN_NAME =>
+        {
+            return Err(ReplayDrop::CargoContainer);
         }
         // As the walk would classify it now (bd-10yj): a tree it only
         // descends into or protects is not replayed on its name.
@@ -15198,13 +16436,16 @@ fn replay_indexed_record(
     let mut reference_size = size_estimate;
     if meta.is_dir() {
         let probe = replay_opaque_tree_probe(path, &meta, cross_devices);
-        if probe.signals.has_git || probe.signals.has_cargo_toml {
+        if probe.signals.has_git || probe.signals.has_cargo_toml || probe.signals.has_package_swift
+        {
             return Err(ReplayDrop::Vetoed("source tree markers".to_string()));
         }
-        if !renew_structure && !probe.complete {
-            // A fresh nomination gives an ordinary directory a larger
-            // measurement allowance. Replay must not spend it a second time
-            // or treat a partial observation as an idle tree.
+        if !probe.complete && (!renew_structure || classification.requires_complete_tree_activity())
+        {
+            // A completed Cargo unit proves the layout, not the idleness of
+            // its unsampled siblings. As with an ordinary directory, let a
+            // fresh nomination use the larger measurement allowance rather
+            // than treating a partial replay observation as an idle tree.
             return Err(ReplayDrop::NeedsWalk);
         }
         size_estimate = size_estimate.saturating_add(probe.allocated_bytes);
@@ -15322,6 +16563,43 @@ fn should_skip_protected_daemon_candidate(
     }
 }
 
+/// Renew protection on the admitted namespace without repeatedly walking its
+/// shrinking contents. Recursive containment is proved before mutation; live
+/// checks renew root/ancestor markers and current configured path bindings.
+fn authorize_protected_daemon_continuation(
+    protection: &mut ProtectionRegistry,
+    path: &Path,
+    protected_paths: &[String],
+) -> std::result::Result<(), SkipReason> {
+    if protection.cached_protected_verdict(path).is_some()
+        || protection.protection_reason(path).is_some()
+        || protection::path_overlaps_current_protection(path, protected_paths)
+            .map_err(|_| SkipReason::SacredStowaway)?
+    {
+        return Err(SkipReason::SacredStowaway);
+    }
+    // discover_ancestor_markers memoizes clean ancestors for scanning. Ongoing
+    // removal needs fresh probes so a newly placed stop marker takes effect.
+    let spellings =
+        protection::exclusion_path_spellings(path).map_err(|_| SkipReason::SacredStowaway)?;
+    for spelling in spellings {
+        let metadata =
+            std::fs::symlink_metadata(&spelling).map_err(|_| SkipReason::SacredStowaway)?;
+        let directory = if metadata.is_dir() {
+            spelling.as_path()
+        } else {
+            spelling.parent().ok_or(SkipReason::SacredStowaway)?
+        };
+        for ancestor in directory.ancestors() {
+            match std::fs::symlink_metadata(ancestor.join(protection::MARKER_FILENAME)) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Ok(_) | Err(_) => return Err(SkipReason::SacredStowaway),
+            }
+        }
+    }
+    Ok(())
+}
+
 fn collect_active_references_for_scan(
     platform: &dyn Platform,
     paths: &[PathBuf],
@@ -15374,6 +16652,38 @@ fn mark_active_reference_budget_incomplete(input: &mut crate::scanner::scoring::
 /// Events still revoke watched ground at once; unwatched ground waits at most
 /// this long.
 const BARREN_HINT_TTL: Duration = Duration::from_hours(6);
+
+/// The cursor needs both enumeration and exact parent membership, but
+/// never needs to own the walk's full set of directory names.
+trait VisitedDirectories {
+    fn visited_dir(&self, path: &Path) -> bool;
+    fn visited_dirs(&self) -> impl Iterator<Item = &Path>;
+}
+
+impl VisitedDirectories for ScanSafety {
+    fn visited_dir(&self, path: &Path) -> bool {
+        self.observations
+            .get(path)
+            .is_some_and(|row| row.visited_dir)
+    }
+
+    fn visited_dirs(&self) -> impl Iterator<Item = &Path> {
+        self.observations
+            .iter()
+            .filter_map(|(path, row)| row.visited_dir.then_some(path.as_ref()))
+    }
+}
+
+#[cfg(test)]
+impl VisitedDirectories for HashSet<PathBuf> {
+    fn visited_dir(&self, path: &Path) -> bool {
+        self.contains(path)
+    }
+
+    fn visited_dirs(&self) -> impl Iterator<Item = &Path> {
+        self.iter().map(PathBuf::as_path)
+    }
+}
 
 /// Incremental scan cursor — persists across scan iterations within the scanner
 /// thread to avoid re-walking large directory subtrees that contained zero
@@ -15478,7 +16788,7 @@ impl ScanCursor {
     /// `visited_dirs` — all directories the walker emitted entries for.
     /// `non_barren_dirs` — directories at or above a classified entry, or at
     /// or above ground the pass left unseen (see [`mark_non_barren`]).
-    /// `timed_out` — whether the scan hit its time/entry budget.
+    /// `cache_new` — hit a budget with a final receipt and permission intact.
     ///
     /// Only caches new barren dirs when the scan timed out. A pass that did
     /// not time out may have stopped at its byte target, or only visited a
@@ -15486,9 +16796,9 @@ impl ScanCursor {
     /// [`Self::complete_scopes`] consumes proven recursive coverage separately.
     fn update(
         &mut self,
-        visited_dirs: &HashSet<PathBuf>,
+        visited_dirs: &impl VisitedDirectories,
         non_barren_dirs: &HashSet<PathBuf>,
-        timed_out: bool,
+        cache_new: bool,
     ) {
         let now = Instant::now();
 
@@ -15502,7 +16812,7 @@ impl ScanCursor {
         self.barren_dirs
             .retain(|_, ts| now.duration_since(*ts) < self.ttl);
 
-        if !timed_out {
+        if !cache_new {
             return;
         }
 
@@ -15521,9 +16831,10 @@ impl ScanCursor {
         // ~450,000 barren dirs such a pass sees, so the next pass re-walked
         // most of what this one had covered and a 1.87M-dir tree never
         // finished (css, bd-kf7k).
-        let is_barren = |dir: &Path| visited_dirs.contains(dir) && !non_barren_dirs.contains(dir);
-        let mut fresh: Vec<&PathBuf> = visited_dirs
-            .iter()
+        let is_barren =
+            |dir: &Path| visited_dirs.visited_dir(dir) && !non_barren_dirs.contains(dir);
+        let mut fresh: Vec<&Path> = visited_dirs
+            .visited_dirs()
             .filter(|dir| !non_barren_dirs.contains(*dir) && !self.barren_dirs.contains_key(*dir))
             .collect();
         if fresh.len() > self.max_entries {
@@ -15545,7 +16856,7 @@ impl ScanCursor {
             self.barren_dirs = older.into_iter().collect();
         }
         for dir in fresh {
-            self.barren_dirs.insert(dir.clone(), now);
+            self.barren_dirs.insert(dir.to_path_buf(), now);
         }
     }
 
@@ -15825,6 +17136,13 @@ fn scanner_thread_main(
     let mut waiting_maintenance: Option<ScanRequest> = None;
     // Roots the retained read-ahead was last bounded to (bd-656i).
     let mut read_ahead_roots = shared_scanner_config.read().root_paths.clone();
+    // Roots whose whole walk completed under the current config: only these
+    // count as covered when skipped as event-clean at Green/Yellow. Roots
+    // whose whole walk was attempted are not forced again until a reload, so
+    // a tree too big to finish costs one extra walk, not one per pass
+    // (bd-e4zs).
+    let mut walked_roots: HashSet<PathBuf> = HashSet::new();
+    let mut walk_attempted: HashSet<PathBuf> = HashSet::new();
 
     loop {
         if shutdown.load(Ordering::Relaxed) {
@@ -15901,8 +17219,21 @@ fn scanner_thread_main(
             break;
         }
 
+        if request_from_events && let Some(scope) = request.filesystem_reclaim.as_mut() {
+            // Templates retain permission, not an old pressure response's
+            // clock. Event work has no independently observed admission time.
+            Arc::make_mut(scope).forget_reaction();
+        }
+
         // Read latest config at the start of each scan.
         let configured_scoring = shared_scoring_config.read().clone();
+        if executor_config
+            .authorize_scoring_config(&configured_scoring)
+            .is_err()
+        {
+            heartbeat.beat();
+            continue;
+        }
         let Ok(current_scoring_config) =
             request.scoring_config(&configured_scoring, executor_config, Instant::now())
         else {
@@ -15923,6 +17254,9 @@ fn scanner_thread_main(
         }
         scan_cursor.reconfigure(&current_scanner_config);
         if request.config_update.is_some() {
+            // A reload can change what a walk finds; earlier verdicts lapse.
+            walked_roots.clear();
+            walk_attempted.clear();
             admitted_root_order.reset();
             if prescan_cursor
                 .remember_walk_order(&admitted_root_order, &current_scanner_config.root_paths)
@@ -16025,6 +17359,11 @@ fn scanner_thread_main(
         if backoff.cooldown_active(
             &request,
             request_from_events,
+            request_walks_every_root(
+                &request,
+                SelectedScannerEngine::for_mode(current_scanner_config.engine).mode()
+                    == ScannerEngineMode::V2,
+            ),
             current_scanner_config.min_rescan_interval_secs,
             Instant::now(),
         ) {
@@ -16300,11 +17639,23 @@ fn scanner_thread_main(
         heartbeat.beat();
 
         let active_scan_paths = if scanner_index_enabled {
-            v2_active_scan_paths(&request, &scanner_event_dirty_roots)
-                .unwrap_or_else(|| request.paths.clone())
+            v2_active_scan_paths(&request, &scanner_event_dirty_roots).map_or_else(
+                || request.paths.clone(),
+                |scoped| with_unwalked_roots(scoped, &request.paths, &walk_attempted),
+            )
         } else {
             request.paths.clone()
         };
+        let walked_whole: Vec<PathBuf> = request
+            .paths
+            .iter()
+            .filter(|root| active_scan_paths.contains(root))
+            .cloned()
+            .collect();
+        // bd-3hw8: only a pass that walked every requested root whole is evidence
+        // for the scope's next full walk; a dirty-root event pass paces only the
+        // next event pass.
+        let walked_every_root = request.paths.iter().all(|root| walked_whole.contains(root));
 
         if scanner_index_enabled && active_scan_paths.is_empty() {
             logger.send(ActivityEvent::ScanCompleted {
@@ -16319,14 +17670,20 @@ fn scanner_thread_main(
                     None,
                 ),
             });
+            // Every root here was walked whole under this config, with no
+            // event since. One whose walk completed lets its mount take a
+            // verdict and park instead of an empty skip every tick; one whose
+            // walk did not finish proves nothing. Neither is a scan.
             let root_stats = request
                 .paths
                 .iter()
                 .map(|path| {
-                    RootScanResult::unvisited(
+                    let mut stat = RootScanResult::unvisited(
                         path.clone(),
                         dirty_under(&scanner_event_dirty_roots, path),
-                    )
+                    );
+                    stat.unchanged_since_walk = walked_roots.contains(path);
+                    stat
                 })
                 .collect();
             let _ = report_tx.try_send(WorkerReport::ScanCompleted {
@@ -16435,6 +17792,7 @@ fn scanner_thread_main(
             Arc::clone(&walk_pause_token),
         )
         .with_history(Arc::clone(regret))
+        .with_scoring_authority(&configured_scoring, executor_config)
         .with_predictive_authority(&request, executor_config);
 
         // Track total candidates found (priority pre-scan + general walker).
@@ -16444,7 +17802,7 @@ fn scanner_thread_main(
         // the B6 empty-pass cooldown). A pass can surface many candidates yet
         // dispatch zero when they are all protected/dampened.
         backoff.begin_pass();
-        let mut dispatched_this_pass = PassDispatch::default();
+        let mut dispatched_this_pass = PassDispatch::new(&configured_scoring);
         let mut scan_safety = ScanSafety::new(
             &active_scan_paths,
             current_scanner_config.follow_symlinks && !request.has_resource_reclaim(),
@@ -16652,7 +18010,20 @@ fn scanner_thread_main(
                                 record.event_generation,
                                 drop.label()
                             );
-                            if matches!(drop, ReplayDrop::Missing | ReplayDrop::IdentityChanged) {
+                            if drop == ReplayDrop::CargoContainer {
+                                renew_cargo_container_record(
+                                    &record.path,
+                                    record.identity.into(),
+                                    &current_scanner_config,
+                                    &scan_safety,
+                                    index,
+                                    &mut scanner_index_records,
+                                    logger,
+                                );
+                            } else if matches!(
+                                drop,
+                                ReplayDrop::Missing | ReplayDrop::IdentityChanged
+                            ) {
                                 index.forget_observation(&record.path, record.identity);
                             } else if !matches!(
                                 drop,
@@ -17268,10 +18639,10 @@ fn scanner_thread_main(
             if scanner_index_enabled && let Some(index) = scanner_index.as_mut() {
                 persist_scanner_index_records(
                     index,
-                    &mut scanner_index_records,
+                    scanner_index_records,
                     scanner_index_path,
                     logger,
-                    &scan_safety,
+                    scan_safety,
                 );
             }
             let process_cpu_micros = scan_start_cpu_micros
@@ -17298,11 +18669,12 @@ fn scanner_thread_main(
             // CPU-minutes in 6.4 h, nothing to reclaim).
             if !permission_withdrawn {
                 if dispatched_this_pass.count == 0 {
-                    backoff.record_empty(true, request_level, Instant::now());
+                    backoff.record_empty(true, request_level, walked_every_root, Instant::now());
                 } else {
                     backoff.record_dispatch(
                         Arc::clone(&dispatched_this_pass.progress),
                         request.predictive_reclaim.clone(),
+                        walked_every_root,
                     );
                 }
             } else if dispatched_this_pass.count > 0 {
@@ -17311,6 +18683,7 @@ fn scanner_thread_main(
                 backoff.record_dispatch(
                     Arc::clone(&dispatched_this_pass.progress),
                     request.predictive_reclaim.clone(),
+                    walked_every_root,
                 );
             }
             last_pass_duration = pass_started_at.elapsed();
@@ -17326,10 +18699,10 @@ fn scanner_thread_main(
             if scanner_index_enabled && let Some(index) = scanner_index.as_mut() {
                 persist_scanner_index_records(
                     index,
-                    &mut scanner_index_records,
+                    scanner_index_records,
                     scanner_index_path,
                     logger,
-                    &scan_safety,
+                    scan_safety,
                 );
             }
             let process_cpu_micros = scan_start_cpu_micros
@@ -17371,6 +18744,7 @@ fn scanner_thread_main(
             backoff.record_dispatch(
                 Arc::clone(&dispatched_this_pass.progress),
                 request.predictive_reclaim.clone(),
+                walked_every_root,
             );
             last_pass_duration = pass_started_at.elapsed();
             last_pass_finished_at = Some(Instant::now());
@@ -17522,8 +18896,7 @@ fn scanner_thread_main(
         let mut confirmed_opaque = HashSet::new();
         let mut unprocessed_entry = None;
 
-        // Track directories for the incremental scan cursor.
-        let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
+        // Directory visits themselves live with their scan safety evidence.
         let mut non_barren_dirs: HashSet<PathBuf> = HashSet::new();
         let mut dispatch_pacer = ScannerDispatchPacer::new(request.max_delete_batch, scan_start);
         let entry_wait = if request.predictive_reclaim.is_some() {
@@ -17627,12 +19000,12 @@ fn scanner_thread_main(
                 break;
             }
 
-            // Track visited directories for the incremental scan cursor.
-            if entry.metadata.is_dir {
-                visited_dirs.insert(entry.path.clone());
-            }
             let identity = Some(entry.metadata.identity());
-            scan_safety.observe(&entry.path, identity, false);
+            scan_safety.observe_walk_entry(
+                &entry.path,
+                entry.metadata.identity(),
+                entry.metadata.is_dir,
+            );
 
             // Skip directories already known to contain .git (project roots).
             if entry.metadata.is_dir && known_git_dirs.contains(&entry.path) {
@@ -17653,9 +19026,10 @@ fn scanner_thread_main(
                                     entry.path.display()
                                 ),
                             });
-                            (
-                                opaque_tree.classification.clone(),
-                                opaque_tree.tree_last_modified,
+                            opaque_tree.classify_with_registry(
+                                &pattern_registry,
+                                &entry.path,
+                                entry.structural_signals,
                             )
                         }
                         OpaqueTreeDisposition::ProtectedOpaque => {
@@ -17663,6 +19037,20 @@ fn scanner_thread_main(
                             continue;
                         }
                         OpaqueTreeDisposition::SignalOnly => {
+                            if opaque_tree.classification.pattern_name
+                                == crate::scanner::cargo_profile::CONTAINER_PATTERN_NAME
+                                && let Some(index) = scanner_index.as_mut()
+                            {
+                                renew_cargo_container_record(
+                                    &entry.path,
+                                    entry.metadata.identity(),
+                                    &current_scanner_config,
+                                    &scan_safety,
+                                    index,
+                                    &mut scanner_index_records,
+                                    logger,
+                                );
+                            }
                             continue;
                         }
                     }
@@ -17684,6 +19072,22 @@ fn scanner_thread_main(
             // source marker still protects the container, including through
             // another spelling of its directory in the persistent index.
             if classification.category == crate::scanner::patterns::ArtifactCategory::Unknown {
+                // Legacy traversal obtains this same explicit container
+                // verdict through the registry rather than an opaque entry.
+                if classification.pattern_name
+                    == crate::scanner::cargo_profile::CONTAINER_PATTERN_NAME
+                    && let Some(index) = scanner_index.as_mut()
+                {
+                    renew_cargo_container_record(
+                        &entry.path,
+                        entry.metadata.identity(),
+                        &current_scanner_config,
+                        &scan_safety,
+                        index,
+                        &mut scanner_index_records,
+                        logger,
+                    );
+                }
                 if entry.is_source_container(&classification) {
                     let markers = entry.source_container_markers(&classification);
                     if markers.is_empty() {
@@ -17875,7 +19279,11 @@ fn scanner_thread_main(
 
             score.identity = Some(entry.metadata.identity());
             let observation = SafetyObservation::from(&score);
-            scan_safety.observe(observation.path, observation.identity, observation.vetoed);
+            scan_safety.observe_walk_verdict(
+                observation.path,
+                observation.identity,
+                observation.vetoed,
+            );
             let mut scanner_index_backoff_active = false;
             if scanner_index_enabled {
                 match CandidateIndexRecord::from_candidate_score(
@@ -18037,7 +19445,6 @@ fn scanner_thread_main(
                      the scan cursor caches nothing from this pass",
                     WALK_STOP_WAIT.as_secs()
                 );
-                visited_dirs.clear();
             }
             partial_walk = unfinished;
         }
@@ -18055,7 +19462,7 @@ fn scanner_thread_main(
         // current receipts. Other missing hints may be stale or excluded.
         let mut hint_paths = HashSet::new();
         for hint in pending_hints {
-            if !visited_dirs.contains(&hint.path)
+            if !scan_safety.visited_dir(&hint.path)
                 && fresh_shallow.contains(&(hint.path.clone(), hint.identity))
                 && hint
                     .path
@@ -18121,9 +19528,6 @@ fn scanner_thread_main(
         if permission_withdrawn {
             scan_timed_out = true;
             walk_stop = Some(PassStop::PolicyChanged);
-            // Root/dispatch order still retains the finite walk's progress;
-            // its interrupted scoring policy cannot certify barren entries.
-            visited_dirs.clear();
         }
 
         // Only proven root coverage trains full-scan cost estimates. The
@@ -18183,7 +19587,14 @@ fn scanner_thread_main(
         // scope and stopping reason. Only proven recursive coverage retires
         // hints: a completed small mount, catalog probe or byte-target stop
         // must not send an unfinished large-root sweep back to its beginning.
-        scan_cursor.update(&visited_dirs, &non_barren_dirs, scan_timed_out);
+        // An unknown stop receipt or revoked scoring policy cannot certify
+        // barren entries. Still revoke stale hints from positive evidence.
+        scan_cursor.update(
+            &scan_safety,
+            &non_barren_dirs,
+            scan_timed_out && walk_stopped && !permission_withdrawn,
+        );
+        drop(non_barren_dirs);
         scan_cursor.complete_scopes(
             root_stats_map
                 .values()
@@ -18221,10 +19632,10 @@ fn scanner_thread_main(
         if scanner_index_enabled && let Some(index) = scanner_index.as_mut() {
             persist_scanner_index_records(
                 index,
-                &mut scanner_index_records,
+                scanner_index_records,
                 scanner_index_path,
                 logger,
-                &scan_safety,
+                scan_safety,
             );
         }
 
@@ -18245,6 +19656,16 @@ fn scanner_thread_main(
                 process_cpu_micros,
             ),
         });
+
+        for root in walked_whole {
+            if root_stats_map
+                .get(&root)
+                .is_some_and(|stat| stat.coverage_complete)
+            {
+                walked_roots.insert(root.clone());
+            }
+            walk_attempted.insert(root);
+        }
 
         // Report scan stats back to main loop for SelfMonitor counters.
         let _ = report_tx.try_send(WorkerReport::ScanCompleted {
@@ -18297,20 +19718,35 @@ fn scanner_thread_main(
         }
         if !permission_withdrawn {
             if dispatched_this_pass.count == 0 {
-                backoff.record_empty(scan_timed_out, request_level, Instant::now());
+                backoff.record_empty(
+                    scan_timed_out,
+                    request_level,
+                    walked_every_root,
+                    Instant::now(),
+                );
                 let next_secs = backoff
                     .cooldown(current_scanner_config.min_rescan_interval_secs)
                     .as_secs();
                 if next_secs > 0 {
                     let consecutive_empty_passes = backoff.consecutive_empty();
+                    let full_walks = backoff.full_walk_consecutive_empty();
+                    let full_walk_secs = backoff
+                        .full_walk_cooldown(current_scanner_config.min_rescan_interval_secs)
+                        .as_secs();
+                    let scope = if walked_every_root {
+                        "full walk"
+                    } else {
+                        "dirty roots only"
+                    };
                     eprintln!(
-                        "[SBH-SCANNER] no reclaimable progress this pass ({candidates_found} candidates, {held_by_certainty} held below {pass_min_certainty}, 0 dispatched, timed_out={scan_timed_out}); backing off rescans (consecutive={consecutive_empty_passes}, next pressure-driven scan in ≥{next_secs}s)"
+                        "[SBH-SCANNER] no reclaimable progress this pass ({candidates_found} candidates, {held_by_certainty} held below {pass_min_certainty}, 0 dispatched, timed_out={scan_timed_out}, {scope}); backing off rescans (consecutive={consecutive_empty_passes}, next pressure-driven scan in ≥{next_secs}s; full walks: consecutive={full_walks}, next in ≥{full_walk_secs}s)"
                     );
                 }
             } else {
                 backoff.record_dispatch(
                     Arc::clone(&dispatched_this_pass.progress),
                     request.predictive_reclaim.clone(),
+                    walked_every_root,
                 );
             }
         } else if dispatched_this_pass.count > 0 {
@@ -18319,6 +19755,7 @@ fn scanner_thread_main(
             backoff.record_dispatch(
                 Arc::clone(&dispatched_this_pass.progress),
                 request.predictive_reclaim.clone(),
+                walked_every_root,
             );
         }
 
@@ -18574,7 +20011,7 @@ fn batch_excluded_paths(
 
 /// Keep only the candidates a target-only batch may hold: strictly inside its
 /// root, with the identity the tier recorded when it surveyed them, and
-/// still pure now (`target_tier::still_pure`). Returns how many were dropped;
+/// still pure within their original Cargo ownership. Returns how many were dropped;
 /// an ordinary batch is left as it is.
 fn retain_target_only_candidates(
     batch: &mut DeletionBatch,
@@ -18589,10 +20026,32 @@ fn retain_target_only_candidates(
         return 0;
     };
     let before = batch.candidates.len();
-    batch
-        .candidates
-        .retain(|candidate| authorize_target_only_candidate(candidate, Some(root)).is_ok());
+    let consent = batch.target_only_consent.as_ref();
+    batch.candidates.retain(|candidate| {
+        authorize_target_only_namespace(candidate, Some(root), consent).is_ok()
+            && authorize_target_only_candidate(candidate, Some(root), consent).is_ok()
+    });
     before - batch.candidates.len()
+}
+
+/// Preserve discovery's exact ancestry across queueing and native removal.
+/// This does not inspect contents or age: our own removals change both.
+fn authorize_target_only_namespace(
+    candidate: &CandidacyScore,
+    root: Option<&Path>,
+    consent: Option<&crate::daemon::target_tier::TargetOnlyConsent>,
+) -> std::result::Result<(), SkipReason> {
+    let Some(root) = root else {
+        return Ok(());
+    };
+    if candidate.identity.is_none() {
+        return Err(SkipReason::IdentityUnavailable);
+    }
+    if consent.is_some_and(|consent| consent.permits_candidate(root, candidate)) {
+        Ok(())
+    } else {
+        Err(SkipReason::PolicyChanged)
+    }
 }
 
 /// Renew the narrowly scoped protection exception at the mutation boundary.
@@ -18601,6 +20060,7 @@ fn retain_target_only_candidates(
 fn authorize_target_only_candidate(
     candidate: &CandidacyScore,
     root: Option<&Path>,
+    consent: Option<&crate::daemon::target_tier::TargetOnlyConsent>,
 ) -> std::result::Result<(), SkipReason> {
     let Some(root) = root else {
         return Ok(());
@@ -18610,7 +20070,7 @@ fn authorize_target_only_candidate(
     }
     if candidate.path == root
         || !candidate.path.starts_with(root)
-        || !crate::daemon::target_tier::still_pure(&candidate.path)
+        || !consent.is_some_and(|consent| consent.permits_candidate_structure(root, candidate))
     {
         return Err(SkipReason::SacredStowaway);
     }
@@ -18624,6 +20084,7 @@ fn authorize_target_only_candidate(
 fn authorize_target_only_mutation(
     candidate: &CandidacyScore,
     root: Option<&Path>,
+    consent: Option<&crate::daemon::target_tier::TargetOnlyConsent>,
     scanner: &crate::core::config::ScannerConfig,
     platform: Option<&dyn Platform>,
     now: SystemTime,
@@ -18632,7 +20093,8 @@ fn authorize_target_only_mutation(
     let Some(root) = root else {
         return Ok(());
     };
-    authorize_target_only_candidate(candidate, Some(root))?;
+    authorize_target_only_namespace(candidate, Some(root), consent)?;
+    authorize_target_only_candidate(candidate, Some(root), consent)?;
     if protection::path_overlaps_exclusion(
         &candidate.path,
         &crate::daemon::target_tier::exclusions_under(root, &scanner.excluded_paths),
@@ -18667,7 +20129,38 @@ fn authorize_target_only_mutation(
     ) {
         return Err(SkipReason::SacredStowaway);
     }
-    Ok(())
+    // A profile's owning root and sibling profiles are outside its idle
+    // survey. Renew that exact purity envelope after the slow probes; the
+    // namespace-only guard used during unlink must not inspect consumed proof.
+    authorize_target_only_candidate(candidate, Some(root), consent)?;
+    authorize_target_only_namespace(candidate, Some(root), consent)
+}
+
+fn authorize_batch_mutation_policy(
+    candidate: &CandidacyScore,
+    batch: &DeletionBatch,
+    shared: &SharedExecutorConfig,
+    scanner: &RwLock<crate::core::config::ScannerConfig>,
+    approval: (ActiveMode, u64),
+    policy: &Mutex<PolicyEngine>,
+    planned_retention: Option<Duration>,
+) -> std::result::Result<(), SkipReason> {
+    authorize_target_only_namespace(
+        candidate,
+        batch.target_only_root.as_deref(),
+        batch.target_only_consent.as_ref(),
+    )?;
+    // Native namespace/recovery probes may block. Renew scoring and policy
+    // after them so an older approval cannot survive those waits.
+    shared.authorize_recovery(candidate)?;
+    batch.authorize_scoring(candidate, shared, Instant::now())?;
+    shared.authorize_policy_approval(approval.0, approval.1, &policy.lock())?;
+    authorize_scanner_mutation_scope(batch, scanner)?;
+    if batch.quarantine_retention(shared) != planned_retention {
+        return Err(SkipReason::PolicyChanged);
+    }
+    // Either shared lock above may have waited behind a model reload.
+    shared.authorize_scoring_config(&batch.admitted_scoring)
 }
 
 /// Drop candidates with no gain for the batch's resource. Byte reclamation
@@ -19009,6 +20502,18 @@ fn executor_thread_main(
             continue;
         }
         let scanner_snapshot = shared_scanner_config.read().clone();
+        if shared_config
+            .authorize_scoring_config(&batch.admitted_scoring)
+            .is_err()
+        {
+            logger.send(ActivityEvent::Info {
+                message: format!(
+                    "dropped {} queued candidate(s): scoring model changed; a fresh scan must rescore them",
+                    batch.candidates.len(),
+                ),
+            });
+            continue;
+        }
         if !scanner_mutation_scope_matches(
             &batch.admitted_scanner,
             &scanner_snapshot,
@@ -19165,13 +20670,12 @@ fn executor_thread_main(
             }
         }
 
-        // Forecast permission can expire or be withdrawn while filesystem
-        // checks run. Refuse it before policy evaluation consumes a Canary
-        // slot or records a new approval for this queued batch.
+        // Scoring and forecast permissions can change while filesystem checks
+        // run. Renew them before consuming a Canary slot or logging approval.
         if batch.min_score(shared_config, Instant::now()).is_err() {
             logger.send(ActivityEvent::Info {
                 message: format!(
-                    "dropped {} queued candidate(s): predictive cleanup permission is no longer current",
+                    "dropped {} queued candidate(s): scoring model or predictive cleanup permission is no longer current",
                     batch.candidates.len(),
                 ),
             });
@@ -19186,6 +20690,9 @@ fn executor_thread_main(
                 .as_ref()
                 .filter(|diag| diag.status != GuardStatus::Unknown);
             let mut policy = policy_engine.lock();
+            if batch.min_score(shared_config, Instant::now()).is_err() {
+                continue;
+            }
             let decision = policy.evaluate(&batch.candidates, guard_for_policy);
             // Evaluation can itself enter fallback. Bind its final state
             // atomically so no concurrent transition can renew old consent.
@@ -19344,6 +20851,7 @@ fn executor_thread_main(
             ));
             catalog
         };
+        let planned_retention = batch.quarantine_retention(shared_config);
         let executor = DeletionExecutor::new(
             DeletionConfig {
                 max_batch_size,
@@ -19363,22 +20871,30 @@ fn executor_thread_main(
                 // Layer 7: at Green there is time to keep the bytes around,
                 // so the batch quarantines; from Yellow up the space is
                 // needed and candidates are removed for good.
-                mode: if shared_config.quarantine_enabled.load(Ordering::Relaxed)
-                    && batch.pressure_level == PressureLevel::Green
-                    && batch.inode_reclaim.is_none()
-                {
+                mode: if planned_retention.is_some() {
                     DeletionMode::Quarantine
                 } else {
                     DeletionMode::Unlink
                 },
-                quarantine_ttl: Duration::from_secs(
-                    shared_config.quarantine_ttl_secs.load(Ordering::Relaxed),
-                ),
+                quarantine_ttl: planned_retention.unwrap_or_default(),
                 quarantine_roots: scanner_snapshot.root_paths.clone(),
                 ..Default::default()
             },
             Some(logger.clone()),
-        );
+        )
+        .with_recovery_observer({
+            let shared = Arc::clone(shared_config);
+            move |incident| {
+                // Revoke concurrent cleanup when the native refusal occurs,
+                // before receipt/log I/O or work on a healthy peer can delay
+                // delivery of the completed batch to the monitor.
+                shared.recovery_holds.note_failure(
+                    &incident.path,
+                    incident.device_id,
+                    incident.failed_at,
+                );
+            }
+        });
 
         let mut plan = executor.plan(approved_candidates);
         // Execute in the planner's order (best reclaim per unit of risk
@@ -19438,7 +20954,7 @@ fn executor_thread_main(
             if shutdown.load(Ordering::Relaxed) {
                 return Some(SkipReason::ShuttingDown);
             }
-            // Runs once per candidate: a long batch keeps beating.
+            // Runs at admission and during recursive removal.
             heartbeat.beat();
             let mut protection = protection.lock();
             // A proved or unprovable (fail-closed) protection refusal.
@@ -19479,122 +20995,135 @@ fn executor_thread_main(
         } else {
             None
         };
+        // These resource guards observe identities, scope and live pressure,
+        // never purity markers or idle mtimes consumed by our own removal.
+        let authorize_resources = |candidate: &CandidacyScore, admission: bool| {
+            let authorize_protection = |path: &Path, context: &str| {
+                if admission {
+                    if should_skip_protected_daemon_candidate(
+                        &mut protection.lock(),
+                        path,
+                        &sacred_paths,
+                        logger,
+                        context,
+                    ) {
+                        return Err(SkipReason::SacredStowaway);
+                    }
+                    Ok(())
+                } else {
+                    authorize_protected_daemon_continuation(
+                        &mut protection.lock(),
+                        path,
+                        &operator_protected_paths,
+                    )
+                }
+            };
+            if let Some(relief) = &batch.ram_reclaim {
+                let resolved = relief.authorize_scope(&candidate.path, &scanner_snapshot)?;
+                authorize_protection(&resolved, "RAM relief authorization")?;
+                relief.authorize(
+                    candidate,
+                    target_only_platform
+                        .as_deref()
+                        .ok_or(SkipReason::PolicyChanged)?,
+                )?;
+                // The live probes must not outlast the scope or move the
+                // artifact away from the path whose protection we checked.
+                if relief.authorize_scope(&candidate.path, &scanner_snapshot)? != resolved {
+                    return Err(SkipReason::PolicyChanged);
+                }
+            }
+            if let Some(relief) = &batch.inode_reclaim {
+                relief.authorize_policy(&shared_config.inode_pressure.read())?;
+                let resolved = relief.authorize_scope(&candidate.path, &scanner_snapshot)?;
+                authorize_protection(&resolved, "inode relief authorization")?;
+                relief.authorize(
+                    candidate,
+                    target_only_platform
+                        .as_deref()
+                        .ok_or(SkipReason::PolicyChanged)?,
+                )?;
+                relief.authorize_scope(&candidate.path, &scanner_snapshot)?;
+            }
+            // Every native probe must obey the scope and behavior cell
+            // that admitted this operator request.
+            if let Some(scope) = &batch.scan_now {
+                let scope_config = shared_scanner_config.read().clone();
+                if !scope.permits_mutation(
+                    candidate,
+                    &scope_config,
+                    target_only_platform
+                        .as_deref()
+                        .ok_or(SkipReason::PolicyChanged)?,
+                    batch.pressure_level,
+                ) {
+                    return Err(SkipReason::PolicyChanged);
+                }
+            }
+            let filesystem_reclaim_path = if let Some(scope) = &batch.filesystem_reclaim {
+                let resolved = scope.authorize_candidate(candidate, &scanner_snapshot, platform)?;
+                authorize_protection(&resolved, "filesystem relief authorization")?;
+                Some(resolved)
+            } else {
+                None
+            };
+            // Lossless reclaim's first chance (a quarantine purge, or
+            // compression below) gates admission only. An admitted candidate
+            // waits out a running purge's bounded hold and then meets the
+            // pressure it left, instead of being refused with its whole
+            // batch; a hold that begins during a removal never interrupts
+            // it, since half a tree is worse than either outcome (bd-0zty).
+            if admission {
+                shared_config
+                    .quarantine_first
+                    .wait_out(candidate, platform, shutdown)?;
+            }
+            if ordinary_disk_pressure {
+                shared_config.authorize_disk_reclaim_goal(
+                    candidate,
+                    batch.pressure_level,
+                    platform,
+                )?;
+            }
+            if admission {
+                shared_config
+                    .quarantine_first
+                    .authorize(candidate, platform)?;
+            }
+            // A pressure probe can block; renew permissions after it.
+            if let Some(scope) = &batch.filesystem_reclaim
+                && Some(scope.authorize_candidate(candidate, &scanner_snapshot, platform)?)
+                    != filesystem_reclaim_path
+            {
+                return Err(SkipReason::PolicyChanged);
+            }
+            shared_config.dispatch_certainty_for(
+                batch.pressure_level,
+                batch.ram_reclaim.is_some(),
+                batch.inode_reclaim.is_some(),
+            )?;
+            if admission && batch.inode_reclaim.is_none() {
+                shared_config.authorize_compression_first(candidate, batch.pressure_level)?;
+            }
+            Ok(())
+        };
         let authorize_candidate = |candidate: &CandidacyScore| {
             // A batch planned as a dry-run cannot mutate and still owes its
             // preview counts. Real batches must obey newly restrictive policy.
             if !dry_run {
                 authorize_scanner_mutation_scope(&batch, shared_scanner_config)?;
-                // Renew recursive age and process evidence before the cheap
-                // live gates. The survey must not hide a policy change while
-                // it runs or outlive a newly published compression hold.
+                // Renew recursive age and process evidence before the live
+                // gates. Only admission may inspect these mutable facts.
                 authorize_target_only_mutation(
                     candidate,
                     batch.target_only_root.as_deref(),
+                    batch.target_only_consent.as_ref(),
                     &scanner_snapshot,
                     target_only_platform.as_deref(),
                     SystemTime::now(),
                     heartbeat,
                 )?;
-                if let Some(relief) = &batch.ram_reclaim {
-                    let resolved = relief.authorize_scope(&candidate.path, &scanner_snapshot)?;
-                    if should_skip_protected_daemon_candidate(
-                        &mut protection.lock(),
-                        &resolved,
-                        &sacred_paths,
-                        logger,
-                        "RAM relief preflight",
-                    ) {
-                        return Err(SkipReason::SacredStowaway);
-                    }
-                    relief.authorize(
-                        candidate,
-                        target_only_platform
-                            .as_deref()
-                            .ok_or(SkipReason::PolicyChanged)?,
-                    )?;
-                    // The live probes must not outlast the scope or move the
-                    // artifact away from the path whose protection we checked.
-                    if relief.authorize_scope(&candidate.path, &scanner_snapshot)? != resolved {
-                        return Err(SkipReason::PolicyChanged);
-                    }
-                }
-                if let Some(relief) = &batch.inode_reclaim {
-                    relief.authorize_policy(&shared_config.inode_pressure.read())?;
-                    let resolved = relief.authorize_scope(&candidate.path, &scanner_snapshot)?;
-                    if should_skip_protected_daemon_candidate(
-                        &mut protection.lock(),
-                        &resolved,
-                        &sacred_paths,
-                        logger,
-                        "inode relief preflight",
-                    ) {
-                        return Err(SkipReason::SacredStowaway);
-                    }
-                    relief.authorize(
-                        candidate,
-                        target_only_platform
-                            .as_deref()
-                            .ok_or(SkipReason::PolicyChanged)?,
-                    )?;
-                    relief.authorize_scope(&candidate.path, &scanner_snapshot)?;
-                }
-                // The filesystem survey must not outlive new root,
-                // exclusion, protection or idle-window permissions.
-                if let Some(scope) = &batch.scan_now {
-                    let scope_config = shared_scanner_config.read().clone();
-                    if !scope.permits_mutation(
-                        candidate,
-                        &scope_config,
-                        target_only_platform
-                            .as_deref()
-                            .ok_or(SkipReason::PolicyChanged)?,
-                        batch.pressure_level,
-                    ) {
-                        return Err(SkipReason::PolicyChanged);
-                    }
-                }
-                let filesystem_reclaim_path = if let Some(scope) = &batch.filesystem_reclaim {
-                    let resolved =
-                        scope.authorize_candidate(candidate, &scanner_snapshot, platform)?;
-                    if should_skip_protected_daemon_candidate(
-                        &mut protection.lock(),
-                        &resolved,
-                        &sacred_paths,
-                        logger,
-                        "filesystem relief preflight",
-                    ) {
-                        return Err(SkipReason::SacredStowaway);
-                    }
-                    Some(resolved)
-                } else {
-                    None
-                };
-                if ordinary_disk_pressure {
-                    shared_config.authorize_disk_reclaim_goal(
-                        candidate,
-                        batch.pressure_level,
-                        platform,
-                    )?;
-                }
-                shared_config
-                    .quarantine_first
-                    .authorize(candidate, platform)?;
-                // A pressure probe can block; renew permissions after it.
-                if let Some(scope) = &batch.filesystem_reclaim
-                    && Some(scope.authorize_candidate(candidate, &scanner_snapshot, platform)?)
-                        != filesystem_reclaim_path
-                {
-                    return Err(SkipReason::PolicyChanged);
-                }
-                authorize_scanner_mutation_scope(&batch, shared_scanner_config)?;
-                shared_config.dispatch_certainty_for(
-                    batch.pressure_level,
-                    batch.ram_reclaim.is_some(),
-                    batch.inode_reclaim.is_some(),
-                )?;
-                if batch.inode_reclaim.is_none() {
-                    shared_config.authorize_compression_first(candidate, batch.pressure_level)?;
-                }
+                authorize_resources(candidate, true)?;
             }
             regret.authorize_deletion(candidate, logger)?;
             // Preview batches keep their admitted counts, while predictive
@@ -19608,16 +21137,64 @@ fn executor_thread_main(
                     return Err(SkipReason::PolicyChanged);
                 }
             } else {
-                // Recovery may need a native identity lookup. Renew scoring
-                // and policy only after it, so blocked preflight cannot
-                // preserve an older approval at the final mutation boundary.
-                shared_config.authorize_recovery(candidate)?;
-                batch.authorize_scoring(candidate, shared_config, Instant::now())?;
-                shared_config.authorize_policy_approval(
-                    policy_mode,
-                    policy_transitions,
-                    &policy_engine.lock(),
+                // Resource and regret probes can outlive a change to a
+                // profile's owning root. Content authority is admission-only;
+                // recursive unlink below renews the retained namespace instead.
+                authorize_target_only_candidate(
+                    candidate,
+                    batch.target_only_root.as_deref(),
+                    batch.target_only_consent.as_ref(),
                 )?;
+                authorize_batch_mutation_policy(
+                    candidate,
+                    &batch,
+                    shared_config,
+                    shared_scanner_config,
+                    (policy_mode, policy_transitions),
+                    policy_engine,
+                    planned_retention,
+                )?;
+            }
+            Ok(())
+        };
+        let during_removal = |candidate: &CandidacyScore| {
+            if dry_run {
+                return Ok(());
+            }
+            if shutdown.load(Ordering::Relaxed) {
+                return Err(SkipReason::ShuttingDown);
+            }
+            heartbeat.beat();
+            authorize_scanner_mutation_scope(&batch, shared_scanner_config)?;
+            authorize_target_only_namespace(
+                candidate,
+                batch.target_only_root.as_deref(),
+                batch.target_only_consent.as_ref(),
+            )?;
+            authorize_protected_daemon_continuation(
+                &mut protection.lock(),
+                &candidate.path,
+                &operator_protected_paths,
+            )?;
+            if protection::path_overlaps_exclusion(
+                &candidate.path,
+                &batch_excluded_paths(&batch, &scanner_snapshot),
+            ) {
+                return Err(SkipReason::SacredStowaway);
+            }
+            authorize_resources(candidate, false)?;
+            regret.authorize_deletion(candidate, logger)?;
+            authorize_batch_mutation_policy(
+                candidate,
+                &batch,
+                shared_config,
+                shared_scanner_config,
+                (policy_mode, policy_transitions),
+                policy_engine,
+                planned_retention,
+            )?;
+            if shutdown.load(Ordering::Relaxed) {
+                return Err(SkipReason::ShuttingDown);
             }
             Ok(())
         };
@@ -19634,36 +21211,29 @@ fn executor_thread_main(
                 completed_at,
             );
         };
-        let report = executor.execute_with_hooks(
+        let report = executor.execute_with_live_hooks(
             &plan,
             Some(&skip_protected),
             Some(&authorize_candidate),
+            Some(&during_removal),
             Some(&on_unlinked),
+        );
+        let reaction = ReclaimReactionFeedback::from_completed_batch(
+            batch.filesystem_reclaim.as_ref(),
+            plan.mode,
+            &report,
+            Instant::now(),
         );
         let failure_update = failures.observe(&plan, &report, Instant::now());
         let recovery_incidents: Vec<_> = report
-            .recovery_paths()
-            .map(|path| RecoveryIncident {
-                path: path.clone(),
-                failed_at: Instant::now(),
-                device_id: plan
-                    .candidates
-                    .iter()
-                    .find(|candidate| candidate.path == *path)
-                    .and_then(|candidate| candidate.identity)
-                    .map(|identity| identity.device_id),
+            .recovery_incidents
+            .iter()
+            .map(|incident| RecoveryIncident {
+                path: incident.path.clone(),
+                failed_at: incident.failed_at,
+                device_id: incident.device_id,
             })
             .collect();
-        for incident in &recovery_incidents {
-            // Publish before report delivery, which can block on the bounded
-            // monitor channel. Later batches and concurrent purge workers
-            // cannot depend on the monitor having drained this receipt.
-            shared_config.recovery_holds.note_failure(
-                &incident.path,
-                incident.device_id,
-                incident.failed_at,
-            );
-        }
 
         // The ledger skips repeats of an unchanged verdict (bd-jl92), so a
         // Delete held back for passes would otherwise be explained by its
@@ -19778,6 +21348,22 @@ fn executor_thread_main(
                     ""
                 },
             );
+        } else if report.items_skipped > 0 {
+            // Every candidate was refused at execution (for example while a
+            // quarantine purge had its first chance on the mount). The scanner
+            // paces such a pass as empty; say why nothing was reclaimed.
+            let message = format!(
+                "executor reclaimed nothing: all {} candidate(s) were refused at execution ({})",
+                report.items_skipped,
+                report
+                    .skipped_by_reason
+                    .iter()
+                    .map(|(reason, count)| format!("{reason}={count}"))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            );
+            eprintln!("[SBH-EXECUTOR] {message}");
+            logger.send(ActivityEvent::Info { message });
         }
 
         // A read-only mount is an incident for the mount controller, not a
@@ -19832,6 +21418,7 @@ fn executor_thread_main(
                 bytes_freed,
                 freed_basis,
                 bytes_freed_observed: report.bytes_freed_observed,
+                reaction,
                 failed: report.items_failed as u64,
                 recovery_incidents,
                 failure_alarms: failure_update.alarms,
@@ -20376,6 +21963,87 @@ mod tests {
         b.record_scheduler_feedback(&mut scheduler, now);
         assert_eq!(scheduler.path_stats(&b.path).unwrap().scan_count, 1);
         assert!(!scheduler.path_stats(&b.path).unwrap().dirty_pending);
+    }
+
+    /// bd-e4zs: a root skipped as unchanged since its complete walk gives its
+    /// mount a verdict, but the skip is no scan and must not train the
+    /// scheduler as one (a 0-byte, 0-ms "complete scan" that never ran).
+    #[cfg(unix)]
+    #[test]
+    fn an_unchanged_root_parks_its_mount_without_training_the_scheduler() {
+        use crate::platform::pal::{MountPoint, PlatformPaths};
+
+        let mut fixture = RegretDaemonFixture::new();
+        let mount = fixture.directory.path().join("observed-mount");
+        let root = mount.join("a");
+        std::fs::create_dir_all(&root).unwrap();
+        let mock = MockPlatform::healthy();
+        let mut reading = mock.fs_stats(Path::new("/")).unwrap();
+        reading.mount_point = mount.clone();
+        let platform: Arc<dyn Platform> = Arc::new(MockPlatform::new(
+            vec![MountPoint {
+                path: mount.clone(),
+                device: "unchanged-test-device".into(),
+                fs_type: reading.fs_type.clone(),
+                is_ram_backed: false,
+            }],
+            HashMap::from([(mount.clone(), reading)]),
+            mock.memory_info().unwrap(),
+            PlatformPaths::default(),
+        ));
+        let now = Instant::now();
+        let daemon = &mut fixture.daemon;
+        daemon.fs_collector = FsStatsCollector::new(platform, Duration::ZERO);
+        let mut controller =
+            MountController::new(mount.clone(), mount_controller_config(&daemon.config));
+        controller.observe(MountTickInput {
+            level: PressureLevel::Orange,
+            urgency: 0.6,
+            free_pct: 10.0,
+            seconds_to_red: None,
+            prediction_confident: false,
+            surface: MountSurface {
+                configured_roots: 1,
+                ..MountSurface::default()
+            },
+            releasable_ballast: false,
+            recovery_needed: false,
+            recovery_probe_ok: None,
+            wake: WakeSignals::default(),
+            now,
+        });
+        daemon.mount_controllers.insert(mount.clone(), controller);
+        let note = |daemon: &mut MonitoringDaemon, stat: &RootScanResult| {
+            daemon.note_scan_pass_per_mount(
+                std::slice::from_ref(stat),
+                PressureLevel::Orange,
+                Some(ReclaimResource::Bytes),
+                now,
+                false,
+                now,
+            );
+        };
+
+        let mut skipped = RootScanResult::unvisited(root.clone(), false);
+        note(daemon, &skipped);
+        assert_eq!(
+            daemon.mount_controllers[&mount].state(),
+            MountState::Reclaim,
+            "a plain skip proves nothing"
+        );
+        skipped.unchanged_since_walk = true;
+        note(daemon, &skipped);
+        assert_eq!(daemon.mount_controllers[&mount].state(), MountState::Idle);
+        assert_eq!(daemon.mount_controllers[&mount].empty_passes(), 1);
+
+        let mut scheduler = VoiScheduler::new(crate::core::config::VoiConfig::default());
+        scheduler.register_path(root.clone());
+        scheduler.record_dirty(&root, true, now);
+        skipped.record_scheduler_feedback(&mut scheduler, now);
+        let stats = scheduler.path_stats(&root).unwrap();
+        assert_eq!(stats.scan_count, 0);
+        assert_eq!(stats.last_scanned, None);
+        assert!(stats.dirty_pending, "a skip cannot clear pending work");
     }
 
     #[cfg(unix)]
@@ -21292,6 +22960,23 @@ mod tests {
             .with_cache_roots(Vec::new())
     }
 
+    /// The mock reports no allocated blocks unless told, and reserve
+    /// verification reads them through the daemon's platform. Report each
+    /// configured slot in `ballast_dir` fully allocated, as a native
+    /// filesystem does.
+    fn with_allocated_slots(
+        platform: MockPlatform,
+        ballast_dir: &Path,
+        ballast: &crate::core::config::BallastConfig,
+    ) -> MockPlatform {
+        (1..=ballast.file_count).fold(platform, |platform, slot| {
+            platform.with_block_count(
+                ballast_dir.join(format!("SBH_BALLAST_FILE_{slot:05}.dat")),
+                ballast.file_size_bytes / 512,
+            )
+        })
+    }
+
     #[cfg(unix)]
     fn ballast_release_fixture() -> (RegretDaemonFixture, PathBuf) {
         use crate::core::config::PathsConfig;
@@ -21325,6 +23010,7 @@ mod tests {
             kind: OpenFileKind::Regular,
             mode: OpenFileMode::Read,
         });
+        let platform = with_allocated_slots(platform, &config.paths.ballast_dir, &config.ballast);
         let daemon = MonitoringDaemon::init_with_platform(
             config,
             &DaemonArgs::default(),
@@ -21366,6 +23052,205 @@ mod tests {
         wait_for_ballast_release_evidence(daemon, &mount);
         daemon.mount_monitors.clear();
         (fixture, mount)
+    }
+
+    #[cfg(unix)]
+    fn mount_recovery_notification_fixture() -> (
+        RegretDaemonFixture,
+        PathBuf,
+        crate::daemon::notifications::NotificationConfig,
+    ) {
+        use crate::daemon::notifications::{FileConfig, NotificationConfig};
+
+        let (mut fixture, mount) = recovery_reserve_fixture();
+        // Recovery reporting is independent of permission to mutate reserve.
+        fixture.daemon.config.scanner.dry_run = true;
+        let config = NotificationConfig {
+            enabled: false,
+            channels: vec!["file".into()],
+            min_notify_interval_secs: 0,
+            urgent_notify_interval_secs: 0,
+            file: FileConfig {
+                path: fixture
+                    .directory
+                    .path()
+                    .join("recovery-notifications.jsonl"),
+            },
+            ..NotificationConfig::default()
+        };
+        fixture.daemon.reload_notification_config(&config);
+        (fixture, mount, config)
+    }
+
+    #[cfg(unix)]
+    fn mount_recovery_notification_tick(
+        daemon: &mut MonitoringDaemon,
+        mount: &Path,
+        new_incident: bool,
+    ) {
+        if new_incident {
+            daemon.pending_recovery.insert(mount.to_path_buf());
+        }
+        let tick = quarantine_tick(PressureLevel::Critical, mount);
+        let (scan_tx, scan_rx) = bounded(4);
+        let (del_tx, _del_rx) = bounded(4);
+        daemon.mount_responses = vec![tick.clone()];
+        daemon.handle_pressure(&tick.response, &scan_tx, &scan_rx, &del_tx);
+        assert_eq!(
+            daemon.mount_controllers[mount].state(),
+            MountState::Recovery
+        );
+        assert!(scan_rx.is_empty(), "an alert retry cannot dispatch cleanup");
+        assert!(!daemon.last_tick_cleanup_ran);
+    }
+
+    #[cfg(unix)]
+    fn confirm_mount_recovery(daemon: &mut MonitoringDaemon, mount: &Path) {
+        let decision = daemon
+            .mount_controllers
+            .get_mut(mount)
+            .unwrap()
+            .observe(MountTickInput {
+                level: PressureLevel::Green,
+                urgency: 0.0,
+                free_pct: 80.0,
+                seconds_to_red: None,
+                prediction_confident: false,
+                surface: MountSurface {
+                    configured_roots: 1,
+                    ..Default::default()
+                },
+                releasable_ballast: false,
+                recovery_needed: false,
+                recovery_probe_ok: Some(true),
+                wake: WakeSignals::default(),
+                now: Instant::now(),
+            });
+        assert_eq!(decision.state, MountState::Maintain);
+        daemon.retry_mount_recovery_notifications();
+        assert!(!daemon.recovery_notifications.contains_key(mount));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mount_recovery_notifications_retry_rejected_delivery_without_relogging() {
+        let (mut fixture, mount, mut config) = mount_recovery_notification_fixture();
+        let daemon = &mut fixture.daemon;
+        for new_incident in [true, false, false] {
+            mount_recovery_notification_tick(daemon, &mount, new_incident);
+            assert!(!daemon.recovery_notifications[&mount].accepted);
+        }
+        assert!(!config.file.path.exists());
+
+        // A failed pressure observation does not prove that the filesystem
+        // recovered. The outage path uses this same native-I/O-free retry.
+        config.enabled = true;
+        daemon.reload_notification_config(&config);
+        daemon.mount_responses.clear();
+        daemon.retry_mount_recovery_notifications();
+        assert!(daemon.recovery_notifications[&mount].accepted);
+        for _ in 0..3 {
+            mount_recovery_notification_tick(daemon, &mount, false);
+        }
+        assert!(daemon.notification_manager.drain(Duration::from_secs(2)));
+        let delivered: Vec<Value> = std::fs::read_to_string(&config.file.path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .filter(|event: &Value| event["type"] == "error")
+            .collect();
+        assert_eq!(delivered.len(), 1, "{delivered:?}");
+        assert_eq!(delivered[0]["code"], "SBH-2004");
+        assert!(
+            delivered[0]["message"]
+                .as_str()
+                .unwrap()
+                .contains(mount.to_string_lossy().as_ref())
+        );
+
+        fixture.flush_logger();
+        let incidents = std::fs::read_to_string(fixture.directory.path().join("activity.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|event| {
+                event["error_code"] == "SBH-2004"
+                    && event["error_message"].as_str().is_some_and(|message| {
+                        message.contains("refused writes (read-only or out of metadata space)")
+                    })
+            })
+            .count();
+        assert_eq!(
+            incidents, 1,
+            "rejected delivery never repeats the incident log"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mount_recovery_notifications_retire_recovered_episodes_and_rearm_reentry() {
+        let (mut fixture, mount, mut config) = mount_recovery_notification_fixture();
+        let daemon = &mut fixture.daemon;
+        mount_recovery_notification_tick(daemon, &mount, true);
+        assert!(!daemon.recovery_notifications[&mount].accepted);
+        confirm_mount_recovery(daemon, &mount);
+
+        config.enabled = true;
+        daemon.reload_notification_config(&config);
+        daemon.retry_mount_recovery_notifications();
+        assert!(
+            !config.file.path.exists(),
+            "an ended incident cannot reappear"
+        );
+
+        for _ in 0..2 {
+            mount_recovery_notification_tick(daemon, &mount, true);
+            assert!(daemon.recovery_notifications[&mount].accepted);
+            mount_recovery_notification_tick(daemon, &mount, false);
+            confirm_mount_recovery(daemon, &mount);
+        }
+        assert!(daemon.notification_manager.drain(Duration::from_secs(2)));
+        let delivered = std::fs::read_to_string(&config.file.path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .filter(|event: &Value| event["code"] == "SBH-2004")
+            .count();
+        assert_eq!(delivered, 2, "each new recovery episode is reported");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mount_recovery_notifications_follow_reloaded_destinations() {
+        let (mut fixture, mount, mut config) = mount_recovery_notification_fixture();
+        let daemon = &mut fixture.daemon;
+        config.enabled = true;
+        daemon.reload_notification_config(&config);
+        mount_recovery_notification_tick(daemon, &mount, true);
+        assert!(daemon.notification_manager.drain(Duration::from_secs(2)));
+        let original = config.file.path.clone();
+        config.file.path = original.with_file_name("replacement-recovery-notifications.jsonl");
+        daemon.reload_notification_config(&config);
+        assert!(!daemon.recovery_notifications[&mount].accepted);
+        mount_recovery_notification_tick(daemon, &mount, false);
+        assert!(daemon.recovery_notifications[&mount].accepted);
+
+        // Equivalent and cooldown-only reloads retain the accepted episode.
+        daemon.reload_notification_config(&config);
+        config.urgent_notify_interval_secs = 300;
+        daemon.reload_notification_config(&config);
+        assert!(daemon.recovery_notifications[&mount].accepted);
+        mount_recovery_notification_tick(daemon, &mount, false);
+        assert!(daemon.notification_manager.drain(Duration::from_secs(2)));
+        for path in [&original, &config.file.path] {
+            let delivered = std::fs::read_to_string(path)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                .filter(|event| event["code"] == "SBH-2004")
+                .count();
+            assert_eq!(delivered, 1, "one recovery alert for {}", path.display());
+        }
     }
 
     #[cfg(unix)]
@@ -21783,6 +23668,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn stalled_recovery_release_renews_without_blocking_pressure_and_cancels_before_unlink() {
         for cancel in [false, true] {
             let (mut fixture, mount) = recovery_reserve_fixture();
@@ -21809,6 +23695,7 @@ mod tests {
                 blocked: mount.to_path_buf(),
                 started: entered_tx,
                 release: release_rx,
+                signal_from: Some("sbh-ballast-release"),
             });
             let tick = quarantine_tick(PressureLevel::Critical, mount);
             let (scan_tx, scan_rx) = bounded(4);
@@ -21834,7 +23721,9 @@ mod tests {
             if !cancel {
                 // Actual completion proves renewal without relying on the
                 // wall-clock duration of the separate first-chance scan hold.
-                release_tx.send(()).unwrap();
+                // The quarantine sweep also probes this mount, so release
+                // every stalled probe: one message could wake it instead.
+                drop(release_tx);
                 assert_eq!(finish_ballast_releases(daemon), 2);
                 assert_eq!(daemon.ballast_available_for_release(mount), 0);
                 assert!(daemon.last_tick_cleanup_ran);
@@ -21869,7 +23758,7 @@ mod tests {
                 assert!(!daemon.discovery.as_ref().unwrap().occupied());
             }
             assert!(daemon.ballast_releaser.take_forecast_intervention());
-            release_tx.send(()).unwrap();
+            drop(release_tx);
             assert_eq!(finish_ballast_releases(daemon), 0);
             assert_eq!(daemon.ballast_available_for_release(mount), 2);
             assert!(daemon.ballast_releaser.take_forecast_intervention());
@@ -22034,12 +23923,14 @@ mod tests {
         let parent_stats = daemon.platform.fs_stats(&parent).unwrap();
         let mut mounted_stats = parent_stats.clone();
         mounted_stats.mount_point.clone_from(&root);
-        daemon.platform = Arc::new(
+        daemon.platform = Arc::new(with_allocated_slots(
             disk_pressure_platform(vec![system_stats, parent_stats, mounted_stats])
                 .with_home(&parent)
                 .with_temp_dirs(Vec::new())
                 .with_cache_roots(Vec::new()),
-        );
+            &root.join(".sbh/ballast"),
+            &daemon.config.ballast,
+        ));
         daemon.enable_background_filesystem_observations();
         observe_owner(daemon, &root);
         assert_eq!(
@@ -23081,6 +24972,7 @@ mod tests {
             blocked: daemon.config.paths.ballast_dir.clone(),
             started: entered_tx,
             release: release_rx,
+            signal_from: None,
         });
         daemon.ballast_coordinator = BallastPoolCoordinator::discover_inner(
             &daemon.config.ballast,
@@ -23269,6 +25161,11 @@ mod tests {
         blocked: PathBuf,
         started: Sender<()>,
         release: Receiver<()>,
+        /// Every worker that probes `blocked` stalls, but only this thread's
+        /// probe reports `started`. Other workers (the quarantine sweep) probe
+        /// the same mount and would otherwise report a stall that has not
+        /// happened in the worker under test (bd-1yxo).
+        signal_from: Option<&'static str>,
     }
 
     #[cfg(unix)]
@@ -23287,7 +25184,12 @@ mod tests {
         fn fs_stats(&self, path: &Path) -> Result<crate::platform::pal::FsStats> {
             self.require_worker();
             if path == self.blocked {
-                let _ = self.started.try_send(());
+                if self
+                    .signal_from
+                    .is_none_or(|name| std::thread::current().name() == Some(name))
+                {
+                    let _ = self.started.try_send(());
+                }
                 let _ = self.release.recv();
             }
             self.inner.fs_stats(path)
@@ -23674,6 +25576,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn background_pressure_reaches_healthy_scan_dispatch_while_another_mount_is_stalled() {
         let mut fixture = RegretDaemonFixture::new();
         let healthy = fixture.directory.path().join("healthy-mount");
@@ -23682,8 +25585,11 @@ mod tests {
         std::fs::create_dir(&blocked).unwrap();
         let platform = disk_pressure_platform(vec![
             disk_pressure_sample("/", 1_000_000, 500_000),
-            disk_pressure_sample(&healthy.to_string_lossy(), 1_000_000, 1_000),
-            disk_pressure_sample(&blocked.to_string_lossy(), 1_000_000, 1_000),
+            separate_disk_pressure_sample(&healthy.to_string_lossy(), 1_000_000, 1_000),
+            crate::platform::pal::FsStats {
+                fs_type: "mockfs-stalled".to_string(),
+                ..disk_pressure_sample(&blocked.to_string_lossy(), 1_000_000, 1_000)
+            },
         ])
         .with_home(fixture.directory.path());
         let (started_tx, started_rx) = bounded(1);
@@ -23695,6 +25601,7 @@ mod tests {
             blocked: blocked.clone(),
             started: started_tx,
             release: release_rx,
+            signal_from: None,
         });
         daemon.config.scanner.root_paths = vec![blocked.clone(), healthy.clone()];
         *daemon.shared_scanner_config.write() = daemon.config.scanner.clone();
@@ -24179,6 +26086,7 @@ mod tests {
             blocked: blocked.clone(),
             started: started_tx,
             release: release_rx,
+            signal_from: None,
         });
         daemon.config.scanner.root_paths = vec![blocked.clone(), healthy.clone()];
         daemon.config.notifications.enabled = false;
@@ -24247,6 +26155,7 @@ mod tests {
                 blocked: blocked.clone(),
                 started: started_tx,
                 release: release_rx,
+                signal_from: None,
             });
             daemon.config.scanner.root_paths = vec![blocked.clone(), healthy.clone()];
             daemon.config.scanner.cross_devices = cross_device;
@@ -24713,6 +26622,215 @@ mod tests {
             );
             thread::yield_now();
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn quarantine_worker_poll_publishes_unknown_and_recovers_each_mount_inventory() {
+        let mut fixture = RegretDaemonFixture::new();
+        let mounts = [
+            fixture.directory.path().join("a-held"),
+            fixture.directory.path().join("b-held"),
+        ];
+        let mut stores = Vec::new();
+        for (mount, content) in mounts
+            .iter()
+            .zip([b"held".as_slice(), b"healthy".as_slice()])
+        {
+            std::fs::create_dir(mount).unwrap();
+            let source = mount.join("held.o");
+            std::fs::write(&source, content).unwrap();
+            let store = QuarantineStore::under(mount);
+            store
+                .quarantine(
+                    &source,
+                    "held",
+                    u64::try_from(content.len()).unwrap(),
+                    Duration::from_hours(24),
+                    None,
+                )
+                .unwrap();
+            stores.push(store);
+        }
+        let manifest = stores[0].root().join("held.json");
+        let intact_manifest = std::fs::read(&manifest).unwrap();
+        let daemon = &mut fixture.daemon;
+        daemon.platform = Arc::new(disk_pressure_platform(
+            mounts
+                .iter()
+                .map(|mount| disk_pressure_sample(&mount.to_string_lossy(), 1_000_000, 500_000))
+                .collect(),
+        ));
+        daemon.config.scanner.root_paths = mounts.to_vec();
+        daemon.config.scanner.excluded_paths.clear();
+        daemon.config.scanner.protected_paths.clear();
+        daemon.config.scanner.catalog_roots_on_pressured_device = false;
+        *daemon.shared_scanner_config.write() = daemon.config.scanner.clone();
+        *daemon.policy_engine.lock() = PolicyEngine::new(PolicyConfig {
+            initial_mode: ActiveMode::Enforce,
+            ..PolicyConfig::default()
+        });
+        let ticks: Vec<_> = mounts
+            .iter()
+            .map(|mount| {
+                let mut tick = quarantine_tick(PressureLevel::Green, mount);
+                tick.device_id = Some(
+                    crate::scanner::walker::identity_for_path(mount, true)
+                        .unwrap()
+                        .device_id,
+                );
+                tick
+            })
+            .collect();
+        let roots: Vec<_> = mounts
+            .iter()
+            .map(|mount| (mount.clone(), Some(mount.clone())))
+            .collect();
+        daemon.mount_responses = ticks.clone();
+        let unrelated = fixture.directory.path().join("unrelated");
+        daemon.quarantine_held.insert(unrelated.clone(), 13);
+        let start = Instant::now();
+        for mount in &mounts {
+            daemon.mount_controllers.insert(
+                mount.clone(),
+                MountController::new(mount.clone(), mount_controller_config(&daemon.config)),
+            );
+            // Enough real window observations for a nonzero burst rate:
+            // unknown inventory must suppress a previously usable horizon.
+            for step in 0..=60_u64 {
+                daemon.burst_stats.mount_mut(mount).observe(
+                    start + Duration::from_secs(step),
+                    step * 100,
+                    1.0,
+                );
+            }
+        }
+        for phase in ["complete", "damaged", "repaired", "empty"] {
+            match phase {
+                "damaged" => std::fs::write(&manifest, b"{broken").unwrap(),
+                "repaired" => std::fs::write(&manifest, &intact_manifest).unwrap(),
+                "empty" => {
+                    for store in &stores {
+                        store.restore("held", false).unwrap();
+                    }
+                }
+                _ => {}
+            }
+            // Retire the previous scheduling interval, then admit a real
+            // grouped worker pass and exercise the production completion drain.
+            daemon.quarantine_sweeper.cancel();
+            let now = Instant::now();
+            let policy = {
+                let policy = daemon.policy_engine.lock();
+                (policy.mode(), policy.transitions_total())
+            };
+            daemon.quarantine_sweeper.observe(
+                &ticks,
+                &roots,
+                &HashSet::new(),
+                &daemon.config,
+                policy,
+                now,
+            );
+            daemon
+                .quarantine_sweeper
+                .start(QuarantineSweepContext::new(daemon), now, false);
+            assert!(daemon.quarantine_sweeper.busy(), "{phase}");
+            finish_quarantine_worker(daemon);
+            assert_eq!(daemon.quarantine_held.get(&unrelated), Some(&13));
+            daemon.self_monitor.force_next_write();
+            let sequence = daemon.self_monitor.next_state_write_sequence();
+            daemon.maybe_write_self_monitor_state(&ticks[0].response);
+            wait_for_state_publication(&mut daemon.self_monitor, sequence);
+            let state = SelfMonitor::read_state(&daemon.config.paths.state_file).unwrap();
+            for (mount, bytes) in mounts.iter().zip([4, 7]) {
+                let expected = match phase {
+                    "damaged" => None,
+                    "empty" => Some(0),
+                    _ => Some(bytes),
+                };
+                assert_eq!(
+                    daemon.quarantine_held.get(mount).copied(),
+                    expected,
+                    "{phase}: {}",
+                    mount.display()
+                );
+                let record = state
+                    .mount_controllers
+                    .iter()
+                    .find(|record| record.mount == mount.to_string_lossy())
+                    .unwrap();
+                let reserve = record.reserve_state.unwrap();
+                assert_eq!(
+                    reserve.quarantined_bytes,
+                    expected,
+                    "{phase}: {}",
+                    mount.display()
+                );
+                let encoded = serde_json::to_value(reserve).unwrap();
+                assert_eq!(encoded["quarantined_bytes"], serde_json::json!(expected));
+                let burst = reserve.burst.unwrap();
+                assert!(burst.q99_bytes > 0);
+                assert!(burst.recommended_bytes > 0);
+                assert_eq!(
+                    burst.horizon_minutes.is_some(),
+                    expected.is_some(),
+                    "{phase}"
+                );
+            }
+        }
+
+        // A native replacement after the worker finishes but before its poll
+        // cannot restore even the old filesystem's verified-empty total.
+        let before = Instant::now();
+        let sample = native_pressure_sample(&mounts[0], "disk-before", 1_000_000, 500_000, before);
+        daemon
+            .evaluate_pressure_samples(HashMap::from([(mounts[0].clone(), sample)]), before)
+            .unwrap();
+        daemon.quarantine_sweeper.cancel();
+        let now = Instant::now();
+        let policy = {
+            let policy = daemon.policy_engine.lock();
+            (policy.mode(), policy.transitions_total())
+        };
+        daemon.quarantine_sweeper.observe(
+            &ticks,
+            &roots,
+            &HashSet::new(),
+            &daemon.config,
+            policy,
+            now,
+        );
+        daemon
+            .quarantine_sweeper
+            .start(QuarantineSweepContext::new(daemon), now, false);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !daemon.quarantine_sweeper.finished() {
+            assert!(
+                Instant::now() < deadline,
+                "late-poll fixture did not finish"
+            );
+            thread::yield_now();
+        }
+        let after = Instant::now();
+        let replacement =
+            native_pressure_sample(&mounts[0], "disk-after", 1_000_000, 500_000, after);
+        daemon
+            .evaluate_pressure_samples(HashMap::from([(mounts[0].clone(), replacement)]), after)
+            .unwrap();
+        assert!(!daemon.quarantine_held.contains_key(&mounts[0]));
+        daemon.poll_quarantine_worker();
+        assert!(!daemon.quarantine_sweeper.busy());
+        assert!(
+            !daemon.quarantine_held.contains_key(&mounts[0]),
+            "a late old worker resurrected replaced inventory"
+        );
+        assert!(
+            !daemon.quarantine_held.contains_key(&mounts[1]),
+            "the canceled group's peer was still published"
+        );
+        assert_eq!(daemon.quarantine_held.get(&unrelated), Some(&13));
     }
 
     #[cfg(unix)]
@@ -25488,6 +27606,175 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn bind_aliases_with_staggered_cache_ages_keep_their_mount_responses_every_tick() {
+        for fast_is_mount in [true, false] {
+            let (mut fixture, mount, _, alias) = recovery_reserve_alias_fixture();
+            let daemon = &mut fixture.daemon;
+            let (fast, slow) = if fast_is_mount {
+                (mount, alias)
+            } else {
+                (alias, mount)
+            };
+            let fast_base = daemon.fs_collector.collect_admission_sample(&fast).unwrap();
+            let slow_base = daemon.fs_collector.collect_admission_sample(&slow).unwrap();
+            assert_eq!(
+                PressureObservationKey::of(&fast_base),
+                PressureObservationKey::of(&slow_base)
+            );
+            assert!(matches!(
+                PressureObservationKey::of(&fast_base),
+                PressureObservationKey::Device { .. }
+            ));
+            let total = fast_base.stats.total_bytes;
+            let initial = fast_base.stats.available_bytes;
+            let start = Instant::now().checked_sub(Duration::from_secs(20)).unwrap();
+            // The filesystem loses 1% of its capacity every second. Each
+            // query's reading carries the counters of the second it was taken.
+            let reading = |base: &FsStatsSample, second: u64| {
+                let mut sample = base.clone();
+                sample.collected_at = start + Duration::from_secs(second);
+                let available = initial.saturating_sub(total / 100 * second);
+                sample.stats.available_bytes = available;
+                sample.stats.free_bytes = available;
+                sample
+            };
+            let free_pct = |sample: &FsStatsSample| sample.stats.free_pct();
+            let mut previous_slow_free = f64::INFINITY;
+            for tick in 1..=10_u64 {
+                // One query refreshes every tick and its bind alias every
+                // third, so on ticks 2, 5 and 8 the alias's reading predates
+                // the one accepted on the tick before.
+                let slow_second = tick - tick % 3;
+                let fast_reading = reading(&fast_base, tick);
+                let slow_reading = reading(&slow_base, slow_second);
+                let fast_free = free_pct(&fast_reading);
+                daemon
+                    .pressure_observation_recovery
+                    .begin_tick(&[fast.clone(), slow.clone()]);
+                let (stats, failures) = daemon.accept_pressure_samples(
+                    &[slow.clone(), fast.clone()],
+                    vec![Ok(slow_reading), Ok(fast_reading)],
+                );
+                assert!(failures.is_empty(), "tick {tick}: {failures:?}");
+                daemon
+                    .evaluate_pressure_samples(stats, Instant::now())
+                    .unwrap();
+                let response = |mount: &Path| {
+                    daemon
+                        .mount_responses
+                        .iter()
+                        .find(|tick| tick.response.causing_mount == mount)
+                        .map(|tick| tick.response.free_pct)
+                };
+                let fast_response = response(&fast)
+                    .unwrap_or_else(|| panic!("tick {tick}: {} dropped out", fast.display()));
+                assert!((fast_response - fast_free).abs() < 1e-9, "tick {tick}");
+                let slow_free = response(&slow)
+                    .unwrap_or_else(|| panic!("tick {tick}: {} dropped out", slow.display()));
+                if tick % 3 == 2 {
+                    // Behind its alias: this tick's newer counters, not its own.
+                    assert!((slow_free - fast_free).abs() < 1e-9, "tick {tick}");
+                }
+                // A filling filesystem never looks emptier through the alias.
+                assert!(slow_free <= previous_slow_free, "tick {tick}");
+                previous_slow_free = slow_free;
+                assert!(
+                    daemon.pressure_observation_recovery.gaps.is_empty(),
+                    "tick {tick}"
+                );
+            }
+
+            // After tick 10 the record holds second 10 and the alias second 9.
+            // Without a current reading of the filesystem in the same tick,
+            // that older alias reading fails instead of standing in for it.
+            daemon
+                .pressure_observation_recovery
+                .begin_tick(&[fast.clone(), slow.clone()]);
+            let (stats, failures) = daemon.accept_pressure_samples(
+                &[slow, fast.clone()],
+                vec![
+                    Ok(reading(&slow_base, 9)),
+                    Err(crate::core::errors::SbhError::FsStats {
+                        path: fast,
+                        details: "probe pending".into(),
+                    }),
+                ],
+            );
+            assert!(stats.is_empty());
+            assert_eq!(failures.len(), 2, "{failures:?}");
+        }
+    }
+
+    /// A same-device mount with its own capacity (a project quota directory,
+    /// or the e2e's injected table) is not a bind alias. Behind the other
+    /// reading it fails that tick, as before bd-svk7, and never takes the
+    /// other's counters: a changed size reads as a different filesystem and
+    /// reset its monitor and controller (special_locations e2e, 0.9.2 gate).
+    #[cfg(unix)]
+    #[test]
+    fn a_same_device_mount_with_its_own_capacity_never_takes_anothers_counters() {
+        let (mut fixture, mount, _, other) = recovery_reserve_alias_fixture();
+        let daemon = &mut fixture.daemon;
+        let base = daemon
+            .fs_collector
+            .collect_admission_sample(&mount)
+            .unwrap();
+        let mut quota = daemon
+            .fs_collector
+            .collect_admission_sample(&other)
+            .unwrap();
+        assert_eq!(
+            PressureObservationKey::of(&base),
+            PressureObservationKey::of(&quota)
+        );
+        quota.stats.total_bytes = base.stats.total_bytes / 2;
+        quota.stats.available_bytes = quota.stats.total_bytes / 4;
+        quota.stats.free_bytes = quota.stats.available_bytes;
+        let quota_total = quota.stats.total_bytes;
+        let quota_mount = quota.stats.mount_point.clone();
+        let start = Instant::now().checked_sub(Duration::from_secs(20)).unwrap();
+        let at = |sample: &FsStatsSample, second: u64| {
+            let mut sample = sample.clone();
+            sample.collected_at = start + Duration::from_secs(second);
+            sample
+        };
+        for tick in 1..=6_u64 {
+            // As in the bind-alias test, the second mount's reading is behind
+            // the one accepted on the tick before on ticks 2 and 5.
+            let behind = tick % 3 == 2;
+            daemon
+                .pressure_observation_recovery
+                .begin_tick(&[other.clone(), mount.clone()]);
+            let (stats, failures) = daemon.accept_pressure_samples(
+                &[other.clone(), mount.clone()],
+                vec![Ok(at(&quota, tick - tick % 3)), Ok(at(&base, tick))],
+            );
+            assert_eq!(
+                failures.len(),
+                usize::from(behind),
+                "tick {tick}: {failures:?}"
+            );
+            assert_eq!(
+                stats
+                    .get(&quota_mount)
+                    .map(|sample| sample.stats.total_bytes),
+                (!behind).then_some(quota_total),
+                "tick {tick}"
+            );
+            daemon
+                .evaluate_pressure_samples(stats, Instant::now())
+                .unwrap();
+            let observed = daemon
+                .mount_monitors
+                .get(&quota_mount)
+                .and_then(|monitor| monitor.last_observation.as_ref())
+                .map(|observation| observation.sample.stats.total_bytes);
+            assert_eq!(observed, Some(quota_total), "tick {tick}");
+        }
+    }
+
     #[test]
     fn pressure_observation_gap_aliases_require_current_native_proof() {
         let start = Instant::now();
@@ -25826,6 +28113,28 @@ mod tests {
     #[test]
     fn applied_memory_changes_revoke_staging_without_a_new_disk_tick() {
         let mut fixture = RegretDaemonFixture::new();
+        // Only a row change that alters cleanup authority revokes (bd-ayby):
+        // this matrix narrows Normal at Red to identification, so Warn holds
+        // different authority there. The comparison covers every disk level
+        // a running pass's filesystems could be at.
+        let mut behavior = crate::daemon::policy::BehaviorConfig {
+            preset: crate::daemon::policy::BehaviorPreset::Custom,
+            ..crate::daemon::policy::BehaviorConfig::default()
+        };
+        behavior.cells.insert(
+            "normal_red".to_string(),
+            crate::daemon::policy::BehaviorCellConfig {
+                scan: crate::daemon::policy::ScanAggressiveness::Normal,
+                cleanup: crate::daemon::policy::CleanupAction::IdentifyOnly,
+                ballast: crate::daemon::policy::BallastAction::None,
+                notify: crate::daemon::policy::NotificationPriority::Low,
+            },
+        );
+        fixture.daemon.behavior_state = PressureBehaviorState::new(
+            BehaviorDispatchTable::from_config(&behavior).unwrap(),
+            MemoryPressureLevel::Normal,
+            PressureLevel::Critical,
+        );
         fixture.daemon.update_behavior_mode(
             MemoryPressureLevel::Normal,
             PressureLevel::Critical,
@@ -25850,7 +28159,38 @@ mod tests {
             std::mem::swap(&mut fixture.daemon.rch_staging, tier);
         };
         crate::daemon::rch_staging::tests::assert_monitor_withdraws_probe(&mut withdraw);
-        crate::daemon::rch_staging::tests::assert_monitor_withdraws_pass(&mut withdraw);
+        crate::daemon::rch_staging::tests::assert_monitor_withdraws_pass(
+            &mut withdraw,
+            "memory_level_changed",
+        );
+    }
+
+    /// bd-ayby: in the default matrix every memory row shares one cleanup
+    /// column, so a Normal -> Warn -> Normal PSI blip changes no pass's
+    /// authority. 4 of 7 trj passes in a day ended at such blips.
+    #[cfg(unix)]
+    #[test]
+    fn memory_changes_that_keep_cleanup_authority_keep_a_running_pass() {
+        let mut fixture = RegretDaemonFixture::new();
+        fixture.daemon.update_behavior_mode(
+            MemoryPressureLevel::Normal,
+            PressureLevel::Critical,
+            "startup",
+            Duration::ZERO,
+        );
+        crate::daemon::rch_staging::tests::assert_monitor_keeps_pass(&mut |tier| {
+            std::mem::swap(&mut fixture.daemon.rch_staging, tier);
+            for memory in [MemoryPressureLevel::Warn, MemoryPressureLevel::Normal] {
+                fixture.daemon.update_behavior_mode(
+                    memory,
+                    PressureLevel::Critical,
+                    "startup",
+                    Duration::ZERO,
+                );
+                assert_eq!(fixture.daemon.behavior_state.memory_level, memory);
+            }
+            std::mem::swap(&mut fixture.daemon.rch_staging, tier);
+        });
     }
 
     #[cfg(unix)]
@@ -25864,7 +28204,10 @@ mod tests {
             std::mem::swap(&mut fixture.daemon.rch_staging, tier);
         };
         crate::daemon::rch_staging::tests::assert_monitor_withdraws_probe(&mut withdraw);
-        crate::daemon::rch_staging::tests::assert_monitor_withdraws_pass(&mut withdraw);
+        crate::daemon::rch_staging::tests::assert_monitor_withdraws_pass(
+            &mut withdraw,
+            "pressure_observations_lost",
+        );
     }
 
     #[cfg(unix)]
@@ -26133,6 +28476,103 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn strict_reload_rejects_unknown_keys_before_publishing_worker_policy() {
+        for (running_strict, requested_strict) in [(true, false), (false, true)] {
+            let mut fixture = RegretDaemonFixture::new();
+            let daemon = &mut fixture.daemon;
+            let file = daemon.config.paths.config_file.clone();
+            let mut initial = daemon.config.clone();
+            initial.scanner.dry_run = true;
+            initial.core.strict_config = running_strict;
+            let (scan_tx, _scan_rx) = bounded(1);
+            std::fs::write(&file, toml::to_string(&initial).unwrap()).unwrap();
+            daemon.handle_config_reload(&scan_tx);
+            let active = daemon.config.clone();
+            assert!(active.scanner.dry_run);
+
+            let mut requested = active.clone();
+            requested.core.strict_config = requested_strict;
+            let raw = toml::to_string(&requested).unwrap();
+            let typo = raw.replace("dry_run = true", "dry_rnu = true");
+            assert_ne!(typo, raw);
+            std::fs::write(&file, typo).unwrap();
+            daemon.handle_config_reload(&scan_tx);
+            assert_eq!(daemon.config, active);
+            assert!(
+                daemon
+                    .shared_executor_config
+                    .dry_run
+                    .load(Ordering::Acquire)
+            );
+
+            // An explicit, valid edit can still relax the policy.
+            requested.scanner.dry_run = false;
+            std::fs::write(&file, toml::to_string(&requested).unwrap()).unwrap();
+            daemon.handle_config_reload(&scan_tx);
+            assert_eq!(daemon.config.core.strict_config, requested_strict);
+            assert!(
+                !daemon
+                    .shared_executor_config
+                    .dry_run
+                    .load(Ordering::Acquire)
+            );
+            fixture.flush_logger();
+            let log = std::fs::read_to_string(active.paths.jsonl_log).unwrap();
+            assert!(log.lines().any(|line| {
+                let entry: Value = serde_json::from_str(line).unwrap();
+                entry["error_code"] == "SBH-1001"
+                    && entry["error_message"]
+                        .as_str()
+                        .is_some_and(|message| message.contains("scanner.dry_rnu"))
+            }));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lenient_reload_reports_unknown_keys_even_when_policy_is_unchanged() {
+        let mut fixture = RegretDaemonFixture::new();
+        let daemon = &mut fixture.daemon;
+        let file = daemon.config.paths.config_file.clone();
+        let log = daemon.config.paths.jsonl_log.clone();
+        let mut config = daemon.config.clone();
+        config.scanner.dry_run = true;
+        let raw = toml::to_string(&config).unwrap();
+        let (scan_tx, _scan_rx) = bounded(1);
+        std::fs::write(&file, &raw).unwrap();
+        daemon.handle_config_reload(&scan_tx);
+        let typo = raw.replace("[scanner]", "[scanner]\nparalellism = 2");
+        assert_ne!(raw, typo);
+        std::fs::write(file, typo).unwrap();
+        daemon.handle_config_reload(&scan_tx);
+        assert!(
+            daemon
+                .shared_executor_config
+                .dry_run
+                .load(Ordering::Acquire)
+        );
+        fixture.flush_logger();
+        let entries = std::fs::read_to_string(log).unwrap();
+        let entries: Vec<Value> = entries
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|e| e["event"] == "config_reload")
+                .count(),
+            1
+        );
+        assert!(entries.iter().any(|e| {
+            e["details"].as_str().is_some_and(|message| {
+                message.contains("scanner.paralellism") && message.contains("parallelism")
+            })
+        }));
+    }
+
+    #[cfg(unix)]
+    #[test]
     #[allow(clippy::too_many_lines)]
     fn startup_bound_settings_reject_the_entire_reload_before_worker_mutations() {
         for key in [
@@ -26145,6 +28585,9 @@ mod tests {
             let mut fixture = RegretDaemonFixture::new();
             let daemon = &mut fixture.daemon;
             let original = daemon.config.clone();
+            daemon
+                .quarantine_held
+                .insert(PathBuf::from("/known-quarantine"), 4096);
             let scope = ScanNowScope::capture(&[], false, &original.scanner).unwrap();
             daemon
                 .scan_now_queue
@@ -26170,7 +28613,10 @@ mod tests {
             requested.scanner.dry_run = !original.scanner.dry_run;
             requested.scanner.max_delete_batch = 1;
             requested.policy.kill_switch = !original.policy.kill_switch;
-            requested.scoring.min_score = 0.99;
+            // A valid change: validation caps min_score at calibration_floor,
+            // and an invalid value would be rejected before the restart check.
+            requested.scoring.min_score = original.scoring.calibration_floor;
+            assert_ne!(requested.scoring.min_score, original.scoring.min_score);
             daemon.platform = Arc::new(ReloadProbePlatform {
                 inner: Arc::clone(&daemon.platform),
                 before_probe: Box::new(|| panic!("rejected reload reached native discovery")),
@@ -26189,6 +28635,11 @@ mod tests {
                 daemon.handle_config_reload(&scan_tx);
             }
             assert_eq!(daemon.config, original, "{key}");
+            assert_eq!(
+                daemon.quarantine_held.get(Path::new("/known-quarantine")),
+                Some(&4096),
+                "{key}"
+            );
             assert_eq!(
                 *daemon.shared_scanner_config.read(),
                 original.scanner,
@@ -26256,6 +28707,9 @@ mod tests {
         // supported without moving telemetry writers or the run lease.
         daemon.discovery = Some(RetainedDiscovery::default());
         for enabled in [true, false, true] {
+            daemon
+                .quarantine_held
+                .insert(PathBuf::from("/known-quarantine"), 4096);
             let previous_publication = daemon.self_monitor.published_sequence();
             let mut requested = daemon.config.clone();
             requested.telemetry.metrics_enabled = enabled;
@@ -26268,6 +28722,10 @@ mod tests {
             let (scan_tx, _scan_rx) = bounded(1);
             daemon.handle_config_reload(&scan_tx);
             assert_eq!(daemon.config.telemetry.metrics_enabled, enabled);
+            assert!(
+                daemon.quarantine_held.is_empty(),
+                "new scope must re-inventory quarantine"
+            );
             assert_eq!(daemon.config.paths.ballast_dir, requested.paths.ballast_dir);
             let tick = daemon.self_monitor.maybe_write_state(
                 PressureLevel::Green,
@@ -26557,7 +29015,8 @@ mod tests {
                 _ => unreachable!(),
             }
             let live = RwLock::new(changed);
-            let executor = SharedExecutorConfig::new(false, 10, 0.0, 60, 3600, false, 0);
+            let executor =
+                SharedExecutorConfig::new(false, 10, &test_scoring_config(0.0), 60, 3600, false, 0);
             let policy = Mutex::new(PolicyEngine::new(PolicyConfig::default()));
             let shutdown = AtomicBool::new(change == "shutdown");
             let report = truncate_daemon_logs(&scanner, &live, &executor, &policy, &shutdown);
@@ -26890,6 +29349,10 @@ mod tests {
         fixture.daemon.config.scoring.min_score = 0.0;
         *fixture.daemon.shared_scanner_config.write() = fixture.daemon.config.scanner.clone();
         *fixture.daemon.shared_scoring_config.write() = fixture.daemon.config.scoring.clone();
+        fixture
+            .daemon
+            .shared_executor_config
+            .set_scoring_config(&fixture.daemon.config.scoring);
         let reply = submit_operator_scan(&mut fixture.daemon, vec![selected.clone()], true);
         assert!(reply.ok, "{reply:?}");
         fixture.daemon.check_pressure().unwrap();
@@ -27328,9 +29791,626 @@ mod tests {
             bytes_freed: 30,
             freed_basis: FreedBasis::Observed,
             bytes_freed_observed: Some(30),
+            reaction: None,
             failed: 1,
             recovery_incidents: incidents,
             failure_alarms: Vec::new(),
+        }
+    }
+
+    #[cfg(unix)]
+    fn reaction_scope_fixture(
+        daemon: &mut MonitoringDaemon,
+        mount: &Path,
+        started_at: Instant,
+    ) -> Arc<FilesystemReclaimScope> {
+        std::fs::create_dir_all(mount).unwrap();
+        // Pressure admission observes the mount directory natively; a scope
+        // has no authority without that observation.
+        let mut sample = native_pressure_collector(mount, "reaction-device", 1_000_000, 50_000)
+            .collect_admission_sample(mount)
+            .unwrap();
+        sample.collected_at = started_at;
+        let mut scanner = daemon.config.scanner.clone();
+        scanner.root_paths = vec![mount.to_path_buf()];
+        let mut scope = FilesystemReclaimScope::from_observed_roots(
+            &sample,
+            &scanner.root_paths,
+            std::slice::from_ref(&sample),
+            &scanner,
+            false,
+        )
+        .unwrap();
+        scope.start_reaction(started_at, Duration::from_secs(5));
+        daemon
+            .mount_monitors
+            .entry(mount.to_path_buf())
+            .or_insert_with(|| MountMonitor::new(&daemon.config))
+            .observe_filesystem(sample, &daemon.config);
+        Arc::new(scope)
+    }
+
+    #[cfg(unix)]
+    fn reaction_report_fixture() -> DeletionReport {
+        let mut report = failure_scope_report(&failure_scope_plan(Vec::new()), "", false);
+        report.items_deleted = 1;
+        report.deleted_paths.push(PathBuf::from("/fixture/target"));
+        report.bytes_freed = 4096;
+        report.bytes_freed_observed = Some(4096);
+        report
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn queued_pressure_requests_capture_private_reaction_clocks_from_yellow() {
+        let mut fixture = RegretDaemonFixture::new();
+        let mount = fixture.directory.path().join("reaction-queued");
+        let start = Instant::now();
+        let template = reaction_scope_fixture(&mut fixture.daemon, &mount, start);
+        let (sender, receiver) = bounded(1);
+        for level in [
+            PressureLevel::Yellow,
+            PressureLevel::Orange,
+            PressureLevel::Green,
+        ] {
+            let mut request = event_test_request(vec![mount.clone()]);
+            request.pressure_level = level;
+            request.filesystem_reclaim = Some(Arc::clone(&template));
+            let response = PressureResponse {
+                level,
+                urgency: 0.5,
+                scan_interval: Duration::from_secs(10),
+                release_ballast_files: 0,
+                max_delete_batch: 10,
+                fallback_active: false,
+                causing_mount: mount.clone(),
+                free_pct: 10.0,
+                predicted_seconds: None,
+            };
+            assert!(matches!(
+                fixture
+                    .daemon
+                    .enqueue_scan_logged(&sender, &receiver, &response, request),
+                ScanEnqueueStatus::Queued
+            ));
+            let queued = receiver.recv().unwrap();
+            let scope = queued.filesystem_reclaim.unwrap();
+            assert!(!Arc::ptr_eq(&scope, &template));
+            assert!(scope.same_scan_scope(&template));
+            if level != PressureLevel::Green {
+                let cycle = scope.accept_reaction(Instant::now()).unwrap();
+                assert!(
+                    cycle >= Duration::from_millis(fixture.daemon.config.pressure.poll_interval_ms)
+                );
+            }
+            assert!(!scope.has_reaction_origin());
+            assert!(
+                template.has_reaction_origin(),
+                "one request consumed its template's clock"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    fn reaction_worker_report(
+        scope: Option<&Arc<FilesystemReclaimScope>>,
+        mode: DeletionMode,
+        report: &DeletionReport,
+        completed_at: Instant,
+    ) -> WorkerReport {
+        let (bytes_freed, freed_basis) = report.reported_freed();
+        WorkerReport::DeletionCompleted {
+            deleted: report.items_deleted as u64,
+            bytes_freed,
+            freed_basis,
+            bytes_freed_observed: report.bytes_freed_observed,
+            reaction: ReclaimReactionFeedback::from_completed_batch(
+                scope,
+                mode,
+                report,
+                completed_at,
+            ),
+            failed: report.items_failed as u64,
+            recovery_incidents: Vec::new(),
+            failure_alarms: Vec::new(),
+        }
+    }
+
+    #[cfg(unix)]
+    fn unrelated_reaction_scan_report(started_at: Instant) -> WorkerReport {
+        WorkerReport::ScanCompleted {
+            candidates: 1,
+            duration: Duration::from_secs(1),
+            root_stats: Vec::new(),
+            timed_out: false,
+            pressure_level: PressureLevel::Orange,
+            resource: Some(ReclaimResource::Bytes),
+            started_at,
+            background: false,
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unsuccessful_worker_reports_preserve_reaction_prior_and_original_origin() {
+        let mut fixture = RegretDaemonFixture::new();
+        let mount = fixture.directory.path().join("reaction-mount");
+        let start = Instant::now();
+        let scope = reaction_scope_fixture(&mut fixture.daemon, &mount, start);
+        let (sender, receiver) = bounded(2);
+        for outcome in [
+            "skipped",
+            "failed",
+            "partial",
+            "preview",
+            "quarantine",
+            "deferred",
+            "unknown",
+        ] {
+            let mut report = reaction_report_fixture();
+            let mut mode = DeletionMode::Unlink;
+            match outcome {
+                "skipped" => {
+                    report.items_deleted = 0;
+                    report.deleted_paths.clear();
+                    report.items_skipped = 1;
+                    report.bytes_freed = 0;
+                    report.bytes_freed_observed = Some(0);
+                }
+                "failed" => report.items_failed = 1,
+                "partial" => report.interrupted_paths.push(mount.join("interrupted")),
+                "preview" => report.dry_run = true,
+                "quarantine" => {
+                    mode = DeletionMode::Quarantine;
+                    report.items_quarantined = 1;
+                }
+                "deferred" => {
+                    report.bytes_freed_at_commit = report.bytes_freed;
+                    report.bytes_freed_observed = Some(0);
+                }
+                "unknown" => report.bytes_freed_observed = None,
+                _ => unreachable!(),
+            }
+            // Reproduce the old drain-path bug: a scan completion immediately
+            // followed by an unsuccessful batch used to replace the 300 s prior.
+            sender.send(unrelated_reaction_scan_report(start)).unwrap();
+            sender
+                .send(reaction_worker_report(
+                    Some(&scope),
+                    mode,
+                    &report,
+                    start + Duration::from_secs(20),
+                ))
+                .unwrap();
+            fixture.daemon.drain_worker_reports(&receiver);
+            assert_eq!(
+                fixture.daemon.burst_stats.reaction_window(&mount).secs(),
+                300.0,
+                "{outcome}"
+            );
+            assert_eq!(
+                fixture
+                    .daemon
+                    .burst_stats
+                    .reaction_window(&mount)
+                    .observations(),
+                0,
+                "{outcome}"
+            );
+            assert!(
+                scope.has_reaction_origin(),
+                "{outcome} consumed the request's clock"
+            );
+        }
+        sender
+            .send(reaction_worker_report(
+                Some(&scope),
+                DeletionMode::Unlink,
+                &reaction_report_fixture(),
+                start + Duration::from_secs(35),
+            ))
+            .unwrap();
+        fixture.daemon.drain_worker_reports(&receiver);
+        assert_eq!(
+            fixture.daemon.burst_stats.reaction_window(&mount).secs(),
+            40.0
+        );
+        assert_eq!(
+            fixture
+                .daemon
+                .burst_stats
+                .reaction_window(&mount)
+                .observations(),
+            1
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn interleaved_worker_reports_learn_once_from_their_own_mount_and_admission() {
+        let mut fixture = RegretDaemonFixture::new();
+        let first = fixture.directory.path().join("reaction-first");
+        let peer = fixture.directory.path().join("reaction-peer");
+        let start = Instant::now();
+        let first_scope = reaction_scope_fixture(&mut fixture.daemon, &first, start);
+        let peer_scope =
+            reaction_scope_fixture(&mut fixture.daemon, &peer, start + Duration::from_secs(10));
+        let (sender, receiver) = bounded(6);
+        sender
+            .send(unrelated_reaction_scan_report(
+                start + Duration::from_secs(100),
+            ))
+            .unwrap();
+        // Build both streamed-batch reports before the first one is accepted.
+        for completed_after in [35, 235] {
+            sender
+                .send(reaction_worker_report(
+                    Some(&first_scope),
+                    DeletionMode::Unlink,
+                    &reaction_report_fixture(),
+                    start + Duration::from_secs(completed_after),
+                ))
+                .unwrap();
+        }
+        // A successful direct tier without a timed scan origin teaches neither mount.
+        sender
+            .send(reaction_worker_report(
+                None,
+                DeletionMode::Unlink,
+                &reaction_report_fixture(),
+                start,
+            ))
+            .unwrap();
+        fixture.daemon.drain_worker_reports(&receiver);
+        assert_eq!(
+            fixture.daemon.burst_stats.reaction_window(&first).secs(),
+            40.0
+        );
+        assert_eq!(
+            fixture
+                .daemon
+                .burst_stats
+                .reaction_window(&first)
+                .observations(),
+            1
+        );
+        assert_eq!(
+            fixture.daemon.burst_stats.reaction_window(&peer).secs(),
+            300.0
+        );
+        assert!(peer_scope.has_reaction_origin());
+
+        sender
+            .send(reaction_worker_report(
+                Some(&peer_scope),
+                DeletionMode::Unlink,
+                &reaction_report_fixture(),
+                start + Duration::from_secs(95),
+            ))
+            .unwrap();
+        fixture.daemon.drain_worker_reports(&receiver);
+        assert_eq!(
+            fixture.daemon.burst_stats.reaction_window(&peer).secs(),
+            90.0
+        );
+        assert_eq!(
+            fixture
+                .daemon
+                .burst_stats
+                .reaction_window(&peer)
+                .observations(),
+            1
+        );
+        assert_eq!(
+            fixture.daemon.burst_stats.reaction_window(&first).secs(),
+            40.0
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replaced_mount_and_unknown_origin_cannot_supply_reaction_feedback() {
+        let mut fixture = RegretDaemonFixture::new();
+        let mount = fixture.directory.path().join("reaction-replaced");
+        let start = Instant::now();
+        let scope = reaction_scope_fixture(&mut fixture.daemon, &mount, start);
+        let replacement = native_pressure_sample(
+            &mount,
+            "replacement-device",
+            1_000_000,
+            80_000,
+            start + Duration::from_secs(1),
+        );
+        fixture
+            .daemon
+            .mount_monitors
+            .get_mut(&mount)
+            .unwrap()
+            .observe_filesystem(replacement, &fixture.daemon.config);
+        let (sender, receiver) = bounded(1);
+        sender
+            .send(reaction_worker_report(
+                Some(&scope),
+                DeletionMode::Unlink,
+                &reaction_report_fixture(),
+                start + Duration::from_secs(35),
+            ))
+            .unwrap();
+        fixture.daemon.drain_worker_reports(&receiver);
+        assert_eq!(
+            fixture
+                .daemon
+                .burst_stats
+                .reaction_window(&mount)
+                .observations(),
+            0
+        );
+        assert!(
+            scope.has_reaction_origin(),
+            "a rejected binding cannot consume timing evidence"
+        );
+
+        let mut replay = scope.as_ref().clone();
+        replay.forget_reaction();
+        assert!(replay.same_scan_scope(&scope));
+        assert!(!replay.has_reaction_origin());
+        assert!(scope.has_reaction_origin());
+        let mut future = scope.as_ref().clone();
+        future.start_reaction(start + Duration::from_secs(1), Duration::from_secs(5));
+        assert!(future.accept_reaction(start).is_none());
+        assert!(
+            future.has_reaction_origin(),
+            "a backwards clock cannot consume timing evidence"
+        );
+    }
+
+    #[test]
+    fn quarantine_first_chance_is_waited_out_within_its_lease() {
+        let platform = disk_pressure_platform(vec![disk_pressure_sample("/", 100_000, 1_000)]);
+        let scratch = temp_root_scratch_dir();
+        let candidate = test_candidate(&scratch.path().join("held.o").to_string_lossy(), 1.0);
+        let mount = platform.fs_stats(&candidate.path).unwrap().mount_point;
+        let running = AtomicBool::new(false);
+
+        let first = QuarantineFirst::default();
+        first.hold_until(
+            vec![mount.clone()],
+            Instant::now() + Duration::from_millis(300),
+        );
+        assert_eq!(
+            first.authorize(&candidate, &platform),
+            Err(SkipReason::PolicyChanged),
+            "the hold still refuses work that does not wait for it",
+        );
+        let started = Instant::now();
+        assert_eq!(first.wait_out(&candidate, &platform, &running), Ok(()));
+        let waited = started.elapsed();
+        assert!(waited >= Duration::from_millis(250), "waited {waited:?}");
+        assert!(waited < Duration::from_secs(5), "waited {waited:?}");
+        assert_eq!(first.authorize(&candidate, &platform), Ok(()));
+
+        // A hold on another mount costs nothing; a stop request ends a wait.
+        first.hold_until(
+            vec![PathBuf::from("/elsewhere")],
+            Instant::now() + Duration::from_secs(30),
+        );
+        let started = Instant::now();
+        assert_eq!(first.wait_out(&candidate, &platform, &running), Ok(()));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        first.hold_until(vec![mount], Instant::now() + Duration::from_secs(30));
+        assert_eq!(
+            first.wait_out(&candidate, &platform, &AtomicBool::new(true)),
+            Err(SkipReason::ShuttingDown),
+        );
+    }
+
+    /// bd-0zty: a batch that meets a quarantine purge's first chance on its
+    /// mount waits the hold out and deletes, instead of being refused whole
+    /// with `policy_changed`.
+    #[cfg(unix)]
+    #[test]
+    fn executor_waits_out_a_quarantine_first_chance_instead_of_refusing_the_batch() {
+        let mut fixture = RegretDaemonFixture::new();
+        let daemon = &mut fixture.daemon;
+        let scratch = temp_root_scratch_dir();
+        let root = scratch.path().to_path_buf();
+        let mut config = daemon.config.clone();
+        config.scanner.root_paths = vec![root.clone()];
+        config.scanner.quarantine_enabled = false;
+        daemon.apply_config_reload(Ok(config.clone()));
+        let path = root.join("held.o");
+        std::fs::write(&path, b"cache").unwrap();
+        let mut candidate = test_candidate(&path.to_string_lossy(), 2.0);
+        candidate.identity = Some(crate::scanner::walker::identity_for_path(&path, false).unwrap());
+        candidate.classification.category = ArtifactCategory::GoCache;
+        candidate.decision.posterior_abandoned = 1.0;
+        candidate.decision.expected_loss_delete = 0.0;
+        candidate.size_bytes = 5;
+        let mut batch =
+            test_ordinary_scoring_batch(&config.scoring, candidate.clone(), PressureLevel::Green);
+        batch.candidates = vec![candidate];
+        batch.admitted_scanner = Arc::new(config.scanner);
+
+        let mount = daemon.platform.fs_stats(&path).unwrap().mount_point;
+        // Longer than the executor's own start-up, so the hold is live when
+        // the candidate is admitted (a shorter one passed without the fix).
+        let hold = Duration::from_secs(3);
+        daemon
+            .shared_executor_config
+            .quarantine_first
+            .hold_until(vec![mount], Instant::now() + hold);
+        let started = Instant::now();
+        let (send, receive) = bounded(1);
+        send.send(batch).unwrap();
+        drop(send);
+        let (reports, report_rx) = bounded(4);
+        let (feedback, _feedback_rx) = bounded(4);
+        let shutdown = daemon.signal_handler.shutdown_token();
+        executor_thread_main(
+            &receive,
+            &daemon.logger_handle,
+            &daemon.shared_executor_config,
+            &daemon.shared_scanner_config,
+            &daemon.executor_heartbeat,
+            &reports,
+            &daemon.policy_engine,
+            &daemon.shared_guard_diagnostics,
+            &shutdown,
+            &feedback,
+            &daemon.platform.sacred_paths(),
+            &daemon.regret,
+            daemon.platform.as_ref(),
+        );
+        // Without root the executor's open-file scan cannot read other users'
+        // processes and aborts every batch (SBH-3005); there the candidate
+        // must survive, and the wait-out is shown where every process is seen.
+        let blind = !nix::unistd::Uid::effective().is_root();
+        match report_rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+            WorkerReport::DeletionCompleted {
+                deleted, failed, ..
+            } => assert_eq!((deleted, failed), (u64::from(!blind), 0)),
+            WorkerReport::ScanCompleted { .. } => panic!("expected deletion receipt"),
+        }
+        if blind {
+            assert!(path.exists(), "a blind daemon removed a candidate");
+            return;
+        }
+        assert!(!path.exists(), "the admitted candidate was removed");
+        assert!(
+            started.elapsed() >= hold.saturating_sub(Duration::from_millis(50)),
+            "the removal waited for the first chance to end",
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    // The executor's open-file preflight always sweeps the real host, and a
+    // sweep that cannot read other users' processes refuses the batch
+    // (open_scan_incomplete). That holds for a non-root run on Linux too; the
+    // Linux gate runs as root. Run these on macOS with sudo and --ignored.
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "needs root: the executor sweeps the real host's processes"
+    )]
+    #[allow(clippy::too_many_lines)]
+    fn executor_native_failure_holds_before_delivery_and_cannot_rearm_after_probe() {
+        use crate::scanner::deletion::{DeletionMode, with_native_mutation_error};
+
+        struct CancelOnDrop(Arc<AtomicBool>);
+        impl Drop for CancelOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        for mode in [DeletionMode::Unlink, DeletionMode::Quarantine] {
+            for errno in [libc::EROFS, libc::ENOSPC] {
+                let mut fixture = RegretDaemonFixture::new();
+                let daemon = &mut fixture.daemon;
+                let scratch = temp_root_scratch_dir();
+                let root = scratch.path().to_path_buf();
+                let mut config = daemon.config.clone();
+                config.scanner.root_paths = vec![root.clone()];
+                config.scanner.quarantine_enabled = mode == DeletionMode::Quarantine;
+                daemon.apply_config_reload(Ok(config.clone()));
+                let paths = [root.join("first.o"), root.join("second.o")];
+                let candidates: Vec<_> = paths
+                    .iter()
+                    .enumerate()
+                    .map(|(index, path)| {
+                        std::fs::write(path, b"cache").unwrap();
+                        let mut candidate = test_candidate(
+                            &path.to_string_lossy(),
+                            if index == 0 { 2.0 } else { 1.0 },
+                        );
+                        candidate.identity =
+                            Some(crate::scanner::walker::identity_for_path(path, false).unwrap());
+                        candidate.classification.category = ArtifactCategory::GoCache;
+                        candidate.decision.posterior_abandoned = 1.0;
+                        candidate.decision.expected_loss_delete = 0.0;
+                        candidate.size_bytes = 5;
+                        candidate
+                    })
+                    .collect();
+                let device = candidates[0].identity.unwrap().device_id;
+                let mut batch = test_ordinary_scoring_batch(
+                    &config.scoring,
+                    candidates[0].clone(),
+                    PressureLevel::Green,
+                );
+                batch.candidates = candidates;
+                batch.admitted_scanner = Arc::new(config.scanner);
+                let (send, receive) = bounded(1);
+                send.send(batch).unwrap();
+                drop(send);
+                // A rendezvous channel keeps the real executor from delivering
+                // its receipt until the monitor has observed and cleared the hold.
+                let (reports, report_rx) = bounded(0);
+                let (feedback, _feedback_rx) = bounded(4);
+                let shared = Arc::clone(&daemon.shared_executor_config);
+                let shutdown = daemon.signal_handler.shutdown_token();
+                let report = thread::scope(|scope| {
+                    // An assertion must also release a worker waiting to send.
+                    let _cancel = CancelOnDrop(Arc::clone(&shutdown));
+                    let worker = scope.spawn(|| {
+                        with_native_mutation_error(mode, &paths[0], errno, || {
+                            executor_thread_main(
+                                &receive,
+                                &daemon.logger_handle,
+                                &daemon.shared_executor_config,
+                                &daemon.shared_scanner_config,
+                                &daemon.executor_heartbeat,
+                                &reports,
+                                &daemon.policy_engine,
+                                &daemon.shared_guard_diagnostics,
+                                &shutdown,
+                                &feedback,
+                                &daemon.platform.sacred_paths(),
+                                &daemon.regret,
+                                daemon.platform.as_ref(),
+                            );
+                        });
+                    });
+                    let deadline = Instant::now() + Duration::from_secs(10);
+                    while !shared.recovery_holds.device_is_held(device) {
+                        assert!(!worker.is_finished(), "executor omitted native incident");
+                        assert!(
+                            Instant::now() < deadline,
+                            "native incident was not published"
+                        );
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    let generation = shared.recovery_holds.generation(device);
+                    assert!(shared.recovery_holds.release(generation));
+                    let report = report_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                    worker.join().unwrap();
+                    report
+                });
+                match &report {
+                    WorkerReport::DeletionCompleted {
+                        deleted,
+                        failed,
+                        recovery_incidents,
+                        ..
+                    } => {
+                        assert_eq!((*deleted, *failed), (0, 1), "{mode:?} errno={errno}");
+                        assert_eq!(recovery_incidents.len(), 1);
+                        assert_eq!(recovery_incidents[0].device_id, Some(device));
+                    }
+                    WorkerReport::ScanCompleted { .. } => panic!("expected deletion receipt"),
+                }
+                let (delayed_tx, delayed_rx) = bounded(1);
+                delayed_tx.send(report).unwrap();
+                daemon.drain_worker_reports(&delayed_rx);
+                assert!(
+                    !shared.recovery_holds.device_is_held(device),
+                    "a delayed report must retain the native failure generation",
+                );
+                assert!(daemon.pending_recovery.is_empty());
+                for path in &paths {
+                    assert_eq!(std::fs::read(path).unwrap(), b"cache");
+                }
+            }
         }
     }
 
@@ -27365,6 +30445,298 @@ mod tests {
     #[cfg(unix)]
     #[test]
     #[allow(clippy::too_many_lines)]
+    fn compression_only_unknown_failure_recovers_without_a_worker_receipt_or_scan_scope() {
+        let mut fixture = RegretDaemonFixture::new();
+        let mount = fixture.directory.path().join("compression-volume");
+        let root = mount.join("cold");
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("input.bin");
+        std::fs::write(&file, b"retain original input").unwrap();
+        let device = crate::scanner::walker::identity_for_path(&root, false)
+            .unwrap()
+            .device_id;
+        let daemon = &mut fixture.daemon;
+        daemon.config.scanner.root_paths.clear();
+        daemon.config.scanner.target_only_roots.clear();
+        daemon.config.scanner.rch_staging_bases.clear();
+        daemon.config.scanner.excluded_paths.clear();
+        daemon.config.scanner.protected_paths.clear();
+        daemon.config.scanner.catalog_roots_on_pressured_device = false;
+        daemon.config.scanner.quarantine_enabled = false;
+        // This regression exercises admission/recovery, without asking the
+        // host's temporary filesystem to support actual Btrfs rewrites.
+        daemon.config.scanner.dry_run = true;
+        daemon.config.compress.enabled = true;
+        daemon.config.compress.roots = vec![root.clone()];
+        daemon.config.pressure.prediction.enabled = false;
+        daemon.target_tier.update_config(&daemon.config.scanner);
+        daemon.platform = Arc::new(disk_pressure_platform(vec![
+            disk_pressure_sample("/", 1_000_000, 900_000),
+            disk_pressure_sample(&mount.to_string_lossy(), 1_000_000, 1_000),
+        ]));
+        daemon.enable_background_filesystem_observations();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let _ = daemon.check_pressure();
+            if daemon.mount_responses.iter().any(|tick| {
+                tick.filesystem_response.causing_mount == mount
+                    && tick.filesystem_response.level == PressureLevel::Critical
+            }) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "compression volume was not observed"
+            );
+            thread::yield_now();
+        }
+        let holds = Arc::clone(&daemon.shared_executor_config.recovery_holds);
+        assert!(holds.note_failure(&file, None, Instant::now()));
+        let (_report_tx, report_rx) = bounded(1);
+        loop {
+            daemon.drain_worker_reports(&report_rx);
+            if daemon.pending_recovery.contains(&mount) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "direct-tier hold was not promoted"
+            );
+            thread::yield_now();
+        }
+        assert!(holds.unresolved_failures(1).is_empty());
+        assert!(holds.device_is_held(device));
+        assert_eq!(daemon.summary_deleted, 0);
+        let (scan_tx, scan_rx) = bounded(4);
+        let (delete_tx, _delete_rx) = bounded(4);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let response = loop {
+            if let Ok(response) = daemon.check_pressure()
+                && daemon
+                    .mount_responses
+                    .iter()
+                    .any(|tick| tick.filesystem_response.causing_mount == mount)
+            {
+                break response;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "recovery entry needs a fresh target frame"
+            );
+            thread::yield_now();
+        };
+        // Handling consumes the tick's responses; keep them to ask the
+        // compression tier how it sees this mount once recovery is entered.
+        let responses = daemon.mount_responses.clone();
+        daemon.handle_pressure(&response, &scan_tx, &scan_rx, &delete_tx);
+        assert_eq!(
+            daemon.mount_controllers[&mount].state(),
+            MountState::Recovery
+        );
+        assert_eq!(
+            daemon.compression_tier_levels(&responses)[&mount],
+            PressureLevel::Green,
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(response) = daemon.check_pressure()
+                && daemon
+                    .mount_responses
+                    .iter()
+                    .any(|tick| tick.filesystem_response.causing_mount == mount)
+            {
+                daemon.handle_pressure(&response, &scan_tx, &scan_rx, &delete_tx);
+                if daemon.mount_controllers[&mount].state() != MountState::Recovery {
+                    break;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "private compression probe did not recover"
+            );
+            thread::yield_now();
+        }
+        assert!(!holds.device_is_held(device));
+        assert_eq!(
+            daemon.mount_controllers[&mount].state(),
+            MountState::ObserveOnly
+        );
+        // Further ticks still observe this volume after its incident seed
+        // disappears, so the tier can admit a fresh pass on its own mount.
+        // The incident's mount query can be newer than the permanent root
+        // query. Wait for that root's own fresh sample rather than granting
+        // authority to an older cache frame on the same native device.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if daemon.check_pressure().is_ok()
+                && daemon
+                    .compression_tier_levels(&daemon.mount_responses)
+                    .get(&mount)
+                    == Some(&PressureLevel::Critical)
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "permanent compression root did not refresh"
+            );
+            thread::yield_now();
+        }
+        assert!(daemon.config.scanner.root_paths.is_empty());
+        assert!(scan_rx.is_empty());
+        assert_eq!(std::fs::read(&file).unwrap(), b"retain original input");
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+
+        daemon.config.compress.enabled = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while daemon.check_pressure().is_err() {
+            assert!(
+                Instant::now() < deadline,
+                "remaining pressure roots did not refresh"
+            );
+            thread::yield_now();
+        }
+        assert!(
+            !daemon
+                .compression_tier_levels(&daemon.mount_responses)
+                .contains_key(&mount)
+        );
+        assert!(
+            !CompressionRecoverySurfaces::from_config(&daemon.config).probe_writable(
+                &mount,
+                &daemon.config.scanner,
+                || true
+            )
+        );
+        assert!(daemon.config.scanner.root_paths.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn missing_own_journal_failure_promotes_from_fresh_parent_identity() {
+        let mut fixture = RegretDaemonFixture::new();
+        let daemon = &mut fixture.daemon;
+        daemon.config.compress.enabled = true;
+        daemon.platform = detect_platform().unwrap();
+        daemon.enable_background_filesystem_observations();
+        daemon.fs_collector.invalidate_observations();
+        let journal = daemon
+            .config
+            .paths
+            .state_file
+            .with_file_name("compression-journal");
+        let parent = journal.parent().unwrap();
+        assert!(!journal.exists());
+        let device = crate::scanner::walker::identity_for_path(parent, false)
+            .unwrap()
+            .device_id;
+        let failed_at = Instant::now();
+        let holds = Arc::clone(&daemon.shared_executor_config.recovery_holds);
+        assert!(holds.note_failure(&journal, None, failed_at));
+        let (_sender, receiver) = bounded(1);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !holds.unresolved_failures(1).is_empty() {
+            daemon.drain_worker_reports(&receiver);
+            assert!(
+                Instant::now() < deadline,
+                "missing journal hold did not resolve via parent"
+            );
+            thread::yield_now();
+        }
+        assert!(holds.device_is_held(device));
+        assert!(!daemon.pending_recovery.is_empty());
+        assert!(daemon.pending_recovery_incidents.is_empty());
+        assert!(
+            !journal.exists(),
+            "identity resolution must not create the journal"
+        );
+
+        let surfaces = CompressionRecoverySurfaces::from_config(&daemon.config);
+        assert!(!surfaces.permits_missing_journal_leaf(&parent.join("unrelated-missing")));
+        let replacement = fixture.directory.path().join("replacement");
+        std::fs::create_dir(&replacement).unwrap();
+        std::os::unix::fs::symlink(&replacement, &journal).unwrap();
+        assert!(missing_journal_parent(&journal).is_err());
+        assert!(missing_journal_parent(&journal.join("missing.jsonl")).is_err());
+        assert!(!journal_probe_surface_allowed(&journal, true));
+
+        for state_file in ["relative/state.json", "/state/../other/state.json"] {
+            daemon.config.paths.state_file = PathBuf::from(state_file);
+            let surfaces = CompressionRecoverySurfaces::from_config(&daemon.config);
+            assert!(surfaces.journal.is_none());
+            assert!(surfaces.state_parent.is_none());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn withdrawn_compression_scope_revokes_a_pending_private_recovery_probe() {
+        let mut fixture = RegretDaemonFixture::new();
+        let sample = observed_recovery_fixture(&mut fixture);
+        let mount = fixture.directory.path().to_path_buf();
+        let root = mount.join("compression-only");
+        std::fs::create_dir(&root).unwrap();
+        let daemon = &mut fixture.daemon;
+        daemon.config.scanner.root_paths.clear();
+        daemon.config.scanner.excluded_paths.clear();
+        daemon.config.scanner.protected_paths.clear();
+        daemon.config.compress.enabled = true;
+        daemon.config.compress.roots = vec![root.clone()];
+        daemon.config.paths.state_file = mount.join("absent-state/state.json");
+        let compression = CompressionRecoverySurfaces::from_config(&daemon.config);
+        let binding = CatalogObservationKey::from_sample(&mount, &sample).unwrap();
+        let holds = Arc::clone(&daemon.shared_executor_config.recovery_holds);
+        assert!(holds.note_failure(&root, sample.mount_device_id(), Instant::now()));
+        let key = RecoveryProbeKey {
+            mount: binding,
+            generation: holds.generation(sample.mount_device_id().unwrap()),
+            ballast_dir: None,
+            roots: Vec::new(),
+            catalog_paths: Vec::new(),
+            cross_device_fallback: false,
+            compression: compression.clone(),
+        };
+        let (entered_tx, entered_rx) = bounded(1);
+        let (release_tx, release_rx) = bounded(1);
+        let worker_mount = mount.clone();
+        let scanner = daemon.config.scanner.clone();
+        daemon.recovery_probes.poll_or_start(
+            &mount,
+            key,
+            Instant::now() + Duration::from_secs(30),
+            daemon.signal_handler.shutdown_token(),
+            move |permit| {
+                entered_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                compression.probe_writable(&worker_mount, &scanner, || permit.allowed())
+            },
+        );
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        daemon.config.compress.enabled = false;
+        assert_eq!(
+            daemon.recovery_probe_result(&mount, None, &[], &[], false),
+            None
+        );
+        release_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(success) = daemon.recovery_probe_result(&mount, None, &[], &[], false) {
+                assert!(
+                    !success,
+                    "a withdrawn compression surface cannot release recovery"
+                );
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            thread::yield_now();
+        }
+        assert!(holds.device_is_held(sample.mount_device_id().unwrap()));
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::too_many_lines)]
     fn unresolved_recovery_preserves_peer_probe_and_revokes_old_success_after_mapping() {
         let mut fixture = RegretDaemonFixture::new();
         let sample = observed_recovery_fixture(&mut fixture);
@@ -27385,6 +30757,7 @@ mod tests {
             roots: vec![mount.clone()],
             catalog_paths: Vec::new(),
             cross_device_fallback: false,
+            compression: CompressionRecoverySurfaces::default(),
         };
         let (entered_tx, entered_rx) = bounded(1);
         let (release_tx, release_rx) = bounded(1);
@@ -27413,6 +30786,7 @@ mod tests {
             roots: Vec::new(),
             catalog_paths: Vec::new(),
             cross_device_fallback: false,
+            compression: CompressionRecoverySurfaces::default(),
         };
         fixture.daemon.recovery_probes.poll_or_start(
             &peer_mount,
@@ -27738,6 +31112,7 @@ mod tests {
             roots: vec![mount.clone()],
             catalog_paths: Vec::new(),
             cross_device_fallback: false,
+            compression: CompressionRecoverySurfaces::default(),
         };
         let (entered_tx, entered_rx) = bounded(1);
         let (release_tx, release_rx) = bounded(1);
@@ -30809,6 +34184,18 @@ mod tests {
         available_bytes: u64,
         at: Instant,
     ) -> FsStatsSample {
+        let collector = native_pressure_collector(mount, device, total_bytes, available_bytes);
+        let mut sample = collector.collect_sample(mount).unwrap();
+        sample.collected_at = at;
+        sample
+    }
+
+    fn native_pressure_collector(
+        mount: &Path,
+        device: &str,
+        total_bytes: u64,
+        available_bytes: u64,
+    ) -> FsStatsCollector {
         use crate::platform::pal::{FsStats, MountPoint, PlatformPaths};
 
         let platform = Arc::new(MockPlatform::new(
@@ -30832,10 +34219,132 @@ mod tests {
             MockPlatform::healthy().memory_info().unwrap(),
             PlatformPaths::default(),
         ));
-        let collector = FsStatsCollector::new(platform, Duration::ZERO);
-        let mut sample = collector.collect_sample(mount).unwrap();
-        sample.collected_at = at;
-        sample
+        FsStatsCollector::new(platform, Duration::ZERO)
+    }
+
+    fn ballast_forecast_config() -> Config {
+        let mut config = Config::default();
+        config.telemetry.ewma_base_alpha = 1.0;
+        config.telemetry.ewma_min_alpha = 1.0;
+        config.telemetry.ewma_max_alpha = 1.0;
+        config.telemetry.ewma_min_samples = 1;
+        config.pressure.green_min_free_bytes = 0;
+        config.pressure.yellow_min_free_bytes = 0;
+        config.pressure.orange_min_free_bytes = 0;
+        config.pressure.red_min_free_bytes = 0;
+        config
+    }
+
+    #[test]
+    fn ballast_growth_censors_cached_and_delayed_forecast_evidence() {
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+        let config = ballast_forecast_config();
+        let mut monitor = MountMonitor::new(&config);
+        let start = Instant::now();
+        let mount = Path::new("/reserve-forecast");
+        let mut sample = native_pressure_sample(mount, "disk-a", 100 * GIB, 50 * GIB, start);
+        for step in 0..=3 {
+            sample.collected_at = start + Duration::from_secs(step);
+            sample.stats.available_bytes = 50 * GIB - step * 64 * MIB;
+            sample.stats.free_bytes = sample.stats.available_bytes;
+            monitor.observe_filesystem(sample.clone(), &config);
+        }
+        let observations = monitor.guard.observation_count();
+        assert_eq!(monitor.rate_estimator.sample_count(), 3);
+        assert!(monitor.conformal.pending() > 0);
+
+        monitor.ballast_growth.active = true;
+        let cached = monitor.observe_filesystem(sample.clone(), &config);
+        assert!(!cached.fresh && !cached.forecast_fresh);
+        assert_eq!(cached.observation.rate.bytes_per_second, 0.0);
+        assert!(cached.observation.rate.seconds_to_threshold.is_infinite());
+        assert_eq!(monitor.rate_estimator.sample_count(), 3);
+        assert_eq!(monitor.conformal.pending(), 0);
+
+        sample.collected_at = start + Duration::from_secs(4);
+        sample.stats.available_bytes = GIB;
+        sample.stats.free_bytes = GIB;
+        let active = monitor.observe_filesystem(sample.clone(), &config);
+        assert!(active.fresh && !active.forecast_fresh);
+        assert_eq!(active.observation.rate.bytes_per_second, 0.0);
+        assert_eq!(monitor.guard.observation_count(), observations);
+        let physical = monitor.pressure_controller.update(
+            PressureReading {
+                free_bytes: GIB,
+                total_bytes: 100 * GIB,
+                mount: mount.to_path_buf(),
+            },
+            None,
+            sample.collected_at,
+        );
+        assert_eq!(physical.level, PressureLevel::Critical);
+
+        let completed_at = start + Duration::from_secs(5);
+        monitor.ballast_growth = BallastGrowth {
+            active: false,
+            completed_at: Some(completed_at),
+        };
+        assert!(
+            !monitor
+                .observe_filesystem(sample.clone(), &config)
+                .forecast_fresh
+        );
+        assert_eq!(monitor.rate_estimator.sample_count(), 0);
+        // Discovery can retire the mapping before the cached collector result
+        // arrives. The monitor must retain its own completion cutoff.
+        monitor.ballast_growth = BallastGrowth::default();
+        sample.collected_at = completed_at;
+        assert!(
+            !monitor
+                .observe_filesystem(sample.clone(), &config)
+                .forecast_fresh
+        );
+        assert_eq!(monitor.rate_estimator.sample_count(), 0);
+
+        sample.collected_at = completed_at + Duration::from_secs(1);
+        sample.stats.available_bytes = 30 * GIB;
+        sample.stats.free_bytes = sample.stats.available_bytes;
+        let baseline = monitor.observe_filesystem(sample.clone(), &config);
+        assert!(baseline.forecast_fresh);
+        assert_eq!(baseline.observation.rate.sample_count, 0);
+        sample.collected_at += Duration::from_secs(1);
+        sample.stats.available_bytes -= 64 * MIB;
+        sample.stats.free_bytes = sample.stats.available_bytes;
+        let writer = monitor.observe_filesystem(sample, &config);
+        assert!(writer.forecast_fresh);
+        assert_eq!(writer.observation.rate.bytes_per_second, 67_108_864.0);
+        assert_eq!(monitor.guard.observation_count(), observations + 1);
+    }
+
+    #[test]
+    fn ballast_noop_preserves_genuine_workload_rate() {
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+        let config = ballast_forecast_config();
+        let mut monitor = MountMonitor::new(&config);
+        let start = Instant::now();
+        for step in 0..=5 {
+            monitor.ballast_growth.active = step == 4;
+            let sample = native_pressure_sample(
+                Path::new("/reserve-noop"),
+                "disk-a",
+                100 * GIB,
+                50 * GIB - step * 64 * MIB,
+                start + Duration::from_secs(step),
+            );
+            let update = monitor.observe_filesystem(sample, &config);
+            if step == 4 {
+                assert!(!update.forecast_fresh);
+                assert_eq!(update.observation.rate.bytes_per_second, 0.0);
+                assert_eq!(monitor.rate_estimator.sample_count(), 3);
+            } else if step == 5 {
+                assert!(update.forecast_fresh);
+                assert_eq!(update.observation.rate.sample_count, 4);
+                assert_eq!(update.observation.rate.bytes_per_second, 67_108_864.0);
+                assert_eq!(monitor.guard.observation_count(), 3);
+            }
+        }
     }
 
     #[test]
@@ -31374,11 +34883,16 @@ mod tests {
         daemon.config.telemetry.ewma_min_alpha = 1.0;
         daemon.config.telemetry.ewma_max_alpha = 1.0;
         daemon.config.telemetry.guardrail_min_observations = 1;
+        // A burst window treats a gap over two poll intervals as an
+        // observation outage. The live samples below are 11 seconds apart.
+        daemon.config.pressure.poll_interval_ms = 6_000;
         *daemon.policy_engine.lock() = PolicyEngine::new(PolicyConfig {
             observe_min_interval_secs: 0,
             ..PolicyConfig::default()
         });
-        daemon.burst_stats.record_cycle(Duration::from_secs(10));
+        daemon
+            .burst_stats
+            .record_cycle(&mount, Duration::from_secs(10));
         let start = Instant::now()
             .checked_sub(Duration::from_hours(1))
             .expect("cache-control fixture needs one hour of prior monotonic time");
@@ -31514,6 +35028,10 @@ mod tests {
 
         // A replacement under the same path must not retain old controller
         // backoff, reserve windows or a release comparison across devices.
+        daemon.quarantine_held.insert(mount.clone(), GIB);
+        daemon
+            .quarantine_held
+            .insert(healthy_mount.clone(), 2 * GIB);
         daemon.mount_controllers.insert(
             mount.clone(),
             MountController::new(mount.clone(), mount_controller_config(&daemon.config)),
@@ -31546,6 +35064,8 @@ mod tests {
             .unwrap();
         assert_eq!(response.level, PressureLevel::Critical);
         assert!(!daemon.mount_controllers.contains_key(&mount));
+        assert!(!daemon.quarantine_held.contains_key(&mount));
+        assert_eq!(daemon.quarantine_held.get(&healthy_mount), Some(&(2 * GIB)));
         assert!(!daemon.pending_recovery.contains(&mount));
         assert!(!daemon.catalog_epochs.contains_key(&mount));
         assert_eq!(
@@ -31911,14 +35431,19 @@ mod tests {
             let mut monitor = MountMonitor::new(&daemon.config);
             // A steady GiB/hour history makes the expected runway independent
             // of the host's capacity, workload and sub-second test scheduling.
+            // Samples sit one throttle backoff apart, ending one step before
+            // the tick's own fresh sample: a gap over twice that backoff is an
+            // observation outage, which discards the rate history.
             monitor.rate_estimator = DiskRateEstimator::new(1.0, 1.0, 1.0, 3);
+            let step_interval = TICK_THROTTLE_MAX_BACKOFF;
+            let bytes_per_step = GIB * step_interval.as_secs() / 3600;
             let start = Instant::now()
-                .checked_sub(Duration::from_hours(4))
-                .expect("forecast-boundary fixture needs four hours of prior monotonic time");
+                .checked_sub(step_interval * 4)
+                .expect("forecast-boundary fixture needs four steps of prior monotonic time");
             let mut sample = daemon.fs_collector.collect_sample(&mount).unwrap();
-            for step in 0_u64..4 {
-                sample.collected_at = start + Duration::from_hours(step);
-                sample.stats.available_bytes = available + (4 - step) * GIB;
+            for step in 0_u32..4 {
+                sample.collected_at = start + step_interval * step;
+                sample.stats.available_bytes = available + u64::from(4 - step) * bytes_per_step;
                 sample.stats.free_bytes = sample.stats.available_bytes;
                 monitor.observe_filesystem(sample.clone(), &daemon.config);
             }
@@ -32422,7 +35947,7 @@ mod tests {
             &mut vec![candidate],
             &request,
             &del_tx,
-            &mut PassDispatch::default(),
+            &mut PassDispatch::new(&daemon.config.scoring),
             shared
         ));
         let batch = del_rx
@@ -32437,7 +35962,7 @@ mod tests {
             &mut vec![test_candidate(&other.join("target").to_string_lossy(), 0.9)],
             &ordinary,
             &del_tx,
-            &mut PassDispatch::default(),
+            &mut PassDispatch::new(&daemon.config.scoring),
             shared,
         ));
         assert!(del_rx.try_recv().is_err());
@@ -32579,7 +36104,7 @@ mod tests {
                 &mut vec![candidate],
                 &request,
                 &del_tx,
-                &mut PassDispatch::default(),
+                &mut PassDispatch::new(&daemon.config.scoring),
                 &daemon.shared_executor_config,
             ));
             let mut batch = del_rx
@@ -33161,6 +36686,95 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn recovery_withdraws_dedicated_tier_authority_before_and_after_receipt() {
+        let mut fixture = RegretDaemonFixture::new();
+        let mount = fixture.directory.path().join("recovering");
+        let peer = fixture.directory.path().join("healthy");
+        let daemon = &mut fixture.daemon;
+        let mut affected = quarantine_tick(PressureLevel::Critical, &mount);
+        affected.device_id = Some(71);
+        let mut healthy = quarantine_tick(PressureLevel::Orange, &peer);
+        healthy.device_id = Some(72);
+        let responses = vec![affected, healthy];
+        let now = Instant::now();
+        let holds = Arc::clone(&daemon.shared_executor_config.recovery_holds);
+
+        assert_eq!(daemon.filesystem_tier_mounts(&responses, now).len(), 2);
+        // The receipt and controller transition have not arrived. The native
+        // device alone must revoke every alias, without touching its peer.
+        holds.note_failure(Path::new("/other-view/cache"), Some(71), now);
+        let mounts = daemon.filesystem_tier_mounts(&responses, now);
+        assert!(!mounts.contains_key(&mount));
+        assert_eq!(mounts[&peer].0, PressureLevel::Orange);
+        let levels = daemon.compression_tier_levels(&responses);
+        assert_eq!(levels[&mount], PressureLevel::Green);
+        assert_eq!(levels[&peer], PressureLevel::Orange);
+        assert_eq!(
+            responses[0].filesystem_response.level,
+            PressureLevel::Critical
+        );
+        assert!(daemon.mount_controllers.is_empty());
+        assert!(daemon.pending_recovery.is_empty());
+
+        assert!(holds.release(holds.generation(71)));
+        assert_eq!(daemon.filesystem_tier_mounts(&responses, now).len(), 2);
+        assert_eq!(
+            daemon.compression_tier_levels(&responses)[&mount],
+            PressureLevel::Critical
+        );
+
+        // Pending delivery and the controller's recovery state independently
+        // retain the hold, even when no current native device alarm remains.
+        daemon.pending_recovery.insert(mount.clone());
+        assert!(daemon.filesystem_in_recovery(&responses[0]));
+        assert!(!daemon.filesystem_in_recovery(&responses[1]));
+        let input = MountTickInput {
+            level: PressureLevel::Critical,
+            urgency: 0.7,
+            free_pct: 2.0,
+            seconds_to_red: None,
+            prediction_confident: false,
+            surface: MountSurface {
+                configured_roots: 1,
+                ..MountSurface::default()
+            },
+            releasable_ballast: false,
+            recovery_needed: true,
+            recovery_probe_ok: None,
+            wake: WakeSignals::default(),
+            now,
+        };
+        let mut controller = MountController::new(mount.clone(), MountControllerConfig::default());
+        assert_eq!(controller.observe(input).state, MountState::Recovery);
+        daemon.mount_controllers.insert(mount.clone(), controller);
+        daemon.pending_recovery.clear();
+        assert!(
+            !daemon
+                .filesystem_tier_mounts(&responses, now)
+                .contains_key(&mount)
+        );
+        assert_eq!(
+            daemon.compression_tier_levels(&responses)[&mount],
+            PressureLevel::Green
+        );
+        daemon
+            .mount_controllers
+            .get_mut(&mount)
+            .unwrap()
+            .observe(MountTickInput {
+                recovery_needed: false,
+                recovery_probe_ok: Some(true),
+                ..input
+            });
+        assert_eq!(daemon.filesystem_tier_mounts(&responses, now).len(), 2);
+        assert_eq!(
+            daemon.compression_tier_levels(&responses)[&mount],
+            PressureLevel::Critical
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn dedicated_cleanup_tiers_honor_each_filesystems_applied_behavior_cell() {
         use crate::daemon::policy::{BehaviorCellConfig, BehaviorConfig, BehaviorPreset};
 
@@ -33596,7 +37210,7 @@ mod tests {
             ordinary.paths = vec![disk.clone()];
             ordinary.ram_reclaim = None;
             let mut scored = vec![test_candidate(&disk.join("target").to_string_lossy(), 0.9)];
-            let mut dispatched = PassDispatch::default();
+            let mut dispatched = PassDispatch::new(&daemon.config.scoring);
             let shared = &daemon.shared_executor_config;
             assert!(dispatch_with_behavior_gate(
                 &mut scored,
@@ -35014,7 +38628,15 @@ mod tests {
 
     #[test]
     fn quarantine_pressure_cannot_borrow_another_mounts_shortage() {
-        let shared = SharedExecutorConfig::new(false, 10, 0.5, 300, 3600, true, 86_400);
+        let shared = SharedExecutorConfig::new(
+            false,
+            10,
+            &test_scoring_config(0.5),
+            300,
+            3600,
+            true,
+            86_400,
+        );
         let platform = disk_pressure_platform(vec![
             disk_pressure_sample("/selected", 100_000, 1_000),
             disk_pressure_sample("/other", 100_000, 1_000),
@@ -35116,6 +38738,89 @@ mod tests {
             assert!(store.record("held").unwrap().is_none());
             assert_eq!(daemon.quarantine_held.get(&mount), Some(&0));
             assert!(daemon.last_quarantine_sweep.is_some());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    // The executor's open-file preflight always sweeps the real host, and a
+    // sweep that cannot read other users' processes refuses the batch
+    // (open_scan_incomplete). That holds for a non-root run on Linux too; the
+    // Linux gate runs as root. Run these on macOS with sudo and --ignored.
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "needs root: the executor sweeps the real host's processes"
+    )]
+    fn green_executor_stops_unlinking_after_quarantine_is_enabled_mid_batch() {
+        for enable_quarantine in [false, true] {
+            let mut fixture = RegretDaemonFixture::new();
+            let daemon = &mut fixture.daemon;
+            let scratch = temp_root_scratch_dir();
+            let root = scratch.path().to_path_buf();
+            let mut initial = daemon.config.clone();
+            initial.scanner.root_paths = vec![root.clone()];
+            initial.scanner.quarantine_enabled = false;
+            daemon.apply_config_reload(Ok(initial.clone()));
+
+            let paths = [root.join("first.o"), root.join("second.o")];
+            let candidates: Vec<_> = paths
+                .iter()
+                .map(|path| {
+                    std::fs::write(path, b"cache").unwrap();
+                    let mut candidate = test_candidate(&path.to_string_lossy(), 2.0);
+                    candidate.identity =
+                        Some(crate::scanner::walker::identity_for_path(path, false).unwrap());
+                    candidate.classification.category = ArtifactCategory::GoCache;
+                    candidate.decision.posterior_abandoned = 1.0;
+                    candidate.decision.expected_loss_delete = 0.0;
+                    candidate.size_bytes = 5;
+                    candidate
+                })
+                .collect();
+            let mut batch = test_ordinary_scoring_batch(
+                &initial.scoring,
+                candidates[0].clone(),
+                PressureLevel::Green,
+            );
+            batch.candidates = candidates;
+            batch.admitted_scanner = Arc::new(initial.scanner.clone());
+            let (send, receive) = bounded(1);
+            let (reports, _report_rx) = bounded(4);
+            let (feedback, _feedback_rx) = bounded(4);
+            send.send(batch).unwrap();
+            drop(send);
+
+            // Hold the post-unlink Go cache receipt. This leaves the real worker
+            // inside the same plan, between its first and second mutations.
+            let regret = Arc::clone(&daemon.regret);
+            let receipt = regret.cache_deletions.lock();
+            let worker = daemon
+                .spawn_executor_thread(
+                    receive,
+                    daemon.logger_handle.clone(),
+                    Arc::clone(&daemon.executor_heartbeat),
+                    reports,
+                    feedback,
+                )
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while paths.iter().all(|path| path.exists()) {
+                assert!(!worker.is_finished(), "batch ended without an unlink");
+                assert!(Instant::now() < deadline, "first unlink timed out");
+                thread::sleep(Duration::from_millis(5));
+            }
+            // Changing retention alone leaves an unlink plan valid while
+            // quarantine remains disabled.
+            initial.scanner.quarantine_ttl_hours += 1;
+            initial.scanner.quarantine_enabled = enable_quarantine;
+            daemon.apply_config_reload(Ok(initial));
+            drop(receipt);
+            worker.join().unwrap();
+            let retained: Vec<_> = paths.iter().filter(|path| path.exists()).collect();
+            assert_eq!(retained.len(), usize::from(enable_quarantine));
+            for path in retained {
+                assert_eq!(std::fs::read(path).unwrap(), b"cache");
+            }
         }
     }
 
@@ -36621,6 +40326,834 @@ mod tests {
             .collect();
         assert_eq!(delivered.len(), 1, "{delivered:?}");
         assert_eq!(delivered[0]["to"], "Red");
+    }
+
+    #[cfg(unix)]
+    fn adaptive_reserve_fixture() -> (RegretDaemonFixture, PathBuf) {
+        let (mut fixture, mount) = ballast_release_fixture();
+        let daemon = &mut fixture.daemon;
+        // Pressure routing stays deterministic, but allocation and block-count
+        // verification must use real native evidence. The general pressure
+        // mock intentionally reports zero blocks unless explicitly supplied.
+        let native: Arc<dyn Platform> = Arc::new(crate::platform::current());
+        daemon.ballast_coordinator = BallastPoolCoordinator::discover_inner(
+            &daemon.config.ballast,
+            &daemon.config.scanner.root_paths,
+            daemon.platform.as_ref(),
+            &native,
+            Some(&daemon.config.paths.ballast_dir),
+        )
+        .unwrap();
+        daemon.ballast_coordinator.set_provision_floor(0.0);
+        (fixture, mount)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn ballast_refill_suspends_only_its_pool_and_keeps_physical_pressure() {
+        use crate::platform::pal::{InodeStats, MountPoint};
+        use std::os::unix::fs::MetadataExt;
+
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+        let (mut fixture, mount) = adaptive_reserve_fixture();
+        let daemon = &mut fixture.daemon;
+        let forecast_config = ballast_forecast_config();
+        daemon.config.telemetry = forecast_config.telemetry;
+        daemon.config.pressure = forecast_config.pressure;
+        daemon.initial_discovery = false;
+        let owner = MountPoint {
+            path: mount.clone(),
+            device: "/dev/reserve-test".into(),
+            fs_type: daemon
+                .ballast_coordinator
+                .pool_for_mount(&mount)
+                .unwrap()
+                .fs_type
+                .clone(),
+            is_ram_backed: false,
+        };
+        let alias = MountPoint {
+            path: mount.join("alias"),
+            ..owner.clone()
+        };
+        std::fs::create_dir(&alias.path).unwrap();
+        assert!(daemon.ballast_coordinator.register_discovered_alias(
+            &owner,
+            &alias,
+            std::fs::metadata(&mount).unwrap().dev()
+        ));
+        let peer = PathBuf::from("/independent-ballast-forecast-test");
+        let samples = |at, pool_free, peer_free| {
+            HashMap::from([
+                (
+                    mount.clone(),
+                    native_pressure_sample(&mount, "pool", 100 * GIB, pool_free, at),
+                ),
+                (
+                    alias.path.clone(),
+                    native_pressure_sample(&alias.path, "pool-alias", 100 * GIB, pool_free, at),
+                ),
+                (
+                    peer.clone(),
+                    native_pressure_sample(&peer, "peer", 100 * GIB, peer_free, at),
+                ),
+            ])
+        };
+        let start = Instant::now().checked_sub(Duration::from_secs(5)).unwrap();
+        for step in 0..=3 {
+            let at = start + Duration::from_secs(step);
+            let free = 50 * GIB - step * 64 * MIB;
+            daemon
+                .evaluate_pressure_samples(samples(at, free, free), at)
+                .unwrap();
+        }
+        for path in [&mount, &alias.path, &peer] {
+            assert_eq!(daemon.mount_monitors[path].rate_estimator.sample_count(), 3);
+        }
+        let guard_evidence = daemon.mount_monitors[&mount].guard.observation_count();
+        let task = daemon
+            .ballast_coordinator
+            .prepare_initial_provision(&mount)
+            .unwrap();
+        assert!(
+            daemon
+                .ballast_replenisher
+                .start(task, daemon.signal_handler.shutdown_token(), Instant::now())
+                .unwrap()
+        );
+        daemon.platform = Arc::new(ballast_release_platform(&mount).with_inode_stats(
+            HashMap::from([(mount.clone(), InodeStats::new(10_000, 0, 0).unwrap())]),
+        ));
+        // The retained slot covers a native worker that may already have
+        // finished but whose receipt has not reached the monitoring loop.
+        let during = Instant::now();
+        daemon
+            .evaluate_pressure_samples(samples(during, GIB, 50 * GIB - 4 * 64 * MIB), during)
+            .unwrap();
+        for path in [&mount, &alias.path] {
+            let monitor = &daemon.mount_monitors[path];
+            assert_eq!(monitor.rate_estimator.sample_count(), 3);
+            assert_eq!(monitor.guard.observation_count(), guard_evidence);
+            assert_eq!(
+                monitor
+                    .last_observation
+                    .as_ref()
+                    .unwrap()
+                    .rate
+                    .bytes_per_second,
+                0.0
+            );
+            let tick = daemon
+                .mount_responses
+                .iter()
+                .find(|tick| &tick.response.causing_mount == path)
+                .unwrap();
+            assert_eq!(tick.filesystem_response.level, PressureLevel::Critical);
+            assert_eq!(
+                tick.inode_pressure.as_ref().unwrap().pressure_level(),
+                PressureLevel::Critical
+            );
+            assert!(tick.inode_reclaim.is_some());
+            assert!(tick.seconds_to_red.is_none());
+            assert!(matches!(tick.predictive_action, PredictiveAction::Clear));
+        }
+        assert_eq!(
+            daemon.mount_monitors[&peer].rate_estimator.sample_count(),
+            4
+        );
+        assert!(
+            daemon.mount_monitors[&peer]
+                .last_observation
+                .as_ref()
+                .unwrap()
+                .rate
+                .bytes_per_second
+                > 0.0
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while daemon.ballast_replenisher.busy() {
+            daemon.poll_ballast_replenishment();
+            assert!(
+                Instant::now() < deadline,
+                "reserve allocation did not complete"
+            );
+            thread::yield_now();
+        }
+        assert_eq!(
+            daemon
+                .ballast_coordinator
+                .pool_for_mount(&mount)
+                .unwrap()
+                .available_count(),
+            2
+        );
+        for path in [&mount, &alias.path] {
+            assert_eq!(daemon.mount_monitors[path].rate_estimator.sample_count(), 0);
+            assert_eq!(
+                daemon.mount_monitors[path].guard.observation_count(),
+                guard_evidence
+            );
+        }
+        assert_eq!(
+            daemon.mount_monitors[&peer].rate_estimator.sample_count(),
+            4
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ballast_completion_between_samples_resets_growth_but_not_real_noop() {
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+        let (mut fixture, mount) = adaptive_reserve_fixture();
+        let daemon = &mut fixture.daemon;
+        let forecast_config = ballast_forecast_config();
+        daemon.config.telemetry = forecast_config.telemetry;
+        daemon.config.pressure = forecast_config.pressure;
+        let observe = |daemon: &mut MonitoringDaemon, at, free| {
+            let sample = native_pressure_sample(&mount, "pool", 100 * GIB, free, at);
+            daemon
+                .evaluate_pressure_samples(HashMap::from([(mount.clone(), sample)]), at)
+                .unwrap();
+        };
+        let start = Instant::now().checked_sub(Duration::from_secs(5)).unwrap();
+        for step in 0..=3 {
+            observe(
+                daemon,
+                start + Duration::from_secs(step),
+                50 * GIB - step * 64 * MIB,
+            );
+        }
+        let delayed_at = Instant::now();
+        let mut initial = daemon
+            .ballast_coordinator
+            .prepare_initial_provision(&mount)
+            .unwrap();
+        let report = initial.run(&|| true);
+        assert_eq!(report.as_ref().unwrap().files_created, 2);
+        daemon.finish_ballast_replenishment(initial, &report);
+        let completed = daemon.ballast_growth_completed[&mount];
+        observe(daemon, delayed_at, 30 * GIB);
+        assert_eq!(
+            daemon.mount_monitors[&mount].rate_estimator.sample_count(),
+            0
+        );
+        observe(daemon, completed + Duration::from_secs(1), 30 * GIB);
+        assert_eq!(
+            daemon.mount_monitors[&mount].rate_estimator.sample_count(),
+            0
+        );
+        observe(
+            daemon,
+            completed + Duration::from_secs(2),
+            30 * GIB - 64 * MIB,
+        );
+        assert_eq!(
+            daemon.mount_monitors[&mount].rate_estimator.sample_count(),
+            1
+        );
+        assert_eq!(
+            daemon.mount_monitors[&mount]
+                .last_observation
+                .as_ref()
+                .unwrap()
+                .rate
+                .bytes_per_second,
+            67_108_864.0
+        );
+
+        let mut noop = daemon
+            .ballast_coordinator
+            .prepare_replenishment(&mount)
+            .unwrap();
+        let report = noop.run(&|| true);
+        assert_eq!(report.as_ref().unwrap().files_created, 0);
+        assert!(report.as_ref().unwrap().errors.is_empty());
+        daemon.finish_ballast_replenishment(noop, &report);
+        assert_eq!(daemon.ballast_growth_completed[&mount], completed);
+        observe(
+            daemon,
+            completed + Duration::from_secs(3),
+            30 * GIB - 128 * MIB,
+        );
+        assert_eq!(
+            daemon.mount_monitors[&mount].rate_estimator.sample_count(),
+            2
+        );
+        assert_eq!(
+            daemon.mount_monitors[&mount]
+                .last_observation
+                .as_ref()
+                .unwrap()
+                .rate
+                .bytes_per_second,
+            67_108_864.0
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn retired_keeper_keeps_alias_forecasts_paused_until_native_refill_receipt() {
+        use crate::platform::pal::MountPoint;
+        use std::os::unix::fs::MetadataExt;
+
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+        let (mut fixture, mount) = adaptive_reserve_fixture();
+        let daemon = &mut fixture.daemon;
+        let forecast_config = ballast_forecast_config();
+        daemon.config.telemetry = forecast_config.telemetry;
+        daemon.config.pressure = forecast_config.pressure;
+        daemon.initial_discovery = false;
+        let owner = MountPoint {
+            path: mount.clone(),
+            device: "/dev/reserve-test".into(),
+            fs_type: daemon
+                .ballast_coordinator
+                .pool_for_mount(&mount)
+                .unwrap()
+                .fs_type
+                .clone(),
+            is_ram_backed: false,
+        };
+        let alias = MountPoint {
+            path: mount.join("retained-alias"),
+            ..owner.clone()
+        };
+        std::fs::create_dir(&alias.path).unwrap();
+        assert!(daemon.ballast_coordinator.register_discovered_alias(
+            &owner,
+            &alias,
+            std::fs::metadata(&mount).unwrap().dev()
+        ));
+        let start = Instant::now().checked_sub(Duration::from_secs(5)).unwrap();
+        for step in 0..=3 {
+            let at = start + Duration::from_secs(step);
+            let samples = [&mount, &alias.path]
+                .into_iter()
+                .map(|path| {
+                    (
+                        path.clone(),
+                        native_pressure_sample(
+                            path,
+                            "pool",
+                            100 * GIB,
+                            50 * GIB - step * 64 * MIB,
+                            at,
+                        ),
+                    )
+                })
+                .collect();
+            daemon.evaluate_pressure_samples(samples, at).unwrap();
+        }
+        let task = daemon
+            .ballast_coordinator
+            .prepare_initial_provision(&mount)
+            .unwrap();
+        assert!(
+            daemon
+                .ballast_replenisher
+                .start(task, daemon.signal_handler.shutdown_token(), Instant::now())
+                .unwrap()
+        );
+        // Confirm native growth without polling its receipt. Even a finished
+        // thread still owns the retained worker slot during binding retirement.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while crate::ballast::manager::stranded_ballast_files(&daemon.config.paths.ballast_dir)
+            .len()
+            < 2
+        {
+            assert!(
+                Instant::now() < deadline,
+                "native reserve files were not created"
+            );
+            thread::yield_now();
+        }
+        let replaced_at = Instant::now();
+        let replacement =
+            native_pressure_sample(&mount, "replacement", 100 * GIB, 50 * GIB, replaced_at);
+        daemon
+            .evaluate_pressure_samples(HashMap::from([(mount.clone(), replacement)]), replaced_at)
+            .unwrap();
+        assert!(
+            daemon
+                .ballast_coordinator
+                .pool_for_mount(&alias.path)
+                .is_none()
+        );
+        assert!(daemon.ballast_growth_for_mount(&alias.path).active);
+
+        let alias_at = Instant::now();
+        let alias_sample =
+            native_pressure_sample(&alias.path, "pool", 100 * GIB, 30 * GIB, alias_at);
+        daemon
+            .evaluate_pressure_samples(
+                HashMap::from([(alias.path.clone(), alias_sample.clone())]),
+                alias_at,
+            )
+            .unwrap();
+        let alias_monitor = &daemon.mount_monitors[&alias.path];
+        assert_eq!(alias_monitor.rate_estimator.sample_count(), 3);
+        assert_eq!(
+            alias_monitor
+                .last_observation
+                .as_ref()
+                .unwrap()
+                .rate
+                .bytes_per_second,
+            0.0
+        );
+
+        while daemon.ballast_replenisher.busy() {
+            daemon.poll_ballast_replenishment();
+            assert!(
+                Instant::now() < deadline,
+                "retired refill receipt was not collected"
+            );
+            thread::yield_now();
+        }
+        let completed = daemon.ballast_growth_completed[&mount];
+        assert!(!daemon.ballast_growth_for_mount(&alias.path).active);
+        assert_eq!(
+            daemon.mount_monitors[&alias.path]
+                .rate_estimator
+                .sample_count(),
+            0
+        );
+        daemon
+            .evaluate_pressure_samples(
+                HashMap::from([(alias.path.clone(), alias_sample)]),
+                completed,
+            )
+            .unwrap();
+        assert_eq!(
+            daemon.mount_monitors[&alias.path]
+                .rate_estimator
+                .sample_count(),
+            0
+        );
+        for step in 1..=2 {
+            let at = completed + Duration::from_secs(step);
+            let sample = native_pressure_sample(
+                &alias.path,
+                "pool",
+                100 * GIB,
+                30 * GIB - (step - 1) * 64 * MIB,
+                at,
+            );
+            daemon
+                .evaluate_pressure_samples(HashMap::from([(alias.path.clone(), sample)]), at)
+                .unwrap();
+        }
+        assert_eq!(
+            daemon.mount_monitors[&alias.path]
+                .rate_estimator
+                .sample_count(),
+            1
+        );
+        assert_eq!(
+            daemon.mount_monitors[&alias.path]
+                .last_observation
+                .as_ref()
+                .unwrap()
+                .rate
+                .bytes_per_second,
+            67_108_864.0
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ballast_growth_cutoffs_follow_discovered_pool_ownership() {
+        use crate::platform::pal::MountPoint;
+        use std::os::unix::fs::MetadataExt;
+
+        let (mut fixture, mount) = adaptive_reserve_fixture();
+        let daemon = &mut fixture.daemon;
+        let owner = MountPoint {
+            path: mount.clone(),
+            device: "/dev/reserve-test".into(),
+            fs_type: daemon
+                .ballast_coordinator
+                .pool_for_mount(&mount)
+                .unwrap()
+                .fs_type
+                .clone(),
+            is_ram_backed: false,
+        };
+        let former_owner = MountPoint {
+            path: mount.join("former-keeper"),
+            ..owner.clone()
+        };
+        assert!(daemon.ballast_coordinator.register_discovered_alias(
+            &owner,
+            &former_owner,
+            std::fs::metadata(&mount).unwrap().dev()
+        ));
+        let older = Instant::now();
+        let newer = older + Duration::from_secs(1);
+        daemon.ballast_growth_completed = HashMap::from([
+            (mount.clone(), older),
+            (former_owner.path.clone(), newer),
+            (PathBuf::from("/retired-ballast-pool"), newer),
+        ]);
+        daemon.reconcile_ballast_growth_completed();
+        assert_eq!(
+            daemon.ballast_growth_completed,
+            HashMap::from([(mount.clone(), newer)])
+        );
+        assert_eq!(
+            daemon
+                .ballast_growth_for_mount(&former_owner.path)
+                .completed_at,
+            Some(newer)
+        );
+        assert_eq!(
+            daemon.ballast_growth_for_mount(&mount).completed_at,
+            Some(newer)
+        );
+    }
+
+    #[cfg(unix)]
+    fn record_adaptive_reserve_windows(daemon: &mut MonitoringDaemon, mount: &Path, growth: u64) {
+        daemon
+            .burst_stats
+            .record_cycle(mount, Duration::from_secs(5));
+        let start = Instant::now();
+        for step in 0..=60 {
+            daemon.burst_stats.observe_with_max_gap(
+                mount,
+                start + Duration::from_secs(step * 6),
+                step * growth,
+                Duration::from_secs(30),
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn adaptive_reserve_daemon_provisions_observed_demand_only_when_enabled() {
+        let (mut fixture, mount) = adaptive_reserve_fixture();
+        let daemon = &mut fixture.daemon;
+        record_adaptive_reserve_windows(daemon, &mount, 5 * 8192);
+        daemon.initial_provision.insert(mount.clone());
+        assert!(!daemon.maybe_replenish_pool(&mount, PressureLevel::Green, Instant::now()));
+        assert_eq!(
+            daemon
+                .ballast_coordinator
+                .pool_for_mount(&mount)
+                .unwrap()
+                .expected_count(),
+            2
+        );
+        daemon.config.ballast.auto_provision = true;
+        assert!(daemon.maybe_replenish_pool(&mount, PressureLevel::Green, Instant::now()));
+        assert_eq!(
+            daemon
+                .ballast_coordinator
+                .pool_for_mount(&mount)
+                .unwrap()
+                .expected_count(),
+            5
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while daemon.ballast_replenisher.busy() {
+            daemon.poll_ballast_replenishment();
+            assert!(
+                Instant::now() < deadline,
+                "learned reserve was not provisioned"
+            );
+            thread::yield_now();
+        }
+        let pool = daemon.ballast_coordinator.pool_for_mount(&mount).unwrap();
+        assert_eq!(pool.available_count(), 5);
+        assert_eq!(pool.releasable_bytes(), 5 * 8192);
+        assert_eq!(
+            daemon.config.ballast.file_count, 2,
+            "operator configuration stays intact"
+        );
+        // The completed worker's active-window reset preserves learned demand.
+        assert_eq!(daemon.burst_stats.mount(&mount).unwrap().windows(), 60);
+        let row = daemon
+            .ballast_coordinator
+            .inventory_cached()
+            .into_iter()
+            .find(|row| row.mount_point == mount)
+            .unwrap();
+        assert_eq!(row.files_total, 5);
+        assert_eq!(row.configured_bytes, 5 * 8192);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn adaptive_reserve_daemon_folds_alias_demand_and_censors_completed_growth() {
+        use crate::platform::pal::MountPoint;
+        use std::os::unix::fs::MetadataExt;
+
+        let (mut fixture, mount) = adaptive_reserve_fixture();
+        let daemon = &mut fixture.daemon;
+        let owner = MountPoint {
+            path: mount.clone(),
+            device: "/dev/reserve-test".into(),
+            fs_type: daemon
+                .ballast_coordinator
+                .pool_for_mount(&mount)
+                .unwrap()
+                .fs_type
+                .clone(),
+            is_ram_backed: false,
+        };
+        let alias = MountPoint {
+            path: mount.join("alias"),
+            ..owner.clone()
+        };
+        assert!(daemon.ballast_coordinator.register_discovered_alias(
+            &owner,
+            &alias,
+            std::fs::metadata(&mount).unwrap().dev(),
+        ));
+        record_adaptive_reserve_windows(daemon, &mount, 3 * 8192);
+        record_adaptive_reserve_windows(daemon, &alias.path, 6 * 8192);
+        daemon.refresh_burst_reserve_target(&mount);
+        assert_eq!(
+            daemon
+                .ballast_coordinator
+                .pool_for_mount(&mount)
+                .unwrap()
+                .expected_count(),
+            6
+        );
+        let t0 = Instant::now();
+        for path in [&mount, &alias.path] {
+            daemon
+                .burst_stats
+                .record_cycle(path, Duration::from_secs(5));
+            daemon.burst_stats.observe(path, t0, 0);
+        }
+        daemon.interrupt_ballast_workload_windows(&mount);
+        // A delayed pre-completion sample must not become a zero-byte baseline.
+        for path in [&mount, &alias.path] {
+            daemon.observe_burst_sample(
+                path,
+                &native_pressure_sample(path, "disk", 1_000_000, 1_000_000, t0),
+            );
+            daemon.observe_burst_sample(
+                path,
+                &native_pressure_sample(
+                    path,
+                    "disk",
+                    1_000_000,
+                    500_000,
+                    t0 + Duration::from_secs(1),
+                ),
+            );
+            daemon.observe_burst_sample(
+                path,
+                &native_pressure_sample(
+                    path,
+                    "disk",
+                    1_000_000,
+                    500_000,
+                    t0 + Duration::from_secs(7),
+                ),
+            );
+            assert_eq!(daemon.burst_stats.mount(path).unwrap().windows(), 61);
+        }
+        daemon.refresh_burst_reserve_target(&mount);
+        assert_eq!(
+            daemon
+                .ballast_coordinator
+                .pool_for_mount(&mount)
+                .unwrap()
+                .expected_count(),
+            6
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn adaptive_reserve_noop_validation_keeps_completed_workload_windows() {
+        let (mut fixture, mount) = adaptive_reserve_fixture();
+        let daemon = &mut fixture.daemon;
+        let mut initial = daemon
+            .ballast_coordinator
+            .prepare_initial_provision(&mount)
+            .unwrap();
+        let report = initial.run(&|| true);
+        assert_eq!(report.as_ref().unwrap().files_created, 2);
+        daemon.finish_ballast_replenishment(initial, &report);
+        daemon
+            .burst_stats
+            .record_cycle(&mount, Duration::from_secs(5));
+        let start = Instant::now() + Duration::from_secs(1);
+        for step in 0..=3 {
+            let sample = native_pressure_sample(
+                &mount,
+                "disk",
+                1_000_000,
+                500_000 - step * 100,
+                start + Duration::from_secs(step * 6),
+            );
+            daemon.observe_burst_sample(&mount, &sample);
+            let task = daemon
+                .ballast_coordinator
+                .prepare_replenishment(&mount)
+                .unwrap();
+            assert!(
+                daemon
+                    .ballast_replenisher
+                    .start(task, daemon.signal_handler.shutdown_token(), Instant::now(),)
+                    .unwrap()
+            );
+            // Even a completed native task stays busy until its receipt is
+            // polled. Sampling pauses without erasing the pre-check window.
+            daemon.observe_burst_sample(&mount, &sample);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while daemon.ballast_replenisher.busy() {
+                daemon.poll_ballast_replenishment();
+                assert!(Instant::now() < deadline);
+                thread::yield_now();
+            }
+        }
+        assert_eq!(daemon.burst_stats.mount(&mount).unwrap().windows(), 3);
+        let estimate = daemon.burst_stats.automatic_estimate(&mount, 8192).unwrap();
+        assert_eq!(estimate.windows, 3);
+        assert_eq!(estimate.bytes, 16_384);
+        assert_eq!(
+            daemon
+                .ballast_coordinator
+                .pool_for_mount(&mount)
+                .unwrap()
+                .available_count(),
+            2
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn critical_memory_blocks_automatic_growth_but_preserves_explicit_reserve_controls() {
+        let (mut fixture, mount) = ballast_release_fixture();
+        let daemon = &mut fixture.daemon;
+        daemon.config.ballast.auto_provision = true;
+        daemon.config.pressure.behavior_hysteresis_secs = 0;
+        daemon.release_controller = BallastReleaseController::new(0);
+        daemon
+            .release_controller
+            .observe_level(&mount, PressureLevel::Green);
+        daemon.update_behavior_mode(
+            MemoryPressureLevel::Critical,
+            PressureLevel::Green,
+            "memory_pressure",
+            Duration::ZERO,
+        );
+        assert!(daemon.ballast_replenisher.memory_suppressed());
+        assert!(!daemon.maybe_replenish_pool(&mount, PressureLevel::Green, Instant::now()));
+        daemon.initial_provision.insert(mount.clone());
+        assert!(!daemon.maybe_replenish_pool(&mount, PressureLevel::Green, Instant::now()));
+
+        let tick = quarantine_tick(PressureLevel::Green, &mount);
+        daemon.mount_responses = vec![tick.clone()];
+        let (scan_tx, scan_rx) = bounded(4);
+        let (del_tx, _del_rx) = bounded(4);
+        daemon.handle_pressure(&tick.response, &scan_tx, &scan_rx, &del_tx);
+        assert!(!daemon.ballast_replenisher.busy());
+        assert!(!daemon.config.paths.ballast_dir.exists());
+        assert!(
+            daemon.ballast_refill_blockers[&mount].contains(&BallastRefillBlocker::MemoryPressure)
+        );
+        daemon.report_ballast_reserves_without_pressure(Instant::now());
+        assert!(
+            daemon.ballast_refill_blockers[&mount].contains(&BallastRefillBlocker::MemoryPressure)
+        );
+
+        // A refused attempt did not spend the five-minute refill interval.
+        daemon.initial_provision.clear();
+        daemon
+            .release_controller
+            .observe_level(&mount, PressureLevel::Green);
+        daemon.update_behavior_mode(
+            MemoryPressureLevel::Normal,
+            PressureLevel::Green,
+            "memory_pressure",
+            Duration::ZERO,
+        );
+        assert!(!daemon.ballast_replenisher.memory_suppressed());
+        assert!(daemon.maybe_replenish_pool(&mount, PressureLevel::Green, Instant::now()));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while daemon.ballast_replenisher.busy() {
+            daemon.poll_ballast_replenishment();
+            assert!(
+                Instant::now() < deadline,
+                "automatic refill did not finish after memory recovery"
+            );
+            thread::yield_now();
+        }
+        assert_eq!(daemon.ballast_coordinator.total_releasable(), 8192);
+
+        daemon.update_behavior_mode(
+            MemoryPressureLevel::Critical,
+            PressureLevel::Green,
+            "memory_pressure",
+            Duration::ZERO,
+        );
+        assert!(daemon.ballast_replenisher.memory_suppressed());
+        let refill = daemon
+            .execute_ballast_action(&ControlBallastAction::Replenish {
+                mount: Some(mount.clone()),
+            })
+            .unwrap();
+        assert_eq!(refill["pools"][0]["created"], 1, "{refill}");
+        let released = daemon
+            .execute_ballast_action(&ControlBallastAction::Release {
+                mount: Some(mount),
+                count: 2,
+            })
+            .unwrap();
+        assert_eq!(released["pools"][0]["released"], 2, "{released}");
+        assert_eq!(daemon.ballast_coordinator.total_releasable(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pending_critical_memory_observation_blocks_refill_before_behavior_hysteresis() {
+        let (mut fixture, mount) = ballast_release_fixture();
+        let daemon = &mut fixture.daemon;
+        daemon.config.ballast.auto_provision = true;
+        daemon.config.pressure.behavior_hysteresis_secs = 3600;
+        daemon.update_behavior_mode(
+            MemoryPressureLevel::Normal,
+            PressureLevel::Green,
+            "startup",
+            Duration::ZERO,
+        );
+        daemon.update_behavior_mode(
+            MemoryPressureLevel::Warn,
+            PressureLevel::Green,
+            "startup",
+            Duration::ZERO,
+        );
+        assert!(!daemon.ballast_replenisher.memory_suppressed());
+        daemon.update_behavior_mode(
+            MemoryPressureLevel::Critical,
+            PressureLevel::Green,
+            "memory_pressure",
+            Duration::ZERO,
+        );
+        assert_eq!(
+            daemon.behavior_state.memory_level,
+            MemoryPressureLevel::Warn
+        );
+        assert_eq!(
+            daemon.behavior_state.latest_memory_level(),
+            MemoryPressureLevel::Critical
+        );
+        assert!(daemon.ballast_replenisher.memory_suppressed());
+        daemon.initial_provision.insert(mount.clone());
+        assert!(!daemon.maybe_replenish_pool(&mount, PressureLevel::Green, Instant::now()));
     }
 
     #[cfg(unix)]
@@ -38339,7 +42872,13 @@ mod tests {
             &feedback_rx,
             &Arc::new(Mutex::new(CpuBudget::new(0, Instant::now(), 0.0))),
             &Arc::new(SharedExecutorConfig::new(
-                false, 10, 0.0, 60, 3600, false, 0,
+                false,
+                10,
+                &test_scoring_snapshot(&scoring),
+                60,
+                3600,
+                false,
+                0,
             )),
             &Arc::new(SharedRegret::new(&Config::default())),
             None,
@@ -38473,7 +43012,13 @@ mod tests {
                 &feedback_rx,
                 &Arc::new(Mutex::new(CpuBudget::new(0, Instant::now(), 0.0))),
                 &Arc::new(SharedExecutorConfig::new(
-                    false, 10, 0.0, 60, 3600, false, 0,
+                    false,
+                    10,
+                    &config.scoring,
+                    60,
+                    3600,
+                    false,
+                    0,
                 )),
                 &Arc::new(SharedRegret::new(&Config::default())),
                 None,
@@ -39031,6 +43576,402 @@ mod tests {
         logger_join.join().unwrap();
     }
 
+    /// A root gaining a second profile changes the cleanup boundary. Its old
+    /// whole-root nomination or aggregate veto must not hide an idle sibling,
+    /// while independently renewed protection remains authoritative.
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn index_replay_renews_cargo_container_scopes_without_vetoing_idle_profiles() {
+        use crate::scanner::index::{CandidateSafetyState, IndexedPruneDecision};
+        use crate::scanner::walker::identity_for_path;
+
+        let temporary = tempfile::tempdir_in("/tmp").unwrap();
+        let (logger, logger_join) = spawn_logger(DualLoggerConfig {
+            sqlite_path: None,
+            jsonl_config: crate::logger::jsonl::JsonlConfig {
+                path: temporary.path().join("activity.jsonl"),
+                fallback_path: None,
+                max_size_bytes: 1_048_576,
+                max_rotated_files: 0,
+                fsync_interval_secs: 0,
+            },
+            channel_capacity: 64,
+            run_id: None,
+        })
+        .unwrap();
+        let write_profile = |profile: &Path| {
+            let unit = profile.join("build/example/0123456789abcdef");
+            std::fs::create_dir_all(unit.join("fingerprint")).unwrap();
+            std::fs::create_dir(unit.join("out")).unwrap();
+            std::fs::write(profile.join(".cargo-build-lock"), []).unwrap();
+            std::fs::write(unit.join("fingerprint/lib-example"), b"0123456789abcdef").unwrap();
+            std::fs::write(unit.join("fingerprint/lib-example.json"), b"{}").unwrap();
+            std::fs::write(unit.join("out/example.o"), vec![7_u8; 8192]).unwrap();
+        };
+
+        for cross_target in [false, true] {
+            let root = temporary
+                .path()
+                .join(format!("shared-objects-{cross_target}"));
+            let profiles = if cross_target {
+                root.join("x86_64-unknown-linux-gnu")
+            } else {
+                root.clone()
+            };
+            let release = profiles.join("release");
+            write_profile(&release);
+            std::fs::write(root.join(".rustc_info.json"), b"{}").unwrap();
+            let mut config = Config::default();
+            // Observe the structural transition itself, independently of the
+            // birth time of these newly created native fixtures.
+            config.scanner.min_file_age_minutes = 0;
+            config.scanner.active_reference_min_size_bytes = 0;
+            config.scanner.root_paths = vec![temporary.path().to_path_buf()];
+            let registry = ArtifactPatternRegistry::default();
+            let engine = ScoringEngine::from_config(&config.scoring, 0);
+            let request = ScanRequest {
+                urgency: 1.0,
+                pressure_level: PressureLevel::Critical,
+                ..event_test_request_for_config(config.scanner.root_paths.clone(), &config.scanner)
+            };
+            let mut protection = ProtectionRegistry::marker_only();
+            let record = CandidateIndexRecord {
+                path: root.clone(),
+                identity: identity_for_path(&root, false).unwrap().into(),
+                parent_identity: None,
+                parent_mtime_nanos: None,
+                candidate_mtime_nanos: 0,
+                candidate_ctime_nanos: None,
+                size_estimate_bytes: 200 * 1_048_576,
+                prune_decision: IndexedPruneDecision::CandidateOpaque,
+                score: Some(0.95),
+                safety_state: CandidateSafetyState::Safe,
+                fail_count: 0,
+                cooldown_until_nanos: None,
+                event_generation: 0,
+                structural_signals: StructuralSignals::default(),
+            };
+            let replay = |row: &CandidateIndexRecord,
+                          protection: &mut ProtectionRegistry,
+                          references: ActiveReferenceSummary| {
+                replay_indexed_record(
+                    row,
+                    0,
+                    &registry,
+                    &engine,
+                    &config.scanner,
+                    &request,
+                    protection,
+                    &[],
+                    &HashSet::new(),
+                    None,
+                    &mut |_| Some(references.clone()),
+                    &logger,
+                )
+            };
+            let initial =
+                replay(&record, &mut protection, ActiveReferenceSummary::default()).unwrap();
+            assert_eq!(
+                initial.classification.pattern_name,
+                crate::scanner::cargo_profile::ROOT_PATTERN_NAME
+            );
+
+            let mut index = ScannerCandidateIndex::new(ScannerIndexContext::from_roots_and_config(
+                &config.scanner.root_paths,
+                &config.scanner,
+            ));
+            index.upsert(record.clone());
+            write_profile(&profiles.join("debug"));
+            assert_eq!(
+                replay(&record, &mut protection, ActiveReferenceSummary::default()).unwrap_err(),
+                ReplayDrop::CargoContainer,
+                "cross_target={cross_target}"
+            );
+            let mut records = Vec::new();
+            let renew = |index: &mut ScannerCandidateIndex,
+                         records: &mut Vec<CandidateIndexRecord>,
+                         safety: &ScanSafety| {
+                renew_cargo_container_record(
+                    &root,
+                    record.identity.into(),
+                    &config.scanner,
+                    safety,
+                    index,
+                    records,
+                    &logger,
+                );
+            };
+            renew(&mut index, &mut records, &ScanSafety::default());
+            assert_eq!(records.len(), 1);
+            assert!(index.ranked_records(SystemTime::now(), 1).is_empty());
+            assert_eq!(
+                index.get(record.identity).unwrap().prune_decision,
+                IndexedPruneDecision::SignalOnly
+            );
+
+            let profile_record = CandidateIndexRecord {
+                path: release.clone(),
+                identity: identity_for_path(&release, false).unwrap().into(),
+                ..record.clone()
+            };
+            let idle = replay(
+                &profile_record,
+                &mut protection,
+                ActiveReferenceSummary::default(),
+            )
+            .unwrap();
+            assert_eq!(
+                idle.classification.pattern_name,
+                crate::scanner::cargo_profile::PATTERN_NAME
+            );
+            index.upsert(profile_record);
+            assert_eq!(index.ranked_records(SystemTime::now(), 1)[0].path, release);
+
+            // A refusal observed in this pass must survive renewal. A later
+            // live container observation may supersede the old aggregate
+            // scope without keeping it permanently attached to every profile.
+            index.mark_observed_veto(&root, record.identity);
+            let mut current_refusal = ScanSafety::default();
+            current_refusal.observe(&root, Some(record.identity.into()), true);
+            renew(&mut index, &mut records, &current_refusal);
+            assert_eq!(
+                index.get(record.identity).unwrap().safety_state,
+                CandidateSafetyState::Vetoed
+            );
+            renew(&mut index, &mut records, &ScanSafety::default());
+            assert_eq!(
+                index.get(record.identity).unwrap().safety_state,
+                CandidateSafetyState::Unknown
+            );
+            assert_eq!(index.ranked_records(SystemTime::now(), 1)[0].path, release);
+
+            let mut active = ActiveReferenceSummary::default();
+            active.add_build_directory(4242, Some("cargo".to_string()));
+            let current_profile = index.ranked_records(SystemTime::now(), 1).remove(0);
+            assert!(
+                matches!(
+                    replay(&current_profile, &mut protection, active),
+                    Err(ReplayDrop::Vetoed(_))
+                ),
+                "container renewal does not relax active-build checks on its profile"
+            );
+
+            std::fs::write(root.join(".sbh-protect"), b"keep").unwrap();
+            index.mark_observed_veto(&root, record.identity);
+            renew(&mut index, &mut records, &ScanSafety::default());
+            assert_eq!(
+                index.get(record.identity).unwrap().safety_state,
+                CandidateSafetyState::Vetoed
+            );
+            assert!(matches!(
+                replay(
+                    &record,
+                    &mut ProtectionRegistry::marker_only(),
+                    ActiveReferenceSummary::default()
+                ),
+                Err(ReplayDrop::Vetoed(_))
+            ));
+            assert!(matches!(
+                replay(
+                    &current_profile,
+                    &mut ProtectionRegistry::marker_only(),
+                    ActiveReferenceSummary::default()
+                ),
+                Err(ReplayDrop::Vetoed(_))
+            ));
+        }
+        logger.shutdown();
+        logger_join.join().unwrap();
+    }
+
+    /// An incomplete activity sample cannot establish idleness even when
+    /// the physical Cargo unit layout still verifies.
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn index_replay_defers_cargo_unit_trees_with_incomplete_activity() {
+        use crate::scanner::index::{CandidateSafetyState, IndexedPruneDecision};
+        use crate::scanner::scoring::CandidateInput;
+        use crate::scanner::walker::{
+            TREE_IDLE_PROBE_MAX_ENTRIES, entry_metadata, identity_for_path,
+            replay_opaque_tree_probe, structural_signals_for_path,
+        };
+
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let (logger, logger_join) = spawn_logger(DualLoggerConfig {
+            sqlite_path: None,
+            jsonl_config: crate::logger::jsonl::JsonlConfig {
+                path: temp.path().join("activity.jsonl"),
+                fallback_path: None,
+                max_size_bytes: 1_048_576,
+                max_rotated_files: 0,
+                fsync_interval_secs: 0,
+            },
+            channel_capacity: 64,
+            run_id: None,
+        })
+        .unwrap();
+
+        for whole_root in [false, true] {
+            let root = temp.path().join(format!("shared-objects-{whole_root}"));
+            let profile = root.join("release");
+            let unit = profile.join("build/example/0123456789abcdef");
+            let outputs = unit.join("out");
+            let fingerprint = unit.join("fingerprint");
+            std::fs::create_dir_all(&outputs).unwrap();
+            std::fs::create_dir(&fingerprint).unwrap();
+            std::fs::write(root.join(".rustc_info.json"), b"{}").unwrap();
+            std::fs::write(profile.join(".cargo-build-lock"), []).unwrap();
+            std::fs::write(fingerprint.join("lib-example"), b"0123456789abcdef").unwrap();
+            std::fs::write(fingerprint.join("lib-example.json"), b"{}").unwrap();
+            let path = if whole_root { &root } else { &profile };
+
+            let mut config = Config::default();
+            // The incomplete observation itself must request a fresh walk.
+            // A young fixture's birth time must not make this test pass by
+            // exercising an unrelated minimum-age veto first.
+            config.scanner.min_file_age_minutes = 0;
+            config.scanner.root_paths = vec![temp.path().to_path_buf()];
+            let registry = ArtifactPatternRegistry::default();
+            let engine = ScoringEngine::from_config(&config.scoring, 0);
+            let mut protection = ProtectionRegistry::marker_only();
+            let request = ScanRequest {
+                urgency: 1.0,
+                pressure_level: PressureLevel::Critical,
+                ..event_test_request_for_config(config.scanner.root_paths.clone(), &config.scanner)
+            };
+            let record = CandidateIndexRecord {
+                path: path.clone(),
+                identity: identity_for_path(path, false).unwrap().into(),
+                parent_identity: None,
+                parent_mtime_nanos: None,
+                candidate_mtime_nanos: 0,
+                candidate_ctime_nanos: None,
+                size_estimate_bytes: 200 * 1_048_576,
+                prune_decision: IndexedPruneDecision::CandidateOpaque,
+                score: Some(0.95),
+                safety_state: CandidateSafetyState::Safe,
+                fail_count: 0,
+                cooldown_until_nanos: None,
+                event_generation: 3,
+                structural_signals: StructuralSignals::default(),
+            };
+            let replay = |protection: &mut ProtectionRegistry| {
+                replay_indexed_record(
+                    &record,
+                    3,
+                    &registry,
+                    &engine,
+                    &config.scanner,
+                    &request,
+                    protection,
+                    &[],
+                    &HashSet::new(),
+                    None,
+                    &mut |_| Some(ActiveReferenceSummary::default()),
+                    &logger,
+                )
+            };
+            let before = replay(&mut protection).unwrap();
+            assert_eq!(
+                before.classification.pattern_name,
+                if whole_root {
+                    crate::scanner::cargo_profile::ROOT_PATTERN_NAME
+                } else {
+                    crate::scanner::cargo_profile::PATTERN_NAME
+                }
+            );
+
+            for index in 0..TREE_IDLE_PROBE_MAX_ENTRIES + 32 {
+                std::fs::write(outputs.join(format!("unit-{index}.o")), b"object").unwrap();
+            }
+            let members: Vec<_> = std::fs::read_dir(&outputs)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect();
+            let old = SystemTime::now() - Duration::from_hours(48);
+            let stamp = filetime::FileTime::from_system_time(old);
+            for member in &members {
+                filetime::set_file_mtime(member, stamp).unwrap();
+            }
+            // The completed unit is still present and all shallow entries
+            // are old. A write to a late existing output changes neither the
+            // candidate identity nor the directory enumeration order.
+            for member in [
+                root.clone(),
+                root.join(".rustc_info.json"),
+                profile.clone(),
+                profile.join(".cargo-build-lock"),
+                profile.join("build"),
+                profile.join("build/example"),
+                unit,
+                outputs,
+                fingerprint.clone(),
+                fingerprint.join("lib-example"),
+                fingerprint.join("lib-example.json"),
+            ] {
+                filetime::set_file_mtime(member, stamp).unwrap();
+            }
+            let future = SystemTime::now() + Duration::from_mins(1);
+            filetime::set_file_mtime(
+                members.last().unwrap(),
+                filetime::FileTime::from_system_time(future),
+            )
+            .unwrap();
+            let meta = path.symlink_metadata().unwrap();
+            let bounded = replay_opaque_tree_probe(path, &meta, false);
+            assert!(bounded.truncated && !bounded.complete);
+            assert!(bounded.newest_mtime.unwrap() < future);
+            assert_eq!(
+                replay(&mut protection).unwrap_err(),
+                ReplayDrop::NeedsWalk,
+                "whole_root={whole_root}: structural proof cannot certify unsampled activity"
+            );
+
+            // Normal nomination already owns a larger bounded measurement.
+            // It must recover the fresh output rather than permanently
+            // making every large Cargo profile unavailable for cleanup.
+            let mut input = CandidateInput {
+                path: path.clone(),
+                size_bytes: 0,
+                age: Duration::from_hours(48),
+                classification: before.classification,
+                signals: structural_signals_for_path(path),
+                active_references: ActiveReferenceSummary::default(),
+                is_open: false,
+                excluded: false,
+            };
+            assert_eq!(
+                measure_nominated_directory(
+                    &mut input,
+                    &entry_metadata(&meta),
+                    &request,
+                    &config.scanner,
+                    || true,
+                ),
+                Some(true)
+            );
+            assert_eq!(input.age, Duration::ZERO);
+            filetime::set_file_mtime(members.last().unwrap(), stamp).unwrap();
+            input.age = Duration::from_hours(48);
+            assert_eq!(
+                measure_nominated_directory(
+                    &mut input,
+                    &entry_metadata(&meta),
+                    &request,
+                    &config.scanner,
+                    || true,
+                ),
+                Some(true)
+            );
+            assert!(input.age > Duration::from_hours(47));
+            assert!(!engine.score_candidate(&input, 1.0).vetoed);
+        }
+        logger.shutdown();
+        logger_join.join().unwrap();
+    }
+
     #[test]
     #[allow(clippy::too_many_lines)]
     fn index_replay_renews_ordinary_directory_blocks_activity_and_process_use() {
@@ -39040,12 +43981,9 @@ mod tests {
         let temp = tempfile::tempdir_in("/tmp").unwrap();
         let cache = temp.path().join(".ruff_cache");
         let deep = cache.join("objects/a/b/c/d");
+        // Named by its tool, not tagged: since 2004e682 a CACHEDIR.TAG makes
+        // a cache one opaque unit, and this test replays an ordinary tree.
         std::fs::create_dir_all(&deep).unwrap();
-        std::fs::write(
-            cache.join("CACHEDIR.TAG"),
-            b"Signature: 8a477f597d28d172789f06886806bc55\n",
-        )
-        .unwrap();
         let payload = deep.join("result");
         std::fs::write(&payload, vec![7_u8; 256 * 1024]).unwrap();
         let allocated = entry_metadata(&payload.symlink_metadata().unwrap()).size_bytes;
@@ -39189,8 +44127,27 @@ mod tests {
         }
     }
 
+    fn test_scoring_config(min_score: f64) -> ScoringConfig {
+        ScoringConfig {
+            min_score,
+            ..ScoringConfig::default()
+        }
+    }
+
+    fn test_scoring_snapshot(scoring: &RwLock<ScoringConfig>) -> ScoringConfig {
+        scoring.read().clone()
+    }
+
     fn test_dispatch_config() -> SharedExecutorConfig {
-        SharedExecutorConfig::new(false, usize::MAX, 0.0, 60, 3600, false, 0)
+        SharedExecutorConfig::new(
+            false,
+            usize::MAX,
+            &test_scoring_config(0.0),
+            60,
+            3600,
+            false,
+            0,
+        )
     }
 
     const fn test_self_monitor_tick(rss_bytes: u64, rss_warning_bytes: u64) -> SelfMonitorTick {
@@ -39513,6 +44470,80 @@ mod tests {
     }
 
     #[test]
+    fn cursor_uses_only_walked_directories_from_shared_safety_evidence() {
+        let mut pass = ScanSafety::default();
+        let id = |inode| FsIdentity {
+            device_id: 7,
+            inode,
+            kind: crate::scanner::walker::FsEntryKind::Directory,
+        };
+        pass.observe(Path::new("/r"), Some(id(1)), false);
+        pass.observe(Path::new("/r/shallow"), Some(id(2)), false);
+        pass.observe(Path::new("/r/marker"), None, true);
+        pass.observe_walk_entry(
+            Path::new("/r/file"),
+            FsIdentity {
+                kind: crate::scanner::walker::FsEntryKind::File,
+                ..id(3)
+            },
+            false,
+        );
+        for (path, inode) in [
+            ("/r/a", 4),
+            ("/r/a/child", 5),
+            ("/r/b", 6),
+            ("/r/unseen", 7),
+        ] {
+            pass.observe_walk_entry(Path::new(path), id(inode), true);
+        }
+        let non_barren = path_set(&["/r", "/r/unseen"]);
+        let mut cursor = scan_cursor(2, &[("/r/unseen", 1)]);
+        cursor.update(&pass, &non_barren, false);
+        assert!(
+            cursor.barren_dirs.is_empty(),
+            "no new hints without a stop receipt"
+        );
+        cursor.update(&pass, &non_barren, true);
+        assert_eq!(cursor.barren_exclusions(), path_set(&["/r/a", "/r/b"]));
+        assert!(!pass.visited_dir(Path::new("/r/shallow")));
+        assert!(!pass.visited_dir(Path::new("/r/file")));
+    }
+
+    #[test]
+    fn walk_keeps_all_bindings_and_vetoes_when_a_directory_changes_identity() {
+        let dir = Path::new("/r/target");
+        let first = FsIdentity {
+            device_id: 3,
+            inode: 1,
+            kind: crate::scanner::walker::FsEntryKind::Directory,
+        };
+        let next = FsIdentity { inode: 2, ..first };
+        let mut pass = ScanSafety::default();
+        pass.observe(dir, Some(first), true);
+        pass.observe_walk_entry(dir, next, true);
+        pass.observe(dir, None, true);
+        pass.observe_walk_verdict(dir, Some(next), false);
+        pass.observe(dir, Some(first), false);
+        assert!(pass.visited_dir(dir));
+        assert_eq!(pass.visited_dirs().count(), 1);
+        let mut scopes = pass.observed_scopes();
+        assert_eq!(scopes.size_hint().0, 1);
+        assert_eq!(scopes.next().unwrap().identity, Some(first));
+        assert_eq!(scopes.size_hint().0, 2);
+        assert_eq!(scopes.clone().count(), 2);
+        assert_eq!(scopes.next().unwrap().identity, Some(next));
+        assert_eq!(scopes.next().unwrap().identity, None);
+        assert_eq!(scopes.size_hint().0, 0);
+        assert!(scopes.next().is_none());
+        assert_eq!(pass.observed_scopes().filter(|row| row.vetoed).count(), 2);
+        assert!(pass.binding(dir, None).unwrap().vetoed);
+        let old = pass.binding(dir, Some(first)).unwrap();
+        assert!(old.vetoed && !old.walk_verdict);
+        let new = pass.binding(dir, Some(next)).unwrap();
+        assert!(!new.vetoed && new.walk_verdict);
+    }
+
+    #[test]
     fn scan_cursor_reopens_newly_visible_ground_after_a_policy_reload() {
         let scratch = temp_root_scratch_dir();
         let root = scratch.path().join("scan");
@@ -39653,19 +44684,33 @@ mod tests {
         // walk, deferring the pending branch explicitly instead of depending
         // on enumeration order. The walker emits children, not its scan root,
         // so this observes `covered` itself as well as its complete subtree.
-        let visited = walker(&large, HashSet::from([large.join("pending")]))
+        let mut visited = ScanSafety::default();
+        for entry in walker(&large, HashSet::from([large.join("pending")]))
             .walk()
             .unwrap()
-            .into_iter()
-            .map(|entry| entry.path)
-            .collect();
+        {
+            visited.observe_walk_entry(
+                &entry.path,
+                entry.metadata.identity(),
+                entry.metadata.is_dir,
+            );
+        }
+        assert!(visited.visited_dir(&covered));
+        assert!(!visited.visited_dir(&target));
         let mut cursor = ScanCursor::new();
         cursor.update(&visited, &HashSet::new(), true);
 
         // An intervening pass genuinely finishes another root. Its EOF
         // receipt must not make the next large-root pass repeat old ground.
         let mut stream = walker(&small, cursor.barren_exclusions()).stream().unwrap();
-        let visited = stream.by_ref().map(|entry| entry.path).collect();
+        let mut visited = ScanSafety::default();
+        for entry in stream.by_ref() {
+            visited.observe_walk_entry(
+                &entry.path,
+                entry.metadata.identity(),
+                entry.metadata.is_dir,
+            );
+        }
         let unfinished = stream.unfinished_after_cancel(Duration::ZERO);
         let mut complete = RootScanResult::unvisited(small, false);
         complete.finish_recursive_walk(unfinished.as_deref());
@@ -40192,12 +45237,14 @@ mod tests {
     fn test_target_only_consent(
         root: &Path,
         scanner: &crate::core::config::ScannerConfig,
+        paths: &[&Path],
     ) -> crate::daemon::target_tier::TargetOnlyConsent {
         crate::daemon::target_tier::TargetOnlyConsent::new(
             root,
             scanner,
             Arc::new(AtomicBool::new(false)),
         )
+        .with_test_paths(paths)
     }
 
     #[cfg(unix)]
@@ -40218,7 +45265,7 @@ mod tests {
         daemon.config.pressure.prediction.enabled = false;
         daemon.platform = Arc::new(disk_pressure_platform(vec![
             disk_pressure_sample("/", 100 << 30, 50 << 30),
-            disk_pressure_sample(&volume.to_string_lossy(), 100 << 30, 0),
+            separate_disk_pressure_sample(&volume.to_string_lossy(), 100 << 30, 0),
         ]));
         daemon.enable_background_filesystem_observations();
         assert_eq!(
@@ -40278,7 +45325,7 @@ mod tests {
         daemon.config.pressure.prediction.enabled = false;
         daemon.platform = Arc::new(disk_pressure_platform(vec![
             disk_pressure_sample("/", 100 << 30, 50 << 30),
-            disk_pressure_sample(&root.to_string_lossy(), 100 << 30, 0),
+            separate_disk_pressure_sample(&root.to_string_lossy(), 100 << 30, 0),
         ]));
         daemon.enable_background_filesystem_observations();
         let initial = daemon.initial_pressure_check().unwrap();
@@ -40352,6 +45399,7 @@ mod tests {
         let target = root.join("session/target");
         std::fs::create_dir_all(target.join("debug")).unwrap();
         std::fs::write(target.join("debug/libdemo.rlib"), [7_u8; 64]).unwrap();
+        write_cargo_cachedir_tag(&target);
         let scanner = crate::core::config::ScannerConfig {
             target_only_roots: vec![root.clone()],
             protected_paths: vec![root.to_string_lossy().into_owned()],
@@ -40364,6 +45412,7 @@ mod tests {
             candidates: vec![candidate],
             reclaim_progress: None,
             admitted_scanner: Arc::new(scanner.clone()),
+            admitted_scoring: Arc::new(test_scoring_config(0.0)),
             pressure_level: PressureLevel::Red,
             urgency: 0.8,
             target_bytes: None,
@@ -40373,7 +45422,7 @@ mod tests {
             filesystem_reclaim: None,
             predictive_reclaim: None,
             target_only_root: Some(root.clone()),
-            target_only_consent: Some(test_target_only_consent(&root, &scanner)),
+            target_only_consent: Some(test_target_only_consent(&root, &scanner, &[&target])),
         };
         assert!(batch_protected_paths(&batch, &scanner).is_empty());
         assert_eq!(
@@ -40388,7 +45437,11 @@ mod tests {
         missing.target_only_consent = None;
         invalid_cases.push((missing, scanner.clone()));
         let mut other_root = batch.clone();
-        other_root.target_only_consent = Some(test_target_only_consent(scratch.path(), &scanner));
+        other_root.target_only_consent = Some(test_target_only_consent(
+            scratch.path(),
+            &scanner,
+            &[&target],
+        ));
         invalid_cases.push((other_root, scanner.clone()));
         let mut older_policy = scanner;
         older_policy.target_only_idle_hours += 24;
@@ -40522,6 +45575,7 @@ mod tests {
             candidates,
             reclaim_progress: None,
             admitted_scanner: Arc::new(scanner.clone()),
+            admitted_scoring: Arc::new(test_scoring_config(0.0)),
             pressure_level: PressureLevel::Critical,
             urgency: 0.9,
             target_bytes: None,
@@ -40531,7 +45585,8 @@ mod tests {
             filesystem_reclaim: None,
             predictive_reclaim: None,
             target_only_root: target_only.then(|| root.clone()),
-            target_only_consent: target_only.then(|| test_target_only_consent(&root, &scanner)),
+            target_only_consent: target_only
+                .then(|| test_target_only_consent(&root, &scanner, &[&first, &retained])),
         };
         let platform: Arc<dyn Platform> = Arc::new(MockPlatform::healthy());
         let mut sacred_paths = platform.sacred_paths();
@@ -40555,7 +45610,11 @@ mod tests {
         assert_eq!(plan.candidates.len(), 2);
         let authorize = |candidate: &CandidacyScore| {
             authorize_scanner_mutation_scope(&batch, &live_scanner)?;
-            authorize_target_only_candidate(candidate, batch.target_only_root.as_deref())?;
+            authorize_target_only_candidate(
+                candidate,
+                batch.target_only_root.as_deref(),
+                batch.target_only_consent.as_ref(),
+            )?;
             authorize_scanner_mutation_scope(&batch, &live_scanner)
         };
         let change_after_first = |candidate: &CandidacyScore, _: Instant| {
@@ -40630,8 +45689,8 @@ mod tests {
                 &mut vec![candidate],
                 &request,
                 &send,
-                &mut PassDispatch::default(),
-                &test_dispatch_config(),
+                &mut PassDispatch::new(&fixture.daemon.config.scoring),
+                &fixture.daemon.shared_executor_config,
             ));
             assert_eq!(receive.len(), 1, "{case}: enqueue before the reload");
             {
@@ -40728,7 +45787,7 @@ mod tests {
                 &mut vec![candidate],
                 &request,
                 &send,
-                &mut PassDispatch::default(),
+                &mut PassDispatch::new(&test_scoring_config(0.0)),
                 &test_dispatch_config(),
             ));
             let mut batch = receive.try_recv().unwrap();
@@ -40813,6 +45872,7 @@ mod tests {
                 candidates: vec![candidate],
                 reclaim_progress: None,
                 admitted_scanner: Arc::new(scanner.clone()),
+                admitted_scoring: Arc::new(fixture.daemon.config.scoring.clone()),
                 pressure_level: PressureLevel::Critical,
                 urgency: 0.9,
                 target_bytes: None,
@@ -40909,6 +45969,7 @@ mod tests {
         ] {
             std::fs::create_dir_all(dir.join("debug")).unwrap();
             std::fs::write(dir.join("debug/libdemo.rlib"), [7u8; 64]).unwrap();
+            write_cargo_cachedir_tag(dir);
         }
         // On the target's parent, inside the root: the target itself stays
         // pure (a marker at its own top level would make it impure, and the
@@ -40939,6 +46000,7 @@ mod tests {
             let mut batch = DeletionBatch {
                 reclaim_progress: None,
                 admitted_scanner: Arc::new(scanner.clone()),
+                admitted_scoring: Arc::new(test_scoring_config(0.0)),
                 candidates: paths
                     .iter()
                     .map(|path| {
@@ -40958,8 +46020,13 @@ mod tests {
                 filesystem_reclaim: None,
                 predictive_reclaim: None,
                 target_only_root: target_only_root.map(Path::to_path_buf),
-                target_only_consent: target_only_root
-                    .map(|root| test_target_only_consent(root, &scanner)),
+                target_only_consent: target_only_root.map(|root| {
+                    test_target_only_consent(
+                        root,
+                        &scanner,
+                        &paths.iter().map(|path| path.as_path()).collect::<Vec<_>>(),
+                    )
+                }),
             };
             let dropped = retain_target_only_candidates(&mut batch, &scanner);
             let patterns = batch_protected_paths(&batch, &scanner);
@@ -41004,9 +46071,12 @@ mod tests {
             &[&target_only, &marked, &named, &no_identity, &outside],
             Some(&root),
         );
-        assert_eq!(dropped, 2, "outside the root, and without an identity");
+        assert_eq!(
+            dropped, 3,
+            "outside root, missing identity, or marked ancestor"
+        );
         assert_eq!(report.items_deleted, 1, "{:?}", report.skipped_by_reason);
-        assert_eq!(report.skipped_by_reason.get("sacred_stowaway"), Some(&2));
+        assert_eq!(report.skipped_by_reason.get("sacred_stowaway"), Some(&1));
         assert!(
             !target_only.exists(),
             "a target-only batch is not stopped by a pattern covering its root"
@@ -41033,6 +46103,350 @@ mod tests {
         candidate.identity = Some(crate::scanner::walker::identity_for_path(&path, false).unwrap());
         candidate.size_bytes = 66;
         candidate
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn live_protection_allows_files_and_refreshes_previously_clean_marker_paths() {
+        use std::cell::Cell;
+
+        let fixture = RegretDaemonFixture::new();
+        let scratch = temp_root_scratch_dir();
+        let file = scratch.path().join("queued.o");
+        std::fs::write(&file, b"object data").unwrap();
+        let mut candidate = test_candidate(&file.to_string_lossy(), 3.0);
+        candidate.identity = Some(crate::scanner::walker::identity_for_path(&file, false).unwrap());
+        let registry = Mutex::new(ProtectionRegistry::new(None).unwrap());
+        let executor = DeletionExecutor::new(
+            DeletionConfig {
+                min_score: 0.0,
+                require_identity: true,
+                ..DeletionConfig::default()
+            },
+            None,
+        )
+        .with_platform(Arc::new(MockPlatform::healthy()));
+        let plan = executor.plan(vec![candidate]);
+        let admission_checks = Cell::new(0);
+        let skip_protected = |path: &Path| {
+            admission_checks.set(admission_checks.get() + 1);
+            should_skip_protected_daemon_candidate(
+                &mut registry.lock(),
+                path,
+                &[],
+                &fixture.daemon.logger_handle,
+                "ordinary file admission test",
+            )
+            .then_some(SkipReason::SacredStowaway)
+        };
+        let during_removal = |candidate: &CandidacyScore| {
+            authorize_protected_daemon_continuation(&mut registry.lock(), &candidate.path, &[])
+        };
+        let report = executor.execute_with_live_hooks(
+            &plan,
+            Some(&skip_protected),
+            None,
+            Some(&during_removal),
+            None,
+        );
+        assert!(
+            admission_checks.get() > 0,
+            "the full daemon admission guard must run"
+        );
+        assert_eq!(report.deleted_paths, vec![file]);
+        assert!(report.interrupted_paths.is_empty());
+
+        for at_root in [false, true] {
+            let root = scratch.path().join(if at_root {
+                "root-marker"
+            } else {
+                "parent-marker"
+            });
+            let target = root.join("target");
+            std::fs::create_dir_all(&target).unwrap();
+            let mut registry = ProtectionRegistry::new(None).unwrap();
+            registry.discover_ancestor_markers(&target).unwrap();
+            assert!(authorize_protected_daemon_continuation(&mut registry, &target, &[]).is_ok());
+            protection::create_marker(if at_root { &target } else { &root }, None).unwrap();
+            assert_eq!(
+                authorize_protected_daemon_continuation(&mut registry, &target, &[]),
+                Err(SkipReason::SacredStowaway),
+                "a cached clean ancestor cannot hide an operator's new stop marker",
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn target_only_queued_batches_keep_the_original_discovery_ancestry() {
+        use crate::daemon::target_tier::tests::{feedback_batch, feedback_root};
+        use std::os::unix::fs::symlink;
+
+        for change in [
+            "unchanged",
+            "ancestor-alias",
+            "parent-symlink",
+            "parent-replaced",
+            "root-symlink",
+            "git-ancestor",
+            "cargo-ancestor",
+        ] {
+            let fixture = RegretDaemonFixture::new();
+            let (scratch, root) = feedback_root(&["session/target"]);
+            let requested_root = if change == "ancestor-alias" {
+                let alias = scratch.path().join("ancestor-alias");
+                symlink(scratch.path(), &alias).unwrap();
+                alias.join(root.file_name().unwrap())
+            } else {
+                root.clone()
+            };
+            let mut config = fixture.daemon.config.clone();
+            config.scanner.target_only_roots = vec![requested_root.clone()];
+            config.scanner.protected_paths = vec![root.to_string_lossy().into_owned()];
+            let mut batch = feedback_batch(&fixture.daemon.target_tier, &requested_root, &config)
+                .expect("the production survey must admit this idle target");
+            assert_eq!(batch.candidates.len(), 1, "{change}");
+            let bound_root = batch.target_only_root.clone().unwrap();
+            let path = batch.candidates[0].path.clone();
+            let identity = batch.candidates[0].identity;
+            let parent = bound_root.join("session");
+            let saved = bound_root.parent().unwrap().join("saved-session");
+            match change {
+                "parent-symlink" => {
+                    std::fs::rename(&parent, &saved).unwrap();
+                    symlink(&saved, &parent).unwrap();
+                }
+                "parent-replaced" => {
+                    std::fs::rename(&parent, &saved).unwrap();
+                    std::fs::create_dir(&parent).unwrap();
+                    std::fs::rename(saved.join("target"), parent.join("target")).unwrap();
+                }
+                "root-symlink" => {
+                    std::fs::rename(&bound_root, &saved).unwrap();
+                    symlink(&saved, &bound_root).unwrap();
+                }
+                "git-ancestor" => {
+                    std::fs::write(parent.join(".git"), b"gitdir: worktree").unwrap();
+                }
+                "cargo-ancestor" => {
+                    std::fs::write(parent.join(".rustc_info.json"), b"{}").unwrap();
+                }
+                _ => {}
+            }
+            assert_eq!(
+                crate::scanner::walker::identity_for_path(&path, false).ok(),
+                identity,
+                "{change}: the leaf inode alone must not authorize the changed ancestry",
+            );
+            assert!(crate::daemon::target_tier::still_pure(&path), "{change}");
+            let unchanged = matches!(change, "unchanged" | "ancestor-alias");
+            let mut queued = batch.clone();
+            assert_eq!(
+                retain_target_only_candidates(&mut queued, &config.scanner),
+                usize::from(!unchanged),
+                "{change}",
+            );
+
+            // Admission filtering and the actual mutation guard independently
+            // reject the same stale token; do not rely on dropping the queue.
+            let executor = DeletionExecutor::new(
+                DeletionConfig {
+                    min_score: 0.0,
+                    require_identity: true,
+                    ..DeletionConfig::default()
+                },
+                None,
+            )
+            .with_platform(Arc::new(MockPlatform::healthy()));
+            let plan = executor.plan(std::mem::take(&mut batch.candidates));
+            assert_eq!(plan.candidates.len(), 1, "{change}");
+            let quiet = MockPlatform::healthy();
+            let now = SystemTime::now() + Duration::from_hours(25);
+            let heartbeat = ThreadHeartbeat::new("queued-target-ancestry");
+            let authorize = |candidate: &CandidacyScore| {
+                authorize_target_only_mutation(
+                    candidate,
+                    batch.target_only_root.as_deref(),
+                    batch.target_only_consent.as_ref(),
+                    &config.scanner,
+                    Some(&quiet),
+                    now,
+                    &heartbeat,
+                )
+            };
+            let report = executor.execute_with_hooks(&plan, None, Some(&authorize), None);
+            assert_eq!(
+                report.items_deleted,
+                usize::from(unchanged),
+                "{change}: {report:?}"
+            );
+            assert_eq!(report.items_failed, 0, "{change}: {report:?}");
+            // A repository marker that appears above the target is caught by
+            // the executor's own containment check first. That veto, like
+            // every veto, backs the candidate off. The target-only guard
+            // refuses the namespace changes as policy changes, which do not.
+            let git_ancestor = change == "git-ancestor";
+            assert_eq!(
+                report.backoff_candidates.len(),
+                usize::from(git_ancestor),
+                "{change}: {report:?}"
+            );
+            if unchanged {
+                assert!(
+                    !path.exists(),
+                    "{change}: the original namespace stays usable"
+                );
+            } else {
+                let reason = if git_ancestor {
+                    "contains_git"
+                } else {
+                    "policy_changed"
+                };
+                assert_eq!(
+                    report.skipped_by_reason.get(reason),
+                    Some(&1),
+                    "{change}: {report:?}"
+                );
+                assert_eq!(
+                    std::fs::read(path.join("debug/deps/libdemo.rlib")).unwrap(),
+                    vec![7_u8; 1 << 20],
+                    "{change}: retain the entire escaped or newly protected payload",
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn recursive_removal_renews_batch_policy_without_rechecking_consumed_evidence() {
+        use std::cell::Cell;
+
+        for target_only in [false, true] {
+            for change in ["unchanged", "scanner", "policy", "scoring", "recovery"] {
+                let scratch = temp_root_scratch_dir();
+                let root = scratch.path().join("root");
+                let mut candidate = target_mutation_candidate(&root, "session/target", 3.0);
+                let target = candidate.path.clone();
+                let payloads = target.join("debug/deps");
+                for index in 0..256 {
+                    std::fs::write(payloads.join(format!("artifact-{index}.rlib")), [7_u8; 16])
+                        .unwrap();
+                }
+                candidate.size_bytes += 256 * 16;
+                let scanner = ScannerConfig {
+                    root_paths: vec![root.clone()],
+                    target_only_roots: target_only.then(|| root.clone()).into_iter().collect(),
+                    ..ScannerConfig::default()
+                };
+                let live_scanner = RwLock::new(scanner.clone());
+                let shared = test_dispatch_config();
+                let policy = Mutex::new(PolicyEngine::new(PolicyConfig::default()));
+                let approval = {
+                    let policy = policy.lock();
+                    (policy.mode(), policy.transitions_total())
+                };
+                let mut batch = test_ordinary_scoring_batch(
+                    &test_scoring_config(0.0),
+                    candidate,
+                    PressureLevel::Critical,
+                );
+                batch.admitted_scanner = Arc::new(scanner.clone());
+                batch.target_only_root = target_only.then(|| root.clone());
+                batch.target_only_consent =
+                    target_only.then(|| test_target_only_consent(&root, &scanner, &[&target]));
+                let executor = DeletionExecutor::new(
+                    DeletionConfig {
+                        min_score: 0.0,
+                        require_identity: true,
+                        ..DeletionConfig::default()
+                    },
+                    None,
+                )
+                .with_platform(Arc::new(MockPlatform::healthy()));
+                let plan = executor.plan(std::mem::take(&mut batch.candidates));
+                assert_eq!(plan.candidates.len(), 1);
+                let quiet = MockPlatform::healthy();
+                let now = SystemTime::now() + Duration::from_hours(25);
+                let heartbeat = ThreadHeartbeat::new("recursive-policy-test");
+                let authorize = |candidate: &CandidacyScore| {
+                    authorize_target_only_mutation(
+                        candidate,
+                        batch.target_only_root.as_deref(),
+                        batch.target_only_consent.as_ref(),
+                        &scanner,
+                        Some(&quiet),
+                        now,
+                        &heartbeat,
+                    )?;
+                    authorize_batch_mutation_policy(
+                        candidate,
+                        &batch,
+                        &shared,
+                        &live_scanner,
+                        approval,
+                        &policy,
+                        None,
+                    )
+                };
+                let observed_removal = Cell::new(false);
+                let during_removal = |candidate: &CandidacyScore| {
+                    let remaining = std::fs::read_dir(&payloads).map_or(0, Iterator::count);
+                    if remaining < 257 && !observed_removal.replace(true) {
+                        match change {
+                            "scanner" => live_scanner.write().excluded_paths.push(target.clone()),
+                            "policy" => round_trip_executor_policy(&mut policy.lock(), false),
+                            "scoring" => shared.set_min_score(4.0),
+                            "recovery" => {
+                                shared.recovery_holds.note_failure(
+                                    &target,
+                                    candidate.identity.map(|identity| identity.device_id),
+                                    Instant::now(),
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
+                    authorize_batch_mutation_policy(
+                        candidate,
+                        &batch,
+                        &shared,
+                        &live_scanner,
+                        approval,
+                        &policy,
+                        None,
+                    )
+                };
+                let report = executor.execute_with_live_hooks(
+                    &plan,
+                    None,
+                    Some(&authorize),
+                    Some(&during_removal),
+                    None,
+                );
+                assert!(
+                    observed_removal.get(),
+                    "{change}, target-only={target_only}: {report:?}"
+                );
+                assert_eq!(report.items_failed, 0, "{report:?}");
+                assert!(report.backoff_candidates.is_empty(), "{report:?}");
+                if change == "unchanged" {
+                    assert_eq!(report.deleted_paths, vec![target]);
+                    assert!(report.interrupted_paths.is_empty());
+                } else {
+                    assert_eq!(report.items_deleted, 0, "{report:?}");
+                    assert_eq!(
+                        report.bytes_freed, 0,
+                        "partial work has no whole-item estimate"
+                    );
+                    assert_eq!(report.interrupted_paths, vec![target]);
+                    assert_eq!(report.skipped_by_reason.get("policy_changed"), Some(&1));
+                    let remaining = std::fs::read_dir(&payloads).unwrap().count();
+                    assert!(remaining > 0 && remaining < 257, "{remaining}: {report:?}");
+                }
+            }
+        }
     }
 
     /// The batch snapshot sees no holders. While its first deletion runs, a
@@ -41078,6 +46492,11 @@ mod tests {
         let plan = executor.plan(vec![first, rebuilt, held, idle]);
         assert_eq!(plan.candidates.len(), 4);
         let scanner = crate::core::config::ScannerConfig::default();
+        let consent = test_target_only_consent(
+            &root,
+            &scanner,
+            &[&first_path, &rebuilt_path, &held_path, &idle_path],
+        );
         // Birth times cannot be backdated portably.
         let now = SystemTime::now() + Duration::from_hours(25);
         let heartbeat = ThreadHeartbeat::new("target-mutation-test");
@@ -41086,6 +46505,7 @@ mod tests {
             authorize_target_only_mutation(
                 candidate,
                 Some(&root),
+                Some(&consent),
                 &scanner,
                 Some(if changed.get() { &new_reader } else { &quiet }),
                 now,
@@ -41130,6 +46550,7 @@ mod tests {
         let root = scratch.path().join("claude-501");
         let candidate = target_mutation_candidate(&root, "session/target", 1.0);
         let mut scanner = crate::core::config::ScannerConfig::default();
+        let consent = test_target_only_consent(&root, &scanner, &[&candidate.path]);
         let now = SystemTime::now() + Duration::from_hours(25);
         let heartbeat = ThreadHeartbeat::new("target-mutation-test");
         let incomplete = MockPlatform::healthy().with_open_files_complete(false);
@@ -41138,6 +46559,7 @@ mod tests {
                 authorize_target_only_mutation(
                     &candidate,
                     Some(&root),
+                    Some(&consent),
                     &scanner,
                     platform,
                     now,
@@ -41153,6 +46575,7 @@ mod tests {
             authorize_target_only_mutation(
                 &candidate,
                 Some(&root),
+                Some(&consent),
                 &scanner,
                 Some(&MockPlatform::healthy()),
                 now,
@@ -41165,6 +46588,7 @@ mod tests {
             authorize_target_only_mutation(
                 &candidate,
                 Some(&root),
+                Some(&consent),
                 &scanner,
                 Some(&MockPlatform::healthy()),
                 now,
@@ -41174,7 +46598,7 @@ mod tests {
         );
         // An ordinary batch owes no target-only observation or PAL probe.
         assert!(
-            authorize_target_only_mutation(&candidate, None, &scanner, None, now, &heartbeat,)
+            authorize_target_only_mutation(&candidate, None, None, &scanner, None, now, &heartbeat,)
                 .is_ok()
         );
         assert!(candidate.path.join("debug/deps/libdemo.rlib").exists());
@@ -41183,7 +46607,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     #[allow(clippy::too_many_lines)]
-    fn target_only_exclusion_alias_is_renewed_after_the_reference_sweep() {
+    fn target_only_aliases_are_renewed_after_the_reference_sweep() {
         use crate::platform::types::{
             ExecutablesResult, MappedRegion, OpenFilesResult, ProcessInfo,
         };
@@ -41284,10 +46708,12 @@ mod tests {
             };
             let now = SystemTime::now() + Duration::from_hours(25);
             let heartbeat = ThreadHeartbeat::new("target-exclusion-renewal");
+            let consent = test_target_only_consent(&root, &scanner, &[&candidate.path]);
             let authorize = |candidate: &CandidacyScore| {
                 authorize_target_only_mutation(
                     candidate,
                     Some(&root),
+                    Some(&consent),
                     &scanner,
                     Some(&platform),
                     now,
@@ -41307,6 +46733,250 @@ mod tests {
                     "the root-only exception must remain usable"
                 );
             }
+        }
+
+        // Even after the recursive idle survey, the PAL sweep can race with
+        // moving the entire admitted root and replacing its old path by an
+        // alias. The target retains its inode and pure contents throughout.
+        for retarget in [false, true] {
+            let scratch = temp_root_scratch_dir();
+            let root = scratch.path().join("claude-501");
+            let candidate = target_mutation_candidate(&root, "session/target", 1.0);
+            let payload = candidate.path.join("debug/deps/libdemo.rlib");
+            let scanner = ScannerConfig {
+                target_only_roots: vec![root.clone()],
+                ..ScannerConfig::default()
+            };
+            let consent = test_target_only_consent(&root, &scanner, &[&candidate.path]);
+            let executor = DeletionExecutor::new(
+                DeletionConfig {
+                    min_score: 0.0,
+                    require_identity: true,
+                    ..DeletionConfig::default()
+                },
+                None,
+            )
+            .with_platform(Arc::new(MockPlatform::healthy()));
+            let plan = executor.plan(vec![candidate]);
+            let platform = RetargetDuringReferences {
+                inner: MockPlatform::healthy(),
+                alias: root.clone(),
+                destination: root.with_extension("previous"),
+                retarget: AtomicBool::new(retarget),
+                changed: AtomicBool::new(false),
+            };
+            let now = SystemTime::now() + Duration::from_hours(25);
+            let heartbeat = ThreadHeartbeat::new("target-root-renewal");
+            let authorize = |candidate: &CandidacyScore| {
+                authorize_target_only_mutation(
+                    candidate,
+                    Some(&root),
+                    Some(&consent),
+                    &scanner,
+                    Some(&platform),
+                    now,
+                    &heartbeat,
+                )
+            };
+            let report = executor.execute_with_hooks(&plan, None, Some(&authorize), None);
+            assert_eq!(platform.changed.load(Ordering::Acquire), retarget);
+            assert_eq!(report.items_deleted, usize::from(!retarget), "{report:?}");
+            assert_eq!(report.items_failed, 0, "{report:?}");
+            if retarget {
+                assert_eq!(report.skipped_by_reason.get("policy_changed"), Some(&1));
+                assert_eq!(std::fs::read(&payload).unwrap(), [7_u8; 64]);
+            } else {
+                assert!(!payload.exists());
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn target_only_profile_owners_are_renewed_after_the_reference_sweep() {
+        use crate::platform::types::{
+            ExecutablesResult, MappedRegion, OpenFilesResult, ProcessInfo,
+        };
+        use std::cell::Cell;
+        use std::fs;
+
+        struct ImpurityDuringReferences {
+            inner: MockPlatform,
+            impurity: Option<PathBuf>,
+            probed: AtomicBool,
+        }
+        impl Platform for ImpurityDuringReferences {
+            fn name(&self) -> &'static str {
+                self.inner.name()
+            }
+            fn fs_stats(&self, path: &Path) -> Result<crate::platform::pal::FsStats> {
+                self.inner.fs_stats(path)
+            }
+            fn mount_points(&self) -> Result<Vec<crate::platform::pal::MountPoint>> {
+                self.inner.mount_points()
+            }
+            fn is_ram_backed(&self, path: &Path) -> Result<bool> {
+                self.inner.is_ram_backed(path)
+            }
+            fn default_paths(&self) -> crate::platform::pal::PlatformPaths {
+                self.inner.default_paths()
+            }
+            fn memory_info(&self) -> Result<MemoryInfo> {
+                self.inner.memory_info()
+            }
+            fn service_manager(&self) -> Box<dyn crate::platform::pal::ServiceManager> {
+                self.inner.service_manager()
+            }
+            fn process_list_without_command_lines(&self) -> Result<Vec<ProcessInfo>> {
+                if !self.probed.swap(true, Ordering::AcqRel)
+                    && let Some(path) = &self.impurity
+                {
+                    fs::write(path, b"operator work added during the reference sweep").unwrap();
+                }
+                self.inner.process_list_without_command_lines()
+            }
+            fn build_directories_in_use_checked(&self) -> (Vec<(i32, PathBuf)>, bool) {
+                self.inner.build_directories_in_use_checked()
+            }
+            fn open_files_under(&self, path: &Path) -> Result<OpenFilesResult> {
+                self.inner.open_files_under(path)
+            }
+            fn executables_under(&self, path: &Path) -> Result<ExecutablesResult> {
+                self.inner.executables_under(path)
+            }
+            fn mmap_regions_under(&self, path: &Path) -> Result<Vec<MappedRegion>> {
+                self.inner.mmap_regions_under(path)
+            }
+        }
+
+        for change in ["unchanged", "parent-notes", "sibling-source"] {
+            let scratch = temp_root_scratch_dir();
+            let root = scratch.path().join("claude-501");
+            let owner = root.join("shared-cargo");
+            let profile = owner.join("release");
+            for marker in ["deps", ".fingerprint"] {
+                fs::create_dir_all(profile.join(marker)).unwrap();
+                // Whichever required legacy marker directory is removed
+                // first, the other has enough entries for another live
+                // checkpoint after the structural proof has been consumed.
+                for index in 0..128 {
+                    fs::write(
+                        profile.join(marker).join(format!("artifact-{index}")),
+                        [7_u8; 16],
+                    )
+                    .unwrap();
+                }
+            }
+            let payload = profile.join("deps/libdemo.rlib");
+            fs::write(&payload, [7_u8; 64]).unwrap();
+            let unit = owner.join("debug/build/example/0123456789abcdef");
+            fs::create_dir_all(unit.join("out")).unwrap();
+            fs::create_dir(unit.join("fingerprint")).unwrap();
+            fs::write(unit.join("fingerprint/lib-example"), b"0123456789abcdef").unwrap();
+            fs::write(unit.join("fingerprint/lib-example.json"), b"{}").unwrap();
+            fs::write(owner.join("debug/.cargo-build-lock"), b"").unwrap();
+            fs::write(owner.join(".rustc_info.json"), b"{}").unwrap();
+            assert_eq!(
+                crate::scanner::cargo_profile::owned_profile_root(&profile),
+                Some(owner.clone())
+            );
+            let mut candidate = test_candidate(&profile.to_string_lossy(), 3.0);
+            candidate.identity =
+                Some(crate::scanner::walker::identity_for_path(&profile, false).unwrap());
+            candidate.size_bytes = 256 * 16 + 64;
+            candidate.classification = ArtifactPatternRegistry::default().classify(
+                &profile,
+                crate::scanner::walker::structural_signals_for_path(&profile),
+            );
+            assert_eq!(
+                candidate.classification.pattern_name,
+                "structural-rust-target"
+            );
+            let scanner = ScannerConfig {
+                target_only_roots: vec![root.clone()],
+                ..ScannerConfig::default()
+            };
+            let consent = test_target_only_consent(&root, &scanner, &[&profile]);
+            let platform = ImpurityDuringReferences {
+                inner: MockPlatform::healthy(),
+                impurity: match change {
+                    "parent-notes" => Some(owner.join("notes.txt")),
+                    "sibling-source" => Some(owner.join("debug/Cargo.toml")),
+                    _ => None,
+                },
+                probed: AtomicBool::new(false),
+            };
+            let executor = DeletionExecutor::new(
+                DeletionConfig {
+                    min_score: 0.0,
+                    require_identity: true,
+                    mode: DeletionMode::Unlink,
+                    ..DeletionConfig::default()
+                },
+                None,
+            )
+            .with_platform(Arc::new(MockPlatform::healthy()));
+            let plan = executor.plan(vec![candidate]);
+            assert_eq!(plan.candidates.len(), 1);
+            let now = SystemTime::now() + Duration::from_hours(25);
+            let heartbeat = ThreadHeartbeat::new("target-profile-owner-renewal");
+            let unchanged = change == "unchanged";
+            let authorize = |candidate: &CandidacyScore| {
+                let result = authorize_target_only_mutation(
+                    candidate,
+                    Some(&root),
+                    Some(&consent),
+                    &scanner,
+                    Some(&platform),
+                    now,
+                    &heartbeat,
+                );
+                assert_eq!(
+                    result,
+                    if unchanged {
+                        Ok(())
+                    } else {
+                        Err(SkipReason::SacredStowaway)
+                    },
+                    "{change}"
+                );
+                result
+            };
+            let consumed_proof = Cell::new(false);
+            let during_removal = |candidate: &CandidacyScore| {
+                if !consent.permits_candidate_structure(&root, candidate) {
+                    consumed_proof.set(true);
+                }
+                authorize_target_only_namespace(candidate, Some(&root), Some(&consent))
+            };
+            let report = executor.execute_with_live_hooks(
+                &plan,
+                None,
+                Some(&authorize),
+                Some(&during_removal),
+                None,
+            );
+            assert!(platform.probed.load(Ordering::Acquire), "{change}");
+            assert_eq!(
+                report.items_deleted,
+                usize::from(unchanged),
+                "{change}: {report:?}"
+            );
+            assert_eq!(report.items_failed, 0, "{change}: {report:?}");
+            assert!(report.interrupted_paths.is_empty(), "{change}: {report:?}");
+            if unchanged {
+                assert!(
+                    consumed_proof.get(),
+                    "unlink must continue after consuming its own proof"
+                );
+                assert!(!profile.exists());
+            } else {
+                assert_eq!(report.skipped_by_reason.get("sacred_stowaway"), Some(&1));
+                assert_eq!(fs::read(&payload).unwrap(), [7_u8; 64]);
+                assert!(platform.impurity.as_ref().unwrap().is_file());
+            }
+            assert!(unit.join("fingerprint/lib-example").is_file());
         }
     }
 
@@ -41343,6 +47013,7 @@ mod tests {
             candidates,
             reclaim_progress: None,
             admitted_scanner: Arc::new(scanner.clone()),
+            admitted_scoring: Arc::new(test_scoring_config(0.0)),
             pressure_level: PressureLevel::Critical,
             urgency: 0.9,
             target_bytes: None,
@@ -41352,7 +47023,7 @@ mod tests {
             filesystem_reclaim: None,
             predictive_reclaim: None,
             target_only_root: Some(root.clone()),
-            target_only_consent: Some(test_target_only_consent(&root, &scanner)),
+            target_only_consent: Some(test_target_only_consent(&root, &scanner, &[&first, &held])),
         };
         assert_eq!(retain_target_only_candidates(&mut batch, &scanner), 0);
         let patterns = batch_protected_paths(&batch, &scanner);
@@ -41381,7 +47052,11 @@ mod tests {
         let authorizations = Cell::new(0);
         let authorize = |candidate: &CandidacyScore| {
             authorizations.set(authorizations.get() + 1);
-            authorize_target_only_candidate(candidate, batch.target_only_root.as_deref())
+            authorize_target_only_candidate(
+                candidate,
+                batch.target_only_root.as_deref(),
+                batch.target_only_consent.as_ref(),
+            )
         };
         let add_user_data = |candidate: &CandidacyScore, _: Instant| {
             assert_eq!(candidate.path, first);
@@ -41391,12 +47066,13 @@ mod tests {
         };
         let report =
             executor.execute_with_hooks(&plan, None, Some(&authorize), Some(&add_user_data));
-        // first passes the guard and its renewal before the unlink (bd-h7ya);
-        // held passes the guard, then fails the final content inspection,
-        // which runs before the renewal.
+        // first passes the guard and both renewals before the unlink, after
+        // content inspection (bd-h7ya) and after the fresh process sweep
+        // (64d27302); held passes the guard, then fails the final content
+        // inspection, which runs before either renewal.
         assert_eq!(
             authorizations.get(),
-            3,
+            4,
             "both candidates reached the live guard"
         );
         assert_eq!(report.deleted_paths, vec![first]);
@@ -41412,7 +47088,7 @@ mod tests {
             std::fs::read(held.join("trace/notes.txt")).unwrap(),
             b"operator evidence",
         );
-        assert!(authorize_target_only_candidate(&plan.candidates[1], None).is_ok());
+        assert!(authorize_target_only_candidate(&plan.candidates[1], None, None).is_ok());
     }
 
     /// bd-232u gap (b): a target dir the tier surveyed as pure that gained a
@@ -41457,6 +47133,7 @@ mod tests {
             candidates: candidates(),
             reclaim_progress: None,
             admitted_scanner: Arc::new(scanner.clone()),
+            admitted_scoring: Arc::new(test_scoring_config(0.0)),
             pressure_level: PressureLevel::Critical,
             urgency: 0.9,
             target_bytes: None,
@@ -41467,7 +47144,7 @@ mod tests {
             predictive_reclaim: None,
             target_only_consent: target_only_root
                 .as_deref()
-                .map(|root| test_target_only_consent(root, &scanner)),
+                .map(|root| test_target_only_consent(root, &scanner, &[&still_pure, &turned])),
             target_only_root,
         };
 
@@ -41512,12 +47189,12 @@ mod tests {
             .shared_scanner_config
             .write()
             .target_only_roots = vec![root.clone()];
-        let consent = test_target_only_consent(&root, &fixture.daemon.shared_scanner_config.read());
         let candidates = [&inside, &outside]
             .into_iter()
             .map(|path| {
                 std::fs::create_dir_all(path.join("debug")).unwrap();
                 std::fs::write(path.join("debug/libdemo.rlib"), [7u8; 64]).unwrap();
+                write_cargo_cachedir_tag(path);
                 let meta = std::fs::symlink_metadata(path).unwrap();
                 let mut candidate = test_candidate(&path.to_string_lossy(), 3.0);
                 candidate.size_bytes = 64;
@@ -41529,6 +47206,11 @@ mod tests {
                 candidate
             })
             .collect();
+        let consent = test_target_only_consent(
+            &root,
+            &fixture.daemon.shared_scanner_config.read(),
+            &[&inside, &outside],
+        );
         let (del_tx, del_rx) = crossbeam_channel::bounded(1);
         let (report_tx, _report_rx) = crossbeam_channel::bounded(16);
         let (index_tx, _index_rx) = crossbeam_channel::bounded(16);
@@ -41547,6 +47229,7 @@ mod tests {
                 candidates,
                 reclaim_progress: None,
                 admitted_scanner: Arc::new(fixture.daemon.shared_scanner_config.read().clone()),
+                admitted_scoring: Arc::new(fixture.daemon.config.scoring.clone()),
                 pressure_level: PressureLevel::Critical,
                 urgency: 0.9,
                 target_bytes: None,
@@ -41619,6 +47302,7 @@ mod tests {
                 candidates,
                 reclaim_progress: None,
                 admitted_scanner: Arc::new(fixture.daemon.shared_scanner_config.read().clone()),
+                admitted_scoring: Arc::new(fixture.daemon.config.scoring.clone()),
                 pressure_level: PressureLevel::Critical,
                 urgency: 0.9,
                 target_bytes: None,
@@ -41656,6 +47340,7 @@ mod tests {
         let mut batch = DeletionBatch {
             reclaim_progress: None,
             admitted_scanner: test_scanner_admission(&[PathBuf::from("/data/tmp")]),
+            admitted_scoring: Arc::new(test_scoring_config(0.0)),
             candidates: vec![
                 test_candidate("/data/tmp/a/node_modules", 2.0),
                 test_candidate("/data/tmp/b/target", 2.5),
@@ -41757,6 +47442,7 @@ mod tests {
                 candidates: candidates.clone(),
                 reclaim_progress: None,
                 admitted_scanner: Arc::new(scanner.clone()),
+                admitted_scoring: Arc::new(test_scoring_config(0.0)),
                 pressure_level: request.pressure_level,
                 urgency: request.urgency,
                 target_bytes: None,
@@ -41780,7 +47466,7 @@ mod tests {
                 &mut scored,
                 &request,
                 &send,
-                &mut PassDispatch::default(),
+                &mut PassDispatch::new(&test_scoring_config(0.0)),
                 &test_dispatch_config(),
             ));
             if mode == "inode" {
@@ -41902,7 +47588,7 @@ mod tests {
             &mut scored,
             &request,
             &send,
-            &mut PassDispatch::default(),
+            &mut PassDispatch::new(&test_scoring_config(0.0)),
             &test_dispatch_config(),
         ));
         let mut batch = receive.try_recv().unwrap();
@@ -42098,9 +47784,10 @@ mod tests {
         };
         let report = executor.execute_with_guard(&plan, None, Some(&authorize));
 
-        // first and other pass the initial guard and its renewal right before
-        // their unlink (bd-h7ya); held is refused at its first check.
-        assert_eq!(checks.get(), 5);
+        // first and other pass the initial guard and both renewals before
+        // their unlink, after content inspection (bd-h7ya) and after the
+        // fresh process sweep (64d27302); held is refused at its first check.
+        assert_eq!(checks.get(), 7);
         assert_eq!(report.items_deleted, 2);
         assert_eq!(report.items_skipped, 1);
         assert_eq!(report.items_failed, 0);
@@ -42306,7 +47993,8 @@ mod tests {
         let mut config = Config::default();
         config.scanner.root_paths = vec![root.clone()];
         let identity = crate::scanner::walker::identity_for_path(&root, true).unwrap();
-        let shared = SharedExecutorConfig::new(false, 10, 0.0, 60, 3600, false, 0);
+        let shared =
+            SharedExecutorConfig::new(false, 10, &test_scoring_config(0.0), 60, 3600, false, 0);
 
         for posture in [ScanAggressiveness::DefiniteOnly, ScanAggressiveness::Skip] {
             shared.set_scan_posture(posture);
@@ -42441,7 +48129,13 @@ mod tests {
         let scanner = Arc::new(RwLock::new(config.scanner.clone()));
         let platform: Arc<dyn Platform> = Arc::new(MockPlatform::healthy());
         let executor_config = Arc::new(SharedExecutorConfig::new(
-            false, 10, 0.0, 60, 3600, false, 0,
+            false,
+            10,
+            &config.scoring,
+            60,
+            3600,
+            false,
+            0,
         ));
         executor_config.set_min_certainty(ArtifactCertainty::Definite);
         executor_config.set_scan_posture(ScanAggressiveness::DefiniteOnly);
@@ -42496,17 +48190,32 @@ mod tests {
                         .recv_timeout(Duration::from_secs(10))
                         .map_err(|error| error.to_string())
                 };
+                // Stand in for an executor that reclaims every queued batch:
+                // a scope's next pass waits until the previous pass's batches
+                // retire, and a pass skipped for that sends no report.
+                let retire = || {
+                    del_rx
+                        .try_iter()
+                        .map(|mut batch| {
+                            if let Some(receipt) = batch.reclaim_progress.take() {
+                                receipt.note_reclaim();
+                            }
+                            batch
+                        })
+                        .collect::<Vec<_>>()
+                };
                 send(request_for(PressureLevel::Critical))?;
                 let limited = report()?;
+                let mut recovery_batches = retire();
 
                 executor_config.set_scan_posture(ScanAggressiveness::Normal);
                 send(request_for(PressureLevel::Green))?;
                 let recovered = report()?;
+                recovery_batches.extend(retire());
                 send(request_for(PressureLevel::Green))?;
                 let reconciled = report()?;
-                // The third report guarantees the prior pass flushed its
-                // candidates. Later operator work cannot prove recovery.
-                let recovery_batches = del_rx.try_iter().collect::<Vec<_>>();
+                // Later operator work cannot prove recovery.
+                recovery_batches.extend(retire());
 
                 executor_config.set_scan_posture(ScanAggressiveness::Skip);
                 send(request_for(PressureLevel::Critical))?;
@@ -42514,6 +48223,7 @@ mod tests {
                 forced.force_full_scan = true;
                 send(forced)?;
                 let explicit = report()?;
+                drop(retire());
 
                 executor_config.set_scan_posture(ScanAggressiveness::DefiniteOnly);
                 let mut catalog_request = request_for(PressureLevel::Yellow);
@@ -42560,6 +48270,11 @@ mod tests {
                 root_stats[0].coverage_complete,
                 matches!(index, 1 | 3),
                 "only the two full recursive passes prove root completion: {report:?}",
+            );
+            assert_eq!(
+                root_stats[0].unchanged_since_walk,
+                index == 2,
+                "only the event-clean pass after a complete walk skips as unchanged: {report:?}",
             );
             if index < 3 {
                 dirty.push(root_stats[0].dirty);
@@ -42697,7 +48412,13 @@ mod tests {
         config.scoring.min_score = 0.0;
 
         let executor_config = Arc::new(SharedExecutorConfig::new(
-            false, 10, 0.0, 60, 3600, false, 0,
+            false,
+            10,
+            &config.scoring,
+            60,
+            3600,
+            false,
+            0,
         ));
         executor_config.set_min_certainty(ArtifactCertainty::Definite);
         executor_config.set_scan_posture(ScanAggressiveness::Normal);
@@ -42836,7 +48557,13 @@ mod tests {
         let shutdown = Arc::new(AtomicBool::new(false));
         let (scanner_index_path, prescan_cursor_path) = scanner_state_paths(temp.path());
         let executor_config = Arc::new(SharedExecutorConfig::new(
-            false, 10, 0.0, 60, 3600, false, 0,
+            false,
+            10,
+            &test_scoring_snapshot(&shared_scoring_config),
+            60,
+            3600,
+            false,
+            0,
         ));
         let regret = Arc::new(SharedRegret::new(&Config::default()));
         let policy = Mutex::new(PolicyEngine::new(PolicyConfig::default()));
@@ -42994,7 +48721,13 @@ mod tests {
             &index_feedback_rx,
             &cpu_budget,
             &Arc::new(SharedExecutorConfig::new(
-                false, 10, 0.0, 60, 3600, false, 0,
+                false,
+                10,
+                &test_scoring_snapshot(&shared_scoring_config),
+                60,
+                3600,
+                false,
+                0,
             )),
             &Arc::new(SharedRegret::new(&Config::default())),
             None,
@@ -43067,7 +48800,13 @@ mod tests {
             &feedback_rx,
             &Arc::new(Mutex::new(CpuBudget::new(0, Instant::now(), 0.0))),
             &Arc::new(SharedExecutorConfig::new(
-                false, 10, 0.0, 60, 3600, false, 0,
+                false,
+                10,
+                &config.scoring,
+                60,
+                3600,
+                false,
+                0,
             )),
             regret,
             None,
@@ -43224,6 +48963,7 @@ mod tests {
     /// a symlinked directory at depth 1, 2 or 3.
     #[cfg(unix)]
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn scanner_prescan_never_follows_a_symlinked_directory_out_of_its_root() {
         fn cargo_project(project: &Path) -> PathBuf {
             let target = project.join("target");
@@ -43263,7 +49003,13 @@ mod tests {
         config.scoring.min_score = 0.0;
 
         let executor_config = Arc::new(SharedExecutorConfig::new(
-            false, 10, 0.0, 60, 3600, false, 0,
+            false,
+            10,
+            &config.scoring,
+            60,
+            3600,
+            false,
+            0,
         ));
         let platform: Arc<dyn Platform> = Arc::new(MockPlatform::healthy());
         let (logger, logger_join) = spawn_logger(DualLoggerConfig {
@@ -43370,7 +49116,13 @@ mod tests {
             config.scoring.definite_floor_maintenance_idle_hours = idle_hours;
 
             let executor_config = Arc::new(SharedExecutorConfig::new(
-                false, 10, 0.0, 60, 3600, false, 0,
+                false,
+                10,
+                &config.scoring,
+                60,
+                3600,
+                false,
+                0,
             ));
             let platform: Arc<dyn Platform> = Arc::new(MockPlatform::healthy());
             let (logger, logger_join) = spawn_logger(DualLoggerConfig {
@@ -43639,9 +49391,10 @@ mod tests {
             write_cargo_cachedir_tag(&target);
         }
         let mut config = Config::default();
-        // V2 enables opaque pruning so proven Cargo targets dispatch directly
-        // from the priority pre-scan while DefiniteOnly holds the recursive
-        // walk (fa831d66). A fresh empty index path ensures no index replay.
+        // Only V2 opaque pruning dispatches a pre-scan hint before the walk
+        // covers it, so proven Cargo targets dispatch directly while
+        // DefiniteOnly holds the recursive walk (fa831d66). The index starts
+        // empty, so nothing is replayed.
         config.scanner.engine = ScannerEngineMode::V2;
         config.scanner.root_paths = vec![root.clone()];
         config.scanner.parallelism = 1;
@@ -43655,7 +49408,13 @@ mod tests {
         request.urgency = 0.9;
         request.free_pct = Some(9.0);
         let executor_config = Arc::new(SharedExecutorConfig::new(
-            false, 10, 0.0, 60, 3600, false, 0,
+            false,
+            10,
+            &config.scoring,
+            60,
+            3600,
+            false,
+            0,
         ));
         executor_config.set_min_certainty(ArtifactCertainty::Definite);
         executor_config.set_scan_posture(ScanAggressiveness::DefiniteOnly);
@@ -43750,7 +49509,7 @@ mod tests {
             &logger,
             &Arc::new(RwLock::new(config.scoring.clone())),
             &Arc::new(RwLock::new(config.scanner.clone())),
-            &(Arc::new(MockPlatform::healthy()) as Arc<dyn Platform>),
+            &(Arc::new(MockPlatform::healthy_native_root()) as Arc<dyn Platform>),
             &ThreadHeartbeat::new("shallow-resume-definite-only"),
             &report_tx,
             &Arc::new(AtomicBool::new(false)),
@@ -44258,9 +50017,24 @@ mod tests {
             Operator,
         }
 
-        for source in [ForceSource::Inode, ForceSource::Ram, ForceSource::Operator] {
+        // macOS has no tmpfs, and there RootCoverage treats a non-APFS mount as
+        // ambiguous, so no pre-scan hint may dispatch ahead of the walk. On
+        // macOS the fixture mount is APFS and the tmpfs-only RAM relief is not
+        // exercised. The mount is keyed by the canonical spelling of the root
+        // (macOS's /tmp is /private/tmp), as RootCoverage resolves it.
+        let (fs_type, sources) = if cfg!(target_os = "macos") {
+            ("apfs", &[ForceSource::Inode, ForceSource::Operator][..])
+        } else {
+            (
+                "tmpfs",
+                &[ForceSource::Inode, ForceSource::Ram, ForceSource::Operator][..],
+            )
+        };
+        for &source in sources {
             let temp = temp_root_scratch_dir();
-            let root = temp.path().join("scan-root");
+            let root = std::fs::canonicalize(temp.path())
+                .unwrap()
+                .join("scan-root");
             for name in ["aaa_repo", "zzz_repo"] {
                 let project = root.join(name);
                 std::fs::create_dir_all(project.join(".git")).unwrap();
@@ -44276,10 +50050,10 @@ mod tests {
             }
 
             let mut config = Config::default();
-            // V2 enables opaque pruning so proven Cargo targets dispatch
-            // directly from the priority pre-scan while DefiniteOnly holds the
-            // recursive walk (fa831d66). A fresh empty index path ensures no
-            // candidate-index replay obscures which cursor page was read.
+            // The first dispatch must come from the real priority cursor. Only
+            // V2 opaque pruning lets a pre-scan hint dispatch before the walk
+            // covers it (fa831d66); the index starts empty, so no replay
+            // obscures which page was read.
             config.scanner.engine = ScannerEngineMode::V2;
             config.scanner.root_paths = vec![root.clone()];
             config.scanner.parallelism = 1;
@@ -44297,8 +50071,8 @@ mod tests {
                     vec![MountPoint {
                         path: root.clone(),
                         device: "fixture".to_string(),
-                        fs_type: "tmpfs".to_string(),
-                        is_ram_backed: true,
+                        fs_type: fs_type.to_string(),
+                        is_ram_backed: fs_type == "tmpfs",
                     }],
                     HashMap::from([(
                         root.clone(),
@@ -44306,7 +50080,7 @@ mod tests {
                             total_bytes: 1_000_000,
                             free_bytes: 500_000,
                             available_bytes: 500_000,
-                            fs_type: "tmpfs".to_string(),
+                            fs_type: fs_type.to_string(),
                             mount_point: root.clone(),
                             is_readonly: false,
                         },
@@ -44376,7 +50150,13 @@ mod tests {
             let (report_tx, report_rx) = bounded::<WorkerReport>(2);
             let (_feedback_tx, feedback_rx) = bounded::<ScannerIndexFeedback>(1);
             let executor_config = Arc::new(SharedExecutorConfig::new(
-                false, 10, 0.0, 60, 3600, false, 0,
+                false,
+                10,
+                &config.scoring,
+                60,
+                3600,
+                false,
+                0,
             ));
             executor_config.set_min_certainty(ArtifactCertainty::Definite);
             executor_config.set_scan_posture(ScanAggressiveness::DefiniteOnly);
@@ -44492,7 +50272,7 @@ mod tests {
         let heartbeat = Arc::new(ThreadHeartbeat::new("test-scanner"));
         let shared_scoring_config = Arc::new(RwLock::new(config.scoring));
         let shared_scanner_config = Arc::new(RwLock::new(config.scanner));
-        let platform: Arc<dyn Platform> = Arc::new(MockPlatform::healthy());
+        let platform: Arc<dyn Platform> = Arc::new(MockPlatform::healthy_native_root());
         let shutdown = Arc::new(AtomicBool::new(false));
 
         scan_tx
@@ -44532,7 +50312,13 @@ mod tests {
             &index_feedback_rx,
             &cpu_budget,
             &Arc::new(SharedExecutorConfig::new(
-                false, 10, 0.0, 60, 3600, false, 0,
+                false,
+                10,
+                &test_scoring_snapshot(&shared_scoring_config),
+                60,
+                3600,
+                false,
+                0,
             )),
             &Arc::new(SharedRegret::new(&Config::default())),
             None,
@@ -44614,7 +50400,7 @@ mod tests {
         let (scanner_index_path, prescan_cursor_path) = scanner_state_paths(temp.path());
         let scoring = Arc::new(RwLock::new(config.scoring.clone()));
         let scanner_cfg = Arc::new(RwLock::new(config.scanner.clone()));
-        let platform: Arc<dyn Platform> = Arc::new(MockPlatform::healthy());
+        let platform: Arc<dyn Platform> = Arc::new(MockPlatform::healthy_native_root());
         let shutdown = Arc::new(AtomicBool::new(false));
 
         let run_pass = |pass: usize| -> PassObservation {
@@ -44671,7 +50457,13 @@ mod tests {
                 &feedback_rx,
                 &Arc::new(Mutex::new(CpuBudget::new(0, Instant::now(), 0.0))),
                 &Arc::new(SharedExecutorConfig::new(
-                    false, 10, 0.0, 60, 3600, false, 0,
+                    false,
+                    10,
+                    &test_scoring_snapshot(&scoring),
+                    60,
+                    3600,
+                    false,
+                    0,
                 )),
                 &Arc::new(SharedRegret::new(&Config::default())),
                 None,
@@ -44722,30 +50514,42 @@ mod tests {
             assert_eq!(field("timed_out").parse::<bool>().unwrap(), timed_out);
             let records: Vec<CandidateIndexRecord> =
                 serde_json::from_value(checkpoint["records"].clone()).unwrap();
-            let all_paths: std::collections::BTreeSet<_> =
+            let paths: std::collections::BTreeSet<_> =
                 records.iter().map(|record| record.path.clone()).collect();
-            assert_eq!(all_paths.len(), records.len(), "no duplicate indexed paths");
-            let is_veto = |record: &CandidateIndexRecord| {
+            assert_eq!(paths.len(), records.len(), "no duplicate indexed paths");
+            // The index also remembers vetoed observations, the evidence that
+            // keeps a later replay of their enclosing directory safe. Here
+            // those are the repositories' .git markers, never candidates.
+            // Active references are safety bindings too, not dispatch targets.
+            let is_safety = |record: &CandidateIndexRecord| {
                 matches!(
                     record.safety_state,
                     crate::scanner::index::CandidateSafetyState::Vetoed
                         | crate::scanner::index::CandidateSafetyState::ActiveReference
                 )
             };
-            let indexed: std::collections::BTreeSet<_> = records
-                .iter()
-                .filter(|record| !is_veto(record))
-                .map(|record| record.path.clone())
-                .collect();
-            // Non-candidate index entries must only be persisted veto safety
-            // bindings (fa831d66), never unvetoed non-targets.
             assert!(
                 records
                     .iter()
-                    .filter(|record| is_veto(record))
+                    .filter(|record| is_safety(record))
                     .all(|record| record.score.is_none()),
                 "veto-only safety bindings must not carry candidate scores"
             );
+            assert!(
+                records
+                    .iter()
+                    .filter(|record| {
+                        record.safety_state
+                            == crate::scanner::index::CandidateSafetyState::Vetoed
+                    })
+                    .all(|record| record.path.ends_with(".git")),
+                "only .git markers are vetoed"
+            );
+            let indexed: std::collections::BTreeSet<_> = records
+                .iter()
+                .filter(|record| !is_safety(record))
+                .map(|record| record.path.clone())
+                .collect();
             PassObservation {
                 dispatched,
                 candidates: candidates_found,
@@ -44907,7 +50711,7 @@ mod tests {
         let heartbeat = Arc::new(ThreadHeartbeat::new("test-scanner"));
         let shared_scoring_config = Arc::new(RwLock::new(config.scoring));
         let shared_scanner_config = Arc::new(RwLock::new(config.scanner));
-        let platform: Arc<dyn Platform> = Arc::new(MockPlatform::healthy());
+        let platform: Arc<dyn Platform> = Arc::new(MockPlatform::healthy_native_root());
         let shutdown = Arc::new(AtomicBool::new(false));
         let (scanner_index_path, prescan_cursor_path) = scanner_state_paths(temp.path());
 
@@ -44948,7 +50752,13 @@ mod tests {
             &index_feedback_rx,
             &cpu_budget,
             &Arc::new(SharedExecutorConfig::new(
-                false, 10, 0.0, 60, 3600, false, 0,
+                false,
+                10,
+                &test_scoring_snapshot(&shared_scoring_config),
+                60,
+                3600,
+                false,
+                0,
             )),
             &Arc::new(SharedRegret::new(&Config::default())),
             None,
@@ -45284,7 +51094,13 @@ mod tests {
             &index_feedback_rx,
             &cpu_budget,
             &Arc::new(SharedExecutorConfig::new(
-                false, 10, 0.0, 60, 3600, false, 0,
+                false,
+                10,
+                &test_scoring_snapshot(&shared_scoring_config),
+                60,
+                3600,
+                false,
+                0,
             )),
             &Arc::new(SharedRegret::new(&Config::default())),
             None,
@@ -45492,7 +51308,13 @@ mod tests {
                 index_feedback_tx.send(feedback).unwrap();
             }
             let executor_config = Arc::new(SharedExecutorConfig::new(
-                false, 10, 0.0, 60, 3600, false, 0,
+                false,
+                10,
+                &config.scoring,
+                60,
+                3600,
+                false,
+                0,
             ));
             executor_config.set_min_certainty(ArtifactCertainty::Likely);
             scan_tx
@@ -45644,7 +51466,13 @@ mod tests {
         let (report_tx, report_rx) = bounded::<WorkerReport>(8);
         let (_feedback_tx, feedback_rx) = bounded::<ScannerIndexFeedback>(1);
         let executor_config = Arc::new(SharedExecutorConfig::new(
-            false, 10, 0.0, 60, 3600, false, 0,
+            false,
+            10,
+            &config.scoring,
+            60,
+            3600,
+            false,
+            0,
         ));
         executor_config.set_min_certainty(ArtifactCertainty::Definite);
 
@@ -45745,6 +51573,7 @@ mod tests {
             root: &Path,
             pressure_level: PressureLevel,
             min_certainty: ArtifactCertainty,
+            pressure_level: PressureLevel,
             requests: usize,
             index_name: &str,
         ) -> Outcome {
@@ -45780,7 +51609,13 @@ mod tests {
             let scanner_index_path = temp.join(index_name);
             let prescan_cursor_path = temp.join("prescan-cursor.json");
             let executor_config = Arc::new(SharedExecutorConfig::new(
-                false, 10, 0.0, 60, 3600, false, 0,
+                false,
+                10,
+                &test_scoring_snapshot(&shared_scoring_config),
+                60,
+                3600,
+                false,
+                0,
             ));
             executor_config.set_min_certainty(min_certainty);
 
@@ -45791,7 +51626,11 @@ mod tests {
                         admitted_scanner: Arc::new(shared_scanner_config.read().clone()),
                         urgency: 0.9,
                         pressure_level,
-                        free_pct: Some(9.0),
+                        free_pct: Some(if pressure_level == PressureLevel::Red {
+                            5.0
+                        } else {
+                            9.0
+                        }),
                         max_delete_batch: 10,
                         force_full_scan: false,
                         scan_now: None,
@@ -45860,12 +51699,14 @@ mod tests {
         std::fs::write(module.join("index.js"), vec![b'/'; 8192]).unwrap();
 
         // Gate open (Red/Critical cells accept `unclear`): the fixture is a
-        // dispatchable candidate, which is the precondition for the rest.
+        // dispatchable candidate, which is the precondition for the rest. The
+        // request's own level selects the cell, so the open run is at Red.
         let open = run_scan(
             temp.path(),
             &root,
             PressureLevel::Red,
             ArtifactCertainty::Unclear,
+            PressureLevel::Red,
             1,
             "index-open.json",
         );
@@ -45889,6 +51730,7 @@ mod tests {
             &root,
             PressureLevel::Orange,
             ArtifactCertainty::Likely,
+            PressureLevel::Orange,
             2,
             "index-held.json",
         );
@@ -45916,6 +51758,7 @@ mod tests {
             &root,
             PressureLevel::Orange,
             ArtifactCertainty::Likely,
+            PressureLevel::Orange,
             1,
             "index-open.json",
         );
@@ -45960,6 +51803,7 @@ mod tests {
             &cargo_root,
             PressureLevel::Orange,
             ArtifactCertainty::Likely,
+            PressureLevel::Orange,
             1,
             "index-cargo.json",
         );
@@ -45973,6 +51817,7 @@ mod tests {
             &cargo_root,
             PressureLevel::Orange,
             ArtifactCertainty::Likely,
+            PressureLevel::Orange,
             1,
             "index-cargo.json",
         );
@@ -46008,6 +51853,7 @@ mod tests {
             &cargo_root,
             PressureLevel::Orange,
             ArtifactCertainty::Likely,
+            PressureLevel::Orange,
             2,
             "index-cargo.json",
         );
@@ -46108,7 +51954,13 @@ mod tests {
             &index_feedback_rx,
             &cpu_budget,
             &Arc::new(SharedExecutorConfig::new(
-                false, 10, 0.0, 60, 3600, false, 0,
+                false,
+                10,
+                &test_scoring_snapshot(&shared_scoring_config),
+                60,
+                3600,
+                false,
+                0,
             )),
             &Arc::new(SharedRegret::new(&Config::default())),
             None,
@@ -47219,7 +53071,15 @@ mod tests {
         }
 
         // The shared config carries the gate to the executor thread.
-        let shared = SharedExecutorConfig::new(false, 10, 0.5, 300, 3600, true, 86_400);
+        let shared = SharedExecutorConfig::new(
+            false,
+            10,
+            &test_scoring_config(0.5),
+            300,
+            3600,
+            true,
+            86_400,
+        );
         assert_eq!(shared.min_certainty(), ArtifactCertainty::Unclear);
         shared.set_min_certainty(ArtifactCertainty::Likely);
         assert_eq!(shared.min_certainty(), ArtifactCertainty::Likely);
@@ -47253,6 +53113,7 @@ mod tests {
     }
 
     fn test_ordinary_scoring_batch(
+        scoring: &ScoringConfig,
         candidate: CandidacyScore,
         pressure_level: PressureLevel,
     ) -> DeletionBatch {
@@ -47260,6 +53121,7 @@ mod tests {
             candidates: vec![candidate],
             reclaim_progress: None,
             admitted_scanner: Arc::new(ScannerConfig::default()),
+            admitted_scoring: Arc::new(scoring.clone()),
             filesystem_reclaim: None,
             predictive_reclaim: None,
             pressure_level,
@@ -47271,6 +53133,284 @@ mod tests {
             target_only_root: None,
             target_only_consent: None,
         }
+    }
+
+    fn change_scoring_model(scoring: &mut ScoringConfig, change: &str) {
+        match change {
+            "weights" => {
+                scoring.name_weight += 0.1;
+                scoring.age_weight -= 0.1;
+            }
+            "false_positive_loss" => scoring.false_positive_loss *= 2.0,
+            "false_negative_loss" => scoring.false_negative_loss *= 2.0,
+            "calibration" => {
+                scoring.calibration_floor = f64::midpoint(scoring.calibration_floor, 1.0);
+            }
+            "posterior" => {
+                scoring.posterior_floor_definite =
+                    f64::midpoint(scoring.posterior_floor_definite, 1.0);
+            }
+            "idle" => scoring.definite_floor_maintenance_idle_hours += 12,
+            "unchanged" | "telemetry" => {}
+            _ => panic!("unknown scoring change: {change}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn scoring_reload_rejects_queued_verdicts_before_policy() {
+        for source in ["ordinary", "maintenance", "target-only"] {
+            for change in [
+                "weights",
+                "false_positive_loss",
+                "false_negative_loss",
+                "calibration",
+                "posterior",
+                "idle",
+                "unchanged",
+                "telemetry",
+            ] {
+                let mut fixture = RegretDaemonFixture::new();
+                let root = fixture.daemon.config.scanner.root_paths[0].clone();
+                let candidate = target_mutation_candidate(&root, "session/target", 3.0);
+                let path = candidate.path.clone();
+                let mut initial = fixture.daemon.config.clone();
+                if source == "target-only" {
+                    initial.scanner.target_only_roots = vec![root.clone()];
+                    initial
+                        .scanner
+                        .protected_paths
+                        .push(root.to_string_lossy().into_owned());
+                }
+                fixture.daemon.apply_config_reload(Ok(initial.clone()));
+                let mut batch = test_ordinary_scoring_batch(
+                    &initial.scoring,
+                    candidate,
+                    if source == "maintenance" {
+                        PressureLevel::Green
+                    } else {
+                        PressureLevel::Critical
+                    },
+                );
+                batch.admitted_scanner = Arc::new(initial.scanner.clone());
+                if source == "target-only" {
+                    batch.target_only_consent =
+                        Some(test_target_only_consent(&root, &initial.scanner, &[&path]));
+                    batch.target_only_root = Some(root);
+                }
+                let (send, receive) = bounded(1);
+                send.send(batch).unwrap();
+                drop(send);
+
+                let mut reloaded = initial;
+                change_scoring_model(&mut reloaded.scoring, change);
+                if change == "telemetry" {
+                    reloaded.telemetry.fs_cache_ttl_ms += 1;
+                }
+                reloaded.validate().unwrap();
+                fixture.daemon.apply_config_reload(Ok(reloaded));
+                let (reports, _report_rx) = bounded(8);
+                let (feedback, _feedback_rx) = bounded(8);
+                fixture
+                    .daemon
+                    .spawn_executor_thread(
+                        receive,
+                        fixture.daemon.logger_handle.clone(),
+                        ThreadHeartbeat::new("queued-scoring-reload-test"),
+                        reports,
+                        feedback,
+                    )
+                    .unwrap()
+                    .join()
+                    .unwrap();
+                fixture.flush_logger();
+
+                let allowed = matches!(change, "unchanged" | "telemetry");
+                let ledger = crate::logger::sqlite::SqliteLogger::open_read_only(
+                    &fixture.daemon.config.paths.sqlite_db,
+                )
+                .unwrap();
+                assert_eq!(
+                    ledger
+                        .decisions_for_path(&path.to_string_lossy(), 10)
+                        .unwrap()
+                        .len(),
+                    usize::from(allowed),
+                    "{source}: {change}: stale scores must not spend a policy decision",
+                );
+                let log = std::fs::read_to_string(&fixture.daemon.config.paths.jsonl_log).unwrap();
+                assert_eq!(
+                    log.contains("queued candidate(s): scoring model changed"),
+                    !allowed,
+                    "{source}: {change}: {log}",
+                );
+                if !allowed {
+                    assert_eq!(
+                        std::fs::read(path.join("debug/deps/libdemo.rlib")).unwrap(),
+                        [7_u8; 64],
+                        "{source}: {change}",
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn scoring_reload_at_final_preflight_preserves_unlink_and_quarantine() {
+        use std::cell::Cell;
+
+        for mode in [DeletionMode::Unlink, DeletionMode::Quarantine] {
+            for change in [
+                "weights",
+                "false_positive_loss",
+                "false_negative_loss",
+                "calibration",
+                "posterior",
+                "idle",
+                "unchanged",
+            ] {
+                let scratch = temp_root_scratch_dir();
+                let candidate = target_mutation_candidate(scratch.path(), "target", 0.8);
+                let identity = candidate.identity.unwrap();
+                let original = test_scoring_config(0.0);
+                let mut reloaded = original.clone();
+                change_scoring_model(&mut reloaded, change);
+                let shared = SharedExecutorConfig::new(false, 10, &original, 60, 3600, false, 0);
+                let batch = test_ordinary_scoring_batch(
+                    &original,
+                    candidate.clone(),
+                    PressureLevel::Critical,
+                );
+                let executor = DeletionExecutor::new(
+                    DeletionConfig {
+                        mode,
+                        min_score: original.min_score,
+                        check_open_files: false,
+                        require_identity: true,
+                        quarantine_roots: vec![scratch.path().to_path_buf()],
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .with_platform(Arc::new(MockPlatform::healthy()));
+                let plan = executor.plan(batch.candidates.clone());
+                assert_eq!(plan.estimated_items, 1);
+                // Admission calls once; the final inspection renews twice.
+                // Quarantine repeats both renewals after store preparation.
+                let final_call = if mode == DeletionMode::Quarantine {
+                    5
+                } else {
+                    3
+                };
+                let calls = Cell::new(0);
+                let authorize = |item: &CandidacyScore| {
+                    calls.set(calls.get() + 1);
+                    if calls.get() == final_call {
+                        // Native preflight and quarantine-store preparation
+                        // have finished; renew the original verdict now.
+                        shared.set_scoring_config(&reloaded);
+                    }
+                    batch.authorize_scoring(item, &shared, Instant::now())
+                };
+                let report = executor.execute_with_guard(&plan, None, Some(&authorize));
+                let allowed = change == "unchanged";
+                assert_eq!(calls.get(), final_call, "{mode:?}: {change}");
+                assert_eq!(
+                    report.items_deleted,
+                    usize::from(allowed),
+                    "{mode:?}: {change}: {report:?}"
+                );
+                assert_eq!(report.items_failed, 0);
+                assert!(report.backoff_candidates.is_empty());
+                if allowed {
+                    assert!(!candidate.path.exists());
+                } else {
+                    assert_eq!(report.skipped_by_reason.get("policy_changed"), Some(&1));
+                    assert_eq!(report.bytes_freed, 0);
+                    assert_eq!(report.bytes_quarantined, 0);
+                    assert_eq!(
+                        crate::scanner::walker::identity_for_path(&candidate.path, false).unwrap(),
+                        identity,
+                    );
+                    assert_eq!(
+                        std::fs::read(candidate.path.join("debug/deps/libdemo.rlib")).unwrap(),
+                        [7_u8; 64],
+                    );
+                    let store = QuarantineStore::under(scratch.path());
+                    if store.root().exists() {
+                        assert!(store.records().unwrap().is_empty());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn scoring_reload_stops_slow_scans_without_rebinding_their_verdicts() {
+        let original = test_scoring_config(0.0);
+        let shared = Arc::new(SharedExecutorConfig::new(
+            false, 10, &original, 60, 3600, false, 0,
+        ));
+        let now = Instant::now();
+        let mut limits = PassLimits::new(
+            now,
+            now + Duration::from_secs(120),
+            Duration::ZERO,
+            PassCpuGuard::unlimited(now),
+        )
+        .with_scoring_authority(&original, &shared);
+        let mut dispatched = PassDispatch::new(&original);
+        let request = event_test_request(vec![PathBuf::from("/tmp")]);
+        let (send, receive) = bounded(2);
+        let first = test_candidate("/tmp/first-scoring-model", 0.9);
+        assert!(dispatch_top_candidates(
+            &mut vec![first],
+            &request,
+            &send,
+            &mut dispatched,
+            &shared,
+        ));
+        let queued = receive.try_recv().unwrap();
+        assert_eq!(*queued.admitted_scoring, original);
+        assert_eq!(dispatched.count, 1);
+        shared.set_scoring_config(&original);
+        assert_eq!(
+            limits.walk_stop(),
+            None,
+            "an unchanged model keeps its pass"
+        );
+
+        let mut reloaded = original.clone();
+        change_scoring_model(&mut reloaded, "weights");
+        shared.set_scoring_config(&reloaded);
+        assert_eq!(
+            queued.min_score(&shared, Instant::now()),
+            Err(SkipReason::PolicyChanged)
+        );
+        let mut remaining = vec![test_candidate("/tmp/later-scoring-model", 0.9)];
+        assert!(dispatch_top_candidates(
+            &mut remaining,
+            &request,
+            &send,
+            &mut dispatched,
+            &shared,
+        ));
+        assert!(
+            receive.try_recv().is_err(),
+            "dispatch cannot stamp old scores with the new model"
+        );
+        assert_eq!(dispatched.count, 1);
+        assert_eq!(limits.prescan_stop(), Some(PassStop::PolicyChanged));
+        assert_eq!(limits.walk_stop(), Some(PassStop::PolicyChanged));
+        shared.set_scoring_config(&original);
+        assert_eq!(
+            limits.walk_stop(),
+            Some(PassStop::PolicyChanged),
+            "restoring policy cannot certify an interrupted pass as complete",
+        );
     }
 
     #[cfg(unix)]
@@ -47309,7 +53449,11 @@ mod tests {
         // One critical filesystem keeps the global floor permissive while
         // ordinary work on each peer retains that peer's cleanup policy.
         let mut candidate = test_candidate("/tmp/peer/target", 0.8);
-        let mut batch = test_ordinary_scoring_batch(candidate.clone(), PressureLevel::Critical);
+        let mut batch = test_ordinary_scoring_batch(
+            &test_scoring_config(0.0),
+            candidate.clone(),
+            PressureLevel::Critical,
+        );
         for (level, floor) in [
             (PressureLevel::Green, ArtifactCertainty::Definite),
             (PressureLevel::Yellow, ArtifactCertainty::Definite),
@@ -47389,7 +53533,11 @@ mod tests {
         );
         let mut candidate = test_candidate("/tmp/peer/target", 0.8);
         candidate.decision.certainty = ArtifactCertainty::Likely;
-        let batch = test_ordinary_scoring_batch(candidate.clone(), PressureLevel::Yellow);
+        let batch = test_ordinary_scoring_batch(
+            &daemon.config.scoring,
+            candidate.clone(),
+            PressureLevel::Yellow,
+        );
         assert!(
             batch
                 .authorize_scoring(&candidate, &daemon.shared_executor_config, Instant::now())
@@ -47458,7 +53606,7 @@ mod tests {
             request.pressure_level = PressureLevel::Yellow;
             let (send, receive) = bounded(1);
             let mut scored = vec![candidate.clone()];
-            let mut dispatched = PassDispatch::default();
+            let mut dispatched = PassDispatch::new(&daemon.config.scoring);
             assert!(dispatch_with_behavior_gate(
                 &mut scored,
                 &request,
@@ -47497,6 +53645,7 @@ mod tests {
                     candidates: vec![candidate.clone()],
                     reclaim_progress: None,
                     admitted_scanner: Arc::new(ScannerConfig::default()),
+                    admitted_scoring: Arc::new(test_scoring_config(0.0)),
                     filesystem_reclaim: None,
                     predictive_reclaim: None,
                     pressure_level: if peer_change {
@@ -47541,10 +53690,13 @@ mod tests {
                         .is_ok()
                 );
                 let calls = Cell::new(0);
+                // The last renewal before mutation: admission, then renewals
+                // after content inspection and after the fresh process sweep;
+                // quarantine renews both again after preparing its store.
                 let final_call = if mode == DeletionMode::Quarantine {
-                    3
+                    5
                 } else {
-                    2
+                    3
                 };
                 let authorize = |item: &CandidacyScore| {
                     calls.set(calls.get() + 1);
@@ -47667,7 +53819,7 @@ mod tests {
             &mut scored,
             &request,
             &del_tx,
-            &mut PassDispatch::default(),
+            &mut PassDispatch::new(&test_scoring_config(0.0)),
             &test_dispatch_config(),
         ));
         assert!(
@@ -47718,7 +53870,7 @@ mod tests {
         uncertain.path = PathBuf::from("/tmp/uncertain");
         uncertain.decision.certainty = ArtifactCertainty::Likely;
         let mut scored = vec![foreign, uncertain, first.clone(), second];
-        let mut dispatch = PassDispatch::default();
+        let mut dispatch = PassDispatch::new(&test_scoring_config(0.0));
         assert!(dispatch_top_candidates(
             &mut scored,
             &request,
@@ -47895,6 +54047,21 @@ mod tests {
         }
     }
 
+    /// A second mock filesystem whose directory shares the fixture root's
+    /// real device. Pressure observations are keyed by native device and
+    /// filesystem type, so a distinct type keeps the two filesystems apart,
+    /// as distinct devices do in production.
+    fn separate_disk_pressure_sample(
+        mount: &str,
+        total_bytes: u64,
+        available_bytes: u64,
+    ) -> crate::platform::pal::FsStats {
+        crate::platform::pal::FsStats {
+            fs_type: "mockfs-volume".to_string(),
+            ..disk_pressure_sample(mount, total_bytes, available_bytes)
+        }
+    }
+
     fn disk_pressure_platform(samples: Vec<crate::platform::pal::FsStats>) -> MockPlatform {
         use crate::platform::pal::{MountPoint, PlatformPaths};
 
@@ -47920,7 +54087,15 @@ mod tests {
 
     #[test]
     fn ordinary_disk_pressure_is_renewed_on_each_candidates_filesystem() {
-        let shared = SharedExecutorConfig::new(false, 10, 0.5, 300, 3600, true, 86_400);
+        let shared = SharedExecutorConfig::new(
+            false,
+            10,
+            &test_scoring_config(0.5),
+            300,
+            3600,
+            true,
+            86_400,
+        );
         let platform = disk_pressure_platform(vec![
             disk_pressure_sample("/pressured", 1_000_000, 1_000),
             disk_pressure_sample("/healthy", 1_000_000, 500_000),
@@ -47985,7 +54160,15 @@ mod tests {
 
     #[test]
     fn ordinary_disk_reclaim_continues_until_the_effective_green_target() {
-        let shared = SharedExecutorConfig::new(false, 10, 0.5, 300, 3600, true, 86_400);
+        let shared = SharedExecutorConfig::new(
+            false,
+            10,
+            &test_scoring_config(0.5),
+            300,
+            3600,
+            true,
+            86_400,
+        );
         let candidate = test_candidate("/tmp/target", 2.0);
 
         for planned in [
@@ -48020,7 +54203,15 @@ mod tests {
 
     #[test]
     fn ordinary_disk_pressure_refuses_invalid_and_readonly_samples() {
-        let shared = SharedExecutorConfig::new(false, 10, 0.5, 300, 3600, true, 86_400);
+        let shared = SharedExecutorConfig::new(
+            false,
+            10,
+            &test_scoring_config(0.5),
+            300,
+            3600,
+            true,
+            86_400,
+        );
         let candidate = test_candidate("/tmp/target", 2.0);
         let valid = disk_pressure_sample("/", 1_000_000, 1_000);
 
@@ -48054,7 +54245,15 @@ mod tests {
 
     #[test]
     fn ordinary_disk_pressure_uses_live_absolute_byte_floors() {
-        let shared = SharedExecutorConfig::new(false, 10, 0.5, 300, 3600, true, 86_400);
+        let shared = SharedExecutorConfig::new(
+            false,
+            10,
+            &test_scoring_config(0.5),
+            300,
+            3600,
+            true,
+            86_400,
+        );
         let candidate = test_candidate("/tmp/target", 2.0);
         let total = 2_u64 << 40;
         let platform = disk_pressure_platform(vec![disk_pressure_sample("/", total, 90_u64 << 30)]);
@@ -48106,6 +54305,7 @@ mod tests {
             candidates: vec![candidate],
             reclaim_progress: Some(progress.receipt()),
             admitted_scanner: Arc::new(fixture.daemon.shared_scanner_config.read().clone()),
+            admitted_scoring: Arc::new(fixture.daemon.config.scoring.clone()),
             pressure_level: PressureLevel::Critical,
             urgency: 1.0,
             scan_now: None,
@@ -48189,7 +54389,15 @@ mod tests {
             .with_platform(Arc::new(MockPlatform::healthy()));
             let plan = executor.plan(candidates);
             assert_eq!(plan.candidates.len(), 2);
-            let shared = SharedExecutorConfig::new(false, 10, 0.0, 300, 3600, true, 86_400);
+            let shared = SharedExecutorConfig::new(
+                false,
+                10,
+                &test_scoring_config(0.0),
+                300,
+                3600,
+                true,
+                86_400,
+            );
             let pressured =
                 disk_pressure_platform(vec![disk_pressure_sample("/", 1_000_000, 1_000)]);
             let recovered = MockPlatform::healthy();
@@ -48237,7 +54445,15 @@ mod tests {
 
     #[test]
     fn backing_pressure_cannot_lower_unrelated_disk_certainty() {
-        let shared = SharedExecutorConfig::new(false, 10, 0.5, 300, 3600, true, 86_400);
+        let shared = SharedExecutorConfig::new(
+            false,
+            10,
+            &test_scoring_config(0.5),
+            300,
+            3600,
+            true,
+            86_400,
+        );
         shared.set_min_certainty(ArtifactCertainty::Unclear);
         shared.set_ram_reclaim_certainty_floor(ArtifactCertainty::Definite);
         assert_eq!(
@@ -48286,7 +54502,7 @@ mod tests {
             &mut scored,
             &request,
             &del_tx,
-            &mut PassDispatch::default(),
+            &mut PassDispatch::new(&test_scoring_config(0.0)),
             &test_dispatch_config(),
         ));
         assert!(scored.is_empty());
@@ -48300,7 +54516,7 @@ mod tests {
             &mut scored,
             &request,
             &del_tx,
-            &mut PassDispatch::default(),
+            &mut PassDispatch::new(&test_scoring_config(0.0)),
             &test_dispatch_config(),
         ));
         let batch = del_rx.try_recv().expect("the non-empty candidate is sent");
@@ -48353,6 +54569,507 @@ mod tests {
         assert!(health.record_panic());
         assert!(health.record_panic());
         assert!(!health.record_panic()); // 4th panic exceeds limit
+    }
+
+    fn finished_worker_for_health_test() -> thread::JoinHandle<()> {
+        let worker = thread::spawn(|| {});
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !worker.is_finished() {
+            assert!(Instant::now() < deadline, "worker did not finish");
+            thread::yield_now();
+        }
+        worker
+    }
+
+    #[test]
+    fn worker_health_preserves_live_slots_and_respawn_credit() {
+        let (release, wait) = bounded::<()>(1);
+        let mut worker = Some(thread::spawn(move || wait.recv().unwrap()));
+        let original_id = worker.as_ref().unwrap().thread().id();
+        let mut health = ThreadHealth::new();
+        for _ in 0..=MAX_RESPAWNS {
+            health
+                .respawn_if_finished("scanner", &mut worker, || {
+                    panic!("a live worker must never be replaced")
+                })
+                .unwrap();
+        }
+        assert!(health.panic_times.is_empty());
+        assert_eq!(worker.as_ref().unwrap().thread().id(), original_id);
+        release.send(()).unwrap();
+        worker.take().unwrap().join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worker_restart_failures_remain_fatal_after_draining_and_final_publication() {
+        for name in ["scanner", "executor"] {
+            for spawn_fails in [false, true] {
+                let mut health = ThreadHealth::new();
+                let mut worker = Some(finished_worker_for_health_test());
+                if !spawn_fails {
+                    for _ in 0..MAX_RESPAWNS {
+                        health
+                            .respawn_if_finished(name, &mut worker, || {
+                                Ok(finished_worker_for_health_test())
+                            })
+                            .unwrap();
+                    }
+                }
+                let error = health
+                    .respawn_if_finished(name, &mut worker, || {
+                        assert!(spawn_fails, "restart limit must prevent another spawn");
+                        Err(SbhError::Runtime {
+                            details: "native thread allocation refused".to_owned(),
+                        })
+                    })
+                    .unwrap_err();
+                let expected = error.to_string();
+                assert!(expected.contains(name));
+                assert!(expected.contains(if spawn_fails {
+                    "native thread allocation refused"
+                } else {
+                    "exceeded respawn limit"
+                }));
+                assert!(worker.is_none());
+
+                let mut fixture = RegretDaemonFixture::new();
+                let daemon = &mut fixture.daemon;
+                daemon.self_monitor.force_next_write();
+                daemon.maybe_write_pressure_state(None);
+                let shutdown = daemon.signal_handler.shutdown_token();
+                let stopped = Arc::new(AtomicBool::new(false));
+                let peer_stopped = Arc::clone(&stopped);
+                let peer = thread::spawn(move || {
+                    while !shutdown.load(Ordering::Acquire) {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    peer_stopped.store(true, Ordering::Release);
+                });
+                let (scanner, executor) = if name == "scanner" {
+                    (None, Some(peer))
+                } else {
+                    (Some(peer), None)
+                };
+                let (scan_tx, _scan_rx) = bounded(SCANNER_CHANNEL_CAP);
+                let (del_tx, _del_rx) = bounded(EXECUTOR_CHANNEL_CAP);
+                let result = daemon.shutdown(
+                    scan_tx,
+                    del_tx,
+                    scanner,
+                    executor,
+                    DaemonExit::WorkerFailure(error),
+                );
+                assert_eq!(result.unwrap_err().to_string(), expected);
+                assert!(stopped.load(Ordering::Acquire));
+                let state = SelfMonitor::read_state(&daemon.config.paths.state_file).unwrap();
+                assert!(state.stopped_at.is_some());
+                assert_eq!(state.exit_reason.as_deref(), Some(expected.as_str()));
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    struct LoggerOutagePlatform {
+        inner: Arc<dyn Platform>,
+        unavailable: AtomicBool,
+        failed_reads: std::sync::atomic::AtomicUsize,
+    }
+
+    #[cfg(unix)]
+    impl Platform for LoggerOutagePlatform {
+        fn fs_stats(&self, path: &Path) -> Result<crate::platform::pal::FsStats> {
+            if self.unavailable.load(Ordering::Acquire) {
+                self.failed_reads.fetch_add(1, Ordering::Relaxed);
+                return Err(SbhError::Runtime {
+                    details: "filesystem observations unavailable after startup".to_owned(),
+                });
+            }
+            self.inner.fs_stats(path)
+        }
+
+        fn mount_points(&self) -> Result<Vec<crate::platform::pal::MountPoint>> {
+            self.inner.mount_points()
+        }
+
+        fn is_ram_backed(&self, path: &Path) -> Result<bool> {
+            self.inner.is_ram_backed(path)
+        }
+
+        fn default_paths(&self) -> crate::platform::pal::PlatformPaths {
+            self.inner.default_paths()
+        }
+
+        fn memory_info(&self) -> Result<MemoryInfo> {
+            self.inner.memory_info()
+        }
+
+        fn memory_pressure(&self) -> Result<crate::platform::types::MemoryPressure> {
+            // run() seeds memory after obtaining its first pressure sample.
+            // Every later filesystem read now fails, reproducing the old
+            // early-continue path that skipped worker health checks.
+            self.unavailable.store(true, Ordering::Release);
+            self.inner.memory_pressure()
+        }
+
+        fn service_manager(&self) -> Box<dyn crate::platform::pal::ServiceManager> {
+            self.inner.service_manager()
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stopped_logger_exits_the_actual_loop_before_an_observation_outage_can_hide_it() {
+        let mut fixture = RegretDaemonFixture::new();
+        let daemon = &mut fixture.daemon;
+        daemon.config.core.control_socket_enabled = false;
+        let platform = Arc::new(LoggerOutagePlatform {
+            inner: Arc::clone(&daemon.platform),
+            unavailable: AtomicBool::new(false),
+            failed_reads: std::sync::atomic::AtomicUsize::new(0),
+        });
+        daemon.platform = platform.clone();
+        daemon.fs_collector = FsStatsCollector::new(Arc::clone(&daemon.platform), Duration::ZERO);
+        // Exercise the real logger admission transition, not a fabricated
+        // heartbeat. Its I/O worker may still be draining at the checkpoint.
+        daemon.logger_handle.shutdown();
+        let shutdown = daemon.signal_handler.clone();
+        let (finished, wait) = bounded::<()>(1);
+        let watchdog = thread::spawn(move || {
+            if wait.recv_timeout(Duration::from_secs(10)).is_err() {
+                shutdown.request_shutdown();
+            }
+        });
+        let result = daemon.run();
+        let _ = finished.send(());
+        watchdog.join().unwrap();
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("activity logger unavailable"), "{error}");
+        assert!(platform.unavailable.load(Ordering::Acquire));
+        assert_eq!(
+            platform.failed_reads.load(Ordering::Relaxed),
+            0,
+            "logger failure must be checked before the failed pressure read",
+        );
+        let state = SelfMonitor::read_state(&daemon.config.paths.state_file).unwrap();
+        assert!(state.stopped_at.is_some());
+        assert_eq!(state.exit_reason.as_deref(), Some(error.as_str()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn logger_supervisor_loss_is_fatal_even_while_admission_still_appears_running() {
+        for missing in [true, false] {
+            let mut fixture = RegretDaemonFixture::new();
+            let daemon = &mut fixture.daemon;
+            assert!(daemon.pre_pressure_lifecycle_exit().is_none());
+            let real_supervisor = daemon.logger_join.take().unwrap();
+            if !missing {
+                daemon.logger_join = Some(finished_worker_for_health_test());
+            }
+            assert_eq!(
+                daemon.logger_handle.shutdown_status(),
+                LoggerShutdownStatus::Running,
+            );
+            let exit = daemon.pre_pressure_lifecycle_exit().unwrap();
+            let error = exit.into_result().unwrap_err().to_string();
+            assert!(error.contains("activity logger unavailable"));
+            assert!(error.contains(if missing {
+                "supervisor=missing"
+            } else {
+                "supervisor=finished"
+            }));
+            if let Some(finished) = daemon.logger_join.take() {
+                finished.join().unwrap();
+            }
+            // Restore ownership of the real writer for ordinary fixture
+            // cleanup. No replacement audit writer was started.
+            daemon.logger_join = Some(real_supervisor);
+            assert!(daemon.pre_pressure_lifecycle_exit().is_none());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shutdown_boundary_revokes_staging_probes_and_running_commands() {
+        for fatal in [false, true] {
+            let mut withdraw = |tier: &mut RchStagingTier| {
+                let mut fixture = RegretDaemonFixture::new();
+                let daemon = &mut fixture.daemon;
+                std::mem::swap(&mut daemon.rch_staging, tier);
+                if fatal {
+                    daemon.logger_handle.shutdown();
+                } else {
+                    daemon.signal_handler.request_shutdown();
+                }
+                let exit = daemon.pre_pressure_lifecycle_exit().unwrap();
+                assert_eq!(matches!(&exit, DaemonExit::WorkerFailure(_)), fatal);
+                // No service notification, final publication or worker drain
+                // has run. The actual paused worker must already be revoked.
+                daemon.begin_shutdown();
+                std::mem::swap(&mut daemon.rch_staging, tier);
+            };
+            crate::daemon::rch_staging::tests::assert_monitor_withdraws_probe(&mut withdraw);
+            crate::daemon::rch_staging::tests::assert_monitor_withdraws_pass(
+                &mut withdraw,
+                "shutdown",
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shutdown_boundary_revokes_compression_probes_and_running_discovery() {
+        for fatal in [false, true] {
+            let mut withdraw = |tier: &mut CompressTier| {
+                let mut fixture = RegretDaemonFixture::new();
+                let daemon = &mut fixture.daemon;
+                std::mem::swap(&mut daemon.compress_tier, tier);
+                if fatal {
+                    daemon.logger_handle.shutdown();
+                } else {
+                    daemon.signal_handler.request_shutdown();
+                }
+                let exit = daemon.pre_pressure_lifecycle_exit().unwrap();
+                assert_eq!(matches!(&exit, DaemonExit::WorkerFailure(_)), fatal);
+                daemon.begin_shutdown();
+                std::mem::swap(&mut daemon.compress_tier, tier);
+            };
+            crate::daemon::compress_tier::tests::assert_monitor_withdraws_probe(&mut withdraw);
+            #[cfg(all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            crate::daemon::compress_tier::tests::assert_monitor_withdraws_pass(&mut withdraw);
+        }
+    }
+
+    #[cfg(unix)]
+    #[derive(Clone)]
+    struct ShutdownOrderingService {
+        entered: Sender<()>,
+        release: Receiver<()>,
+    }
+
+    #[cfg(unix)]
+    impl crate::platform::pal::ServiceManager for ShutdownOrderingService {
+        fn install(&self) -> Result<()> {
+            Ok(())
+        }
+
+        fn uninstall(&self) -> Result<()> {
+            Ok(())
+        }
+
+        fn status(&self) -> Result<String> {
+            Ok("running".to_owned())
+        }
+
+        fn notify_stopping(&self) -> Result<()> {
+            let _ = self.entered.try_send(());
+            self.release
+                .recv_timeout(Duration::from_secs(10))
+                .map_err(|error| SbhError::Runtime {
+                    details: format!(
+                        "shutdown ordering test did not release notification: {error}"
+                    ),
+                })
+        }
+    }
+
+    #[cfg(unix)]
+    struct ShutdownOrderingPlatform {
+        inner: Arc<dyn Platform>,
+        service: ShutdownOrderingService,
+    }
+
+    #[cfg(unix)]
+    impl Platform for ShutdownOrderingPlatform {
+        fn fs_stats(&self, path: &Path) -> Result<crate::platform::pal::FsStats> {
+            self.inner.fs_stats(path)
+        }
+
+        fn mount_points(&self) -> Result<Vec<crate::platform::pal::MountPoint>> {
+            self.inner.mount_points()
+        }
+
+        fn is_ram_backed(&self, path: &Path) -> Result<bool> {
+            self.inner.is_ram_backed(path)
+        }
+
+        fn default_paths(&self) -> crate::platform::pal::PlatformPaths {
+            self.inner.default_paths()
+        }
+
+        fn memory_info(&self) -> Result<MemoryInfo> {
+            self.inner.memory_info()
+        }
+
+        fn service_manager(&self) -> Box<dyn crate::platform::pal::ServiceManager> {
+            Box::new(self.service.clone())
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn shutdown_kills_a_running_staging_child_before_a_blocked_service_notification() {
+        use nix::errno::Errno;
+        use nix::sys::signal::kill;
+        use nix::unistd::Pid;
+        use std::os::unix::fs::PermissionsExt;
+
+        for fatal in [false, true] {
+            let mut fixture = RegretDaemonFixture::new();
+            let base = fixture.directory.path().join("rch");
+            let tree = base.join("project/tree");
+            std::fs::create_dir_all(tree.join("repo/src")).unwrap();
+            std::fs::write(tree.join("repo/src/lib.rs"), b"pub fn kept() {}\n").unwrap();
+            // The real admission resolver requires a trusted executable and
+            // ancestors. Keep the stand-in under the caller's private home.
+            let test_home = std::env::var_os("HOME").expect("test user's home directory");
+            let runner = tempfile::tempdir_in(test_home).unwrap();
+            std::fs::set_permissions(runner.path(), std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+            let binary = runner.path().join("rch");
+            std::fs::write(
+                &binary,
+                r#"#!/bin/sh
+cd "$(dirname "$0")" || exit 2
+case " $* " in
+  " --version ") echo "rch 2.1.40 (commit test)"; exit 0 ;;
+  *" --execute "*) echo "$$" > executing.pid; exec sleep 30 ;;
+esac
+cat plan.json
+"#,
+            )
+            .unwrap();
+            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::write(
+                runner.path().join("plan.json"),
+                json!({
+                    "success": true,
+                    "data": { "entries": [{
+                        "path": tree,
+                        "size_bytes": 4096,
+                        "age_secs": 360_000,
+                        "action": "prune"
+                    }] }
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let daemon = &mut fixture.daemon;
+            let mut config = Config::default();
+            config.scanner.rch_staging_bases = vec![base];
+            config.scanner.rch_binary = Some(binary);
+            config.policy.initial_mode = ActiveMode::Enforce;
+            let policy = Mutex::new(PolicyEngine::new(config.policy.clone()));
+            let platform: Arc<dyn Platform> = Arc::new(MockPlatform::healthy());
+            let mounts = HashMap::from([(PathBuf::from("/"), (PressureLevel::Critical, 1.0))]);
+            let pid_file = runner.path().join("executing.pid");
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let pid = loop {
+                daemon.rch_staging.tick_with_policy(
+                    Instant::now(),
+                    &config,
+                    &platform,
+                    &mounts,
+                    &daemon.logger_handle,
+                    &policy,
+                );
+                if let Some(pid) = std::fs::read_to_string(&pid_file)
+                    .ok()
+                    .and_then(|pid| pid.trim().parse::<i32>().ok())
+                {
+                    break Pid::from_raw(pid);
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "staging child never entered --execute"
+                );
+                thread::sleep(Duration::from_millis(5));
+            };
+            assert!(
+                kill(pid, None).is_ok(),
+                "positive control: child is running"
+            );
+
+            let (entered, notification) = bounded(1);
+            let (release, released) = bounded(1);
+            daemon.platform = Arc::new(ShutdownOrderingPlatform {
+                inner: Arc::clone(&daemon.platform),
+                service: ShutdownOrderingService {
+                    entered,
+                    release: released,
+                },
+            });
+            let observed = thread::spawn(move || {
+                let reached = notification.recv_timeout(Duration::from_secs(10)).is_ok();
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while reached && kill(pid, None) != Err(Errno::ESRCH) && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                let stopped_before_notification_returned = kill(pid, None) == Err(Errno::ESRCH);
+                // Always release the gate before reporting a failed assertion.
+                let _ = release.try_send(());
+                (reached, stopped_before_notification_returned)
+            });
+            let exit = if fatal {
+                daemon.logger_handle.shutdown();
+                daemon.pre_pressure_lifecycle_exit().unwrap()
+            } else {
+                daemon.signal_handler.request_shutdown();
+                DaemonExit::Requested
+            };
+            let expected_reason = exit.reason();
+            let (scan_tx, _scan_rx) = bounded(SCANNER_CHANNEL_CAP);
+            let (del_tx, _del_rx) = bounded(EXECUTOR_CHANNEL_CAP);
+            let result = daemon.shutdown(scan_tx, del_tx, None, None, exit);
+            let (reached, stopped) = observed.join().unwrap();
+            assert!(
+                reached,
+                "shutdown must reach the blocked service notification"
+            );
+            assert!(
+                stopped,
+                "the shared shutdown signal alone must not leave direct mutation alive behind service I/O",
+            );
+            assert_eq!(result.is_err(), fatal);
+            if let Err(error) = result {
+                assert_eq!(error.to_string(), expected_reason);
+            }
+            assert!(tree.join("repo/src/lib.rs").is_file());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn requested_daemon_stop_remains_successful_after_final_publication() {
+        for via_control in [false, true] {
+            let mut fixture = RegretDaemonFixture::new();
+            let daemon = &mut fixture.daemon;
+            daemon.self_monitor.force_next_write();
+            daemon.maybe_write_pressure_state(None);
+            daemon.logger_handle.shutdown();
+            if via_control {
+                let reply = scan_now_backend(daemon).handle(ControlCommand::Shutdown, None);
+                assert!(reply.ok);
+            } else {
+                daemon.signal_handler.request_shutdown();
+            }
+            // A stop arriving during command handling wins over the closed
+            // logger when the loop reaches its second lifecycle checkpoint.
+            daemon.drain_control_commands();
+            let exit = daemon.pre_pressure_lifecycle_exit().unwrap();
+            assert!(matches!(&exit, DaemonExit::Requested));
+            let (scan_tx, _scan_rx) = bounded(SCANNER_CHANNEL_CAP);
+            let (del_tx, _del_rx) = bounded(EXECUTOR_CHANNEL_CAP);
+            daemon.shutdown(scan_tx, del_tx, None, None, exit).unwrap();
+            let state = SelfMonitor::read_state(&daemon.config.paths.state_file).unwrap();
+            assert!(state.stopped_at.is_some());
+            assert_eq!(state.exit_reason.as_deref(), Some("clean shutdown"));
+        }
     }
 
     #[cfg(unix)]
@@ -48976,6 +55693,7 @@ mod tests {
             candidates: Vec::new(),
             reclaim_progress: None,
             admitted_scanner: Arc::clone(&received.admitted_scanner),
+            admitted_scoring: Arc::new(test_scoring_config(0.0)),
             pressure_level: PressureLevel::Orange,
             urgency: 0.5,
             target_bytes: None,
@@ -49180,6 +55898,33 @@ mod tests {
 
         request.max_delete_batch = 0;
         assert_eq!(v2_pressure_candidate_byte_target(&request), None);
+    }
+
+    #[test]
+    fn event_scoped_passes_walk_each_root_without_a_complete_walk_once() {
+        let a = PathBuf::from("/roots/a");
+        let b = PathBuf::from("/roots/b");
+        let roots = vec![a.clone(), b.clone()];
+        let walked_a: HashSet<PathBuf> = HashSet::from([a.clone()]);
+        let both: HashSet<PathBuf> = HashSet::from([a.clone(), b.clone()]);
+
+        // Nothing walked yet: an event-clean pass still walks both roots.
+        assert_eq!(
+            with_unwalked_roots(Vec::new(), &roots, &HashSet::new()),
+            roots
+        );
+        // A walked root keeps its event scope; an unwalked one is walked
+        // whole, and its own event paths are folded into that walk.
+        assert_eq!(
+            with_unwalked_roots(vec![a.join("x"), b.join("y")], &roots, &walked_a),
+            vec![a.join("x"), b.clone()],
+        );
+        // Every root walked: event scoping (or a skip) is unchanged.
+        assert_eq!(
+            with_unwalked_roots(vec![a.join("x")], &roots, &both),
+            vec![a.join("x")]
+        );
+        assert!(with_unwalked_roots(Vec::new(), &roots, &both).is_empty());
     }
 
     #[test]
@@ -49810,9 +56555,12 @@ mod tests {
         let now = Instant::now();
         let mut backoffs = ScanBackoffs::default();
         backoffs.reconfigure(&config, &ScoringConfig::default());
-        backoffs
-            .for_request(&request_a, now)
-            .record_empty(false, request_a.pressure_level, now);
+        backoffs.for_request(&request_a, now).record_empty(
+            false,
+            request_a.pressure_level,
+            true,
+            now,
+        );
         for _ in 0..3 {
             let waiting = templates
                 .next_request(&pending, &event_config, &config)
@@ -49821,7 +56569,7 @@ mod tests {
             assert!(
                 backoffs
                     .for_request(&waiting, now)
-                    .cooldown_active(&waiting, true, 90, now)
+                    .cooldown_active(&waiting, true, true, 90, now)
             );
             templates.defer_scope(&waiting);
             let ready = templates
@@ -49833,7 +56581,7 @@ mod tests {
             assert!(
                 !backoffs
                     .for_request(&ready, now)
-                    .cooldown_active(&ready, true, 90, now)
+                    .cooldown_active(&ready, true, true, 90, now)
             );
             templates.pass_started(&ready);
             assert_eq!(pending.reconciliation.len(), 2);
@@ -49846,7 +56594,7 @@ mod tests {
         assert!(
             !backoffs
                 .for_request(&resumed, resumed_at)
-                .cooldown_active(&resumed, true, 90, resumed_at)
+                .cooldown_active(&resumed, true, true, 90, resumed_at)
         );
     }
 
@@ -50162,7 +56910,13 @@ mod tests {
                     &feedback_rx,
                     &Arc::new(Mutex::new(CpuBudget::new(0, Instant::now(), 0.0))),
                     &Arc::new(SharedExecutorConfig::new(
-                        false, 10, 0.0, 60, 3600, false, 0,
+                        false,
+                        10,
+                        &test_scoring_snapshot(&scoring),
+                        60,
+                        3600,
+                        false,
+                        0,
                     )),
                     &Arc::new(SharedRegret::new(&Config::default())),
                     None,
@@ -51720,7 +58474,7 @@ mod tests {
             &mut scored,
             &request,
             &send,
-            &mut PassDispatch::default(),
+            &mut PassDispatch::new(&test_scoring_config(0.0)),
             &config
         ));
         assert_eq!(
@@ -51759,6 +58513,9 @@ mod tests {
         daemon.config.scanner.min_file_age_minutes = 0;
         daemon.config.scanner.active_reference_min_size_bytes = 0;
         daemon.config.scoring.min_score = 0.0;
+        daemon
+            .shared_executor_config
+            .set_scoring_config(&daemon.config.scoring);
         let response = daemon.check_pressure().unwrap();
         assert_eq!(response.level, PressureLevel::Critical);
         assert!(
@@ -51916,7 +58673,7 @@ mod tests {
             &mut vec![score],
             &request,
             &send,
-            &mut PassDispatch::default(),
+            &mut PassDispatch::new(&daemon.config.scoring),
             config,
         ));
         let batch = receive
@@ -52025,6 +58782,89 @@ mod tests {
         assert_eq!(
             ready[0].path, other_device.path,
             "another volume cannot contain its alias"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn walk_verdict_supersedes_only_the_persisted_row_for_its_own_binding() {
+        use crate::scanner::walker::identity_for_path;
+
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("stale-proj");
+        let target = project.join("target");
+        let nested = target.join("debug").join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        let mirror = dir.path().join("mirror");
+        std::os::unix::fs::symlink(&project, &mirror).unwrap();
+        let alias = mirror.join("target");
+        let binding = |path: &Path| Some(identity_for_path(path, false).unwrap());
+        assert_eq!(binding(&alias), binding(&target));
+        let scored = |path: &Path, vetoed: bool| {
+            let mut score = test_candidate(path.to_str().unwrap(), 1.0);
+            score.identity = binding(path);
+            if vetoed {
+                score.vetoed = true;
+                score.veto_reason = Some("younger than the minimum file age".into());
+            }
+            score
+        };
+        let record = |path: &Path, vetoed: bool| {
+            CandidateIndexRecord::from_candidate_score(
+                &scored(path, vetoed),
+                None,
+                crate::scanner::patterns::StructuralSignals::default(),
+                0,
+            )
+            .unwrap()
+            .unwrap()
+        };
+        let ctx = ScannerIndexContext {
+            root_fingerprint: "walk".into(),
+            config_fingerprint: "verdicts".into(),
+        };
+        // An earlier pass refused the target while it was still too young.
+        let mut index = ScannerCandidateIndex::new(ctx.clone());
+        index.upsert(record(&target, true));
+        let admitted = |safety: &ScanSafety, index: &ScannerCandidateIndex| {
+            let mut rows = vec![scored(&target, false)];
+            safety.admit(&mut rows, Some(index));
+            rows.len()
+        };
+
+        // Rows from replay or the pre-scan carry no walk verdict: the
+        // persisted refusal still holds them.
+        let mut safety = ScanSafety::default();
+        safety.observe(&target, binding(&target), false);
+        assert_eq!(admitted(&safety, &index), 0);
+
+        // This pass's walk re-scored the same binding. Its verdict is the one
+        // the index records at the end of the pass, so it decides now.
+        safety.observe_walk_verdict(&target, binding(&target), false);
+        assert_eq!(admitted(&safety, &index), 1);
+
+        // A persisted refusal inside the pruned unit still holds it.
+        let mut descendant = index.clone();
+        assert!(descendant.mark_observed_veto(&nested, binding(&nested).unwrap().into()));
+        assert_eq!(admitted(&safety, &descendant), 0);
+
+        // So does a refusal recorded under another spelling of the object.
+        let mut spelled = ScannerCandidateIndex::new(ctx);
+        spelled.upsert(record(&alias, true));
+        assert_eq!(admitted(&safety, &spelled), 0);
+
+        // A fresh walk refusal of the binding itself still rejects it.
+        let mut refusing = ScanSafety::default();
+        refusing.observe_walk_verdict(&target, binding(&target), true);
+        assert_eq!(
+            admitted(
+                &refusing,
+                &ScannerCandidateIndex::new(ScannerIndexContext {
+                    root_fingerprint: "walk".into(),
+                    config_fingerprint: "refusal".into(),
+                })
+            ),
+            0
         );
     }
 
@@ -52235,7 +59075,7 @@ mod tests {
                     &mut previous,
                     &request,
                     &send,
-                    &mut PassDispatch::default(),
+                    &mut PassDispatch::new(&test_scoring_config(0.0)),
                     &config,
                 ));
             } else {
@@ -52250,7 +59090,7 @@ mod tests {
             let mut scored: Vec<_> = (0..4)
                 .map(|index| test_candidate(&format!("/tmp/small-{index}"), 0.99))
                 .collect();
-            let mut dispatched = PassDispatch::default();
+            let mut dispatched = PassDispatch::new(&test_scoring_config(0.0));
             let started = Instant::now();
             let mut pacer = ScannerDispatchPacer::new(request.max_delete_batch, started);
             assert!(pacer.should_attempt(scored.len(), started));
@@ -52320,7 +59160,7 @@ mod tests {
         let mut scored = vec![small.clone(), child, large.clone()];
         let config = test_dispatch_config();
         let (send, receive) = bounded(4);
-        let mut dispatched = PassDispatch::default();
+        let mut dispatched = PassDispatch::new(&test_scoring_config(0.0));
 
         assert!(flush_scanner_candidates(
             &mut scored,
@@ -52386,7 +59226,7 @@ mod tests {
             safe.clone(),
         ];
         let (send, receive) = bounded(4);
-        let mut dispatched = PassDispatch::default();
+        let mut dispatched = PassDispatch::new(&test_scoring_config(0.0));
 
         assert!(dispatch_top_candidates(
             &mut scored,
@@ -52482,7 +59322,7 @@ mod tests {
         let mut scored = vec![large, small.clone()];
         let (send, receive) = bounded(4);
         let config = test_dispatch_config();
-        let mut dispatched = PassDispatch::default();
+        let mut dispatched = PassDispatch::new(&test_scoring_config(0.0));
 
         assert!(dispatch_top_candidates(
             &mut scored,
@@ -52551,7 +59391,7 @@ mod tests {
         let mut scored = vec![large, empty.clone()];
         let config = test_dispatch_config();
         let (send, receive) = bounded(4);
-        let mut dispatched = PassDispatch::default();
+        let mut dispatched = PassDispatch::new(&test_scoring_config(0.0));
 
         assert!(dispatch_top_candidates(
             &mut scored,
@@ -52603,7 +59443,7 @@ mod tests {
         let mut scored = vec![original, alias];
         let config = test_dispatch_config();
         let (send, receive) = bounded(4);
-        let mut dispatched = PassDispatch::default();
+        let mut dispatched = PassDispatch::new(&test_scoring_config(0.0));
 
         assert!(dispatch_top_candidates(
             &mut scored,
@@ -52657,7 +59497,7 @@ mod tests {
             test_candidate("/tmp/mid", 0.5),
         ];
 
-        let mut dispatched = PassDispatch::default();
+        let mut dispatched = PassDispatch::new(&test_scoring_config(0.0));
         assert!(dispatch_top_candidates(
             &mut scored,
             &request,
@@ -52704,6 +59544,7 @@ mod tests {
                 candidates: vec![test_candidate("/tmp/already-queued", 0.2)],
                 reclaim_progress: None,
                 admitted_scanner: Arc::clone(&request.admitted_scanner),
+                admitted_scoring: Arc::new(test_scoring_config(0.0)),
                 pressure_level: PressureLevel::Critical,
                 urgency: 0.5,
                 target_bytes: None,
@@ -52719,7 +59560,7 @@ mod tests {
 
         let mut scored = vec![test_candidate("/tmp/a", 0.4), test_candidate("/tmp/b", 0.6)];
         let before = scored.len();
-        let mut dispatched = PassDispatch::default();
+        let mut dispatched = PassDispatch::new(&test_scoring_config(0.0));
         assert!(dispatch_top_candidates(
             &mut scored,
             &request,
@@ -52780,7 +59621,7 @@ mod tests {
             ram_reclaim: None,
         };
         let (del_tx, del_rx) = bounded::<DeletionBatch>(4);
-        let mut pass = PassDispatch::default();
+        let mut pass = PassDispatch::new(&test_scoring_config(0.0));
 
         let mut prescan = vec![test_candidate("/tmp/proj/target", 0.9)];
         assert!(dispatch_top_candidates(
@@ -52889,6 +59730,35 @@ mod tests {
             || Some(Duration::from_hours(48)),
         );
         assert_eq!(adjusted, Duration::from_mins(30));
+    }
+
+    /// macOS scanner roots spell /var/tmp as /private/var/tmp. That spelling
+    /// is a temp root for the age fast-track too; a sibling path is not.
+    #[test]
+    fn macos_private_var_tmp_is_a_temp_root_for_the_age_fast_track() {
+        let classification = ArtifactClassification {
+            pattern_name: "agent-ft-suffix".into(),
+            category: ArtifactCategory::AgentWorkspace,
+            name_confidence: 0.90,
+            structural_confidence: 0.70,
+            combined_confidence: 0.84,
+        };
+        for (path, want) in [
+            ("/private/var/tmp/green-ft", Duration::from_mins(30)),
+            ("/var/tmp/green-ft", Duration::from_mins(30)),
+            ("/private/var/tmpx/green-ft", Duration::from_mins(5)),
+            ("/private/var/db/green-ft", Duration::from_mins(5)),
+        ] {
+            let adjusted = adjusted_candidate_age_after_arrival(
+                Duration::from_mins(5),
+                30,
+                PressureLevel::Red,
+                Path::new(path),
+                &classification,
+                || Some(Duration::from_hours(48)),
+            );
+            assert_eq!(adjusted, want, "{path}");
+        }
     }
 
     /// bd-macg (JE's policy, 2026-10-14): a tree that arrived less than the

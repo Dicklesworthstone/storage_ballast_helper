@@ -5,17 +5,17 @@
 //! to verified directory descriptors. Namespace uncertainty retains the private
 //! workspace rather than risking cleanup of somebody else's replacement.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, sync_channel};
+use std::sync::{Arc, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct RecoveryHold {
     failed_at: Instant,
     active: bool,
@@ -31,10 +31,47 @@ impl RecoveryHold {
     }
 }
 
-#[derive(Default)]
+#[derive(Debug)]
+struct RecoveryStop {
+    surfaces: Vec<(PathBuf, Option<u64>)>,
+    stop: Weak<AtomicBool>,
+}
+
+#[derive(Debug, Default)]
 struct RecoveryHoldState {
     devices: HashMap<u64, RecoveryHold>,
     unresolved: HashMap<PathBuf, RecoveryHold>,
+    /// Only active paths need monitor attention. Resolved records stay in
+    /// `unresolved` to reject delayed receipts without extending this queue.
+    unresolved_order: VecDeque<PathBuf>,
+    stops: Vec<RecoveryStop>,
+}
+
+impl RecoveryHoldState {
+    fn blocks(&self, path: &Path, device_id: Option<u64>) -> bool {
+        device_id
+            .is_some_and(|device_id| self.devices.get(&device_id).is_some_and(|hold| hold.active))
+            || self.unresolved.iter().any(|(failed_path, hold)| {
+                hold.active && (path.starts_with(failed_path) || failed_path.starts_with(path))
+            })
+    }
+
+    fn cancel_stops(&mut self, path: &Path, device_id: Option<u64>) {
+        self.stops.retain(|subscription| {
+            let Some(stop) = subscription.stop.upgrade() else {
+                return false;
+            };
+            if subscription.surfaces.iter().any(|(surface, device)| {
+                device_id.map_or_else(
+                    || surface.starts_with(path) || path.starts_with(surface),
+                    |device_id| *device == Some(device_id),
+                )
+            }) {
+                stop.store(true, Ordering::Release);
+            }
+            true
+        });
+    }
 }
 
 /// The failure observed before a write probe began. A cleared generation is
@@ -48,7 +85,7 @@ pub(super) struct RecoveryGeneration {
 /// Filesystem recovery is shared with already queued executor work. Unknown
 /// identities hold only overlapping paths until fresh native evidence assigns
 /// them to a device; they never turn into a global deletion hold.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub(super) struct RecoveryHolds {
     state: Mutex<RecoveryHoldState>,
 }
@@ -61,6 +98,8 @@ impl RecoveryHolds {
         failed_at: Instant,
     ) -> bool {
         let mut state = self.state.lock();
+        let newly_unresolved =
+            device_id.is_none() && state.unresolved.get(path).is_none_or(|hold| !hold.active);
         let hold = if let Some(device_id) = device_id {
             state.devices.entry(device_id).or_insert(RecoveryHold {
                 failed_at,
@@ -75,7 +114,15 @@ impl RecoveryHolds {
                     active: true,
                 })
         };
-        hold.note(failed_at)
+        let active = hold.note(failed_at);
+        if active {
+            if newly_unresolved {
+                state.unresolved_order.push_back(path.to_path_buf());
+            }
+            state.cancel_stops(path, device_id);
+        }
+        drop(state);
+        active
     }
 
     /// Promote only the failure whose identity was freshly observed. A newer
@@ -99,21 +146,79 @@ impl RecoveryHolds {
             .note(failed_at);
         if let Some(hold) = state.unresolved.get_mut(path) {
             hold.active = false;
+            state
+                .unresolved_order
+                .retain(|queued| queued.as_path() != path);
+        }
+        if active {
+            state.cancel_stops(path, Some(device_id));
         }
         drop(state);
         active
     }
 
     pub(super) fn blocks(&self, path: &Path, device_id: Option<u64>) -> bool {
-        let state = self.state.lock();
-        device_id.is_some_and(|device_id| {
-            state
-                .devices
-                .get(&device_id)
-                .is_some_and(|hold| hold.active)
-        }) || state.unresolved.iter().any(|(failed_path, hold)| {
-            hold.active && (path.starts_with(failed_path) || failed_path.starts_with(path))
-        })
+        self.state.lock().blocks(path, device_id)
+    }
+
+    /// Offer at most `limit` unresolved failures in fair rotation, with their
+    /// original native timestamps. Snapshotting neither consumes a hold nor
+    /// grants permission; only current identity evidence can promote it.
+    /// Work is bounded by the active queue and the caller's limit, without
+    /// repeatedly scanning retained, already-resolved failure generations.
+    pub(super) fn unresolved_failures(&self, limit: usize) -> Vec<(PathBuf, Instant)> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let mut state = self.state.lock();
+        let count = limit.min(state.unresolved_order.len());
+        let mut failures = Vec::with_capacity(count);
+        for _ in 0..count {
+            let Some(path) = state.unresolved_order.pop_front() else {
+                break;
+            };
+            if let Some(hold) = state.unresolved.get(&path).filter(|hold| hold.active) {
+                failures.push((path.clone(), hold.failed_at));
+                state.unresolved_order.push_back(path);
+            }
+        }
+        drop(state);
+        failures
+    }
+
+    /// Subscribe a worker to native failures while checking current holds in
+    /// the same critical section. Reusing a token replaces its earlier scope;
+    /// expired workers do not keep registrations alive.
+    ///
+    /// The caller may reset a reused token only after its earlier worker has
+    /// exited and before registration, under its own policy lock. Neither
+    /// registration nor successful recovery ever clears a cancellation.
+    pub(super) fn register_stop(
+        &self,
+        surfaces: &[(PathBuf, Option<u64>)],
+        stop: &Arc<AtomicBool>,
+    ) -> bool {
+        let mut state = self.state.lock();
+        let weak = Arc::downgrade(stop);
+        state.stops.retain(|subscription| {
+            subscription.stop.strong_count() > 0 && !subscription.stop.ptr_eq(&weak)
+        });
+        if stop.load(Ordering::Acquire) {
+            return false;
+        }
+        if surfaces
+            .iter()
+            .any(|(path, device_id)| state.blocks(path, *device_id))
+        {
+            stop.store(true, Ordering::Release);
+            return false;
+        }
+        state.stops.push(RecoveryStop {
+            surfaces: surfaces.to_vec(),
+            stop: weak,
+        });
+        drop(state);
+        true
     }
 
     pub(super) fn has_device_holds(&self) -> bool {
@@ -361,6 +466,270 @@ mod hold_tests {
         assert!(holds.device_is_held(7));
         assert!(holds.release(holds.generation(7)));
         assert!(!holds.blocks(path, None));
+    }
+
+    #[test]
+    fn unresolved_snapshots_remain_fair_under_a_small_limit_and_repeated_failures() {
+        let holds = RecoveryHolds::default();
+        let first = Instant::now();
+        let mut expected = HashMap::new();
+        for index in 0..5 {
+            let path = PathBuf::from(format!("/unresolved/{index}"));
+            let failed_at = first + Duration::from_millis(index);
+            assert!(holds.note_failure(&path, None, failed_at));
+            expected.insert(path, failed_at);
+        }
+        assert!(holds.note_failure(Path::new("/known/cache"), Some(7), first));
+        assert!(holds.unresolved_failures(0).is_empty());
+        let repeated = PathBuf::from("/unresolved/0");
+        let mut seen = std::collections::HashSet::new();
+        for turn in 1..=5 {
+            // A busy failing path must not take every bounded monitor turn.
+            let latest = first + Duration::from_secs(turn);
+            assert!(holds.note_failure(&repeated, None, latest));
+            expected.insert(repeated.clone(), latest);
+            let batch = holds.unresolved_failures(1);
+            assert_eq!(batch.len(), 1);
+            let (path, failed_at) = &batch[0];
+            assert_eq!(*failed_at, expected[path]);
+            assert!(seen.insert(path.clone()), "a peer was starved by {path:?}");
+        }
+        assert_eq!(seen.len(), expected.len());
+        let all = holds.unresolved_failures(usize::MAX);
+        assert_eq!(all.len(), expected.len(), "one copy per active path");
+        assert_eq!(all.into_iter().collect::<HashMap<_, _>>(), expected);
+    }
+
+    #[test]
+    fn resolved_failure_snapshots_do_not_replay_released_generations() {
+        let holds = RecoveryHolds::default();
+        let first = Instant::now();
+        let affected = PathBuf::from("/affected/cache");
+        let peer = PathBuf::from("/peer/cache");
+        assert!(holds.note_failure(&affected, None, first));
+        assert!(holds.note_failure(&peer, None, first));
+        let old_snapshot = holds.unresolved_failures(2);
+        assert_eq!(old_snapshot.len(), 2);
+        assert!(holds.resolve_path(&affected, first, 7));
+        assert!(holds.release(holds.generation(7)));
+        assert!(!holds.note_failure(&affected, None, first));
+        assert!(!holds.resolve_path(&affected, first, 7));
+        assert!(!holds.note_failure(&affected, Some(7), first));
+        for _ in 0..3 {
+            assert_eq!(holds.unresolved_failures(2), vec![(peer.clone(), first)]);
+        }
+
+        // A genuinely new failure gets one new turn. Repeated publication
+        // of that active generation must not duplicate it in later batches.
+        let latest = first + Duration::from_millis(1);
+        assert!(holds.note_failure(&affected, None, latest));
+        assert!(holds.note_failure(&affected, None, latest));
+        assert!(!holds.resolve_path(&affected, first, 7));
+        let active = holds.unresolved_failures(10);
+        assert_eq!(active.len(), 2);
+        assert_eq!(
+            active.into_iter().collect::<HashMap<_, _>>(),
+            HashMap::from([(affected.clone(), latest), (peer.clone(), first)]),
+        );
+        assert!(holds.resolve_path(&affected, latest, 7));
+        assert!(holds.resolve_path(&peer, first, 8));
+        assert!(holds.release(holds.generation(7)));
+        assert!(holds.release(holds.generation(8)));
+        for (path, failed_at) in old_snapshot {
+            assert!(!holds.note_failure(&path, None, failed_at));
+        }
+        assert!(holds.unresolved_failures(10).is_empty());
+    }
+
+    #[test]
+    fn unresolved_snapshot_copies_preserve_holds_and_original_failure_time() {
+        let holds = RecoveryHolds::default();
+        let path = PathBuf::from("/affected/cache");
+        let failed_at = Instant::now();
+        assert!(holds.note_failure(&path, None, failed_at));
+        let first = holds.unresolved_failures(1);
+        let second = holds.unresolved_failures(1);
+        assert_eq!(first, vec![(path.clone(), failed_at)]);
+        assert_eq!(second, first);
+        drop(second);
+        assert!(holds.blocks(&path, None));
+        let worker = Arc::new(AtomicBool::new(false));
+        assert!(!holds.register_stop(&[(path.clone(), Some(7))], &worker));
+        assert!(worker.load(Ordering::Acquire));
+
+        // Native evidence obtained from an earlier snapshot cannot consume
+        // a failure that arrived while the observer was off-thread.
+        let latest = failed_at + Duration::from_millis(1);
+        assert!(holds.note_failure(&path, None, latest));
+        assert!(!holds.resolve_path(&first[0].0, first[0].1, 7));
+        assert!(holds.blocks(&path, None));
+        assert_eq!(holds.unresolved_failures(1), vec![(path.clone(), latest)]);
+        assert!(holds.resolve_path(&path, latest, 7));
+        assert!(holds.device_is_held(7));
+        assert!(holds.unresolved_failures(1).is_empty());
+        assert!(worker.load(Ordering::Acquire));
+        assert!(holds.release(holds.generation(7)));
+        assert!(!holds.blocks(&path, Some(7)));
+    }
+
+    #[test]
+    fn registered_workers_stop_for_device_aliases_without_stopping_peers() {
+        let holds = RecoveryHolds::default();
+        let affected = Arc::new(AtomicBool::new(false));
+        let peer = Arc::new(AtomicBool::new(false));
+        let mixed = Arc::new(AtomicBool::new(false));
+        assert!(holds.register_stop(&[("/alias/cache".into(), Some(7))], &affected));
+        assert!(holds.register_stop(&[("/healthy/cache".into(), Some(8))], &peer));
+        assert!(holds.register_stop(
+            &[
+                ("/other-alias/cache".into(), Some(7)),
+                ("/healthy/other-cache".into(), Some(8)),
+            ],
+            &mixed,
+        ));
+
+        assert!(holds.note_failure(Path::new("/native/failure"), Some(7), Instant::now()));
+        assert!(affected.load(Ordering::Acquire));
+        assert!(mixed.load(Ordering::Acquire));
+        assert!(!peer.load(Ordering::Acquire));
+        assert!(holds.release(holds.generation(7)));
+        assert!(affected.load(Ordering::Acquire));
+        assert!(mixed.load(Ordering::Acquire));
+        assert!(!peer.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn unresolved_failures_stop_overlaps_and_promotion_stops_device_aliases() {
+        let holds = RecoveryHolds::default();
+        let register = |path: &str, device_id| {
+            let stop = Arc::new(AtomicBool::new(false));
+            assert!(holds.register_stop(&[(path.into(), device_id)], &stop));
+            stop
+        };
+        let ancestor = register("/affected", Some(7));
+        let descendant = register("/affected/cache/nested", None);
+        let sibling = register("/affected/cache-sibling", Some(7));
+        let alias = register("/other-alias/cache", Some(7));
+        let peer = register("/healthy/cache", Some(8));
+        let unidentified_peer = register("/healthy/unidentified", None);
+        let path = Path::new("/affected/cache");
+        let first = Instant::now();
+        assert!(holds.note_failure(path, None, first));
+        assert!(ancestor.load(Ordering::Acquire));
+        assert!(descendant.load(Ordering::Acquire));
+        assert!(!sibling.load(Ordering::Acquire));
+        assert!(!alias.load(Ordering::Acquire));
+        assert!(!peer.load(Ordering::Acquire));
+        assert!(!unidentified_peer.load(Ordering::Acquire));
+
+        let latest = first + Duration::from_millis(1);
+        assert!(holds.note_failure(path, None, latest));
+        assert!(!holds.resolve_path(path, first, 7));
+        assert!(!alias.load(Ordering::Acquire));
+        assert!(holds.resolve_path(path, latest, 7));
+        assert!(sibling.load(Ordering::Acquire));
+        assert!(alias.load(Ordering::Acquire));
+        assert!(!peer.load(Ordering::Acquire));
+        assert!(!unidentified_peer.load(Ordering::Acquire));
+
+        assert!(holds.release(holds.generation(7)));
+        let next = register("/other-alias/cache", Some(7));
+        assert!(!holds.note_failure(path, None, latest));
+        assert!(!holds.resolve_path(path, latest, 7));
+        assert!(!holds.note_failure(path, Some(7), latest));
+        assert!(!next.load(Ordering::Acquire));
+        assert!(alias.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn registering_held_surfaces_cancels_before_admission_without_clearing_tokens() {
+        let holds = RecoveryHolds::default();
+        let failed_at = Instant::now();
+        assert!(holds.note_failure(Path::new("/native/cache"), Some(7), failed_at));
+        assert!(holds.note_failure(Path::new("/unresolved/cache"), None, failed_at));
+        for surface in [
+            (PathBuf::from("/alias/cache"), Some(7)),
+            (PathBuf::from("/unresolved"), Some(8)),
+            (PathBuf::from("/unresolved/cache/nested"), None),
+        ] {
+            let stop = Arc::new(AtomicBool::new(false));
+            assert!(!holds.register_stop(&[surface], &stop));
+            assert!(stop.load(Ordering::Acquire));
+        }
+        let already_cancelled = Arc::new(AtomicBool::new(true));
+        assert!(!holds.register_stop(&[("/healthy/cache".into(), Some(8))], &already_cancelled));
+        assert!(already_cancelled.load(Ordering::Acquire));
+        let healthy = Arc::new(AtomicBool::new(false));
+        assert!(holds.register_stop(&[("/healthy/cache".into(), Some(8))], &healthy));
+        assert!(!healthy.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn released_failure_generations_cannot_cancel_new_workers() {
+        let holds = RecoveryHolds::default();
+        let path = Path::new("/native/cache");
+        let surfaces = [(PathBuf::from("/alias/cache"), Some(7))];
+        let previous = Arc::new(AtomicBool::new(false));
+        assert!(holds.register_stop(&surfaces, &previous));
+        let first = Instant::now();
+        assert!(holds.note_failure(path, Some(7), first));
+        assert!(previous.load(Ordering::Acquire));
+        let old_probe = holds.generation(7);
+        let latest = first + Duration::from_millis(1);
+        assert!(holds.note_failure(path, Some(7), latest));
+        assert!(!holds.release(old_probe));
+
+        let rejected = Arc::new(AtomicBool::new(false));
+        assert!(!holds.register_stop(&surfaces, &rejected));
+        assert!(rejected.load(Ordering::Acquire));
+        assert!(holds.release(holds.generation(7)));
+        assert!(previous.load(Ordering::Acquire));
+        assert!(rejected.load(Ordering::Acquire));
+
+        let next = Arc::new(AtomicBool::new(false));
+        assert!(holds.register_stop(&surfaces, &next));
+        assert!(!holds.note_failure(path, Some(7), first));
+        assert!(!holds.note_failure(path, Some(7), latest));
+        assert!(!holds.resolve_path(path, latest, 7));
+        assert!(!next.load(Ordering::Acquire));
+        assert!(holds.note_failure(path, Some(7), latest + Duration::from_millis(1)));
+        assert!(next.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn worker_stop_registration_replaces_scope_and_prunes_expired_tokens() {
+        let holds = RecoveryHolds::default();
+        let reused = Arc::new(AtomicBool::new(false));
+        assert!(holds.register_stop(&[("/previous/cache".into(), Some(7))], &reused));
+        assert!(holds.register_stop(&[("/current/cache".into(), Some(8))], &reused));
+        assert_eq!(holds.state.lock().stops.len(), 1);
+        let failed_at = Instant::now();
+        assert!(holds.note_failure(Path::new("/previous/cache"), Some(7), failed_at));
+        assert!(!reused.load(Ordering::Acquire));
+        assert!(holds.note_failure(Path::new("/current/cache"), Some(8), failed_at));
+        assert!(reused.load(Ordering::Acquire));
+        assert!(holds.release(holds.generation(8)));
+        assert!(!holds.register_stop(&[("/current/cache".into(), Some(8))], &reused));
+        assert!(holds.state.lock().stops.is_empty());
+        // Only the caller can reset the token after the old worker exits.
+        reused.store(false, Ordering::Release);
+        assert!(holds.register_stop(&[("/current/cache".into(), Some(8))], &reused));
+        assert!(!holds.note_failure(Path::new("/current/cache"), Some(8), failed_at));
+        assert!(!reused.load(Ordering::Acquire));
+
+        let expired = Arc::new(AtomicBool::new(false));
+        assert!(holds.register_stop(&[("/expired/cache".into(), Some(9))], &expired));
+        assert_eq!(Arc::strong_count(&expired), 1);
+        let weak = Arc::downgrade(&expired);
+        drop(expired);
+        assert!(weak.upgrade().is_none());
+        let live = Arc::new(AtomicBool::new(false));
+        assert!(holds.register_stop(&[("/healthy/cache".into(), Some(10))], &live));
+        assert_eq!(holds.state.lock().stops.len(), 2);
+        drop(reused);
+        assert!(holds.note_failure(Path::new("/healthy/cache"), Some(10), failed_at));
+        assert!(live.load(Ordering::Acquire));
+        assert_eq!(holds.state.lock().stops.len(), 1);
     }
 }
 

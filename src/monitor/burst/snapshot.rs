@@ -109,7 +109,10 @@ where
 #[allow(clippy::cast_precision_loss)]
 fn valid_tracker(tracker: &MountBurstTracker) -> bool {
     let digest = &tracker.digest;
-    if digest.compression != DIGEST_COMPRESSION
+    if !tracker.reaction.ewma_secs.is_finite()
+        || !(REACTION_WINDOW_MIN.as_secs_f64()..=REACTION_WINDOW_MAX.as_secs_f64())
+            .contains(&tracker.reaction.ewma_secs)
+        || digest.compression != DIGEST_COMPRESSION
         || digest.centroids.len() > MAX_CENTROIDS
         || digest.buffer.len() > DIGEST_BUFFER
         || tracker.raw.len() > RAW_WINDOWS_KEPT
@@ -155,12 +158,7 @@ fn valid_tracker(tracker: &MountBurstTracker) -> bool {
 }
 
 fn valid(snapshot: &BurstSnapshot) -> bool {
-    if snapshot.version != SNAPSHOT_VERSION
-        || !snapshot.reaction.ewma_secs.is_finite()
-        || !(REACTION_WINDOW_MIN.as_secs_f64()..=REACTION_WINDOW_MAX.as_secs_f64())
-            .contains(&snapshot.reaction.ewma_secs)
-        || snapshot.mounts.len() > MAX_MOUNTS
-    {
+    if snapshot.version != SNAPSHOT_VERSION || snapshot.mounts.len() > MAX_MOUNTS {
         return false;
     }
     let mut seen = BTreeSet::new();
@@ -440,7 +438,6 @@ mod tests {
         }
         BurstSnapshot {
             version: SNAPSHOT_VERSION,
-            reaction: ReactionWindow::default(),
             mounts: vec![(PathBuf::from("/data"), tracker)],
         }
     }
@@ -454,7 +451,7 @@ mod tests {
     }
 
     #[test]
-    fn burst_snapshot_preserves_v1_wire_format_and_private_atomic_replacement() {
+    fn burst_snapshot_preserves_v2_wire_format_and_private_atomic_replacement() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join(SNAPSHOT_FILE_NAME);
         let old = history(20);
@@ -466,7 +463,6 @@ mod tests {
         let newer = history(1_000);
         assert!(write(&path, &newer));
         let loaded = read(&path).unwrap();
-        assert_eq!(loaded.reaction, newer.reaction);
         assert_eq!(loaded.mounts, newer.mounts);
         #[cfg(unix)]
         {
@@ -477,6 +473,43 @@ mod tests {
             );
         }
         assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn burst_snapshot_drops_legacy_global_reaction_history() {
+        #[derive(serde::Serialize)]
+        struct LegacyTracker {
+            digest: super::super::TDigest,
+            raw: VecDeque<f64>,
+            windows: u64,
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(SNAPSHOT_FILE_NAME);
+        let tracker = history(20).mounts.pop().unwrap().1;
+        let legacy = (
+            1_u32,
+            ReactionWindow {
+                ewma_secs: 5.0,
+                observations: 100,
+            },
+            vec![(
+                PathBuf::from("/data"),
+                LegacyTracker {
+                    digest: tracker.digest,
+                    raw: tracker.raw,
+                    windows: tracker.windows,
+                },
+            )],
+        );
+        fs::write(
+            &path,
+            bincode::serde::encode_to_vec(legacy, bincode::config::standard()).unwrap(),
+        )
+        .unwrap();
+        assert!(read(&path).is_none());
+        let stats = BurstStats::load_or_new(path);
+        assert_eq!(stats.reaction_window(Path::new("/data")).observations(), 0);
+        assert_eq!(stats.reaction_window(Path::new("/data")).secs(), 300.0);
     }
 
     #[test]
@@ -494,20 +527,20 @@ mod tests {
         fs::write(&path, trailing).unwrap();
         assert!(read(&path).is_none());
 
-        // These tuples are the v1 prefix followed by a forged Vec length.
+        // These tuples are the v2 prefix followed by a forged Vec length.
         // There are no payload elements to justify any large allocation.
         for bytes in [
             bincode::serde::encode_to_vec(
-                (SNAPSHOT_VERSION, ReactionWindow::default(), u64::MAX),
+                (SNAPSHOT_VERSION, u64::MAX),
                 bincode::config::standard(),
             )
             .unwrap(),
             bincode::serde::encode_to_vec(
                 (
                     SNAPSHOT_VERSION,
-                    ReactionWindow::default(),
                     1_u64,
                     PathBuf::from("/data"),
+                    ReactionWindow::default(),
                     DIGEST_COMPRESSION,
                     u64::MAX,
                 ),
@@ -527,7 +560,7 @@ mod tests {
         for poisoned in 0..8 {
             let mut value = history(1_000);
             match poisoned {
-                0 => value.reaction.ewma_secs = f64::NAN,
+                0 => value.mounts[0].1.reaction.ewma_secs = f64::NAN,
                 1 => value.mounts[0].1.digest.min = f64::NAN,
                 2 => value.mounts[0].1.digest.min = value.mounts[0].1.digest.max + 1.0,
                 3 => value.mounts[0].1.digest.count = f64::INFINITY,
@@ -720,6 +753,7 @@ mod tests {
     #[test]
     fn burst_cache_blocked_load_keeps_live_windows_and_cannot_restore_a_replaced_mount() {
         let mut initial = history(20);
+        initial.mounts[0].1.reaction.record(Duration::from_secs(80));
         initial
             .mounts
             .push((PathBuf::from("/replaced"), initial.mounts[0].1.clone()));
@@ -735,10 +769,11 @@ mod tests {
         let now = Instant::now();
         let mount = Path::new("/data");
         let mut stats = update_without_waiting(stats, move |stats| {
-            stats.record_cycle(Duration::from_secs(10));
+            stats.record_cycle(mount, Duration::from_secs(10));
             stats.observe(mount, now, 1_000);
             stats.observe(mount, now + Duration::from_secs(10), 1_200);
             *stats.mount_mut(Path::new("/replaced")) = MountBurstTracker::default();
+            stats.record_cycle(Path::new("/replaced"), Duration::from_secs(10));
             stats.observe(Path::new("/replaced"), now, 2_000);
             stats.observe(Path::new("/replaced"), now + Duration::from_secs(10), 2_500);
             for _ in 0..128 {
@@ -756,12 +791,14 @@ mod tests {
         poll_until(&mut stats, |stats| {
             !stats.background.as_ref().unwrap().loading()
         });
-        assert_eq!(stats.reaction_window().secs(), 10.0);
-        assert_eq!(stats.reaction_window().observations(), 1);
+        assert_eq!(stats.reaction_window(mount).secs(), 10.0);
+        assert_eq!(stats.reaction_window(mount).observations(), 1);
         assert_eq!(stats.mount(mount).unwrap().windows(), 21);
         assert_eq!(stats.mount(mount).unwrap().raw.back().copied(), Some(200.0));
         assert_eq!(stats.mount(Path::new("/replaced")).unwrap().windows(), 1);
         assert_eq!(stats.mount(Path::new("/untouched")).unwrap().windows(), 20);
+        assert_eq!(stats.reaction_window(Path::new("/untouched")).secs(), 80.0);
+        assert_eq!(stats.reaction_window(Path::new("/replaced")).secs(), 10.0);
         // The live window started at 1200, not the cached or first reading.
         stats.observe(mount, now + Duration::from_secs(20), 1_250);
         assert_eq!(stats.mount(mount).unwrap().windows(), 22);

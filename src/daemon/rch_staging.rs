@@ -30,18 +30,20 @@
 //! The pass runs only in Enforce mode and never under `scanner.dry_run`. A
 //! policy transition, configuration change or pressure recovery revokes an
 //! in-flight pass; cancellation is checked again before any rch command starts.
+//! Filesystem recovery cancels work on the same native device immediately,
+//! including an rch child already running between pressure observations.
 //! The `rch` it runs must be owned, together with every directory above it, by
 //! root or the daemon's user and be writable by no one else.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
+use std::fmt::Write as _;
 use std::fs;
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
+use std::sync::{Arc, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -49,13 +51,16 @@ use serde::de::DeserializeOwned;
 
 use crate::core::config::{Config, PressureConfig, ScannerConfig};
 use crate::daemon::policy::{ActiveMode, BehaviorConfig, PolicyConfig, PolicyEngine};
+use crate::daemon::recovery_probe::RecoveryHolds;
 use crate::logger::dual::{ActivityEvent, ActivityLoggerHandle};
 use crate::monitor::pid::PressureLevel;
 use crate::platform::pal::Platform;
 use crate::scanner::protection::{
     self, MARKER_FILENAME, StowawayScanConfig, TRUNCATED_OVERLAP_PATTERN,
 };
-use crate::scanner::walker::collect_active_reference_index;
+use crate::scanner::walker::{
+    FsEntryKind, FsIdentity, collect_active_reference_index, identity_for_path,
+};
 use crate::tuning::writeback::human_bytes;
 
 /// Shortest gap between two passes over one base.
@@ -73,6 +78,9 @@ const PASS_BUDGET: Duration = Duration::from_mins(30);
 const MAX_PROJECTS: usize = 128;
 /// Output kept from one rch invocation; more is a failed run.
 const MAX_OUTPUT_BYTES: usize = 16 << 20;
+/// Bound both the number of names and the escaped text in a pass summary.
+const MAX_AUDIT_PATHS: usize = 32;
+const MAX_AUDIT_BYTES: usize = 6 * 1024;
 /// A tree rch keeps as recent is checked too when it is this close to the
 /// age at which rch would prune it, so a tree that ages past the line between
 /// the check and the prune was still checked.
@@ -92,6 +100,13 @@ const SYSTEM_BINARIES: [&str; 4] = [
 const CHILD_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 /// Activity-log code of a failed rch run.
 const WARNING_CODE: &str = "SBH-RCH-STAGING";
+/// The first rch whose `cache clean` keeps source custody (rch b147b14c,
+/// released in 2.1.38). Older releases plan source-content containers and
+/// retention-held trees as ordinary staging and remove them on `--execute`
+/// (bd-ttxc).
+const MIN_CUSTODY_RCH: (u32, u32, u32) = (2, 1, 38);
+/// Bound on `rch --version` during admission.
+const VERSION_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long a tree must have been idle before the tier prunes it at `level`;
 /// `None` below Orange, where the tier does not run.
@@ -176,8 +191,10 @@ struct RchRunner {
 
 impl RchRunner {
     /// The configured binary, or the first system one that exists; it must be
-    /// trusted ([`trusted_binary`]).
-    fn resolve(config: &Config) -> Result<Self, String> {
+    /// trusted ([`trusted_binary`]) and keep source custody
+    /// ([`Self::keeps_source_custody`]). A refused candidate leaves later
+    /// candidates eligible.
+    fn resolve(config: &Config, stop: &AtomicBool) -> Result<Self, String> {
         let euid = effective_uid();
         let home = std::env::var_os("HOME")
             .map(PathBuf::from)
@@ -202,11 +219,15 @@ impl RchRunner {
             }
             match trusted_binary(candidate, euid) {
                 Ok(binary) => {
-                    return Ok(Self {
+                    let runner = Self {
                         binary,
-                        home,
+                        home: home.clone(),
                         timeout: RCH_TIMEOUT,
-                    });
+                    };
+                    match runner.keeps_source_custody(stop) {
+                        Ok(()) => return Ok(runner),
+                        Err(why) => refused.push(why),
+                    }
                 }
                 Err(why) => refused.push(why),
             }
@@ -219,8 +240,44 @@ impl RchRunner {
                 .join(", ");
             format!("no rch binary at {looked}")
         } else {
-            format!("no trusted rch binary: {}", refused.join("; "))
+            format!("no usable rch binary: {}", refused.join("; "))
         })
+    }
+
+    /// Whether this rch keeps source custody in `cache clean`; otherwise why
+    /// not. Its `--execute` follows its own plan, so an rch that predates
+    /// custody would remove retained source content (bd-ttxc).
+    fn keeps_source_custody(&self, stop: &AtomicBool) -> Result<(), String> {
+        let probe = Self {
+            timeout: VERSION_TIMEOUT,
+            ..self.clone()
+        };
+        let stdout = probe
+            .run(&[OsString::from("--version")], stop)
+            .map_err(|why| format!("{} --version: {why}", self.binary.display()))?;
+        let text = String::from_utf8_lossy(&stdout);
+        let version = rch_version(&text).ok_or_else(|| {
+            format!(
+                "{} --version printed {:?}, not an rch version",
+                self.binary.display(),
+                text.lines()
+                    .next()
+                    .unwrap_or("")
+                    .chars()
+                    .take(80)
+                    .collect::<String>()
+            )
+        })?;
+        if version < MIN_CUSTODY_RCH {
+            let (major, minor, patch) = version;
+            let (min_major, min_minor, min_patch) = MIN_CUSTODY_RCH;
+            return Err(format!(
+                "{} is rch {major}.{minor}.{patch}; rch before \
+                 {min_major}.{min_minor}.{min_patch} prunes source-custody trees",
+                self.binary.display()
+            ));
+        }
+        Ok(())
     }
 
     /// Run rch with `args`; its stdout, or why the run failed. A set `stop`
@@ -314,6 +371,22 @@ fn drain(pipe: Option<impl Read + Send + 'static>) -> mpsc::Receiver<(Vec<u8>, b
     rx
 }
 
+/// The version in `rch --version` output (`rch 2.1.40 (commit ...)`). A
+/// pre-release suffix on the patch number is ignored.
+fn rch_version(text: &str) -> Option<(u32, u32, u32)> {
+    let mut words = text.lines().next()?.split_whitespace();
+    if words.next()? != "rch" {
+        return None;
+    }
+    let mut parts = words.next()?.split('.');
+    let mut number = || -> Option<u32> {
+        let part = parts.next()?;
+        let digits = part.len() - part.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+        part[..digits].parse().ok()
+    };
+    Some((number()?, number()?, number()?))
+}
+
 /// The last line of rch's stderr, for a log line.
 fn tail(stderr: &[u8]) -> String {
     let text = String::from_utf8_lossy(stderr);
@@ -374,6 +447,125 @@ struct Outcome {
     removed_bytes: u64,
     #[serde(default)]
     failed: Vec<String>,
+    /// Optional execute evidence. Older rch versions send only the totals
+    /// and failures. An unfamiliar detail format must not lose those totals.
+    #[serde(default, alias = "removed_paths", alias = "removed_trees")]
+    removed: Option<serde_json::Value>,
+}
+
+impl Outcome {
+    /// Accept paths or `{path, size_bytes}` records only from `--execute`.
+    /// Even a plausible-looking list is unusable if it contradicts the
+    /// counts or names the same tree as both failed and removed.
+    fn confirmed_paths(&self) -> Option<Vec<(&Path, Option<u64>)>> {
+        let records = self.removed.as_ref()?.as_array()?;
+        if records.len() as u64 != self.removed_count {
+            return None;
+        }
+        let mut seen: HashSet<&Path> = self.failed.iter().map(Path::new).collect();
+        let mut total = Some(0_u64);
+        let mut paths = Vec::new();
+        for record in records {
+            let path = Path::new(record.as_str().or_else(|| record.get("path")?.as_str())?);
+            if !path.is_absolute() || !seen.insert(path) {
+                return None;
+            }
+            let bytes = match record.get("size_bytes") {
+                Some(size) => Some(size.as_u64()?),
+                None => None,
+            };
+            total = total.zip(bytes).map(|(sum, n)| sum.saturating_add(n));
+            paths.push((path, bytes));
+        }
+        if total.is_some_and(|sum| sum != self.removed_bytes) {
+            return None;
+        }
+        Some(paths)
+    }
+}
+
+/// rch plans again during execution. Keep the fresh dry run explicitly
+/// separate from actual removals, including when their counts match.
+#[derive(Debug, Default)]
+struct TreeAudit {
+    detail: String,
+    names: usize,
+    omitted_planned: usize,
+    omitted_removed: usize,
+    unnamed_removals: u64,
+}
+
+impl TreeAudit {
+    fn record(&mut self, project: &OsStr, plan: &Plan, outcome: &Outcome) {
+        if outcome.removed_count == 0 {
+            return;
+        }
+        let mut header = format!(
+            "; project=\"{}\" removed_count={}",
+            project.to_string_lossy().escape_debug(),
+            outcome.removed_count
+        );
+        if let Some(paths) = outcome.confirmed_paths() {
+            for (path, bytes) in paths {
+                if !self.append(&mut header, "removed_path", path, bytes) {
+                    self.omitted_removed += 1;
+                }
+            }
+        } else {
+            self.unnamed_removals = self.unnamed_removals.saturating_add(outcome.removed_count);
+            for entry in plan.entries.iter().filter(|entry| entry.prunes()) {
+                if !self.append(
+                    &mut header,
+                    "plan_path",
+                    &entry.path,
+                    Some(entry.size_bytes),
+                ) {
+                    self.omitted_planned += 1;
+                }
+            }
+        }
+    }
+
+    /// Quote paths (including embedded newlines and terminal controls) and
+    /// omit a name in full rather than logging a misleading prefix.
+    fn append(
+        &mut self,
+        header: &mut String,
+        label: &str,
+        path: &Path,
+        bytes: Option<u64>,
+    ) -> bool {
+        let room = MAX_AUDIT_BYTES - self.detail.len();
+        if self.names >= MAX_AUDIT_PATHS || header.len() + path.as_os_str().len() > room {
+            return false;
+        }
+        let mut field = format!(" {label}=\"{}\"", path.to_string_lossy().escape_debug());
+        if let Some(size) = bytes {
+            let _ = write!(field, " size_bytes={size}");
+        }
+        if header.len() + field.len() > room {
+            return false;
+        }
+        self.detail.push_str(header);
+        header.clear();
+        self.detail.push_str(&field);
+        self.names += 1;
+        true
+    }
+
+    fn append_summary(&self, line: &mut String) {
+        if self.unnamed_removals > 0 {
+            let _ = write!(line, "; removals_without_paths={}", self.unnamed_removals);
+        }
+        line.push_str(&self.detail);
+        if self.omitted_planned > 0 || self.omitted_removed > 0 {
+            let _ = write!(
+                line,
+                "; omitted_plan_paths={} omitted_removed_paths={}",
+                self.omitted_planned, self.omitted_removed
+            );
+        }
+    }
 }
 
 /// The `data` of a successful rch JSON envelope.
@@ -496,15 +688,31 @@ struct BaseReport {
     removed_bytes: u64,
     /// Trees rch failed to remove.
     failed_trees: usize,
+    audit: TreeAudit,
     /// Projects left, by reason.
     left: BTreeMap<&'static str, usize>,
+    /// Projects that could not be pruned whole but were pruned tree by tree.
+    split_projects: usize,
+    /// Trees left inside those projects, by reason.
+    trees_kept: BTreeMap<&'static str, usize>,
     /// The first rch run that failed.
     error: Option<String>,
 }
 
 impl BaseReport {
+    fn record_execution(&mut self, project: &OsStr, plan: &Plan, outcome: &Outcome) {
+        self.removed_count = self.removed_count.saturating_add(outcome.removed_count);
+        self.removed_bytes = self.removed_bytes.saturating_add(outcome.removed_bytes);
+        self.failed_trees += outcome.failed.len();
+        self.audit.record(project, plan, outcome);
+    }
+
     fn leave(&mut self, reason: &'static str) {
         *self.left.entry(reason).or_default() += 1;
+    }
+
+    fn keep_tree(&mut self, reason: &'static str) {
+        *self.trees_kept.entry(reason).or_default() += 1;
     }
 
     /// One log line for the pass.
@@ -516,10 +724,10 @@ impl BaseReport {
             .map(|(reason, count)| format!("{reason}={count}"))
             .collect::<Vec<_>>()
             .join(" ");
-        format!(
+        let mut line = format!(
             "base={} level={level:?} older={}h: rch listed {} trees, {} prunable ({}); \
              pruned {} trees in {} projects, reclaimed {}{}; projects left: {}",
-            base.display(),
+            base.to_string_lossy().escape_debug(),
             min_idle.as_secs() / 3600,
             self.trees,
             self.prunable,
@@ -533,13 +741,50 @@ impl BaseReport {
                 format!(" ({} failed)", self.failed_trees)
             },
             if left.is_empty() { "none" } else { &left },
-        )
+        );
+        if self.split_projects > 0 || !self.trees_kept.is_empty() {
+            let kept = self
+                .trees_kept
+                .iter()
+                .map(|(reason, count)| format!("{reason}={count}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let _ = write!(
+                line,
+                "; pruned tree by tree in {} project(s), trees kept: {}",
+                self.split_projects,
+                if kept.is_empty() { "none" } else { &kept },
+            );
+        }
+        self.audit.append_summary(&mut line);
+        line
     }
 }
 
+/// A stop the tier did not record: a policy demotion or a recovery hold set
+/// the shared flag directly.
+const EXTERNAL_STOP: &str = "policy_or_recovery_hold";
+
+/// The log line for one base: its report, how long the base took, and why
+/// the pass was stopped, when it was (bd-ayby).
+fn pass_line(
+    mut summary: String,
+    elapsed: Duration,
+    stopped: bool,
+    reason: Option<&'static str>,
+) -> String {
+    let _ = write!(summary, "; ran {}s", elapsed.as_secs());
+    if stopped {
+        let _ = write!(summary, "; stopped: {}", reason.unwrap_or(EXTERNAL_STOP));
+    }
+    summary
+}
+
 /// One pass over one base. `stop` ends it between projects.
+#[allow(clippy::too_many_lines)]
 fn run_base(
     base: &Path,
+    identity: FsIdentity,
     min_idle: Duration,
     config: &Config,
     platform: &dyn Platform,
@@ -548,6 +793,10 @@ fn run_base(
 ) -> BaseReport {
     let deadline = Instant::now() + PASS_BUDGET;
     let mut report = BaseReport::default();
+    if identity_for_path(base, true).ok() != Some(identity) {
+        report.leave("base_changed");
+        return report;
+    }
     let plan = match runner
         .run(&clean_args(base, min_idle, &[]), stop)
         .and_then(|stdout| parse::<Plan>(&stdout))
@@ -605,8 +854,29 @@ fn run_base(
             .filter(|entry| entry.at_risk(min_idle))
             .map(|entry| entry.path.as_path());
         if let Err(reason) = check_trees(at_risk, config, platform) {
+            // One refused tree no longer keeps its siblings (bd-rizv).
             report.leave(reason);
+            prune_trees_individually(
+                base,
+                identity,
+                project,
+                &fresh,
+                min_idle,
+                config,
+                platform,
+                runner,
+                stop,
+                deadline,
+                &mut report,
+            );
             continue;
+        }
+        // Recovery permission belongs to the device observed by admission.
+        // A replaced base must not borrow that old subscription, even when
+        // the replacement's pressure and project names happen to match.
+        if identity_for_path(base, true).ok() != Some(identity) {
+            report.leave("base_changed");
+            break;
         }
         // The process/marker checks may have blocked across a reload or a
         // pressure recovery. Their old snapshot does not retain permission
@@ -624,9 +894,7 @@ fn run_base(
         match outcome {
             Ok(outcome) => {
                 report.projects += 1;
-                report.removed_count = report.removed_count.saturating_add(outcome.removed_count);
-                report.removed_bytes = report.removed_bytes.saturating_add(outcome.removed_bytes);
-                report.failed_trees += outcome.failed.len();
+                report.record_execution(project, &fresh, &outcome);
             }
             Err(error) => {
                 report.leave("rch_failed");
@@ -635,6 +903,124 @@ fn run_base(
         }
     }
     report
+}
+
+/// Trees one pass may prune one at a time.
+const MAX_SPLIT_TREES: usize = 256;
+
+/// Prune, one by one, the trees of a project that could not be pruned whole.
+///
+/// rch has no per-tree selector, but it reads any extra `--base` as
+/// `<base>/<project>/<tree>`. With the project directory as the base and the
+/// tree's name as the project, the "trees" rch lists are this tree's own
+/// subdirectories. A tree is pruned only when that dry run lists nothing but
+/// its direct subdirectories and would prune every one of them (the whole
+/// tree is idle), after the same marker, path and process checks as a whole
+/// project. rch recomputes ages when it executes, so a tree a build touches
+/// in between is still kept.
+#[allow(clippy::too_many_arguments)]
+fn prune_trees_individually(
+    base: &Path,
+    identity: FsIdentity,
+    project: &OsStr,
+    plan: &Plan,
+    min_idle: Duration,
+    config: &Config,
+    platform: &dyn Platform,
+    runner: &RchRunner,
+    stop: &AtomicBool,
+    deadline: Instant,
+    report: &mut BaseReport,
+) {
+    let catalog = protection::sacred_paths_from_protected_patterns(&config.scanner.protected_paths);
+    let project_dir = base.join(project);
+    let mut pruned_any = false;
+    let mut attempted = 0usize;
+    for entry in plan.entries.iter().filter(|entry| entry.prunes()) {
+        let tree = entry.path.as_path();
+        let (Some(parent), Some(name)) = (tree.parent(), tree.file_name()) else {
+            report.keep_tree("no_project");
+            continue;
+        };
+        // Only trees of this project under this base: the configured base rch
+        // always sweeps too may spell another directory.
+        if parent != project_dir {
+            report.keep_tree("other_base");
+            continue;
+        }
+        if attempted >= MAX_SPLIT_TREES
+            || stop.load(Ordering::Acquire)
+            || Instant::now() >= deadline
+        {
+            report.keep_tree("next_pass");
+            continue;
+        }
+        attempted += 1;
+        let resolved = match check_on_disk(tree, config, &catalog) {
+            Ok(resolved) => resolved,
+            Err(reason) => {
+                report.keep_tree(reason);
+                continue;
+            }
+        };
+        let mut tree_arg = OsString::from("--project=");
+        tree_arg.push(name);
+        let dry_run = clean_args(&project_dir, min_idle, std::slice::from_ref(&tree_arg));
+        let inner = match runner
+            .run(&dry_run, stop)
+            .and_then(|stdout| parse::<Plan>(&stdout))
+        {
+            Ok(inner) => inner,
+            Err(error) => {
+                report.keep_tree("rch_failed");
+                report.error.get_or_insert(error);
+                continue;
+            }
+        };
+        let whole_tree_idle = !inner.entries.is_empty()
+            && inner
+                .entries
+                .iter()
+                .all(|child| child.prunes() && child.path.parent() == Some(tree));
+        if !whole_tree_idle {
+            report.keep_tree("tree_not_idle");
+            continue;
+        }
+        // Checked last, right before the destructive run, per tree.
+        if !collect_active_reference_index(platform, std::slice::from_ref(&resolved))
+            .summary_for(&resolved)
+            .is_empty()
+        {
+            report.keep_tree("in_use");
+            continue;
+        }
+        if identity_for_path(base, true).ok() != Some(identity) {
+            report.leave("base_changed");
+            return;
+        }
+        if stop.load(Ordering::Acquire) || Instant::now() >= deadline {
+            report.keep_tree("next_pass");
+            continue;
+        }
+        let mut execute = dry_run;
+        execute.push(OsString::from("--execute"));
+        match runner
+            .run(&execute, stop)
+            .and_then(|stdout| parse::<Outcome>(&stdout))
+        {
+            Ok(outcome) => {
+                pruned_any |= outcome.removed_count > 0;
+                report.record_execution(project, &inner, &outcome);
+            }
+            Err(error) => {
+                report.keep_tree("rch_failed");
+                report.error.get_or_insert(error);
+            }
+        }
+    }
+    if pruned_any {
+        report.split_projects += 1;
+    }
 }
 
 /// Configuration that authorizes a pass. Keep the complete scanner settings
@@ -664,6 +1050,7 @@ impl PassScope {
 struct DueBase {
     base: PathBuf,
     mount: PathBuf,
+    identity: FsIdentity,
     level: PressureLevel,
     min_idle: Duration,
 }
@@ -672,7 +1059,7 @@ struct DueBase {
 /// deliberately absent: the monitor must authorize them from its current tick.
 #[derive(Debug)]
 struct Admission {
-    bases: Vec<(PathBuf, PathBuf)>,
+    bases: Vec<(PathBuf, PathBuf, FsIdentity)>,
     runner: Result<RchRunner, String>,
 }
 
@@ -699,7 +1086,10 @@ fn probe_admission(
         if stop.load(Ordering::Acquire) {
             return None;
         }
-        if !base.is_dir() {
+        let Ok(identity) = identity_for_path(&base, true) else {
+            continue;
+        };
+        if identity.kind != FsEntryKind::Directory {
             continue;
         }
         if stop.load(Ordering::Acquire) {
@@ -708,12 +1098,15 @@ fn probe_admission(
         let Ok(stats) = platform.fs_stats(&base) else {
             continue;
         };
-        probed.push((base, stats.mount_point));
+        if identity_for_path(&base, true).ok() != Some(identity) {
+            continue;
+        }
+        probed.push((base, stats.mount_point, identity));
     }
     if probed.is_empty() || stop.load(Ordering::Acquire) {
         return None;
     }
-    let runner = RchRunner::resolve(config);
+    let runner = RchRunner::resolve(config, stop);
     (!stop.load(Ordering::Acquire)).then_some(Admission {
         bases: probed,
         runner,
@@ -724,6 +1117,9 @@ fn probe_admission(
 #[derive(Debug, Default)]
 pub struct RchStagingTier {
     running: Arc<AtomicBool>,
+    /// Shared with every cleanup executor. Native device subscriptions stop
+    /// a running child without waiting for another monitor observation.
+    recovery_holds: Arc<RecoveryHolds>,
     /// Retain a pass that starts and finishes between native observations.
     forecast_intervention_started: bool,
     /// Cover a native sample collected just before the worker finishes.
@@ -731,6 +1127,10 @@ pub struct RchStagingTier {
     /// Stable policy cancellation boundary for the retained probe or pass.
     /// Reset only after the previous worker exits, under the policy lock.
     stop: Arc<AtomicBool>,
+    /// Why this tier stopped the current pass; the first reason wins. A stop
+    /// set through `stop` by a policy demotion or recovery hold has none.
+    /// Each pass gets a fresh cell (bd-ayby).
+    stop_reason: Arc<OnceLock<&'static str>>,
     last_run: HashMap<PathBuf, Instant>,
     last_probe: Option<Instant>,
     last_unavailable_note: Option<Instant>,
@@ -740,6 +1140,11 @@ pub struct RchStagingTier {
 }
 
 impl RchStagingTier {
+    pub(super) fn with_recovery_holds(mut self, recovery_holds: Arc<RecoveryHolds>) -> Self {
+        self.recovery_holds = recovery_holds;
+        self
+    }
+
     /// A pass started, remains active, or finished since its last observation.
     /// Read-only admission probes do not interrupt a filesystem forecast.
     pub(super) fn take_forecast_intervention(&mut self) -> bool {
@@ -758,7 +1163,7 @@ impl RchStagingTier {
             .as_ref()
             .is_none_or(|previous| !previous.matches(config))
         {
-            self.stop_running_pass();
+            self.stop_running_pass("config_changed");
             self.last_probe = None;
             self.scope = Some(PassScope {
                 scanner: config.scanner.clone(),
@@ -771,7 +1176,7 @@ impl RchStagingTier {
             || config.scanner.dry_run
             || config.scanner.rch_staging_bases.is_empty()
         {
-            self.stop_running_pass();
+            self.stop_running_pass("disabled");
         }
     }
 
@@ -812,7 +1217,7 @@ impl RchStagingTier {
     ) {
         let mut policy = policy.lock();
         if !policy.register_rch_staging_stop(&self.stop) {
-            self.stop_running_pass();
+            self.stop_running_pass("policy_revoked");
             return;
         }
         self.tick(now, config, platform, mounts, policy.mode(), logger);
@@ -833,28 +1238,43 @@ impl RchStagingTier {
         self.update_config(config);
         let had_probe = self.probe.is_some();
         let admission = self.poll_probe(now);
-        if config.scanner.rch_staging_bases.is_empty()
+        let off = if config.scanner.rch_staging_bases.is_empty()
             || config.scanner.dry_run
             || config.policy.kill_switch
-            || mode != ActiveMode::Enforce
-            || !mounts
-                .values()
-                .any(|(level, _)| min_idle_for(*level).is_some())
         {
-            self.stop_running_pass();
+            Some("disabled")
+        } else if mode != ActiveMode::Enforce {
+            Some("not_enforcing")
+        } else if !mounts
+            .values()
+            .any(|(level, _)| min_idle_for(*level).is_some())
+        {
+            Some("no_pressure")
+        } else {
+            None
+        };
+        if let Some(reason) = off {
+            self.stop_running_pass(reason);
             return;
         }
         if self.running.load(Ordering::Acquire) {
             // A missing mount is missing authority. Partial recovery also
             // revokes a pass whose age cutoff is now too aggressive, e.g.
             // a Critical (24 h) pass after the mount returns to Red (48 h).
-            if self.admitted_mounts.iter().any(|(mount, admitted_idle)| {
-                mounts
-                    .get(mount)
-                    .and_then(|(level, _)| min_idle_for(*level))
-                    .is_none_or(|current_idle| current_idle > *admitted_idle)
-            }) {
-                self.stop_running_pass();
+            let revoked =
+                self.admitted_mounts
+                    .iter()
+                    .find_map(|(mount, admitted_idle)| {
+                        match mounts.get(mount).map(|(level, _)| min_idle_for(*level)) {
+                            None => Some("mount_absent"),
+                            Some(current) if current.is_none_or(|idle| idle > *admitted_idle) => {
+                                Some("level_eased")
+                            }
+                            Some(_) => None,
+                        }
+                    });
+            if let Some(reason) = revoked {
+                self.stop_running_pass(reason);
             }
             return;
         }
@@ -934,11 +1354,15 @@ impl RchStagingTier {
         let due: Vec<DueBase> = admission
             .bases
             .into_iter()
-            .filter_map(|(base, mount)| {
+            .filter_map(|(base, mount, identity)| {
                 let &(level, _) = mounts.get(&mount)?;
+                if self.recovery_holds.blocks(&base, Some(identity.device_id)) {
+                    return None;
+                }
                 Some(DueBase {
                     base,
                     mount,
+                    identity,
                     level,
                     min_idle: min_idle_for(level)?,
                 })
@@ -975,10 +1399,36 @@ impl RchStagingTier {
         now: Instant,
         config: &Config,
         platform: &Arc<dyn Platform>,
-        due: Vec<DueBase>,
+        mut due: Vec<DueBase>,
         runner: RchRunner,
         logger: &ActivityLoggerHandle,
     ) {
+        if self.running.load(Ordering::Acquire) || self.probe.is_some() {
+            return;
+        }
+        // This is also checked here for callers with already completed
+        // admission: a recovery hold may arrive after the probe was read.
+        due.retain(|entry| {
+            !self
+                .recovery_holds
+                .blocks(&entry.base, Some(entry.identity.device_id))
+        });
+        if due.is_empty() {
+            return;
+        }
+        let surfaces: Vec<_> = due
+            .iter()
+            .map(|entry| (entry.base.clone(), Some(entry.identity.device_id)))
+            .collect();
+        // The admission probe has been joined and no pass is running. The
+        // caller still holds the policy lock protecting this reset. Register
+        // after resetting, so a failure published in either interval cannot
+        // be cleared while the worker retains permission to prune.
+        self.stop_reason = Arc::new(OnceLock::new());
+        self.stop.store(false, Ordering::Release);
+        if !self.recovery_holds.register_stop(&surfaces, &self.stop) {
+            return;
+        }
         self.admitted_mounts = due
             .iter()
             .map(|entry| (entry.mount.clone(), entry.min_idle))
@@ -986,13 +1436,11 @@ impl RchStagingTier {
         for entry in &due {
             self.last_run.insert(entry.base.clone(), now);
         }
-        // The admission probe has been joined and no pass is running. The
-        // caller still holds the policy lock protecting this reset.
-        self.stop.store(false, Ordering::Release);
         self.forecast_intervention_started = true;
         self.running.store(true, Ordering::Release);
         let guard = RunningGuard(Arc::clone(&self.running));
         let stop = Arc::clone(&self.stop);
+        let stop_reason = Arc::clone(&self.stop_reason);
         let config = config.clone();
         let platform = Arc::clone(platform);
         let logger = logger.clone();
@@ -1004,15 +1452,22 @@ impl RchStagingTier {
                     if stop.load(Ordering::Acquire) {
                         break;
                     }
+                    let began = Instant::now();
                     let report = run_base(
                         &entry.base,
+                        entry.identity,
                         entry.min_idle,
                         &config,
                         platform.as_ref(),
                         &runner,
                         &stop,
                     );
-                    let summary = report.summary(&entry.base, entry.level, entry.min_idle);
+                    let summary = pass_line(
+                        report.summary(&entry.base, entry.level, entry.min_idle),
+                        began.elapsed(),
+                        stop.load(Ordering::Acquire),
+                        stop_reason.get().copied(),
+                    );
                     eprintln!("[SBH-RCH] {summary}");
                     match report.error {
                         Some(error) => logger.send(ActivityEvent::Warning {
@@ -1030,9 +1485,16 @@ impl RchStagingTier {
     }
 
     /// Stop the pass in flight: its rch run is killed and no further project
-    /// is pruned.
-    pub fn stop_running_pass(&self) {
+    /// is pruned. The first reason given is the one its summary names.
+    pub fn stop_running_pass(&self, reason: &'static str) {
+        let _ = self.stop_reason.set(reason);
         self.stop.store(true, Ordering::Release);
+    }
+
+    /// Why the current pass was stopped by this tier, if it was.
+    #[cfg(test)]
+    fn stop_reason(&self) -> Option<&'static str> {
+        self.stop_reason.get().copied()
     }
 
     /// Whether a pass over `base` started at `now` or later.
@@ -1045,7 +1507,7 @@ impl RchStagingTier {
 impl Drop for RchStagingTier {
     fn drop(&mut self) {
         // Do not join a probe or pass that may be stuck in a native syscall.
-        self.stop_running_pass();
+        self.stop_running_pass("shutdown");
     }
 }
 
@@ -1090,16 +1552,22 @@ pub(super) mod tests {
 
     /// A stand-in for rch: it logs its arguments to `calls.log` and prints
     /// `plan.json`, `plan-<project>.json` or `outcome-<project>.json` from its
-    /// directory, as `rch --json cache clean` would.
+    /// directory, as `rch --json cache clean` would. A per-tree run (base =
+    /// a project directory) reads `plan-<base name>.<tree>.json` and
+    /// `outcome-<base name>.<tree>.json` first.
     fn fake_rch(dir: &Path) -> RchRunner {
         let script = format!(
             "#!/bin/sh\n\
+             if [ \"$1\" = --version ]; then echo 'rch 2.1.40 (commit test)'; exit 0; fi\n\
              echo \"$*\" >> '{dir}/calls.log'\n\
-             project=''; execute=0\n\
+             project=''; execute=0; base=''\n\
              for arg in \"$@\"; do\n\
-               case \"$arg\" in --project=*) project=\"${{arg#--project=}}\";; --execute) execute=1;; esac\n\
+               case \"$arg\" in --project=*) project=\"${{arg#--project=}}\";; --base=*) base=\"${{arg#--base=}}\";; --execute) execute=1;; esac\n\
              done\n\
+             nested=\"$(basename \"$base\").$project\"\n\
+             if [ \"$execute\" = 1 ] && [ -f '{dir}/outcome-'\"$nested\"'.json' ]; then exec cat '{dir}/outcome-'\"$nested\"'.json'; fi\n\
              if [ \"$execute\" = 1 ]; then exec cat '{dir}/outcome-'\"$project\"'.json'; fi\n\
+             if [ -n \"$project\" ] && [ -f '{dir}/plan-'\"$nested\"'.json' ]; then exec cat '{dir}/plan-'\"$nested\"'.json'; fi\n\
              if [ -n \"$project\" ]; then exec cat '{dir}/plan-'\"$project\"'.json'; fi\n\
              exec cat '{dir}/plan.json'\n",
             dir = dir.display()
@@ -1116,6 +1584,26 @@ pub(super) mod tests {
             home: dir.to_path_buf(),
             timeout: Duration::from_secs(10),
         }
+    }
+
+    /// An rch stand-in that reports `version` and fails every command.
+    fn failing_rch(version: &str) -> String {
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'rch {version} (commit test)'; exit 0; fi\nexit 1\n"
+        )
+    }
+
+    /// `script` as an executable that passes the production trust checks: it
+    /// sits in a private directory under the test user's home, because /tmp is
+    /// untrusted and system binaries can have foreign owners.
+    fn trusted_rch(script: &str) -> (tempfile::TempDir, PathBuf) {
+        let test_home = std::env::var_os("HOME").expect("test user's home directory");
+        let dir = tempfile::tempdir_in(test_home).unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let runner = script_runner(dir.path(), script);
+        let binary = trusted_binary(&runner.binary, effective_uid())
+            .expect("isolated rch stand-in must pass the production trust checks");
+        (dir, binary)
     }
 
     fn envelope(data: &serde_json::Value) -> String {
@@ -1288,6 +1776,7 @@ pub(super) mod tests {
                 &config,
                 &worker_platform,
                 vec![DueBase {
+                    identity: identity_for_path(&base, true).unwrap(),
                     base,
                     mount: PathBuf::from("/"),
                     level,
@@ -1362,7 +1851,7 @@ pub(super) mod tests {
 
     impl Drop for PausedPass {
         fn drop(&mut self) {
-            self.tier.stop_running_pass();
+            self.tier.stop_running_pass("test");
             self.release();
             self.wait_for_exit();
         }
@@ -1392,7 +1881,7 @@ pub(super) mod tests {
             // tempfile creates the dir 0777 & !umask: under a group-writable
             // umask (002) the trust check rightly refuses it, so pin the mode.
             fs::set_permissions(rch_dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
-            let runner = script_runner(rch_dir.path(), "#!/bin/sh\nexit 1\n");
+            let runner = script_runner(rch_dir.path(), &failing_rch("2.1.40"));
             let binary = trusted_binary(&runner.binary, effective_uid())
                 .expect("isolated probe executable must pass the production trust checks");
             let mut config = Config::default();
@@ -1489,7 +1978,7 @@ pub(super) mod tests {
 
     impl Drop for BlockedAdmission {
         fn drop(&mut self) {
-            self.tier.stop_running_pass();
+            self.tier.stop_running_pass("test");
             self.release();
             let deadline = Instant::now() + Duration::from_secs(10);
             while (self.tier.running.load(Ordering::Acquire)
@@ -1572,6 +2061,7 @@ pub(super) mod tests {
     /// missing integration call is observed as an unwanted `--execute`.
     pub(in crate::daemon) fn assert_monitor_withdraws_pass(
         withdraw: &mut impl FnMut(&mut RchStagingTier),
+        reason: &str,
     ) {
         let mut pass = PausedPass::new(PressureLevel::Critical);
         let config = pass.config.clone();
@@ -1581,6 +2071,7 @@ pub(super) mod tests {
             &mount_at(PressureLevel::Critical),
             ActiveMode::Enforce,
         );
+        assert_eq!(pass.tier.stop_reason(), Some(reason), "bd-ayby");
         assert!(pass.tier.running.load(Ordering::Acquire));
         assert_eq!(calls(&pass.root).len(), 2, "the blocked slot is retained");
         pass.release();
@@ -1604,6 +2095,7 @@ pub(super) mod tests {
             &config,
             &platform,
             vec![DueBase {
+                identity: identity_for_path(&pass.root.join("rch"), true).unwrap(),
                 base: pass.root.join("rch"),
                 mount: PathBuf::from("/"),
                 level: PressureLevel::Critical,
@@ -1619,6 +2111,32 @@ pub(super) mod tests {
         assert!(calls[4].ends_with("--project=clean --execute"), "{calls:?}");
     }
 
+    /// The counterpart: a monitor event that leaves the pass's authority
+    /// intact does not stop it, and the paused pass resumes to its prune.
+    pub(in crate::daemon) fn assert_monitor_keeps_pass(
+        observe: &mut impl FnMut(&mut RchStagingTier),
+    ) {
+        let mut pass = PausedPass::new(PressureLevel::Critical);
+        let config = pass.config.clone();
+        observe(&mut pass.tier);
+        pass.tick(
+            &config,
+            &mount_at(PressureLevel::Critical),
+            ActiveMode::Enforce,
+        );
+        assert_eq!(pass.tier.stop_reason(), None, "bd-ayby");
+        pass.release();
+        pass.wait_for_exit();
+        assert!(!pass.tier.running.load(Ordering::Acquire));
+        let calls = calls(&pass.root);
+        assert!(
+            calls
+                .iter()
+                .any(|call| call.ends_with("--project=clean --execute")),
+            "the kept pass must reach its prune: {calls:?}"
+        );
+    }
+
     pub(in crate::daemon) fn with_forecast_pass(
         finished_before_observation: bool,
         observe: &mut impl FnMut(&mut RchStagingTier, bool),
@@ -1630,7 +2148,7 @@ pub(super) mod tests {
             assert!(!pass.tier.running.load(Ordering::Acquire));
         }
         observe(&mut pass.tier, finished_before_observation);
-        pass.tier.stop_running_pass();
+        pass.tier.stop_running_pass("test");
         pass.release();
         pass.wait_for_exit();
         assert!(!pass.tier.running.load(Ordering::Acquire));
@@ -1660,6 +2178,211 @@ pub(super) mod tests {
             );
             assert!(!pass.tier.take_forecast_intervention());
         }
+    }
+
+    #[test]
+    fn filesystem_recovery_revokes_a_paused_pass_without_another_tick() {
+        for failure in ["device_alias", "unresolved_descendant", "healthy_peer"] {
+            let mut pass = PausedPass::new(PressureLevel::Red);
+            let base = pass.root.join("rch");
+            let device = identity_for_path(&base, true).unwrap().device_id;
+            let recovery = Arc::clone(&pass.tier.recovery_holds);
+            let stop = Arc::clone(&pass.tier.stop);
+            let failed_at = Instant::now();
+            let (failed_path, failed_device) = match failure {
+                "device_alias" => (pass.root.join("another-alias"), Some(device)),
+                "unresolved_descendant" => (base.join("clean/tree"), None),
+                "healthy_peer" => (pass.root.join("other-filesystem"), Some(device ^ 1)),
+                _ => unreachable!(),
+            };
+            assert!(recovery.note_failure(&failed_path, failed_device, failed_at));
+            let cancelled = failure != "healthy_peer";
+            assert_eq!(stop.load(Ordering::Acquire), cancelled, "{failure}");
+            if cancelled {
+                if failed_device.is_none() {
+                    assert!(recovery.resolve_path(&failed_path, failed_at, device));
+                }
+                assert!(recovery.release(recovery.generation(device)));
+                assert!(
+                    stop.load(Ordering::Acquire),
+                    "recovery must not revive a worker holding old evidence"
+                );
+            }
+            pass.release();
+            pass.wait_for_exit();
+            assert!(!pass.tier.running.load(Ordering::Acquire));
+            assert_eq!(
+                calls(&pass.root)
+                    .iter()
+                    .any(|call| call.contains("--execute")),
+                !cancelled,
+                "{failure}",
+            );
+
+            if cancelled {
+                let platform: Arc<dyn Platform> = Arc::new(MockPlatform::healthy());
+                pass.tier.start_pass(
+                    Instant::now(),
+                    &pass.config,
+                    &platform,
+                    vec![DueBase {
+                        identity: identity_for_path(&base, true).unwrap(),
+                        base,
+                        mount: PathBuf::from("/"),
+                        level: PressureLevel::Red,
+                        min_idle: min_idle_for(PressureLevel::Red).unwrap(),
+                    }],
+                    fake_rch(&pass.root),
+                    &pass.logger.handle,
+                );
+                pass.wait_for_exit();
+                assert!(!pass.tier.running.load(Ordering::Acquire));
+                assert!(
+                    calls(&pass.root)
+                        .iter()
+                        .any(|call| call.ends_with("--project=clean --execute")),
+                    "successful recovery must permit a newly admitted pass: {failure}",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn filesystem_recovery_cancels_an_executing_rch_child_without_a_tick() {
+        let mut pass = PausedPass::new(PressureLevel::Red);
+        // Both dry runs have finished. The next invocation is the actual
+        // --execute; replacing the stand-in here lets it announce that entry
+        // and then block as one child, with no grandchildren holding pipes.
+        script_runner(
+            &pass.root,
+            &format!(
+                "#!/bin/sh\necho \"$*\" >> '{root}/calls.log'\n: > '{root}/executing'\nexec sleep 30\n",
+                root = pass.root.display(),
+            ),
+        );
+        pass.release();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !pass.root.join("executing").exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(pass.root.join("executing").exists());
+        assert!(pass.tier.running.load(Ordering::Acquire));
+        let device = identity_for_path(&pass.root.join("rch"), true)
+            .unwrap()
+            .device_id;
+        assert!(pass.tier.recovery_holds.note_failure(
+            &pass.root.join("different-alias"),
+            Some(device),
+            Instant::now(),
+        ));
+        assert!(pass.tier.stop.load(Ordering::Acquire));
+        // The runner's own timeout is ten seconds. Exit before that timeout
+        // proves the child saw recovery, rather than eventually timing out.
+        let cancelled_by = Instant::now() + Duration::from_secs(5);
+        while pass.tier.running.load(Ordering::Acquire) && Instant::now() < cancelled_by {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            !pass.tier.running.load(Ordering::Acquire),
+            "native recovery must kill the child before its 30-second sleep ends",
+        );
+        assert_eq!(calls(&pass.root).len(), 3);
+    }
+
+    #[test]
+    fn recovery_arriving_during_admission_defers_without_spending_a_pass() {
+        let mut probe = BlockedAdmission::new();
+        let recovery = Arc::clone(&probe.tier.recovery_holds);
+        let device = identity_for_path(&probe.base, true).unwrap().device_id;
+        recovery.note_failure(
+            &probe.base.with_extension("alias"),
+            Some(device),
+            Instant::now(),
+        );
+        probe.finish_probe();
+        probe.tick(
+            probe.started + Duration::from_secs(1),
+            &mount_at(PressureLevel::Critical),
+        );
+        assert!(probe.tier.probe.is_none());
+        assert!(!probe.tier.running.load(Ordering::Acquire));
+        assert!(probe.tier.last_run.is_empty());
+        assert!(recovery.release(recovery.generation(device)));
+
+        let retry = probe.started + PROBE_INTERVAL + Duration::from_secs(2);
+        probe.tick(retry, &mount_at(PressureLevel::Red));
+        probe.finish_probe();
+        probe.tick(
+            retry + Duration::from_secs(1),
+            &mount_at(PressureLevel::Red),
+        );
+        assert!(probe.tier.started_since(&probe.base, retry));
+        assert_eq!(probe.platform.fs_probes.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn base_replacement_during_admission_cannot_borrow_its_old_device() {
+        let mut probe = BlockedAdmission::new();
+        let admitted = identity_for_path(&probe.base, true).unwrap();
+        fs::rename(&probe.base, probe.base.with_extension("retained")).unwrap();
+        fs::create_dir(&probe.base).unwrap();
+        assert_ne!(identity_for_path(&probe.base, true).unwrap(), admitted);
+        probe.finish_probe();
+        probe.tick(
+            probe.started + Duration::from_secs(1),
+            &mount_at(PressureLevel::Critical),
+        );
+        assert!(probe.tier.probe.is_none());
+        assert!(probe.tier.last_run.is_empty());
+        assert!(!probe.tier.running.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn held_admission_leaves_a_healthy_base_available_without_spending_its_cooldown() {
+        let (_dir, root) = scratch();
+        let held = root.join("held");
+        let healthy = root.join("healthy");
+        fs::create_dir(&held).unwrap();
+        fs::create_dir(&healthy).unwrap();
+        fs::write(root.join("plan.json"), plan(&[])).unwrap();
+        let recovery = Arc::new(RecoveryHolds::default());
+        recovery.note_failure(&held.join("unresolved/tree"), None, Instant::now());
+        let mut tier = RchStagingTier::default().with_recovery_holds(recovery);
+        let config = Config::default();
+        let platform: Arc<dyn Platform> = Arc::new(MockPlatform::healthy());
+        let logger = Logger::new();
+        let started = Instant::now();
+        tier.start_pass(
+            started,
+            &config,
+            &platform,
+            [&held, &healthy]
+                .into_iter()
+                .map(|base| DueBase {
+                    identity: identity_for_path(base, true).unwrap(),
+                    base: base.clone(),
+                    mount: PathBuf::from("/"),
+                    level: PressureLevel::Red,
+                    min_idle: min_idle_for(PressureLevel::Red).unwrap(),
+                })
+                .collect(),
+            fake_rch(&root),
+            &logger.handle,
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while tier.running.load(Ordering::Acquire) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!tier.running.load(Ordering::Acquire));
+        assert!(!tier.last_run.contains_key(&held));
+        assert!(tier.started_since(&healthy, started));
+        assert_eq!(
+            calls(&root),
+            [format!(
+                "--json cache clean --older=48h --base={}",
+                healthy.display(),
+            )],
+        );
     }
 
     #[test]
@@ -2044,6 +2767,7 @@ pub(super) mod tests {
         changed.scanner.excluded_paths.push(pass.root.join("rch"));
         pass.tick(&changed, &mount_at(PressureLevel::Red), ActiveMode::Enforce);
         assert!(pass.tier.stop.load(Ordering::Acquire));
+        assert_eq!(pass.tier.stop_reason(), Some("config_changed"));
         let calls = pass.finish();
         assert_eq!(calls.len(), 2, "{calls:?}");
         assert!(calls.iter().all(|call| !call.contains("--execute")));
@@ -2069,6 +2793,15 @@ pub(super) mod tests {
                 old_stop.load(Ordering::Acquire),
                 "{admitted:?} -> {recovered:?}"
             );
+            assert_eq!(
+                pass.tier.stop_reason(),
+                Some(if recovered.is_some() {
+                    "level_eased"
+                } else {
+                    "mount_absent"
+                }),
+                "{admitted:?} -> {recovered:?}"
+            );
             assert!(pass.tier.running.load(Ordering::Acquire));
 
             // A bounce back to the old level does not restore authority to
@@ -2082,6 +2815,60 @@ pub(super) mod tests {
         }
     }
 
+    /// bd-ayby: a revoked pass's log line says why it stopped (the first
+    /// reason wins) and how long the base ran.
+    #[test]
+    fn a_revoked_pass_logs_why_it_stopped_and_how_long_it_ran() {
+        let mut pass = PausedPass::new(PressureLevel::Red);
+        let config = pass.config.clone();
+        let elsewhere =
+            HashMap::from([(PathBuf::from("/unrelated"), (PressureLevel::Critical, 1.0))]);
+        pass.tick(&config, &elsewhere, ActiveMode::Enforce);
+        pass.tick(
+            &config,
+            &mount_at(PressureLevel::Green),
+            ActiveMode::Enforce,
+        );
+        assert_eq!(
+            pass.tier.stop_reason(),
+            Some("mount_absent"),
+            "first reason wins"
+        );
+        pass.release();
+        pass.wait_for_exit();
+        let log = pass.logger.read_log();
+        let stopped = log.find("s; stopped: mount_absent").expect(&log);
+        let ran = log[..stopped].rfind("; ran ").expect(&log);
+        assert!(
+            log[ran + "; ran ".len()..stopped]
+                .bytes()
+                .all(|byte| byte.is_ascii_digit()),
+            "{log}"
+        );
+    }
+
+    #[test]
+    fn pass_line_names_wall_time_and_any_stop() {
+        let line = |stopped, reason| {
+            pass_line(
+                "base=/b".to_string(),
+                Duration::from_millis(61_900),
+                stopped,
+                reason,
+            )
+        };
+        assert_eq!(line(false, None), "base=/b; ran 61s");
+        assert_eq!(line(false, Some("config_changed")), "base=/b; ran 61s");
+        assert_eq!(
+            line(true, Some("level_eased")),
+            "base=/b; ran 61s; stopped: level_eased"
+        );
+        assert_eq!(
+            line(true, None),
+            "base=/b; ran 61s; stopped: policy_or_recovery_hold"
+        );
+    }
+
     #[test]
     fn unchanged_scope_and_sustained_or_worsening_pressure_still_execute() {
         for (admitted, current) in [
@@ -2093,6 +2880,7 @@ pub(super) mod tests {
             pass.tier.update_config(&config);
             pass.tick(&config, &mount_at(current), ActiveMode::Enforce);
             assert!(!pass.tier.stop.load(Ordering::Acquire));
+            assert_eq!(pass.tier.stop_reason(), None);
             let calls = pass.finish();
             assert_eq!(calls.len(), 3, "{calls:?}");
             assert!(calls[2].ends_with("--project=clean --execute"), "{calls:?}");
@@ -2117,6 +2905,7 @@ pub(super) mod tests {
             let config = pass.config.clone();
             pass.tick(&config, &mount_at(PressureLevel::Red), mode);
             assert!(pass.tier.stop.load(Ordering::Acquire), "{mode:?}");
+            assert_eq!(pass.tier.stop_reason(), Some("not_enforcing"), "{mode:?}");
             let calls = pass.finish();
             assert_eq!(calls.len(), 2, "{mode:?}: {calls:?}");
             assert!(calls.iter().all(|call| !call.contains("--execute")));
@@ -2187,6 +2976,7 @@ pub(super) mod tests {
                 removed_count: 2,
                 removed_bytes: 9,
                 failed: vec!["/x".to_string()],
+                removed: None,
             }
         );
 
@@ -2194,6 +2984,111 @@ pub(super) mod tests {
         assert!(parse::<Plan>(failed.as_bytes()).unwrap_err().contains("E1"));
         assert!(parse::<Plan>(br#"{"success": true}"#).is_err());
         assert!(parse::<Plan>(b"Dry run over 1 base(s)").is_err());
+    }
+
+    #[test]
+    fn journal_uses_execute_paths_even_when_the_plan_had_the_same_count() {
+        let mut pass = PausedPass::new(PressureLevel::Red);
+        // Both dry runs have returned clean/tree. The fake executor now
+        // reports a different removal, as can happen at the age boundary.
+        let removed = pass.root.join("rch/clean/aged-in");
+        fs::write(
+            pass.root.join("outcome-clean.json"),
+            envelope(&json!({
+                "removed_count": 1,
+                "removed_bytes": 512,
+                "removed": [{"path": removed, "size_bytes": 512}],
+            })),
+        )
+        .unwrap();
+        pass.release();
+        pass.wait_for_exit();
+        let log = pass.logger.read_log();
+        assert!(log.contains("removed_path="), "{log}");
+        assert!(log.contains("clean/aged-in"), "{log}");
+        assert!(log.contains("size_bytes=512"), "{log}");
+        assert!(!log.contains("clean/tree"), "{log}");
+        assert!(!log.contains("plan_path="), "{log}");
+    }
+
+    #[test]
+    fn no_execution_details_or_contradictory_details_only_label_the_plan() {
+        let fresh: Plan = parse(
+            plan(&[
+                (Path::new("/base/project/idle"), 5, 80, "prune"),
+                (Path::new("/base/project/recent"), 6, 47, "keep_recent"),
+            ])
+            .as_bytes(),
+        )
+        .unwrap();
+        for details in [
+            json!(null),
+            json!(["/base/project/failed"]),
+            json!(["/base/project/a", "/base/project/b"]),
+            json!([{"path": "/base/project/a", "size_bytes": 8}]),
+            json!([{"unknown": true}]),
+        ] {
+            let outcome: Outcome = parse(
+                envelope(&json!({
+                    "removed_count": 1,
+                    "removed_bytes": 5,
+                    "failed": ["/base/project/failed"],
+                    "removed_paths": details,
+                }))
+                .as_bytes(),
+            )
+            .unwrap();
+            let mut report = BaseReport::default();
+            report.record_execution(OsStr::new("project"), &fresh, &outcome);
+            let line = report.summary(
+                Path::new("/base"),
+                PressureLevel::Red,
+                Duration::from_hours(48),
+            );
+            assert!(line.contains("removals_without_paths=1"), "{line}");
+            assert!(
+                line.contains("removed_count=1 plan_path=\"/base/project/idle\""),
+                "{line}"
+            );
+            assert!(!line.contains("removed_path="), "{line}");
+            assert!(!line.contains("/recent"), "{line}");
+            assert_eq!(report.failed_trees, 1);
+        }
+    }
+
+    #[test]
+    fn audit_escapes_names_and_bounds_the_whole_pass_by_names_and_bytes() {
+        let mut audit = TreeAudit::default();
+        let plan = Plan { entries: vec![] };
+        let names: Vec<_> = (0..=MAX_AUDIT_PATHS)
+            .map(|index| format!("/p/t{index}\n\x1b[31m"))
+            .collect();
+        let mut outcome = Outcome {
+            removed_count: names.len() as u64,
+            removed_bytes: 800,
+            removed: Some(json!(names)),
+            ..Outcome::default()
+        };
+        audit.record(OsStr::new("bad\nname"), &plan, &outcome);
+        audit.record(OsStr::new("again"), &plan, &outcome);
+        let mut line = String::new();
+        audit.append_summary(&mut line);
+        assert_eq!(line.matches("removed_path=").count(), MAX_AUDIT_PATHS);
+        assert_eq!(audit.omitted_removed, MAX_AUDIT_PATHS + 2);
+        assert!(line.contains("omitted_removed_paths="));
+        assert!(!line.chars().any(char::is_control));
+
+        let mut audit = TreeAudit::default();
+        outcome.removed_count = 2;
+        outcome.removed = Some(json!([
+            format!("/p/{}", "\n".repeat(MAX_AUDIT_BYTES / 2)),
+            "/p/ok"
+        ]));
+        audit.record(OsStr::new("p"), &plan, &outcome);
+        assert_eq!(audit.omitted_removed, 1);
+        assert_eq!(audit.names, 1);
+        assert!(audit.detail.contains("/p/ok"));
+        assert!(audit.detail.len() <= MAX_AUDIT_BYTES);
     }
 
     #[test]
@@ -2256,9 +3151,13 @@ pub(super) mod tests {
             envelope(&json!({"removed_count": 1, "removed_bytes": 1u64 << 30, "failed": []})),
         )
         .unwrap();
+        // A refused project falls back to tree-by-tree runs, which name each
+        // tree ("projects") as the project: they list nothing here.
+        fs::write(root.join("plan-projects.json"), plan(&[])).unwrap();
 
         let report = run_base(
             &base,
+            identity_for_path(&base, true).unwrap(),
             min_idle,
             &config,
             &platform,
@@ -2272,6 +3171,12 @@ pub(super) mod tests {
         assert_eq!(report.projects, 1, "{summary}");
         assert_eq!(report.removed_count, 1);
         assert_eq!(report.removed_bytes, 1 << 30);
+        assert!(summary.contains("removals_without_paths=1"), "{summary}");
+        assert!(
+            summary.contains(&format!("plan_path=\"{}\"", tree_of("clean").display())),
+            "{summary}"
+        );
+        assert!(!summary.contains("removed_path="), "{summary}");
         let left: Vec<(&str, usize)> = report.left.iter().map(|(k, v)| (*k, *v)).collect();
         assert_eq!(
             left,
@@ -2302,6 +3207,118 @@ pub(super) mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
+    fn a_refused_tree_no_longer_keeps_its_idle_siblings() {
+        // bd-rizv: rch files every off-root build under one project id. A
+        // marker committed inside one copy of a repo kept them all.
+        let (_temp, root) = scratch();
+        let base = root.join("rch");
+        let min_idle = Duration::from_hours(24);
+        let offroot = base.join("offroot");
+        let names = ["aa11", "bb22", "cc33", "dd44"];
+        for name in names {
+            tree(&offroot.join(name));
+        }
+        // A fixture marker deep in one copy; a live file in another.
+        let fixture = offroot.join("bb22/repo/tests/fixtures/x");
+        fs::create_dir_all(&fixture).unwrap();
+        fs::write(fixture.join(".sbh-protect"), "").unwrap();
+        let platform = MockPlatform::healthy().with_open_file(OpenFile {
+            pid: 4242,
+            path: offroot.join("cc33/repo/src/lib.rs"),
+            fd: Some(3),
+            kind: OpenFileKind::Regular,
+            mode: OpenFileMode::Read,
+        });
+        let runner = fake_rch(&root);
+        let trees: Vec<PathBuf> = names.iter().map(|name| offroot.join(name)).collect();
+        let listed: Vec<(&Path, u64, u64, &str)> = trees
+            .iter()
+            .map(|path| (path.as_path(), 1 << 30, 40, "prune"))
+            .collect();
+        fs::write(root.join("plan.json"), plan(&listed)).unwrap();
+        fs::write(root.join("plan-offroot.json"), plan(&listed)).unwrap();
+        for (name, path) in names.iter().zip(&trees) {
+            let repo = path.join("repo");
+            let own = if *name == "dd44" {
+                // Something under this tree is recent: not a whole-tree prune.
+                plan(&[
+                    (repo.as_path(), 1 << 30, 40, "prune"),
+                    (path.join("x").as_path(), 1, 0, "keep_recent"),
+                ])
+            } else {
+                plan(&[(repo.as_path(), 1 << 30, 40, "prune")])
+            };
+            fs::write(root.join(format!("plan-offroot.{name}.json")), own).unwrap();
+            fs::write(
+                root.join(format!("outcome-offroot.{name}.json")),
+                envelope(&json!({"removed_count": 1, "removed_bytes": 1u64 << 30, "failed": []})),
+            )
+            .unwrap();
+        }
+
+        let report = run_base(
+            &base,
+            identity_for_path(&base, true).unwrap(),
+            min_idle,
+            &Config::default(),
+            &platform,
+            &runner,
+            &AtomicBool::new(false),
+        );
+        let summary = report.summary(&base, PressureLevel::Critical, min_idle);
+        assert_eq!(report.error, None, "{summary}");
+        assert_eq!(report.removed_count, 1, "{summary}");
+        assert_eq!(report.split_projects, 1, "{summary}");
+        assert!(
+            summary.contains("project=\"offroot\" removed_count=1 plan_path="),
+            "{summary}"
+        );
+        assert!(summary.contains("offroot/aa11/repo"), "{summary}");
+        assert!(!summary.contains("offroot/bb22"), "{summary}");
+        let left: Vec<(&str, usize)> = report.left.iter().map(|(k, v)| (*k, *v)).collect();
+        assert_eq!(left, [("protected", 1)], "{summary}");
+        let kept: Vec<(&str, usize)> = report.trees_kept.iter().map(|(k, v)| (*k, *v)).collect();
+        assert_eq!(
+            kept,
+            [("in_use", 1), ("protected", 1), ("tree_not_idle", 1)],
+            "{summary}"
+        );
+        assert!(
+            summary.contains("pruned tree by tree in 1 project(s)"),
+            "{summary}"
+        );
+
+        let calls = calls(&root);
+        let executed: Vec<&String> = calls.iter().filter(|c| c.contains("--execute")).collect();
+        assert_eq!(executed.len(), 1, "{calls:#?}");
+        assert_eq!(
+            *executed[0],
+            format!(
+                "--json cache clean --older=24h --base={} --project=aa11 --execute",
+                offroot.display()
+            )
+        );
+        // The whole project was never handed to rch, and the marked copy was
+        // never even dry-run on its own.
+        assert!(
+            !calls
+                .iter()
+                .any(|c| c.contains("--project=offroot --execute"))
+        );
+        assert!(
+            !calls.iter().any(|c| c.contains("--project=bb22")),
+            "{calls:#?}"
+        );
+        for name in names {
+            assert!(
+                offroot.join(name).join("repo/src/lib.rs").exists(),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
     fn a_failed_or_unreadable_dry_run_prunes_nothing() {
         let (_temp, root) = scratch();
         let base = root.join("rch");
@@ -2310,6 +3327,7 @@ pub(super) mod tests {
         let run = |runner: &RchRunner| {
             run_base(
                 &base,
+                identity_for_path(&base, true).unwrap(),
                 Duration::from_hours(24),
                 &Config::default(),
                 &MockPlatform::healthy(),
@@ -2386,7 +3404,7 @@ pub(super) mod tests {
     struct Logger {
         handle: ActivityLoggerHandle,
         join: Option<std::thread::JoinHandle<()>>,
-        _dir: tempfile::TempDir,
+        dir: tempfile::TempDir,
     }
 
     impl Logger {
@@ -2409,8 +3427,19 @@ pub(super) mod tests {
             Self {
                 handle,
                 join: Some(join),
-                _dir: dir,
+                dir,
             }
+        }
+    }
+
+    impl Logger {
+        /// Flush and stop the writer, then read everything it wrote.
+        fn read_log(&mut self) -> String {
+            self.handle.shutdown();
+            if let Some(join) = self.join.take() {
+                let _ = join.join();
+            }
+            fs::read_to_string(self.dir.path().join("activity.jsonl")).unwrap_or_default()
         }
     }
 
@@ -2424,6 +3453,107 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn rch_version_reads_the_cli_version_line() {
+        assert_eq!(
+            rch_version("rch 2.1.40 (commit 0998b2d04696)\n"),
+            Some((2, 1, 40))
+        );
+        assert_eq!(
+            rch_version("rch 2.1.37 (commit 550f62e7f4d9)"),
+            Some((2, 1, 37))
+        );
+        assert_eq!(rch_version("rch 10.0.3-rc1"), Some((10, 0, 3)));
+        for text in [
+            "rch-wkr 2.1.40 (commit x)",
+            "rch 2.1",
+            "rch two",
+            "",
+            "{\"entries\": []}",
+        ] {
+            assert_eq!(rch_version(text), None, "{text:?}");
+        }
+        assert!((2, 1, 37) < MIN_CUSTODY_RCH && MIN_CUSTODY_RCH <= (2, 1, 38));
+        assert!((2, 2, 0) > MIN_CUSTODY_RCH, "a later minor release");
+        assert!((1, 99, 99) < MIN_CUSTODY_RCH, "an earlier major release");
+    }
+
+    /// bd-ttxc: rch before 2.1.38 plans source-content containers and
+    /// retention-held trees as ordinary staging, and its `--execute` removes
+    /// them. Such an rch is never admitted, so it never runs a dry run or an
+    /// `--execute`; 2.1.38 and later are admitted as before.
+    #[test]
+    fn an_rch_that_predates_source_custody_never_runs() {
+        let (_temp, root) = scratch();
+        let base = root.join("rch");
+        let path = base.join("clean/tree");
+        tree(&path);
+        let logger = Logger::new();
+        let platform: Arc<dyn Platform> = Arc::new(MockPlatform::healthy());
+        let red = HashMap::from([(PathBuf::from("/"), (PressureLevel::Red, 0.8))]);
+        let calls_log = root.join("calls.log");
+        let stand_in = |version: &str| {
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = --version ]; then echo '{version}'; exit 0; fi\n\
+                 echo \"$*\" >> '{log}'\nexit 1\n",
+                log = calls_log.display()
+            )
+        };
+        let admitted = |line: &str| {
+            let (_dir, binary) = trusted_rch(&stand_in(line));
+            let mut config = Config::default();
+            config.scanner.rch_staging_bases = vec![base.clone()];
+            config.scanner.rch_binary = Some(binary);
+            let resolved = RchRunner::resolve(&config, &AtomicBool::new(false));
+            let mut tier = RchStagingTier::default();
+            let now = Instant::now();
+            tick_through_probe(
+                &mut tier,
+                now,
+                &config,
+                &platform,
+                &red,
+                ActiveMode::Enforce,
+                &logger.handle,
+            );
+            let started = tier.started_since(&base, now);
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while tier.running.load(Ordering::Acquire) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            (resolved.map(|_| ()), started)
+        };
+
+        for old in [
+            "rch 2.1.37 (commit 550f62e7f4d9)",
+            "rch 1.0.58",
+            "not rch at all",
+        ] {
+            let (resolved, started) = admitted(old);
+            let why = resolved.expect_err(old);
+            assert!(
+                why.contains("--version printed") || why.contains("prunes source-custody trees"),
+                "{old}: {why}"
+            );
+            assert!(!started, "{old}");
+        }
+        assert!(
+            !calls_log.exists(),
+            "a refused rch ran: {:?}",
+            fs::read_to_string(&calls_log)
+        );
+        let (resolved, started) = admitted("rch 2.1.37 (commit 550f62e7f4d9)");
+        assert!(resolved.unwrap_err().contains("is rch 2.1.37"));
+        assert!(!started);
+
+        for current in ["rch 2.1.38 (commit b)", "rch 2.1.40 (commit 0998b2d04696)"] {
+            let (resolved, started) = admitted(current);
+            assert_eq!(resolved, Ok(()), "{current}");
+            assert!(started, "{current}");
+        }
+        assert!(calls_log.exists(), "an admitted rch runs its dry run");
+    }
+
+    #[test]
     fn a_pass_starts_only_in_enforce_mode_under_pressure_with_a_trusted_rch() {
         let (_temp, root) = scratch();
         let base = root.join("rch");
@@ -2434,9 +3564,10 @@ pub(super) mod tests {
         let yellow = HashMap::from([(PathBuf::from("/"), (PressureLevel::Yellow, 0.3))]);
         let mut config = Config::default();
         config.scanner.rch_staging_bases = vec![base.clone()];
-        // Trusted and present everywhere; as rch it fails, which is enough to
-        // see a pass start.
-        config.scanner.rch_binary = Some(PathBuf::from("/usr/bin/false"));
+        // Trusted and custody-aware; as rch it fails, which is enough to see
+        // a pass start.
+        let (_rch_dir, binary) = trusted_rch(&failing_rch("2.1.40"));
+        config.scanner.rch_binary = Some(binary);
 
         let starts = |config: &Config, mounts: &HashMap<_, _>, mode| {
             let mut tier = RchStagingTier::default();

@@ -1015,6 +1015,22 @@ impl Default for CompressConfig {
     }
 }
 
+/// Most walker threads the default gives a host.
+///
+/// A walk is syscall-bound, and past a few threads the kernel's shared
+/// locks cost more than the threads gain. Measured on a 64-thread host
+/// (2026-12-09, 60,913 directories, the same scan): 1 thread 21.5 CPU-s in
+/// 21.5 s, 4 threads 25.1 CPU-s in 12.9 s, 8 threads 30.4 CPU-s in 11.5 s,
+/// 32 threads (the old `nproc / 2`) 68.9 CPU-s in 11.2 s. Under the daemon's
+/// CPU budget the extra threads only shrank how far a pass got.
+pub const MAX_DEFAULT_SCANNER_PARALLELISM: usize = 8;
+
+fn default_scanner_parallelism() -> usize {
+    std::thread::available_parallelism()
+        .map_or(2, |n| n.get().saturating_div(2).max(1))
+        .min(MAX_DEFAULT_SCANNER_PARALLELISM)
+}
+
 /// The rch staging bases the daemon prunes by default.
 ///
 /// This is where rch workers on this fleet stage synced sources
@@ -1520,8 +1536,7 @@ impl Default for ScannerConfig {
             rch_binary: None,
             min_file_age_minutes: 5,
             max_depth: 10,
-            parallelism: std::thread::available_parallelism()
-                .map_or(2, |n| n.get().saturating_div(2).max(1)),
+            parallelism: default_scanner_parallelism(),
             follow_symlinks: false,
             cross_devices: false,
             dry_run: false,
@@ -2777,7 +2792,14 @@ impl Config {
         let normalized: BTreeMap<String, BallastVolumeOverride> = old_overrides
             .into_iter()
             .map(|(k, v)| {
-                let key = strip_trailing_separator(&k).to_string();
+                // Older normalization serialized the Unix root as an empty
+                // key. Restore it before trimming; BTreeMap order ensures an
+                // explicit "/" override takes precedence over that legacy key.
+                let key = if k.is_empty() {
+                    "/".to_owned()
+                } else {
+                    strip_trailing_separator(&k).to_string()
+                };
                 (key, v)
             })
             .collect();
@@ -4014,6 +4036,9 @@ fn parse_env_bool(name: &str, raw: &str) -> Result<bool> {
 }
 
 fn strip_trailing_separator(s: &str) -> &str {
+    if s == "/" {
+        return s;
+    }
     s.strip_suffix('/')
         .or_else(|| s.strip_suffix('\\'))
         .unwrap_or(s)
@@ -6064,6 +6089,64 @@ mod tests {
         };
         assert!(!cfg.is_volume_enabled("/tmp"));
         assert!(cfg.is_volume_enabled("/data"));
+    }
+
+    #[test]
+    fn ballast_root_volume_override_survives_normalization_and_roundtrip() {
+        let mut cfg = Config::default();
+        cfg.ballast.overrides.insert(
+            "/".to_owned(),
+            super::BallastVolumeOverride {
+                enabled: false,
+                file_count: Some(3),
+                file_size_bytes: Some(12_288),
+            },
+        );
+        // The native owner may be root before configuration is serialized.
+        assert_eq!(cfg.ballast.effective_file_count("/"), 3);
+        assert_eq!(cfg.ballast.effective_file_size_bytes("/"), 12_288);
+        assert!(!cfg.ballast.is_volume_enabled("/"));
+
+        cfg.normalize_paths();
+        assert!(cfg.ballast.overrides.contains_key("/"));
+        assert!(!cfg.ballast.overrides.contains_key(""));
+        let encoded = toml::to_string(&cfg).unwrap();
+        let mut decoded: Config = toml::from_str(&encoded).unwrap();
+        decoded.normalize_paths();
+        assert_eq!(decoded.ballast, cfg.ballast);
+        assert_eq!(decoded.ballast.effective_file_count("/"), 3);
+        assert!(!decoded.ballast.is_volume_enabled("/"));
+    }
+
+    #[test]
+    fn ballast_root_volume_override_restores_previously_serialized_empty_key() {
+        let mut cfg = Config::default();
+        cfg.ballast.overrides.insert(
+            String::new(),
+            super::BallastVolumeOverride {
+                enabled: false,
+                file_count: Some(3),
+                file_size_bytes: Some(12_288),
+            },
+        );
+        cfg.normalize_paths();
+        assert!(cfg.ballast.overrides.contains_key("/"));
+        assert!(!cfg.ballast.overrides.contains_key(""));
+        assert_eq!(cfg.ballast.effective_file_count("/"), 3);
+        assert_eq!(cfg.ballast.effective_file_size_bytes("/"), 12_288);
+        assert!(!cfg.ballast.is_volume_enabled("/"));
+
+        cfg.ballast.overrides.insert(
+            String::new(),
+            super::BallastVolumeOverride {
+                file_count: Some(1),
+                ..super::BallastVolumeOverride::default()
+            },
+        );
+        cfg.normalize_paths();
+        assert_eq!(cfg.ballast.effective_file_count("/"), 3);
+        assert!(!cfg.ballast.is_volume_enabled("/"));
+        assert_eq!(cfg.ballast.overrides.len(), 1);
     }
 
     #[test]

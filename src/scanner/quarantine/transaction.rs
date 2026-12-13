@@ -255,23 +255,45 @@ impl Directory {
         Err(unsupported())
     }
 
-    pub(super) fn write_new_json(&self, name: &OsStr, value: &impl Serialize) -> io::Result<()> {
-        child_name(name)?;
-        let bytes = serde_json::to_vec_pretty(value)?;
+    pub(super) fn write_new_json<E>(
+        &self,
+        name: &OsStr,
+        value: &impl Serialize,
+        failure: impl Fn(io::Error) -> E,
+    ) -> std::result::Result<(), E> {
+        child_name(name).map_err(&failure)?;
+        let bytes = serde_json::to_vec_pretty(value)
+            .map_err(io::Error::from)
+            .map_err(&failure)?;
         if bytes.len() as u64 > MAX_RECORD_BYTES {
-            return Err(invalid("quarantine metadata exceeds the size limit"));
+            return Err(failure(invalid(
+                "quarantine metadata exceeds the size limit",
+            )));
         }
         #[cfg(unix)]
         {
             use rustix::fs::{Mode, OFlags, fstat, openat};
-            let mut file = File::from(openat(
-                &self.file,
-                name,
-                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                Mode::RUSR | Mode::WUSR,
-            )?);
-            let identity = Identity::of(&fstat(&file)?);
-            let result = file.write_all(&bytes).and_then(|()| file.sync_all());
+            let mut file = File::from(
+                openat(
+                    &self.file,
+                    name,
+                    OFlags::WRONLY
+                        | OFlags::CREATE
+                        | OFlags::EXCL
+                        | OFlags::NOFOLLOW
+                        | OFlags::CLOEXEC,
+                    Mode::RUSR | Mode::WUSR,
+                )
+                .map_err(io::Error::from)
+                .map_err(&failure)?,
+            );
+            let identity = Identity::of(&fstat(&file).map_err(io::Error::from).map_err(&failure)?);
+            // Capture and publish native failure before even the bounded
+            // best-effort cleanup can block on this failing filesystem.
+            let result = file
+                .write_all(&bytes)
+                .and_then(|()| file.sync_all())
+                .map_err(failure);
             if result.is_err()
                 && self
                     .inspect(name)
@@ -282,7 +304,7 @@ impl Directory {
             result
         }
         #[cfg(not(unix))]
-        Err(unsupported())
+        Err(failure(unsupported()))
     }
 
     /// Add an exclusive, descriptor-relative hard-link witness to an already
@@ -637,7 +659,16 @@ mod tests {
             let replacement = write_source(&source, directory, b"unscanned replacement");
 
             let error = store
-                .quarantine_checked(&source, &expected, "move", 15, Duration::ZERO, None, None)
+                .quarantine_checked(
+                    &source,
+                    &expected,
+                    "move",
+                    15,
+                    Duration::ZERO,
+                    None,
+                    None,
+                    None,
+                )
                 .unwrap_err();
 
             assert!(
@@ -659,6 +690,64 @@ mod tests {
     }
 
     #[test]
+    fn quarantine_recovery_precedes_cleanup_and_keeps_the_native_timestamp() {
+        use crate::scanner::quarantine::{
+            QuarantineUnavailable, TransferFailurePoint, with_transfer_error,
+        };
+        use std::cell::RefCell;
+        use std::time::Instant;
+
+        for errno in [libc::EROFS, libc::ENOSPC] {
+            let temp = tempfile::tempdir().unwrap();
+            let store = QuarantineStore::under(temp.path());
+            let source = temp.path().join("artifact");
+            fs::write(&source, b"admitted source").unwrap();
+            let metadata = fs::symlink_metadata(&source).unwrap();
+            let observed = RefCell::new(Vec::new());
+            let recover = |failure: &crate::scanner::quarantine::QuarantineRecoveryFailure| {
+                // Observe the native transaction boundary: recovery must be
+                // published before best-effort cleanup removes its evidence.
+                assert!(store.root().join("move.pending").exists());
+                assert!(store.root().join("move.intact").exists());
+                observed.borrow_mut().push(failure.clone());
+            };
+            let started = Instant::now();
+            let error =
+                with_transfer_error(&source, TransferFailurePoint::PrepareSync, errno, || {
+                    store.quarantine_checked(
+                        &source,
+                        &metadata,
+                        "move",
+                        15,
+                        Duration::ZERO,
+                        None,
+                        None,
+                        Some(&recover),
+                    )
+                })
+                .unwrap_err();
+            let QuarantineUnavailable::FilesystemFailure {
+                errno: captured_errno,
+                failed_at,
+                recovery_cause,
+                ..
+            } = error
+            else {
+                panic!("native failure lost its typed evidence: {error}");
+            };
+            assert_eq!(captured_errno, errno);
+            let observed = observed.borrow();
+            assert_eq!(observed.len(), 1);
+            assert_eq!(observed[0].failed_at, failed_at);
+            assert_eq!(Some(observed[0].cause), recovery_cause);
+            assert!(failed_at >= started && failed_at <= Instant::now());
+            assert!(!store.root().join("move.pending").exists());
+            assert!(!store.root().join("move.intact").exists());
+            assert_eq!(fs::read(&source).unwrap(), b"admitted source");
+        }
+    }
+
+    #[test]
     fn quarantine_keeps_the_admitted_source_during_store_preparation() {
         use std::os::unix::fs::MetadataExt;
         for (directory, replace) in [(false, false), (false, true), (true, false), (true, true)] {
@@ -676,6 +765,7 @@ mod tests {
                 "move",
                 15,
                 Duration::ZERO,
+                None,
                 None,
                 None,
                 &mut |step| {
@@ -851,6 +941,7 @@ mod tests {
             Duration::ZERO,
             None,
             None,
+            None,
             &mut |step| {
                 if step == TransactionStep::Prepared {
                     fs::rename(store.root(), &saved).unwrap();
@@ -893,6 +984,7 @@ mod tests {
             "move",
             9,
             Duration::ZERO,
+            None,
             None,
             None,
             &mut |step| {
@@ -939,6 +1031,7 @@ mod tests {
             "move",
             15,
             Duration::ZERO,
+            None,
             None,
             None,
             &mut |step| {
