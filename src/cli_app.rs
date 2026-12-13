@@ -16115,7 +16115,13 @@ fn run_lease_watch(_args: &LeaseWatchArgs) -> Result<(), CliError> {
 #[derive(Debug, Clone)]
 struct ScoredScanEntry {
     score: CandidacyScore,
-    trace: ScanTrace,
+    trace: Option<Box<ScanTrace>>,
+}
+
+impl ScoredScanEntry {
+    fn explanation(&self) -> &ScanTrace {
+        self.trace.as_deref().expect("trace requested by --explain")
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -16350,21 +16356,19 @@ fn scan_trace_json(trace: &ScanTrace) -> Value {
 }
 
 fn print_scan_trace(entry: &ScoredScanEntry) {
+    let trace = entry.explanation();
     println!("    {}", entry.score.path.display());
-    println!(
-        "      pattern: {} ({})",
-        entry.trace.pattern_name, entry.trace.category
-    );
-    println!("      mtime: {}", entry.trace.mtime_check);
-    println!("      fd: {}", entry.trace.fd_check);
-    println!("      exec: {}", entry.trace.exec_check);
-    println!("      mmap: {}", entry.trace.mmap_check);
-    println!("      sacred: {}", entry.trace.sacred_overlap_check);
+    println!("      pattern: {} ({})", trace.pattern_name, trace.category);
+    println!("      mtime: {}", trace.mtime_check);
+    println!("      fd: {}", trace.fd_check);
+    println!("      exec: {}", trace.exec_check);
+    println!("      mmap: {}", trace.mmap_check);
+    println!("      sacred: {}", trace.sacred_overlap_check);
     println!(
         "      final: action={}, confidence={:.3}, score={:.2}",
-        entry.trace.final_action, entry.trace.final_confidence, entry.score.total_score
+        trace.final_action, trace.final_confidence, entry.score.total_score
     );
-    if let Some(reason) = &entry.trace.veto_reason {
+    if let Some(reason) = &trace.veto_reason {
         println!("      veto: {reason}");
     }
 }
@@ -16380,12 +16384,19 @@ fn truncate_str(value: &str, max_len: usize) -> String {
     truncated
 }
 
-fn is_report_only_scan_entry(entry: &ScoredScanEntry) -> bool {
-    entry
-        .score
-        .veto_reason
-        .as_deref()
-        .is_some_and(|reason| reason.contains("cleanup rule is report-only"))
+fn report_if_held(score: &CandidacyScore) -> bool {
+    score.classification.pattern_name == SWIFTPM_BUILD_PRODUCTS
+        || score
+            .veto_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("cleanup rule is report-only"))
+}
+
+fn retain_scan_row(score: &CandidacyScore, held: bool, args: &ScanArgs) -> bool {
+    // --top limits display, not the set fed into per-filesystem planning.
+    // A held SwiftPM product or a report-only rule bypasses the score floor.
+    (!held && score.total_score >= args.min_score)
+        || (args.top != 0 && (args.explain || report_if_held(score)))
 }
 
 struct ScanReportRows {
@@ -16401,8 +16412,7 @@ impl ScanReportRows {
 }
 
 fn scan_report_rows(
-    entries: Vec<ScoredScanEntry>,
-    rejections: Vec<WalkRejection>,
+    entries: impl IntoIterator<Item = (ScoredScanEntry, WalkRejection)>,
     min_score: f64,
     top: usize,
     explain: bool,
@@ -16412,10 +16422,9 @@ fn scan_report_rows(
         report_only: Vec::new(),
         rejected: Vec::new(),
     };
-    for (mut entry, rejection) in entries.into_iter().zip(rejections) {
+    for (mut entry, rejection) in entries {
         if rejection != WalkRejection::Admitted {
-            let report_only = is_report_only_scan_entry(&entry)
-                || entry.score.classification.pattern_name == SWIFTPM_BUILD_PRODUCTS;
+            let report_only = report_if_held(&entry.score);
             if report_only || explain {
                 let reason = entry.score.veto_reason.get_or_insert_with(|| {
                     if rejection == WalkRejection::Uncovered {
@@ -16428,8 +16437,10 @@ fn scan_report_rows(
                         "cleanup scope overlaps a vetoed or suspended observation, directly or through an identity alias".into()
                     }
                 });
-                entry.trace.veto_reason = Some(reason.to_string());
-                entry.trace.final_action = "Keep".to_string();
+                if let Some(trace) = &mut entry.trace {
+                    trace.veto_reason = Some(reason.to_string());
+                    trace.final_action = "Keep".to_string();
+                }
                 if report_only {
                     entry.score.decision.action =
                         storage_ballast_helper::scanner::scoring::DecisionAction::Keep;
@@ -16486,7 +16497,10 @@ fn scan_entry_json(entry: &ScoredScanEntry, explain: bool) -> Value {
         },
     });
     if explain && let Some(obj) = item.as_object_mut() {
-        obj.insert("explanation".to_string(), scan_trace_json(&entry.trace));
+        obj.insert(
+            "explanation".to_string(),
+            scan_trace_json(entry.explanation()),
+        );
     }
     item
 }
@@ -16739,9 +16753,8 @@ fn run_scan(cli: &Cli, args: &ScanArgs) -> Result<(), CliError> {
         .count();
 
     let visibility_gap = cli_visibility_gap();
-    let scored_entries = entries
-        .iter()
-        .filter_map(|entry| {
+    let scored_entries = walk.score_preview(
+        |entry| {
             let (mut candidate, cheap_score, reference_size) =
                 nominate_cli_entry(entry, &registry, &engine, now, 0.0, args.min_score)?;
             // A low-scoring child can still veto a higher-scoring parent or alias.
@@ -16787,33 +16800,28 @@ fn run_scan(cli: &Cli, args: &ScanArgs) -> Result<(), CliError> {
                 &sacred_paths,
                 |_| args.explain,
             );
-            let trace = build_scan_trace(
-                &candidate,
-                observation.score(),
-                min_file_age_seconds,
-                active_reference_checked,
-                &sacred_overlaps,
-            );
+            let trace = (args.explain && args.top != 0).then(|| {
+                Box::new(build_scan_trace(
+                    &candidate,
+                    observation.score(),
+                    min_file_age_seconds,
+                    active_reference_checked,
+                    &sacred_overlaps,
+                ))
+            });
             Some((observation, trace))
-        })
-        .collect::<Vec<_>>();
-
-    let rejections =
-        walk.walk_rejections(scored_entries.iter().map(|(observation, _)| observation));
-    let scored_entries = scored_entries
-        .into_iter()
-        .map(|(observation, trace)| ScoredScanEntry {
-            score: observation.into_score(),
-            trace,
-        })
-        .collect();
+        },
+        |score, held| retain_scan_row(score, held, args),
+    );
     let rows = scan_report_rows(
-        scored_entries,
-        rejections,
+        scored_entries.map(|(score, trace, reason)| (ScoredScanEntry { score, trace }, reason)),
         args.min_score,
         args.top,
         args.explain,
     );
+    // Admission has resolved every scope, including omitted rows. Release
+    // walk storage before constructing the JSON plan and its output arrays.
+    drop(walk.entries);
     let candidates = rows.displayed_candidates(args.top);
     let report_only = &rows.report_only;
     let rejected = &rows.rejected;
@@ -16983,7 +16991,7 @@ fn run_scan(cli: &Cli, args: &ScanArgs) -> Result<(), CliError> {
                         json!({
                             "path": entry.score.path.to_string_lossy(),
                             "veto_reason": entry.score.veto_reason.as_deref(),
-                            "explanation": scan_trace_json(&entry.trace),
+                            "explanation": scan_trace_json(entry.explanation()),
                         })
                     })
                     .collect::<Vec<_>>();
@@ -30642,7 +30650,80 @@ daemon_rss_hard_limit_bytes = 524288000 # raised once already
             excluded: false,
         };
         let trace = build_scan_trace(&input, &score, 0, false, &[]);
-        ScoredScanEntry { score, trace }
+        ScoredScanEntry {
+            score,
+            trace: Some(Box::new(trace)),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_preview_discards_low_scores_without_losing_alias_vetoes() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let parent = root.join("parent");
+        let clear = parent.join("clear");
+        let alias = root.join("alias");
+        let held = alias.join("active");
+        std::fs::create_dir_all(&clear).unwrap();
+        std::fs::create_dir_all(&held).unwrap();
+        for index in 0..64 {
+            std::fs::create_dir(root.join(format!("ordinary-{index}"))).unwrap();
+        }
+        let mut walk = CleanupWalk::collect(
+            WalkerConfig {
+                root_paths: vec![root],
+                max_depth: 8,
+                follow_symlinks: false,
+                cross_devices: false,
+                parallelism: 1,
+                excluded_paths: HashSet::new(),
+                opaque_pruning: false,
+            },
+            ProtectionRegistry::marker_only(),
+        )
+        .unwrap();
+        // Simulate a second spelling of parent without a privileged bind mount.
+        let inode = clean_receipt_candidate(&parent).identity.unwrap().inode;
+        walk.entries
+            .iter_mut()
+            .find(|entry| entry.path == alias)
+            .unwrap()
+            .metadata
+            .inode = inode;
+        let args = ScanArgs {
+            min_score: 0.7,
+            top: 1,
+            ..ScanArgs::default()
+        };
+        for suspended in [false, true] {
+            let details = std::rc::Rc::new(());
+            let mut observed = 0;
+            let results = walk
+                .score_preview(
+                    |entry| {
+                        // At most the two reportable rows retain detail.
+                        assert!(std::rc::Rc::strong_count(&details) <= 3);
+                        observed += 1;
+                        let mut score = clean_receipt_candidate(&entry.path);
+                        if entry.path != parent && entry.path != clear {
+                            score.total_score = 0.01;
+                        }
+                        if entry.path == held {
+                            score.vetoed = !suspended;
+                            score.decision.category_suspended = suspended;
+                        }
+                        Some((WalkScore::new(score, entry), std::rc::Rc::clone(&details)))
+                    },
+                    |score, held| retain_scan_row(score, held, &args),
+                )
+                .map(|(score, _, reason)| (score.path, reason))
+                .collect::<HashMap<_, _>>();
+            assert_eq!(observed, walk.entries.len());
+            assert_eq!(results.len(), 2);
+            assert_eq!(results[&parent], WalkRejection::Veto);
+            assert_eq!(results[&clear], WalkRejection::Admitted);
+        }
     }
 
     #[cfg(unix)]
@@ -30653,10 +30734,18 @@ daemon_rss_hard_limit_bytes = 524288000 # raised once already
         let mut products =
             cli_filesystem_candidate("/pkg/.build/arm64-apple-macosx/debug", 1, 7, 900);
         products.classification.pattern_name = SWIFTPM_BUILD_PRODUCTS.into();
+        assert!(retain_scan_row(
+            &products,
+            true,
+            &ScanArgs {
+                min_score: 1.0,
+                top: 10,
+                ..ScanArgs::default()
+            }
+        ));
         // The candidate itself scored well, but the completed walk held its scope.
         let rows = scan_report_rows(
-            vec![observed_scan_entry(products)],
-            vec![WalkRejection::Veto],
+            [(observed_scan_entry(products), WalkRejection::Veto)],
             0.0,
             10,
             false,
@@ -30696,17 +30785,14 @@ daemon_rss_hard_limit_bytes = 524288000 # raised once already
             let vetoes = storage_ballast_helper::scanner::planner::rejected_observations(
                 entries.iter().map(|entry| &entry.score),
             );
-            let rejections = vetoes
-                .into_iter()
-                .map(|held| {
-                    if held {
-                        WalkRejection::Veto
-                    } else {
-                        WalkRejection::Admitted
-                    }
-                })
-                .collect();
-            let rows = scan_report_rows(entries.clone(), rejections, 0.5, 1, explain);
+            let rejections = vetoes.into_iter().map(|held| {
+                if held {
+                    WalkRejection::Veto
+                } else {
+                    WalkRejection::Admitted
+                }
+            });
+            let rows = scan_report_rows(entries.iter().cloned().zip(rejections), 0.5, 1, explain);
             assert_eq!(rows.candidates.len(), 1);
             assert_eq!(rows.candidates[0].score.path, Path::new("/a/clear"));
             assert_eq!(rows.candidates[0].score.size_bytes, 80);
@@ -30720,7 +30806,7 @@ daemon_rss_hard_limit_bytes = 524288000 # raised once already
             if explain {
                 assert_eq!(rows.rejected.len(), 1);
                 assert_eq!(rows.rejected[0].score.path, Path::new("/a"));
-                let trace = scan_trace_json(&rows.rejected[0].trace);
+                let trace = scan_trace_json(rows.rejected[0].explanation());
                 assert_eq!(trace["final_action"], "Keep");
                 assert!(
                     trace["veto_reason"]
@@ -30741,8 +30827,9 @@ daemon_rss_hard_limit_bytes = 524288000 # raised once already
         let clear = cli_filesystem_candidate("/b", 2, 11, 80);
         let entries = vec![observed_scan_entry(held), observed_scan_entry(clear)];
         let rows = scan_report_rows(
-            entries,
-            vec![WalkRejection::Uncovered, WalkRejection::Admitted],
+            entries
+                .into_iter()
+                .zip([WalkRejection::Uncovered, WalkRejection::Admitted]),
             0.0,
             5,
             true,
@@ -30750,10 +30837,10 @@ daemon_rss_hard_limit_bytes = 524288000 # raised once already
         assert_eq!(rows.candidates.len(), 1);
         assert_eq!(rows.candidates[0].score.path, Path::new("/b"));
         assert_eq!(rows.rejected.len(), 1);
-        assert_eq!(rows.rejected[0].trace.final_action, "Keep");
+        assert_eq!(rows.rejected[0].explanation().final_action, "Keep");
         assert!(
             rows.rejected[0]
-                .trace
+                .explanation()
                 .veto_reason
                 .as_deref()
                 .unwrap()
@@ -30772,8 +30859,8 @@ daemon_rss_hard_limit_bytes = 524288000 # raised once already
         let small = cli_filesystem_candidate("/full/small", 2, 1, 150);
         let scores = vec![large, small];
         for top in [0, 1, 2] {
-            let entries = scores.iter().cloned().map(observed_scan_entry).collect();
-            let rows = scan_report_rows(entries, vec![WalkRejection::Admitted; 2], 0.5, top, false);
+            let entries = scores.iter().cloned().map(observed_scan_entry);
+            let rows = scan_report_rows(entries.zip([WalkRejection::Admitted; 2]), 0.5, top, false);
             let displayed = rows.displayed_candidates(top);
             assert_eq!(displayed.len(), top);
             let displayed_bytes: u64 = displayed.iter().map(|entry| entry.score.size_bytes).sum();

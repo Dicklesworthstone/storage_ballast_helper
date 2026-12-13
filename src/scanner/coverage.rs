@@ -319,7 +319,7 @@ impl CleanupWalk {
         &'a self,
         scores: impl IntoIterator<Item = &'a CandidacyScore, IntoIter: Clone>,
     ) -> Vec<WalkRejection> {
-        self.rejections_with_markers(scores.into_iter().map(|score| (score, &[][..])))
+        self.rejections_with_markers(scores.into_iter().map(|score| (score, &[][..])), None)
     }
 
     /// Apply scoped source markers from the same scoring observation.
@@ -331,24 +331,79 @@ impl CleanupWalk {
             scores
                 .into_iter()
                 .map(|observation| (observation.score(), observation.source_markers.as_slice())),
+            None,
         )
+    }
+
+    /// Score a preview without retaining a full evidence ledger for every entry.
+    /// `retain` sees the score and its own hard-veto flag. It selects rows to
+    /// return, never the scope of the safety check. A retained row can still
+    /// be rejected by an omitted descendant, ancestor or identity alias.
+    pub fn score_preview<T>(
+        &self,
+        mut score_entry: impl FnMut(&WalkEntry) -> Option<(WalkScore, T)>,
+        retain: impl Fn(&CandidacyScore, bool) -> bool,
+    ) -> impl Iterator<Item = (CandidacyScore, T, WalkRejection)> {
+        let mut rows = Vec::new();
+        let mut omitted_vetoes = vec![false; self.entries.len()];
+        for (entry, veto) in self.entries.iter().zip(&mut omitted_vetoes) {
+            let Some((observation, detail)) = score_entry(entry) else {
+                continue;
+            };
+            let score = observation.score();
+            let held = hard_veto(score);
+            if retain(score, held) {
+                rows.push((observation, Some(detail)));
+            } else if observation.source_markers.is_empty()
+                && score.path == entry.path
+                && score.identity == Some(entry.metadata.identity())
+            {
+                // The walk already owns the exact path and identity. Fold
+                // the veto into that record instead of duplicating it.
+                *veto = held;
+            } else {
+                // Keep witnesses for revalidation at admission, including
+                // source markers that may narrow a recursive veto.
+                rows.push((observation, None));
+            }
+        }
+        let reasons = self.rejections_with_markers(
+            rows.iter()
+                .map(|(row, _)| (row.score(), row.source_markers.as_slice())),
+            Some(&omitted_vetoes),
+        );
+        rows.into_iter()
+            .zip(reasons)
+            .filter_map(|((row, detail), reason)| {
+                detail.map(|value| (row.into_score(), value, reason))
+            })
     }
 
     fn rejections_with_markers<'a>(
         &'a self,
         scores: impl Iterator<Item = (&'a CandidacyScore, &'a [(PathBuf, FsIdentity)])> + Clone,
+        omitted_vetoes: Option<&[bool]>,
     ) -> Vec<WalkRejection> {
-        let vetoes = if scores.clone().any(|(score, _)| hard_veto(score)) {
+        if scores.clone().next().is_none() {
+            return Vec::new();
+        }
+        let vetoes = if scores.clone().any(|(score, _)| hard_veto(score))
+            || omitted_vetoes.is_some_and(|vetoes| vetoes.contains(&true))
+        {
             let roots = self.roots.iter().map(|(path, identity)| SafetyObservation {
                 path,
                 identity: *identity,
                 vetoed: false,
             });
-            let entries = self.entries.iter().map(|entry| SafetyObservation {
-                path: &entry.path,
-                identity: Some(entry.metadata.identity()),
-                vetoed: false,
-            });
+            let entries = self
+                .entries
+                .iter()
+                .enumerate()
+                .map(|(index, entry)| SafetyObservation {
+                    path: &entry.path,
+                    identity: Some(entry.metadata.identity()),
+                    vetoed: omitted_vetoes.is_some_and(|vetoes| vetoes[index]),
+                });
             let mut local_vetoes = HashSet::new();
             let mut marker_observations = Vec::new();
             for (index, (score, markers)) in scores.clone().enumerate() {
