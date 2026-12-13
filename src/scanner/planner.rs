@@ -16,7 +16,7 @@
 //! canonicalizes paths nor discovers unseen aliases, mounts or active references.
 //! The executor must still perform fresh identity, protection and lease checks.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::path::Path;
 
@@ -139,8 +139,55 @@ pub(crate) fn rejected_scopes<'a>(
     if has_path_aliases(candidates.clone()) {
         return rejected_with_aliases(candidates);
     }
-    let scopes: BTreeSet<_> = candidates
-        .clone()
+    rejected_by_path(candidates.clone(), candidates)
+}
+
+/// Resolve only the requested rows while considering every walk, marker and
+/// index observation. A single alias used to put the entire walk into the
+/// prefix graph, even when only a handful of candidates needed answers.
+pub(crate) fn rejected_with_evidence<'a>(
+    queries: impl Iterator<Item = SafetyObservation<'a>> + Clone,
+    evidence: impl Iterator<Item = SafetyObservation<'a>> + Clone,
+) -> Vec<bool> {
+    let count = queries.clone().count();
+    let all = queries.clone().chain(evidence.clone());
+    if count == 0 || !all.clone().any(|row| row.vetoed) {
+        return vec![false; count];
+    }
+
+    // A binding may join two evidence-only paths, or cross the boundary
+    // between a scored candidate and an earlier observation. Inspect both.
+    let mut identities: HashMap<FsIdentity, &Path> = HashMap::new();
+    let mut aliases = HashSet::new();
+    for row in all.clone() {
+        if let Some(id) = row.identity
+            && let Some(previous) = identities.insert(id, row.path)
+            && previous != row.path
+        {
+            aliases.insert(id);
+        }
+    }
+    drop(identities);
+    if aliases.is_empty() {
+        return rejected_by_path(queries, all);
+    }
+
+    // Every path prefix is rebuilt by rejected_with_aliases. A neutral
+    // singleton adds no equality edge or veto, even if its path is an
+    // ancestor of a queried row. Keep all spellings of every shared identity.
+    let relevant = evidence.filter(|row| {
+        row.vetoed || row.identity.is_some_and(|id| aliases.contains(&id))
+    });
+    let mut rejected = rejected_with_aliases(queries.chain(relevant));
+    rejected.truncate(count);
+    rejected
+}
+
+fn rejected_by_path<'a>(
+    candidates: impl Iterator<Item = SafetyObservation<'a>>,
+    all: impl Iterator<Item = SafetyObservation<'a>>,
+) -> Vec<bool> {
+    let scopes: BTreeSet<_> = all
         .filter(|candidate| candidate.vetoed)
         .map(|candidate| candidate.path)
         .collect();
@@ -1093,6 +1140,17 @@ mod tests {
             req.risk_budget = Some(1.5);
             let reference = reference_rejections(&candidates);
             assert_eq!(rejected_observations(&candidates), reference);
+            for split in 0..=candidates.len() {
+                let (queries, evidence) = candidates.split_at(split);
+                assert_eq!(
+                    rejected_with_evidence(
+                        queries.iter().map(SafetyObservation::from),
+                        evidence.iter().map(SafetyObservation::from),
+                    ),
+                    reference[..split],
+                    "trial {trial}, split {split}"
+                );
+            }
             if !has_path_aliases(candidates.iter().map(SafetyObservation::from)) {
                 assert_eq!(
                     rejected_with_aliases(candidates.iter().map(SafetyObservation::from)),

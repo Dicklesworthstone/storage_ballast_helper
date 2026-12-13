@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use crate::core::errors::Result;
 use crate::platform::pal::{Platform, detect_platform};
-use crate::scanner::planner::{SafetyObservation, hard_veto, rejected_scopes};
+use crate::scanner::planner::{SafetyObservation, hard_veto, rejected_with_evidence};
 use crate::scanner::protection::ProtectionRegistry;
 use crate::scanner::scoring::{CandidacyScore, WalkScore};
 use crate::scanner::walker::{
@@ -441,11 +441,9 @@ impl CleanupWalk {
                 }
                 observation
             });
-            rejected_scopes(
-                observations
-                    .chain(marker_observations)
-                    .chain(roots)
-                    .chain(entries),
+            rejected_with_evidence(
+                observations,
+                marker_observations.iter().copied().chain(roots).chain(entries),
             )
         } else {
             vec![false; scores.clone().count()]

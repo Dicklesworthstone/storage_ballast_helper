@@ -131,7 +131,7 @@ use crate::scanner::patterns::{
 };
 use crate::scanner::planner::{
     PlanObjective, PlanRequest, RiskBudgetByLevel, SafetyObservation, partition_batch, plan_batch,
-    rejected_scopes,
+    rejected_with_evidence,
 };
 use crate::scanner::prescan_cursor::{PrescanCursor, RootPage, ShallowDisposition, ShallowPoll};
 use crate::scanner::protection::{self, ProtectionRegistry};
@@ -15763,7 +15763,7 @@ impl ScanSafety {
                 })
             });
         let candidates = rows.iter().map(SafetyObservation::from);
-        let rejected = rejected_scopes(candidates.chain(latest).chain(persisted));
+        let rejected = rejected_with_evidence(candidates, latest.chain(persisted));
         let mut mask = rejected.into_iter();
         rows.retain(|_| !mask.next().expect("one scope decision per candidate"));
     }
