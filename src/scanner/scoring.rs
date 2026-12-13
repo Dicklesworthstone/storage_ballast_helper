@@ -284,20 +284,35 @@ impl ActiveReferenceSummary {
         )))
     }
 
+    /// The private walk index owns its summaries from construction and keeps
+    /// them in PID order. Borrow names until a process actually needs one.
+    /// Public callers can supply an unsorted list, so their mutators retain
+    /// the general lookup below.
+    pub(super) fn indexed_process_mut(
+        &mut self,
+        pid: i32,
+        name: Option<&str>,
+    ) -> &mut ActiveReferenceProcess {
+        let index = match self.processes.binary_search_by_key(&pid, |p| p.pid) {
+            Ok(index) => index,
+            Err(index) => {
+                self.processes
+                    .insert(index, ActiveReferenceProcess::new(pid));
+                index
+            }
+        };
+        let process = &mut self.processes[index];
+        if process.name.is_none() {
+            process.name = name.filter(|value| !value.is_empty()).map(str::to_owned);
+        }
+        process
+    }
+
     fn process_mut(&mut self, pid: i32, name: Option<String>) -> &mut ActiveReferenceProcess {
         let index = if let Some(index) = self.processes.iter().position(|p| p.pid == pid) {
             index
         } else {
-            self.processes.push(ActiveReferenceProcess {
-                pid,
-                name: None,
-                open_file_descriptors: 0,
-                running_executable: false,
-                mmap_regions: 0,
-                working_directory: false,
-                build_directory: false,
-                app_instance: false,
-            });
+            self.processes.push(ActiveReferenceProcess::new(pid));
             self.processes.sort_by_key(|p| p.pid);
             self.processes
                 .iter()
@@ -316,6 +331,19 @@ impl ActiveReferenceSummary {
 }
 
 impl ActiveReferenceProcess {
+    fn new(pid: i32) -> Self {
+        Self {
+            pid,
+            name: None,
+            open_file_descriptors: 0,
+            running_executable: false,
+            mmap_regions: 0,
+            working_directory: false,
+            build_directory: false,
+            app_instance: false,
+        }
+    }
+
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.open_file_descriptors == 0
@@ -3174,6 +3202,31 @@ mod tests {
                 "user path {user_dir} should NOT be hard-vetoed"
             );
         }
+    }
+
+    #[test]
+    fn indexed_references_match_public_aggregation_with_repeated_and_late_names() {
+        let mut indexed = ActiveReferenceSummary::default();
+        let mut ordinary = ActiveReferenceSummary::default();
+        for round in 0..8 {
+            for pid in (0..128).rev() {
+                let name = match round {
+                    0 => None,
+                    1 => Some(""),
+                    2 => Some("builder"),
+                    _ => Some("later"),
+                };
+                indexed.indexed_process_mut(pid, name).mmap_regions += 1;
+                ordinary.add_mmap_region(pid, name.map(str::to_owned));
+                indexed.indexed_process_mut(pid, None).open_file_descriptors += 1;
+                ordinary.add_open_file_descriptor(pid, None);
+            }
+        }
+        assert_eq!(indexed, ordinary);
+        assert_eq!(
+            indexed.safe_reclaim_reason(),
+            ordinary.safe_reclaim_reason()
+        );
     }
 
     #[test]

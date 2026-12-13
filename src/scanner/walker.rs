@@ -3587,7 +3587,15 @@ impl ActiveReferenceIndex {
         let evidence = Arc::make_mut(&mut self.evidence);
         let mut current = Some(normalized.as_path());
         while let Some(path) = current {
-            add(evidence.references.entry(path.to_path_buf()).or_default());
+            // Busy ancestors recur across descriptors, executables and
+            // mappings. Own each spelling only on its first observation.
+            if let Some(summary) = evidence.references.get_mut(path) {
+                add(summary);
+            } else {
+                let mut summary = ActiveReferenceSummary::default();
+                add(&mut summary);
+                evidence.references.insert(path.to_path_buf(), summary);
+            }
             if let Ok(meta) = fs::symlink_metadata(path) {
                 add(evidence
                     .references_by_identity
@@ -3606,6 +3614,40 @@ impl ActiveReferenceIndex {
             current = Some(parent);
         }
     }
+}
+
+fn collect_process_owners(
+    platform: &dyn Platform,
+    roots: &[PathBuf],
+    index: &mut ActiveReferenceIndex,
+) -> HashMap<i32, String> {
+    let mut process_names = HashMap::new();
+    let mut app_instances = Vec::new();
+    // Names and working directories only: an argv read can block behind a
+    // process wedged in mmap, and that would hold the scan with it.
+    match platform.process_list_without_command_lines() {
+        Ok(processes) => {
+            let own = i32::try_from(std::process::id()).ok();
+            for process in processes {
+                // A process working in the tree uses it even without an open
+                // handle (bd-d1kt). Exclude sbh's own working directory.
+                if Some(process.pid) != own
+                    && let Some(cwd) = &process.cwd
+                {
+                    index.add_reference(roots, cwd, |summary| {
+                        summary
+                            .indexed_process_mut(process.pid, Some(&process.name))
+                            .working_directory = true;
+                    });
+                }
+                app_instances.extend(AppInstance::of_process(&process));
+                process_names.insert(process.pid, process.name);
+            }
+        }
+        Err(error) => index.note_incomplete(|| format!("process list unavailable: {error}")),
+    }
+    code_sign_clones::add_owners(index, roots, &app_instances);
+    process_names
 }
 
 /// Collect structured active-reference evidence under scan roots using the PAL.
@@ -3636,33 +3678,7 @@ pub fn collect_active_reference_index(
     if index.incomplete_reason.is_some() {
         index.complete = false;
     }
-    let mut process_names = HashMap::new();
-    let mut app_instances = Vec::new();
-    // Names and working directories only: an argv read can block behind a
-    // process wedged in mmap, and that would hold the scan with it.
-    match platform.process_list_without_command_lines() {
-        Ok(processes) => {
-            let own = i32::try_from(std::process::id()).ok();
-            for process in processes {
-                // A process working inside a tree is using it, whatever it
-                // holds open at this instant (bd-d1kt). sbh's own working
-                // directory is no more a reference than its own handles.
-                if Some(process.pid) != own
-                    && let Some(cwd) = &process.cwd
-                {
-                    let name = Some(process.name.clone());
-                    index.add_reference(&roots, cwd, |summary| {
-                        summary.add_working_directory(process.pid, name.clone());
-                    });
-                }
-                app_instances.extend(AppInstance::of_process(&process));
-                process_names.insert(process.pid, process.name);
-            }
-        }
-        Err(error) => index.note_incomplete(|| format!("process list unavailable: {error}")),
-    }
-
-    code_sign_clones::add_owners(&mut index, &roots, &app_instances);
+    let process_names = collect_process_owners(platform, &roots, &mut index);
 
     // The cargo home and target directory a live build names are in use for
     // as long as it runs, whatever it holds open (bd-d1kt). Coverage matters:
@@ -3672,15 +3688,17 @@ pub fn collect_active_reference_index(
         index.note_incomplete(|| fell_short("build-directory sweep"));
     }
     for (pid, directory) in build_directories {
-        let name = process_names.get(&pid).cloned();
+        let name = process_names.get(&pid);
         index.add_reference(&roots, &directory, |summary| {
-            summary.add_build_directory(pid, name.clone());
+            summary
+                .indexed_process_mut(pid, name.map(String::as_str))
+                .build_directory = true;
         });
         // Unlike an open-file point, a cache declaration also protects every
         // candidate below it, even when the scan root is itself inside it.
         Arc::make_mut(&mut index.evidence)
             .build_scopes
-            .insert(pid, &directory, name);
+            .insert(pid, &directory, name.cloned());
     }
 
     // One query for all roots: a catalog pass hands over ~170 of them, and
@@ -3699,9 +3717,11 @@ pub fn collect_active_reference_index(
                 if own_directory_handle(&open_file) {
                     continue;
                 }
-                let name = process_names.get(&open_file.pid).cloned();
+                let name = process_names.get(&open_file.pid).map(String::as_str);
                 index.add_reference(&roots, &open_file.path, |summary| {
-                    summary.add_open_file_descriptor(open_file.pid, name.clone());
+                    summary
+                        .indexed_process_mut(open_file.pid, name)
+                        .open_file_descriptors += 1;
                 });
             }
         }
@@ -3715,9 +3735,10 @@ pub fn collect_active_reference_index(
             }
             for process in result.processes {
                 if let Some(executable) = process.executable.as_deref() {
-                    let name = Some(process.name.clone());
                     index.add_reference(&roots, executable, |summary| {
-                        summary.add_running_executable(process.pid, name.clone());
+                        summary
+                            .indexed_process_mut(process.pid, Some(&process.name))
+                            .running_executable = true;
                     });
                 }
             }
@@ -3728,9 +3749,9 @@ pub fn collect_active_reference_index(
     match platform.mmap_regions_under_roots(&roots) {
         Ok(regions) => {
             for region in regions {
-                let name = process_names.get(&region.pid).cloned();
+                let name = process_names.get(&region.pid).map(String::as_str);
                 index.add_reference(&roots, &region.path, |summary| {
-                    summary.add_mmap_region(region.pid, name.clone());
+                    summary.indexed_process_mut(region.pid, name).mmap_regions += 1;
                 });
             }
         }
