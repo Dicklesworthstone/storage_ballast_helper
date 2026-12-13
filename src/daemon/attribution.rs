@@ -1280,35 +1280,45 @@ mod tests {
 
     /// A budget that cannot afford every child's full share of probes still
     /// reaches every child, so one expensive child is not extrapolated over
-    /// its siblings (bd-space-report-estimate-skew-1x0m). Probed one child
-    /// after another, a `wide` child listed first spent the whole budget and
-    /// the estimate came out about ten times the tree.
+    /// its siblings (bd-space-report-estimate-skew-1x0m).
+    ///
+    /// The fixture fails the old one-child-after-another loop in every listing
+    /// order, which is why it has two wide children. Work units: the root 6,
+    /// a wide child's listing 61, one wide subdirectory 33, a small child 2.
+    /// One probe of every child costs 200, inside the budget of 300. Probed
+    /// one after another, the first wide child spends the rest on new
+    /// subdirectories (its 102 probes would need 2041), the probe that runs
+    /// out leaves nothing, and the second wide child is never read. With `j`
+    /// small children listed before it the old estimate was 5 / (2 (j + 1))
+    /// of the tree: 2.5, 1.25, 0.83 or 0.63, never within 10%. With one wide
+    /// child the old loop was exact whenever that child was listed last, and
+    /// tmpfs lists the newest entry first.
     #[test]
     fn a_budget_cut_does_not_extrapolate_one_child_over_its_siblings() {
         let tree = tempfile::tempdir().unwrap();
-        // One wide child: 60 subdirectories of 32 files, ~33 work units each.
-        for sub in 0..60 {
-            let dir = tree.path().join("wide").join(format!("s{sub:02}"));
-            fs::create_dir_all(&dir).unwrap();
-            for index in 0..32 {
-                fs::write(dir.join(format!("f{index}")), vec![5u8; 4096]).unwrap();
+        // Two wide children: 60 subdirectories of 32 files each.
+        for wide in ["wide-a", "wide-b"] {
+            for sub in 0..60 {
+                let dir = tree.path().join(wide).join(format!("s{sub:02}"));
+                fs::create_dir_all(&dir).unwrap();
+                for index in 0..32 {
+                    fs::write(dir.join(format!("f{index}")), vec![5u8; 4096]).unwrap();
+                }
             }
         }
-        // Nine cheap siblings.
-        for small in 0..9 {
+        // Three cheap siblings.
+        for small in 0..3 {
             let dir = tree.path().join(format!("small{small}"));
             fs::create_dir(&dir).unwrap();
             fs::write(dir.join("data"), vec![6u8; 4096]).unwrap();
         }
         let exact = allocated_tree(tree.path());
-        // One probe per child costs ~123 units (root 11, wide 61, one wide
-        // subdirectory 33, each small child 2); a second wide probe does not fit.
         let mut turn = 0_usize;
         let alternate = &mut |len: usize| {
             turn += 1;
             turn % len
         };
-        let estimated = estimate_within(tree.path(), 140, alternate).unwrap();
+        let estimated = estimate_within(tree.path(), 300, alternate).unwrap();
         let (low, high) = (exact - exact / 10, exact + exact / 10);
         assert!(
             (low..=high).contains(&estimated),
