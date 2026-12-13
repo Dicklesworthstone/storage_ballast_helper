@@ -288,7 +288,10 @@ struct WorkItem {
     path: PathBuf,
     depth: usize,
     root_device_id: u64,
-    opaque_tree: Option<OpaqueTreeClassification>,
+    // A wide listing can enqueue a whole window of ordinary directories.
+    // Keep the classification payload only for children with a verdict,
+    // including while they wait for device admission or a parent turn.
+    opaque_tree: Option<Box<OpaqueTreeClassification>>,
     filesystem: WalkFilesystem,
     /// Roots, opaque candidates, and crossed mounts retain their observed
     /// identity while waiting. Admission refuses a changed object.
@@ -1744,7 +1747,7 @@ fn process_directory(
             return;
         }
         ExclusionRelation::ContainsExcluded => {
-            opaque_tree = Some(excluded_descendant_signal());
+            opaque_tree = Some(Box::new(excluded_descendant_signal()));
         }
         ExclusionRelation::Clear => {}
     }
@@ -1849,7 +1852,7 @@ fn process_directory(
                 path,
                 depth,
                 root_dev,
-                opaque_tree,
+                opaque_tree.map(|tree| *tree),
                 &meta,
                 config,
                 results,
@@ -2044,7 +2047,6 @@ fn process_directory(
         if !window.contains(&index) {
             continue;
         }
-        let child_path = entry.path();
 
         // ─── Type Check & Symlink Handling ───
         // Use file_type() which is often free (cached in directory entry).
@@ -2063,7 +2065,7 @@ fn process_directory(
         // Determine if we should recurse.
         // If following symlinks, we must stat to see if the target is a dir.
         let is_dir = if config.follow_symlinks && ft.is_symlink() {
-            if let Ok(meta) = metadata_for_path(&child_path, true) {
+            if let Ok(meta) = metadata_for_path(&entry.path(), true) {
                 meta.is_dir()
             } else {
                 read.entries_incomplete = true;
@@ -2328,7 +2330,7 @@ fn process_directory(
             depth,
             structural_signals: read.signals,
             is_open: false, // Caller sets this after walk using /proc scan.
-            opaque_tree,
+            opaque_tree: opaque_tree.map(|tree| *tree),
         };
 
         if !results.push_observed(
@@ -2485,7 +2487,7 @@ fn emit_dispatch_parent(
             depth: parent.depth,
             structural_signals: read.signals,
             is_open: false,
-            opaque_tree: parent.opaque_tree.clone(),
+            opaque_tree: parent.opaque_tree.as_deref().cloned(),
         },
         completion,
         Some(Arc::clone(&read.observed)),
@@ -2548,7 +2550,7 @@ fn child_work_item(
         path,
         depth,
         root_device_id,
-        opaque_tree,
+        opaque_tree: opaque_tree.map(Box::new),
         filesystem,
         expected_metadata,
         dispatch: None,
@@ -3472,11 +3474,19 @@ fn normalized_root_cache_key(root_paths: &[PathBuf]) -> Vec<PathBuf> {
     roots
 }
 
-#[derive(Debug, Clone)]
-pub struct ActiveReferenceIndex {
+// The cache and its consumers read the same snapshot. Share all three
+// projections together so a cache fill or hit never copies every path,
+// process name, identity and declared build directory under the cache lock.
+#[derive(Debug, Clone, Default)]
+struct ReferenceEvidence {
     references: HashMap<PathBuf, ActiveReferenceSummary>,
     references_by_identity: HashMap<FsIdentity, ActiveReferenceSummary>,
     build_scopes: BuildDirectoryScopes,
+}
+
+#[derive(Debug, Clone)]
+pub struct ActiveReferenceIndex {
+    evidence: Arc<ReferenceEvidence>,
     complete: bool,
     incomplete_reason: Option<String>,
 }
@@ -3491,9 +3501,7 @@ impl ActiveReferenceIndex {
     #[must_use]
     pub fn empty() -> Self {
         Self {
-            references: HashMap::new(),
-            references_by_identity: HashMap::new(),
-            build_scopes: BuildDirectoryScopes::default(),
+            evidence: Arc::default(),
             complete: true,
             incomplete_reason: None,
         }
@@ -3502,9 +3510,7 @@ impl ActiveReferenceIndex {
     #[must_use]
     pub fn incomplete(reason: impl Into<String>) -> Self {
         Self {
-            references: HashMap::new(),
-            references_by_identity: HashMap::new(),
-            build_scopes: BuildDirectoryScopes::default(),
+            evidence: Arc::default(),
             complete: false,
             incomplete_reason: Some(reason.into()),
         }
@@ -3535,8 +3541,15 @@ impl ActiveReferenceIndex {
 
     #[must_use]
     pub fn summary_for(&self, path: &Path) -> ActiveReferenceSummary {
-        let mut summary = self.references.get(path).cloned().unwrap_or_default();
-        self.build_scopes.extend_summary(path, &mut summary);
+        let mut summary = self
+            .evidence
+            .references
+            .get(path)
+            .cloned()
+            .unwrap_or_default();
+        self.evidence
+            .build_scopes
+            .extend_summary(path, &mut summary);
         if let Some(reason) = self.incomplete_reason() {
             summary.mark_incomplete(reason.to_string());
         }
@@ -3546,6 +3559,7 @@ impl ActiveReferenceIndex {
     #[must_use]
     pub fn summary_for_identity(&self, identity: FsIdentity) -> ActiveReferenceSummary {
         let mut summary = self
+            .evidence
             .references_by_identity
             .get(&identity)
             .cloned()
@@ -3570,11 +3584,12 @@ impl ActiveReferenceIndex {
             return;
         };
 
+        let evidence = Arc::make_mut(&mut self.evidence);
         let mut current = Some(normalized.as_path());
         while let Some(path) = current {
-            add(self.references.entry(path.to_path_buf()).or_default());
+            add(evidence.references.entry(path.to_path_buf()).or_default());
             if let Ok(meta) = fs::symlink_metadata(path) {
-                add(self
+                add(evidence
                     .references_by_identity
                     .entry(entry_metadata(&meta).identity())
                     .or_default());
@@ -3611,9 +3626,10 @@ pub fn collect_active_reference_index(
     }
 
     let mut index = ActiveReferenceIndex {
-        references: HashMap::new(),
-        references_by_identity: HashMap::new(),
-        build_scopes: BuildDirectoryScopes::new(root_paths),
+        evidence: Arc::new(ReferenceEvidence {
+            build_scopes: BuildDirectoryScopes::new(root_paths),
+            ..ReferenceEvidence::default()
+        }),
         complete: true,
         incomplete_reason: active_reference_visibility_warning(platform).map(str::to_string),
     };
@@ -3662,7 +3678,9 @@ pub fn collect_active_reference_index(
         });
         // Unlike an open-file point, a cache declaration also protects every
         // candidate below it, even when the scan root is itself inside it.
-        index.build_scopes.insert(pid, &directory, name);
+        Arc::make_mut(&mut index.evidence)
+            .build_scopes
+            .insert(pid, &directory, name);
     }
 
     // One query for all roots: a catalog pass hands over ~170 of them, and
@@ -3792,13 +3810,16 @@ pub fn collect_active_reference_index_cached(
     }
 
     let index = collect_active_reference_index(platform, root_paths);
-    *cache.lock() = Some(CachedActiveReferenceIndex {
+    let snapshot = CachedActiveReferenceIndex {
         platform_name,
         roots,
         input_roots: root_paths.to_vec(),
         collected_at: now,
         index: index.clone(),
-    });
+    };
+    // The last owner may release many allocations. Do so after unlocking.
+    let previous = cache.lock().replace(snapshot);
+    drop(previous);
     index
 }
 
@@ -4761,6 +4782,7 @@ mod tests {
             assert!(!first.summary_for_identity(candidate_identity).is_empty());
             assert!(!second.summary_for_identity(candidate_identity).is_empty());
             if platform.probe_calls.load(Ordering::SeqCst) <= 1 {
+                assert!(Arc::ptr_eq(&first.evidence, &second.evidence));
                 shared = true;
                 break;
             }
@@ -4769,6 +4791,37 @@ mod tests {
             shared,
             "two collections within the TTL never shared a probe"
         );
+    }
+
+    #[test]
+    fn additional_references_and_visibility_failures_stay_local_to_one_snapshot() {
+        let tmp = TempDir::new().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let path = root.join("object.o");
+        fs::write(&path, b"object").unwrap();
+        let identity = identity_for_path(&path, false).unwrap();
+        let mut index = ActiveReferenceIndex::empty();
+        index.add_reference(std::slice::from_ref(&root), &path, |summary| {
+            summary.add_open_file_descriptor(42, None);
+        });
+        let snapshot = index.clone();
+        assert!(Arc::ptr_eq(&index.evidence, &snapshot.evidence));
+
+        index.add_reference(std::slice::from_ref(&root), &path, |summary| {
+            summary.add_mmap_region(77, None);
+        });
+        index.note_incomplete(|| "later sweep failed".to_string());
+        assert!(snapshot.is_complete());
+        assert!(!index.is_complete());
+        for summary in [
+            snapshot.summary_for(&root),
+            snapshot.summary_for_identity(identity),
+        ] {
+            assert_eq!(summary.processes.len(), 1);
+            assert_eq!(summary.processes[0].pid, 42);
+        }
+        assert_eq!(index.summary_for(&root).processes.len(), 2);
+        assert_eq!(index.summary_for_identity(identity).processes.len(), 2);
     }
 
     #[cfg(unix)]
@@ -7254,7 +7307,7 @@ mod tests {
             path: target.clone(),
             depth: 1,
             root_device_id: parent_dev,
-            opaque_tree: opaque,
+            opaque_tree: opaque.map(Box::new),
             filesystem: parent_filesystem,
             expected_metadata: None,
             dispatch: None,
@@ -8387,7 +8440,7 @@ mod tests {
             assert!(index.is_complete());
             for path in [&child, &child.join("object.o")] {
                 // These paths were not individually declared or held open.
-                assert!(!index.references.contains_key(path));
+                assert!(!index.evidence.references.contains_key(path));
                 let summary = index.summary_for(path);
                 assert_eq!(summary.processes.len(), 1);
                 assert_eq!(summary.processes[0].pid, 42);
