@@ -20,8 +20,9 @@
 
 #![allow(clippy::cast_precision_loss)]
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -833,7 +834,7 @@ impl Sighting {
 #[derive(Debug, Clone)]
 pub struct RegretDetector {
     window: Duration,
-    watches: Vec<PendingWatch>,
+    watches: VecDeque<Arc<PendingWatch>>,
 }
 
 /// The window in force when this deletion started being observed. Config
@@ -844,13 +845,102 @@ struct PendingWatch {
     window: Duration,
 }
 
+impl PendingWatch {
+    fn outcome(
+        &self,
+        observation_started: Instant,
+        observed_at: Instant,
+        observed_at_unix: u64,
+        sighting: Sighting,
+    ) -> Option<DecisionOutcome> {
+        let age = observed_at.saturating_duration_since(self.watch.deleted_at);
+        let (outcome, detail) = match sighting {
+            Sighting::Recreated { .. } if age >= self.window => Some((
+                Outcome::Unknown,
+                "recreation observation completed at or after regret window expiry",
+            )),
+            Sighting::Recreated {
+                parent_in_use: true,
+            } => Some((Outcome::Regret, "recreated while a process used the parent")),
+            Sighting::Recreated {
+                parent_in_use: false,
+            } => Some((
+                Outcome::Unknown,
+                "recreated with no live user under the parent",
+            )),
+            Sighting::Absent
+                if observation_started.saturating_duration_since(self.watch.deleted_at)
+                    >= self.window =>
+            {
+                Some((Outcome::Clean, "window passed without a recreation"))
+            }
+            Sighting::Indeterminate if age >= self.window => Some((
+                Outcome::Unknown,
+                "regret window expired without a reliable filesystem observation",
+            )),
+            Sighting::Absent | Sighting::Indeterminate => None,
+        }?;
+        Some(DecisionOutcome {
+            decision_id: self.watch.decision_id.clone(),
+            path: self.watch.path.clone(),
+            category: self.watch.category.clone(),
+            certainty: certainty_name(self.watch.certainty).to_string(),
+            outcome,
+            observed_at: observed_at_unix,
+            after_secs: age.as_secs(),
+            detail: detail.to_string(),
+        })
+    }
+}
+
+/// One immutable registration to observe without holding the detector lock.
+/// The shared allocation is its identity, including when all watch fields match
+/// a later registration of the same decision.
+#[cfg(feature = "daemon")]
+#[derive(Debug, Clone)]
+pub(crate) struct WatchProbe {
+    pending: Arc<PendingWatch>,
+}
+
+/// A native observation and the times that bracket it. Delivery may be late;
+/// merging must neither retime the evidence nor apply it to a replacement watch.
+#[cfg(feature = "daemon")]
+#[derive(Debug)]
+pub(crate) struct WatchResult {
+    pending: Arc<PendingWatch>,
+    observation_started: Instant,
+    observed_at: Instant,
+    observed_at_unix: u64,
+    sighting: Sighting,
+}
+
+#[cfg(feature = "daemon")]
+impl WatchProbe {
+    pub(crate) fn observe_with_clock(
+        self,
+        mut clock: impl FnMut() -> Instant,
+        look: impl FnOnce(&Watch) -> Sighting,
+    ) -> WatchResult {
+        let observation_started = clock();
+        let sighting = look(&self.pending.watch);
+        let observed_at = clock();
+        WatchResult {
+            pending: self.pending,
+            observation_started,
+            observed_at,
+            observed_at_unix: now_unix(),
+            sighting,
+        }
+    }
+}
+
 impl RegretDetector {
-    /// A detector with no watches; `window` is the regret window.
+    /// A detector with no watches; window is the regret window.
     #[must_use]
     pub fn new(window: Duration) -> Self {
         Self {
             window,
-            watches: Vec::new(),
+            watches: VecDeque::new(),
         }
     }
 
@@ -871,15 +961,86 @@ impl RegretDetector {
     pub fn watch(&mut self, watch: Watch) {
         self.watches
             .retain(|pending| pending.watch.decision_id != watch.decision_id);
-        self.watches.push(PendingWatch {
+        self.watches.push_back(Arc::new(PendingWatch {
             watch,
             window: self.window,
+        }));
+    }
+
+    /// Snapshot a bounded rotating slice without transferring registration
+    /// ownership. A stalled or failed observer cannot lose the live watches.
+    #[cfg(feature = "daemon")]
+    pub(crate) fn probe_batch(&mut self, limit: usize) -> Vec<WatchProbe> {
+        let count = limit.min(self.watches.len());
+        let batch = self
+            .watches
+            .iter()
+            .take(count)
+            .map(|pending| WatchProbe {
+                pending: Arc::clone(pending),
+            })
+            .collect();
+        self.watches.rotate_left(count);
+        batch
+    }
+
+    /// Merge completed observations in delivery order. Only the exact live
+    /// registration can resolve; replaced and already expired tokens are inert.
+    #[cfg(feature = "daemon")]
+    pub(crate) fn apply_results(&mut self, results: Vec<WatchResult>) -> Vec<DecisionOutcome> {
+        if results.is_empty() {
+            return Vec::new();
+        }
+        let current: HashSet<_> = self.watches.iter().map(Arc::as_ptr).collect();
+        let mut resolved = HashSet::new();
+        let mut outcomes = Vec::new();
+        for result in results {
+            let token = Arc::as_ptr(&result.pending);
+            if !current.contains(&token) || resolved.contains(&token) {
+                continue;
+            }
+            if let Some(outcome) = result.pending.outcome(
+                result.observation_started,
+                result.observed_at,
+                result.observed_at_unix,
+                result.sighting,
+            ) {
+                resolved.insert(token);
+                outcomes.push(outcome);
+            }
+        }
+        self.watches
+            .retain(|pending| !resolved.contains(&Arc::as_ptr(pending)));
+        outcomes
+    }
+
+    /// Resolve expired watches conservatively when observation cannot progress.
+    /// Call only after draining ready results from an overdue or unavailable
+    /// observer. Normal observers still need their post-expiry absence lookup
+    /// to establish Clean; lack of observation can establish only Unknown.
+    #[cfg(feature = "daemon")]
+    pub(crate) fn expire_unobserved(
+        &mut self,
+        now: Instant,
+        observed_at_unix: u64,
+    ) -> Vec<DecisionOutcome> {
+        let mut outcomes = Vec::new();
+        self.watches.retain(|pending| {
+            if let Some(outcome) =
+                pending.outcome(now, now, observed_at_unix, Sighting::Indeterminate)
+            {
+                outcomes.push(outcome);
+                false
+            } else {
+                true
+            }
         });
+        outcomes
     }
 
     /// Resolve observations assigned the same monotonic instant. For live
-    /// filesystem or process-table lookups, use [`Self::check_with_clock`]
-    /// so time spent observing a path cannot make its timestamp stale.
+    /// filesystem or process-table lookups, use the clocked variant so time
+    /// spent observing a path cannot make its timestamp stale.
     pub fn check(
         &mut self,
         now: Instant,
@@ -889,66 +1050,32 @@ impl RegretDetector {
     }
 
     /// Resolve watches using a monotonic clock sampled immediately before
-    /// and after each `look` (two clock reads per watched entry).
+    /// and after each look (two clock reads per watched entry).
     /// Recreated entries resolve immediately. An observation completing at or
-    /// after the deadline is `unknown`: the sighting cannot establish whether
+    /// after the deadline is unknown: the sighting cannot establish whether
     /// the recreation happened inside the window. Verified absent entries
-    /// resolve `clean` only when their observation starts at or after expiry.
+    /// resolve clean only when their observation starts at or after expiry.
     /// An absent lookup that straddles the deadline remains pending for a fresh
-    /// observation; indeterminate observations expire as `unknown`.
+    /// observation; indeterminate observations expire as unknown.
     pub fn check_with_clock(
         &mut self,
         mut clock: impl FnMut() -> Instant,
         mut look: impl FnMut(&Watch) -> Sighting,
     ) -> Vec<DecisionOutcome> {
         let mut outcomes = Vec::new();
-        let mut keep = Vec::with_capacity(self.watches.len());
-        for PendingWatch { watch, window } in self.watches.drain(..) {
+        self.watches.retain(|pending| {
             let observation_started = clock();
-            let sighting = look(&watch);
+            let sighting = look(&pending.watch);
             let observed_at = clock();
-            let age = observed_at.saturating_duration_since(watch.deleted_at);
-            let outcome = match sighting {
-                Sighting::Recreated { .. } if age >= window => Some((
-                    Outcome::Unknown,
-                    "recreation observation completed at or after regret window expiry",
-                )),
-                Sighting::Recreated {
-                    parent_in_use: true,
-                } => Some((Outcome::Regret, "recreated while a process used the parent")),
-                Sighting::Recreated {
-                    parent_in_use: false,
-                } => Some((
-                    Outcome::Unknown,
-                    "recreated with no live user under the parent",
-                )),
-                Sighting::Absent
-                    if observation_started.saturating_duration_since(watch.deleted_at)
-                        >= window =>
-                {
-                    Some((Outcome::Clean, "window passed without a recreation"))
-                }
-                Sighting::Indeterminate if age >= window => Some((
-                    Outcome::Unknown,
-                    "regret window expired without a reliable filesystem observation",
-                )),
-                Sighting::Absent | Sighting::Indeterminate => None,
-            };
-            match outcome {
-                Some((outcome, detail)) => outcomes.push(DecisionOutcome {
-                    decision_id: watch.decision_id,
-                    path: watch.path,
-                    category: watch.category,
-                    certainty: certainty_name(watch.certainty).to_string(),
-                    outcome,
-                    observed_at: now_unix(),
-                    after_secs: age.as_secs(),
-                    detail: detail.to_string(),
-                }),
-                None => keep.push(PendingWatch { watch, window }),
+            if let Some(outcome) =
+                pending.outcome(observation_started, observed_at, now_unix(), sighting)
+            {
+                outcomes.push(outcome);
+                false
+            } else {
+                true
             }
-        }
-        self.watches = keep;
+        });
         outcomes
     }
 }
@@ -2252,6 +2379,267 @@ mod tests {
         }
         assert!(calibrator.suspended("active", now + Duration::from_secs(619)));
         assert!(!calibrator.suspended("active", now + Duration::from_secs(620)));
+    }
+
+    #[cfg(feature = "daemon")]
+    fn observed_probe(
+        probe: WatchProbe,
+        at: Instant,
+        start_secs: u64,
+        end_secs: u64,
+        sighting: Sighting,
+        wall: u64,
+    ) -> WatchResult {
+        let mut clock = [
+            at + Duration::from_secs(start_secs),
+            at + Duration::from_secs(end_secs),
+        ]
+        .into_iter();
+        let mut result = probe.observe_with_clock(|| clock.next().unwrap(), |_| sighting);
+        assert!(clock.next().is_none());
+        result.observed_at_unix = wall;
+        result
+    }
+
+    #[cfg(feature = "daemon")]
+    #[test]
+    fn async_probe_batches_are_bounded_and_rotate_unresolved_watches() {
+        let at = Instant::now();
+        let mut detector = RegretDetector::new(Duration::from_secs(60));
+        for id in ["first", "second", "third"] {
+            detector.watch(watch(id, &Path::new("/p").join(id), "rust_target", at));
+        }
+        assert!(detector.probe_batch(0).is_empty());
+        let first = detector.probe_batch(2);
+        assert_eq!(
+            first
+                .iter()
+                .map(|probe| probe.pending.watch.decision_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["first", "second"]
+        );
+        let results = first
+            .into_iter()
+            .map(|probe| observed_probe(probe, at, 1, 2, Sighting::Absent, 100))
+            .collect();
+        assert!(detector.apply_results(results).is_empty());
+        assert_eq!(detector.pending(), 3);
+        let next = detector.probe_batch(2);
+        assert_eq!(
+            next.iter()
+                .map(|probe| probe.pending.watch.decision_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["third", "first"]
+        );
+        let all = detector.probe_batch(usize::MAX);
+        let identities: HashSet<_> = all
+            .iter()
+            .map(|probe| Arc::as_ptr(&probe.pending))
+            .collect();
+        assert_eq!(all.len(), 3);
+        assert_eq!(identities.len(), 3, "one pass never repeats a registration");
+        assert_eq!(detector.pending(), 3, "probes do not own the registrations");
+    }
+
+    #[cfg(feature = "daemon")]
+    #[test]
+    fn async_results_keep_observation_brackets_and_completion_wall_time() {
+        let at = Instant::now();
+        let mut detector = RegretDetector::new(Duration::from_secs(60));
+        for id in ["early", "late", "straddled", "uncertain"] {
+            detector.watch(watch(id, &Path::new("/p").join(id), "rust_target", at));
+        }
+        let mut probes = detector.probe_batch(4).into_iter();
+        let results = vec![
+            observed_probe(
+                probes.next().unwrap(),
+                at,
+                29,
+                30,
+                Sighting::Recreated { parent_in_use: true },
+                101,
+            ),
+            observed_probe(
+                probes.next().unwrap(),
+                at,
+                59,
+                61,
+                Sighting::Recreated { parent_in_use: true },
+                102,
+            ),
+            observed_probe(probes.next().unwrap(), at, 59, 61, Sighting::Absent, 103),
+            observed_probe(
+                probes.next().unwrap(),
+                at,
+                59,
+                61,
+                Sighting::Indeterminate,
+                104,
+            ),
+        ];
+        let outcomes = detector.apply_results(results);
+        assert_eq!(
+            outcomes
+                .iter()
+                .map(|outcome| (
+                    outcome.decision_id.as_str(),
+                    outcome.outcome,
+                    outcome.after_secs,
+                    outcome.observed_at,
+                ))
+                .collect::<Vec<_>>(),
+            vec![
+                ("early", Outcome::Regret, 30, 101),
+                ("late", Outcome::Unknown, 61, 102),
+                ("uncertain", Outcome::Unknown, 61, 104),
+            ]
+        );
+        assert_eq!(detector.pending(), 1);
+        let remaining = detector.probe_batch(1).pop().unwrap();
+        assert_eq!(remaining.pending.watch.decision_id, "straddled");
+        let outcomes = detector.apply_results(vec![observed_probe(
+            remaining,
+            at,
+            61,
+            63,
+            Sighting::Absent,
+            105,
+        )]);
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(outcomes[0].outcome, Outcome::Clean);
+        assert_eq!(outcomes[0].after_secs, 63);
+        assert_eq!(outcomes[0].observed_at, 105);
+        assert_eq!(detector.pending(), 0);
+    }
+
+    #[cfg(feature = "daemon")]
+    #[test]
+    fn async_results_cannot_resolve_an_identical_replacement_registration() {
+        let at = Instant::now();
+        let mut detector = RegretDetector::new(Duration::from_secs(60));
+        let registration = watch("same", Path::new("/p/target"), "rust_target", at);
+        detector.watch(registration.clone());
+        let old = detector.probe_batch(1).pop().unwrap();
+        // Intentionally reuse every field, including the deletion instant.
+        detector.watch(registration);
+        let current = detector.probe_batch(1).pop().unwrap();
+        assert!(!Arc::ptr_eq(&old.pending, &current.pending));
+        let stale = observed_probe(
+            old,
+            at,
+            1,
+            2,
+            Sighting::Recreated { parent_in_use: true },
+            200,
+        );
+        assert!(detector.apply_results(vec![stale]).is_empty());
+        assert_eq!(detector.pending(), 1);
+        let outcomes = detector.apply_results(vec![observed_probe(
+            current,
+            at,
+            60,
+            61,
+            Sighting::Absent,
+            201,
+        )]);
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(outcomes[0].outcome, Outcome::Clean);
+        assert_eq!(detector.pending(), 0);
+    }
+
+    #[cfg(feature = "daemon")]
+    #[test]
+    fn async_results_preserve_delivery_order_and_resolve_only_once() {
+        let at = Instant::now();
+        let mut detector = RegretDetector::new(Duration::from_secs(60));
+        for id in ["first", "second"] {
+            detector.watch(watch(id, &Path::new("/p").join(id), "rust_target", at));
+        }
+        let mut probes = detector.probe_batch(2).into_iter();
+        let first = probes.next().unwrap();
+        let duplicate = first.clone();
+        let second = probes.next().unwrap();
+        let sighting = Sighting::Recreated { parent_in_use: true };
+        let outcomes = detector.apply_results(vec![
+            observed_probe(second, at, 1, 2, sighting, 300),
+            observed_probe(first, at, 3, 4, sighting, 301),
+        ]);
+        assert_eq!(
+            outcomes
+                .iter()
+                .map(|outcome| outcome.decision_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["second", "first"],
+            "calibration must receive observations in their delivery order"
+        );
+        assert!(
+            detector
+                .apply_results(vec![observed_probe(duplicate, at, 5, 6, sighting, 302)])
+                .is_empty()
+        );
+        assert_eq!(detector.pending(), 0);
+    }
+
+    #[cfg(feature = "daemon")]
+    #[test]
+    fn async_unknown_expiry_keeps_original_windows_and_rejects_late_results() {
+        let at = Instant::now();
+        for (old_secs, new_secs, first, last) in [(60, 120, "old", "new"), (120, 60, "new", "old")]
+        {
+            let mut detector = RegretDetector::new(Duration::from_secs(old_secs));
+            detector.watch(watch("old", Path::new("/p/old"), "rust_target", at));
+            let old = detector.probe_batch(1).pop().unwrap();
+            detector.set_window(Duration::from_secs(new_secs));
+            detector.watch(watch("new", Path::new("/p/new"), "rust_target", at));
+            let new = detector.probe_batch(2).pop().unwrap();
+            assert_eq!(new.pending.watch.decision_id, "new");
+            let (expired, retained) = if first == "old" {
+                (old, new)
+            } else {
+                (new, old)
+            };
+            assert!(
+                detector
+                    .expire_unobserved(at + Duration::from_secs(59), 400)
+                    .is_empty()
+            );
+            let outcomes = detector.expire_unobserved(at + Duration::from_secs(60), 401);
+            assert_eq!(outcomes.len(), 1);
+            assert_eq!(outcomes[0].decision_id, first);
+            assert_eq!(outcomes[0].outcome, Outcome::Unknown);
+            assert_eq!(outcomes[0].after_secs, 60);
+            assert_eq!(outcomes[0].observed_at, 401);
+            assert_eq!(detector.pending(), 1);
+            assert!(
+                detector
+                    .expire_unobserved(at + Duration::from_secs(61), 402)
+                    .is_empty()
+            );
+            assert!(
+                detector
+                    .apply_results(vec![observed_probe(
+                        expired,
+                        at,
+                        1,
+                        2,
+                        Sighting::Recreated { parent_in_use: true },
+                        399,
+                    )])
+                    .is_empty()
+            );
+            let outcomes = detector.apply_results(vec![observed_probe(
+                retained,
+                at,
+                120,
+                121,
+                Sighting::Absent,
+                403,
+            )]);
+            assert_eq!(outcomes.len(), 1);
+            assert_eq!(outcomes[0].decision_id, last);
+            assert_eq!(outcomes[0].outcome, Outcome::Clean);
+            assert_eq!(detector.pending(), 0);
+        }
     }
 
     #[test]

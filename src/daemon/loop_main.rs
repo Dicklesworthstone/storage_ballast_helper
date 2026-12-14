@@ -156,6 +156,9 @@ use crate::scanner::walker::{
 mod quarantine_worker;
 use quarantine_worker::{QuarantineFirst, QuarantineSweepContext, QuarantineSweeper};
 
+#[path = "regret_worker.rs"]
+mod regret_worker;
+
 #[path = "scan_backoff.rs"]
 mod scan_backoff;
 pub(crate) use scan_backoff::ScanDispatchReceipt;
@@ -819,6 +822,7 @@ fn read_history_pages(plan: &HistoryReadPlan, now: SystemTime) -> Option<History
 #[derive(Debug)]
 pub(super) struct SharedRegret {
     detector: Mutex<RegretDetector>,
+    observer: Mutex<regret_worker::RegretWorker>,
     calibrator: Mutex<RegretCalibrator>,
     /// When sbh deleted each warm-cache path, which sets that path's
     /// re-deletion backoff (bd-tz67). The category preserves structural Go
@@ -833,6 +837,7 @@ impl SharedRegret {
         let regret = regret_config(config);
         Self {
             detector: Mutex::new(RegretDetector::new(regret.window)),
+            observer: Mutex::new(regret_worker::RegretWorker::default()),
             calibrator: Mutex::new(RegretCalibrator::new(regret)),
             cache_deletions: Mutex::new(Vec::new()),
             current_run_id: None,
@@ -1176,7 +1181,7 @@ fn parent_in_use(platform: &dyn Platform, parent: &Path) -> bool {
     {
         return true;
     }
-    // Runs on the monitor thread and needs only cwd: no argv reads, which
+    // Runs on the regret worker and needs only cwd: no argv reads, which
     // can block behind another process's memory-map lock.
     platform
         .process_list_without_command_lines()
@@ -15171,16 +15176,21 @@ impl MonitoringDaemon {
             })
     }
 
-    /// Regret labels (Q4): resolve watched deletions against the filesystem
-    /// and the process table, store each outcome, and feed the category
-    /// calibrator the scanner reads before its next pass.
+    /// Regret labels (Q4): poll completed observations, store each outcome,
+    /// and feed the category calibrator. Native lookups run on one retained
+    /// worker without holding the detector lock or blocking pressure sampling.
     fn resolve_regrets(&self) {
-        self.resolve_regrets_with_clock(Instant::now);
+        let outcomes = self
+            .regret
+            .observer
+            .lock()
+            .poll(&self.regret.detector, Arc::clone(&self.platform));
+        self.record_regret_outcomes(outcomes, Instant::now);
     }
 
-    /// Sample time around each observation and again when its evidence is
-    /// applied. Ballast work, quarantine sweeps, and earlier observations
-    /// must not backdate a later sighting or its suspension deadline.
+    /// Keep deterministic native-observation fixtures on the same detector
+    /// classifier and calibration path used by asynchronous results.
+    #[cfg(test)]
     fn resolve_regrets_with_clock(&self, mut clock: impl FnMut() -> Instant) {
         let platform = Arc::clone(&self.platform);
         let outcomes = self
@@ -15190,6 +15200,16 @@ impl MonitoringDaemon {
             .check_with_clock(&mut clock, |watch| {
                 watch.observe(|parent| parent_in_use(platform.as_ref(), parent))
             });
+        self.record_regret_outcomes(outcomes, clock);
+    }
+
+    /// Apply evidence using a fresh admission time so delayed delivery cannot
+    /// shorten a newly triggered category suspension.
+    fn record_regret_outcomes(
+        &self,
+        outcomes: Vec<crate::scanner::regret::DecisionOutcome>,
+        mut clock: impl FnMut() -> Instant,
+    ) {
         if outcomes.is_empty() {
             return;
         }
