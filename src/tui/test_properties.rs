@@ -189,6 +189,7 @@ fn arb_ballast_volume() -> impl Strategy<Value = BallastVolume> {
             files_available: avail,
             files_total: total,
             releasable_bytes: (avail as u64) * 1_073_741_824,
+            configured_bytes: Some((total as u64) * 1_073_741_824),
             reserve_state: BallastReserveState::classify(
                 (total as u64) * 1_073_741_824,
                 (avail as u64) * 1_073_741_824,
@@ -1018,6 +1019,7 @@ fn sample_ballast_volume() -> BallastVolume {
         files_available: 5,
         files_total: 10,
         releasable_bytes: 5_368_709_120,
+        configured_bytes: Some(10_737_418_240),
         reserve_state: BallastReserveState::classify(10_737_418_240, 5_368_709_120, true),
         inventory_authoritative: true,
         refill_blockers: vec![],

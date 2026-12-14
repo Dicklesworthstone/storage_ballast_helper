@@ -108,6 +108,7 @@ fn make_ballast_volumes(count: usize) -> Vec<BallastVolume> {
             files_available: 5 + i,
             files_total: 10 + i,
             releasable_bytes: ((5 + i) as u64) * 1_073_741_824,
+            configured_bytes: Some(((10 + i) as u64) * 1_073_741_824),
             reserve_state: BallastReserveState::classify(
                 ((10 + i) as u64) * 1_073_741_824,
                 ((5 + i) as u64) * 1_073_741_824,

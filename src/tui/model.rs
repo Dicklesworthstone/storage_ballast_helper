@@ -319,6 +319,9 @@ pub struct BallastVolume {
     pub files_total: usize,
     /// Bytes reclaimable by releasing available files.
     pub releasable_bytes: u64,
+    /// Target allocation reported by this pool, absent in legacy state.
+    /// File counts cannot recover this target when adopted files differ in size.
+    pub configured_bytes: Option<u64>,
     /// Observed reserve condition, independent of filesystem pressure.
     pub reserve_state: BallastReserveState,
     /// Whether the displayed quantities are confirmed inventory.
@@ -356,6 +359,7 @@ impl BallastVolume {
                 .as_ref()
                 .filter(|_| authoritative)
                 .map_or(0, |r| r.releasable_bytes),
+            configured_bytes: reserve.as_ref().map(|r| r.configured_bytes),
             reserve_state: reserve
                 .as_ref()
                 .map_or(BallastReserveState::Unknown, |r| r.state),
@@ -395,6 +399,34 @@ impl BallastVolume {
         } else {
             "unknown".into()
         }
+    }
+
+    /// The configured allocation remains useful when inventory is stale.
+    pub fn configured_bytes_label(&self) -> String {
+        self.configured_bytes
+            .map_or_else(|| "unknown".into(), crate::tui::widgets::human_bytes)
+    }
+
+    /// Only confirmed bytes meeting a known target can establish a full pool.
+    #[must_use]
+    pub fn is_full(&self) -> bool {
+        !self.skipped
+            && self.inventory_authoritative
+            && self
+                .configured_bytes
+                .is_some_and(|target| target > 0 && self.releasable_bytes >= target)
+    }
+
+    /// Reserve coverage uses actual allocation, including adopted files.
+    /// Unknown inventory or an unconfigured target has no meaningful gauge.
+    #[must_use]
+    #[allow(clippy::cast_precision_loss)]
+    pub fn reserve_fill_percent(&self) -> Option<f64> {
+        let target = self.configured_bytes.filter(|target| *target > 0)?;
+        if self.skipped || !self.inventory_authoritative {
+            return None;
+        }
+        Some(self.releasable_bytes.min(target) as f64 / target as f64 * 100.0)
     }
 }
 
@@ -2069,6 +2101,7 @@ mod tests {
             files_available: available,
             files_total: total,
             releasable_bytes: available as u64 * 1_073_741_824,
+            configured_bytes: Some(total as u64 * 1_073_741_824),
             reserve_state: BallastReserveState::classify(
                 total as u64 * 1_073_741_824,
                 available as u64 * 1_073_741_824,
@@ -2274,6 +2307,49 @@ mod tests {
     }
 
     #[test]
+    fn ballast_mixed_file_sizes_preserve_byte_coverage_and_per_mount_risk() {
+        const GIB: u64 = 1_073_741_824;
+        let mut small_files = sample_volume("/small", 20, 2);
+        small_files.releasable_bytes = 20 * 8 * 1_048_576;
+        small_files.reserve_state =
+            BallastReserveState::classify(2 * GIB, small_files.releasable_bytes, true);
+        assert!(
+            !small_files.is_full(),
+            "many small files do not fill the reserve"
+        );
+        assert_eq!(small_files.reserve_fill_percent(), Some(7.8125));
+
+        let mut large_file = sample_volume("/large", 1, 2);
+        large_file.releasable_bytes = 3 * GIB;
+        large_file.reserve_state = BallastReserveState::classify(2 * GIB, 3 * GIB, true);
+        assert!(
+            large_file.is_full(),
+            "one large adopted file can cover the target"
+        );
+        assert_eq!(large_file.reserve_fill_percent(), Some(100.0));
+
+        let mut skipped = sample_volume("/skipped", 50, 50);
+        skipped.skipped = true;
+        assert_eq!(skipped.reserve_fill_percent(), None);
+
+        let mut model = test_model();
+        model.ballast_volumes = vec![small_files, large_file, skipped];
+        let summary = model.ballast_summary();
+        assert_eq!(summary.state, BallastReserveState::Critical);
+        assert_eq!(summary.files_label(), "21/4");
+        assert_eq!(summary.releasable_bytes, Some(3 * GIB + 20 * 8 * 1_048_576));
+
+        // An indeterminate sibling cannot make the critical pool look healthy
+        // or lend its previously observed bytes to an aggregate reserve total.
+        model.ballast_volumes[1].inventory_authoritative = false;
+        model.ballast_volumes[1].reserve_state = BallastReserveState::Unknown;
+        assert!(!model.ballast_volumes[1].is_full());
+        assert_eq!(model.ballast_volumes[1].reserve_fill_percent(), None);
+        assert_eq!(model.ballast_summary().state, BallastReserveState::Critical);
+        assert_eq!(model.ballast_summary().releasable_bytes, None);
+    }
+
+    #[test]
     fn ballast_projection_uses_observation_and_expires_without_cached_fallback() {
         use crate::ballast::coordinator::BallastReserveSnapshot;
         use crate::daemon::self_monitor::BallastPoolState;
@@ -2309,6 +2385,8 @@ mod tests {
         assert_eq!(empty.status_level(), "EXHAUSTED");
         assert_eq!(empty.files_label(), "0/10");
         assert_eq!(empty.releasable_bytes, 0);
+        assert_eq!(empty.configured_bytes, Some(10_000));
+        assert_eq!(empty.reserve_fill_percent(), Some(0.0));
         assert_eq!(
             empty.refill_blockers,
             vec![BallastRefillBlocker::SafetyFloor]
@@ -2318,6 +2396,9 @@ mod tests {
         assert_eq!(stale.status_level(), "UNKNOWN");
         assert_eq!(stale.files_label(), "unknown/10");
         assert_eq!(stale.bytes_label(), "unknown");
+        assert_eq!(stale.configured_bytes, Some(10_000));
+        assert_eq!(stale.reserve_fill_percent(), None);
+        assert!(!stale.is_full());
         assert!(
             !stale
                 .refill_blockers
@@ -2333,6 +2414,10 @@ mod tests {
         let pending = BallastVolume::from_pool_state_at(&pool, now);
         assert_eq!(pending.status_level(), "UNKNOWN");
         assert_eq!(pending.files_available, 0);
+        assert_eq!(pending.configured_bytes, None);
+        assert_eq!(pending.configured_bytes_label(), "unknown");
+        assert_eq!(pending.reserve_fill_percent(), None);
+        assert!(!pending.is_full());
         assert_eq!(
             pool.available, 10,
             "observation must not mutate actuator bookkeeping"
