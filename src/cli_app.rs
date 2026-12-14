@@ -16735,7 +16735,8 @@ fn run_scan(cli: &Cli, args: &ScanArgs) -> Result<(), CliError> {
     // Classify and score each entry with active-reference evidence attached.
     let registry = ArtifactPatternRegistry::default();
     let mut engine =
-        ScoringEngine::from_config(&config.scoring, config.scanner.min_file_age_minutes);
+        ScoringEngine::from_config(&config.scoring, config.scanner.min_file_age_minutes)
+            .without_evidence_ledger();
     apply_ledger_scoring_history(&config, &mut engine);
     let sacred_paths = active_sacred_paths(&config)?;
     let now = SystemTime::now();
@@ -17115,7 +17116,8 @@ fn scan_ab_pass(
 
     let registry = ArtifactPatternRegistry::default();
     let mut engine =
-        ScoringEngine::from_config(&config.scoring, config.scanner.min_file_age_minutes);
+        ScoringEngine::from_config(&config.scoring, config.scanner.min_file_age_minutes)
+            .without_evidence_ledger();
     apply_ledger_scoring_history(config, &mut engine);
     let now = SystemTime::now();
     let mut opaque_pruned_dirs = 0usize;

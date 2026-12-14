@@ -177,7 +177,7 @@ pub struct EvidenceTerm {
     pub contribution: f64,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct EvidenceLedger {
     pub terms: Vec<EvidenceTerm>,
     pub summary: String,
@@ -494,6 +494,8 @@ pub struct ScoringEngine {
     /// Whether this engine scores a Green or Yellow daemon pass; see
     /// [`Self::set_maintenance_pass`]. Off for every other caller.
     maintenance_pass: bool,
+    /// Include the detailed contributions and summary used by decision records.
+    emit_evidence_ledger: bool,
     /// Regret calibration factor per category key (`{:?}` of the
     /// category); absent means 1.
     category_calibration: HashMap<String, f64>,
@@ -564,10 +566,21 @@ impl ScoringEngine {
                 scoring.definite_floor_maintenance_idle_hours,
             ),
             maintenance_pass: false,
+            emit_evidence_ledger: true,
             category_calibration: HashMap::new(),
             suspended_categories: HashSet::new(),
             cache_redeletions: HashMap::new(),
         }
+    }
+
+    /// Score read-only previews without allocating a contribution list and
+    /// formatted summary for every observed path. The preview uses the score
+    /// factors, decisions and vetoes directly, including for `scan --explain`.
+    /// Keep the default ledger for decision records and execution receipts.
+    #[must_use]
+    pub fn without_evidence_ledger(mut self) -> Self {
+        self.emit_evidence_ledger = false;
+        self
     }
 
     /// Score one candidate deterministically.
@@ -851,36 +864,41 @@ impl ScoringEngine {
             action
         };
 
-        let mut ledger = build_ledger(
-            factors,
-            self.weights,
-            posterior_abandoned,
-            base_expected_loss_keep,
-            base_expected_loss_delete,
-            expected_loss_keep,
-            expected_loss_delete,
-            calibration,
-            uncertainty,
-            action,
-            certainty,
-            posterior_floor_applied.then_some(self.posterior_floor_definite),
-        );
-        if posterior_floor_withheld {
-            let _ = write!(
-                ledger.summary,
-                "; posterior_floor_withheld=idle {}m below {}h in a Green/Yellow pass",
-                input.age.as_secs() / 60,
-                self.definite_floor_maintenance_idle.as_secs() / 3600
+        let ledger = if self.emit_evidence_ledger {
+            let mut ledger = build_ledger(
+                factors,
+                self.weights,
+                posterior_abandoned,
+                base_expected_loss_keep,
+                base_expected_loss_delete,
+                expected_loss_keep,
+                expected_loss_delete,
+                calibration,
+                uncertainty,
+                action,
+                certainty,
+                posterior_floor_applied.then_some(self.posterior_floor_definite),
             );
-        }
-        if maintenance_idle_held {
-            let _ = write!(
-                ledger.summary,
-                "; maintenance_idle_wait=Delete held: idle {}m below {}h in a Green/Yellow pass",
-                input.age.as_secs() / 60,
-                self.definite_floor_maintenance_idle.as_secs() / 3600
-            );
-        }
+            if posterior_floor_withheld {
+                let _ = write!(
+                    ledger.summary,
+                    "; posterior_floor_withheld=idle {}m below {}h in a Green/Yellow pass",
+                    input.age.as_secs() / 60,
+                    self.definite_floor_maintenance_idle.as_secs() / 3600
+                );
+            }
+            if maintenance_idle_held {
+                let _ = write!(
+                    ledger.summary,
+                    "; maintenance_idle_wait=Delete held: idle {}m below {}h in a Green/Yellow pass",
+                    input.age.as_secs() / 60,
+                    self.definite_floor_maintenance_idle.as_secs() / 3600
+                );
+            }
+            ledger
+        } else {
+            EvidenceLedger::default()
+        };
 
         CandidacyScore {
             path: input.path.clone(),
@@ -1083,7 +1101,11 @@ impl ScoringEngine {
             },
             ledger: EvidenceLedger {
                 terms: Vec::new(),
-                summary: "hard veto applied".to_string(),
+                summary: if self.emit_evidence_ledger {
+                    "hard veto applied".to_string()
+                } else {
+                    String::new()
+                },
             },
         }
     }
@@ -3405,6 +3427,67 @@ mod tests {
             is_open: false,
             excluded: false,
         }
+    }
+
+    #[test]
+    fn scan_preview_preserves_decisions_and_vetoes_without_ledger_allocations() {
+        let compare = |engine: &ScoringEngine, input: &CandidateInput, urgency: f64| {
+            let mut recorded = engine.score_candidate(input, urgency);
+            let preview = engine
+                .clone()
+                .without_evidence_ledger()
+                .score_candidate(input, urgency);
+
+            let ledger = std::mem::take(&mut recorded.ledger);
+            assert!(!ledger.summary.is_empty());
+            assert_eq!(ledger.terms.is_empty(), recorded.vetoed);
+            assert_eq!(preview.ledger.terms.capacity(), 0);
+            assert_eq!(preview.ledger.summary.capacity(), 0);
+            assert_eq!(recorded, preview);
+            preview
+        };
+
+        let engine = default_engine();
+        let target = stale_definite_target("/data/tmp/stale/target");
+        let definite = compare(&engine, &target, 0.2);
+        assert!(definite.decision.posterior_floor_applied);
+        assert_eq!(definite.decision.action, DecisionAction::Delete);
+
+        let ordinary = CandidateInput {
+            path: PathBuf::from("/data/tmp/sbh-unclassified"),
+            size_bytes: 0,
+            age: Duration::from_hours(1),
+            classification: ArtifactClassification::unknown(),
+            signals: StructuralSignals::default(),
+            ..target.clone()
+        };
+        let unknown = compare(&engine, &ordinary, 0.0);
+        assert!(!unknown.vetoed);
+        assert_eq!(unknown.decision.certainty, ArtifactCertainty::Unclear);
+
+        let mut active = target.clone();
+        active
+            .active_references
+            .mark_incomplete("incomplete survey");
+        let veto = compare(&engine, &active, 1.0);
+        assert!(veto.vetoed);
+        assert_eq!(veto.veto_reason.as_deref(), Some("incomplete survey"));
+
+        let mut suspended = engine.clone();
+        let key = format!("{:?}", target.classification.category);
+        suspended.set_regret(HashMap::new(), HashSet::from([key]));
+        let review = compare(&suspended, &target, 0.2);
+        assert!(review.decision.category_suspended);
+        assert_eq!(review.decision.action, DecisionAction::Review);
+
+        // Maintenance annotations must not allocate a summary on an empty ledger.
+        let mut maintenance = engine;
+        maintenance.set_maintenance_pass(true);
+        let mut young = target;
+        young.age = Duration::from_hours(1);
+        let held = compare(&maintenance, &young, 0.0);
+        assert!(!held.decision.posterior_floor_applied);
+        assert_ne!(held.decision.action, DecisionAction::Delete);
     }
 
     #[test]
