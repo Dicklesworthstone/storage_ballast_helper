@@ -445,25 +445,39 @@ impl DiskRateEstimator {
         if !consistent || !changed {
             return Some(net_rate);
         }
-        // Three quiet windows usually mean a stop. A periodic builder can
-        // repeatedly pause that long while still filling the disk (bd-hosd).
-        if recent_rate >= 0.0 && 2.0 * recent_rate < net_rate && self.recurring_pause(net_rate) {
-            return Some(net_rate);
+        // A minute at another rate can be either a new workload or one phase
+        // of a recurring build/reclaim cycle. Do not turn a known write phase
+        // into a false short deadline, or its quiet/freeing phase into "never
+        // fills", while both preceding cycles corroborate the net behavior.
+        if let Some(rate) = self.recurring_rate(net_rate, recent_rate) {
+            return Some(rate);
         }
         Some(recent_rate)
     }
 
-    /// Retain the measured trend only while the current lull fits *both*
-    /// preceding write cycles. Each must have resumed after at least this
-    /// much quiet time and consumed at the long-window rate (within 2x).
-    /// A single burst, unobserved interval or recovery cannot establish it.
-    fn recurring_pause(&self, net_rate: f64) -> bool {
-        let Some(mut previous) = self.last else {
-            return false;
-        };
-        let mut quiet = Duration::ZERO;
-        let mut current_pause = Duration::ZERO;
-        let mut next_stop: Option<SampleState> = None;
+    /// Use the measured cycle rate only while the current rate phase fits
+    /// *both* preceding cycles. Each must have left this phase after at least
+    /// this long and agree with their combined signed net rate (within 2x
+    /// after accounting for observed transition buckets). Signed rates matter:
+    /// regularly reclaiming build intermediates is compatible with a filling disk,
+    /// while a write phase alone cannot make a balanced cycle a drain.
+    /// A single burst or an unobserved interval cannot establish recurrence.
+    /// Outlasting either prior phase, including its observed transition
+    /// buckets, supplies evidence of a changed workload and ends this override.
+    fn recurring_rate(&self, net_rate: f64, phase_rate: f64) -> Option<f64> {
+        let mut previous = self.last?;
+        let mut phase = Duration::ZERO;
+        let mut phase_newer_edge = (phase_rate, Duration::ZERO);
+        let mut leading_transition = Duration::ZERO;
+        let mut current_phase = Duration::ZERO;
+        let mut next_start: Option<SampleState> = None;
+        let mut next_start_edge = (phase_rate, Duration::ZERO);
+        let mut outside_rate = phase_rate;
+        let mut newer_edge = (phase_rate, Duration::ZERO);
+        let mut cycle_rates = [0.0; 2];
+        let mut cycle_errors = [0.0; 2];
+        let mut cycle_bytes = 0.0;
+        let mut cycle_seconds = 0.0;
         let mut cycles = 0;
         for &older in self.forecast_history.iter().rev() {
             let newer = previous;
@@ -472,39 +486,96 @@ impl DiskRateEstimator {
             if elapsed.is_zero() {
                 continue;
             }
-            if elapsed > FORECAST_CHANGE_INTERVAL || older.free_bytes < newer.free_bytes {
-                return false;
+            if elapsed > FORECAST_CHANGE_INTERVAL {
+                return None;
             }
-            let consumed = (older.free_bytes - newer.free_bytes) as f64;
-            if 2.0 * consumed < net_rate * elapsed.as_secs_f64() {
-                quiet += elapsed;
+            let consumed = (i128::from(older.free_bytes) - i128::from(newer.free_bytes)) as f64;
+            let rate = consumed / elapsed.as_secs_f64();
+            if rate_matches_phase(rate, phase_rate, net_rate) {
+                if phase.is_zero() {
+                    phase_newer_edge = (rate, elapsed);
+                }
+                phase += elapsed;
                 continue;
             }
-            // Walking backwards, the first active interval after a run of
-            // quiet ones identifies the start of that pause.
-            if let Some(stop) = next_stop {
-                if quiet.is_zero() {
+            // Walking backwards, an interval outside this rate phase bounds
+            // its start. Measure whole start-to-start cycles, including both
+            // allocations and releases, rather than counting their magnitudes.
+            if let Some(start) = next_start {
+                if phase.is_zero() {
+                    if (rate - phase_rate).abs() > (outside_rate - phase_rate).abs() {
+                        outside_rate = rate;
+                    }
+                    newer_edge = (rate, elapsed);
                     continue;
                 }
-                let bytes = (newer.free_bytes - stop.free_bytes) as f64;
-                let seconds = stop.at.duration_since(newer.at).as_secs_f64();
-                if quiet < current_pause || !(0.5..=2.0).contains(&(bytes / seconds / net_rate)) {
-                    return false;
+                let bytes = (i128::from(newer.free_bytes) - i128::from(start.free_bytes)) as f64;
+                let seconds = start.at.duration_since(newer.at).as_secs_f64();
+                let phase_upper = phase
+                    + phase_transition_bucket(rate, elapsed, phase_rate, outside_rate)
+                    + phase_transition_bucket(newer_edge.0, newer_edge.1, phase_rate, outside_rate);
+                if phase_upper < current_phase {
+                    return None;
                 }
+                cycle_rates[cycles] = bytes / seconds;
+                // The same transition buckets also bound endpoint skew:
+                // e.g. sampling one cycle a second into its writes and the
+                // next just before them must not turn a balanced workload
+                // into alternating positive and negative net cycles.
+                let edge_seconds =
+                    (phase_transition_bucket(rate, elapsed, phase_rate, outside_rate)
+                        + phase_transition_bucket(
+                            next_start_edge.0,
+                            next_start_edge.1,
+                            phase_rate,
+                            outside_rate,
+                        ))
+                    .as_secs_f64();
+                let edge_bytes = edge_seconds * phase_rate.abs().max(outside_rate.abs());
+                cycle_errors[cycles] = edge_bytes / seconds;
+                cycle_bytes += bytes;
+                cycle_seconds += seconds;
                 cycles += 1;
-                if cycles == 2 {
-                    return true;
+                if cycles == cycle_rates.len() {
+                    let rate = cycle_bytes / cycle_seconds;
+                    let lower = (0.5 * rate).min(2.0 * rate);
+                    let upper = (0.5 * rate).max(2.0 * rate);
+                    return cycle_rates
+                        .into_iter()
+                        .zip(cycle_errors)
+                        .all(|(observed, error)| {
+                            observed + error >= lower && observed - error <= upper
+                        })
+                        .then_some(rate);
                 }
             } else {
-                if quiet < FORECAST_CHANGE_INTERVAL * 3 {
-                    return false;
+                if phase.is_zero() {
+                    // A minute-wide change window can still describe the
+                    // preceding phase just as a release starts. Its newest
+                    // counter difference may straddle both phases or already
+                    // point the other way. Admit at most one change-window
+                    // worth of that transition, then require the complete
+                    // preceding phase and two matching completed cycles.
+                    leading_transition += elapsed;
+                    if leading_transition <= FORECAST_CHANGE_INTERVAL {
+                        continue;
+                    }
+                    return None;
                 }
-                current_pause = quiet;
+                current_phase = phase.saturating_sub(phase_transition_bucket(
+                    phase_newer_edge.0,
+                    phase_newer_edge.1,
+                    phase_rate,
+                    rate,
+                ));
             }
-            next_stop = Some(newer);
-            quiet = Duration::ZERO;
+            next_start = Some(newer);
+            next_start_edge = (rate, elapsed);
+            phase = Duration::ZERO;
+            outside_rate = rate;
+            newer_edge = (rate, elapsed);
         }
-        false
+        None
     }
 
     /// A least-squares consumption slope over elapsed time. Integrate each
@@ -834,6 +905,31 @@ fn consumption_medians(rates: &VecDeque<f64>) -> (f64, f64) {
     let drain_at = |i: usize| i.checked_sub(idle_or_freeing).map_or(0.0, |j| consuming[j]);
     let typical = f64::midpoint(drain_at((rates.len() - 1) / 2), drain_at(rates.len() / 2));
     (writing, typical)
+}
+
+/// A retained observation can straddle a recurring workload's phase boundary.
+/// Only a rate strictly between the two phases leaves its duration ambiguous;
+/// pure phase intervals supply no extra allowance.
+fn phase_transition_bucket(
+    rate: f64,
+    elapsed: Duration,
+    phase_rate: f64,
+    outside_rate: f64,
+) -> Duration {
+    if rate > phase_rate.min(outside_rate) && rate < phase_rate.max(outside_rate) {
+        elapsed
+    } else {
+        Duration::ZERO
+    }
+}
+
+fn rate_matches_phase(rate: f64, phase_rate: f64, net_rate: f64) -> bool {
+    if 2.0 * phase_rate.abs() < net_rate.abs().max(1.0) {
+        // Idle noise need not match a near-zero rate by ratio.
+        2.0 * rate.abs() < net_rate.abs().max(1.0)
+    } else {
+        (0.5..=2.0).contains(&(rate / phase_rate))
+    }
 }
 
 #[inline]

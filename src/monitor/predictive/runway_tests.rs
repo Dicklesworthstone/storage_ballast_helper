@@ -70,6 +70,136 @@ fn long_window_forecasts_remain_clear_for_noisy_drain_at_low_free_percent() {
     );
 }
 
+/// Ninety seconds writing build outputs followed by ninety seconds reclaiming
+/// intermediates. Integrate each phase exactly even when a native sample
+/// straddles its boundary; irregular polling must not change the workload.
+fn recurring_build_trace(
+    reclaim_rate: u64,
+    intervals: &[u64],
+    mut inspect: impl FnMut(u64, &RateEstimate),
+) -> (DiskRateEstimator, Instant, RateEstimate) {
+    let mut estimator = DiskRateEstimator::new(0.3, 0.1, 0.8, 5);
+    let start = Instant::now();
+    let initial_free = 45_000_000_000;
+    let threshold = 100_000_000_000;
+    estimator.update(initial_free, start, threshold);
+    let mut seconds = 0;
+    for interval in intervals.iter().cycle() {
+        seconds = (seconds + interval).min(1800);
+        let cycles = seconds / 180;
+        let phase = seconds % 180;
+        let free = initial_free + reclaim_rate * (cycles * 90 + phase.saturating_sub(90))
+            - 30_000_000 * (cycles * 90 + phase.min(90));
+        let at = start + Duration::from_secs(seconds);
+        let estimate = estimator.update(free, at, threshold);
+        inspect(seconds, &estimate);
+        if seconds == 1800 {
+            return (estimator, at, estimate);
+        }
+    }
+    panic!("recurring build fixture needs an observation cadence");
+}
+
+#[test]
+fn recurring_write_and_reclaim_phases_use_the_net_runway() {
+    for cadence in [&[5_u64][..], &[3, 7, 11, 4, 9, 6]] {
+        let mut checked = 0;
+        recurring_build_trace(20_000_000, cadence, |seconds, estimate| {
+            if seconds < 900 {
+                return;
+            }
+            checked += 1;
+            // Each complete cycle consumes 900 MB: a five MB/s net drain.
+            // The old phase override projected the writes at thirty MB/s
+            // and the releases at minus twenty MB/s, yielding false cleanup
+            // notices and "never fills" on the same still-filling disk.
+            let realized = estimate.free_bytes as f64 / 5_000_000.0;
+            assert!(
+                (0.5..=2.0).contains(&(estimate.seconds_to_exhaustion / realized)),
+                "at {seconds}s, cadence {cadence:?}: {estimate:?}"
+            );
+            assert_eq!(
+                policy().evaluate(estimate, 9.0, PathBuf::from("/data")),
+                PredictiveAction::Clear,
+                "the observed net runway exceeds an hour: {estimate:?}"
+            );
+        });
+        assert!(checked > 100);
+    }
+}
+
+#[test]
+fn balanced_and_recovering_cycles_do_not_predict_exhaustion() {
+    for reclaim_rate in [30_000_000, 40_000_000] {
+        for cadence in [&[5_u64][..], &[3, 7, 11, 4, 9, 6]] {
+            recurring_build_trace(reclaim_rate, cadence, |seconds, estimate| {
+                if seconds >= 900 {
+                    assert_eq!(
+                        policy().evaluate(estimate, 9.0, PathBuf::from("/data")),
+                        PredictiveAction::Clear,
+                        "balanced/recovering cycle at {seconds}s, reclaim {reclaim_rate}, cadence {cadence:?}: {estimate:?}"
+                    );
+                }
+            });
+        }
+    }
+}
+
+#[test]
+fn a_writer_that_outlasts_prior_cycles_recovers_its_urgent_forecast() {
+    // A thirty MB/s writer is initially indistinguishable from another
+    // known ninety-second build phase. It becomes a new workload once it
+    // exceeds that duration. A much faster writer differs immediately and
+    // must retain the normal minute of corroboration and imminent rescue.
+    for reclaim_rate in [20_000_000, 30_000_000] {
+        let (estimator, at, before) = recurring_build_trace(reclaim_rate, &[5], |_, _| {});
+        for (rate, check_after) in [(30_000_000, 95), (100_000_000, 60)] {
+            let mut estimator = estimator.clone();
+            let mut free = before.free_bytes;
+            for seconds in (5..=180).step_by(5) {
+                free -= 5 * rate;
+                let estimate = estimator.update(free, at + Duration::from_secs(seconds), 0);
+                let action = policy().evaluate(&estimate, 9.0, PathBuf::from("/data"));
+                if seconds >= check_after {
+                    assert!(
+                        action.should_cleanup(),
+                        "new writer {rate} at {seconds}s after reclaim {reclaim_rate}: {action:?}; {estimate:?}"
+                    );
+                    assert_eq!(estimate.forecast_rate_bytes_per_second, Some(rate as f64));
+                }
+                if rate == 100_000_000 && seconds == 180 {
+                    assert!(action.should_release_ballast(), "{action:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn continuing_recovery_and_a_stopped_cycle_end_the_drain_forecast() {
+    let (estimator, at, before) = recurring_build_trace(20_000_000, &[5], |_, _| {});
+    for reclaim_rate in [0, 20_000_000] {
+        let mut estimator = estimator.clone();
+        let mut free = before.free_bytes;
+        for seconds in (5..=120).step_by(5) {
+            free += 5 * reclaim_rate;
+            let estimate = estimator.update(free, at + Duration::from_secs(seconds), 0);
+            assert_eq!(
+                policy().evaluate(&estimate, 9.0, PathBuf::from("/data")),
+                PredictiveAction::Clear,
+                "recovery {reclaim_rate} at {seconds}s: {estimate:?}"
+            );
+            if seconds >= 60 {
+                assert!(estimate.seconds_to_exhaustion.is_infinite(), "{estimate:?}");
+                assert_eq!(
+                    estimate.forecast_rate_bytes_per_second,
+                    Some(-(reclaim_rate as f64))
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn long_window_net_drain_remains_actionable_during_a_short_freeing_interval() {
     let mut estimator = DiskRateEstimator::new(0.3, 0.1, 0.8, 5);
