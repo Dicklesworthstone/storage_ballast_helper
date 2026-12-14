@@ -440,6 +440,20 @@ struct Plan {
     entries: Vec<PlanEntry>,
 }
 
+impl Plan {
+    /// A split command may only prune direct children of the selected tree.
+    fn prunes_only_children_of(&self, path: &Path, resolved: &Path) -> bool {
+        !self.entries.is_empty()
+            && self.entries.iter().all(|child| {
+                child.prunes()
+                    && child
+                        .path
+                        .parent()
+                        .is_some_and(|parent| parent == path || parent == resolved)
+            })
+    }
+}
+
 /// An `rch cache clean --execute` run.
 #[derive(Debug, Default, Deserialize, PartialEq, Eq)]
 struct Outcome {
@@ -1050,12 +1064,9 @@ fn prune_trees_individually(
 ) {
     let catalog = protection::sacred_paths_from_protected_patterns(&config.scanner.protected_paths);
     let project_dir = base.join(project);
-    let resolved_project = match fs::canonicalize(&project_dir) {
-        Ok(resolved) => resolved,
-        Err(_) => {
-            report.leave("unreadable");
-            return;
-        }
+    let Ok(resolved_project) = fs::canonicalize(&project_dir) else {
+        report.leave("unreadable");
+        return;
     };
     let mut pruned_any = false;
     let mut attempted = 0usize;
@@ -1079,13 +1090,21 @@ fn prune_trees_individually(
             continue;
         }
         attempted += 1;
-        let checked = match check_on_disk(tree, config, &catalog) {
+        // The plan can use a canonical spelling while --execute follows the
+        // configured alias. Bind the witness to the exact tree RCH will name:
+        // a bind-mount alias can change ancestry without changing dev/inode.
+        let execution_tree = project_dir.join(name);
+        let checked = match check_on_disk(&execution_tree, config, &catalog) {
             Ok(checked) => checked,
             Err(reason) => {
                 report.keep_tree(reason);
                 continue;
             }
         };
+        if tree != execution_tree && tree != checked.resolved {
+            report.keep_tree("tree_changed");
+            continue;
+        }
         let mut tree_arg = OsString::from("--project=");
         tree_arg.push(name);
         let dry_run = clean_args(&project_dir, min_idle, std::slice::from_ref(&tree_arg));
@@ -1100,15 +1119,7 @@ fn prune_trees_individually(
                 continue;
             }
         };
-        let whole_tree_idle = !inner.entries.is_empty()
-            && inner.entries.iter().all(|child| {
-                child.prunes()
-                    && child
-                        .path
-                        .parent()
-                        .is_some_and(|parent| parent == tree || parent == checked.resolved)
-            });
-        if !whole_tree_idle {
+        if !inner.prunes_only_children_of(tree, &checked.resolved) {
             report.keep_tree("tree_not_idle");
             continue;
         }
@@ -1801,6 +1812,16 @@ pub(super) mod tests {
     }
 
     impl PausedPlatform {
+        fn references(entered: mpsc::Sender<()>, resume: mpsc::Receiver<()>) -> Self {
+            Self {
+                inner: MockPlatform::healthy(),
+                entered,
+                resume: Mutex::new(resume),
+                fs_probes: AtomicUsize::new(0),
+                pause_at: PauseAt::References,
+            }
+        }
+
         fn pause(&self) {
             self.entered.send(()).unwrap();
             self.resume
@@ -1915,13 +1936,7 @@ pub(super) mod tests {
             config.scanner.rch_binary = Some(runner.binary.clone());
             let (entered_tx, entered_rx) = mpsc::channel();
             let (resume_tx, resume_rx) = mpsc::channel();
-            let platform = Arc::new(PausedPlatform {
-                inner: MockPlatform::healthy(),
-                entered: entered_tx,
-                resume: Mutex::new(resume_rx),
-                fs_probes: AtomicUsize::new(0),
-                pause_at: PauseAt::References,
-            });
+            let platform = Arc::new(PausedPlatform::references(entered_tx, resume_rx));
             let logger = Logger::new();
             let mut tier = RchStagingTier::default();
             tier.update_config(&config);
@@ -3396,6 +3411,138 @@ pub(super) mod tests {
                 .filter(|call| call.contains("--execute"))
                 .count(),
             1
+        );
+    }
+
+    /// An actual bind alias, not a mocked identity: both roots keep the same
+    /// dev/inode while only the execution spelling gains a protected ancestor.
+    #[cfg(target_os = "linux")]
+    fn run_bind_alias_fixture() {
+        let (dir, root) = scratch();
+        // Retain native fixture contents. The child's private mount vanishes
+        // when its namespace exits, without cleanup crossing a bind mount.
+        let _retained = dir.keep();
+        let original = root.join("original");
+        let mirrored = root.join("protected/mirror");
+        let alias = root.join("rch-alias");
+        let idle = original.join("clean/tree");
+        let protected = original.join("clean/protected");
+        tree(&idle);
+        tree(&protected);
+        fs::write(protected.join(MARKER_FILENAME), "hold sibling").unwrap();
+        fs::create_dir_all(&mirrored).unwrap();
+        fs::write(
+            root.join("protected/.sbh-protect"),
+            "hold alternate ancestry",
+        )
+        .unwrap();
+        let mounted = Command::new("mount")
+            .arg("--bind")
+            .arg(&original)
+            .arg(&mirrored)
+            .output()
+            .unwrap();
+        assert!(mounted.status.success(), "{mounted:?}");
+        std::os::unix::fs::symlink(&original, &alias).unwrap();
+        let original_id = identity_for_path(&alias, true).unwrap();
+        assert_eq!(original_id, identity_for_path(&mirrored, true).unwrap());
+        let runner = fake_rch(&root);
+        let planned = plan(&[
+            (idle.as_path(), 4096, 100, "prune"),
+            (protected.as_path(), 4096, 100, "prune"),
+            (alias.join("clean/tree").as_path(), 4096, 100, "prune"),
+            (alias.join("clean/protected").as_path(), 4096, 100, "prune"),
+        ]);
+        fs::write(root.join("plan.json"), &planned).unwrap();
+        fs::write(root.join("plan-clean.json"), &planned).unwrap();
+        fs::write(
+            root.join("plan-clean.tree.json"),
+            plan(&[(idle.join("repo").as_path(), 4096, 100, "prune")]),
+        )
+        .unwrap();
+        fs::write(
+            root.join("outcome-clean.tree.json"),
+            envelope(&json!({"removed_count": 1, "removed_bytes": 4096, "failed": []})),
+        )
+        .unwrap();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel();
+        let platform = PausedPlatform::references(entered_tx, resume_rx);
+        let worker_base = alias.clone();
+        let worker = std::thread::spawn(move || {
+            run_base(
+                &worker_base,
+                original_id,
+                Duration::from_hours(48),
+                &Config::default(),
+                &platform,
+                &runner,
+                &AtomicBool::new(false),
+            )
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("split reference check must be reached");
+        assert_eq!(calls(&root).len(), 3);
+        fs::rename(&alias, root.join("previous-alias")).unwrap();
+        std::os::unix::fs::symlink(&mirrored, &alias).unwrap();
+        assert_eq!(identity_for_path(&alias, true).unwrap(), original_id);
+        assert_eq!(fs::canonicalize(&idle).unwrap(), idle);
+        assert_ne!(fs::canonicalize(alias.join("clean/tree")).unwrap(), idle);
+        resume_tx.send(()).unwrap();
+        let report = worker.join().unwrap();
+        assert_eq!(report.removed_count, 0, "{report:?}; retained={root:?}");
+        assert!(
+            calls(&root).iter().all(|call| !call.contains("--execute")),
+            "{report:?}; retained={root:?}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires Linux user/mount namespaces and util-linux unshare/mount"]
+    fn a_canonical_split_plan_cannot_hide_a_retargeted_bind_alias() {
+        const PARENT_NAMESPACE: &str = "SBH_RCH_BIND_PARENT_MOUNT_NAMESPACE";
+        let current = fs::read_link("/proc/self/ns/mnt").unwrap();
+        if let Some(parent) = std::env::var_os(PARENT_NAMESPACE) {
+            assert_ne!(
+                current,
+                Path::new(&parent),
+                "refuse mounts in the caller namespace"
+            );
+            for line in fs::read_to_string("/proc/self/mountinfo").unwrap().lines() {
+                assert!(
+                    !line
+                        .split_whitespace()
+                        .skip(6)
+                        .take_while(|field| *field != "-")
+                        .any(|field| field.starts_with("shared:") || field.starts_with("master:")),
+                    "fixture requires private mount propagation: {line}"
+                );
+            }
+            run_bind_alias_fixture();
+            return;
+        }
+        let test_name = "daemon::rch_staging::tests::a_canonical_split_plan_cannot_hide_a_retargeted_bind_alias";
+        let output = Command::new("unshare")
+            .args([
+                "--user",
+                "--map-root-user",
+                "--mount",
+                "--propagation",
+                "private",
+                "--",
+            ])
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", test_name, "--ignored", "--test-threads=1"])
+            .env(PARENT_NAMESPACE, &current)
+            .output()
+            .expect("native RCH proof requires unshare");
+        assert_eq!(fs::read_link("/proc/self/ns/mnt").unwrap(), current);
+        assert!(output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"),
+            "the native child must execute exactly one test: {output:?}"
         );
     }
 
