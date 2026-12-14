@@ -210,6 +210,18 @@ and output formatting (33 tests).
 | `stress_tests.rs` | Long-run daemon loops, SQLite throughput, channel deadlocks | Daemon stability |
 | `stress_harness.rs` | Walker concurrency, multi-volume coordination, EWMA bursts | Agent swarm load behavior |
 | `repro_issue.rs`, `repro_glob.rs` | Specific bug regression tests | Previously-fixed issues |
+| `deletion_boundary.rs` | Planner and direct mutation checks, including a real local Cargo Git checkout | Protected data, open files, unlink and quarantine |
+
+Run `rch exec --require-remote -- cargo test --test deletion_boundary -- --test-threads=1`
+on a worker with Git available. On Linux the positive open-file control renews
+the process scan even when the caller supplies an empty set. If it reports
+`OpenScanIncomplete`, check whether the worker can inspect the processes in
+its `/proc` view. To isolate that condition, rerun the same test executable
+in a private PID namespace with a matching procfs, a writable temporary
+filesystem and a separate PID 1 that reaps children. With Bubblewrap, keep
+its default reaper. Verify both unlink and quarantine succeed with complete
+evidence and both refuse a missing scan. The ignored compiler-lock helper
+runs as a subprocess of its parent test.
 
 ### E2E Tests (Shell)
 

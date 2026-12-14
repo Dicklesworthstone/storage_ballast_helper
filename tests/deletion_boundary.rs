@@ -239,19 +239,24 @@ fn cargo_git_database_is_reclaimable_only_as_its_recognized_store() {
             .success()
     );
     let executor = DeletionExecutor::new(config(&base, DeletionMode::Unlink), None);
-    for path in [
-        &base.join(".cargo/git"),
-        &db,
-        &db.join("objects"),
-        &db.join("HEAD"),
+    // The cache boundary refuses every strict descendant of git/db before
+    // the Git walk. The enclosing directory still reaches that walk.
+    let head = fs::read(db.join("HEAD")).unwrap();
+    for (path, reason) in [
+        (&base.join(".cargo/git"), SkipReason::ContainsGit),
+        (&db, SkipReason::Vetoed),
+        (&db.join("objects"), SkipReason::Vetoed),
+        (&db.join("HEAD"), SkipReason::Vetoed),
     ] {
         assert_eq!(
             executor
                 .delete_candidate_checked(&candidate(path), None)
                 .unwrap(),
-            CheckedDeletion::Skipped(SkipReason::ContainsGit),
+            CheckedDeletion::Skipped(reason),
             "{path:?}"
         );
+        assert!(path.exists());
+        assert_eq!(fs::read(db.join("HEAD")).unwrap(), head);
     }
     // A Cargo-shaped bare database can still own live linked worktrees.
     fs::create_dir(db.join("worktrees")).unwrap();
@@ -754,13 +759,19 @@ fn quarantine_final_authorization_renews_ancestor_markers_for_files_and_director
         let executor = DeletionExecutor::new(config(dir.path(), DeletionMode::Quarantine), None);
         let plan = executor.plan(vec![item.clone()]);
         assert_eq!(plan.estimated_items, 1);
+        let id = stable_decision_id(&item.path, item.identity, item.size_bytes);
+        let pending = QuarantineStore::under(dir.path())
+            .root()
+            .join(format!("{id}.pending"));
+        let prepared = Cell::new(false);
         let calls = Cell::new(0);
         let report = executor.execute_with_guard(
             &plan,
             None,
             Some(&|_| {
                 calls.set(calls.get() + 1);
-                if calls.get() == 3 {
+                if pending.is_file() && !prepared.replace(true) {
+                    assert_eq!(calls.get(), 4, "first renewal after durable preparation");
                     fs::write(dir.path().join(".sbh-protect"), b"new operator instruction")
                         .unwrap();
                 }
@@ -768,7 +779,7 @@ fn quarantine_final_authorization_renews_ancestor_markers_for_files_and_director
             }),
         );
 
-        assert_eq!(calls.get(), 3, "must reach the prepared-store renewal");
+        assert!(prepared.get(), "must reach the prepared-store renewal");
         assert_eq!(report.items_deleted, 0, "directory={directory}: {report:?}");
         assert_eq!(report.items_quarantined, 0);
         assert_eq!(report.items_failed, 0);
@@ -800,10 +811,12 @@ fn final_authorization_still_allows_unprotected_contents_and_quarantine_restore(
         let executor = DeletionExecutor::new(config(dir.path(), mode), None);
         let plan = executor.plan(vec![item.clone()]);
         assert_eq!(plan.estimated_items, 1);
+        // Admission plus two checks around each renewed content observation.
+        // Quarantine repeats that pair after preparing its durable store.
         let last_renewal = if mode == DeletionMode::Quarantine {
-            3
+            5
         } else {
-            2
+            3
         };
         let calls = Cell::new(0);
         let report = executor.execute_with_guard(
@@ -836,6 +849,50 @@ fn final_authorization_still_allows_unprotected_contents_and_quarantine_restore(
     }
 }
 
+// Only a clean checkout backed by the sibling Cargo database can reach
+// configured protections inside .git. Extra files there revoke that proof.
+fn checkout_with_protected_head(root: &Path) -> (PathBuf, PathBuf, String, bool) {
+    let root = root.canonicalize().unwrap();
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .current_dir(&root)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args([
+                "-c",
+                "user.name=Cache fixture",
+                "-c",
+                "user.email=cache@example.invalid",
+                "-c",
+                "core.hooksPath=/dev/null",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    git(&["init", "--quiet", "--template=", "seed"]);
+    fs::write(root.join("seed/lib.rs"), b"pub fn pristine() {}\n").unwrap();
+    git(&["-C", "seed", "add", "lib.rs"]);
+    git(&["-C", "seed", "commit", "--quiet", "-m", "dependency"]);
+    let head = git(&["-C", "seed", "rev-parse", "HEAD"]);
+    let database = ".cargo/git/db/dependency-0123456789abcdef";
+    let store = root.join(".cargo/git/checkouts");
+    let checkout = store.join("dependency-0123456789abcdef").join(&head[..7]);
+    git(&["clone", "--quiet", "--bare", "seed", database]);
+    git(&["clone", "--quiet", database, checkout.to_str().unwrap()]);
+    fs::write(checkout.join(".cargo-ok"), b"").unwrap();
+    (
+        store,
+        checkout.join(".git/HEAD"),
+        "**/.git/HEAD".into(),
+        false,
+    )
+}
+
 fn configured_glob_fixture(root: &Path, shape: &str) -> (PathBuf, PathBuf, String, bool) {
     let mut target = root.join("target");
     let (protected, pattern, directory) = match shape {
@@ -856,16 +913,7 @@ fn configured_glob_fixture(root: &Path, shape: &str) -> (PathBuf, PathBuf, Strin
                 false,
             )
         }
-        "cargo-git" => {
-            let checkout = target.join("cargo/git/checkouts/unit/rev");
-            fs::create_dir_all(checkout.join(".git")).unwrap();
-            fs::write(checkout.join(".cargo-ok"), b"").unwrap();
-            (
-                checkout.join(".git/operator.keep"),
-                "**/*.keep".to_string(),
-                false,
-            )
-        }
+        "cargo-git" => return checkout_with_protected_head(root),
         _ => (
             target.join("a/b/c/d/operator.keep"),
             "**/*.keep".to_string(),
@@ -894,25 +942,42 @@ fn configured_globs_protect_complete_cleanup_subtrees() {
             let dir = scratch();
             let (target, protected, pattern, directory) =
                 configured_glob_fixture(dir.path(), shape);
+            let original = (!directory).then(|| fs::read(&protected).unwrap());
             let item = candidate(&target);
             let mut settings = config(dir.path(), mode);
+            settings.source_roots = SourceRootPolicy::new(std::slice::from_ref(&target), true);
+            if shape == "cargo-git" {
+                let baseline = DeletionExecutor::new(settings.clone(), None);
+                assert_eq!(baseline.explain_preflight(&item, None), Ok(()));
+            }
             settings
                 .sacred_paths
                 .extend(sacred_paths_from_protected_patterns(&[pattern]));
             // Source-root opt-in never grants an exemption from operator
             // protection, including inside an otherwise valid Cargo cache.
-            settings.source_roots = SourceRootPolicy::new(std::slice::from_ref(&target), true);
             let executor = DeletionExecutor::new(settings, None);
             let plan = executor.plan(vec![item.clone()]);
-            assert_eq!(
-                plan.estimated_items, 1,
-                "{shape}: must reach full containment"
-            );
+            if shape == "root-directory" {
+                // The protected root itself is visible to the depth-zero
+                // matcher. Its descendants must instead reach the full walk.
+                assert_eq!(plan.estimated_items, 0);
+                assert_eq!(plan.refused.len(), 1);
+                assert_eq!(plan.refused[0].1, SkipReason::SacredStowaway);
+            } else {
+                assert_eq!(
+                    plan.estimated_items, 1,
+                    "{shape}: must reach full containment"
+                );
+            }
             let report = executor.execute(&plan, None);
             assert_eq!(report.items_deleted, 0, "{mode:?}, {shape}: {report:?}");
             assert_eq!(report.items_failed, 0);
             assert_eq!(report.items_skipped, 1);
-            assert_eq!(report.skipped_by_reason.get("sacred_stowaway"), Some(&1));
+            assert_eq!(
+                report.skipped_by_reason.get("sacred_stowaway"),
+                Some(&1),
+                "{mode:?}, {shape}: {report:?}"
+            );
             assert_eq!(report.bytes_freed, 0);
             assert_eq!(report.bytes_quarantined, 0);
             assert_eq!(
@@ -921,8 +986,8 @@ fn configured_globs_protect_complete_cleanup_subtrees() {
             );
             assert_eq!(identity_for_path(&target, false).ok(), item.identity);
             assert!(protected.exists());
-            if !directory {
-                assert_eq!(fs::read(&protected).unwrap(), PAYLOAD);
+            if let Some(bytes) = original {
+                assert_eq!(fs::read(&protected).unwrap(), bytes);
             }
             assert!(!QuarantineStore::under(dir.path()).root().exists());
         }
@@ -1013,6 +1078,10 @@ fn configured_globs_refuse_unresolved_alias_scope() {
             settings.source_roots = SourceRootPolicy::new(std::slice::from_ref(&target), true);
             let item = candidate(&target);
             let executor = DeletionExecutor::new(settings, None);
+            let plan = executor.plan(vec![item.clone()]);
+            assert_eq!(plan.estimated_items, 0);
+            assert_eq!(plan.refused.len(), 1);
+            assert_eq!(plan.refused[0].1, SkipReason::ContainmentIncomplete);
             let report = executor.execute(&raw_plan(vec![item.clone()], mode), None);
             assert_eq!(
                 report.items_deleted, 0,

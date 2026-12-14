@@ -175,7 +175,10 @@ fn check_path(candidate: &CandidacyScore, config: &DeletionConfig) -> Result<(),
             ..config.stowaway_scan
         },
     )
-    .map_err(|_| SkipReason::SacredStowaway)?;
+    // An unresolved glob alias makes containment unknown. Preserve the
+    // recursive guard's diagnostic even when the depth-zero check sees it
+    // first. Both errors and actual matches still veto the candidate.
+    .map_err(|_| SkipReason::ContainmentIncomplete)?;
     if !overlaps.is_empty() {
         return Err(SkipReason::SacredStowaway);
     }
