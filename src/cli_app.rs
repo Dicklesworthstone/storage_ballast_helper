@@ -77,7 +77,7 @@ use storage_ballast_helper::scanner::active_lease::{
     self, ACTIVE_LEASE_TARGET_ENV, ACTIVE_LEASE_TOKEN_ENV, ActiveLease, LeasePolicy,
 };
 use storage_ballast_helper::scanner::coverage::{
-    CleanupWalk, CleanupWalkLimits, CleanupWalkStop, WalkRejection,
+    CleanupPreview, CleanupWalk, CleanupWalkLimits, CleanupWalkStop, WalkRejection,
 };
 use storage_ballast_helper::scanner::deletion::{
     DeletionConfig, DeletionConfirmation, DeletionConfirmationError, DeletionError,
@@ -85,9 +85,7 @@ use storage_ballast_helper::scanner::deletion::{
 };
 use storage_ballast_helper::scanner::engine::{ScannerEngine, SelectedScannerEngine};
 use storage_ballast_helper::scanner::patterns::SWIFTPM_BUILD_PRODUCTS;
-use storage_ballast_helper::scanner::patterns::{
-    ArtifactCategory, ArtifactPatternRegistry, OpaqueTreeDisposition,
-};
+use storage_ballast_helper::scanner::patterns::{ArtifactCategory, ArtifactPatternRegistry};
 use storage_ballast_helper::scanner::planner::{
     BatchPlan, PlanObjective, PlanRequest, admit_candidates, plan_batch,
 };
@@ -16752,13 +16750,9 @@ fn run_scan(cli: &Cli, args: &ScanArgs) -> Result<(), CliError> {
             .collect::<HashSet<_>>(),
         opaque_pruning: scanner_opaque_pruning,
     };
-    let walk = CleanupWalk::collect(walker_config, protection)
-        .map_err(|e| CliError::Runtime(e.to_string()))?;
-    let entries = &walk.entries;
-    let walker = &walk.walker;
-    let dir_count = entries.len();
-
-    // Classify and score each entry with active-reference evidence attached.
+    // Score discovery receipts as they arrive. The preview retains compact
+    // identity/veto witnesses for every receipt, rather than all WalkEntry
+    // metadata; final admission still waits for the complete traversal.
     let registry = ArtifactPatternRegistry::default();
     let mut engine =
         ScoringEngine::from_config(&config.scoring, config.scanner.min_file_age_minutes)
@@ -16770,17 +16764,10 @@ fn run_scan(cli: &Cli, args: &ScanArgs) -> Result<(), CliError> {
     let mut open_paths = None;
     let mut active_reference_index = None;
     let min_file_age_seconds = config.scanner.min_file_age_minutes.saturating_mul(60);
-    let opaque_pruned_dirs = entries
-        .iter()
-        .filter(|entry| {
-            entry.opaque_tree.as_ref().is_some_and(|opaque_tree| {
-                opaque_tree.disposition == OpaqueTreeDisposition::CandidateOpaque
-            })
-        })
-        .count();
-
     let visibility_gap = cli_visibility_gap();
-    let scored_entries = walk.score_preview_ranked(
+    let preview = CleanupWalk::stream_preview_ranked(
+        walker_config,
+        protection,
         |entry| {
             let (mut candidate, cheap_score, reference_size) =
                 nominate_cli_entry(entry, &registry, &engine, now, 0.0, args.min_score)?;
@@ -16840,16 +16827,19 @@ fn run_scan(cli: &Cli, args: &ScanArgs) -> Result<(), CliError> {
         |score, held| retain_scan_row(score, held, args),
         args.top,
         report_if_held,
-    );
+    )
+    .map_err(|e| CliError::Runtime(e.to_string()))?;
+    let dir_count = preview.scanned_entries;
+    let opaque_pruned_dirs = preview.opaque_pruned_dirs;
+    let walker = &preview.walker;
     let rows = scan_report_rows(
-        scored_entries.map(|(score, trace, reason)| (ScoredScanEntry { score, trace }, reason)),
+        preview
+            .rows
+            .map(|(score, trace, reason)| (ScoredScanEntry { score, trace }, reason)),
         args.min_score,
         args.top,
         args.explain,
     );
-    // Admission has resolved every scope, including omitted rows. Release
-    // walk storage before constructing the JSON plan and its output arrays.
-    drop(walk.entries);
     let candidates = rows.displayed_candidates(args.top);
     let report_only = &rows.report_only;
     let rejected = &rows.rejected;
@@ -18345,15 +18335,6 @@ fn run_clean(cli: &Cli, args: &CleanArgs) -> Result<(), CliError> {
             .collect::<HashSet<_>>(),
         opaque_pruning: matches!(config.scanner.engine, ScannerEngineMode::V2),
     };
-    let walk =
-        storage_ballast_helper::scanner::coverage::CleanupWalk::collect(walker_config, protection)
-            .map_err(|e| CliError::Runtime(e.to_string()))?;
-    let entries = &walk.entries;
-    let dir_count = entries.len();
-
-    // Count protected directories encountered.
-    let protected_count = walk.walker.protection().read().list_protections().len();
-
     // Classify and score each entry with active-reference evidence already
     // attached, so in-use artifacts are vetoed before the deletion plan.
     // Also apply CLI min_score override to the engine config.
@@ -18370,50 +18351,61 @@ fn run_clean(cli: &Cli, args: &CleanArgs) -> Result<(), CliError> {
     let mut open_paths = None;
     let mut active_reference_index = None;
 
-    let scored: Vec<CandidacyScore> = walk
-        .admit_walk_scores(
-            entries
-                .iter()
-                .filter_map(|entry| {
-                    // As `sbh scan` and the daemon walk classify (bd-10yj).
-                    let (mut candidate, cheap_score, reference_size) =
-                        nominate_cli_entry(entry, &registry, &engine, now, 0.0, args.min_score)?;
-                    if (!cheap_score.vetoed && cheap_score.total_score >= args.min_score)
-                        || entry.is_source_container(&candidate.classification)
-                    {
-                        candidate.is_open = open_status_for_candidate(
-                            &mut open_paths,
-                            &root_paths,
-                            active_reference_scan,
-                            &entry.path,
-                            reference_size,
-                            candidate.classification.category,
-                        );
-                        let (active_references, _) = active_references_for_candidate(
-                            &mut active_reference_index,
-                            &root_paths,
-                            active_reference_scan,
-                            &entry.path,
-                            Some(entry.metadata.identity()),
-                            reference_size,
-                            candidate.classification.category,
-                        );
-                        candidate.active_references = active_references;
-                    }
-                    let (observation, _) = score_candidate_with_deferred_sacred_check(
-                        entry,
-                        &engine,
-                        &candidate,
-                        0.0,
-                        &sacred_paths,
-                        |base_score| !base_score.vetoed && base_score.total_score >= args.min_score,
-                    );
-                    Some(observation)
-                })
-                .collect(),
-        )
-        .into_iter()
-        .filter(|score| !score.vetoed && score.total_score >= args.min_score)
+    let CleanupPreview {
+        walker,
+        scanned_entries: dir_count,
+        rows,
+        ..
+    } = CleanupWalk::stream_preview_ranked(
+        walker_config,
+        protection,
+        |entry| {
+            // As `sbh scan` and the daemon walk classify (bd-10yj).
+            let (mut candidate, cheap_score, reference_size) =
+                nominate_cli_entry(entry, &registry, &engine, now, 0.0, args.min_score)?;
+            if (!cheap_score.vetoed && cheap_score.total_score >= args.min_score)
+                || entry.is_source_container(&candidate.classification)
+            {
+                candidate.is_open = open_status_for_candidate(
+                    &mut open_paths,
+                    &root_paths,
+                    active_reference_scan,
+                    &entry.path,
+                    reference_size,
+                    candidate.classification.category,
+                );
+                let (active_references, _) = active_references_for_candidate(
+                    &mut active_reference_index,
+                    &root_paths,
+                    active_reference_scan,
+                    &entry.path,
+                    Some(entry.metadata.identity()),
+                    reference_size,
+                    candidate.classification.category,
+                );
+                candidate.active_references = active_references;
+            }
+            let (observation, _) = score_candidate_with_deferred_sacred_check(
+                entry,
+                &engine,
+                &candidate,
+                0.0,
+                &sacred_paths,
+                |base_score| !base_score.vetoed && base_score.total_score >= args.min_score,
+            );
+            Some((observation, ()))
+        },
+        // Keep full ledgers for every possible plan member. Rejected and
+        // below-threshold rows still supply all scope and alias evidence,
+        // without retaining their display or decision-record payloads.
+        |score, held| !held && score.total_score >= args.min_score,
+        0,
+        |_| false,
+    )
+    .map_err(|e| CliError::Runtime(e.to_string()))?;
+    let protected_count = walker.protection().read().list_protections().len();
+    let scored: Vec<CandidacyScore> = rows
+        .filter_map(|(score, (), reason)| (reason == WalkRejection::Admitted).then_some(score))
         .collect();
 
     let scan_elapsed = start.elapsed();
@@ -31025,6 +31017,72 @@ daemon_rss_hard_limit_bytes = 524288000 # raised once already
             assert_eq!(results.len(), 2);
             assert_eq!(results[&parent], WalkRejection::Veto);
             assert_eq!(results[&clear], WalkRejection::Admitted);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn streamed_scan_keeps_the_full_plan_population_at_every_display_limit() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let parent = root.join("parent");
+        let held = parent.join("held");
+        std::fs::create_dir_all(&held).unwrap();
+        let choices: Vec<_> = (0..4)
+            .map(|index| root.join(format!("choice-{index}")))
+            .collect();
+        for path in &choices {
+            std::fs::create_dir(path).unwrap();
+        }
+        for top in [0, 1, 4, usize::MAX] {
+            let args = ScanArgs {
+                min_score: 0.7,
+                top,
+                ..ScanArgs::default()
+            };
+            let preview = CleanupWalk::stream_preview_ranked(
+                WalkerConfig {
+                    root_paths: vec![root.clone()],
+                    max_depth: 8,
+                    follow_symlinks: false,
+                    cross_devices: false,
+                    parallelism: 1,
+                    excluded_paths: HashSet::new(),
+                    opaque_pruning: false,
+                },
+                ProtectionRegistry::marker_only(),
+                |entry| {
+                    let mut score = clean_receipt_candidate(&entry.path);
+                    score.total_score = if entry.path == parent { 1.0 } else { 0.9 };
+                    if entry.path == held {
+                        score.total_score = 0.01;
+                        score.vetoed = true;
+                    }
+                    Some((WalkScore::new(score, entry), ()))
+                },
+                |score, vetoed| retain_scan_row(score, vetoed, &args),
+                top,
+                report_if_held,
+            )
+            .unwrap();
+            assert_eq!(preview.scanned_entries, 6);
+            let rows = scan_report_rows(
+                preview
+                    .rows
+                    .map(|(score, (), reason)| (ScoredScanEntry { score, trace: None }, reason)),
+                args.min_score,
+                args.top,
+                false,
+            );
+            let selected: HashSet<_> = rows
+                .candidates
+                .iter()
+                .map(|entry| entry.score.path.clone())
+                .collect();
+            assert_eq!(selected, choices.iter().cloned().collect());
+            assert_eq!(rows.displayed_candidates(top).len(), top.min(choices.len()));
+            assert!(rows.report_only.is_empty());
+            assert!(rows.rejected.is_empty());
         }
     }
 

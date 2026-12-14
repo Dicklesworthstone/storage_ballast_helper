@@ -9,6 +9,7 @@ use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use storage_ballast_helper::core::config::ScoringConfig;
 use storage_ballast_helper::monitor::voi_scheduler::{VoiConfig, VoiScheduler};
 use storage_ballast_helper::scanner::coverage::{
     CleanupWalk, CleanupWalkLimits, CleanupWalkStop, WalkRejection,
@@ -19,8 +20,8 @@ use storage_ballast_helper::scanner::deletion::{
 use storage_ballast_helper::scanner::patterns::{ArtifactPatternRegistry, OpaqueTreeDisposition};
 use storage_ballast_helper::scanner::protection::ProtectionRegistry;
 use storage_ballast_helper::scanner::scoring::{
-    ArtifactCertainty, CandidacyScore, DecisionAction, DecisionOutcome, EvidenceLedger,
-    ScoreFactors,
+    ActiveReferenceSummary, ArtifactCertainty, CandidacyScore, CandidateInput, DecisionAction,
+    DecisionOutcome, EvidenceLedger, ScoreFactors, ScoringEngine, WalkScore,
 };
 use storage_ballast_helper::scanner::walker::{
     DirectoryWalker, WalkEntry, WalkerConfig, identity_for_path, structural_signals_for_path,
@@ -105,6 +106,234 @@ fn executor(root: &Path, excluded: Vec<PathBuf>, mode: DeletionMode) -> Deletion
         },
         None,
     )
+}
+
+fn preview_config(root: &Path, opaque_pruning: bool) -> WalkerConfig {
+    WalkerConfig {
+        root_paths: vec![root.to_path_buf()],
+        max_depth: 8,
+        follow_symlinks: false,
+        cross_devices: false,
+        parallelism: 1,
+        excluded_paths: HashSet::new(),
+        opaque_pruning,
+    }
+}
+
+fn preview_score(
+    entry: &WalkEntry,
+    registry: &ArtifactPatternRegistry,
+    engine: &ScoringEngine,
+) -> Option<(WalkScore, ())> {
+    let (classification, _) = entry.walk_classification(registry)?;
+    let input = CandidateInput {
+        path: entry.path.clone(),
+        size_bytes: entry.metadata.content_size_bytes,
+        // Isolate traversal admission from the age threshold. Classification,
+        // source markers, filesystem identity and scoring all use production APIs.
+        age: Duration::from_hours(48),
+        classification,
+        signals: entry.structural_signals,
+        active_references: ActiveReferenceSummary::default(),
+        is_open: false,
+        excluded: false,
+    };
+    Some((
+        engine.score_walked_source_container(entry, &input, 0.9, &[]),
+        (),
+    ))
+}
+
+#[test]
+fn streamed_preview_matches_collected_scoring_and_keeps_all_admissions_at_top_zero() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let base = fs::canonicalize(temp.path()).unwrap();
+    let real = base.join("real");
+    fs::create_dir(&real).unwrap();
+    for index in 0..8 {
+        cache(&real.join(format!("cache-{index:02}")));
+    }
+    let project = real.join("project");
+    cache(&project.join("output"));
+    fs::write(project.join("Cargo.toml"), b"[package]\nname = 'fixture'\n").unwrap();
+    let alias = base.join("root-alias");
+    symlink(&real, &alias).unwrap();
+    let registry = ArtifactPatternRegistry::default();
+    let engine = ScoringEngine::from_config(&ScoringConfig::default(), 0).without_evidence_ledger();
+
+    for root in [&real, &alias] {
+        for opaque in [false, true] {
+            for top in [0, 1, usize::MAX] {
+                let config = preview_config(root, opaque);
+                let full = CleanupWalk::collect(config.clone(), ProtectionRegistry::marker_only())
+                    .unwrap();
+                let mut expected: Vec<_> = full
+                    .score_preview_ranked(
+                        |entry| preview_score(entry, &registry, &engine),
+                        |_, held| !held || top != 0,
+                        top,
+                        |_| false,
+                    )
+                    .collect();
+                let preview = CleanupWalk::stream_preview_ranked(
+                    config,
+                    ProtectionRegistry::marker_only(),
+                    |entry| preview_score(entry, &registry, &engine),
+                    |_, held| !held || top != 0,
+                    top,
+                    |_| false,
+                )
+                .unwrap();
+                assert_eq!(preview.scanned_entries, full.entries.len());
+                let expected_opaque = full
+                    .entries
+                    .iter()
+                    .filter(|entry| {
+                        entry.opaque_tree.as_ref().is_some_and(|tree| {
+                            tree.disposition == OpaqueTreeDisposition::CandidateOpaque
+                        })
+                    })
+                    .count();
+                assert_eq!(preview.opaque_pruned_dirs, expected_opaque);
+                let mut actual: Vec<_> = preview.rows.collect();
+                expected.sort_by(|left, right| left.0.path.cmp(&right.0.path));
+                actual.sort_by(|left, right| left.0.path.cmp(&right.0.path));
+                assert_eq!(
+                    actual, expected,
+                    "root={root:?}, opaque={opaque}, top={top}"
+                );
+                let admitted: Vec<_> = actual
+                    .iter()
+                    .filter(|(_, (), reason)| *reason == WalkRejection::Admitted)
+                    .collect();
+                assert_eq!(
+                    admitted.len(),
+                    9,
+                    "display limits must not truncate planning"
+                );
+                assert!(
+                    admitted
+                        .iter()
+                        .any(|(score, (), _)| { score.path == root.join("project/output") })
+                );
+                if top == 0 {
+                    assert_eq!(
+                        actual.len(),
+                        admitted.len(),
+                        "source veto detail is omitted"
+                    );
+                }
+                assert!(project.join("Cargo.toml").is_file());
+            }
+        }
+    }
+}
+
+#[test]
+fn streamed_preview_retains_late_omissions_and_independent_completed_scopes() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let parent = root.join("cache-with-protected-child");
+    let hidden = parent.join("protected");
+    let independent = root.join("independent-cache");
+    cache(&parent);
+    cache(&independent);
+    fs::create_dir_all(hidden.join("leaf")).unwrap();
+    fs::write(hidden.join(".sbh-protect"), b"keep").unwrap();
+    let config = preview_config(&root, false);
+    let registry = ArtifactPatternRegistry::default();
+    let engine = ScoringEngine::from_config(&ScoringConfig::default(), 0).without_evidence_ledger();
+    let full = CleanupWalk::collect(config.clone(), ProtectionRegistry::marker_only()).unwrap();
+    let mut expected: Vec<_> = full
+        .score_preview(
+            |entry| preview_score(entry, &registry, &engine),
+            |_, _| true,
+        )
+        .collect();
+    let preview = CleanupWalk::stream_preview_ranked(
+        config,
+        ProtectionRegistry::marker_only(),
+        |entry| preview_score(entry, &registry, &engine),
+        |_, _| true,
+        0,
+        |_| false,
+    )
+    .unwrap();
+    assert!(preview.walker.protection().read().is_protected(&hidden));
+    assert_eq!(preview.scanned_entries, full.entries.len());
+    let mut actual: Vec<_> = preview.rows.collect();
+    expected.sort_by(|left, right| left.0.path.cmp(&right.0.path));
+    actual.sort_by(|left, right| left.0.path.cmp(&right.0.path));
+    assert_eq!(actual, expected);
+    assert!(actual.iter().any(|(score, (), reason)| {
+        score.path == parent && *reason == WalkRejection::Uncovered
+    }));
+    assert!(actual.iter().any(|(score, (), reason)| {
+        score.path == independent && *reason == WalkRejection::Admitted
+    }));
+    assert!(hidden.join(".sbh-protect").is_file());
+}
+
+#[test]
+fn streamed_preview_revalidates_source_markers_after_later_receipts() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let project = root.join("project");
+    let output = project.join("output");
+    cache(&output);
+    let marker = project.join("Cargo.toml");
+    fs::write(&marker, b"original manifest").unwrap();
+    let original_identity = identity_for_path(&marker, false).unwrap();
+    let config = preview_config(&root, false);
+    let registry = ArtifactPatternRegistry::default();
+    let engine = ScoringEngine::from_config(&ScoringConfig::default(), 0).without_evidence_ledger();
+    let baseline = CleanupWalk::stream_preview_ranked(
+        config.clone(),
+        ProtectionRegistry::marker_only(),
+        |entry| preview_score(entry, &registry, &engine),
+        |_, held| !held,
+        0,
+        |_| false,
+    )
+    .unwrap();
+    let baseline: Vec<_> = baseline.rows.collect();
+    assert_eq!(baseline.len(), 1);
+    assert_eq!(baseline[0].0.path, output);
+    assert_eq!(baseline[0].2, WalkRejection::Admitted);
+
+    let mut source_scored = false;
+    let preview = CleanupWalk::stream_preview_ranked(
+        config,
+        ProtectionRegistry::marker_only(),
+        |entry| {
+            let score = preview_score(entry, &registry, &engine);
+            if entry.path == project {
+                assert!(score.as_ref().unwrap().0.score().vetoed);
+                source_scored = true;
+            } else if entry.path == output {
+                assert!(
+                    source_scored,
+                    "one worker receives the parent before its child"
+                );
+                fs::rename(&marker, root.join("original-manifest")).unwrap();
+                fs::write(&marker, b"replacement manifest").unwrap();
+                assert_ne!(
+                    identity_for_path(&marker, false).unwrap(),
+                    original_identity
+                );
+            }
+            score
+        },
+        |_, held| !held,
+        0,
+        |_| false,
+    )
+    .unwrap();
+    let rows: Vec<_> = preview.rows.collect();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].0.path, output);
+    assert_eq!(rows[0].2, WalkRejection::Veto);
+    assert!(output.join("artifact.bin").is_file());
 }
 
 #[test]

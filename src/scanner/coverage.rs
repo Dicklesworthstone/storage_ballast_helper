@@ -12,7 +12,7 @@ use crate::scanner::planner::{SafetyObservation, hard_veto, rejected_with_eviden
 use crate::scanner::protection::ProtectionRegistry;
 use crate::scanner::scoring::{CandidacyScore, WalkScore};
 use crate::scanner::walker::{
-    DirectoryWalker, FsIdentity, WalkEntry, WalkerConfig, identity_for_path,
+    DirectoryWalker, FsIdentity, WalkEntry, WalkStream, WalkerConfig, identity_for_path,
 };
 
 /// A no-follow walk through disjoint canonical roots on one mount per device
@@ -222,6 +222,156 @@ pub struct CleanupWalk {
     coverage: RootCoverage,
 }
 
+/// A preview scored during discovery. Full walk entries are discarded after
+/// scoring; every path/identity witness still participates in final admission.
+pub struct CleanupPreview<I> {
+    /// The completed walk's protection registry remains available for reporting.
+    pub walker: DirectoryWalker,
+    /// All received observations, including unclassified and omitted display rows.
+    pub scanned_entries: usize,
+    /// Opaque candidate roots observed by this pass.
+    pub opaque_pruned_dirs: usize,
+    /// Scored rows in walk order, with final traversal and veto dispositions.
+    pub rows: I,
+}
+
+/// The complete safety contribution of an entry after its score is computed.
+/// Metadata, classification and structural probes are no longer needed here.
+struct PreviewWitness {
+    path: Box<Path>,
+    identity: FsIdentity,
+    vetoed: bool,
+}
+
+impl PreviewWitness {
+    fn observation(&self) -> SafetyObservation<'_> {
+        SafetyObservation {
+            path: &self.path,
+            identity: Some(self.identity),
+            vetoed: self.vetoed,
+        }
+    }
+}
+
+/// Retain every potential admission for complete batch planning. Only direct
+/// veto display details may be bounded before the full safety graph is known.
+struct PreviewScores<T> {
+    rows: Vec<(usize, WalkScore, Option<T>)>,
+    reports: BTreeMap<(Reverse<u64>, usize), (WalkScore, T)>,
+    rejected: BTreeMap<(PathBuf, usize), (WalkScore, T)>,
+}
+
+impl<T> PreviewScores<T> {
+    fn new() -> Self {
+        Self {
+            rows: Vec::new(),
+            reports: BTreeMap::new(),
+            rejected: BTreeMap::new(),
+        }
+    }
+
+    fn observe(
+        &mut self,
+        index: usize,
+        entry: &WalkEntry,
+        scored: Option<(WalkScore, T)>,
+        retain: &impl Fn(&CandidacyScore, bool) -> bool,
+        top: usize,
+        report_only: &impl Fn(&CandidacyScore) -> bool,
+    ) -> bool {
+        fn keep_best<K: Ord, V>(group: &mut BTreeMap<K, V>, top: usize, key: K, value: V) {
+            if group.len() == top {
+                if group
+                    .last_key_value()
+                    .is_none_or(|(worst, _)| worst <= &key)
+                {
+                    return;
+                }
+                group.pop_last();
+            }
+            group.insert(key, value);
+        }
+
+        let Some((observation, detail)) = scored else {
+            return false;
+        };
+        let score = observation.score();
+        let held = hard_veto(score);
+        let selected = retain(score, held);
+        if observation.source_markers.is_empty()
+            && score.path == entry.path
+            && score.identity == Some(entry.metadata.identity())
+        {
+            // An omitted score still contributes its exact hard veto. Keeping
+            // its walk identity also preserves bridges through unscored aliases.
+            if !selected {
+                return held;
+            }
+            if held {
+                if report_only(score) {
+                    let key = (Reverse(score.size_bytes), index);
+                    keep_best(&mut self.reports, top, key, (observation, detail));
+                } else {
+                    let key = (entry.path.clone(), index);
+                    keep_best(&mut self.rejected, top, key, (observation, detail));
+                }
+                return true;
+            }
+        }
+        // Source markers narrow a recursive veto only after revalidation at
+        // the end of discovery, never while later aliases can still arrive.
+        self.rows
+            .push((index, observation, selected.then_some(detail)));
+        false
+    }
+
+    fn observations(
+        &self,
+    ) -> impl Iterator<Item = (&CandidacyScore, &[(PathBuf, FsIdentity)])> + Clone {
+        self.rows
+            .iter()
+            .map(|(_, row, _)| (row.score(), row.source_markers.as_slice()))
+    }
+
+    fn into_rows(
+        self,
+        reasons: Vec<WalkRejection>,
+    ) -> impl Iterator<Item = (CandidacyScore, T, WalkRejection)> {
+        let mut checked = self
+            .rows
+            .into_iter()
+            .zip(reasons)
+            .filter_map(|((index, row, detail), reason)| {
+                detail.map(|value| (index, (row.into_score(), value, reason)))
+            })
+            .peekable();
+
+        // Stable ties use receipt order, including when a later witness turns
+        // an apparent admission into a rejected or report-only display row.
+        let mut direct: Vec<_> = self
+            .reports
+            .into_iter()
+            .map(|((_, index), row)| (index, row))
+            .chain(
+                self.rejected
+                    .into_iter()
+                    .map(|((_, index), row)| (index, row)),
+            )
+            .collect();
+        direct.sort_unstable_by_key(|(index, _)| Reverse(*index));
+        std::iter::from_fn(move || {
+            if let Some((index, _)) = direct.last()
+                && checked.peek().is_none_or(|(next, _)| index < next)
+            {
+                let (_, (row, detail)) = direct.pop()?;
+                Some((row.into_score(), detail, WalkRejection::Veto))
+            } else {
+                checked.next().map(|(_, row)| row)
+            }
+        })
+    }
+}
+
 impl CleanupWalk {
     /// Walk the configured roots to EOF and capture both omitted and unfinished paths.
     pub fn collect(config: WalkerConfig, protection: ProtectionRegistry) -> Result<Self> {
@@ -245,6 +395,31 @@ impl CleanupWalk {
         limits: Option<CleanupWalkLimits>,
     ) -> Result<Self> {
         let started = Instant::now();
+        let (mut walk, mut stream) = Self::start(config, protection)?;
+        let budget_stop = loop {
+            let Some(limits) = limits else {
+                walk.entries.extend(stream.by_ref());
+                break None;
+            };
+            if started.elapsed() >= limits.time_budget {
+                break Some(CleanupWalkStop::TimeBudget);
+            }
+            if walk.entries.len() >= limits.max_entries {
+                break Some(CleanupWalkStop::EntryLimit);
+            }
+            match stream.recv_timeout(limits.time_budget.saturating_sub(started.elapsed())) {
+                Ok(entry) => walk.entries.push(entry),
+                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break None,
+                Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                    break Some(CleanupWalkStop::TimeBudget);
+                }
+            }
+        };
+        walk.finish_discovery(stream, budget_stop);
+        Ok(walk)
+    }
+
+    fn start(config: WalkerConfig, protection: ProtectionRegistry) -> Result<(Self, WalkStream)> {
         let coverage = RootCoverage::new(
             &config.root_paths,
             config.follow_symlinks,
@@ -265,30 +440,25 @@ impl CleanupWalk {
                 .collect()
         });
         let walker = DirectoryWalker::new(config, protection);
-        let mut stream = walker.stream()?;
+        let stream = walker.stream()?;
+        Ok((
+            Self {
+                entries: Vec::new(),
+                walker,
+                budget_stop: None,
+                gaps: None,
+                roots,
+                link_destinations,
+                coverage,
+            },
+            stream,
+        ))
+    }
+
+    fn finish_discovery(&mut self, stream: WalkStream, budget_stop: Option<CleanupWalkStop>) {
         let omissions = stream.omitted_scopes();
-        let mut entries = Vec::new();
-        let budget_stop = loop {
-            let Some(limits) = limits else {
-                entries.extend(stream.by_ref());
-                break None;
-            };
-            if started.elapsed() >= limits.time_budget {
-                break Some(CleanupWalkStop::TimeBudget);
-            }
-            if entries.len() >= limits.max_entries {
-                break Some(CleanupWalkStop::EntryLimit);
-            }
-            match stream.recv_timeout(limits.time_budget.saturating_sub(started.elapsed())) {
-                Ok(entry) => entries.push(entry),
-                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break None,
-                Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
-                    break Some(CleanupWalkStop::TimeBudget);
-                }
-            }
-        };
         let stop_wait = if budget_stop.is_some() {
-            walker.cancel_token().store(true, Ordering::Relaxed);
+            self.walker.cancel_token().store(true, Ordering::Relaxed);
             Duration::from_secs(2)
         } else {
             Duration::ZERO
@@ -297,21 +467,72 @@ impl CleanupWalk {
         // Reaching the entry limit exactly at EOF is still a complete walk.
         // Only the final worker receipt establishes this; an empty channel
         // while workers are active cannot authorize cleanup.
-        let budget_stop =
+        self.budget_stop =
             budget_stop.filter(|_| unfinished.as_ref().is_none_or(|paths| !paths.is_empty()));
-        let gaps = unfinished.and_then(|mut gaps| {
+        self.gaps = unfinished.and_then(|mut gaps| {
             gaps.extend(omissions.lock().take()?);
             Some(gaps)
         });
-        Ok(Self {
-            entries,
-            walker,
-            budget_stop,
-            gaps,
-            roots,
-            link_destinations,
-            coverage,
-        })
+    }
+
+    /// Score discovery receipts without retaining their full metadata payloads.
+    /// Every receipt, even an unclassified or undisplayed one, contributes its
+    /// identity to final safety admission. Output is withheld until EOF and all
+    /// omission receipts; `top` limits direct-veto details, never the potential
+    /// admissions used by a caller's complete batch plan.
+    pub fn stream_preview_ranked<T>(
+        config: WalkerConfig,
+        protection: ProtectionRegistry,
+        score_entry: impl FnMut(&WalkEntry) -> Option<(WalkScore, T)>,
+        retain: impl Fn(&CandidacyScore, bool) -> bool,
+        top: usize,
+        report_only: impl Fn(&CandidacyScore) -> bool,
+    ) -> Result<CleanupPreview<impl Iterator<Item = (CandidacyScore, T, WalkRejection)>>> {
+        let (walk, stream) = Self::start(config, protection)?;
+        Ok(walk.score_stream(stream, score_entry, retain, top, report_only))
+    }
+
+    fn score_stream<T>(
+        mut self,
+        mut stream: WalkStream,
+        mut score_entry: impl FnMut(&WalkEntry) -> Option<(WalkScore, T)>,
+        retain: impl Fn(&CandidacyScore, bool) -> bool,
+        top: usize,
+        report_only: impl Fn(&CandidacyScore) -> bool,
+    ) -> CleanupPreview<impl Iterator<Item = (CandidacyScore, T, WalkRejection)>> {
+        let mut scores = PreviewScores::new();
+        let mut witnesses = Vec::new();
+        let mut opaque_pruned_dirs = 0;
+        for entry in stream.by_ref() {
+            opaque_pruned_dirs += usize::from(entry.opaque_tree.as_ref().is_some_and(|tree| {
+                tree.disposition == crate::scanner::patterns::OpaqueTreeDisposition::CandidateOpaque
+            }));
+            let observation = score_entry(&entry);
+            let vetoed = scores.observe(
+                witnesses.len(),
+                &entry,
+                observation,
+                &retain,
+                top,
+                &report_only,
+            );
+            witnesses.push(PreviewWitness {
+                identity: entry.metadata.identity(),
+                path: entry.path.into_boxed_path(),
+                vetoed,
+            });
+        }
+        self.finish_discovery(stream, None);
+        let reasons = self.rejections_with_evidence(
+            scores.observations(),
+            witnesses.iter().map(PreviewWitness::observation),
+        );
+        CleanupPreview {
+            walker: self.walker,
+            scanned_entries: witnesses.len(),
+            opaque_pruned_dirs,
+            rows: scores.into_rows(reasons),
+        }
     }
 
     /// Supply all scored observations before filtering, including hard vetoes
@@ -360,86 +581,13 @@ impl CleanupWalk {
         top: usize,
         report_only: impl Fn(&CandidacyScore) -> bool,
     ) -> impl Iterator<Item = (CandidacyScore, T, WalkRejection)> {
-        fn keep_best<K: Ord, V>(group: &mut BTreeMap<K, V>, top: usize, key: K, value: V) {
-            if group.len() == top {
-                if group
-                    .last_key_value()
-                    .is_none_or(|(worst, _)| worst <= &key)
-                {
-                    return;
-                }
-                group.pop_last();
-            }
-            group.insert(key, value);
-        }
-
-        let mut rows = Vec::new();
-        let mut reports = BTreeMap::new();
-        let mut rejected = BTreeMap::new();
+        let mut scores = PreviewScores::new();
         let mut omitted_vetoes = vec![false; self.entries.len()];
         for (index, (entry, veto)) in self.entries.iter().zip(&mut omitted_vetoes).enumerate() {
-            let Some((observation, detail)) = score_entry(entry) else {
-                continue;
-            };
-            let score = observation.score();
-            let held = hard_veto(score);
-            let selected = retain(score, held);
-            if observation.source_markers.is_empty()
-                && score.path == entry.path
-                && score.identity == Some(entry.metadata.identity())
-            {
-                // The walk owns this exact observation. Even a veto that loses
-                // its display slot must protect all ancestors and aliases.
-                if !selected {
-                    *veto = held;
-                    continue;
-                }
-                if held && top < self.entries.len() {
-                    *veto = true;
-                    if report_only(score) {
-                        let key = (Reverse(score.size_bytes), index);
-                        keep_best(&mut reports, top, key, (observation, detail));
-                    } else {
-                        let key = (entry.path.as_path(), index);
-                        keep_best(&mut rejected, top, key, (observation, detail));
-                    }
-                    continue;
-                }
-            }
-            // Markers can narrow a recursive veto only after revalidation.
-            rows.push((index, observation, selected.then_some(detail)));
+            *veto = scores.observe(index, entry, score_entry(entry), &retain, top, &report_only);
         }
-        let reasons = self.rejections_with_markers(
-            rows.iter()
-                .map(|(_, row, _)| (row.score(), row.source_markers.as_slice())),
-            Some(&omitted_vetoes),
-        );
-        let mut checked = rows
-            .into_iter()
-            .zip(reasons)
-            .filter_map(|((index, row, detail), reason)| {
-                detail.map(|value| (index, (row.into_score(), value, reason)))
-            })
-            .peekable();
-
-        // Restore walk order for stable ties with propagated holds. Only the
-        // bounded display rows need sorting; checked rows are already ordered.
-        let mut direct: Vec<_> = reports
-            .into_iter()
-            .map(|((_, index), row)| (index, row))
-            .chain(rejected.into_iter().map(|((_, index), row)| (index, row)))
-            .collect();
-        direct.sort_unstable_by_key(|(index, _)| Reverse(*index));
-        std::iter::from_fn(move || {
-            if let Some((index, _)) = direct.last()
-                && checked.peek().is_none_or(|(next, _)| index < next)
-            {
-                let (_, (row, detail)) = direct.pop()?;
-                Some((row.into_score(), detail, WalkRejection::Veto))
-            } else {
-                checked.next().map(|(_, row)| row)
-            }
-        })
+        let reasons = self.rejections_with_markers(scores.observations(), Some(&omitted_vetoes));
+        scores.into_rows(reasons)
     }
 
     fn rejections_with_markers<'a>(
@@ -447,26 +595,34 @@ impl CleanupWalk {
         scores: impl Iterator<Item = (&'a CandidacyScore, &'a [(PathBuf, FsIdentity)])> + Clone,
         omitted_vetoes: Option<&[bool]>,
     ) -> Vec<WalkRejection> {
+        let entries = self
+            .entries
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| SafetyObservation {
+                path: &entry.path,
+                identity: Some(entry.metadata.identity()),
+                vetoed: omitted_vetoes.is_some_and(|vetoes| vetoes[index]),
+            });
+        self.rejections_with_evidence(scores, entries)
+    }
+
+    fn rejections_with_evidence<'a>(
+        &'a self,
+        scores: impl Iterator<Item = (&'a CandidacyScore, &'a [(PathBuf, FsIdentity)])> + Clone,
+        entries: impl Iterator<Item = SafetyObservation<'a>> + Clone,
+    ) -> Vec<WalkRejection> {
         if scores.clone().next().is_none() {
             return Vec::new();
         }
         let vetoes = if scores.clone().any(|(score, _)| hard_veto(score))
-            || omitted_vetoes.is_some_and(|vetoes| vetoes.contains(&true))
+            || entries.clone().any(|entry| entry.vetoed)
         {
             let roots = self.roots.iter().map(|(path, identity)| SafetyObservation {
                 path,
                 identity: *identity,
                 vetoed: false,
             });
-            let entries = self
-                .entries
-                .iter()
-                .enumerate()
-                .map(|(index, entry)| SafetyObservation {
-                    path: &entry.path,
-                    identity: Some(entry.metadata.identity()),
-                    vetoed: omitted_vetoes.is_some_and(|vetoes| vetoes[index]),
-                });
             let mut local_vetoes = HashSet::new();
             let mut marker_observations = Vec::new();
             for (index, (score, markers)) in scores.clone().enumerate() {
@@ -681,6 +837,180 @@ mod tests {
             assert_eq!(rows, expected);
             assert_eq!(Rc::strong_count(&details), 1);
         }
+    }
+
+    fn preview_observation(entry: &WalkEntry, held: bool) -> WalkScore {
+        use crate::core::config::ScoringConfig;
+        use crate::scanner::patterns::ArtifactClassification;
+        use crate::scanner::scoring::{ActiveReferenceSummary, CandidateInput, ScoringEngine};
+
+        let input = CandidateInput {
+            path: entry.path.clone(),
+            size_bytes: if entry.path.ends_with("small") {
+                1
+            } else {
+                100
+            },
+            age: Duration::from_hours(24),
+            classification: ArtifactClassification::unknown(),
+            signals: entry.structural_signals,
+            active_references: ActiveReferenceSummary::default(),
+            is_open: false,
+            excluded: false,
+        };
+        let engine = ScoringEngine::from_config(&ScoringConfig::default(), 0);
+        let score = if held {
+            engine.hard_veto(&input, "held")
+        } else {
+            engine.score_candidate(&input, 0.0)
+        };
+        WalkScore::new(score, entry)
+    }
+
+    #[test]
+    fn streamed_preview_matches_full_walk_with_late_alias_and_source_vetoes() {
+        for top in [0, 1, 3, usize::MAX] {
+            let tmp = tempfile::tempdir_in("/tmp").unwrap();
+            let root = tmp.path().canonicalize().unwrap();
+            let mut walk = ranked_preview_walk(&root);
+            let marker = root.join("project/Cargo.toml");
+            std::fs::write(&marker, "source").unwrap();
+            let marker_id = identity_for_path(&marker, false).unwrap();
+            let score_entry = |entry: &WalkEntry| {
+                let path = entry.path.strip_prefix(&root).unwrap().to_str().unwrap();
+                // This bridge has no score at all. Its later descendant veto
+                // must still reach the already-scored parent through identity.
+                if path == "mirror" {
+                    return None;
+                }
+                let held = matches!(
+                    path,
+                    "small" | "big-z" | "big-a" | "a-held" | "mirror/held" | "project"
+                );
+                let mut row = preview_observation(entry, held);
+                if path == "project" {
+                    row.source_markers.push((marker.clone(), marker_id));
+                }
+                Some((row, ()))
+            };
+            let report_only = |score: &CandidacyScore| {
+                ["small", "big-a", "big-z", "parent"]
+                    .iter()
+                    .any(|name| score.path.ends_with(name))
+            };
+            let expected: Vec<_> = walk
+                .score_preview_ranked(score_entry, |_, _| true, top, report_only)
+                .collect();
+            let count = walk.entries.len();
+            let stream = WalkStream::from_entries(std::mem::take(&mut walk.entries));
+            let preview = walk.score_stream(stream, score_entry, |_, _| true, top, report_only);
+            assert_eq!(preview.scanned_entries, count);
+            let actual: Vec<_> = preview.rows.collect();
+            assert_eq!(actual, expected, "display limit {top}");
+            let reasons: HashMap<_, _> = actual
+                .iter()
+                .map(|(score, (), reason)| (score.path.as_path(), *reason))
+                .collect();
+            assert_eq!(reasons[root.join("parent").as_path()], WalkRejection::Veto);
+            assert_eq!(
+                reasons[root.join("parent/clear").as_path()],
+                WalkRejection::Admitted
+            );
+            assert_eq!(reasons[root.join("project").as_path()], WalkRejection::Veto);
+            assert_eq!(
+                reasons[root.join("project/output").as_path()],
+                WalkRejection::Admitted
+            );
+            assert_eq!(
+                actual
+                    .iter()
+                    .filter(|(_, (), reason)| *reason == WalkRejection::Admitted)
+                    .count(),
+                2,
+                "top=0 and top=1 still retain the entire admitted population"
+            );
+        }
+    }
+
+    #[test]
+    fn streamed_source_witness_is_revalidated_after_the_last_receipt() {
+        let tmp = tempfile::tempdir_in("/tmp").unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let mut walk = ranked_preview_walk(&root);
+        let marker = root.join("project/Cargo.toml");
+        std::fs::write(&marker, "original source").unwrap();
+        let marker_id = identity_for_path(&marker, false).unwrap();
+        let stream = WalkStream::from_entries(std::mem::take(&mut walk.entries));
+        let preview = walk.score_stream(
+            stream,
+            |entry| {
+                if entry.path == root.join("project") {
+                    let mut row = preview_observation(entry, true);
+                    row.source_markers.push((marker.clone(), marker_id));
+                    Some((row, ()))
+                } else if entry.path == root.join("project/output") {
+                    // The container was scored before this final observation.
+                    // A rebound marker cannot narrow its recursive protection.
+                    std::fs::rename(&marker, root.join("original-marker")).unwrap();
+                    std::fs::write(&marker, "replacement source").unwrap();
+                    Some((preview_observation(entry, false), ()))
+                } else {
+                    None
+                }
+            },
+            |_, held| !held,
+            0,
+            |_| false,
+        );
+        let rows: Vec<_> = preview.rows.collect();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0.path, root.join("project/output"));
+        assert_eq!(rows[0].2, WalkRejection::Veto);
+    }
+
+    #[test]
+    fn streamed_preview_preserves_omissions_and_complete_independent_scopes() {
+        let tmp = tempfile::tempdir_in("/tmp").unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let hidden = root.join("container/unseen");
+        std::fs::create_dir_all(hidden.join("leaf")).unwrap();
+        std::fs::create_dir(root.join("complete")).unwrap();
+        let config = WalkerConfig {
+            root_paths: vec![root.clone()],
+            max_depth: 8,
+            follow_symlinks: false,
+            cross_devices: false,
+            parallelism: 1,
+            excluded_paths: HashSet::from([hidden]),
+            opaque_pruning: false,
+        };
+        let full = CleanupWalk::collect(config.clone(), ProtectionRegistry::marker_only()).unwrap();
+        let mut expected: Vec<_> = full
+            .score_preview(
+                |entry| Some((preview_observation(entry, false), ())),
+                |_, _| true,
+            )
+            .collect();
+        let preview = CleanupWalk::stream_preview_ranked(
+            config,
+            ProtectionRegistry::marker_only(),
+            |entry| Some((preview_observation(entry, false), ())),
+            |_, _| true,
+            0,
+            |_| false,
+        )
+        .unwrap();
+        assert_eq!(preview.scanned_entries, full.entries.len());
+        let mut actual: Vec<_> = preview.rows.collect();
+        expected.sort_by(|left, right| left.0.path.cmp(&right.0.path));
+        actual.sort_by(|left, right| left.0.path.cmp(&right.0.path));
+        assert_eq!(actual, expected);
+        assert!(actual.iter().any(|(score, (), reason)| {
+            score.path == root.join("container") && *reason == WalkRejection::Uncovered
+        }));
+        assert!(actual.iter().any(|(score, (), reason)| {
+            score.path == root.join("complete") && *reason == WalkRejection::Admitted
+        }));
     }
 
     #[test]
