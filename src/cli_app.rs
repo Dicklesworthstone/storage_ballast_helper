@@ -101,8 +101,8 @@ use storage_ballast_helper::scanner::scoring::{
 };
 use storage_ballast_helper::scanner::walker::{
     ActiveReferenceIndex, ActiveReferenceScanConfig, DirectoryWalker, FsIdentity, WalkerConfig,
-    collect_active_reference_index_cached, collect_open_path_ancestors,
-    collect_open_path_ancestors_shared, is_path_open_by_ancestor,
+    collect_active_reference_index_cached_with_timestamp, collect_open_path_ancestors,
+    collect_open_path_ancestors_shared_with_timestamp, is_path_open_by_ancestor,
 };
 
 const LIVE_REFRESH_MIN_MS: u64 = 100;
@@ -19043,12 +19043,77 @@ fn active_reference_scan_config(config: &Config) -> ActiveReferenceScanConfig {
 fn collect_active_reference_index_best_effort(
     root_paths: &[PathBuf],
     cache_ttl: Duration,
-) -> ActiveReferenceIndex {
-    detect_platform()
-        .ok()
-        .map_or_else(ActiveReferenceIndex::empty, |platform| {
-            collect_active_reference_index_cached(platform.as_ref(), root_paths, cache_ttl)
-        })
+) -> (ActiveReferenceIndex, std::time::Instant) {
+    detect_platform().map_or_else(
+        |error| {
+            (
+                ActiveReferenceIndex::incomplete(format!(
+                    "active-reference inspection unavailable: {error}"
+                )),
+                std::time::Instant::now(),
+            )
+        },
+        |platform| {
+            collect_active_reference_index_cached_with_timestamp(
+                platform.as_ref(),
+                root_paths,
+                cache_ttl,
+            )
+        },
+    )
+}
+
+/// Keep cheap per-command lookups without pinning a process survey for a
+/// whole walk. The collector's timestamp also includes time spent collecting
+/// and time already spent in the shared cache before this command received it.
+struct CliReferenceSnapshot<T> {
+    evidence: T,
+    roots: Vec<PathBuf>,
+    collected_at: std::time::Instant,
+}
+
+fn cli_reference_snapshot<'a, T>(
+    cache: &'a mut Option<CliReferenceSnapshot<T>>,
+    roots: &[PathBuf],
+    cache_ttl: Duration,
+    now: std::time::Instant,
+    collect: impl FnOnce() -> (T, std::time::Instant),
+) -> &'a CliReferenceSnapshot<T> {
+    if cache.as_ref().is_none_or(|snapshot| {
+        cache_ttl.is_zero()
+            || snapshot.roots != roots
+            || now.saturating_duration_since(snapshot.collected_at) > cache_ttl
+    }) {
+        let (evidence, collected_at) = collect();
+        *cache = Some(CliReferenceSnapshot {
+            evidence,
+            roots: roots.to_vec(),
+            collected_at,
+        });
+    }
+    cache.as_ref().expect("reference snapshot initialized")
+}
+
+impl CliReferenceSnapshot<ActiveReferenceIndex> {
+    fn summary_for_candidate(
+        &self,
+        path: &Path,
+        identity: Option<FsIdentity>,
+        cache_ttl: Duration,
+    ) -> ActiveReferenceSummary {
+        let mut summary = identity.map_or_else(
+            || self.evidence.summary_for(path),
+            |id| self.evidence.summary_for_candidate(path, id),
+        );
+        // A slow survey may already be too old when it completes. Keep its
+        // positive references, but do not let its negative result certify a
+        // candidate. TTL zero means fresh collection for every candidate.
+        if !cache_ttl.is_zero() && self.collected_at.elapsed() > cache_ttl {
+            summary
+                .mark_incomplete("active-reference snapshot expired before candidate evaluation");
+        }
+        summary
+    }
 }
 
 /// bd-1ouz: why this CLI cannot see every process's references, if it cannot
@@ -19077,7 +19142,7 @@ fn warn_visibility_gap(command: &str) {
 }
 
 fn active_references_for_candidate(
-    active_reference_index: &mut Option<ActiveReferenceIndex>,
+    active_reference_index: &mut Option<CliReferenceSnapshot<ActiveReferenceIndex>>,
     root_paths: &[PathBuf],
     scan_config: ActiveReferenceScanConfig,
     path: &Path,
@@ -19094,18 +19159,21 @@ fn active_references_for_candidate(
         return (summary, false);
     }
 
-    let index = active_reference_index.get_or_insert_with(|| {
-        collect_active_reference_index_best_effort(root_paths, scan_config.cache_ttl)
-    });
-    let summary = identity.map_or_else(
-        || index.summary_for(path),
-        |id| index.summary_for_candidate(path, id),
+    let snapshot = cli_reference_snapshot(
+        active_reference_index,
+        root_paths,
+        scan_config.cache_ttl,
+        std::time::Instant::now(),
+        || collect_active_reference_index_best_effort(root_paths, scan_config.cache_ttl),
     );
-    (summary, true)
+    (
+        snapshot.summary_for_candidate(path, identity, scan_config.cache_ttl),
+        true,
+    )
 }
 
 fn open_status_for_candidate(
-    open_paths: &mut Option<std::sync::Arc<HashSet<PathBuf>>>,
+    open_paths: &mut Option<CliReferenceSnapshot<std::sync::Arc<HashSet<PathBuf>>>>,
     root_paths: &[PathBuf],
     scan_config: ActiveReferenceScanConfig,
     path: &Path,
@@ -19116,10 +19184,20 @@ fn open_status_for_candidate(
         return false;
     }
 
-    let open_paths = open_paths.get_or_insert_with(|| {
-        collect_open_path_ancestors_shared(root_paths, scan_config.cache_ttl).0
-    });
-    is_path_open_by_ancestor(path, open_paths.as_ref())
+    let snapshot = cli_reference_snapshot(
+        open_paths,
+        root_paths,
+        scan_config.cache_ttl,
+        std::time::Instant::now(),
+        || {
+            let (paths, _, collected_at) = collect_open_path_ancestors_shared_with_timestamp(
+                root_paths,
+                scan_config.cache_ttl,
+            );
+            (paths, collected_at)
+        },
+    );
+    is_path_open_by_ancestor(path, snapshot.evidence.as_ref())
 }
 
 /// Capture any mount spellings discovered below the command's original roots.
@@ -31281,6 +31359,107 @@ daemon_rss_hard_limit_bytes = 524288000 # raised once already
         assert_eq!(
             trace.mmap_check,
             "skipped below active-reference size threshold"
+        );
+    }
+
+    #[test]
+    fn cli_reference_snapshot_refreshes_from_the_original_survey_time() {
+        let roots = [PathBuf::from("/tmp/sbh-reference-roots")];
+        let candidate = roots[0].join("target");
+        let now = std::time::Instant::now();
+        let ttl = Duration::from_secs(30);
+        let mut cache = None;
+
+        // Another scan populated the shared cache before this command began.
+        let first = cli_reference_snapshot(
+            &mut cache,
+            &roots,
+            ttl,
+            now + Duration::from_secs(20),
+            || (HashSet::<PathBuf>::new(), now),
+        );
+        assert!(first.evidence.is_empty());
+        assert_eq!(first.collected_at, now);
+
+        let hit = cli_reference_snapshot(&mut cache, &roots, ttl, now + ttl, || {
+            panic!("candidates inside the original TTL reuse the survey")
+        });
+        assert!(hit.evidence.is_empty());
+
+        // A process started using the later candidate after the first survey.
+        // Its evidence must be renewed after 30 seconds, not 30 seconds after
+        // this command received the already-aged global snapshot.
+        let later = now + ttl + Duration::from_nanos(1);
+        let refreshed = cli_reference_snapshot(&mut cache, &roots, ttl, later, || {
+            (HashSet::from([candidate.clone()]), later)
+        });
+        assert!(refreshed.evidence.contains(&candidate));
+        assert_eq!(refreshed.collected_at, later);
+    }
+
+    #[test]
+    fn cli_reference_snapshot_respects_zero_ttl_and_changed_roots() {
+        let roots = [PathBuf::from("/tmp/sbh-reference-first")];
+        let other_roots = [PathBuf::from("/tmp/sbh-reference-second")];
+        let now = std::time::Instant::now();
+        let ttl = Duration::from_secs(30);
+        let mut cache = None;
+
+        assert_eq!(
+            cli_reference_snapshot(&mut cache, &roots, ttl, now, || (1, now)).evidence,
+            1,
+        );
+        assert_eq!(
+            cli_reference_snapshot(&mut cache, &roots, Duration::ZERO, now, || (2, now)).evidence,
+            2,
+            "disabling the cache must survey every candidate",
+        );
+        assert_eq!(
+            cli_reference_snapshot(&mut cache, &other_roots, ttl, now, || (3, now)).evidence,
+            3,
+            "a different scope cannot borrow the first scope's negative evidence",
+        );
+    }
+
+    #[test]
+    fn cli_active_reference_snapshot_keeps_incomplete_and_slow_surveys_closed() {
+        let roots = [PathBuf::from("/tmp/sbh-reference-incomplete")];
+        let candidate = roots[0].join("target");
+        let now = std::time::Instant::now();
+        let ttl = Duration::from_secs(30);
+        let mut cache = Some(CliReferenceSnapshot {
+            evidence: ActiveReferenceIndex::incomplete("process listing was truncated"),
+            roots: roots.to_vec(),
+            collected_at: now,
+        });
+        let (summary, checked) = active_references_for_candidate(
+            &mut cache,
+            &roots,
+            ActiveReferenceScanConfig::new(ttl, 0),
+            &candidate,
+            None,
+            0,
+            ArtifactCategory::CacheDir,
+        );
+        assert!(checked);
+        assert_eq!(
+            summary.incomplete_reason.as_deref(),
+            Some("process listing was truncated"),
+        );
+
+        // Collection finished after its freshness allowance. Its absence of
+        // references cannot establish that a late candidate is unused.
+        let mut slow_cache = None;
+        let snapshot = cli_reference_snapshot(&mut slow_cache, &roots, ttl, now, || {
+            (
+                ActiveReferenceIndex::empty(),
+                now - ttl - Duration::from_secs(1),
+            )
+        });
+        let summary = snapshot.summary_for_candidate(&candidate, None, ttl);
+        assert_eq!(
+            summary.incomplete_reason.as_deref(),
+            Some("active-reference snapshot expired before candidate evaluation"),
         );
     }
 

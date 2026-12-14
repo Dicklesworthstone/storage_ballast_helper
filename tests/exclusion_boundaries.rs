@@ -385,3 +385,52 @@ fn maintenance_reload_preserves_evidence_and_spends_budget_on_eligible_roots() {
         );
     }
 }
+
+#[test]
+fn stamped_reference_cache_preserves_age_and_zero_ttl_keeps_shared_evidence() {
+    use std::collections::HashMap;
+    use storage_ballast_helper::platform::pal::{MemoryInfo, MockPlatform, PlatformPaths};
+    use storage_ballast_helper::scanner::walker::collect_active_reference_index_cached_with_timestamp;
+
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let roots = [root.clone()];
+    let platform = MockPlatform::new(
+        Vec::new(),
+        HashMap::new(),
+        MemoryInfo {
+            total_bytes: 1024,
+            available_bytes: 512,
+            swap_total_bytes: 0,
+            swap_free_bytes: 0,
+        },
+        PlatformPaths::default(),
+    )
+    .with_name("stamped-reference-integration");
+    let incomplete = platform.clone().with_open_files_complete(false);
+    let ttl = Duration::from_secs(3600);
+    let (first, first_at) =
+        collect_active_reference_index_cached_with_timestamp(&incomplete, &roots, ttl);
+    assert!(!first.is_complete());
+
+    // Changed PAL evidence does not matter until a fresh survey is requested.
+    // A shared hit must keep both the original coverage verdict and its age.
+    let (hit, hit_at) =
+        collect_active_reference_index_cached_with_timestamp(&platform, &roots, ttl);
+    assert!(!hit.is_complete());
+    assert_eq!(hit_at, first_at);
+    assert!(hit.summary_for(&root).incomplete_reason.is_some());
+
+    let (fresh, fresh_at) =
+        collect_active_reference_index_cached_with_timestamp(&platform, &roots, Duration::ZERO);
+    assert!(fresh.is_complete());
+    assert!(fresh_at >= first_at);
+
+    let (still_cached, cached_at) =
+        collect_active_reference_index_cached_with_timestamp(&platform, &roots, ttl);
+    assert!(!still_cached.is_complete());
+    assert_eq!(
+        cached_at, first_at,
+        "a fresh uncached survey must not renew shared evidence"
+    );
+}

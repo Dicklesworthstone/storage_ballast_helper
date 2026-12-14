@@ -3168,6 +3168,23 @@ pub fn collect_open_path_ancestors_shared(
     )
 }
 
+/// Share an ancestor snapshot with its original collection start time.
+/// A caller retaining the snapshot must measure freshness from this time,
+/// including when this lookup reused evidence from another scan.
+#[must_use]
+pub fn collect_open_path_ancestors_shared_with_timestamp(
+    root_paths: &[PathBuf],
+    cache_ttl: Duration,
+) -> (Arc<HashSet<PathBuf>>, bool, Instant) {
+    open_path_snapshot_with_timestamp(
+        &OPEN_PATH_ANCESTOR_CACHE,
+        root_paths,
+        cache_ttl,
+        Instant::now(),
+        collect_open_path_ancestors,
+    )
+}
+
 fn open_path_snapshot(
     cache: &parking_lot::Mutex<Option<CachedOpenPathAncestors>>,
     root_paths: &[PathBuf],
@@ -3175,9 +3192,21 @@ fn open_path_snapshot(
     now: Instant,
     collect: impl FnOnce(&[PathBuf]) -> (HashSet<PathBuf>, bool),
 ) -> (Arc<HashSet<PathBuf>>, bool) {
+    let (paths, complete, _) =
+        open_path_snapshot_with_timestamp(cache, root_paths, cache_ttl, now, collect);
+    (paths, complete)
+}
+
+fn open_path_snapshot_with_timestamp(
+    cache: &parking_lot::Mutex<Option<CachedOpenPathAncestors>>,
+    root_paths: &[PathBuf],
+    cache_ttl: Duration,
+    now: Instant,
+    collect: impl FnOnce(&[PathBuf]) -> (HashSet<PathBuf>, bool),
+) -> (Arc<HashSet<PathBuf>>, bool, Instant) {
     if cache_ttl.is_zero() {
         let (paths, complete) = collect(root_paths);
-        return (Arc::new(paths), complete);
+        return (Arc::new(paths), complete, now);
     }
 
     let roots = normalized_root_cache_key(root_paths);
@@ -3185,7 +3214,11 @@ fn open_path_snapshot(
         && cached.roots == roots
         && now.duration_since(cached.collected_at) <= cache_ttl
     {
-        return (Arc::clone(&cached.paths), cached.complete);
+        return (
+            Arc::clone(&cached.paths),
+            cached.complete,
+            cached.collected_at,
+        );
     }
 
     let (paths, complete) = collect(&roots);
@@ -3198,7 +3231,7 @@ fn open_path_snapshot(
     });
     // Releasing the last reader can free thousands of paths. Unlock first.
     drop(previous);
-    (paths, complete)
+    (paths, complete, now)
 }
 
 fn normalized_open_roots(root_paths: &[PathBuf]) -> Vec<(PathBuf, usize)> {
@@ -3858,18 +3891,46 @@ pub fn collect_active_reference_index_cached(
     root_paths: &[PathBuf],
     cache_ttl: Duration,
 ) -> ActiveReferenceIndex {
+    collect_active_reference_index_cached_with_timestamp(platform, root_paths, cache_ttl).0
+}
+
+/// Return the shared process evidence and its original collection start time.
+/// Cache hits preserve that timestamp, so retaining callers cannot extend an
+/// older snapshot's lifetime by starting a second TTL at lookup time.
+#[must_use]
+pub fn collect_active_reference_index_cached_with_timestamp(
+    platform: &dyn Platform,
+    root_paths: &[PathBuf],
+    cache_ttl: Duration,
+) -> (ActiveReferenceIndex, Instant) {
+    let now = Instant::now();
+    let cache = ACTIVE_REFERENCE_INDEX_CACHE.get_or_init(|| parking_lot::Mutex::new(None));
+    active_reference_snapshot(
+        cache,
+        platform.name(),
+        root_paths,
+        cache_ttl,
+        now,
+        |roots| collect_active_reference_index(platform, roots),
+    )
+}
+
+fn active_reference_snapshot(
+    cache: &parking_lot::Mutex<Option<CachedActiveReferenceIndex>>,
+    platform_name: &'static str,
+    root_paths: &[PathBuf],
+    cache_ttl: Duration,
+    now: Instant,
+    collect: impl FnOnce(&[PathBuf]) -> ActiveReferenceIndex,
+) -> (ActiveReferenceIndex, Instant) {
     if cache_ttl.is_zero() {
-        return collect_active_reference_index(platform, root_paths);
+        return (collect(root_paths), now);
     }
 
     let roots = normalized_root_cache_key(root_paths);
     if roots.is_empty() {
-        return ActiveReferenceIndex::empty();
+        return (ActiveReferenceIndex::empty(), now);
     }
-
-    let now = Instant::now();
-    let platform_name = platform.name();
-    let cache = ACTIVE_REFERENCE_INDEX_CACHE.get_or_init(|| parking_lot::Mutex::new(None));
 
     if let Some(cached) = cache.lock().as_ref()
         && cached.platform_name == platform_name
@@ -3877,10 +3938,10 @@ pub fn collect_active_reference_index_cached(
         && cached.input_roots.as_slice() == root_paths
         && now.duration_since(cached.collected_at) <= cache_ttl
     {
-        return cached.index.clone();
+        return (cached.index.clone(), cached.collected_at);
     }
 
-    let index = collect_active_reference_index(platform, root_paths);
+    let index = collect(root_paths);
     let snapshot = CachedActiveReferenceIndex {
         platform_name,
         roots,
@@ -3891,7 +3952,7 @@ pub fn collect_active_reference_index_cached(
     // The last owner may release many allocations. Do so after unlocking.
     let previous = cache.lock().replace(snapshot);
     drop(previous);
-    index
+    (index, now)
 }
 
 /// Check if `path` is present in the open-ancestor index.
@@ -4033,29 +4094,78 @@ mod tests {
         let cache = parking_lot::Mutex::new(None);
         let now = Instant::now();
         let ttl = Duration::from_secs(30);
-        let (first, complete) = open_path_snapshot(&cache, &roots, ttl, now, |_| {
-            (HashSet::from([active.clone()]), false)
-        });
+        let (first, complete, first_at) =
+            open_path_snapshot_with_timestamp(&cache, &roots, ttl, now, |_| {
+                (HashSet::from([active.clone()]), false)
+            });
         assert!(!complete);
+        assert_eq!(first_at, now);
 
         let (uncached, complete) = open_path_snapshot(&cache, &roots, Duration::ZERO, now, |_| {
             (HashSet::new(), true)
         });
         assert!(complete && uncached.is_empty());
-        let (hit, complete) = open_path_snapshot(&cache, &roots, ttl, now + ttl, |_| {
-            panic!("a zero TTL read must leave the cached observation alone")
-        });
+        let (hit, complete, hit_at) =
+            open_path_snapshot_with_timestamp(&cache, &roots, ttl, now + ttl, |_| {
+                panic!("a zero TTL read must leave the cached observation alone")
+            });
         assert!(Arc::ptr_eq(&first, &hit));
         assert!(!complete);
+        assert_eq!(hit_at, first_at, "a cache hit must not restart the TTL");
 
         let later = now + ttl + Duration::from_nanos(1);
-        let (fresh, complete) =
-            open_path_snapshot(&cache, &roots, ttl, later, |_| (HashSet::new(), true));
+        let (fresh, complete, fresh_at) =
+            open_path_snapshot_with_timestamp(&cache, &roots, ttl, later, |_| {
+                (HashSet::new(), true)
+            });
         assert!(complete && fresh.is_empty());
         assert!(!Arc::ptr_eq(&first, &fresh));
+        assert_eq!(fresh_at, later);
         assert!(
             hit.contains(&active),
             "an ongoing scan keeps its observation"
+        );
+    }
+
+    #[test]
+    fn active_reference_snapshot_preserves_collection_time_and_partial_evidence() {
+        let tmp = TempDir::new().unwrap();
+        let roots = [tmp.path().to_path_buf()];
+        let cache = parking_lot::Mutex::new(None);
+        let now = Instant::now();
+        let ttl = Duration::from_secs(30);
+        let (first, first_at) = active_reference_snapshot(&cache, "test", &roots, ttl, now, |_| {
+            ActiveReferenceIndex::incomplete("process survey incomplete")
+        });
+        assert_eq!(first_at, now);
+        assert!(!first.is_complete());
+
+        let (uncached, uncached_at) =
+            active_reference_snapshot(&cache, "test", &roots, Duration::ZERO, now + ttl, |_| {
+                ActiveReferenceIndex::empty()
+            });
+        assert!(uncached.is_complete());
+        assert_eq!(uncached_at, now + ttl);
+
+        let (hit, hit_at) =
+            active_reference_snapshot(&cache, "test", &roots, ttl, now + ttl, |_| {
+                panic!("a zero TTL read must leave shared evidence alone")
+            });
+        assert!(Arc::ptr_eq(&first.evidence, &hit.evidence));
+        assert_eq!(hit_at, first_at, "shared hits keep the original expiry");
+        assert_eq!(hit.incomplete_reason(), Some("process survey incomplete"));
+
+        let later = now + ttl + Duration::from_nanos(1);
+        let (fresh, fresh_at) =
+            active_reference_snapshot(&cache, "test", &roots, ttl, later, |_| {
+                ActiveReferenceIndex::empty()
+            });
+        assert!(fresh.is_complete());
+        assert_eq!(fresh_at, later);
+        assert!(!Arc::ptr_eq(&first.evidence, &fresh.evidence));
+        assert!(
+            !hit.is_complete(),
+            "readers keep their original coverage verdict"
         );
     }
 
