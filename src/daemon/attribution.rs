@@ -1353,8 +1353,9 @@ mod tests {
     /// from the daemon) could drop it below `/Applications` in a space report.
     #[test]
     fn a_probe_that_cannot_follow_a_directory_does_not_end_the_estimate() {
+        const CHILDREN: usize = 4;
         let tree = tempfile::tempdir().unwrap();
-        for child in 0..4 {
+        for child in 0..CHILDREN {
             for sub in ["s0", "s1"] {
                 let dir = tree.path().join(format!("c{child}")).join(sub);
                 fs::create_dir_all(&dir).unwrap();
@@ -1371,10 +1372,13 @@ mod tests {
         let replace_then_alternate = &mut |len: usize| {
             if replaced {
                 turn += 1;
-                turn % len
+                // Each pass visits all four children. Alternating on every
+                // call would pin each child to one index forever, potentially
+                // the stale s0 in the first child's cached listing.
+                (turn / CHILDREN) % len
             } else {
                 replaced = true;
-                for child in 0..4 {
+                for child in 0..CHILDREN {
                     let parent = root.join(format!("c{child}"));
                     let fresh = parent.join("s0.new");
                     fs::create_dir(&fresh).unwrap();
@@ -1388,6 +1392,7 @@ mod tests {
         let estimated = estimate(root, replace_then_alternate)
             .expect("the siblings after the failed probe are still sampled");
         assert!(replaced);
+        assert!(turn >= CHILDREN, "the first child was never revisited");
         let (low, high) = (exact - exact / 10, exact + exact / 10);
         assert!(
             (low..=high).contains(&estimated),

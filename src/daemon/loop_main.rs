@@ -22504,6 +22504,19 @@ mod tests {
             Self { daemon, directory }
         }
 
+        /// Bind the pressure sample to the filesystem containing the store.
+        /// A worker's temporary directory often lives on a different mount
+        /// from /, which the real sweep correctly refuses to cross.
+        fn quarantine_mount(&mut self, total: u64, available: u64) -> PathBuf {
+            let mount = self.directory.path().canonicalize().unwrap();
+            self.daemon.platform = Arc::new(disk_pressure_platform(vec![disk_pressure_sample(
+                mount.to_str().unwrap(),
+                total,
+                available,
+            )]));
+            mount
+        }
+
         fn flush_logger(&mut self) {
             self.daemon.logger_handle.shutdown();
             if let Some(logger) = self.daemon.logger_join.take() {
@@ -37623,7 +37636,7 @@ mod tests {
             None,
             "a recoverable rename is not a completed physical removal",
         );
-        let mount = PathBuf::from("/");
+        let mount = fixture.quarantine_mount(1_000_000_000_000, 500_000_000_000);
         fixture.daemon.sweep_quarantines(
             &[quarantine_tick(PressureLevel::Green, &mount)],
             &[(root, Some(mount.clone()))],
@@ -37765,7 +37778,7 @@ mod tests {
         let record = store
             .quarantine(&source, "held", 8, Duration::from_hours(24), None)
             .unwrap();
-        let mount = PathBuf::from("/");
+        let mount = fixture.quarantine_mount(1_000_000_000_000, 500_000_000_000);
         let tick = quarantine_tick(PressureLevel::Critical, &mount);
         fixture
             .daemon
@@ -37800,6 +37813,7 @@ mod tests {
                 let record = store
                     .quarantine(&source, "maintenance", 11, ttl, None)
                     .unwrap();
+                let mount = fixture.quarantine_mount(1_000_000_000_000, 500_000_000_000);
                 let daemon = &mut fixture.daemon;
                 daemon.config.scanner.quarantine_max_bytes_pct = 0;
                 assert!(!daemon.config.scanner.dry_run);
@@ -37818,7 +37832,6 @@ mod tests {
                     "unchanged" => {}
                     _ => unreachable!(),
                 }
-                let mount = PathBuf::from("/");
                 daemon.sweep_quarantines(
                     &[quarantine_tick(PressureLevel::Green, &mount)],
                     &[(root, Some(mount.clone()))],
@@ -38987,12 +39000,9 @@ mod tests {
             let record = store
                 .quarantine(&candidate, "held", 11, Duration::ZERO, None)
                 .unwrap();
-            let mount = PathBuf::from("/");
+            let mount = fixture.quarantine_mount(100_000, 1_000);
             let roots = vec![(root, Some(mount.clone()))];
             let ticks = vec![quarantine_tick(level, &mount)];
-            fixture.daemon.platform = Arc::new(disk_pressure_platform(vec![disk_pressure_sample(
-                "/", 100_000, 1_000,
-            )]));
             for (mode, dry_run, canary_budget) in [
                 (ActiveMode::Observe, false, 10),
                 (ActiveMode::FallbackSafe, false, 10),
@@ -39439,9 +39449,7 @@ mod tests {
         use crate::daemon::compress_tier::RootStatus;
 
         let mut fixture = RegretDaemonFixture::new();
-        fixture.daemon.platform = Arc::new(disk_pressure_platform(vec![disk_pressure_sample(
-            "/", 100_000, 1_000,
-        )]));
+        let mount = fixture.quarantine_mount(100_000, 1_000);
         let root = fixture.directory.path().join("project");
         let candidate = root.join("target");
         std::fs::create_dir(&candidate).unwrap();
@@ -39450,7 +39458,6 @@ mod tests {
         let record = store
             .quarantine(&candidate, "held", 11, Duration::from_hours(24), None)
             .unwrap();
-        let mount = PathBuf::from("/");
         fixture
             .daemon
             .shared_executor_config

@@ -6012,6 +6012,12 @@ mod tests {
             }
             let peer = dir.path().join("peer.o");
             fs::write(&peer, b"peer").unwrap();
+            // A deletion on Btrfs may only drop one reference to shared
+            // extents. The four planned bytes are then an upper bound.
+            let expected_basis = match commit_freeing_beside(&peer) {
+                Some(CommitFreeing::Btrfs) => FreedBasis::EstimatedUpperBound,
+                Some(CommitFreeing::Ext4) | None => FreedBasis::Estimated,
+            };
             let executor = DeletionExecutor::new(offline_config(), None);
             let plan = executor.plan(vec![
                 make_identity_candidate(&target, 768, 0.95),
@@ -6040,7 +6046,7 @@ mod tests {
             assert_eq!(report.items_deleted, 1);
             assert_eq!(report.bytes_freed, 4);
             assert_eq!(report.bytes_freed_observed, None);
-            assert_eq!(report.reported_freed(), (4, FreedBasis::Estimated));
+            assert_eq!(report.reported_freed(), (4, expected_basis));
             assert!(report.backoff_candidates.is_empty());
         }
     }
