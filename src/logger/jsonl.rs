@@ -11,8 +11,8 @@
 //! 4. Silent discard (daemon must never crash for logging failures)
 //!
 //! RAM fallback and mirror destinations require fresh headroom evidence before
-//! opening, writing, or flushing. Refusal discards pending RAM-destination
-//! buffers without flushing them; the primary and stderr routes remain usable.
+//! opening, writing, or flushing. Refusal drops redundant mirror data and
+//! routes unsent fallback records to stderr without flushing the RAM file.
 
 #![allow(missing_docs)]
 
@@ -262,6 +262,9 @@ pub struct JsonlWriter {
     /// (bd-rc-master-ajg1.7.4).
     mirror: Option<BufWriter<File>>,
     mirror_bytes: u64,
+    /// A mirror can stop while the primary still has the same lines buffered.
+    /// Never append those bytes to the same fallback a second time.
+    buffer_mirrored: bool,
     /// Stamped on every line (C-EVENT `run_id`) when set.
     run_id: Option<String>,
     /// Read-only admission check. Injected per writer so lifecycle tests do
@@ -304,6 +307,7 @@ impl JsonlWriter {
             fsync_count: 0,
             mirror: None,
             mirror_bytes: 0,
+            buffer_mirrored: false,
             run_id: None,
             destination_check,
             last_destination_warning: None,
@@ -354,11 +358,11 @@ impl JsonlWriter {
     /// Flush buffers, refusing pending writes to a newly pressured RAM route.
     pub fn flush(&mut self) {
         self.enforce_destination_health();
-        if let Some(w) = self.writer.as_mut() {
-            let _ = w.flush();
-        }
-        if let Some(mirror) = self.mirror.as_mut() {
-            let _ = mirror.flush();
+        self.flush_writer();
+        if let Some(mirror) = self.mirror.as_mut()
+            && mirror.flush().is_err()
+        {
+            self.discard_mirror();
         }
     }
 
@@ -369,9 +373,13 @@ impl JsonlWriter {
 
     fn fsync_at(&mut self, now: SystemTime) {
         self.enforce_destination_health();
-        if let Some(w) = self.writer.as_mut() {
-            let _ = w.flush();
-            let _ = w.get_ref().sync_data();
+        self.flush_writer();
+        if let Some(w) = self.writer.as_ref() {
+            if let Err(error) = w.get_ref().sync_data() {
+                let _ = writeln!(io::stderr(), "[SBH-JSONL] sync failed: {error}");
+                self.degrade();
+                return;
+            }
             self.last_fsync = now;
             self.lines_since_fsync = 0;
             self.fsync_count += 1;
@@ -467,6 +475,7 @@ impl JsonlWriter {
         }
         if mirror.write_all(line.as_bytes()).is_ok() {
             self.mirror_bytes += line.len() as u64;
+            self.buffer_mirrored |= self.writer.as_ref().is_some_and(|w| !w.buffer().is_empty());
         } else {
             self.discard_mirror();
         }
@@ -507,7 +516,7 @@ impl JsonlWriter {
         self.last_destination_warning = Some(now);
         let _ = writeln!(
             io::stderr(),
-            "[SBH-JSONL] fallback/mirror refused: {reason}; pending RAM-route buffers discarded; primary/stderr remain available"
+            "[SBH-JSONL] fallback/mirror refused: {reason}; primary/stderr remain available"
         );
     }
 
@@ -536,8 +545,10 @@ impl JsonlWriter {
         self.destination_ok_at = None;
         self.discard_mirror();
         if self.state == WriterState::Fallback {
-            if let Some(writer) = self.writer.take() {
-                let _ = writer.into_parts();
+            if let Some(writer) = self.writer.take()
+                && let (_, Ok(pending)) = writer.into_parts()
+            {
+                pending_to_stderr(&pending);
             }
             self.state = WriterState::Stderr;
             self.bytes_written = 0;
@@ -574,10 +585,15 @@ impl JsonlWriter {
         match self.state {
             WriterState::Normal | WriterState::Fallback => {
                 if let Some(w) = self.writer.as_mut() {
+                    let buffered = w.buffer().len();
                     if w.write_all(line.as_bytes()).is_err() {
-                        self.degrade();
+                        self.fail_buffered_write(buffered);
                         self.write_line(line); // retry at next level
                         return;
+                    }
+                    if w.buffer().len() <= line.len() {
+                        // The previous buffer drained during write_all.
+                        self.buffer_mirrored = false;
                     }
                     self.bytes_written = self.bytes_written.saturating_add(line.len() as u64);
                     self.lines_since_fsync += 1;
@@ -614,10 +630,11 @@ impl JsonlWriter {
     /// enough to fill the RAM cap, and old fallback lines are worth less
     /// than the memory they hold.
     fn truncate_fallback(&mut self) {
+        self.flush_writer();
         let Some(w) = self.writer.as_mut() else {
             return;
         };
-        if w.flush().is_ok() && w.get_ref().set_len(0).is_ok() {
+        if w.get_ref().set_len(0).is_ok() {
             self.bytes_written = 0;
             let _ = writeln!(
                 io::stderr(),
@@ -689,8 +706,56 @@ impl JsonlWriter {
         }
     }
 
+    /// A full filesystem can accept open and buffered writes, then first
+    /// return ENOSPC at flush. Do not silently discard that entire batch.
+    fn flush_writer(&mut self) {
+        if let Some(writer) = self.writer.as_mut() {
+            let buffered = writer.buffer().len();
+            if writer.flush().is_err() {
+                self.fail_buffered_write(buffered);
+            } else {
+                self.buffer_mirrored = false;
+            }
+        }
+    }
+
+    fn fail_buffered_write(&mut self, before: usize) {
+        let pending = self
+            .writer
+            .take()
+            .and_then(|writer| writer.into_parts().1.ok());
+        let mirrored = self.buffer_mirrored;
+        self.degrade();
+        let Some(bytes) = pending.filter(|bytes| !bytes.is_empty()) else {
+            return;
+        };
+        // BufWriter keeps only the unwritten suffix after a short write. It
+        // may begin mid-record. Never put a fragment or a duplicate into JSONL.
+        if self.state == WriterState::Fallback && !mirrored && bytes.len() == before {
+            let size = bytes.len() as u64;
+            if self.bytes_written.saturating_add(size) > FALLBACK_MAX_BYTES {
+                self.truncate_fallback();
+            }
+            // The fallback is newly opened with an empty buffer. Write
+            // directly so flush, rotation and shutdown also deliver the batch.
+            if let Some(writer) = self.writer.as_mut() {
+                if writer.get_mut().write_all(&bytes).is_ok() {
+                    self.bytes_written = self.bytes_written.saturating_add(size);
+                    self.lines_since_fsync = 1;
+                    return;
+                }
+                self.degrade();
+            }
+        }
+        pending_to_stderr(&bytes);
+    }
+
     fn degrade(&mut self) {
         let failed_state = self.state;
+        // Reopening a full file usually succeeds. A retry of the same line
+        // must use the next destination, even on the first failure of a run.
+        self.last_recover_attempt = SystemTime::now();
+        self.buffer_mirrored = false;
         // A mirror and fallback share a path. Close the mirror before opening
         // the fallback, and never flush it after its headroom was refused.
         self.set_mirror(false);
@@ -721,9 +786,9 @@ impl JsonlWriter {
     }
 
     fn rotate(&mut self) {
-        // Flush and drop current file.
-        if let Some(w) = self.writer.as_mut() {
-            let _ = w.flush();
+        self.flush_writer();
+        if self.state != WriterState::Normal {
+            return;
         }
         self.writer = None;
 
@@ -820,6 +885,7 @@ impl JsonlWriter {
         }
 
         if let Ok((file, size)) = open_append(&self.config.path) {
+            self.flush_writer();
             self.writer = Some(BufWriter::with_capacity(64 * 1024, file));
             self.state = WriterState::Normal;
             self.bytes_written = size;
@@ -868,6 +934,15 @@ impl Drop for JsonlWriter {
 }
 
 // ──────────────────────── helpers ────────────────────────
+
+fn pending_to_stderr(bytes: &[u8]) {
+    let mut stderr = io::stderr().lock();
+    for line in bytes.split_inclusive(|byte| *byte == b'\n') {
+        if stderr.write_all(b"[SBH-JSONL] ").is_err() || stderr.write_all(line).is_err() {
+            break;
+        }
+    }
+}
 
 fn check_ram_log_destination(path: &Path) -> Option<String> {
     // Reuse the PAL's bounded mount-table cache on the logger thread. Memory
@@ -1834,6 +1909,122 @@ mod tests {
             writer.bytes_written(),
             fs::metadata(fallback).unwrap().len()
         );
+    }
+
+    #[test]
+    fn pending_primary_records_survive_flush_rotation_sync_and_shutdown() {
+        for operation in ["flush", "rotate", "sync", "drop", "overflow"] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut writer = open_writer(guarded_config(dir.path(), true));
+            let fallback = dir.path().join("fallback.jsonl");
+            // Small records enter the buffer successfully. Only the actual
+            // flush discovers that the descriptor cannot accept writes.
+            writer.writer = Some(BufWriter::with_capacity(
+                48,
+                File::open(&writer.config.path).unwrap(),
+            ));
+            let before = "{\"id\":1}\n{\"id\":2}\n";
+            for line in before.split_inclusive('\n') {
+                writer.write_line(line);
+            }
+            let next = "{\"id\":3,\"message\":\"forces an implicit flush\"}\n";
+            assert!(!fallback.exists());
+            match operation {
+                "flush" => writer.flush(),
+                "rotate" => {
+                    writer.config.max_size_bytes = before.len() as u64;
+                    writer.write_line(next);
+                }
+                "sync" => {
+                    writer.fsync();
+                    assert_eq!(writer.fsync_count(), 1);
+                }
+                "overflow" => writer.write_line(next),
+                "drop" => {}
+                _ => unreachable!(),
+            }
+            if operation != "drop" {
+                assert_eq!(writer.state(), "fallback", "{operation}");
+                assert_eq!(writer.fsync_count(), u64::from(operation == "sync"));
+            }
+            drop(writer);
+            let expected = if matches!(operation, "rotate" | "overflow") {
+                format!("{before}{next}")
+            } else {
+                before.to_owned()
+            };
+            assert_eq!(
+                fs::read_to_string(&fallback).unwrap(),
+                expected,
+                "{operation}"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn full_primary_uses_fallback_even_if_the_primary_can_still_be_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = guarded_config(dir.path(), true);
+        config.path = PathBuf::from("/dev/full");
+        if !config.path.exists() {
+            return;
+        }
+        let mut writer = open_writer(config);
+        assert_eq!(writer.state(), "normal");
+        let first = "{\"before\":1}\n";
+        let next = "{\"after\":2}\n";
+        writer.write_line(first);
+        writer.tick(SystemTime::now() + Duration::from_secs(7200));
+        assert_eq!(writer.state(), "fallback");
+        writer.write_line(next);
+        writer.flush();
+        assert_eq!(writer.state(), "fallback");
+        assert_eq!(
+            fs::read_to_string(dir.path().join("fallback.jsonl")).unwrap(),
+            format!("{first}{next}")
+        );
+    }
+
+    #[test]
+    fn failed_flush_never_replays_a_previously_mirrored_batch() {
+        for stop_first in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut writer = open_writer(guarded_config(dir.path(), true));
+            writer.writer = Some(BufWriter::new(File::open(&writer.config.path).unwrap()));
+            writer.set_mirror(true);
+            writer.write_line("{\"id\":1}\n");
+            if stop_first {
+                writer.set_mirror(false);
+            }
+            writer.flush();
+            writer.write_line("{\"id\":2}\n");
+            writer.flush();
+            assert_eq!(writer.state(), "fallback");
+            let fallback = dir.path().join("fallback.jsonl");
+            assert_eq!(
+                fs::read_to_string(&fallback).unwrap(),
+                "{\"id\":1}\n{\"id\":2}\n"
+            );
+            assert_eq!(
+                writer.bytes_written(),
+                fs::metadata(&fallback).unwrap().len()
+            );
+        }
+    }
+
+    #[test]
+    fn failed_sync_does_not_credit_an_unwritable_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut writer = open_writer(guarded_config(dir.path(), false));
+        let fallback = dir.path().join("fallback.jsonl");
+        writer.writer = Some(BufWriter::new(File::open(&fallback).unwrap()));
+        writer.write_line("{\"pending\":true}\n");
+        writer.fsync();
+        assert_eq!(writer.state(), "stderr");
+        assert_eq!(writer.fsync_count(), 0);
+        assert_eq!(writer.bytes_written(), 0);
+        assert_eq!(fs::metadata(fallback).unwrap().len(), 0);
     }
 
     #[test]
