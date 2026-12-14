@@ -1910,6 +1910,13 @@ fn daemon_constants() -> Vec<ConstantDoc> {
         ),
         constant(
             "daemon",
+            "REGRET_MAX_PENDING_WATCHES",
+            daemon::REGRET_MAX_PENDING_WATCHES,
+            "Live deletion watches retained; excess outcomes are Unknown",
+            SOURCE,
+        ),
+        constant(
+            "daemon",
             "MAX_RESPAWNS",
             daemon::MAX_RESPAWNS,
             "Thread respawns allowed per window",

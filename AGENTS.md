@@ -753,6 +753,7 @@ Every tunable default and hard-coded limit the daemon runs with, read from the c
 | daemon | `MEMORY_PRESSURE_CHANNEL_CAP` | `16` | Memory-pressure samples buffered | `src/daemon/loop_main.rs` |
 | daemon | `CONTROL_CHANNEL_CAP` | `16` | Control-socket requests buffered | `src/daemon/loop_main.rs` |
 | daemon | `REPORT_CHANNEL_CAP` | `64` | Executor reports and index feedback buffered | `src/daemon/loop_main.rs` |
+| daemon | `REGRET_MAX_PENDING_WATCHES` | `4096` | Live deletion watches retained; excess outcomes are Unknown | `src/daemon/loop_main.rs` |
 | daemon | `MAX_RESPAWNS` | `3` | Thread respawns allowed per window | `src/daemon/loop_main.rs` |
 | daemon | `RESPAWN_WINDOW` | `300 s` | Window for the respawn limit | `src/daemon/loop_main.rs` |
 | daemon | `THREAD_HEALTH_CHECK_INTERVAL` | `10 s` | Thread liveness check cadence | `src/daemon/loop_main.rs` |

@@ -817,6 +817,11 @@ fn read_history_pages(plan: &HistoryReadPlan, now: SystemTime) -> Option<History
     })
 }
 
+/// Maximum live deletion observations retained across cleanup bursts.
+/// Additional deletions receive an explicit Unknown outcome without evicting
+/// watches whose original observation windows have not completed.
+pub const REGRET_MAX_PENDING_WATCHES: usize = 4096;
+
 /// The regret detector the executor feeds and the tick resolves, and the
 /// calibrator whose per-category view the scanner applies before scoring.
 #[derive(Debug)]
@@ -1076,14 +1081,16 @@ impl SharedRegret {
     }
 
     /// Begin observation at the unlink's completion, without moving the
-    /// deadline if acquiring the detector lock takes time.
+    /// deadline if acquiring the detector lock takes time. Capacity rejection
+    /// returns an Unknown outcome for the executor's normal activity logger.
+    #[must_use]
     fn watch_unlinked(
         &self,
         candidate: &CandidacyScore,
         identity: Option<&EntryIdentity>,
         completed_at: Instant,
-    ) {
-        if let Some(identity) = identity {
+    ) -> Option<crate::scanner::regret::DecisionOutcome> {
+        let unobserved = identity.and_then(|identity| {
             let watch = Watch {
                 decision_id: crate::scanner::decision_record::stable_decision_id(
                     &candidate.path,
@@ -1096,10 +1103,18 @@ impl SharedRegret {
                 certainty: candidate.decision.certainty,
                 deleted_at: completed_at,
             };
-            self.detector.lock().watch(watch);
-        }
+            self.detector.lock().watch_bounded(
+                watch,
+                REGRET_MAX_PENDING_WATCHES,
+                Instant::now(),
+                SystemTime::now()
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .map_or(0, |duration| duration.as_secs()),
+            )
+        });
         // Successful permanent removal counts even when a detector identity
-        // could not be captured; the current writer's persisted copy is skipped.
+        // could not be captured or the observation capacity was exhausted.
+        // The current writer's persisted copy is skipped.
         if is_warm_cache(&candidate.path, candidate.classification.category) {
             self.cache_deletions.lock().push((
                 candidate.path.clone(),
@@ -1107,6 +1122,7 @@ impl SharedRegret {
                 SystemTime::now(),
             ));
         }
+        unobserved
     }
 }
 
@@ -21341,11 +21357,13 @@ fn executor_thread_main(
             if let Some(relief) = &batch.inode_reclaim {
                 relief.record_unlinked();
             }
-            regret.watch_unlinked(
+            if let Some(outcome) = regret.watch_unlinked(
                 candidate,
                 watch_identities.get(&candidate.path),
                 completed_at,
-            );
+            ) {
+                logger.send(ActivityEvent::DecisionOutcome(Box::new(outcome)));
+            }
         };
         let report = executor.execute_with_live_hooks(
             &plan,
@@ -41916,10 +41934,14 @@ mod tests {
 
         let regret = SharedRegret::new(&Config::default());
         for candidate in [&cache, &pool, &named_only] {
-            regret.watch_unlinked(
-                candidate,
-                Some(&EntryIdentity::of(&candidate.path).unwrap()),
-                Instant::now(),
+            assert!(
+                regret
+                    .watch_unlinked(
+                        candidate,
+                        Some(&EntryIdentity::of(&candidate.path).unwrap()),
+                        Instant::now(),
+                    )
+                    .is_none()
             );
         }
         let now = SystemTime::now();
@@ -41937,6 +41959,126 @@ mod tests {
             "expired live history restores first-deletion behavior"
         );
         assert!(regret.cache_deletions.lock().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn executor_persists_regret_overflow_without_losing_cache_backoff() {
+        let mut fixture = RegretDaemonFixture::new();
+        let scratch = temp_root_scratch_dir();
+        let root = scratch.path().to_path_buf();
+        let daemon = &mut fixture.daemon;
+        let mut config = daemon.config.clone();
+        config.scanner.root_paths = vec![root.clone()];
+        config.scanner.quarantine_enabled = false;
+        config.scoring.regret_window_minutes = 30;
+        daemon.apply_config_reload(Ok(config.clone()));
+
+        let path = root.join("overflow-cache.o");
+        std::fs::write(&path, b"cache").unwrap();
+        let mut candidate = test_candidate(&path.to_string_lossy(), 2.0);
+        candidate.identity = Some(crate::scanner::walker::identity_for_path(&path, false).unwrap());
+        candidate.classification.category = ArtifactCategory::GoCache;
+        candidate.decision.posterior_abandoned = 1.0;
+        candidate.decision.expected_loss_delete = 0.0;
+        candidate.size_bytes = 5;
+        let decision_id = crate::scanner::decision_record::stable_decision_id(
+            &candidate.path,
+            candidate.identity,
+            candidate.size_bytes,
+        );
+        {
+            let mut detector = daemon.regret.detector.lock();
+            let now = Instant::now();
+            let parent_identity = EntryIdentity::of(&path).unwrap();
+            for index in 0..REGRET_MAX_PENDING_WATCHES {
+                let id = format!("pending-{index}");
+                detector.watch(Watch {
+                    decision_id: id.clone(),
+                    path: root.join(&id),
+                    identity: EntryIdentity {
+                        name: id,
+                        ..parent_identity.clone()
+                    },
+                    category: "RustTarget".to_string(),
+                    certainty: ArtifactCertainty::Definite,
+                    deleted_at: now,
+                });
+            }
+            assert_eq!(detector.pending(), REGRET_MAX_PENDING_WATCHES);
+        }
+        let mut batch =
+            test_ordinary_scoring_batch(&config.scoring, candidate, PressureLevel::Green);
+        batch.admitted_scanner = Arc::new(config.scanner);
+        let (send, receive) = bounded(1);
+        let (reports, report_rx) = bounded(4);
+        let (feedback, _feedback_rx) = bounded(4);
+        let executor = daemon
+            .spawn_executor_thread(
+                receive,
+                daemon.logger_handle.clone(),
+                ThreadHeartbeat::new("sbh-executor"),
+                reports,
+                feedback,
+            )
+            .unwrap();
+        send.send(batch).unwrap();
+        drop(send);
+        executor.join().unwrap();
+
+        // Native open-file preflight fails closed when other users' processes
+        // cannot be surveyed; the existing real-executor tests use this branch.
+        let blind = !nix::unistd::Uid::effective().is_root();
+        match report_rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+            WorkerReport::DeletionCompleted {
+                deleted, failed, ..
+            } => assert_eq!((deleted, failed), (u64::from(!blind), 0)),
+            WorkerReport::ScanCompleted { .. } => panic!("expected deletion receipt"),
+        }
+        assert_eq!(
+            daemon.regret.detector.lock().pending(),
+            REGRET_MAX_PENDING_WATCHES,
+        );
+        if blind {
+            assert!(path.exists(), "a blind daemon removed a candidate");
+            assert!(daemon.regret.cache_redeletions(SystemTime::now()).is_empty());
+            return;
+        }
+        assert!(!path.exists(), "the admitted candidate was removed");
+        assert_eq!(
+            daemon.regret.cache_redeletions(SystemTime::now()).get(&path),
+            Some(&1),
+        );
+        assert!(daemon.regret.calibrator.lock().summary("GoCache").is_none());
+
+        fixture.flush_logger();
+        assert_eq!(fixture.daemon.logger_handle.dropped_events(), 0);
+        let ledger = crate::logger::sqlite::SqliteLogger::open_read_only(
+            &fixture.daemon.config.paths.sqlite_db,
+        )
+        .unwrap();
+        let outcomes = ledger.outcomes_for_decision(&decision_id).unwrap();
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(outcomes[0].path, path.to_string_lossy());
+        assert_eq!(outcomes[0].category, "GoCache");
+        assert_eq!(outcomes[0].certainty, "definite");
+        assert_eq!(outcomes[0].outcome, "unknown");
+        assert_eq!(
+            outcomes[0].detail,
+            format!(
+                "regret observation capacity exhausted (limit: {REGRET_MAX_PENDING_WATCHES} pending watches)"
+            ),
+        );
+
+        let restarted = SharedRegret::new(&fixture.daemon.config);
+        replay_regret_outcomes(&restarted, &fixture.daemon.config.paths.sqlite_db);
+        assert_eq!(
+            restarted.cache_redeletions(SystemTime::now()).get(&path),
+            Some(&1),
+            "the overflow outcome and deletion receipt describe one removal",
+        );
+        assert!(restarted.calibrator.lock().summary("GoCache").is_none());
     }
 
     /// bd-tz67: a restart keeps each warm cache's deletion history from the
@@ -42067,7 +42209,7 @@ mod tests {
         let mut own = test_candidate(own_path, 0.95);
         own.classification.category = ArtifactCategory::GoCache;
         // An absent detector identity must not lose direct cache accounting.
-        regret.watch_unlinked(&own, None, tick);
+        assert!(regret.watch_unlinked(&own, None, tick).is_none());
         assert_eq!(regret.cache_redeletions(now).get(&own.path), Some(&1));
         assert_eq!(regret.detector.lock().pending(), 0);
         let own_outcome = persisted_regret_outcome(own_path, "0123456789ac", now);
@@ -48221,10 +48363,16 @@ mod tests {
             };
             let on_unlinked = |candidate: &CandidacyScore, completed_at: Instant| {
                 assert!(!candidate.path.exists());
-                fixture.daemon.regret.watch_unlinked(
-                    candidate,
-                    Some(&identities[&candidate.path]),
-                    completed_at,
+                assert!(
+                    fixture
+                        .daemon
+                        .regret
+                        .watch_unlinked(
+                            candidate,
+                            Some(&identities[&candidate.path]),
+                            completed_at,
+                        )
+                        .is_none()
                 );
                 if candidate.path == first {
                     first_completed.set(Some(completed_at));

@@ -967,6 +967,45 @@ impl RegretDetector {
         }));
     }
 
+    /// Bound daemon watch retention without shortening existing observation
+    /// windows. Rejected deletions resolve unknown and must still be recorded.
+    /// Same-decision replacements get a fresh token without using another slot;
+    /// a zero limit rejects every incoming watch and preserves existing ones.
+    #[cfg(feature = "daemon")]
+    #[must_use]
+    pub(crate) fn watch_bounded(
+        &mut self,
+        watch: Watch,
+        limit: usize,
+        now: Instant,
+        observed_at_unix: u64,
+    ) -> Option<DecisionOutcome> {
+        if limit > 0
+            && (self.watches.len() < limit
+                || self
+                    .watches
+                    .iter()
+                    .any(|pending| pending.watch.decision_id == watch.decision_id))
+        {
+            self.watch(watch);
+            return None;
+        }
+
+        let after_secs = now.saturating_duration_since(watch.deleted_at).as_secs();
+        Some(DecisionOutcome {
+            decision_id: watch.decision_id,
+            path: watch.path,
+            category: watch.category,
+            certainty: certainty_name(watch.certainty).to_string(),
+            outcome: Outcome::Unknown,
+            observed_at: observed_at_unix,
+            after_secs,
+            detail: format!(
+                "regret observation capacity exhausted (limit: {limit} pending watches)"
+            ),
+        })
+    }
+
     /// Snapshot a bounded rotating slice without transferring registration
     /// ownership. A stalled or failed observer cannot lose the live watches.
     #[cfg(feature = "daemon")]
@@ -2399,6 +2438,168 @@ mod tests {
         assert!(clock.next().is_none());
         result.observed_at_unix = wall;
         result
+    }
+
+    #[cfg(feature = "daemon")]
+    #[test]
+    fn bounded_watch_rejection_preserves_existing_window_and_frees_capacity_on_resolution() {
+        let at = Instant::now();
+        let mut detector = RegretDetector::new(Duration::from_secs(60));
+        assert!(
+            detector
+                .watch_bounded(
+                    watch("existing", Path::new("/p/existing"), "rust_target", at),
+                    1,
+                    at,
+                    400,
+                )
+                .is_none()
+        );
+        let existing = detector.probe_batch(1).pop().unwrap();
+        detector.set_window(Duration::from_secs(120));
+        let rejected = detector
+            .watch_bounded(
+                watch(
+                    "overflow",
+                    Path::new("/p/overflow"),
+                    "node_modules",
+                    at + Duration::from_secs(20),
+                ),
+                1,
+                at + Duration::from_secs(25),
+                425,
+            )
+            .unwrap();
+        assert_eq!(rejected.decision_id, "overflow");
+        assert_eq!(rejected.path, Path::new("/p/overflow"));
+        assert_eq!(rejected.category, "node_modules");
+        assert_eq!(rejected.certainty, "definite");
+        assert_eq!(rejected.outcome, Outcome::Unknown);
+        assert_eq!(rejected.observed_at, 425);
+        assert_eq!(rejected.after_secs, 5);
+        assert_eq!(
+            rejected.detail,
+            "regret observation capacity exhausted (limit: 1 pending watches)"
+        );
+        assert_eq!(detector.pending(), 1);
+        assert!(
+            detector
+                .apply_results(vec![observed_probe(
+                    existing.clone(),
+                    at,
+                    59,
+                    59,
+                    Sighting::Absent,
+                    459,
+                )])
+                .is_empty(),
+            "capacity pressure must preserve the full existing window"
+        );
+        let resolved = detector.apply_results(vec![observed_probe(
+            existing,
+            at,
+            60,
+            61,
+            Sighting::Absent,
+            461,
+        )]);
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].decision_id, "existing");
+        assert_eq!(resolved[0].outcome, Outcome::Clean);
+        assert_eq!(detector.pending(), 0);
+        assert!(
+            detector
+                .watch_bounded(
+                    watch(
+                        "later",
+                        Path::new("/p/later"),
+                        "rust_target",
+                        at + Duration::from_secs(62),
+                    ),
+                    1,
+                    at + Duration::from_secs(62),
+                    462,
+                )
+                .is_none(),
+            "resolved registrations release admission capacity"
+        );
+        assert_eq!(detector.pending(), 1);
+        assert_eq!(
+            detector.probe_batch(1).pop().unwrap().pending.watch.decision_id,
+            "later"
+        );
+    }
+
+    #[cfg(feature = "daemon")]
+    #[test]
+    fn bounded_watch_replaces_same_decision_at_capacity_with_a_fresh_token() {
+        let at = Instant::now();
+        let mut detector = RegretDetector::new(Duration::from_secs(60));
+        let registration = watch("same", Path::new("/p/target"), "rust_target", at);
+        assert!(
+            detector
+                .watch_bounded(registration.clone(), 1, at, 500)
+                .is_none()
+        );
+        let old = detector.probe_batch(1).pop().unwrap();
+        // Reuse every field so only the registration token can reject the old receipt.
+        assert!(detector.watch_bounded(registration, 1, at, 501).is_none());
+        assert_eq!(detector.pending(), 1);
+        let current = detector.probe_batch(1).pop().unwrap();
+        assert!(!Arc::ptr_eq(&old.pending, &current.pending));
+        assert!(
+            detector
+                .apply_results(vec![observed_probe(
+                    old,
+                    at,
+                    1,
+                    2,
+                    Sighting::Recreated { parent_in_use: true },
+                    502,
+                )])
+                .is_empty()
+        );
+        assert_eq!(detector.pending(), 1);
+        let outcomes = detector.apply_results(vec![observed_probe(
+            current,
+            at,
+            60,
+            61,
+            Sighting::Absent,
+            561,
+        )]);
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(outcomes[0].decision_id, "same");
+        assert_eq!(outcomes[0].outcome, Outcome::Clean);
+        assert_eq!(detector.pending(), 0);
+    }
+
+    #[cfg(feature = "daemon")]
+    #[test]
+    fn bounded_watch_zero_capacity_records_unknown_without_retention() {
+        let at = Instant::now();
+        let mut detector = RegretDetector::new(Duration::from_secs(60));
+        for (id, elapsed, wall) in [("first", 0, 600), ("second", 7, 607)] {
+            let path = Path::new("/p").join(id);
+            let mut registration = watch(id, &path, "cache", at);
+            registration.certainty = ArtifactCertainty::Likely;
+            let rejected = detector
+                .watch_bounded(registration, 0, at + Duration::from_secs(elapsed), wall)
+                .unwrap();
+            assert_eq!(rejected.decision_id, id);
+            assert_eq!(rejected.path, path);
+            assert_eq!(rejected.category, "cache");
+            assert_eq!(rejected.certainty, "likely");
+            assert_eq!(rejected.outcome, Outcome::Unknown);
+            assert_eq!(rejected.observed_at, wall);
+            assert_eq!(rejected.after_secs, elapsed);
+            assert_eq!(
+                rejected.detail,
+                "regret observation capacity exhausted (limit: 0 pending watches)"
+            );
+            assert_eq!(detector.pending(), 0);
+            assert!(detector.probe_batch(1).is_empty());
+        }
     }
 
     #[cfg(feature = "daemon")]
