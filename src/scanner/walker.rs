@@ -3134,40 +3134,70 @@ pub fn collect_open_path_ancestors(root_paths: &[PathBuf]) -> (HashSet<PathBuf>,
 struct CachedOpenPathAncestors {
     roots: Vec<PathBuf>,
     collected_at: Instant,
-    paths: HashSet<PathBuf>,
+    paths: Arc<HashSet<PathBuf>>,
     complete: bool,
 }
 
-static OPEN_PATH_ANCESTOR_CACHE: OnceLock<parking_lot::Mutex<Option<CachedOpenPathAncestors>>> =
-    OnceLock::new();
+static OPEN_PATH_ANCESTOR_CACHE: parking_lot::Mutex<Option<CachedOpenPathAncestors>> =
+    parking_lot::Mutex::new(None);
 
+/// Owned snapshot for callers that need to modify the set. Read-only scans
+/// can avoid copying every path with [`collect_open_path_ancestors_shared`].
 #[must_use]
 pub fn collect_open_path_ancestors_cached(
     root_paths: &[PathBuf],
     cache_ttl: Duration,
 ) -> (HashSet<PathBuf>, bool) {
+    let (paths, complete) = collect_open_path_ancestors_shared(root_paths, cache_ttl);
+    (Arc::unwrap_or_clone(paths), complete)
+}
+
+/// Share the resolved ancestor set and its coverage verdict across scan passes.
+/// A zero TTL bypasses the cache. Mutation checks still require fresh evidence.
+#[must_use]
+pub fn collect_open_path_ancestors_shared(
+    root_paths: &[PathBuf],
+    cache_ttl: Duration,
+) -> (Arc<HashSet<PathBuf>>, bool) {
+    open_path_snapshot(
+        &OPEN_PATH_ANCESTOR_CACHE,
+        root_paths,
+        cache_ttl,
+        Instant::now(),
+        collect_open_path_ancestors,
+    )
+}
+
+fn open_path_snapshot(
+    cache: &parking_lot::Mutex<Option<CachedOpenPathAncestors>>,
+    root_paths: &[PathBuf],
+    cache_ttl: Duration,
+    now: Instant,
+    collect: impl FnOnce(&[PathBuf]) -> (HashSet<PathBuf>, bool),
+) -> (Arc<HashSet<PathBuf>>, bool) {
     if cache_ttl.is_zero() {
-        return collect_open_path_ancestors(root_paths);
+        let (paths, complete) = collect(root_paths);
+        return (Arc::new(paths), complete);
     }
 
     let roots = normalized_root_cache_key(root_paths);
-    let now = Instant::now();
-    let cache = OPEN_PATH_ANCESTOR_CACHE.get_or_init(|| parking_lot::Mutex::new(None));
-
     if let Some(cached) = cache.lock().as_ref()
         && cached.roots == roots
         && now.duration_since(cached.collected_at) <= cache_ttl
     {
-        return (cached.paths.clone(), cached.complete);
+        return (Arc::clone(&cached.paths), cached.complete);
     }
 
-    let (paths, complete) = collect_open_path_ancestors(&roots);
-    *cache.lock() = Some(CachedOpenPathAncestors {
+    let (paths, complete) = collect(&roots);
+    let paths = Arc::new(paths);
+    let previous = cache.lock().replace(CachedOpenPathAncestors {
         roots,
         collected_at: now,
-        paths: paths.clone(),
+        paths: Arc::clone(&paths),
         complete,
     });
+    // Releasing the last reader can free thousands of paths. Unlock first.
+    drop(previous);
     (paths, complete)
 }
 
@@ -3994,6 +4024,93 @@ mod tests {
     };
     use std::fs;
     use tempfile::TempDir;
+
+    #[test]
+    fn open_path_snapshot_shares_coverage_until_expiry_and_bypasses_zero_ttl() {
+        let tmp = TempDir::new().unwrap();
+        let roots = [fs::canonicalize(tmp.path()).unwrap()];
+        let active = roots[0].join("active");
+        let cache = parking_lot::Mutex::new(None);
+        let now = Instant::now();
+        let ttl = Duration::from_secs(30);
+        let (first, complete) = open_path_snapshot(&cache, &roots, ttl, now, |_| {
+            (HashSet::from([active.clone()]), false)
+        });
+        assert!(!complete);
+
+        let (uncached, complete) = open_path_snapshot(&cache, &roots, Duration::ZERO, now, |_| {
+            (HashSet::new(), true)
+        });
+        assert!(complete && uncached.is_empty());
+        let (hit, complete) = open_path_snapshot(&cache, &roots, ttl, now + ttl, |_| {
+            panic!("a zero TTL read must leave the cached observation alone")
+        });
+        assert!(Arc::ptr_eq(&first, &hit));
+        assert!(!complete);
+
+        let later = now + ttl + Duration::from_nanos(1);
+        let (fresh, complete) =
+            open_path_snapshot(&cache, &roots, ttl, later, |_| (HashSet::new(), true));
+        assert!(complete && fresh.is_empty());
+        assert!(!Arc::ptr_eq(&first, &fresh));
+        assert!(
+            hit.contains(&active),
+            "an ongoing scan keeps its observation"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_path_snapshot_keys_aliases_by_the_current_resolved_scope() {
+        let tmp = TempDir::new().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let real = root.join("build");
+        let other = root.join("other");
+        let alias = root.join("alias");
+        fs::create_dir_all(real.join("target")).unwrap();
+        fs::create_dir(&other).unwrap();
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+
+        let cache = parking_lot::Mutex::new(None);
+        let now = Instant::now();
+        let ttl = Duration::from_secs(30);
+        let aliases = [alias.clone(), real.clone()];
+        let (first, _) = open_path_snapshot(&cache, &aliases, ttl, now, |roots| {
+            assert_eq!(roots, std::slice::from_ref(&real));
+            (HashSet::from([real.join("target")]), true)
+        });
+        let roots = std::slice::from_ref(&alias);
+        let (hit, _) = open_path_snapshot(&cache, roots, ttl, now, |_| {
+            panic!("equivalent spellings should share the resolved snapshot")
+        });
+        assert!(Arc::ptr_eq(&first, &hit));
+        assert!(is_path_open_by_ancestor(
+            &alias.join("target"),
+            hit.as_ref()
+        ));
+
+        fs::remove_file(&alias).unwrap();
+        std::os::unix::fs::symlink(&other, &alias).unwrap();
+        let (next, complete) = open_path_snapshot(&cache, roots, ttl, now, |resolved| {
+            assert_eq!(resolved, std::slice::from_ref(&other));
+            (HashSet::new(), false)
+        });
+        assert!(!complete && next.is_empty());
+        assert!(!Arc::ptr_eq(&hit, &next));
+    }
+
+    #[test]
+    fn owned_open_path_snapshot_can_be_modified_without_changing_shared_evidence() {
+        let tmp = TempDir::new().unwrap();
+        let roots = [tmp.path().to_path_buf()];
+        let ttl = Duration::from_secs(30);
+        let private = roots[0].join("only-in-owned-copy");
+        let (mut owned, _) = collect_open_path_ancestors_cached(&roots, ttl);
+        owned.insert(private.clone());
+        let (shared, _) = collect_open_path_ancestors_shared(&roots, ttl);
+        assert!(owned.contains(&private));
+        assert!(!shared.contains(&private));
+    }
 
     #[test]
     fn open_path_ancestor_chain_stops_at_outermost_matching_root() {

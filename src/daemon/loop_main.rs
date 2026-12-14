@@ -149,7 +149,7 @@ use crate::scanner::scoring::{
 use crate::scanner::walker::{
     ActiveReferenceIndex, ActiveReferenceScanConfig, DirectoryWalker, FsIdentity,
     WalkDispatchCursor, WalkEntry, WalkStream, WalkerConfig, collect_active_reference_index_cached,
-    collect_open_path_ancestors_cached,
+    collect_open_path_ancestors_shared,
 };
 
 #[path = "quarantine_worker.rs"]
@@ -17877,7 +17877,7 @@ fn scanner_thread_main(
             current_scanner_config.active_reference_min_size_bytes,
         );
         let active_reference_probe_budget = active_reference_scan_budget(platform.name());
-        let mut open_files_joined: Option<std::collections::HashSet<std::path::PathBuf>> = None;
+        let mut open_files_joined = None;
         let mut active_reference_joined: Option<ActiveReferenceIndex> = None;
 
         if scanner_index_enabled
@@ -17903,7 +17903,7 @@ fn scanner_thread_main(
             let mut replayed = 0usize;
             if !records.is_empty() {
                 let replay_open_files = open_files_joined.get_or_insert_with(|| {
-                    collect_open_path_ancestors_cached(
+                    collect_open_path_ancestors_shared(
                         &active_scan_paths,
                         active_reference_scan.cache_ttl,
                     )
@@ -17973,7 +17973,7 @@ fn scanner_thread_main(
                         &request,
                         &mut replay_protection,
                         &replay_sacred,
-                        replay_open_files,
+                        replay_open_files.as_ref(),
                         visibility_gap,
                         &mut |identity| replay_references(&record.path, identity),
                         logger,
@@ -18379,7 +18379,7 @@ fn scanner_thread_main(
                                     active_reference_probe_budget,
                                 ) {
                                     let open_files = open_files_joined.get_or_insert_with(|| {
-                                        collect_open_path_ancestors_cached(
+                                        collect_open_path_ancestors_shared(
                                             &active_scan_paths,
                                             active_reference_scan.cache_ttl,
                                         )
@@ -18402,7 +18402,7 @@ fn scanner_thread_main(
                                     input.is_open = !input.active_references.is_empty()
                                         || crate::scanner::walker::is_path_open_by_ancestor(
                                             &candidate_path,
-                                            open_files,
+                                            open_files.as_ref(),
                                         );
                                 } else {
                                     mark_active_reference_budget_incomplete(&mut input);
@@ -19233,7 +19233,7 @@ fn scanner_thread_main(
             {
                 if has_active_reference_scan_budget(scan_deadline, active_reference_probe_budget) {
                     let open_files = open_files_joined.get_or_insert_with(|| {
-                        collect_open_path_ancestors_cached(
+                        collect_open_path_ancestors_shared(
                             &active_scan_paths,
                             active_reference_scan.cache_ttl,
                         )
@@ -19252,7 +19252,7 @@ fn scanner_thread_main(
                     input.is_open = !input.active_references.is_empty()
                         || crate::scanner::walker::is_path_open_by_ancestor(
                             &entry.path,
-                            open_files,
+                            open_files.as_ref(),
                         );
                 } else {
                     mark_active_reference_budget_incomplete(&mut input);

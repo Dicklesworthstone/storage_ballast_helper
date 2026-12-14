@@ -101,7 +101,7 @@ use storage_ballast_helper::scanner::scoring::{
 use storage_ballast_helper::scanner::walker::{
     ActiveReferenceIndex, ActiveReferenceScanConfig, DirectoryWalker, FsIdentity, WalkerConfig,
     collect_active_reference_index_cached, collect_open_path_ancestors,
-    collect_open_path_ancestors_cached, is_path_open_by_ancestor,
+    collect_open_path_ancestors_shared, is_path_open_by_ancestor,
 };
 
 const LIVE_REFRESH_MIN_MS: u64 = 100;
@@ -19078,7 +19078,7 @@ fn active_references_for_candidate(
 }
 
 fn open_status_for_candidate(
-    open_paths: &mut Option<HashSet<PathBuf>>,
+    open_paths: &mut Option<std::sync::Arc<HashSet<PathBuf>>>,
     root_paths: &[PathBuf],
     scan_config: ActiveReferenceScanConfig,
     path: &Path,
@@ -19090,9 +19090,9 @@ fn open_status_for_candidate(
     }
 
     let open_paths = open_paths.get_or_insert_with(|| {
-        collect_open_path_ancestors_cached(root_paths, scan_config.cache_ttl).0
+        collect_open_path_ancestors_shared(root_paths, scan_config.cache_ttl).0
     });
-    is_path_open_by_ancestor(path, open_paths)
+    is_path_open_by_ancestor(path, open_paths.as_ref())
 }
 
 /// Capture any mount spellings discovered below the command's original roots.
