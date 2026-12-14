@@ -22631,13 +22631,11 @@ mod tests {
     ) -> (RegretDaemonFixture, Sender<()>, Option<Sender<()>>) {
         use crate::core::config::PathsConfig;
         let directory = tempfile::tempdir().unwrap();
-        let root = if reserve_files.is_some() {
-            MockPlatform::healthy()
-                .mount_lookup_path(directory.path())
-                .unwrap()
-        } else {
-            directory.path().to_path_buf()
-        };
+        // Bootstrap, persisted release credit and complete discovery must all
+        // refer to the same native device, even when TMPDIR is a separate mount.
+        let root = MockPlatform::healthy()
+            .mount_lookup_path(directory.path())
+            .unwrap();
         let mut config = Config::with_paths(PathsConfig {
             config_file: root.join("config.toml"),
             ballast_dir: root.join("ballast"),
@@ -22650,7 +22648,11 @@ mod tests {
         config.ballast.file_size_bytes = 8192;
         config.ballast.auto_provision = true;
         if prior_history {
-            let platform: Arc<dyn Platform> = Arc::new(MockPlatform::healthy().with_home(&root));
+            let platform: Arc<dyn Platform> = Arc::new(with_allocated_slots(
+                ballast_release_platform(&root),
+                &config.paths.ballast_dir,
+                &config.ballast,
+            ));
             let mut snapshot = DiscoverySnapshot::collect(&config, &platform).unwrap();
             snapshot
                 .ballast_coordinator
@@ -22658,18 +22660,18 @@ mod tests {
                 .unwrap();
             let mut controller = BallastReleaseController::new(10);
             controller
-                .pool_history(Path::new("/"), &config.paths.ballast_dir, 2)
+                .pool_history(&root, &config.paths.ballast_dir, 2)
                 .unwrap();
             snapshot
                 .ballast_coordinator
-                .release_for_mount(Path::new("/"), 1)
+                .release_for_mount(&root, 1)
                 .unwrap();
             let history = controller
-                .pool_history(Path::new("/"), &config.paths.ballast_dir, 1)
+                .pool_history(&root, &config.paths.ballast_dir, 1)
                 .unwrap();
             let previous = super::super::self_monitor::DaemonState {
                 ballast_pools: vec![super::super::self_monitor::BallastPoolState {
-                    mount: "/".into(),
+                    mount: root.display().to_string(),
                     ballast_dir: config.paths.ballast_dir.display().to_string(),
                     available: 1,
                     total: 2,
@@ -22698,11 +22700,7 @@ mod tests {
         let (pool_entered_tx, pool_entered_rx) = bounded(1);
         let (pool_release_tx, pool_release_rx) = bounded(1);
         let platform = Arc::new(DiscoveryGatePlatform {
-            inner: if reserve_files.is_some() {
-                ballast_release_platform(&root)
-            } else {
-                MockPlatform::healthy().with_home(&root)
-            },
+            inner: ballast_release_platform(&root),
             control_thread: std::thread::current().id(),
             block: AtomicBool::new(true),
             entered: entered_tx,
@@ -22751,6 +22749,7 @@ mod tests {
         let (mut fixture, release, bootstrap_release) =
             pending_discovery_fixture_with_gates(true, None, true);
         let daemon = &mut fixture.daemon;
+        let mount = daemon.config.scanner.root_paths[0].clone();
         let expected = daemon.startup_pool_history[0].release_history;
         let response = daemon.initial_pressure_check().unwrap();
         let sequence = daemon.self_monitor.next_state_write_sequence();
@@ -22782,15 +22781,10 @@ mod tests {
             thread::yield_now();
         }
         assert_eq!(
-            daemon
-                .release_controller
-                .cached_pool_history(Path::new("/")),
+            daemon.release_controller.cached_pool_history(&mount),
             expected
         );
-        assert_eq!(
-            daemon.release_controller.release_efficiency(Path::new("/")),
-            0.5
-        );
+        assert_eq!(daemon.release_controller.release_efficiency(&mount), 0.5);
     }
 
     #[cfg(unix)]
@@ -22798,6 +22792,7 @@ mod tests {
     fn startup_pressure_and_state_progress_while_complete_discovery_is_blocked() {
         let (mut fixture, release) = pending_discovery_fixture();
         let daemon = &mut fixture.daemon;
+        let mount = daemon.config.scanner.root_paths[0].clone();
         let response = daemon.initial_pressure_check().unwrap();
         assert_eq!(response.level, PressureLevel::Green);
         assert!(daemon.discovery_pending());
@@ -22808,7 +22803,7 @@ mod tests {
                 .unwrap_err()
                 .contains("discovery is pending")
         );
-        assert!(!daemon.maybe_replenish_pool(Path::new("/"), PressureLevel::Green, Instant::now()));
+        assert!(!daemon.maybe_replenish_pool(&mount, PressureLevel::Green, Instant::now()));
         let sequence = daemon.self_monitor.next_state_write_sequence();
         daemon.maybe_write_self_monitor_state(&response);
         wait_for_state_publication(&mut daemon.self_monitor, sequence);
@@ -22823,8 +22818,8 @@ mod tests {
             assert!(Instant::now() < deadline, "completed plan was not adopted");
             thread::yield_now();
         }
-        assert!(daemon.initial_provision.contains(Path::new("/")));
-        assert!(daemon.maybe_replenish_pool(Path::new("/"), PressureLevel::Yellow, Instant::now()));
+        assert!(daemon.initial_provision.contains(&mount));
+        assert!(daemon.maybe_replenish_pool(&mount, PressureLevel::Yellow, Instant::now()));
         while daemon.ballast_replenisher.busy() {
             daemon.poll_ballast_replenishment();
             assert!(Instant::now() < deadline, "initial growth did not finish");
@@ -22834,7 +22829,7 @@ mod tests {
         assert_eq!(
             daemon
                 .ballast_coordinator
-                .pool_for_mount(Path::new("/"))
+                .pool_for_mount(&mount)
                 .unwrap()
                 .available_count(),
             2
@@ -22842,7 +22837,7 @@ mod tests {
         let history = serde_json::to_value(
             daemon
                 .release_controller
-                .cached_pool_history(Path::new("/"))
+                .cached_pool_history(&mount)
                 .unwrap(),
         )
         .unwrap();
@@ -25269,14 +25264,12 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn discovery_waits_for_cancelled_native_allocation_without_blocking_pressure() {
-        let mut fixture = RegretDaemonFixture::new();
+        let (mut fixture, mount) = ballast_release_fixture();
         let daemon = &mut fixture.daemon;
-        daemon.config.ballast.file_count = 2;
-        daemon.config.ballast.file_size_bytes = 8192;
         let (entered_tx, entered_rx) = bounded(1);
         let (release_tx, release_rx) = bounded(1);
         let allocator_platform: Arc<dyn Platform> = Arc::new(BackgroundOnlyFilesystemPlatform {
-            inner: MockPlatform::healthy(),
+            inner: ballast_release_platform(&mount),
             control_thread: std::thread::current().id(),
             blocked: daemon.config.paths.ballast_dir.clone(),
             started: entered_tx,
@@ -25293,7 +25286,7 @@ mod tests {
         .unwrap();
         let task = daemon
             .ballast_coordinator
-            .prepare_replenishment(Path::new("/"))
+            .prepare_replenishment(&mount)
             .unwrap();
         assert!(
             daemon
@@ -25400,6 +25393,7 @@ mod tests {
         use crate::core::config::BallastVolumeOverride;
         let (mut fixture, release) = pending_discovery_fixture();
         let daemon = &mut fixture.daemon;
+        let mount = daemon.config.scanner.root_paths[0].clone();
         let old_special = fixture.directory.path().join("previous-special-mount");
         daemon.special_locations = SpecialLocationRegistry::new(vec![SpecialLocation {
             path: old_special.clone(),
@@ -25412,7 +25406,7 @@ mod tests {
         updated.scanner.dry_run = true;
         updated.ballast.auto_provision = false;
         updated.ballast.overrides.insert(
-            "/".into(),
+            mount.display().to_string(),
             BallastVolumeOverride {
                 enabled: false,
                 ..BallastVolumeOverride::default()
@@ -25450,7 +25444,7 @@ mod tests {
                 .iter()
                 .all(|location| location.path != old_special)
         );
-        assert!(!daemon.maybe_replenish_pool(Path::new("/"), PressureLevel::Green, Instant::now()));
+        assert!(!daemon.maybe_replenish_pool(&mount, PressureLevel::Green, Instant::now()));
 
         release.send(()).unwrap();
         while daemon.discovery_pending() {

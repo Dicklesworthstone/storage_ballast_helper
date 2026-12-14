@@ -419,6 +419,11 @@ pub const ENV_VARS: &[EnvVarDoc] = &[
         EnvArea::Test,
         "Fixture log where the isolated systemd installer test records its stub systemctl calls",
     ),
+    var(
+        "SBH_RCH_BIND_PARENT_MOUNT_NAMESPACE",
+        EnvArea::Test,
+        "Parent mount namespace that the Linux RCH bind test must leave before mounting its fixture",
+    ),
 ];
 
 /// `SBH_*` string literals in the source that are not environment
