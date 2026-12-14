@@ -448,14 +448,15 @@ probe_release_assets() {
     api_path="repos/${REPO}/releases/tags/${RELEASE_LOCATOR}"
   fi
 
-  # Fetch the asset list (best-effort; falls back to URL guessing on failure)
+  # gh may write a rate-limit error body to stdout before exiting nonzero.
+  # Discard failed responses so public release discovery can still use curl.
   local asset_json=""
   if command -v gh >/dev/null 2>&1; then
-    asset_json="$(gh api "$api_path" --jq '.assets[].name' 2>/dev/null || true)"
+    asset_json="$(gh api "$api_path" --jq '.assets[].name' 2>/dev/null)" || asset_json=""
   fi
   if [[ -z "$asset_json" ]] && command -v curl >/dev/null 2>&1; then
     asset_json="$(curl -fsSL "https://api.github.com/$api_path" 2>/dev/null \
-                  | release_asset_names || true)"
+                  | release_asset_names)" || asset_json=""
   fi
 
   # Determine download base URL

@@ -2733,7 +2733,10 @@ fn install_script_compact_release_and_source_fallback() {
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/install.sh");
     let tools = tempfile::tempdir().unwrap();
     for (name, body) in [
-        ("gh", "exit 1"),
+        (
+            "gh",
+            r#"echo '{"message":"API rate limit exceeded"}'; exit 1"#,
+        ),
         (
             "uname",
             r#"case "$1" in -s) echo Linux;; -m) echo x86_64;; *) exit 1;; esac"#,
