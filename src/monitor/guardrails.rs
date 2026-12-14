@@ -815,7 +815,9 @@ struct PredictionObservation {
 }
 
 /// Prediction evidence for one filesystem, including periods with no current
-/// runway. Calibration totals span the current calibrator's lifetime, while
+/// runway.
+///
+/// Calibration totals span the current calibrator's lifetime, while
 /// actionable totals span the current filesystem monitor's lifetime. A new
 /// coverage target can restart calibration independently of the action policy.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]

@@ -496,12 +496,10 @@ fn first_matching_glob<'a, T>(
     let paths = [Some(path.as_ref()), alias.as_deref()];
     let mut home_paths = None;
     for (glob, value) in globs {
-        let (pattern, candidates) = if let Some(pattern) = glob.strip_prefix("~/") {
+        let (pattern, candidates) = glob.strip_prefix("~/").map_or((glob, paths), |pattern| {
             let relative = home_paths.get_or_insert_with(|| home_relative_paths(paths, home));
             (pattern, *relative)
-        } else {
-            (glob, paths)
-        };
+        });
         if candidates
             .into_iter()
             .flatten()
