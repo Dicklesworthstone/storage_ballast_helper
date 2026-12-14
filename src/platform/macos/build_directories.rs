@@ -33,7 +33,7 @@ trait ProcessAccess {
     fn cwd(&self, pid: i32) -> io::Result<PathBuf>;
     fn now(&self) -> Instant;
 
-    /// Wait before observing an unreadable process again.
+    /// Wait before observing a changed or unreadable process again.
     fn pause(&self, duration: Duration) {
         std::thread::sleep(duration);
     }
@@ -220,7 +220,17 @@ mod tests {
                 .count();
             Ok(ProcessIdentity {
                 pid,
-                started: (100 + u64::from(self.changed == Some(pid) && count > 1), 0),
+                // Keep changing on every read: a single transition is now
+                // re-observed, but persistent instability must never publish
+                // an observation assembled across process identities.
+                started: (
+                    100 + if self.changed == Some(pid) {
+                        u64::try_from(count).unwrap()
+                    } else {
+                        0
+                    },
+                    0,
+                ),
                 name: self.processes[&pid].name.clone(),
                 real_uid: 1000,
             })

@@ -37,6 +37,9 @@ enum Observed {
     /// missing evidence revokes coverage. Without root, other users' processes
     /// fail the same reads for good, so there is nothing to wait for.
     Unreadable,
+    /// Both identity reads succeeded but disagreed. Retry the whole observation
+    /// even without root: this is observed process churn, not missing privilege.
+    Changed,
     /// A sweep budget ran out: coverage is revoked and the sweep stops.
     Exhausted,
 }
@@ -72,7 +75,8 @@ pub(super) fn collect_with(
     let mut evidence = Evidence::default();
     let mut complete = true;
     let mut exhausted = false;
-    let mut unreadable = Vec::new();
+    let mut pending = Vec::new();
+    let retry_unreadable = access.privileged();
     for (seen, pid) in pids.into_iter().enumerate() {
         if seen >= limits.pids || !in_budget() {
             complete = false;
@@ -84,7 +88,9 @@ pub(super) fn collect_with(
         }
         match observe(access, pid, limits, in_budget, &mut evidence) {
             Observed::Settled(settled) => complete &= settled,
-            Observed::Unreadable => unreadable.push(pid),
+            Observed::Unreadable if retry_unreadable => pending.push(pid),
+            Observed::Changed => pending.push(pid),
+            Observed::Unreadable => complete = false,
             Observed::Exhausted => {
                 complete = false;
                 exhausted = true;
@@ -92,32 +98,34 @@ pub(super) fn collect_with(
             }
         }
     }
-    // Observe unreadable processes again: one that has exited held nothing,
-    // one that has become readable gives its evidence, and only one that stays
-    // alive and unreadable through every round revokes coverage.
+    // Observe changed or unreadable processes again: one that has exited held
+    // nothing, one that becomes stably readable gives fresh evidence, and only
+    // one that cannot settle through every round revokes coverage. Failed reads
+    // still do not wait without root, even after a known identity transition.
     let mut rounds = 0;
-    let retry = access.privileged();
-    while retry && !exhausted && !unreadable.is_empty() && rounds < RETRY_ROUNDS && in_budget() {
+    while !exhausted && !pending.is_empty() && rounds < RETRY_ROUNDS && in_budget() {
         rounds += 1;
         access.pause(RETRY_PAUSE);
         let mut again = Vec::new();
-        for pid in std::mem::take(&mut unreadable) {
+        for pid in std::mem::take(&mut pending) {
             if exhausted || !in_budget() {
                 again.push(pid);
                 continue;
             }
             match observe(access, pid, limits, in_budget, &mut evidence) {
                 Observed::Settled(settled) => complete &= settled,
-                Observed::Unreadable => again.push(pid),
+                Observed::Unreadable if retry_unreadable => again.push(pid),
+                Observed::Changed => again.push(pid),
+                Observed::Unreadable => complete = false,
                 Observed::Exhausted => {
                     complete = false;
                     exhausted = true;
                 }
             }
         }
-        unreadable = again;
+        pending = again;
     }
-    complete &= unreadable.is_empty();
+    complete &= pending.is_empty();
     // Include discovery, failed calls, empty inventories, retries and the last
     // metadata read in the original deadline; successful progress never renews it.
     complete &= in_budget();
@@ -183,7 +191,11 @@ fn observe(
         Ok(after) if after == before => {}
         Err(error) if gone(&error) => return Observed::Settled(true),
         Err(_) => return Observed::Unreadable,
-        Ok(_) => return Observed::Settled(false),
+        // An exec or a reused pid invalidates all of this observation's paths,
+        // but need not make the entire sweep incomplete. Observe the new
+        // identity and all of its records afresh in the bounded retry pass.
+        // Nothing from the mismatched observation has been published yet.
+        Ok(_) => return Observed::Changed,
     }
     // The final identity read may itself finish late. Keep its verified
     // positives, but the final deadline check still revokes coverage.
@@ -292,6 +304,8 @@ mod tests {
         pauses: Cell<usize>,
         privileged: bool,
         changed: Option<i32>,
+        changes_persist: bool,
+        replacement: Option<(i32, Process)>,
         reads: RefCell<Vec<(i32, &'static str)>>,
         now: Cell<Instant>,
         step: Duration,
@@ -312,6 +326,8 @@ mod tests {
                 pauses: Cell::new(0),
                 privileged: true,
                 changed: None,
+                changes_persist: false,
+                replacement: None,
                 reads: RefCell::new(Vec::new()),
                 now: Cell::new(Instant::now()),
                 step: Duration::ZERO,
@@ -371,6 +387,22 @@ mod tests {
             collect_with(self, 99, limits)
         }
 
+        fn process(&self, pid: i32) -> &Process {
+            if let Some((target, process)) = &self.replacement
+                && *target == pid
+                && self
+                    .reads
+                    .borrow()
+                    .iter()
+                    .filter(|entry| **entry == (pid, "identity"))
+                    .count()
+                    > 1
+            {
+                return process;
+            }
+            &self.processes[&pid]
+        }
+
         fn invocation(&mut self, pid: i32, name: &str, args: &[&str], env: &[u8]) {
             self.add(pid, name, env);
             let mut raw = i32::try_from(args.len()).unwrap().to_ne_bytes().to_vec();
@@ -397,20 +429,28 @@ mod tests {
         }
         fn identity(&self, pid: i32) -> io::Result<ProcessIdentity> {
             let count = self.read(pid, "identity")?;
+            let generation = if self.changed != Some(pid) {
+                0
+            } else if self.changes_persist {
+                u64::try_from(count).unwrap()
+            } else {
+                u64::from(count > 1)
+            };
+            let process = self.process(pid);
             Ok(ProcessIdentity {
                 pid,
-                started: (100 + u64::from(self.changed == Some(pid) && count > 1), 0),
-                name: self.processes[&pid].name.clone(),
-                real_uid: self.processes[&pid].real_uid,
+                started: (100 + generation, 0),
+                name: process.name.clone(),
+                real_uid: process.real_uid,
             })
         }
         fn arguments(&self, pid: i32) -> io::Result<Vec<u8>> {
             self.read(pid, "arguments")?;
-            Ok(self.processes[&pid].raw.clone())
+            Ok(self.process(pid).raw.clone())
         }
         fn cwd(&self, pid: i32) -> io::Result<PathBuf> {
             self.read(pid, "cwd")?;
-            self.processes[&pid]
+            self.process(pid)
                 .cwd
                 .clone()
                 .ok_or_else(|| io::ErrorKind::PermissionDenied.into())
@@ -865,10 +905,136 @@ mod tests {
 
     #[test]
     fn changed_identity_cannot_certify_absence_or_mix_builders() {
-        let mut fixture = Fixture::default();
-        fixture.add(41, "rustc", b"CARGO_TARGET_DIR=/mixed\0");
-        fixture.changed = Some(41);
-        assert_eq!(fixture.collect(Limits::default()), (Vec::new(), false));
+        for privileged in [false, true] {
+            let mut fixture = Fixture {
+                // An identity that keeps changing never produces a bracketed
+                // observation, even after every allowed retry.
+                changed: Some(41),
+                changes_persist: true,
+                privileged,
+                ..Fixture::default()
+            };
+            fixture.add(41, "rustc", b"CARGO_TARGET_DIR=/mixed\0");
+            fixture.add(42, "rustc", b"CARGO_TARGET_DIR=/kept\0");
+            assert_eq!(
+                fixture.collect(Limits::default()),
+                (vec![(42, PathBuf::from("/kept"))], false)
+            );
+            assert_eq!(fixture.pauses.get(), RETRY_ROUNDS);
+        }
+    }
+
+    #[test]
+    fn exec_and_pid_reuse_are_reobserved_without_mixing_argument_or_cwd_records() {
+        for (privileged, reused_pid) in [(false, false), (false, true), (true, false), (true, true)]
+        {
+            let mut fixture = Fixture {
+                privileged,
+                ..Fixture::default()
+            };
+            fixture.add(
+                41,
+                if reused_pid { "rustc" } else { "cargo" },
+                b"CARGO_TARGET_DIR=../unverified-previous\0",
+            );
+            fixture.add(42, "rustc", b"CARGO_TARGET_DIR=/kept\0");
+            let mut replacement = Fixture::default();
+            replacement.add(41, "rustc", b"CARGO_TARGET_DIR=../current-output\0");
+            let mut process = replacement.processes.remove(&41).unwrap();
+            process.cwd = Some("/replacement/workspace".into());
+            fixture.replacement = Some((41, process));
+            fixture.changed = reused_pid.then_some(41);
+            assert_eq!(
+                fixture.collect(Limits::default()),
+                (
+                    vec![
+                        (
+                            41,
+                            PathBuf::from("/replacement/workspace/../current-output")
+                        ),
+                        (42, PathBuf::from("/kept")),
+                    ],
+                    true
+                ),
+                "privileged: {privileged}, pid reused: {reused_pid}"
+            );
+            assert_eq!(fixture.pauses.get(), 1);
+            assert_eq!(
+                fixture
+                    .reads
+                    .borrow()
+                    .iter()
+                    .filter(|entry| **entry == (41, "arguments"))
+                    .count(),
+                2,
+                "a fresh identity must have a fresh argument record"
+            );
+        }
+    }
+
+    #[test]
+    fn a_changed_process_that_exits_during_retry_does_not_block_other_builders() {
+        let mut fixture = Fixture {
+            changed: Some(41),
+            exits_after_pauses: Some((41, 1)),
+            ..Fixture::default()
+        };
+        fixture.add(41, "rustc", b"CARGO_TARGET_DIR=/unverified\0");
+        fixture.add(42, "rustc", b"CARGO_TARGET_DIR=/kept\0");
+        assert_eq!(
+            fixture.collect(Limits::default()),
+            (vec![(42, PathBuf::from("/kept"))], true)
+        );
+        assert_eq!(fixture.pauses.get(), 1);
+    }
+
+    #[test]
+    fn identity_transition_retries_keep_the_original_deadline() {
+        for privileged in [false, true] {
+            let mut fixture = Fixture {
+                privileged,
+                changed: Some(41),
+                ..Fixture::default()
+            };
+            fixture.add(41, "rustc", b"CARGO_TARGET_DIR=/unverified\0");
+            fixture.add(42, "rustc", b"CARGO_TARGET_DIR=/kept\0");
+            assert_eq!(
+                fixture.collect(Limits {
+                    time: RETRY_PAUSE,
+                    ..Limits::default()
+                }),
+                (vec![(42, PathBuf::from("/kept"))], false)
+            );
+            assert_eq!(fixture.pauses.get(), 1);
+            assert_eq!(
+                fixture
+                    .reads
+                    .borrow()
+                    .iter()
+                    .filter(|entry| **entry == (41, "identity"))
+                    .count(),
+                2,
+                "no metadata call starts after the deadline"
+            );
+        }
+    }
+
+    #[test]
+    fn a_read_refused_after_a_non_root_identity_transition_is_not_retried_forever() {
+        let mut fixture = Fixture {
+            privileged: false,
+            changed: Some(41),
+            fault: Some((41, "arguments", 2, libc::EACCES)),
+            fault_persists: true,
+            ..Fixture::default()
+        };
+        fixture.add(41, "rustc", b"CARGO_TARGET_DIR=/unverified\0");
+        fixture.add(42, "rustc", b"CARGO_TARGET_DIR=/kept\0");
+        assert_eq!(
+            fixture.collect(Limits::default()),
+            (vec![(42, PathBuf::from("/kept"))], false)
+        );
+        assert_eq!(fixture.pauses.get(), 1);
     }
 
     #[test]
