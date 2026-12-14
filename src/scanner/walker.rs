@@ -3570,6 +3570,24 @@ impl ActiveReferenceIndex {
         summary
     }
 
+    /// Combine point references through any observed spelling of this object
+    /// with live build declarations covering its path. A build can own an
+    /// entire cache without opening a single file below the candidate.
+    #[must_use]
+    pub fn summary_for_candidate(
+        &self,
+        path: &Path,
+        identity: FsIdentity,
+    ) -> ActiveReferenceSummary {
+        // Path and identity summaries can contain the same descriptor or
+        // mapping. Only add the build flags, which merge by process ID.
+        let mut summary = self.summary_for_identity(identity);
+        self.evidence
+            .build_scopes
+            .extend_summary(path, &mut summary);
+        summary
+    }
+
     fn add_reference<F>(&mut self, roots: &[PathBuf], reference_path: &Path, mut add: F)
     where
         F: FnMut(&mut ActiveReferenceSummary),
@@ -4284,6 +4302,7 @@ mod tests {
                 for summary in [
                     index.summary_for(path),
                     index.summary_for_identity(identity),
+                    index.summary_for_candidate(path, identity),
                 ] {
                     assert!(
                         summary.incomplete_reason.is_some(),
@@ -8469,6 +8488,12 @@ mod tests {
                 assert_eq!(summary.processes[0].open_file_descriptors, 0);
                 assert!(summary.safe_reclaim_reason().is_some());
             }
+            let identity = identity_for_path(&child, false).unwrap();
+            assert!(index.summary_for_identity(identity).is_empty());
+            assert_eq!(
+                index.summary_for_candidate(&child, identity),
+                index.summary_for(&child)
+            );
             assert!(index.summary_for(&idle).is_empty());
         }
         let roots = vec![child.clone(), idle.clone()];
@@ -8667,8 +8692,19 @@ mod tests {
         let second_alias = tmp.path().join("second");
         std::os::unix::fs::symlink(&real, &first_alias).unwrap();
         std::os::unix::fs::symlink(&real, &second_alias).unwrap();
+        let object = real.join("cache/objects/live.o");
+        fs::write(&object, b"active").unwrap();
+        fs::create_dir(real.join("idle")).unwrap();
         let platform = TestActiveRefPlatform {
-            build_directories: vec![(42, real.join("cache"))],
+            processes: vec![process(42, "rustc", None), process(43, "cargo", None)],
+            build_directories: vec![(42, real.join("cache")), (43, real.join("cache"))],
+            open_files: vec![crate::platform::types::OpenFile {
+                pid: 42,
+                path: object,
+                fd: Some(7),
+                kind: crate::platform::types::OpenFileKind::Regular,
+                mode: crate::platform::types::OpenFileMode::Read,
+            }],
             ..Default::default()
         };
         for root in [&first_alias, &second_alias, &first_alias] {
@@ -8679,6 +8715,20 @@ mod tests {
             );
             assert!(!index.summary_for(&root.join("cache/objects")).is_empty());
             assert!(index.summary_for(&root.join("idle")).is_empty());
+            for spelling in [root, &real] {
+                let candidate = spelling.join("cache/objects");
+                let identity = identity_for_path(&candidate, false).unwrap();
+                let summary = index.summary_for_candidate(&candidate, identity);
+                assert_eq!(summary.processes.len(), 2);
+                assert!(summary.processes.iter().all(|p| p.build_directory));
+                assert_eq!(summary.processes[0].pid, 42);
+                assert_eq!(summary.processes[0].open_file_descriptors, 1);
+                assert_eq!(summary.processes[1].pid, 43);
+                assert_eq!(summary.processes[1].open_file_descriptors, 0);
+                let idle = spelling.join("idle");
+                let identity = identity_for_path(&idle, false).unwrap();
+                assert!(index.summary_for_candidate(&idle, identity).is_empty());
+            }
         }
     }
 

@@ -17905,7 +17905,7 @@ fn scanner_thread_main(
                     )
                     .0
                 });
-                let mut replay_references = |identity| {
+                let mut replay_references = |path: &Path, identity| {
                     if active_reference_joined.is_none()
                         && !has_active_reference_scan_budget(
                             scan_deadline,
@@ -17922,7 +17922,7 @@ fn scanner_thread_main(
                             logger,
                         )
                     });
-                    Some(index.summary_for_identity(identity))
+                    Some(index.summary_for_candidate(path, identity))
                 };
                 let mut replay_protection =
                     match ProtectionRegistry::new(Some(&current_scanner_config.protected_paths)) {
@@ -17971,7 +17971,7 @@ fn scanner_thread_main(
                         &replay_sacred,
                         replay_open_files,
                         visibility_gap,
-                        &mut replay_references,
+                        &mut |identity| replay_references(&record.path, identity),
                         logger,
                     ) {
                         Ok(score) => {
@@ -18390,8 +18390,11 @@ fn scanner_thread_main(
                                                 logger,
                                             )
                                         });
-                                    input.active_references =
-                                        active_references.summary_for_identity(metadata.identity());
+                                    input.active_references = active_references
+                                        .summary_for_candidate(
+                                            &candidate_path,
+                                            metadata.identity(),
+                                        );
                                     input.is_open = !input.active_references.is_empty()
                                         || crate::scanner::walker::is_path_open_by_ancestor(
                                             &candidate_path,
@@ -19240,8 +19243,8 @@ fn scanner_thread_main(
                             logger,
                         )
                     });
-                    input.active_references =
-                        active_references.summary_for_identity(entry.metadata.identity());
+                    input.active_references = active_references
+                        .summary_for_candidate(&entry.path, entry.metadata.identity());
                     input.is_open = !input.active_references.is_empty()
                         || crate::scanner::walker::is_path_open_by_ancestor(
                             &entry.path,

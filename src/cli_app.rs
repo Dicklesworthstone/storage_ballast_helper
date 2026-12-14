@@ -19067,7 +19067,7 @@ fn active_references_for_candidate(
     });
     let summary = identity.map_or_else(
         || index.summary_for(path),
-        |id| index.summary_for_identity(id),
+        |id| index.summary_for_candidate(path, id),
     );
     (summary, true)
 }
