@@ -119,6 +119,17 @@ mod unix {
             && left.ctime_nsec() == right.ctime_nsec()
     }
 
+    /// A flock stays on the opened inode even when another writer can
+    /// acquire a replacement at the pool's lock name. Never create or lock
+    /// that replacement on behalf of an already admitted operation.
+    fn verify_lock(directory: &File, held: &File) -> io::Result<()> {
+        let named = open_regular(directory, OsStr::new(".lock"))?;
+        if !same_file(&held.metadata()?, &named.metadata()?) {
+            return Err(invalid("ballast pool lock was replaced"));
+        }
+        Ok(())
+    }
+
     /// No mkdir, create, truncate, write or blocking flock on this path.
     struct PoolLock {
         directory: File,
@@ -173,10 +184,7 @@ mod unix {
                     error
                 }
             })?;
-            let current_lock = open_regular(&directory, OsStr::new(".lock"))?;
-            if !same_file(&lock.metadata()?, &current_lock.metadata()?) {
-                return Err(invalid("ballast pool lock was replaced while acquiring it"));
-            }
+            verify_lock(&directory, &lock)?;
             Ok(Some(Self {
                 directory,
                 lock,
@@ -185,12 +193,21 @@ mod unix {
         }
     }
 
+    /// Loss of the lock revokes the whole pass. In particular a missing
+    /// lock must not be handled as an already absent individual slot.
+    enum Removal {
+        Released,
+        Revoked,
+        LostLock(io::Error),
+    }
+
     fn remove_current(
         directory: &File,
+        lock: &File,
         name: &OsStr,
         expected: &Metadata,
         still_allowed: &dyn Fn() -> bool,
-    ) -> io::Result<bool> {
+    ) -> io::Result<Removal> {
         // Reject a replacement before unlinking. The flock serializes
         // cooperative manager writes; the opened directory prevents a
         // renamed parent from redirecting the operation into another tree.
@@ -201,17 +218,20 @@ mod unix {
         // Native identity reads can stall. Consent captured before them
         // cannot authorize a later unlink after cancellation or reload.
         if !still_allowed() {
-            return Ok(false);
+            return Ok(Removal::Revoked);
         }
         // The authority callback can itself block on fresh capacity reads.
-        // A name that was verified before that observation may now identify
-        // another payload, or the verified inode may have acquired a link.
+        // Renew the named lock first, then the slot, since the lock check
+        // must not separate the final payload identity check from unlinkat.
+        if let Err(error) = verify_lock(directory, lock) {
+            return Ok(Removal::LostLock(error));
+        }
         let renewed = open_regular(directory, name)?;
         if !same_file(expected, &renewed.metadata()?) {
             return Err(invalid("ballast slot changed during recovery observation"));
         }
         unlinkat(directory, name, AtFlags::empty())?;
-        Ok(true)
+        Ok(Removal::Released)
     }
 
     fn verify_open_file(file: &mut File, meta: &Metadata, index: u32, size: u64) -> bool {
@@ -239,16 +259,12 @@ mod unix {
     ) -> io::Result<&'a File> {
         let current = std::fs::symlink_metadata(&manager.ballast_dir)?;
         let opened = held.directory.metadata()?;
-        let named_lock = open_regular(&held.directory, OsStr::new(".lock"))?;
-        if !current.is_dir()
-            || current.dev() != opened.dev()
-            || current.ino() != opened.ino()
-            || !same_file(&held.lock.metadata()?, &named_lock.metadata()?)
-        {
+        if !current.is_dir() || current.dev() != opened.dev() || current.ino() != opened.ino() {
             return Err(invalid(
                 "ballast directory no longer owns the provision lock",
             ));
         }
+        verify_lock(&held.directory, &held.lock)?;
         Ok(&held.directory)
     }
 
@@ -269,11 +285,43 @@ mod unix {
                 continue;
             };
             let meta = file.metadata()?;
-            if verify_open_file(&mut file, &meta, index, meta.len()) {
-                remove_current(directory, name, &meta, &|| true)?;
+            if verify_open_file(&mut file, &meta, index, meta.len())
+                && let Removal::LostLock(error) =
+                    remove_current(directory, &held_lock.lock, name, &meta, &|| true)?
+            {
+                return Err(error);
             }
         }
         Ok(())
+    }
+
+    /// A bad individual slot does not revoke the pool lock or block later
+    /// releases. Only an already absent slot is silently ignored.
+    fn inspect_slot(
+        directory: &File,
+        name: &OsStr,
+        index: u32,
+        report: &mut ReleaseReport,
+    ) -> Option<(File, Metadata)> {
+        let file = match open_regular(directory, name) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
+            Err(error) => {
+                let message = format!("cannot inspect ballast file {index}: {error}");
+                report.warnings.push(message.clone());
+                report.errors.push(message);
+                return None;
+            }
+        };
+        match file.metadata() {
+            Ok(meta) => Some((file, meta)),
+            Err(error) => {
+                report
+                    .errors
+                    .push(format!("cannot stat ballast file {index}: {error}"));
+                None
+            }
+        }
     }
 
     /// Account for one completed unlink only after releasing its open handle.
@@ -328,25 +376,10 @@ mod unix {
         for index in indices.into_iter().rev() {
             let name = ballast_file_name(index);
             let path = manager.ballast_dir.join(&name);
-            let opened = open_regular(&guard.directory, OsStr::new(&name));
-            let mut file = match opened {
-                Ok(file) => file,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(error) => {
-                    let message = format!("cannot inspect ballast file {index}: {error}");
-                    report.warnings.push(message.clone());
-                    report.errors.push(message);
-                    continue;
-                }
-            };
-            let meta = match file.metadata() {
-                Ok(meta) => meta,
-                Err(error) => {
-                    report
-                        .errors
-                        .push(format!("cannot stat ballast file {index}: {error}"));
-                    continue;
-                }
+            let Some((mut file, meta)) =
+                inspect_slot(&guard.directory, OsStr::new(&name), index, &mut report)
+            else {
+                continue;
             };
             let surplus = index > last_managed_index;
             // Configured slots retain their damaged-reserve recovery contract.
@@ -364,14 +397,28 @@ mod unix {
             // delta: CoW snapshots can still retain blocks after unlink.
             let size = meta.len().min(meta.blocks().saturating_mul(512));
             if report.files_released < count && !revoked {
-                match remove_current(&guard.directory, OsStr::new(&name), &meta, still_allowed) {
-                    Ok(true) => {
+                match remove_current(
+                    &guard.directory,
+                    &guard.lock,
+                    OsStr::new(&name),
+                    &meta,
+                    still_allowed,
+                ) {
+                    Ok(Removal::Released) => {
                         complete_release(&mut report, file, path, size, &meta, released);
                         continue;
                     }
                     // Continue observing the remaining inventory, but a later
                     // callback cannot revive this invocation's permission.
-                    Ok(false) => revoked = true,
+                    Ok(Removal::Revoked) => revoked = true,
+                    Ok(Removal::LostLock(error)) => {
+                        revoked = true;
+                        let message = format!(
+                            "ballast pool lock lost before releasing file {index}; remaining reserve retained: {error}"
+                        );
+                        report.warnings.push(message.clone());
+                        report.errors.push(message);
+                    }
                     Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                     Err(error) => {
                         let message = format!("failed to release file {index}: {error}");
@@ -497,6 +544,76 @@ mod unix {
                     3 - permitted_files
                 );
             }
+        }
+
+        #[test]
+        fn missing_or_replaced_lock_stops_release_and_preserves_completed_slots() {
+            use std::cell::Cell;
+
+            for completed in [0_usize, 1] {
+                for replace in [false, true] {
+                    let (root, mut manager) = fixture();
+                    let lock = manager.ballast_dir.join(".lock");
+                    let replacement = root.path().join("replacement");
+                    let writer = File::create(&replacement).unwrap();
+                    flock(&writer, FlockOperation::NonBlockingLockExclusive).unwrap();
+                    let calls = Cell::new(0);
+                    let report = manager
+                        .release_guarded(3, &|| {
+                            calls.set(calls.get() + 1);
+                            // Call one admits the pass. Subsequent checks run
+                            // with the original lock and a slot already open.
+                            if calls.get() == completed + 2 {
+                                fs::rename(&lock, root.path().join("old-lock")).unwrap();
+                                if replace {
+                                    fs::rename(&replacement, &lock).unwrap();
+                                }
+                            }
+                            true
+                        })
+                        .unwrap();
+                    assert_eq!(calls.get(), completed + 2, "lock loss must latch");
+                    assert_eq!(report.errors.len(), 1, "{report:?}");
+                    assert!(report.errors[0].contains("ballast pool lock lost"));
+                    assert_eq!(report.files_released, completed);
+                    assert_eq!(report.released.len(), completed);
+                    assert_eq!(
+                        report.bytes_freed,
+                        u64::try_from(completed).unwrap() * config().file_size_bytes
+                    );
+                    assert_eq!(manager.available_count(), 3 - completed);
+                    assert_eq!(manager.file_path(3).exists(), completed == 0);
+                    assert!(manager.file_path(2).exists());
+                    assert!(manager.file_path(1).exists());
+                    assert_eq!(lock.exists(), replace, "must not recreate a lost lock");
+                    drop(writer);
+                }
+            }
+        }
+
+        #[test]
+        fn surplus_pruning_renews_the_provision_lock_after_slot_inspection() {
+            let (root, mut manager) = fixture();
+            manager.config.file_count = 1;
+            let held = manager.acquire_lock(false).unwrap();
+            let directory = locked_directory(&manager, &held).unwrap();
+            let path = manager.file_path(3);
+            let name = path.file_name().unwrap();
+            let mut file = open_regular(directory, name).unwrap();
+            let meta = file.metadata().unwrap();
+            assert!(verify_open_file(&mut file, &meta, 3, meta.len()));
+
+            let lock = manager.ballast_dir.join(".lock");
+            fs::rename(&lock, root.path().join("old-lock")).unwrap();
+            let writer = File::create(&lock).unwrap();
+            flock(&writer, FlockOperation::NonBlockingLockExclusive).unwrap();
+            assert!(matches!(
+                remove_current(directory, &held.lock, name, &meta, &|| true),
+                Ok(Removal::LostLock(_))
+            ));
+            assert!(prune_surplus(&manager, &held).is_err());
+            assert!(manager.file_path(2).exists());
+            assert!(path.exists());
         }
 
         #[test]
@@ -746,7 +863,7 @@ mod unix {
             fs::rename(&path, manager.ballast_dir.join("previous")).unwrap();
             fs::write(&path, b"replacement").unwrap();
             let name = path.file_name().unwrap();
-            assert!(remove_current(&guard.directory, name, &meta, &|| true).is_err());
+            assert!(remove_current(&guard.directory, &guard.lock, name, &meta, &|| true).is_err());
             assert_eq!(fs::read(&path).unwrap(), b"replacement");
         }
 
@@ -772,10 +889,16 @@ mod unix {
             fs::rename(&manager.ballast_dir, &moved).unwrap();
             fs::create_dir(&manager.ballast_dir).unwrap();
             fs::write(&path, b"new directory's contents").unwrap();
-            assert!(
-                remove_current(&guard.directory, path.file_name().unwrap(), &meta, &|| true)
-                    .unwrap()
-            );
+            assert!(matches!(
+                remove_current(
+                    &guard.directory,
+                    &guard.lock,
+                    path.file_name().unwrap(),
+                    &meta,
+                    &|| true
+                ),
+                Ok(Removal::Released)
+            ));
             assert_eq!(fs::read(path).unwrap(), b"new directory's contents");
             assert!(!moved.join(ballast_file_name(3)).exists());
         }
