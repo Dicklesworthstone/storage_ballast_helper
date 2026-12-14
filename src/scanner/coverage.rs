@@ -182,16 +182,17 @@ pub enum WalkRejection {
     Uncovered,
 }
 
-/// Cooperative discovery limits for a manual recovery walk.
+/// Cooperative discovery and scoring limits for a manual recovery walk.
 ///
-/// These bound retained observations and waiting for discovery, not a blocking kernel
-/// filesystem call. Cancellation waits up to two seconds for worker receipts;
-/// unavailable coverage retains every candidate.
+/// These bound received observations and waiting for discovery. Streaming also
+/// charges scoring callbacks to the wall-time allowance; a blocking kernel call
+/// or synchronous callback may outlast it. Cancellation waits up to two seconds
+/// for worker receipts; unavailable coverage retains every candidate.
 #[derive(Debug, Clone, Copy)]
 pub struct CleanupWalkLimits {
-    /// Maximum directory observations retained for scoring.
+    /// Maximum directory observations received, including unclassified entries.
     pub max_entries: usize,
-    /// Wall time allowed for discovery, including root coverage preparation.
+    /// Wall time allowed for discovery and streamed scoring, including root preparation.
     pub time_budget: Duration,
 }
 
@@ -200,7 +201,7 @@ pub struct CleanupWalkLimits {
 pub enum CleanupWalkStop {
     /// The retained observation limit was reached.
     EntryLimit,
-    /// Discovery used its wall-time allowance.
+    /// Discovery or streamed scoring used its wall-time allowance.
     TimeBudget,
 }
 
@@ -231,6 +232,8 @@ pub struct CleanupPreview<I> {
     pub scanned_entries: usize,
     /// Opaque candidate roots observed by this pass.
     pub opaque_pruned_dirs: usize,
+    /// A cooperative discovery/scoring limit left some scope unfinished.
+    pub budget_stop: Option<CleanupWalkStop>,
     /// Scored rows in walk order, with final traversal and veto dispositions.
     pub rows: I,
 }
@@ -396,27 +399,38 @@ impl CleanupWalk {
     ) -> Result<Self> {
         let started = Instant::now();
         let (mut walk, mut stream) = Self::start(config, protection)?;
+        let budget = limits.map(|limits| (started, limits));
         let budget_stop = loop {
-            let Some(limits) = limits else {
-                walk.entries.extend(stream.by_ref());
-                break None;
-            };
-            if started.elapsed() >= limits.time_budget {
-                break Some(CleanupWalkStop::TimeBudget);
-            }
-            if walk.entries.len() >= limits.max_entries {
-                break Some(CleanupWalkStop::EntryLimit);
-            }
-            match stream.recv_timeout(limits.time_budget.saturating_sub(started.elapsed())) {
-                Ok(entry) => walk.entries.push(entry),
-                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break None,
-                Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
-                    break Some(CleanupWalkStop::TimeBudget);
-                }
+            match Self::receive_entry(&mut stream, budget, walk.entries.len()) {
+                Ok(Some(entry)) => walk.entries.push(entry),
+                Ok(None) => break None,
+                Err(stop) => break Some(stop),
             }
         };
-        walk.finish_discovery(stream, budget_stop);
+        walk.finish_discovery(stream, budget_stop, None);
         Ok(walk)
+    }
+
+    fn receive_entry(
+        stream: &mut WalkStream,
+        budget: Option<(Instant, CleanupWalkLimits)>,
+        received: usize,
+    ) -> std::result::Result<Option<WalkEntry>, CleanupWalkStop> {
+        let Some((started, limits)) = budget else {
+            return Ok(stream.next());
+        };
+        let elapsed = started.elapsed();
+        if elapsed >= limits.time_budget {
+            return Err(CleanupWalkStop::TimeBudget);
+        }
+        if received >= limits.max_entries {
+            return Err(CleanupWalkStop::EntryLimit);
+        }
+        match stream.recv_timeout(limits.time_budget.saturating_sub(elapsed)) {
+            Ok(entry) => Ok(Some(entry)),
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => Ok(None),
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => Err(CleanupWalkStop::TimeBudget),
+        }
     }
 
     fn start(config: WalkerConfig, protection: ProtectionRegistry) -> Result<(Self, WalkStream)> {
@@ -455,7 +469,12 @@ impl CleanupWalk {
         ))
     }
 
-    fn finish_discovery(&mut self, stream: WalkStream, budget_stop: Option<CleanupWalkStop>) {
+    fn finish_discovery(
+        &mut self,
+        stream: WalkStream,
+        budget_stop: Option<CleanupWalkStop>,
+        unscored: Option<PathBuf>,
+    ) {
         let omissions = stream.omitted_scopes();
         let stop_wait = if budget_stop.is_some() {
             self.walker.cancel_token().store(true, Ordering::Relaxed);
@@ -463,7 +482,13 @@ impl CleanupWalk {
         } else {
             Duration::ZERO
         };
-        let unfinished = stream.unfinished_after_cancel(stop_wait);
+        let unfinished = stream.unfinished_after_cancel(stop_wait).map(|mut paths| {
+            // Receiving acknowledges a walk receipt. If its scoring deadline
+            // elapsed while receiving it, its scope still lacks evidence even
+            // when every worker has already reached EOF.
+            paths.extend(unscored);
+            paths
+        });
         // Reaching the entry limit exactly at EOF is still a complete walk.
         // Only the final worker receipt establishes this; an empty channel
         // while workers are active cannot authorize cleanup.
@@ -489,12 +514,39 @@ impl CleanupWalk {
         report_only: impl Fn(&CandidacyScore) -> bool,
     ) -> Result<CleanupPreview<impl Iterator<Item = (CandidacyScore, T, WalkRejection)>>> {
         let (walk, stream) = Self::start(config, protection)?;
-        Ok(walk.score_stream(stream, score_entry, retain, top, report_only))
+        Ok(walk.score_stream(stream, None, score_entry, retain, top, report_only))
+    }
+
+    /// Bound discovery and scoring while retaining complete safety receipts.
+    /// The cooperative wall-time allowance includes root preparation, waiting
+    /// for entries and each scoring callback. A synchronous callback may
+    /// outlast the allowance; no further callback starts after expiry is seen.
+    /// Unread or received-but-unscored scopes cannot authorize cleanup.
+    pub fn stream_preview_ranked_bounded<T>(
+        config: WalkerConfig,
+        protection: ProtectionRegistry,
+        limits: CleanupWalkLimits,
+        score_entry: impl FnMut(&WalkEntry) -> Option<(WalkScore, T)>,
+        retain: impl Fn(&CandidacyScore, bool) -> bool,
+        top: usize,
+        report_only: impl Fn(&CandidacyScore) -> bool,
+    ) -> Result<CleanupPreview<impl Iterator<Item = (CandidacyScore, T, WalkRejection)>>> {
+        let started = Instant::now();
+        let (walk, stream) = Self::start(config, protection)?;
+        Ok(walk.score_stream(
+            stream,
+            Some((started, limits)),
+            score_entry,
+            retain,
+            top,
+            report_only,
+        ))
     }
 
     fn score_stream<T>(
         mut self,
         mut stream: WalkStream,
+        budget: Option<(Instant, CleanupWalkLimits)>,
         mut score_entry: impl FnMut(&WalkEntry) -> Option<(WalkScore, T)>,
         retain: impl Fn(&CandidacyScore, bool) -> bool,
         top: usize,
@@ -503,11 +555,27 @@ impl CleanupWalk {
         let mut scores = PreviewScores::new();
         let mut witnesses = Vec::new();
         let mut opaque_pruned_dirs = 0;
-        for entry in stream.by_ref() {
+        let mut unscored = None;
+        let budget_stop = loop {
+            let entry = match Self::receive_entry(&mut stream, budget, witnesses.len()) {
+                Ok(Some(entry)) => entry,
+                Ok(None) => break None,
+                Err(stop) => break Some(stop),
+            };
             opaque_pruned_dirs += usize::from(entry.opaque_tree.as_ref().is_some_and(|tree| {
                 tree.disposition == crate::scanner::patterns::OpaqueTreeDisposition::CandidateOpaque
             }));
-            let observation = score_entry(&entry);
+            // A native receive can return a receipt as its timeout expires.
+            // Keep that identity witness, but do not begin another expensive
+            // callback or mistake the acknowledged scope for scored coverage.
+            let expired =
+                budget.is_some_and(|(started, limits)| started.elapsed() >= limits.time_budget);
+            let observation = if expired {
+                unscored = Some(entry.path.clone());
+                None
+            } else {
+                score_entry(&entry)
+            };
             let vetoed = scores.observe(
                 witnesses.len(),
                 &entry,
@@ -521,8 +589,11 @@ impl CleanupWalk {
                 path: entry.path.into_boxed_path(),
                 vetoed,
             });
-        }
-        self.finish_discovery(stream, None);
+            if expired {
+                break Some(CleanupWalkStop::TimeBudget);
+            }
+        };
+        self.finish_discovery(stream, budget_stop, unscored);
         let reasons = self.rejections_with_evidence(
             scores.observations(),
             witnesses.iter().map(PreviewWitness::observation),
@@ -531,6 +602,7 @@ impl CleanupWalk {
             walker: self.walker,
             scanned_entries: witnesses.len(),
             opaque_pruned_dirs,
+            budget_stop: self.budget_stop,
             rows: scores.into_rows(reasons),
         }
     }
@@ -903,7 +975,8 @@ mod tests {
                 .collect();
             let count = walk.entries.len();
             let stream = WalkStream::from_entries(std::mem::take(&mut walk.entries));
-            let preview = walk.score_stream(stream, score_entry, |_, _| true, top, report_only);
+            let preview =
+                walk.score_stream(stream, None, score_entry, |_, _| true, top, report_only);
             assert_eq!(preview.scanned_entries, count);
             let actual: Vec<_> = preview.rows.collect();
             assert_eq!(actual, expected, "display limit {top}");
@@ -943,6 +1016,7 @@ mod tests {
         let stream = WalkStream::from_entries(std::mem::take(&mut walk.entries));
         let preview = walk.score_stream(
             stream,
+            None,
             |entry| {
                 if entry.path == root.join("project") {
                     let mut row = preview_observation(entry, true);
@@ -966,6 +1040,31 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].0.path, root.join("project/output"));
         assert_eq!(rows[0].2, WalkRejection::Veto);
+    }
+
+    #[test]
+    fn an_unscored_final_receipt_keeps_its_scope_uncovered_at_eof() {
+        let tmp = tempfile::tempdir_in("/tmp").unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let mut walk = ranked_preview_walk(&root);
+        let entry = walk
+            .entries
+            .iter()
+            .find(|entry| entry.path == root.join("project/output"))
+            .unwrap();
+        let score = preview_observation(entry, false).into_score();
+        assert_eq!(walk.rejections([&score]), [WalkRejection::Admitted]);
+
+        // The stream acknowledged this receipt, so it has no unread work
+        // left. Its omitted scoring evidence must still prevent EOF from
+        // erasing the stop or admitting its recursive cleanup scope.
+        walk.finish_discovery(
+            WalkStream::from_entries(Vec::new()),
+            Some(CleanupWalkStop::TimeBudget),
+            Some(score.path.clone()),
+        );
+        assert_eq!(walk.budget_stop, Some(CleanupWalkStop::TimeBudget));
+        assert_eq!(walk.rejections([&score]), [WalkRejection::Uncovered]);
     }
 
     #[test]

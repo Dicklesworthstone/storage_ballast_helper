@@ -2689,12 +2689,15 @@ To investigate a decision ID across all runs in a target-local store, use `sudo 
 
 The emergency command scans the specified paths, scores candidates using the standard multi-factor engine, and presents them for immediate deletion. With `--yes`, it executes deletions immediately without interactive confirmation, prioritizing the highest-scoring candidates until the target free space is reached or all candidates are exhausted. Because no config is read, `--min-age <MINUTES>` (default 5) is the only age floor: artifacts modified more recently are left alone, and `--min-age 0` reclaims fresh builds too. Every candidate is printed with its decision id (`id <hex>` in the plan, `candidates[].decision_id` in `--json`), the same id `sbh scan` and `sbh clean` would record, so a later `sbh explain --id` can be matched against what emergency acted on.
 
-Directory discovery uses a 60-second budget and retains at most 100,000 directory
-observations by default. Set `--scan-budget-secs SECONDS` and
-`--max-scan-entries COUNT` to adjust these positive limits, or select narrower
-paths. Discovery cancellation allows up to two additional seconds for coverage
-evidence; a blocking filesystem call can outlast the time budget. Scoring and
-cleanup have their own work after discovery.
+Directory discovery and candidate scoring share a 60-second budget and process
+at most 100,000 directory observations by default. Set `--scan-budget-secs SECONDS`
+and `--max-scan-entries COUNT` to adjust these positive limits, or select narrower
+paths. Candidates are scored as their observations arrive; full directory
+metadata and direct-veto score details are released while compact safety evidence
+is retained. No new candidate scoring starts after the deadline. A filesystem
+call or scoring operation already in progress can outlast the budget, and
+cancellation allows up to two additional seconds for coverage evidence. Final
+safety admission and cleanup follow the bounded scan.
 
 When a limit interrupts discovery, only fully inspected subtrees remain eligible
 for removal. Unseen descendants and unavailable coverage always keep an

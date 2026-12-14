@@ -337,6 +337,201 @@ fn streamed_preview_revalidates_source_markers_after_later_receipts() {
 }
 
 #[test]
+fn bounded_streamed_preview_matches_eof_and_preserves_all_candidates_at_top_zero() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    for index in 0..6 {
+        cache(&root.join(format!("cache-{index:02}")));
+    }
+    let project = root.join("project");
+    cache(&project.join("output"));
+    fs::write(project.join("Cargo.toml"), b"[package]\nname = 'fixture'\n").unwrap();
+    let registry = ArtifactPatternRegistry::default();
+    let engine = ScoringEngine::from_config(&ScoringConfig::default(), 0).without_evidence_ledger();
+
+    for opaque in [false, true] {
+        for top in [0, 1, usize::MAX] {
+            let config = preview_config(&root, opaque);
+            let complete = CleanupWalk::stream_preview_ranked(
+                config.clone(),
+                ProtectionRegistry::marker_only(),
+                |entry| preview_score(entry, &registry, &engine),
+                |_, held| !held || top != 0,
+                top,
+                |_| false,
+            )
+            .unwrap();
+            let expected_entries = complete.scanned_entries;
+            let expected_opaque = complete.opaque_pruned_dirs;
+            let mut expected: Vec<_> = complete.rows.collect();
+            expected.sort_by(|left, right| left.0.path.cmp(&right.0.path));
+
+            // Reaching the cap on the final receipt is a complete walk, just
+            // like a cap that leaves ample room for every observation.
+            for max_entries in [expected_entries, usize::MAX] {
+                let preview = CleanupWalk::stream_preview_ranked_bounded(
+                    config.clone(),
+                    ProtectionRegistry::marker_only(),
+                    CleanupWalkLimits {
+                        max_entries,
+                        time_budget: Duration::from_secs(30),
+                    },
+                    |entry| preview_score(entry, &registry, &engine),
+                    |_, held| !held || top != 0,
+                    top,
+                    |_| false,
+                )
+                .unwrap();
+                assert_eq!(preview.budget_stop, None);
+                assert_eq!(preview.scanned_entries, expected_entries);
+                assert_eq!(preview.opaque_pruned_dirs, expected_opaque);
+                let mut actual: Vec<_> = preview.rows.collect();
+                actual.sort_by(|left, right| left.0.path.cmp(&right.0.path));
+                assert_eq!(
+                    actual, expected,
+                    "opaque={opaque}, top={top}, cap={max_entries}"
+                );
+                let admitted = actual
+                    .iter()
+                    .filter(|(_, (), reason)| *reason == WalkRejection::Admitted)
+                    .count();
+                assert_eq!(admitted, 7, "every eligible candidate reaches planning");
+                if top == 0 {
+                    assert_eq!(actual.len(), admitted);
+                }
+            }
+        }
+    }
+    assert!(project.join("Cargo.toml").is_file());
+}
+
+#[test]
+fn bounded_streamed_preview_holds_enclosing_scope_when_entries_remain_unseen() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let enclosing = root.join("enclosing-cache");
+    cache(&enclosing);
+    for index in 0..8 {
+        cache(&enclosing.join(format!("cache-{index:02}")));
+    }
+    let hidden = enclosing.join("cache-07/hidden");
+    fs::create_dir(&hidden).unwrap();
+    fs::write(hidden.join(".sbh-protect"), b"keep").unwrap();
+    let registry = ArtifactPatternRegistry::default();
+    let engine = ScoringEngine::from_config(&ScoringConfig::default(), 0).without_evidence_ledger();
+    let mut scored_paths = Vec::new();
+    let preview = CleanupWalk::stream_preview_ranked_bounded(
+        preview_config(&root, false),
+        ProtectionRegistry::marker_only(),
+        CleanupWalkLimits {
+            max_entries: 1,
+            time_budget: Duration::from_secs(30),
+        },
+        |entry| {
+            scored_paths.push(entry.path.clone());
+            preview_score(entry, &registry, &engine)
+        },
+        |_, _| true,
+        0,
+        |_| false,
+    )
+    .unwrap();
+    assert_eq!(preview.budget_stop, Some(CleanupWalkStop::EntryLimit));
+    assert_eq!(preview.scanned_entries, 1);
+    let rows: Vec<_> = preview.rows.collect();
+    assert_eq!(scored_paths, [enclosing.clone()]);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].0.path, enclosing);
+    assert_eq!(rows[0].2, WalkRejection::Uncovered);
+    assert!(hidden.join(".sbh-protect").is_file());
+    assert_eq!(fs::read(enclosing.join("artifact.bin")).unwrap(), PAYLOAD);
+}
+
+#[test]
+fn bounded_streamed_preview_with_zero_time_never_calls_the_scorer() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let path = root.join("cache");
+    cache(&path);
+    let registry = ArtifactPatternRegistry::default();
+    let engine = ScoringEngine::from_config(&ScoringConfig::default(), 0).without_evidence_ledger();
+    let mut calls = 0;
+    let preview = CleanupWalk::stream_preview_ranked_bounded(
+        preview_config(&root, true),
+        ProtectionRegistry::marker_only(),
+        CleanupWalkLimits {
+            max_entries: 32,
+            time_budget: Duration::ZERO,
+        },
+        |entry| {
+            calls += 1;
+            preview_score(entry, &registry, &engine)
+        },
+        |_, _| true,
+        0,
+        |_| false,
+    )
+    .unwrap();
+    assert_eq!(preview.budget_stop, Some(CleanupWalkStop::TimeBudget));
+    assert_eq!(preview.scanned_entries, 0);
+    assert_eq!(preview.opaque_pruned_dirs, 0);
+    assert_eq!(preview.rows.count(), 0);
+    assert_eq!(calls, 0);
+    assert_eq!(fs::read(path.join("artifact.bin")).unwrap(), PAYLOAD);
+}
+
+#[test]
+fn bounded_streamed_preview_charges_scoring_time_and_keeps_completed_independent_scope() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let paths = [root.join("cache-a"), root.join("cache-b")];
+    for path in &paths {
+        cache(path);
+    }
+    let registry = ArtifactPatternRegistry::default();
+    let engine = ScoringEngine::from_config(&ScoringConfig::default(), 0);
+    let limits = CleanupWalkLimits {
+        max_entries: 32,
+        time_budget: Duration::from_secs(1),
+    };
+    let mut scored_paths = Vec::new();
+    let preview = CleanupWalk::stream_preview_ranked_bounded(
+        preview_config(&root, true),
+        ProtectionRegistry::marker_only(),
+        limits,
+        |entry| {
+            scored_paths.push(entry.path.clone());
+            let score = preview_score(entry, &registry, &engine);
+            // Consume the entire allowance inside scoring. This is a lower
+            // bound on work, not an assertion about scheduler responsiveness.
+            std::thread::sleep(limits.time_budget);
+            score
+        },
+        |_, _| true,
+        0,
+        |_| false,
+    )
+    .unwrap();
+    assert_eq!(preview.budget_stop, Some(CleanupWalkStop::TimeBudget));
+    assert_eq!(preview.scanned_entries, 1);
+    assert_eq!(preview.opaque_pruned_dirs, 1);
+    let rows: Vec<_> = preview.rows.collect();
+    assert_eq!(
+        scored_paths.len(),
+        1,
+        "expired scoring cannot start another candidate"
+    );
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].0.path, scored_paths[0]);
+    assert_eq!(rows[0].2, WalkRejection::Admitted);
+    assert!(!rows[0].0.ledger.summary.is_empty());
+    assert!(!rows[0].0.ledger.terms.is_empty());
+    for path in &paths {
+        assert_eq!(fs::read(path.join("artifact.bin")).unwrap(), PAYLOAD);
+    }
+}
+
+#[test]
 fn bounded_cleanup_walk_holds_unseen_subtrees_without_losing_completed_coverage() {
     let temp = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(temp.path()).unwrap();

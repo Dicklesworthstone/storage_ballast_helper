@@ -869,11 +869,12 @@ struct EmergencyArgs {
     /// only age floor it has.
     #[arg(long, default_value_t = 5, value_name = "MINUTES")]
     min_age: u64,
-    /// Limit emergency directory discovery to this many seconds. Blocking
-    /// filesystem calls may outlast the budget; incomplete subtrees are kept.
+    /// Limit emergency discovery and scoring to this many seconds. A running
+    /// filesystem or scoring operation may outlast the budget; incomplete
+    /// subtrees are kept.
     #[arg(long, default_value_t = 60, value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(1..))]
     scan_budget_secs: u64,
-    /// Limit directory observations retained for emergency scoring. Incomplete
+    /// Limit directory observations processed for emergency scoring. Incomplete
     /// subtrees are kept; narrow PATH or raise this limit to continue discovery.
     #[arg(long, default_value_t = 100_000, value_name = "COUNT", value_parser = clap::value_parser!(u64).range(1..))]
     max_scan_entries: u64,
@@ -22426,88 +22427,107 @@ fn run_emergency(cli: &Cli, args: &EmergencyArgs) -> Result<(), CliError> {
             .collect::<HashSet<_>>(),
         opaque_pruning: matches!(config.scanner.engine, ScannerEngineMode::V2),
     };
-    let walk = match CleanupWalk::collect_bounded(
-        walker_config,
-        protection,
-        CleanupWalkLimits {
-            max_entries: max_scan_entries,
-            time_budget: Duration::from_secs(args.scan_budget_secs),
-        },
-    ) {
-        Ok(walk) => walk,
-        Err(error) => {
-            return finish_before_plan(
-                &quarantine,
-                &ballast,
-                &recovery_goals(),
-                Some(("scan", CliError::Runtime(error.to_string()))),
-            );
-        }
-    };
-    let entries = &walk.entries;
-    let dir_count = entries.len();
-
-    // Collect active-reference evidence lazily so tiny emergency candidates do
-    // not force a global process/fd/mmap probe.
-    let active_reference_scan = active_reference_scan_config(&config);
-    let mut open_paths = None;
-    let mut active_reference_index = None;
-
-    // Classify and score using default weights; the age floor is the flag's,
-    // since no config is read.
-    let registry = ArtifactPatternRegistry::default();
-    warn_visibility_gap("emergency");
-    let engine = ScoringEngine::from_config(&config.scoring, args.min_age);
     let sacred_paths = configured_sacred_paths(&config, platform.as_ref());
-    let now = SystemTime::now();
+    let (admitted, dir_count, budget_stop) = {
+        // Collect active-reference evidence lazily so tiny emergency candidates do
+        // not force a global process/fd/mmap probe. Release these snapshots before
+        // confirmation and execution, which renews its own evidence.
+        let active_reference_scan = active_reference_scan_config(&config);
+        let mut open_paths = None;
+        let mut active_reference_index = None;
 
-    let scored: Vec<WalkScore> = entries
-        .iter()
-        .filter_map(|entry| {
-            // As `sbh scan` and the daemon walk classify (bd-10yj).
-            let (mut candidate, cheap_score, reference_size) = nominate_cli_entry(
-                entry,
-                &registry,
-                &engine,
-                now,
-                0.8,
-                config.scoring.min_score,
-            )?;
-            if (!cheap_score.vetoed && cheap_score.total_score >= config.scoring.min_score)
-                || entry.is_source_container(&candidate.classification)
-            {
-                candidate.is_open = open_status_for_candidate(
-                    &mut open_paths,
-                    &root_paths,
-                    active_reference_scan,
-                    &entry.path,
-                    reference_size,
-                    candidate.classification.category,
+        // Classify and score using default weights; the age floor is the flag's,
+        // since no config is read.
+        let registry = ArtifactPatternRegistry::default();
+        warn_visibility_gap("emergency");
+        let engine = ScoringEngine::from_config(&config.scoring, args.min_age);
+        let now = SystemTime::now();
+
+        let CleanupPreview {
+            scanned_entries: dir_count,
+            budget_stop,
+            rows,
+            ..
+        } = match CleanupWalk::stream_preview_ranked_bounded(
+            walker_config,
+            protection,
+            CleanupWalkLimits {
+                max_entries: max_scan_entries,
+                time_budget: Duration::from_secs(args.scan_budget_secs),
+            },
+            |entry| {
+                // As `sbh scan` and the daemon walk classify (bd-10yj).
+                let (mut candidate, cheap_score, reference_size) = nominate_cli_entry(
+                    entry,
+                    &registry,
+                    &engine,
+                    now,
+                    0.8,
+                    config.scoring.min_score,
+                )?;
+                if (!cheap_score.vetoed && cheap_score.total_score >= config.scoring.min_score)
+                    || entry.is_source_container(&candidate.classification)
+                {
+                    candidate.is_open = open_status_for_candidate(
+                        &mut open_paths,
+                        &root_paths,
+                        active_reference_scan,
+                        &entry.path,
+                        reference_size,
+                        candidate.classification.category,
+                    );
+                    let (active_references, _) = active_references_for_candidate(
+                        &mut active_reference_index,
+                        &root_paths,
+                        active_reference_scan,
+                        &entry.path,
+                        Some(entry.metadata.identity()),
+                        reference_size,
+                        candidate.classification.category,
+                    );
+                    candidate.active_references = active_references;
+                }
+                let (observation, _) = score_candidate_with_deferred_sacred_check(
+                    entry,
+                    &engine,
+                    &candidate,
+                    0.8,
+                    &sacred_paths,
+                    |base_score| {
+                        !base_score.vetoed && base_score.total_score >= config.scoring.min_score
+                    },
                 );
-                let (active_references, _) = active_references_for_candidate(
-                    &mut active_reference_index,
-                    &root_paths,
-                    active_reference_scan,
-                    &entry.path,
-                    Some(entry.metadata.identity()),
-                    reference_size,
-                    candidate.classification.category,
+                Some((observation, ()))
+            },
+            // Preserve below-threshold/Keep rows for the executor's typed skip
+            // accounting, along with every eligible Delete or Review candidate.
+            |_, held| !held,
+            0,
+            |_| false,
+        ) {
+            Ok(preview) => preview,
+            Err(error) => {
+                return finish_before_plan(
+                    &quarantine,
+                    &ballast,
+                    &recovery_goals(),
+                    Some(("scan", CliError::Runtime(error.to_string()))),
                 );
-                candidate.active_references = active_references;
             }
-            let (observation, _) = score_candidate_with_deferred_sacred_check(
-                entry,
-                &engine,
-                &candidate,
-                0.8,
-                &sacred_paths,
-                |base_score| {
-                    !base_score.vetoed && base_score.total_score >= config.scoring.min_score
-                },
-            );
-            Some(observation)
-        })
-        .collect();
+        };
+        // Every receipt contributes its veto and alias evidence before direct
+        // veto details are discarded. All covered non-vetoed scores reach the
+        // executor so its refusal accounting and decision ledgers are preserved.
+        let admitted = rows
+            .filter_map(|(score, (), reason)| (reason == WalkRejection::Admitted).then_some(score))
+            .filter(|candidate| {
+                !retained_scopes.iter().any(|(scope, identity)| {
+                    scope.starts_with(&candidate.path) || candidate.identity == Some(*identity)
+                })
+            })
+            .collect();
+        (admitted, dir_count, budget_stop)
+    };
 
     let scan_elapsed = start.elapsed();
 
@@ -22536,17 +22556,6 @@ fn run_emergency(cli: &Cli, args: &EmergencyArgs) -> Result<(), CliError> {
             unlink_receipts.unlink(candidate, metadata, attempt_id, outcome);
         },
     );
-    // A child or alias can carry the veto that protects a whole deletion scope.
-    // Admit the complete walk before applying emergency Review eligibility.
-    let admitted = walk
-        .admit_walk_scores(scored)
-        .into_iter()
-        .filter(|candidate| {
-            !retained_scopes.iter().any(|(scope, identity)| {
-                scope.starts_with(&candidate.path) || candidate.identity == Some(*identity)
-            })
-        })
-        .collect();
     let plan = executor.plan(admitted);
 
     if plan.candidates.is_empty() {
@@ -22569,7 +22578,7 @@ fn run_emergency(cli: &Cli, args: &EmergencyArgs) -> Result<(), CliError> {
             &receipts,
             dir_count,
             scan_elapsed,
-            walk.budget_stop,
+            budget_stop,
             &goals,
             None,
         );
@@ -22626,7 +22635,7 @@ fn run_emergency(cli: &Cli, args: &EmergencyArgs) -> Result<(), CliError> {
         &receipts,
         dir_count,
         scan_elapsed,
-        walk.budget_stop,
+        budget_stop,
         &goals,
         confirmation_error.map(|error| ("deletion confirmation", error)),
     )
