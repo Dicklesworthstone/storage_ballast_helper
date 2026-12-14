@@ -196,6 +196,60 @@ fn output_is_top_bounded_and_preserves_native_names() {
 }
 
 #[test]
+fn wide_nested_trees_preserve_byte_totals_depth_and_native_tie_order() {
+    use std::os::unix::ffi::OsStringExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let mut expected = Vec::new();
+    // The first two spellings collide under lossy display, so output ranking
+    // must compare native bytes. Each tree has both pending siblings and a
+    // second directory level; breadth must not consume the depth allowance.
+    for name in [b"agent-\xff".as_slice(), b"agent-\xfe", b"agent-z"] {
+        let tree = root.join(OsString::from_vec(name.to_vec()));
+        let descendants = tree.join("nested/outputs");
+        fs::create_dir_all(&descendants).unwrap();
+        let mut files = 0;
+        for index in 0..128 {
+            let file = descendants.join(format!("result-{index:03}"));
+            fs::write(&file, [7_u8; 4096]).unwrap();
+            files += fs::metadata(file).unwrap().blocks() * 512;
+        }
+        // Directory allocation may grow while children are added.
+        let directories = [&tree, &tree.join("nested"), &descendants]
+            .into_iter()
+            .map(|path| fs::metadata(path).unwrap().blocks() * 512)
+            .sum::<u64>();
+        expected.push((tree, directories + files));
+    }
+    expected.sort_by(|(left, left_bytes), (right, right_bytes)| {
+        right_bytes.cmp(left_bytes).then_with(|| left.cmp(right))
+    });
+    let report = inspect(
+        &mount(&root),
+        AttributionLimits {
+            max_depth: 3,
+            top: 2,
+            ..Default::default()
+        },
+        1000,
+        deadline(),
+    );
+    assert!(report.complete, "{report:?}");
+    assert_eq!(report.entries_examined, 3 * (3 + 128));
+    assert_eq!(report.entries.len(), 2);
+    for (entry, (path, bytes)) in report.entries.iter().zip(expected) {
+        assert_eq!(entry.observed_allocated_bytes, bytes);
+        assert_eq!(
+            entry.native_path_hex,
+            crate::core::hex_lower(path.as_os_str().as_encoded_bytes())
+        );
+        assert!(entry.complete);
+        assert_eq!(entry.idle_hours, Some(0));
+    }
+}
+
+#[test]
 fn a_future_mtime_never_becomes_a_zero_hour_idle_claim() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();

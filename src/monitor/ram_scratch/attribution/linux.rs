@@ -17,6 +17,79 @@ use super::{AttributionLimits, MountAttribution, ScratchEntry, ScratchMount, una
 
 const MAX_ISSUES: usize = 8;
 
+/// Keep pending child names relative to their one traversal prefix.
+/// Expanding a wide directory into full paths retains that prefix once per
+/// child, precisely when this report is observing a host short of RAM. The
+/// stack is bounded by the depth limit; sorted names preserve the attribution
+/// order, including which top-level entry receives a shared inode's blocks.
+struct PendingDirectory {
+    relative: PathBuf,
+    depth: usize,
+    names: std::vec::IntoIter<OsString>,
+}
+
+struct PendingEntries {
+    first: Option<PathBuf>,
+    directories: Vec<PendingDirectory>,
+}
+
+impl PendingEntries {
+    fn new(relative: &Path) -> Self {
+        Self {
+            first: Some(relative.to_owned()),
+            directories: Vec::new(),
+        }
+    }
+
+    fn descend(&mut self, relative: &Path, depth: usize, names: Vec<OsString>) {
+        if !names.is_empty() {
+            self.directories.push(PendingDirectory {
+                relative: relative.to_owned(),
+                depth: depth + 1,
+                names: names.into_iter(),
+            });
+        }
+    }
+
+    fn pop_next(&mut self) -> Option<(PathBuf, usize)> {
+        if let Some(first) = self.first.take() {
+            return Some((first, 0));
+        }
+        loop {
+            let directory = self.directories.last_mut()?;
+            if let Some(name) = directory.names.next() {
+                return Some((directory.relative.join(name), directory.depth));
+            }
+            self.directories.pop();
+        }
+    }
+}
+
+/// Retain only the top entries' native relative paths. Display strings and
+/// their doubled-size hex representation are materialized once, after ranking,
+/// instead of allocating them for every child of a busy scratch mount.
+struct RankedEntry {
+    relative: PathBuf,
+    owner_uid: u32,
+    bytes: u64,
+    complete: bool,
+    idle_hours: Option<u64>,
+}
+
+impl RankedEntry {
+    fn into_report(self, root: &Path) -> ScratchEntry {
+        let full = root.join(self.relative);
+        ScratchEntry {
+            path: full.to_string_lossy().into_owned(),
+            native_path_hex: crate::core::hex_lower(full.as_os_str().as_encoded_bytes()),
+            owner_uid: self.owner_uid,
+            observed_allocated_bytes: self.bytes,
+            complete: self.complete,
+            idle_hours: self.idle_hours,
+        }
+    }
+}
+
 struct Probe {
     root: BeneathDirectory,
     device: u64,
@@ -24,7 +97,9 @@ struct Probe {
     examined: usize,
     deadline: Instant,
     max_depth: usize,
-    seen: BTreeSet<(u64, u64)>,
+    // Every admitted metadata record is checked against the pinned device
+    // first. Storing that same device alongside every inode doubles the keys.
+    seen: BTreeSet<u64>,
     mount_boundaries: usize,
     symlinks: usize,
     issues: Vec<String>,
@@ -107,8 +182,8 @@ impl Probe {
         let mut complete = true;
         let mut newest = newest_time(metadata);
         let initial = (metadata.dev(), metadata.ino());
-        let mut pending = vec![(relative.to_path_buf(), 0_usize)];
-        while let Some((relative, depth)) = pending.pop() {
+        let mut pending = PendingEntries::new(relative);
+        while let Some((relative, depth)) = pending.pop_next() {
             if let Err(error) = self.budget() {
                 self.issue(error.to_string());
                 complete = false;
@@ -149,7 +224,7 @@ impl Probe {
                 continue;
             }
             newest = newest.max(newest_time(&metadata));
-            if !self.seen.insert((metadata.dev(), metadata.ino())) {
+            if !self.seen.insert(metadata.ino()) {
                 // An alias observed elsewhere is not a second allocation and
                 // cannot establish this path's complete descendant history.
                 complete = false;
@@ -196,12 +271,7 @@ impl Probe {
             match self.names(&directory) {
                 Ok((names, all_names)) => {
                     complete &= all_names;
-                    pending.extend(
-                        names
-                            .into_iter()
-                            .rev()
-                            .map(|name| (relative.join(name), depth + 1)),
-                    );
+                    pending.descend(&relative, depth, names);
                 }
                 Err(error) => {
                     complete = false;
@@ -298,7 +368,7 @@ pub(super) fn inspect(
         Ok(result) => result,
         Err(error) => return unavailable(mount, &format!("cannot enumerate mount: {error}")),
     };
-    let mut entries = Vec::new();
+    let mut entries = Vec::<RankedEntry>::new();
     for name in names {
         if probe.budget().is_err() {
             complete = false;
@@ -324,22 +394,26 @@ pub(super) fn inspect(
         let owner_uid = metadata.uid();
         let (bytes, entry_complete, idle_hours) = probe.entry(&relative, &metadata);
         complete &= entry_complete;
-        let full = path.join(&relative);
-        entries.push(ScratchEntry {
-            path: full.to_string_lossy().into_owned(),
-            native_path_hex: crate::core::hex_lower(full.as_os_str().as_encoded_bytes()),
+        let entry = RankedEntry {
+            relative,
             owner_uid,
-            observed_allocated_bytes: bytes,
+            bytes,
             complete: entry_complete,
             idle_hours,
+        };
+        // Hex encoding preserves native byte order, and every candidate has
+        // the same mount prefix. Ranking relative bytes therefore keeps the
+        // previous tie break without materializing either output spelling.
+        let position = entries.partition_point(|other| {
+            other.bytes > entry.bytes
+                || (other.bytes == entry.bytes
+                    && other.relative.as_os_str().as_encoded_bytes()
+                        <= entry.relative.as_os_str().as_encoded_bytes())
         });
-        // Output stays bounded even if a mount has many immediate children.
-        entries.sort_by(|a, b| {
-            b.observed_allocated_bytes
-                .cmp(&a.observed_allocated_bytes)
-                .then_with(|| a.native_path_hex.cmp(&b.native_path_hex))
-        });
-        entries.truncate(limits.top);
+        if position < limits.top {
+            entries.insert(position, entry);
+            entries.truncate(limits.top);
+        }
     }
     if !probe
         .root
@@ -357,7 +431,10 @@ pub(super) fn inspect(
         entries_examined: probe.examined,
         mount_boundaries_skipped: probe.mount_boundaries,
         symlinks_skipped: probe.symlinks,
-        entries,
+        entries: entries
+            .into_iter()
+            .map(|entry| entry.into_report(path))
+            .collect(),
         issues: probe.issues,
     }
 }
