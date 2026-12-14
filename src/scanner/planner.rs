@@ -18,6 +18,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
+use std::hash::{BuildHasher, RandomState};
 use std::path::Path;
 
 use crate::scanner::scoring::CandidacyScore;
@@ -104,6 +105,96 @@ impl<'a> From<&'a CandidacyScore> for SafetyObservation<'a> {
     }
 }
 
+/// A wide scan can have hundreds of thousands of distinct directory
+/// identities but very few aliases. Only a repeated identity can connect
+/// two paths. First find hash slots visited at least twice, then replay
+/// the same observations and compare full identities in those slots.
+/// A collision costs an extra map entry and cannot establish an alias.
+pub(super) struct IdentityPaths<'a> {
+    repeated: Option<RepeatedSlots>,
+    first: HashMap<FsIdentity, &'a Path>,
+}
+
+struct RepeatedSlots {
+    hash: RandomState,
+    words: Vec<u64>,
+}
+
+impl RepeatedSlots {
+    fn collect<'a>(rows: impl Iterator<Item = SafetyObservation<'a>>, words: usize) -> Self {
+        debug_assert!(words.is_power_of_two());
+        let mut seen = vec![0_u64; words];
+        let mut repeated = Self {
+            hash: RandomState::new(),
+            words: vec![0; words],
+        };
+        for identity in rows.filter_map(|row| row.identity) {
+            let (word, bit) = repeated.slot(identity);
+            repeated.words[word] |= seen[word] & bit;
+            seen[word] |= bit;
+        }
+        repeated
+    }
+
+    fn slot(&self, identity: FsIdentity) -> (usize, u64) {
+        // Both passes use the same low bits, including on 32-bit hosts.
+        #[allow(clippy::cast_possible_truncation)]
+        let hash = self.hash.hash_one(identity) as usize;
+        ((hash >> 6) & (self.words.len() - 1), 1 << (hash & 63))
+    }
+
+    fn contains(&self, identity: FsIdentity) -> bool {
+        let (word, bit) = self.slot(identity);
+        self.words[word] & bit != 0
+    }
+}
+
+impl<'a> IdentityPaths<'a> {
+    /// The iterator must replay the same snapshot, without new filesystem
+    /// observations. Its size hint only affects allocation and speed.
+    pub(super) fn new(
+        rows: &(impl Iterator<Item = SafetyObservation<'a>> + Clone),
+        capacity: usize,
+    ) -> Self {
+        const MIN_ROWS: usize = 4096;
+        const MAX_WORDS: usize = 128 * 1024;
+        let count = rows.size_hint().0;
+        if count < MIN_ROWS {
+            return Self {
+                repeated: None,
+                first: HashMap::with_capacity(capacity),
+            };
+        }
+        // Aim for 16 bits per observation per bitmap, capped at 1 MiB
+        // each. The seen bitmap dies before the exact map is allocated.
+        let words = count.div_ceil(4).min(MAX_WORDS).next_power_of_two();
+        let repeated = RepeatedSlots::collect(rows.clone(), words);
+        let slots: usize = repeated
+            .words
+            .iter()
+            .map(|word| word.count_ones() as usize)
+            .sum();
+        Self {
+            repeated: Some(repeated),
+            first: HashMap::with_capacity(capacity.min(2 * slots)),
+        }
+    }
+
+    /// Return the first spelling only when this is a different spelling
+    /// of that exact identity, including its device and entry kind.
+    pub(super) fn other_path(&mut self, identity: FsIdentity, path: &'a Path) -> Option<&'a Path> {
+        if self
+            .repeated
+            .as_ref()
+            .is_some_and(|slots| !slots.contains(identity))
+        {
+            return None;
+        }
+        let previous = *self.first.entry(identity).or_insert(path);
+        (previous != path).then_some(previous)
+    }
+}
+
 fn has_path_aliases<'a>(candidates: impl IntoIterator<Item = SafetyObservation<'a>>) -> bool {
     let mut identities: HashMap<FsIdentity, &Path> = HashMap::new();
     for candidate in candidates {
@@ -159,12 +250,11 @@ pub(crate) fn rejected_with_evidence<'a>(
     // between a scored candidate and an earlier observation. Inspect both.
     // Queries usually repeat walk entries. Reserve for the evidence alone
     // to avoid both a double count and overlapping tables during growth.
-    let mut identities: HashMap<FsIdentity, &Path> = HashMap::with_capacity(evidence.size_hint().0);
+    let mut identities = IdentityPaths::new(&all, evidence.size_hint().0);
     let mut aliases = HashSet::new();
     for row in all.clone() {
         if let Some(id) = row.identity
-            && let Some(previous) = identities.insert(id, row.path)
-            && previous != row.path
+            && identities.other_path(id, row.path).is_some()
         {
             aliases.insert(id);
         }
@@ -887,6 +977,73 @@ mod tests {
         assert!(has_path_aliases(
             candidates.iter().map(SafetyObservation::from)
         ));
+    }
+
+    #[test]
+    fn colliding_slots_never_make_distinct_objects_aliases() {
+        let names: Vec<_> = (0..128)
+            .map(|n| PathBuf::from(format!("/tree/{n}")))
+            .collect();
+        let rows = names
+            .iter()
+            .zip(1_u64..)
+            .map(|(path, inode)| SafetyObservation {
+                path,
+                identity: Some(FsIdentity {
+                    device_id: 7,
+                    inode,
+                    kind: FsEntryKind::Directory,
+                }),
+                vetoed: false,
+            });
+        let mut alias = rows.clone().next().unwrap();
+        alias.path = Path::new("/other");
+        // One word has only 64 slots for 128 distinct bindings. Force
+        // collisions regardless of the seed, then observe a real alias.
+        let repeated = RepeatedSlots::collect(rows.clone().chain([alias]), 1);
+        let mut paths = IdentityPaths {
+            repeated: Some(repeated),
+            first: HashMap::new(),
+        };
+        for row in rows {
+            assert!(paths.other_path(row.identity.unwrap(), row.path).is_none());
+        }
+        assert!(
+            paths.first.len() > 1,
+            "colliding bindings need exact comparisons"
+        );
+        assert_eq!(
+            paths.other_path(alias.identity.unwrap(), alias.path),
+            Some(names[0].as_path())
+        );
+    }
+
+    #[test]
+    fn large_pass_detects_a_late_alias_between_query_and_evidence() {
+        let queries = [
+            candidate("/mirror", 10, Some((7, 1))),
+            candidate("/mirror/held/deep", 5, None),
+            candidate("/mirror/safe", 5, None),
+            candidate("/unrelated", 1, Some((8, 1))),
+        ];
+        let evidence = [
+            veto(candidate("/original/held", 1, None)),
+            candidate("/original", 10, Some((7, 1))),
+        ];
+        let unrelated = (1..=8192_u64).map(|inode| SafetyObservation {
+            path: Path::new("/other"),
+            identity: Some(FsIdentity {
+                device_id: 9,
+                inode,
+                kind: FsEntryKind::Directory,
+            }),
+            vetoed: false,
+        });
+        let all = unrelated.chain(evidence.iter().map(SafetyObservation::from));
+        assert_eq!(
+            rejected_with_evidence(queries.iter().map(SafetyObservation::from), all),
+            [true, true, false, false]
+        );
     }
 
     #[test]

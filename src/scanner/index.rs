@@ -22,7 +22,7 @@ use crate::scanner::patterns::{
     ArtifactCategory, ArtifactClassification, OpaqueTreeClassification, OpaqueTreeDisposition,
     StructuralSignals,
 };
-use crate::scanner::planner::{SafetyObservation, hard_veto, rejected_scopes};
+use crate::scanner::planner::{IdentityPaths, SafetyObservation, hard_veto, rejected_scopes};
 use crate::scanner::scoring::{
     CandidacyScore, DecisionAction, DecisionOutcome, EvidenceLedger, ScoreFactors,
 };
@@ -781,19 +781,20 @@ impl ScannerCandidateIndex {
     /// an observed identity bridge. A bridge is evidence, not a nomination.
     pub(crate) fn remember_pass_safety<'a>(
         &mut self,
-        observations: impl IntoIterator<Item = SafetyObservation<'a>>,
+        observations: impl IntoIterator<Item = SafetyObservation<'a>, IntoIter: Clone>,
     ) -> bool {
         let observations = observations.into_iter();
-        let mut first = std::collections::HashMap::with_capacity(observations.size_hint().0);
+        let mut first = IdentityPaths::new(&observations, observations.size_hint().0);
         let mut dirty = false;
         let mut unbound = Vec::new();
         for row in observations {
-            let Some(identity) = row.identity.map(IndexedIdentity::from) else {
+            let Some(binding) = row.identity else {
                 if row.vetoed {
                     unbound.push(row.path);
                 }
                 continue;
             };
+            let identity = IndexedIdentity::from(binding);
             if row.vetoed {
                 if !self.mark_observed_veto(row.path, identity) {
                     unbound.push(row.path);
@@ -804,8 +805,9 @@ impl ScannerCandidateIndex {
             if identity.kind != IndexedEntryKind::Directory {
                 continue;
             }
-            let earlier = first.entry(identity).or_insert(row.path);
-            if *earlier != row.path {
+            // Only the comparison within this pass can skip singletons.
+            // A lone observation can still alias a persisted nomination.
+            if let Some(earlier) = first.other_path(binding, row.path) {
                 dirty |= self.remember_bridge(earlier, identity);
                 dirty |= self.remember_bridge(row.path, identity);
             } else if self
@@ -1510,6 +1512,62 @@ mod tests {
                 .is_empty(),
             "stale alternate metadata requires a fresh walk"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn large_pass_keeps_late_aliases_persisted_bridges_and_singleton_vetoes() {
+        fn observation(path: &Path, vetoed: bool) -> SafetyObservation<'_> {
+            SafetyObservation {
+                path,
+                identity: Some(identity_from_metadata(&fs::symlink_metadata(path).unwrap()).into()),
+                vetoed,
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real");
+        let mirror = tmp.path().join("mirror");
+        let fresh = real.join("fresh");
+        let persisted = real.join("persisted");
+        fs::create_dir_all(&fresh).unwrap();
+        fs::create_dir_all(&persisted).unwrap();
+        std::os::unix::fs::symlink(&real, &mirror).unwrap();
+        let fresh_alias = mirror.join("fresh");
+        let persisted_alias = mirror.join("persisted");
+        let hold = persisted_alias.join("hold");
+        fs::create_dir(&hold).unwrap();
+        let mut index = ScannerCandidateIndex::new(context("wide-pass"));
+        index.upsert(observed_record(&persisted, CandidateSafetyState::Safe));
+        assert_eq!(index.ranked_records(UNIX_EPOCH, 2).len(), 1);
+
+        let first = observation(&fresh, false);
+        let other_device = first.identity.unwrap().device_id.wrapping_add(1);
+        let unrelated = (1..=8192_u64).map(|inode| SafetyObservation {
+            path: tmp.path(),
+            identity: Some(FsIdentity {
+                device_id: other_device,
+                inode,
+                kind: FsEntryKind::Directory,
+            }),
+            vetoed: false,
+        });
+        // Only fresh has a repeated identity in this pass. The singleton
+        // persisted_alias still connects the hold to the old nomination.
+        let rows = std::iter::once(first).chain(unrelated).chain([
+            observation(&persisted_alias, false),
+            observation(&hold, true),
+            observation(&fresh_alias, false),
+        ]);
+        assert!(index.remember_pass_safety(rows));
+        assert_eq!(index.len(), 3);
+        assert_eq!(index.aliases.len(), 2);
+        assert_eq!(
+            index.aliases[&fresh_alias].identity,
+            IndexedIdentity::from(first.identity.unwrap())
+        );
+        assert!(index.aliases.contains_key(&persisted_alias));
+        assert!(index.ranked_records(UNIX_EPOCH, 2).is_empty());
     }
 
     #[cfg(unix)]
