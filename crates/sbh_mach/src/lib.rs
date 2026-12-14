@@ -15,7 +15,7 @@ pub use process_paths::{
 };
 
 mod regions;
-pub use regions::proc_pid_next_mapped_region;
+pub use regions::{ProcessGeneration, proc_pid_generation, proc_pid_next_mapped_region};
 
 pub mod fsevents;
 

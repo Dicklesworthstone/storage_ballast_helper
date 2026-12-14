@@ -15,8 +15,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use super::{macos_process_path_variants, observed_process_path_under_root, region_protection};
-use crate::platform::macos::libproc::{proc_listpids_safe, proc_pidinfo_task_all};
+use crate::platform::macos::libproc::proc_listpids_safe;
 use crate::platform::types::{MappedRegion, OPEN_FILES_MAX_PIDS};
+use sbh_mach::ProcessGeneration;
 
 const SCAN_TIME: Duration = Duration::from_secs(30);
 const MAX_QUERIES: usize = 262_144;
@@ -25,6 +26,9 @@ const MAX_REGIONS: usize = 65_536;
 const MAX_ROOTS: usize = 4096;
 const MAX_PATH_BYTES: usize = 8192;
 const MAX_RETAINED_BYTES: usize = 8 * 1024 * 1024;
+// A changed process can settle after exec. Restart its entire observation,
+// without renewing any native-query allowance or the sweep's deadline.
+const MAX_GENERATION_RESTARTS: usize = 2;
 static PROBE_BUSY: OnceLock<Arc<AtomicBool>> = OnceLock::new();
 
 #[derive(Clone, Copy)]
@@ -60,7 +64,7 @@ struct Region {
 
 trait ProcessAccess {
     fn pids(&self) -> io::Result<Vec<i32>>;
-    fn identity(&self, pid: i32) -> io::Result<(u64, u64)>;
+    fn identity(&self, pid: i32) -> io::Result<ProcessGeneration>;
     fn next(&self, pid: i32, address: u64) -> io::Result<Option<Region>>;
     fn now(&self) -> Instant;
 }
@@ -83,12 +87,8 @@ impl ProcessAccess for NativeProcesses {
         Ok(pids)
     }
 
-    fn identity(&self, pid: i32) -> io::Result<(u64, u64)> {
-        let info = proc_pidinfo_task_all(pid)?;
-        if u32::try_from(pid).ok() != Some(info.pbsd.pbi_pid.0) {
-            return Err(invalid("mapping process identity changed"));
-        }
-        Ok((info.pbsd.pbi_start_tvsec, info.pbsd.pbi_start_tvusec))
+    fn identity(&self, pid: i32) -> io::Result<ProcessGeneration> {
+        sbh_mach::proc_pid_generation(pid)
     }
 
     fn next(&self, pid: i32, address: u64) -> io::Result<Option<Region>> {
@@ -130,6 +130,106 @@ fn valid_mapping_path(path: &Path) -> bool {
         && path.file_name().is_some()
         && bytes.len() <= MAX_PATH_BYTES
         && !bytes.contains(&0)
+}
+
+#[derive(Default)]
+struct MappingInventory {
+    regions: Vec<MappedRegion>,
+    queries: usize,
+    bytes: usize,
+}
+
+impl MappingInventory {
+    /// A generation transition invalidates this process's whole address walk:
+    /// the new executable can map a file below the cursor we already passed.
+    #[allow(clippy::too_many_lines)]
+    fn observe_process(
+        &mut self,
+        access: &impl ProcessAccess,
+        pid: i32,
+        roots: &[PathBuf],
+        limits: Limits,
+        check_time: &impl Fn() -> io::Result<()>,
+    ) -> io::Result<()> {
+        let first = self.regions.len();
+        let bytes_before = self.bytes;
+        let mut per_pid = 0;
+        for _ in 0..=MAX_GENERATION_RESTARTS {
+            check_time()?;
+            let before = match access.identity(pid) {
+                Ok(identity) => identity,
+                Err(error) if exited(&error) => return Ok(()),
+                Err(error) => return Err(error),
+            };
+            let mut address = 0;
+            let mut gone = false;
+            loop {
+                check_time()?;
+                if self.queries >= limits.queries || per_pid >= limits.per_pid {
+                    return Err(exhausted(
+                        "mapping query budget exhausted before termination",
+                    ));
+                }
+                self.queries += 1;
+                per_pid += 1;
+                let region = match access.next(pid, address) {
+                    Ok(Some(region)) => region,
+                    Ok(None) => break,
+                    Err(error) if exited(&error) => {
+                        gone = true;
+                        break;
+                    }
+                    Err(error) => return Err(error),
+                };
+                let end = region
+                    .start
+                    .checked_add(region.size)
+                    .filter(|end| region.size > 0 && region.start >= address && *end > address)
+                    .ok_or_else(|| {
+                        invalid("mapping range overflowed, overlapped or failed to advance")
+                    })?;
+                if !valid_mapping_path(&region.path) {
+                    return Err(invalid("mapping pathname was unavailable or malformed"));
+                }
+                // Validate all records, including those outside requested roots.
+                if let Some(path) = observed_process_path_under_root(&region.path, roots) {
+                    let needed = path.as_os_str().as_encoded_bytes().len().saturating_add(3);
+                    if self.regions.len() >= limits.regions
+                        || needed > limits.bytes.saturating_sub(self.bytes)
+                    {
+                        return Err(exhausted("mapping result budget exhausted"));
+                    }
+                    self.bytes += needed;
+                    self.regions.push(MappedRegion {
+                        pid,
+                        path,
+                        start_address: Some(region.start),
+                        end_address: Some(end),
+                        protection: Some(region_protection(region.protection)),
+                    });
+                }
+                address = end;
+            }
+            check_time()?;
+            if !gone {
+                match access.identity(pid) {
+                    Ok(after) if after == before => return Ok(()),
+                    Err(error) if exited(&error) => gone = true,
+                    Err(error) => return Err(error),
+                    Ok(_) => {}
+                }
+            }
+            // Neither a dead process nor a changed image may publish an earlier
+            // attempt's records. Only retained bytes are refunded: native work
+            // already performed still counts against every attempt's budget.
+            self.regions.truncate(first);
+            self.bytes = bytes_before;
+            if gone {
+                return Ok(());
+            }
+        }
+        Err(invalid("process kept changing during mapping inspection"))
+    }
 }
 
 /// Limits count attempted queries, including the terminal query, and are shared
@@ -175,9 +275,7 @@ fn collect_with(
     let pids = access.pids()?;
     let listed = pids.len();
     let mut visited = BTreeSet::new();
-    let mut regions = Vec::new();
-    let mut queries = 0_usize;
-    let mut bytes = 0_usize;
+    let mut inventory = MappingInventory::default();
     for (seen, pid) in pids.into_iter().enumerate() {
         progress.set((seen, listed, pid, access.now()));
         check_time()?;
@@ -190,75 +288,7 @@ fn collect_with(
         if pid < 0 {
             return Err(invalid("mapping inventory contained an invalid process id"));
         }
-        let before = match access.identity(pid) {
-            Ok(identity) => identity,
-            Err(error) if exited(&error) => continue,
-            Err(error) => return Err(error),
-        };
-        let first = regions.len();
-        let bytes_before = bytes;
-        let mut address = 0;
-        let mut per_pid = 0;
-        let mut gone = false;
-        loop {
-            check_time()?;
-            if queries >= limits.queries || per_pid >= limits.per_pid {
-                return Err(exhausted(
-                    "mapping query budget exhausted before termination",
-                ));
-            }
-            queries += 1;
-            per_pid += 1;
-            let region = match access.next(pid, address) {
-                Ok(Some(region)) => region,
-                Ok(None) => break,
-                Err(error) if exited(&error) => {
-                    gone = true;
-                    break;
-                }
-                Err(error) => return Err(error),
-            };
-            let end = region
-                .start
-                .checked_add(region.size)
-                .filter(|end| region.size > 0 && region.start >= address && *end > address)
-                .ok_or_else(|| {
-                    invalid("mapping range overflowed, overlapped or failed to advance")
-                })?;
-            if !valid_mapping_path(&region.path) {
-                return Err(invalid("mapping pathname was unavailable or malformed"));
-            }
-            // Validate all records, including those outside the requested roots.
-            if let Some(path) = observed_process_path_under_root(&region.path, roots) {
-                let needed = path.as_os_str().as_encoded_bytes().len().saturating_add(3);
-                if regions.len() >= limits.regions || needed > limits.bytes.saturating_sub(bytes) {
-                    return Err(exhausted("mapping result budget exhausted"));
-                }
-                bytes += needed;
-                regions.push(MappedRegion {
-                    pid,
-                    path,
-                    start_address: Some(region.start),
-                    end_address: Some(end),
-                    protection: Some(region_protection(region.protection)),
-                });
-            }
-            address = end;
-        }
-        check_time()?;
-        if !gone {
-            match access.identity(pid) {
-                Ok(after) if after == before => {}
-                Err(error) if exited(&error) => gone = true,
-                Err(error) => return Err(error),
-                Ok(_) => return Err(invalid("process changed during mapping inspection")),
-            }
-        }
-        if gone {
-            // Do not attribute a dead process's earlier records to a reused PID.
-            regions.truncate(first);
-            bytes = bytes_before;
-        }
+        inventory.observe_process(access, pid, roots, limits, &check_time)?;
         let took = access
             .now()
             .checked_duration_since(progress.get().3)
@@ -267,7 +297,7 @@ fn collect_with(
             slowest.set((took, pid));
         }
     }
-    regions.sort_by(|left, right| {
+    inventory.regions.sort_by(|left, right| {
         left.pid
             .cmp(&right.pid)
             .then_with(|| left.start_address.cmp(&right.start_address))
@@ -275,7 +305,7 @@ fn collect_with(
     });
     // Include empty inventories, the final native call and result ordering.
     check_time()?;
-    Ok(regions)
+    Ok(inventory.regions)
 }
 
 struct Admission(Arc<AtomicBool>);
@@ -387,7 +417,7 @@ pub(super) fn collect_pid(pid: i32, roots: &[PathBuf]) -> io::Result<Vec<MappedR
         fn pids(&self) -> io::Result<Vec<i32>> {
             Ok(vec![self.0])
         }
-        fn identity(&self, pid: i32) -> io::Result<(u64, u64)> {
+        fn identity(&self, pid: i32) -> io::Result<ProcessGeneration> {
             NativeProcesses.identity(pid)
         }
         fn next(&self, pid: i32, address: u64) -> io::Result<Option<Region>> {
@@ -411,6 +441,9 @@ mod tests {
     struct Fixture {
         pids: Vec<i32>,
         rows: BTreeMap<(i32, u64), Region>,
+        after_exec_rows: BTreeMap<(i32, u64), Region>,
+        exec_once: Option<i32>,
+        exec_churn: Option<i32>,
         fault: Option<(i32, &'static str, usize, i32)>,
         changed: Option<i32>,
         calls: RefCell<Vec<(i32, &'static str)>>,
@@ -427,6 +460,9 @@ mod tests {
                     ((41, 0), row("/scan/one/object", 4096)),
                     ((42, 0), row("/scan/two/object", 8192)),
                 ]),
+                after_exec_rows: BTreeMap::new(),
+                exec_once: None,
+                exec_churn: None,
                 fault: None,
                 changed: None,
                 calls: RefCell::new(Vec::new()),
@@ -450,12 +486,7 @@ mod tests {
         fn record(&self, pid: i32, field: &'static str) -> io::Result<usize> {
             self.calls.borrow_mut().push((pid, field));
             self.now.set(self.now.get() + self.step);
-            let nth = self
-                .calls
-                .borrow()
-                .iter()
-                .filter(|entry| **entry == (pid, field))
-                .count();
+            let nth = self.count(pid, field);
             if let Some((target, name, attempt, code)) = self.fault
                 && pid == target
                 && field == name
@@ -466,8 +497,26 @@ mod tests {
             Ok(nth)
         }
 
+        fn count(&self, pid: i32, field: &'static str) -> usize {
+            self.calls
+                .borrow()
+                .iter()
+                .filter(|entry| **entry == (pid, field))
+                .count()
+        }
+
         fn scan(&self, limits: Limits) -> io::Result<Vec<MappedRegion>> {
             collect_with(self, &[PathBuf::from("/scan")], limits)
+        }
+
+        fn execs_below_the_cursor() -> Self {
+            Self {
+                pids: vec![41],
+                rows: BTreeMap::from([((41, 0), row("/scan/old", 8192))]),
+                after_exec_rows: BTreeMap::from([((41, 0), row("/scan/new", 4096))]),
+                exec_once: Some(41),
+                ..Self::default()
+            }
         }
     }
 
@@ -477,13 +526,34 @@ mod tests {
             self.now.set(self.now.get() + self.discovery_time);
             Ok(self.pids.clone())
         }
-        fn identity(&self, pid: i32) -> io::Result<(u64, u64)> {
+        fn identity(&self, pid: i32) -> io::Result<ProcessGeneration> {
             let nth = self.record(pid, "identity")?;
-            Ok((100 + u64::from(self.changed == Some(pid) && nth > 1), 0))
+            let regions = self.count(pid, "region");
+            let exec_version = if self.exec_churn == Some(pid) {
+                i32::try_from(regions).unwrap()
+            } else {
+                i32::from(self.exec_once == Some(pid) && regions > 0)
+            };
+            Ok(ProcessGeneration {
+                // Keep reusing the PID on every identity read: one settled
+                // transition can recover, persistent changes must still fail.
+                unique_id: 100
+                    + if self.changed == Some(pid) {
+                        u64::try_from(nth).unwrap()
+                    } else {
+                        0
+                    },
+                exec_version,
+            })
         }
         fn next(&self, pid: i32, address: u64) -> io::Result<Option<Region>> {
-            self.record(pid, "region")?;
-            Ok(self.rows.get(&(pid, address)).cloned())
+            let nth = self.record(pid, "region")?;
+            let rows = if self.exec_once == Some(pid) && nth > 1 {
+                &self.after_exec_rows
+            } else {
+                &self.rows
+            };
+            Ok(rows.get(&(pid, address)).cloned())
         }
         fn now(&self) -> Instant {
             self.now.get()
@@ -565,6 +635,100 @@ mod tests {
             fixture.scan(Limits::default()).unwrap_err().kind(),
             io::ErrorKind::InvalidData
         );
+    }
+
+    #[test]
+    fn exec_restarts_at_zero_and_discards_the_previous_images_regions() {
+        let fixture = Fixture::execs_below_the_cursor();
+        let found = fixture
+            .scan(Limits {
+                regions: 1,
+                bytes: "/scan/new".len() + 3,
+                ..Limits::default()
+            })
+            .unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].path, Path::new("/scan/new"));
+        assert_eq!(found[0].start_address, Some(4096));
+        assert_eq!(fixture.count(41, "region"), 4);
+        assert_eq!(fixture.count(41, "identity"), 4);
+    }
+
+    #[test]
+    fn persistent_exec_cannot_certify_even_an_empty_mapping_inventory() {
+        let fixture = Fixture {
+            pids: vec![41],
+            rows: BTreeMap::new(),
+            exec_churn: Some(41),
+            ..Fixture::default()
+        };
+        assert_eq!(
+            fixture.scan(Limits::default()).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(fixture.count(41, "region"), MAX_GENERATION_RESTARTS + 1);
+        assert_eq!(
+            fixture.count(41, "identity"),
+            2 * (MAX_GENERATION_RESTARTS + 1)
+        );
+    }
+
+    #[test]
+    fn generation_restarts_share_global_per_process_and_wall_clock_budgets() {
+        for limits in [
+            Limits {
+                queries: 3,
+                ..Limits::default()
+            },
+            Limits {
+                per_pid: 3,
+                ..Limits::default()
+            },
+        ] {
+            let fixture = Fixture::execs_below_the_cursor();
+            assert!(fixture.scan(limits).is_err());
+            assert_eq!(fixture.count(41, "region"), 3);
+        }
+        assert_eq!(
+            Fixture::execs_below_the_cursor()
+                .scan(Limits {
+                    queries: 4,
+                    per_pid: 4,
+                    ..Limits::default()
+                })
+                .unwrap()
+                .len(),
+            1
+        );
+        let fixture = Fixture {
+            step: Duration::from_secs(1),
+            ..Fixture::execs_below_the_cursor()
+        };
+        assert_eq!(
+            fixture
+                .scan(Limits {
+                    time: Duration::from_secs(5),
+                    ..Limits::default()
+                })
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::TimedOut
+        );
+        assert_eq!(fixture.count(41, "identity"), 2);
+        assert_eq!(fixture.count(41, "region"), 2);
+    }
+
+    #[test]
+    fn permission_loss_after_exec_does_not_publish_the_old_or_partial_inventory() {
+        let fixture = Fixture {
+            fault: Some((41, "identity", 3, libc::EACCES)),
+            ..Fixture::execs_below_the_cursor()
+        };
+        assert_eq!(
+            fixture.scan(Limits::default()).unwrap_err().raw_os_error(),
+            Some(libc::EACCES)
+        );
+        assert_eq!(fixture.count(41, "region"), 2);
     }
 
     #[test]
