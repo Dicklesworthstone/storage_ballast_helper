@@ -274,6 +274,9 @@ pub struct JsonlWriter {
     /// When the RAM route last passed `destination_check`, and how long that
     /// verdict stands before a line checks again (bd-sz85).
     destination_ok_at: Option<Instant>,
+    /// A refused optional mirror must not probe again on every queued event.
+    /// This never delays the primary writer's failover or grants a write.
+    mirror_refused_at: Option<Instant>,
     destination_recheck: Duration,
 }
 
@@ -312,6 +315,7 @@ impl JsonlWriter {
             destination_check,
             last_destination_warning: None,
             destination_ok_at: None,
+            mirror_refused_at: None,
             destination_recheck: DESTINATION_RECHECK,
         };
         w.try_open_primary();
@@ -412,6 +416,7 @@ impl JsonlWriter {
     /// destinations require current headroom. The primary keeps being written;
     /// a writer already running on the fallback has nothing to mirror to.
     pub fn set_mirror(&mut self, on: bool) {
+        let renewing = self.mirror.is_some();
         self.enforce_destination_health();
         if !on {
             if let Some(mut mirror) = self.mirror.take() {
@@ -422,16 +427,26 @@ impl JsonlWriter {
             self.mirror_bytes = 0;
             return;
         }
-        if self.mirror.is_some() || self.state != WriterState::Normal {
+        // If renewal discarded an unsafe buffer, that refusal decides this
+        // request. Never immediately re-open it on a second observation.
+        if renewing || self.state != WriterState::Normal {
+            return;
+        }
+        if self
+            .mirror_refused_at
+            .is_some_and(|at| at.elapsed() < self.destination_recheck)
+        {
             return;
         }
         let Some(path) = self.config.fallback_path.clone() else {
             return;
         };
         if let Some(reason) = self.fallback_refusal() {
+            self.mirror_refused_at = Some(Instant::now());
             self.warn_destination_refusal(&reason);
             return;
         }
+        self.mirror_refused_at = None;
         match open_append(&path) {
             Ok((file, size)) => {
                 self.mirror = Some(BufWriter::with_capacity(64 * 1024, file));
@@ -543,6 +558,9 @@ impl JsonlWriter {
             return;
         };
         self.destination_ok_at = None;
+        if self.mirror.is_some() {
+            self.mirror_refused_at = Some(Instant::now());
+        }
         self.discard_mirror();
         if self.state == WriterState::Fallback {
             if let Some(writer) = self.writer.take()
@@ -1734,6 +1752,101 @@ mod tests {
             }
             drop(writer);
             assert_eq!(fs::metadata(fallback).unwrap().len(), 0, "{operation}");
+        }
+    }
+
+    #[test]
+    fn a_failed_mirror_renewal_cannot_reopen_the_writer_in_the_same_call() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static CHECKS: AtomicUsize = AtomicUsize::new(0);
+        fn refuse_once(_: &Path) -> Option<String> {
+            (CHECKS.fetch_add(1, Ordering::Relaxed) == 0).then(|| "timed out".to_owned())
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut writer = open_writer(guarded_config(dir.path(), true));
+        writer.set_mirror(true);
+        writer.write_line("before\n");
+        writer.destination_check = refuse_once;
+        writer.set_mirror(true);
+        assert_eq!(CHECKS.load(Ordering::Relaxed), 1);
+        assert!(!writer.mirroring());
+        writer.write_line("during\n");
+        writer.set_mirror(true);
+        assert!(writer.mirroring());
+        writer.write_line("after\n");
+        writer.flush();
+        assert_eq!(
+            fs::read_to_string(dir.path().join("primary.jsonl")).unwrap(),
+            "before\nduring\nafter\n"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("fallback.jsonl")).unwrap(),
+            "after\n"
+        );
+    }
+
+    #[test]
+    fn repeated_mirror_requests_after_refusal_wait_for_fresh_admission() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static CHECKS: AtomicUsize = AtomicUsize::new(0);
+        fn refuse_twice(_: &Path) -> Option<String> {
+            (CHECKS.fetch_add(1, Ordering::Relaxed) < 2).then(|| "unavailable".to_owned())
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut writer = JsonlWriter::open_with_destination_check(
+            guarded_config(dir.path(), true),
+            refuse_twice,
+        );
+        writer.destination_recheck = Duration::from_secs(3600);
+        for _ in 0..64 {
+            writer.set_mirror(true);
+            writer.write_line("primary\n");
+        }
+        assert_eq!(CHECKS.load(Ordering::Relaxed), 1);
+        writer.flush();
+        assert!(!dir.path().join("fallback.jsonl").exists());
+        assert_eq!(
+            fs::read_to_string(dir.path().join("primary.jsonl")).unwrap(),
+            "primary\n".repeat(64)
+        );
+        // Expire the window without sleeping. A timeout is never permission.
+        writer.destination_recheck = Duration::ZERO;
+        writer.set_mirror(true);
+        assert_eq!(CHECKS.load(Ordering::Relaxed), 2);
+        assert!(!writer.mirroring());
+        writer.set_mirror(true);
+        assert_eq!(CHECKS.load(Ordering::Relaxed), 3);
+        assert!(writer.mirroring());
+    }
+
+    #[test]
+    fn mirror_backoff_does_not_delay_or_authorize_primary_failover() {
+        for available in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut writer = open_writer(guarded_config(dir.path(), true));
+            writer.destination_check = refuse_destination;
+            writer.destination_recheck = Duration::from_secs(3600);
+            writer.set_mirror(true);
+            assert!(!writer.mirroring());
+            // A real read-only descriptor accepts buffered records and fails
+            // at flush. Failover must make its own fresh admission decision.
+            let file = File::open(dir.path().join("primary.jsonl")).unwrap();
+            writer.writer = Some(BufWriter::new(file));
+            if available {
+                writer.destination_check = allow_destination;
+            }
+            writer.write_line("pending\n");
+            writer.flush();
+            let fallback = dir.path().join("fallback.jsonl");
+            if available {
+                assert_eq!(writer.state(), "fallback");
+                assert_eq!(fs::read_to_string(fallback).unwrap(), "pending\n");
+            } else {
+                assert_eq!(writer.state(), "stderr");
+                assert!(!fallback.exists());
+            }
         }
     }
 

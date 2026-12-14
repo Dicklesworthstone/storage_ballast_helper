@@ -13372,6 +13372,9 @@ impl MonitoringDaemon {
         }
         if report.skipped_for_floor > 0 {
             self.floor_limited.insert(pool_mount.clone());
+            if initial {
+                self.report_provision_floor(&pool_mount, report);
+            }
         } else if report.files_created > 0 {
             self.floor_limited.remove(&pool_mount);
         }
@@ -14748,6 +14751,23 @@ impl MonitoringDaemon {
         }
     }
 
+    /// Keep startup diagnostics identical whether the initial writes ran
+    /// synchronously or on the discovery-driven allocation worker.
+    fn report_provision_floor(&self, path: &Path, report: &ProvisionReport) {
+        let message = format!(
+            "ballast provision volume={} created={} skipped_for_floor={} floor_pct={:.1} free_after_pct={}",
+            path.display(),
+            report.files_created,
+            report.skipped_for_floor,
+            report.floor_pct,
+            report
+                .free_pct_after
+                .map_or_else(|| "unknown".to_string(), |pct| format!("{pct:.1}"))
+        );
+        eprintln!("[SBH-BALLAST] {message}");
+        self.logger_handle.send(ActivityEvent::Info { message });
+    }
+
     fn provision_ballast(&mut self) -> Result<()> {
         if !self.config.ballast.auto_provision {
             eprintln!(
@@ -14784,18 +14804,7 @@ impl MonitoringDaemon {
                 });
             }
             if provision_report.skipped_for_floor > 0 {
-                let message = format!(
-                    "ballast provision volume={} created={} skipped_for_floor={} floor_pct={:.1} free_after_pct={}",
-                    path.display(),
-                    provision_report.files_created,
-                    provision_report.skipped_for_floor,
-                    provision_report.floor_pct,
-                    provision_report
-                        .free_pct_after
-                        .map_or_else(|| "unknown".to_string(), |pct| format!("{pct:.1}"))
-                );
-                eprintln!("[SBH-BALLAST] {message}");
-                self.logger_handle.send(ActivityEvent::Info { message });
+                self.report_provision_floor(path, provision_report);
             }
             for err in &provision_report.errors {
                 eprintln!(

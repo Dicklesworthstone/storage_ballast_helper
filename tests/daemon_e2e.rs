@@ -8,7 +8,7 @@
 //! scenario that never sees a state file fails; nothing here passes
 //! vacuously.
 //!
-//! Two scenarios need a real filesystem whose free space and write mode the
+//! Three scenarios need a real filesystem whose free space and write mode the
 //! test controls (a loop-mounted ext4 image): they are `#[ignore]`d and run
 //! with `--ignored` where passwordless sudo is available.
 //!
@@ -682,8 +682,6 @@ fn quiet_root_mount() -> (&'static Path, u64, u64, bool) {
 
 /// Where scratch trees and preserved failure outputs live.
 fn scratch_base() -> PathBuf {
-    // A runner whose `/data/tmp` shares the root filesystem can point this at
-    // another filesystem so scenarios that inject `/` beside the fixture run.
     if let Some(dir) = std::env::var_os("SBH_E2E_SCRATCH").map(PathBuf::from)
         && dir.is_dir()
     {
@@ -701,13 +699,30 @@ fn scratch() -> tempfile::TempDir {
     tempfile::tempdir_in(scratch_base()).unwrap()
 }
 
-/// Whether two paths live on one filesystem (the same device number).
-fn same_device(a: &Path, b: &Path) -> bool {
+/// The notification history coalesces real device aliases by st_dev alone.
+/// For scenarios with independent pressure histories use a second device
+/// even when /data/tmp lives on /. Keep large loop images on normal scratch.
+fn two_mount_scratch() -> tempfile::TempDir {
     use std::os::unix::fs::MetadataExt;
-    match (fs::metadata(a), fs::metadata(b)) {
-        (Ok(a), Ok(b)) => a.dev() == b.dev(),
-        _ => false,
+
+    let root_device = fs::metadata("/").unwrap().dev();
+    let preferred = scratch_base();
+    let mut choices = vec![preferred];
+    if std::env::var_os("SBH_E2E_SCRATCH").is_none() {
+        choices.push(std::env::temp_dir());
+        choices.push(PathBuf::from("/tmp"));
+        #[cfg(target_os = "linux")]
+        choices.push(PathBuf::from("/dev/shm"));
     }
+    for base in choices {
+        if fs::metadata(&base).is_ok_and(|meta| meta.dev() != root_device)
+            && let Ok(dir) = tempfile::tempdir_in(&base)
+            && fs::metadata(dir.path()).unwrap().dev() != root_device
+        {
+            return dir;
+        }
+    }
+    panic!("set SBH_E2E_SCRATCH to a writable directory on a different filesystem from /");
 }
 
 // ──────────────────── scenarios ────────────────────
@@ -874,18 +889,7 @@ fn injected_orange_mount_reclaims_only_the_stale_target() {
     if !common::sees_every_process() {
         return;
     }
-    let dir = scratch();
-    // The table models two filesystems with different counters. The daemon
-    // treats paths on one device as one filesystem (newest reading wins, as
-    // of 40c57a7b), so on a runner whose scratch directory lives on `/` the
-    // two injected readings would alternate as one filesystem's (bd-svk7).
-    if same_device(dir.path(), Path::new("/")) {
-        eprintln!(
-            "skipped: the scratch directory shares the root filesystem \
-             (set SBH_E2E_SCRATCH to a directory on another filesystem)"
-        );
-        return;
-    }
+    let dir = two_mount_scratch();
     let fixtures = Fixtures::build(dir.path(), Duration::from_hours(5), 64 * 1024);
     // The daemon polls its configured roots plus `/`, so the rootless
     // pressured mount is `/` itself; the fixture directory is its own mount.
@@ -1263,20 +1267,14 @@ impl LoopMount {
         (stats.total_bytes, stats.available_bytes)
     }
 
-    /// Write real bytes until `free_pct` percent of the volume is available.
-    #[allow(
-        clippy::cast_precision_loss,
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss
-    )]
-    fn fill_to(&self, free_pct: f64) {
-        let (total, available) = self.stats();
-        let target = (total as f64 * free_pct / 100.0) as u64;
+    /// Write real bytes until approximately `target` bytes remain available.
+    fn fill_to(&self, target: u64) {
+        let (_, available) = self.stats();
         let mut remaining = available.saturating_sub(target);
         let mut file = fs::File::create(self.path.join("filler.bin")).unwrap();
         let chunk = vec![0x5Au8; 1024 * 1024];
         while remaining > 0 {
-            let n = remaining.min(chunk.len() as u64) as usize;
+            let n = usize::try_from(remaining.min(chunk.len() as u64)).unwrap();
             file.write_all(&chunk[..n]).unwrap();
             remaining -= n as u64;
         }
@@ -1295,6 +1293,39 @@ impl Drop for LoopMount {
 
 // ──────────────────── scenario table ────────────────────
 
+/// A v1 pass may select the debug subtree first. Removing it changes the
+/// parent's mtime, so the one-minute age gate starts again (bd-bm42).
+/// Require timely progress and a separate receipt for the whole target.
+fn wait_for_orange_target(run: &mut DaemonRun, fixtures: &Fixtures, engine: &str, target: &Path) {
+    let debug = target.join("debug");
+    let whole = |run: &DaemonRun| run.deleted_paths().iter().any(|p| p == target);
+    run.wait_until("target reclamation", Duration::from_secs(60), |run| {
+        fixtures.touch_fresh();
+        run.deleted_paths()
+            .iter()
+            .any(|p| p == target || (engine == "v1" && p == &debug))
+    })
+    .unwrap_or_else(|e| panic!("[{engine}] {}: {e}", target.display()));
+    if !whole(run) {
+        assert!(!debug.exists(), "child receipt without removal");
+        let gate = Instant::now() + Duration::from_secs(66);
+        run.wait_until("parent age gate", Duration::from_secs(70), |run| {
+            fixtures.touch_fresh();
+            whole(run) || Instant::now() >= gate
+        })
+        .unwrap_or_else(|e| panic!("[{engine}] {}: {e}", target.display()));
+        if !whole(run) {
+            run.signal("-USR1");
+            run.wait_until("parent deletion", Duration::from_secs(60), |run| {
+                fixtures.touch_fresh();
+                whole(run)
+            })
+            .unwrap_or_else(|e| panic!("[{engine}] {}: {e}", target.display()));
+        }
+    }
+    assert!(!target.exists(), "{}", target.display());
+}
+
 /// Orange on the fixture mount: the pool file is released, the stale
 /// Definite target is deleted once it clears the age gate, every guarded
 /// sibling survives, and each deletion cites a recorded decision. Returns
@@ -1302,6 +1333,10 @@ impl Drop for LoopMount {
 /// compared.
 #[allow(clippy::too_many_lines)]
 fn run_orange_reclaim(engine: &'static str) -> Vec<String> {
+    use std::os::unix::fs::MetadataExt;
+
+    // This scenario needs the real active-lease budget. Keep it on build
+    // scratch, even if a second filesystem exists but is a small tmpfs.
     let dir = scratch();
     let stale_age = Duration::from_hours(5);
     let fixtures = Fixtures::build(dir.path(), stale_age, 64 * 1024);
@@ -1313,15 +1348,19 @@ fn run_orange_reclaim(engine: &'static str) -> Vec<String> {
     // provisioning floor refuses ballast that would leave a volume where it
     // is released (#38), so a pool provisioned at Orange would stay empty.
     let (root, root_total, root_free, root_ro) = quiet_root_mount();
+    // Two spellings of one physical filesystem must have the same history.
+    // A distinct root remains quiet. Neither layout grants a pool to /.
+    let shared = fs::metadata(root).unwrap().dev() == fs::metadata(&fixture_mount).unwrap().dev();
+    let series = [(12, 110_000_000_000)];
     let table = table_of(&[
+        mount_entry(&fixture_mount, root_total, root_free, false, &series),
         mount_entry(
-            &fixture_mount,
-            1_000_000_000_000,
-            500_000_000_000,
-            false,
-            &[(12, 110_000_000_000)],
+            root,
+            root_total,
+            root_free,
+            root_ro,
+            if shared { &series } else { &[] },
         ),
-        mount_entry(root, root_total, root_free, root_ro, &[]),
     ]);
     let scenario = ScenarioConfig {
         root_paths: vec![fixtures.root.clone()],
@@ -1350,15 +1389,8 @@ fn run_orange_reclaim(engine: &'static str) -> Vec<String> {
     if !run.deleted_paths().iter().any(|p| p == &stale_path) {
         run.signal("-USR1");
     }
-    run.wait_until(
-        "deletion of the stale target",
-        Duration::from_secs(60),
-        |run| {
-            fixtures.touch_fresh();
-            run.deleted_paths().iter().any(|p| p == &stale_path)
-        },
-    )
-    .unwrap_or_else(|e| panic!("[{engine}] {e}"));
+    wait_for_orange_target(&mut run, &fixtures, engine, &stale_path);
+    wait_for_orange_target(&mut run, &fixtures, engine, &fixtures.project_target);
 
     // Every successful deletion cites a decision recorded for the same path.
     let decisions = run.events_of("decision");
@@ -1421,6 +1453,14 @@ fn run_orange_reclaim(engine: &'static str) -> Vec<String> {
     let record = run.mount_record(&fixture_mount).unwrap();
     assert_eq!(record["surface"], "configured", "{record}");
     assert_eq!(record["level"], "orange", "{record}");
+    // No recovery to the root's initial 50% can be reported for the fixture.
+    for event in run.events_of("pressure_change") {
+        let is_root = event["mount_point"] == "/";
+        assert!(shared || !is_root, "[{engine}] {event}");
+        if is_root || event["mount_point"] == fixture_mount.to_string_lossy().as_ref() {
+            assert_eq!(event["free_pct"], 11.0, "[{engine}] {event}");
+        }
+    }
     assert!(
         record["state"] == "reclaim" || record["state"] == "idle",
         "[{engine}] {record}"
@@ -1431,20 +1471,6 @@ fn run_orange_reclaim(engine: &'static str) -> Vec<String> {
         "[{engine}] {}",
         state["ballast"]
     );
-
-    // Both engines are expected to reclaim the project target as well; give
-    // the executor time to finish that batch instead of comparing a set that
-    // was cut off mid-flight (under host load v1 has been seen with only
-    // `target/debug` recorded when the daemon was stopped right after the
-    // stale target went).
-    let project_path = fixtures.project_target.clone();
-    run.wait_until(
-        "deletion of the project target",
-        Duration::from_secs(60),
-        |run| run.deleted_paths().iter().any(|p| p == &project_path),
-    )
-    .unwrap_or_else(|e| panic!("[{engine}] {e}"));
-    let deleted = run.deleted_paths();
 
     // bd-rc-master-ajg1.7.4: the daemon's own files sit on the fixture mount,
     // which is a scan root's mount at injected Orange: state.json says so,
@@ -3110,7 +3136,7 @@ fn reload_that_removes_a_root_releases_its_descriptors() {
 /// CPU share over that idle minute is reported alongside.
 #[test]
 fn special_locations_stay_quiet_at_fourteen_percent_of_a_large_volume() {
-    let dir = scratch();
+    let dir = two_mount_scratch();
     let fixtures = Fixtures::build(dir.path(), Duration::from_hours(5), 4096);
     let fixture_mount = dir.path().to_path_buf();
     let table = injected_table(&[
@@ -3151,32 +3177,43 @@ fn special_locations_stay_quiet_at_fourteen_percent_of_a_large_volume() {
     assert!(status.success(), "{status}");
 }
 
-/// Scenario `partial-provision` (privileged): a real 128 MiB ext4 volume at
-/// 26% free with the default 15% floor takes three 4 MiB ballast files of
-/// the five configured; the fourth would cross the floor.
+/// Scenario `partial-provision` (privileged): a real 128 MiB ext4 volume
+/// takes three 4 MiB ballast files of the five configured. The fourth
+/// would cross the default 15% floor.
 #[test]
 #[ignore = "needs passwordless sudo for a loop-mounted ext4 image; run with --ignored"]
 fn partial_provision_stops_the_pool_at_the_headroom_floor() {
     let dir = scratch();
     let vol = LoopMount::create(dir.path(), 128);
-    vol.fill_to(26.0);
     let root = vol.path.join("root");
     fs::create_dir_all(&root).unwrap();
+    // ext4 metadata and journal sizes vary with mke2fs defaults. Start
+    // halfway between the third and fourth files on the usable filesystem.
+    let file_bytes = 4 * 1024 * 1024;
+    let floor = (vol.stats().0 * 15).div_ceil(100);
+    vol.fill_to(floor + 3 * file_bytes + file_bytes / 2);
+    let available = vol.stats().1;
+    assert!(
+        (floor + 3 * file_bytes..floor + 4 * file_bytes).contains(&available),
+        "bad fixture: {available} bytes available with floor {floor}"
+    );
     let scenario = ScenarioConfig {
         root_paths: vec![root],
         ballast_files: 5,
-        ballast_file_bytes: 4 * 1024 * 1024,
+        ballast_file_bytes: file_bytes,
         ..ScenarioConfig::default()
     };
     let mut run = DaemonRun::spawn(dir.path(), &scenario, None);
     let volume = format!("volume={}", vol.path.display());
+    let pool = vol.path.join(".sbh").join("ballast");
     run.wait_until(
-        "the provision report for the volume",
+        "the provision report and three file events for the volume",
         Duration::from_secs(60),
         |run| {
             run.stderr()
                 .lines()
                 .any(|l| l.contains(&volume) && l.contains("skipped_for_floor="))
+                && pool_events(run, "ballast_provision", &pool).len() >= 3
         },
     )
     .unwrap_or_else(|e| panic!("{e}"));
@@ -3187,17 +3224,9 @@ fn partial_provision_stops_the_pool_at_the_headroom_floor() {
         .unwrap()
         .to_string();
     assert!(report.contains("created=3 skipped_for_floor=2"), "{report}");
-    let pool = vol.path.join(".sbh").join("ballast");
-    let provisioned = run
-        .events_of("ballast_provision")
-        .iter()
-        .filter(|e| {
-            e["path"]
-                .as_str()
-                .is_some_and(|p| p.starts_with(&*pool.to_string_lossy()))
-        })
-        .count();
-    assert_eq!(provisioned, 3, "{}", run.stderr());
+    assert_eq!(pool_events(&run, "ballast_provision", &pool).len(), 3);
+    assert_eq!(ballast_files_in(&pool), 3);
+    assert!(vol.stats().1 >= floor, "provisioning crossed the floor");
     let status = run.stop();
     assert!(status.success(), "{status}");
 }
@@ -3339,6 +3368,18 @@ fn fill_until_enospc(vol: &LoopMount) -> u64 {
     written
 }
 
+/// Keep duplicate events visible, and never match a sibling pool by prefix.
+fn pool_events(run: &DaemonRun, kind: &str, pool: &Path) -> Vec<PathBuf> {
+    let mut paths: Vec<_> = run
+        .events_of(kind)
+        .iter()
+        .filter_map(|event| event["path"].as_str().map(PathBuf::from))
+        .filter(|path| path.parent() == Some(pool))
+        .collect();
+    paths.sort_unstable();
+    paths
+}
+
 /// Ballast files currently in `pool` (the directory may hold other files).
 fn ballast_files_in(pool: &Path) -> usize {
     fs::read_dir(pool).map_or(0, |entries| {
@@ -3412,25 +3453,26 @@ fn zero_free_volume_releases_the_pool_and_keeps_writing_state() {
         root_paths: vec![root],
         min_file_age_minutes: 1,
         maintenance_interval_secs: 5,
+        // Birth time is real even with backdated mtimes. The startup and
+        // Critical passes can both precede the one-minute age gate. Their
+        // doubled backoff must leave time for a natural eligible pass
+        // inside the 180 s deadline, without a forced scan (bd-1yt5).
+        min_rescan_interval_secs: 35,
         ballast_files: 4,
         ballast_file_bytes: 16 * 1024 * 1024,
         ..ScenarioConfig::default()
     };
     let mut run = DaemonRun::spawn(dir.path(), &scenario, None);
     let pool = vol.path.join(".sbh").join("ballast");
-    let pool_prefix = pool.to_string_lossy().into_owned();
     run.wait_until("the four-file pool", Duration::from_secs(90), |run| {
-        run.events_of("ballast_provision")
-            .iter()
-            .filter(|e| {
-                e["path"]
-                    .as_str()
-                    .is_some_and(|p| p.starts_with(&pool_prefix))
-            })
-            .count()
-            >= 4
+        pool_events(run, "ballast_provision", &pool).len() >= 4
     })
     .unwrap_or_else(|e| panic!("{e}"));
+    let provisioned = pool_events(&run, "ballast_provision", &pool);
+    assert_eq!(provisioned.len(), 4);
+    assert_eq!(ballast_files_in(&pool), 4);
+    assert!(provisioned.iter().all(|file| file.is_file()));
+    assert!(provisioned.windows(2).all(|pair| pair[0] != pair[1]));
     let (total, available_before) = vol.stats();
     assert!(available_before > total / 5, "pool left the volume Green");
 
@@ -3443,16 +3485,13 @@ fn zero_free_volume_releases_the_pool_and_keeps_writing_state() {
         .and_then(|s| s["last_updated"].as_str().map(str::to_string))
         .unwrap_or_default();
     let (written, rounds) = fill_until_pool_released(&mut run, &vol, &pool);
-    let released = run
-        .events_of("ballast_release")
-        .iter()
-        .filter(|e| {
-            e["path"]
-                .as_str()
-                .is_some_and(|p| p.starts_with(&pool_prefix))
-        })
-        .count();
-    assert_eq!(released, 4, "{:?}", run.events_of("ballast_release"));
+    // The worker removes files before the main loop consumes its completion
+    // and the activity writer publishes the per-file release events.
+    run.wait_until("four release events", Duration::from_secs(60), |run| {
+        pool_events(run, "ballast_release", &pool).len() >= 4
+    })
+    .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(pool_events(&run, "ballast_release", &pool), provisioned);
     println!("zero-free: {written} bytes to ENOSPC over {rounds} fills; pool released in full");
 
     // Then the stale target, once Critical/Red scanning reaches it.
