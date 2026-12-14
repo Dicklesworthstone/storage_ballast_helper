@@ -3536,6 +3536,8 @@ impl ConfigWriteTransaction {
 
     /// Validate and publish a complete replacement, then release ownership.
     ///
+    /// An existing destination must be writable. Readers and no-op updates can
+    /// still acquire the transaction without publishing.
     /// Existing bytes, permissions and Unix ownership are preserved in a unique,
     /// synced backup. The conflict check still protects observed external edits;
     /// it is not a compare-and-swap against arbitrary noncooperating writers.
@@ -3557,6 +3559,7 @@ impl ConfigWriteTransaction {
     {
         use std::io::Write as _;
 
+        self.check_write_access()?;
         let mut staged = ConfigWriteFile::create(
             &self.destination,
             "tmp",
@@ -3597,6 +3600,7 @@ impl ConfigWriteTransaction {
         if !unchanged || !self.is_bound()? {
             return Err(config_write_conflict());
         }
+        self.check_write_access()?;
 
         let backup = if let Some((metadata, bytes)) = &self.original {
             let mut backup = ConfigWriteFile::create(&self.destination, "bak", Some(metadata))?;
@@ -3631,6 +3635,31 @@ impl ConfigWriteTransaction {
             ));
         }
         Ok(backup)
+    }
+
+    // Rename only requires a writable parent. Respect a read-only policy even
+    // for privileged callers, and check effective access on the resolved file.
+    fn check_write_access(&self) -> std::io::Result<()> {
+        let Some((metadata, _)) = &self.original else {
+            return Ok(());
+        };
+        if metadata.permissions().readonly() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "configuration is read-only",
+            ));
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            use rustix::fs::{Access, AtFlags, accessat};
+
+            let name = self
+                .destination
+                .file_name()
+                .ok_or_else(config_write_conflict)?;
+            accessat(&self.directory, name, Access::WRITE_OK, AtFlags::EACCESS)?;
+        }
+        Ok(())
     }
 
     fn is_bound(&self) -> std::io::Result<bool> {
@@ -4287,6 +4316,42 @@ mod tests {
                 .unwrap()
                 .file_type()
                 .is_symlink()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn readonly_sacred_config_allows_noop_but_refuses_atomic_replacement() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sacred.toml");
+        let alias = dir.path().join("alias.toml");
+        let original = "protected_paths = [\"/existing\"]\n";
+        std::fs::write(&path, original).unwrap();
+        symlink(&path, &alias).unwrap();
+        let set_mode = |mode| {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        set_mode(0o444);
+        let inode = std::fs::metadata(&path).unwrap().ino();
+        let add = |candidate: &str| {
+            let owner = super::ConfigWriteTransaction::acquire(&alias).unwrap();
+            super::update_sacred_config(owner, |policy| policy.add_protected_path(candidate))
+        };
+        assert!(!add("/existing").unwrap());
+        assert!(matches!(
+            add("/new"),
+            Err(SbhError::Io { source, .. }) if source.kind() == std::io::ErrorKind::PermissionDenied
+        ));
+        assert_eq!(std::fs::metadata(&path).unwrap().ino(), inode);
+        assert_eq!(std::fs::read_to_string(&alias).unwrap(), original);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+        set_mode(0o644);
+        assert!(add("/new").unwrap());
+        assert_eq!(
+            load_sacred_config(&path).unwrap().protected_paths,
+            ["/existing", "/new"]
         );
     }
 
