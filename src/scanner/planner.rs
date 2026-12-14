@@ -929,7 +929,7 @@ mod tests {
         }
         let rejected = rejected_observations(&rows);
         assert!(rejected[0]);
-        for flags in rejected[1..].chunks_exact(4) {
+        for &flags in rejected[1..].as_chunks::<4>().0 {
             assert_eq!(flags, [true, true, false, true]);
         }
     }
