@@ -2,6 +2,7 @@
 
 #![allow(missing_docs)]
 
+use std::borrow::Cow;
 use std::path::Path;
 use std::time::Duration;
 
@@ -401,9 +402,7 @@ pub fn device_of(path: &Path) -> Option<u64> {
 
 #[must_use]
 pub fn match_rule(path: &Path, rules: &'static [CleanupRule]) -> Option<&'static CleanupRule> {
-    rules
-        .iter()
-        .find(|rule| path_matches_glob(path, rule.path_glob))
+    match_filtered_rule(path, rules, None, |_| true)
 }
 
 #[must_use]
@@ -412,9 +411,7 @@ pub fn match_rule_with_home(
     rules: &'static [CleanupRule],
     home: &Path,
 ) -> Option<&'static CleanupRule> {
-    rules
-        .iter()
-        .find(|rule| path_matches_glob_with_home(path, rule.path_glob, home))
+    match_filtered_rule(path, rules, Some(home), |_| true)
 }
 
 #[must_use]
@@ -422,9 +419,7 @@ pub fn match_path_scanner_rule(
     path: &Path,
     rules: &'static [CleanupRule],
 ) -> Option<&'static CleanupRule> {
-    rules
-        .iter()
-        .find(|rule| rule.is_path_scanner_candidate() && path_matches_glob(path, rule.path_glob))
+    match_filtered_rule(path, rules, None, CleanupRule::is_path_scanner_candidate)
 }
 
 #[must_use]
@@ -433,9 +428,12 @@ pub fn match_path_scanner_rule_with_home(
     rules: &'static [CleanupRule],
     home: &Path,
 ) -> Option<&'static CleanupRule> {
-    rules.iter().find(|rule| {
-        rule.is_path_scanner_candidate() && path_matches_glob_with_home(path, rule.path_glob, home)
-    })
+    match_filtered_rule(
+        path,
+        rules,
+        Some(home),
+        CleanupRule::is_path_scanner_candidate,
+    )
 }
 
 #[must_use]
@@ -443,9 +441,7 @@ pub fn match_scan_visible_rule(
     path: &Path,
     rules: &'static [CleanupRule],
 ) -> Option<&'static CleanupRule> {
-    rules
-        .iter()
-        .find(|rule| rule.is_scan_visible_candidate() && path_matches_glob(path, rule.path_glob))
+    match_filtered_rule(path, rules, None, CleanupRule::is_scan_visible_candidate)
 }
 
 #[must_use]
@@ -454,97 +450,133 @@ pub fn match_scan_visible_rule_with_home(
     rules: &'static [CleanupRule],
     home: &Path,
 ) -> Option<&'static CleanupRule> {
-    rules.iter().find(|rule| {
-        rule.is_scan_visible_candidate() && path_matches_glob_with_home(path, rule.path_glob, home)
-    })
+    match_filtered_rule(
+        path,
+        rules,
+        Some(home),
+        CleanupRule::is_scan_visible_candidate,
+    )
+}
+
+fn match_filtered_rule(
+    path: &Path,
+    rules: &'static [CleanupRule],
+    home: Option<&Path>,
+    eligible: impl Fn(&CleanupRule) -> bool,
+) -> Option<&'static CleanupRule> {
+    if rules.is_empty() {
+        return None;
+    }
+    let globs = rules
+        .iter()
+        .filter(|rule| eligible(rule))
+        .map(|rule| (rule.path_glob, rule));
+    first_matching_glob(path, home, globs)
 }
 
 #[must_use]
 pub fn path_matches_glob(path: &Path, path_glob: &str) -> bool {
-    path_matches_glob_inner(path, path_glob, None)
+    first_matching_glob(path, None, [(path_glob, ())]).is_some()
 }
 
 #[must_use]
 pub fn path_matches_glob_with_home(path: &Path, path_glob: &str, home: &Path) -> bool {
-    path_matches_glob_inner(path, path_glob, Some(home))
+    first_matching_glob(path, Some(home), [(path_glob, ())]).is_some()
 }
 
-fn path_matches_glob_inner(path: &Path, path_glob: &str, home: Option<&Path>) -> bool {
-    let path_text = normalize_path_text(path);
-    let path_candidates = path_aliases(&path_text);
-    let explicit_home = home.map(normalize_path_text);
-
-    if let Some(home_glob) = path_glob.strip_prefix("~/") {
-        let glob = normalize_glob_text(home_glob);
-        return path_candidates
-            .iter()
-            .filter_map(|candidate| home_relative_path(candidate, explicit_home.as_deref()))
-            .any(|relative| glob_match(&glob, relative));
-    }
-
-    let glob = normalize_glob_text(path_glob);
-    path_candidates
-        .iter()
-        .any(|candidate| glob_match(&glob, candidate))
-}
-
-fn normalize_path_text(path: &Path) -> String {
-    let raw = path.to_string_lossy();
-    let mut text = raw.replace('\\', "/");
-    while text.contains("//") {
-        text = text.replace("//", "/");
-    }
-    text.to_ascii_lowercase()
-}
-
-fn normalize_glob_text(path_glob: &str) -> String {
-    let mut text = path_glob.replace('\\', "/");
-    while text.contains("//") {
-        text = text.replace("//", "/");
-    }
-    text.to_ascii_lowercase()
-}
-
-fn path_aliases(path_text: &str) -> Vec<String> {
-    let mut aliases = vec![path_text.to_string()];
-    if path_text == "/tmp" {
-        aliases.push("/private/tmp".to_string());
-    } else if let Some(suffix) = path_text.strip_prefix("/tmp/") {
-        aliases.push(format!("/private/tmp/{suffix}"));
-    }
-    aliases
-}
-
-fn home_relative_path<'a>(path_text: &'a str, explicit_home: Option<&str>) -> Option<&'a str> {
-    if let Some(home) = explicit_home
-        && let Some(relative) = strip_home_prefix(path_text, home)
-    {
-        return Some(relative);
-    }
-
-    if let Some(home) = std::env::var_os("HOME") {
-        let home = home
-            .to_string_lossy()
-            .replace('\\', "/")
-            .to_ascii_lowercase();
-        if let Some(relative) = strip_home_prefix(path_text, &home) {
-            return Some(relative);
+// Preserve catalog order across both spellings of /tmp. Prepare paths once per
+// directory, and skip home lookup entirely for catalogs of absolute globs.
+fn first_matching_glob<'a, T>(
+    path: &Path,
+    home: Option<&Path>,
+    globs: impl IntoIterator<Item = (&'a str, T)>,
+) -> Option<T> {
+    let path = normalize_path_text(path);
+    let alias = (path == "/tmp" || path.starts_with("/tmp/")).then(|| format!("/private{path}"));
+    let paths = [Some(path.as_ref()), alias.as_deref()];
+    let mut home_paths = None;
+    for (glob, value) in globs {
+        let (pattern, candidates) = if let Some(pattern) = glob.strip_prefix("~/") {
+            let relative = home_paths.get_or_insert_with(|| home_relative_paths(paths, home));
+            (pattern, *relative)
+        } else {
+            (glob, paths)
+        };
+        if candidates
+            .into_iter()
+            .flatten()
+            .any(|p| glob_match(pattern, p))
+        {
+            return Some(value);
         }
     }
+    None
+}
 
-    let relative = path_text
-        .strip_prefix("/users/")
-        .or_else(|| path_text.strip_prefix("/home/"))?;
-    relative.split_once('/').map(|(_, rest)| rest)
+fn normalize_path_text(path: &Path) -> Cow<'_, str> {
+    let mut text = path.to_string_lossy();
+    if text.contains('\\') || text.contains("//") {
+        let mut normalized = String::with_capacity(text.len());
+        for ch in text.chars() {
+            if matches!(ch, '/' | '\\') {
+                if !normalized.ends_with('/') {
+                    normalized.push('/');
+                }
+            } else {
+                normalized.push(ch.to_ascii_lowercase());
+            }
+        }
+        return Cow::Owned(normalized);
+    }
+    if text.as_bytes().iter().any(u8::is_ascii_uppercase) {
+        text.to_mut().make_ascii_lowercase();
+    }
+    text
+}
+
+fn home_relative_paths<'a>(
+    paths: [Option<&'a str>; 2],
+    explicit_home: Option<&Path>,
+) -> [Option<&'a str>; 2] {
+    let explicit = explicit_home.map(normalize_path_text);
+    let mut environment = None;
+    paths.map(|path| {
+        let path = path?;
+        if let Some(home) = explicit.as_deref()
+            && let Some(relative) = strip_home_prefix(path, home)
+        {
+            return Some(relative);
+        }
+
+        let current_home = environment.get_or_insert_with(|| {
+            std::env::var_os("HOME").map(|home| {
+                let mut home = home.to_string_lossy().replace('\\', "/");
+                home.make_ascii_lowercase();
+                home
+            })
+        });
+        if let Some(home) = current_home.as_deref()
+            && let Some(relative) = strip_home_prefix(path, home)
+        {
+            return Some(relative);
+        }
+
+        let relative = path
+            .strip_prefix("/users/")
+            .or_else(|| path.strip_prefix("/home/"))?;
+        relative.split_once('/').map(|(_, rest)| rest)
+    })
 }
 
 fn strip_home_prefix<'a>(path_text: &'a str, home: &str) -> Option<&'a str> {
     if path_text == home {
         return Some("");
     }
-    path_text.strip_prefix(&format!("{home}/"))
+    path_text.strip_prefix(home)?.strip_prefix('/')
 }
 
+// Paths are normalized once. Fold ASCII and collapse separators in the glob
+// as we consume it so even mixed-case catalog entries need no scratch String.
 fn glob_match(pattern: &str, text: &str) -> bool {
     glob_match_bytes(pattern.as_bytes(), text.as_bytes())
 }
@@ -555,6 +587,15 @@ fn glob_match_bytes(pattern: &[u8], text: &[u8]) -> bool {
 
     while pattern_index < pattern.len() {
         match pattern[pattern_index] {
+            b'/' | b'\\' => {
+                if text.get(text_index) != Some(&b'/') {
+                    return false;
+                }
+                while matches!(pattern.get(pattern_index), Some(b'/' | b'\\')) {
+                    pattern_index += 1;
+                }
+                text_index += 1;
+            }
             b'*' => {
                 while pattern.get(pattern_index + 1) == Some(&b'*') {
                     pattern_index += 1;
@@ -594,7 +635,10 @@ fn glob_match_bytes(pattern: &[u8], text: &[u8]) -> bool {
                 let Some(text_byte) = text.get(text_index) else {
                     return false;
                 };
-                if *text_byte == b'/' || !pattern[pattern_index + 1..class_end].contains(text_byte)
+                if *text_byte == b'/'
+                    || !pattern[pattern_index + 1..class_end]
+                        .iter()
+                        .any(|byte| byte.to_ascii_lowercase() == *text_byte)
                 {
                     return false;
                 }
@@ -602,7 +646,7 @@ fn glob_match_bytes(pattern: &[u8], text: &[u8]) -> bool {
                 text_index += 1;
             }
             expected => {
-                if text.get(text_index) != Some(&expected) {
+                if text.get(text_index) != Some(&expected.to_ascii_lowercase()) {
                     return false;
                 }
                 pattern_index += 1;
@@ -810,6 +854,112 @@ mod tests {
     use super::{CleanupRule, ReclaimCommand, path_matches_glob, path_matches_glob_with_home};
     use std::path::Path;
 
+    const REMOVE: CleanupRule = CleanupRule {
+        name: "remove",
+        path_glob: "/tmp/*",
+        age_threshold: super::AgeThreshold::NONE,
+        fd_check: super::CheckRequirement::Required,
+        parent_check: super::CheckRequirement::Required,
+        sacred_overlaps_check: super::CheckRequirement::Required,
+        reclaim_command: ReclaimCommand::RemoveTree,
+        confidence: super::CleanupConfidence::Likely,
+    };
+
+    #[test]
+    fn catalog_order_and_command_filters_apply_across_path_aliases() {
+        const RULES: &[CleanupRule] = &[
+            CleanupRule {
+                path_glob: "~/Cache/*",
+                reclaim_command: ReclaimCommand::Refuse,
+                ..REMOVE
+            },
+            CleanupRule {
+                path_glob: "~/Cache/*",
+                reclaim_command: ReclaimCommand::ReportOnly,
+                ..REMOVE
+            },
+            CleanupRule {
+                path_glob: "/private/tmp/agent/cache/*",
+                ..REMOVE
+            },
+            CleanupRule {
+                path_glob: "/tmp/agent/cache/*",
+                ..REMOVE
+            },
+            CleanupRule {
+                path_glob: "~/Cache/*",
+                ..REMOVE
+            },
+        ];
+
+        let path = Path::new("/Users/agent/cache/build");
+        assert_eq!(super::match_rule(path, RULES), Some(&RULES[0]));
+        assert_eq!(super::match_scan_visible_rule(path, RULES), Some(&RULES[1]));
+        assert_eq!(super::match_path_scanner_rule(path, RULES), Some(&RULES[4]));
+
+        let path = Path::new(r"/TMP\\agent//Cache/build");
+        let home = Path::new(r"/PRIVATE//tmp\agent");
+        assert_eq!(
+            super::match_rule_with_home(path, RULES, home),
+            Some(&RULES[0])
+        );
+        assert_eq!(
+            super::match_scan_visible_rule_with_home(path, RULES, home),
+            Some(&RULES[1])
+        );
+        assert_eq!(
+            super::match_path_scanner_rule_with_home(path, RULES, home),
+            Some(&RULES[2])
+        );
+    }
+
+    #[test]
+    fn mixed_globs_fold_ascii_and_separators_but_preserve_byte_wildcards() {
+        let pattern = r"/dAta\/TMP///[Ab]?**\FILE[";
+        assert!(path_matches_glob(Path::new("/data/tmp/aBc/file["), pattern));
+        assert!(!path_matches_glob(Path::new("/data/tmp/a/file["), pattern));
+        assert!(!path_matches_glob(
+            Path::new("/data/tmp/ab/c/file["),
+            pattern
+        ));
+        assert!(!path_matches_glob(Path::new("/data/É"), "/DATA/é"));
+        assert!(path_matches_glob(Path::new("/data/É"), "/DATA/??"));
+        assert!(!path_matches_glob(Path::new("/data/É"), "/DATA/?"));
+    }
+
+    #[test]
+    fn aliases_respect_direction_and_home_component_boundaries() {
+        assert!(path_matches_glob(Path::new("/tmp"), "/private/tmp"));
+        assert!(!path_matches_glob(Path::new("/private/tmp/x"), "/tmp/*"));
+        assert!(!path_matches_glob(Path::new("/tmp2/x"), "/private/tmp2/*"));
+        let home = Path::new("/home/operator/nested");
+        assert!(path_matches_glob_with_home(home, "~/", home));
+        let file = home.join("cache");
+        assert!(path_matches_glob_with_home(&file, "~/cache", home));
+        assert!(!path_matches_glob_with_home(&file, "~/nested/cache", home));
+        assert!(!path_matches_glob_with_home(
+            Path::new("/home/operator/nested2/cache"),
+            "~/cache",
+            home,
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_paths_keep_lossy_matching_for_absolute_and_home_rules() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let path = Path::new(OsStr::from_bytes(b"/tmp/agent-\xff/Cache/\xfe"));
+        let home = Path::new(OsStr::from_bytes(b"/private/tmp/agent-\xff"));
+        assert!(path_matches_glob(
+            path,
+            "/private/tmp/agent-\u{fffd}/cache/*"
+        ));
+        assert!(path_matches_glob_with_home(path, "~/cache/???", home));
+        assert!(!path_matches_glob_with_home(path, "~/cache/?", home));
+    }
+
     #[test]
     fn home_globs_match_users_and_home_roots_without_current_home() {
         assert!(path_matches_glob(
@@ -878,16 +1028,7 @@ mod tests {
 
     #[test]
     fn cleanup_rules_distinguish_path_scanner_commands() {
-        let remove = CleanupRule {
-            name: "remove",
-            path_glob: "/tmp/*",
-            age_threshold: super::AgeThreshold::NONE,
-            fd_check: super::CheckRequirement::Required,
-            parent_check: super::CheckRequirement::Required,
-            sacred_overlaps_check: super::CheckRequirement::Required,
-            reclaim_command: ReclaimCommand::RemoveTree,
-            confidence: super::CleanupConfidence::Likely,
-        };
+        let remove = REMOVE;
         let report = CleanupRule {
             reclaim_command: ReclaimCommand::ReportOnly,
             ..remove
