@@ -462,29 +462,23 @@ mod tests {
     }
 
     /// A same-device file bind mount on a slot would make an in-place repair
-    /// write through to the external file. Needs root (mount); skipped
-    /// otherwise.
+    /// write through to the external file.
     #[test]
     fn fallback_refuses_a_same_device_file_bind_mount() {
-        if !nix::unistd::geteuid().is_root() {
-            return;
-        }
+        crate::mount_test::isolate!(fallback_refuses_a_same_device_file_bind_mount);
         let dir = tempfile::tempdir().unwrap();
         let outside = dir.path().join("outside");
         let slot = dir.path().join("slot");
         fs::write(&outside, b"external file").unwrap();
         fs::write(&slot, b"ballast").unwrap();
-        if mount(
+        mount(
             Some(&outside),
             &slot,
             None::<&str>,
             MsFlags::MS_BIND,
             None::<&str>,
         )
-        .is_err()
-        {
-            return;
-        }
+        .expect("bind external file over the slot");
         let flags = OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
         let outcome = open_beneath_same_mount(&parent(dir.path()), OsStr::new("slot"), flags);
         let proc_outcome = open_beneath_with_mount_id(
@@ -508,29 +502,24 @@ mod tests {
     }
 
     /// A bind mount of the same filesystem keeps the device number but not the
-    /// mount ID. Needs root (mount); skipped otherwise.
+    /// mount ID.
     #[test]
     fn fallback_refuses_a_same_device_bind_mount() {
-        if !nix::unistd::geteuid().is_root() {
-            return;
-        }
+        crate::mount_test::isolate!(fallback_refuses_a_same_device_bind_mount);
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("source");
         let target = dir.path().join("bound");
         fs::create_dir(&source).unwrap();
         fs::write(source.join("precious"), b"outside").unwrap();
         fs::create_dir(&target).unwrap();
-        if mount(
+        mount(
             Some(&source),
             &target,
             None::<&str>,
             MsFlags::MS_BIND,
             None::<&str>,
         )
-        .is_err()
-        {
-            return;
-        }
+        .expect("bind external directory over the slot");
         let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
         let outcome = open_beneath_same_mount(&parent(dir.path()), OsStr::new("bound"), flags);
         let proc_outcome = open_beneath_with_mount_id(

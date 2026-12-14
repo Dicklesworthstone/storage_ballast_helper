@@ -3133,6 +3133,9 @@ mod tests {
     #[test]
     fn bind_aliases_of_source_descendants_are_refused_before_mkdir_or_copy() {
         use nix::mount::{MsFlags, mount};
+        crate::mount_test::isolate!(
+            bind_aliases_of_source_descendants_are_refused_before_mkdir_or_copy
+        );
 
         for existing in [false, true] {
             let tmp = tempfile::tempdir().unwrap();
@@ -3150,16 +3153,14 @@ mod tests {
                     .insert(unit.clone(), format!("{}/b/", alias.display()));
             }
             let initial_ledger = ledger.clone();
-            if let Err(error) = mount(
+            mount(
                 Some(&unit.join("a")),
                 &alias,
                 None::<&str>,
                 MsFlags::MS_BIND,
                 None::<&str>,
-            ) {
-                eprintln!("skipped: bind mount unavailable: {error}");
-                return;
-            }
+            )
+            .expect("bind-mount relocation fixture");
             let outcome = relocate(
                 &config,
                 &crate::platform::pal::MockPlatform::default(),
@@ -3191,6 +3192,9 @@ mod tests {
     #[test]
     fn destination_cannot_contain_a_source_reached_through_a_bind_parent() {
         use nix::mount::{MsFlags, mount};
+        crate::mount_test::isolate!(
+            destination_cannot_contain_a_source_reached_through_a_bind_parent
+        );
 
         let tmp = tempfile::tempdir().unwrap();
         let destination = tmp.path().join("real");
@@ -3205,16 +3209,14 @@ mod tests {
             .in_progress
             .insert(unit.clone(), format!("{}/", destination.display()));
         let initial_ledger = ledger.clone();
-        if let Err(error) = mount(
+        mount(
             Some(original.parent().unwrap()),
             &alias,
             None::<&str>,
             MsFlags::MS_BIND,
             None::<&str>,
-        ) {
-            eprintln!("skipped: bind mount unavailable: {error}");
-            return;
-        }
+        )
+        .expect("bind-mount relocation fixture");
         let source = survey::open_directory(&unit).unwrap();
         let evidence = SourceEvidence::capture(&source, 100).unwrap();
         let outcome = relocate(
@@ -3245,6 +3247,7 @@ mod tests {
     #[test]
     fn mounts_inside_an_existing_destination_are_refused_before_copy() {
         use nix::mount::{MsFlags, mount};
+        crate::mount_test::isolate!(mounts_inside_an_existing_destination_are_refused_before_copy);
 
         let tmp = tempfile::tempdir().unwrap();
         let unit = marked_tree(tmp.path());
@@ -3253,16 +3256,14 @@ mod tests {
         let destination = tmp.path().join("existing-backup");
         let mounted = destination.join("a");
         fs::create_dir_all(&mounted).unwrap();
-        if let Err(error) = mount(
+        mount(
             Some(&unit.join("a")),
             &mounted,
             None::<&str>,
             MsFlags::MS_BIND,
             None::<&str>,
-        ) {
-            eprintln!("skipped: bind mount unavailable: {error}");
-            return;
-        }
+        )
+        .expect("bind-mount relocation fixture");
         let result =
             LocalDestination::create(destination.to_str().unwrap(), &source, &evidence, 100);
         unmount(&mounted);
@@ -4212,9 +4213,8 @@ mod tests {
         assert_eq!(fs::read(unit.join("a/b/data")).unwrap(), vec![7u8; 300_000]);
     }
 
-    /// Mount a 1 MiB tmpfs at `at` holding one file, or `None` without the
-    /// privilege to mount (the test then has nothing to prove here).
-    fn mount_victim(at: &Path) -> Option<PathBuf> {
+    /// Mount a 1 MiB tmpfs holding a file the operation must preserve.
+    fn mount_victim(at: &Path) {
         use nix::mount::{MsFlags, mount};
         mount(
             Some("tmpfs"),
@@ -4223,36 +4223,27 @@ mod tests {
             MsFlags::empty(),
             Some("size=1m"),
         )
-        .ok()?;
-        let victim = at.join("victim");
-        fs::write(&victim, b"not part of the tree").unwrap();
-        Some(victim)
+        .expect("mount relocation fixture");
+        fs::write(at.join("victim"), b"not part of the tree").unwrap();
     }
 
     fn unmount(at: &Path) {
         let _ = nix::mount::umount2(at, nix::mount::MntFlags::MNT_DETACH);
     }
 
-    fn mount_allowed(tmp: &Path) -> bool {
-        let probe = tmp.join("mount-probe");
-        fs::create_dir(&probe).unwrap();
-        let allowed = mount_victim(&probe).is_some();
-        unmount(&probe);
-        allowed
-    }
-
     #[test]
     fn a_mount_appearing_after_the_precheck_stops_the_move() {
+        crate::mount_test::isolate!(a_mount_appearing_after_the_precheck_stops_the_move);
         let tmp = tempfile::tempdir().unwrap();
-        if !rsync_available() || !mount_allowed(tmp.path()) {
-            eprintln!("skipped: needs rsync and CAP_SYS_ADMIN");
+        if !rsync_available() {
+            eprintln!("skipped: rsync not installed");
             return;
         }
         // The filesystem exists before the tree is planned, so its times are
         // no newer than the snapshot: only the device boundary gives it away.
         let staging = tmp.path().join("staging");
         fs::create_dir(&staging).unwrap();
-        mount_victim(&staging).unwrap();
+        mount_victim(&staging);
         let unit = marked_tree(tmp.path());
         fs::create_dir(unit.join("a/mnt")).unwrap();
         let config = local_config(tmp.path());
@@ -4309,9 +4300,10 @@ mod tests {
 
     #[test]
     fn removal_stops_at_a_mount_that_appears_after_the_postcheck() {
+        crate::mount_test::isolate!(removal_stops_at_a_mount_that_appears_after_the_postcheck);
         let tmp = tempfile::tempdir().unwrap();
-        if !rsync_available() || !mount_allowed(tmp.path()) {
-            eprintln!("skipped: needs rsync and CAP_SYS_ADMIN");
+        if !rsync_available() {
+            eprintln!("skipped: rsync not installed");
             return;
         }
         let unit = marked_tree(tmp.path());
@@ -4319,7 +4311,7 @@ mod tests {
         let config = local_config(tmp.path());
         let aside = sibling(&unit, "sbh-relocating").unwrap();
         let mount_inside = |aside: &Path| {
-            assert!(mount_victim(&aside.join("a/mnt")).is_some());
+            mount_victim(&aside.join("a/mnt"));
         };
         let outcome = relocate_with_hooks(
             &config,

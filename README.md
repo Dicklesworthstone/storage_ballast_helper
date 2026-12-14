@@ -1124,6 +1124,7 @@ Operator automation can override configuration via environment variables. These 
 | `SBH_TEST_EXPLICIT_INSTALL_CONFIG` | test | Fixture directory for the isolated systemd test that publishes a unit with an explicit config path |
 | `SBH_TEST_SYSTEMCTL_CALLS` | test | Fixture log where the isolated systemd installer test records its stub systemctl calls |
 | `SBH_RCH_BIND_PARENT_MOUNT_NAMESPACE` | test | Parent mount namespace that the Linux RCH bind test must leave before mounting its fixture |
+| `SBH_TEST_MOUNT_PARENT` | test | Parent mount namespace checked by isolated Linux relocation and quarantine tests |
 <!-- sbh-docs:end -->
 
 ## Architecture

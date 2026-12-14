@@ -70,7 +70,7 @@ use crate::daemon::pressure_notifications::{PressureNotifications, PressureObser
 use crate::daemon::process_io_history::{ProcessIoHistory, ProcessIoSampler};
 use crate::daemon::quota_notifications::QuotaNotifications;
 use crate::daemon::ram_reclaim::RamReclaimRequest;
-use crate::daemon::rch_staging::RchStagingTier;
+use crate::daemon::rch_staging::{RchStagingTier, TierMounts};
 use crate::daemon::recovery_probe::{BackgroundProbes, RecoveryGeneration, RecoveryHolds};
 use crate::daemon::scan_now::{ScanNowClaim, ScanNowQueue, ScanNowScope};
 use crate::daemon::self_monitor::{
@@ -12415,13 +12415,13 @@ impl MonitoringDaemon {
         }
         self.emit_reclaim_unavailable(&unprotected_mounts, now);
         self.report_unreclaimable_growth(now);
-        let mounts = self.filesystem_tier_mounts(&responses, now);
+        let mounts = self.filesystem_tier_observations(&responses, now);
         if !self.config.scanner.target_only_roots.is_empty() {
             self.target_tier.tick(
                 now,
                 &self.config,
                 &self.platform,
-                &mounts,
+                &mounts.eligible,
                 del_tx,
                 &self.logger_handle,
             );
@@ -12504,37 +12504,49 @@ impl MonitoringDaemon {
     /// live swap checks. Admit them only from this tick's filesystem pressure,
     /// preserving its level and urgency even when backing pressure raises the
     /// ordinary mount controller. Missing observations authorize no new pass.
+    fn filesystem_tier_observations(
+        &self,
+        responses: &[MountTickResponse],
+        now: Instant,
+    ) -> TierMounts {
+        let mut mounts = TierMounts::default();
+        for tick in responses {
+            let sample = &tick.filesystem_response;
+            let mount = &sample.causing_mount;
+            // Evaluate each gate once, in admission order. These tiers have
+            // no RAM/inode exception. Never re-probe to explain a refusal.
+            let reason = if self.filesystem_in_recovery(tick) {
+                "mount_recovery"
+            } else if self
+                .shared_executor_config
+                .dispatch_certainty_for(sample.level, false, false)
+                .is_err()
+            {
+                "mount_dispatch_held"
+            } else if self.shared_executor_config.compression_first.defers_mount(
+                mount,
+                sample.level,
+                now,
+            ) {
+                "mount_compression_first"
+            } else {
+                mounts
+                    .eligible
+                    .insert(mount.clone(), (sample.level, sample.urgency));
+                continue;
+            };
+            mounts.withheld.insert(mount.clone(), reason);
+        }
+        mounts
+    }
+
+    #[cfg(test)]
     fn filesystem_tier_mounts(
         &self,
         responses: &[MountTickResponse],
         now: Instant,
     ) -> HashMap<PathBuf, (PressureLevel, f64)> {
-        responses
-            .iter()
-            .filter(|tick| {
-                // These tiers have no RAM/inode exception. A pressured peer
-                // cannot authorize direct pruning through a held local cell.
-                !self.filesystem_in_recovery(tick)
-                    && self
-                        .shared_executor_config
-                        .dispatch_certainty_for(tick.filesystem_response.level, false, false)
-                        .is_ok()
-                    && !self.shared_executor_config.compression_first.defers_mount(
-                        &tick.filesystem_response.causing_mount,
-                        tick.filesystem_response.level,
-                        now,
-                    )
-            })
-            .map(|tick| {
-                (
-                    tick.filesystem_response.causing_mount.clone(),
-                    (
-                        tick.filesystem_response.level,
-                        tick.filesystem_response.urgency,
-                    ),
-                )
-            })
-            .collect()
+        self.filesystem_tier_observations(responses, now).eligible
     }
 
     /// For a mount that has stayed at Red or worse for
@@ -37016,7 +37028,9 @@ mod tests {
         // The receipt and controller transition have not arrived. The native
         // device alone must revoke every alias, without touching its peer.
         holds.note_failure(Path::new("/other-view/cache"), Some(71), now);
-        let mounts = daemon.filesystem_tier_mounts(&responses, now);
+        let observed = daemon.filesystem_tier_observations(&responses, now);
+        assert_eq!(observed.withheld[&mount], "mount_recovery");
+        let mounts = observed.eligible;
         assert!(!mounts.contains_key(&mount));
         assert_eq!(mounts[&peer].0, PressureLevel::Orange);
         let levels = daemon.compression_tier_levels(&responses);
@@ -37129,7 +37143,9 @@ mod tests {
                 MemoryPressureLevel::Normal,
                 PressureLevel::Critical,
             );
-            let mounts = daemon.filesystem_tier_mounts(&responses, Instant::now());
+            let observed = daemon.filesystem_tier_observations(&responses, Instant::now());
+            assert_eq!(observed.withheld[&peer], "mount_dispatch_held");
+            let mounts = observed.eligible;
             assert!(!mounts.contains_key(&peer), "{cleanup:?}");
             assert_eq!(mounts[&critical].0, PressureLevel::Critical);
 
@@ -37144,6 +37160,37 @@ mod tests {
             assert_eq!(mounts[&peer].0, PressureLevel::Orange);
             assert_eq!(mounts[&critical].0, PressureLevel::Critical);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn compression_hold_explains_a_filtered_mount_only_until_its_deadline() {
+        use crate::daemon::compress_tier::RootStatus;
+
+        let fixture = RegretDaemonFixture::new();
+        let mount = fixture.directory.path().join("compression");
+        let daemon = &fixture.daemon;
+        let now = Instant::now();
+        let ttl = Duration::from_secs(30);
+        daemon.shared_executor_config.compression_first.begin(
+            &[RootStatus {
+                root: mount.clone(),
+                btrfs: true,
+                level: Some(PressureLevel::Orange),
+                mount_point: Some(mount.clone()),
+                device_id: Some(71),
+            }],
+            &[],
+            now,
+            ttl,
+        );
+        let responses = [quarantine_tick(PressureLevel::Orange, &mount)];
+        let held = daemon.filesystem_tier_observations(&responses, now);
+        assert_eq!(held.withheld[&mount], "mount_compression_first");
+        assert!(held.eligible.is_empty());
+        let released = daemon.filesystem_tier_observations(&responses, now + ttl);
+        assert!(released.withheld.is_empty());
+        assert_eq!(released.eligible[&mount].0, PressureLevel::Orange);
     }
 
     #[cfg(unix)]
@@ -55403,7 +55450,10 @@ cat plan.json
             config.policy.initial_mode = ActiveMode::Enforce;
             let policy = Mutex::new(PolicyEngine::new(config.policy.clone()));
             let platform: Arc<dyn Platform> = Arc::new(MockPlatform::healthy());
-            let mounts = HashMap::from([(PathBuf::from("/"), (PressureLevel::Critical, 1.0))]);
+            let mounts = TierMounts {
+                eligible: HashMap::from([(PathBuf::from("/"), (PressureLevel::Critical, 1.0))]),
+                ..TierMounts::default()
+            };
             let pid_file = runner.path().join("executing.pid");
             let deadline = Instant::now() + Duration::from_secs(10);
             let pid = loop {

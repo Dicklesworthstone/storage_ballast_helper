@@ -424,6 +424,11 @@ pub const ENV_VARS: &[EnvVarDoc] = &[
         EnvArea::Test,
         "Parent mount namespace that the Linux RCH bind test must leave before mounting its fixture",
     ),
+    var(
+        "SBH_TEST_MOUNT_PARENT",
+        EnvArea::Test,
+        "Parent mount namespace checked by isolated Linux relocation and quarantine tests",
+    ),
 ];
 
 /// `SBH_*` string literals in the source that are not environment

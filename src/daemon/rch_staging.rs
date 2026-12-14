@@ -154,7 +154,7 @@ fn effective_uid() -> u32 {
 
 /// `path` resolved, when it is an executable regular file that it and every
 /// directory above it pass [`trusted_owner_and_mode`]; otherwise why not.
-fn trusted_binary(path: &Path, euid: u32) -> Result<PathBuf, String> {
+fn trusted_binary(path: &Path, euid: u32) -> Result<(PathBuf, fs::Metadata), String> {
     let resolved =
         fs::canonicalize(path).map_err(|error| format!("{}: {error}", path.display()))?;
     let meta =
@@ -177,13 +177,14 @@ fn trusted_binary(path: &Path, euid: u32) -> Result<PathBuf, String> {
             ));
         }
     }
-    Ok(resolved)
+    Ok((resolved, meta))
 }
 
 /// How the tier runs rch: a trusted binary with a cleared environment.
 #[derive(Debug, Clone)]
 struct RchRunner {
     binary: PathBuf,
+    admitted: fs::Metadata,
     /// The child's `HOME`, where rch reads its configuration.
     home: PathBuf,
     timeout: Duration,
@@ -218,9 +219,10 @@ impl RchRunner {
                 continue;
             }
             match trusted_binary(candidate, euid) {
-                Ok(binary) => {
+                Ok((binary, admitted)) => {
                     let runner = Self {
                         binary,
+                        admitted,
                         home: home.clone(),
                         timeout: RCH_TIMEOUT,
                     };
@@ -280,13 +282,38 @@ impl RchRunner {
         Ok(())
     }
 
+    /// An installer can replace rch between the version probe and a later
+    /// project. Never carry the earlier source-custody verdict across that
+    /// change. This is a last pre-spawn check, not an atomic exec by fd.
+    fn checked_program(&self) -> Result<&Path, String> {
+        if fs::canonicalize(&self.binary).as_ref().ok() != Some(&self.binary)
+            || fs::symlink_metadata(&self.binary)
+                .ok()
+                .is_none_or(|current| {
+                    !current.is_file()
+                        || current.len() != self.admitted.len()
+                        || !same_entry(&self.admitted, &current)
+                })
+        {
+            return Err(format!(
+                "rch changed after admission: {}",
+                self.binary.display()
+            ));
+        }
+        Ok(&self.binary)
+    }
+
     /// Run rch with `args`; its stdout, or why the run failed. A set `stop`
     /// refuses a new invocation and kills an invocation already in flight.
     fn run(&self, args: &[OsString], stop: &AtomicBool) -> Result<Vec<u8>, String> {
         if stop.load(Ordering::Acquire) {
             return Err("rch stopped with the pass".to_string());
         }
-        let mut child = Command::new(&self.binary)
+        let mut command = Command::new(self.checked_program()?);
+        if stop.load(Ordering::Acquire) {
+            return Err("rch stopped with the pass".to_string());
+        }
+        let mut child = command
             .args(args)
             .env_clear()
             .env("PATH", CHILD_PATH)
@@ -650,6 +677,27 @@ fn check_trees<'a>(
     Ok(())
 }
 
+/// File and directory observations both expire on replacement or mutation.
+fn same_entry(before: &fs::Metadata, current: &fs::Metadata) -> bool {
+    if entry_metadata(before).identity() != entry_metadata(current).identity()
+        || before
+            .modified()
+            .ok()
+            .zip(current.modified().ok())
+            .is_none_or(|(before, after)| before != after)
+    {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if before.ctime() != current.ctime() || before.ctime_nsec() != current.ctime_nsec() {
+            return false;
+        }
+    }
+    true
+}
+
 /// The exact directory whose entries a dry run or protection check observed.
 /// A changed directory timestamp invalidates that listing too: an old tree
 /// moved into it may be prunable without ever having appeared in the plan.
@@ -678,37 +726,14 @@ impl DirectoryWitness {
         Ok(witness)
     }
 
-    fn matches_metadata(&self, current: &fs::Metadata) -> bool {
-        if entry_metadata(&self.metadata).identity() != entry_metadata(current).identity()
-            || self
-                .metadata
-                .modified()
-                .ok()
-                .zip(current.modified().ok())
-                .is_none_or(|(before, after)| before != after)
-        {
-            return false;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            if self.metadata.ctime() != current.ctime()
-                || self.metadata.ctime_nsec() != current.ctime_nsec()
-            {
-                return false;
-            }
-        }
-        true
-    }
-
     fn check_current(&self) -> Result<(), &'static str> {
         if fs::symlink_metadata(&self.path)
             .ok()
-            .is_none_or(|metadata| !self.matches_metadata(&metadata))
+            .is_none_or(|metadata| !same_entry(&self.metadata, &metadata))
             || fs::canonicalize(&self.path).ok().as_ref() != Some(&self.resolved)
             || fs::symlink_metadata(&self.resolved)
                 .ok()
-                .is_none_or(|metadata| !self.matches_metadata(&metadata))
+                .is_none_or(|metadata| !same_entry(&self.metadata, &metadata))
         {
             return Err("tree_changed");
         }
@@ -1256,6 +1281,14 @@ fn probe_admission(
     })
 }
 
+/// Only eligible samples authorize pruning. Remember the first failed gate
+/// for other observations so a stop can distinguish a hold from a lost sample.
+#[derive(Debug, Default)]
+pub(super) struct TierMounts {
+    pub(super) eligible: HashMap<PathBuf, (PressureLevel, f64)>,
+    pub(super) withheld: HashMap<PathBuf, &'static str>,
+}
+
 /// Scheduling state of the tier: at most one pass in flight.
 #[derive(Debug, Default)]
 pub struct RchStagingTier {
@@ -1354,7 +1387,7 @@ impl RchStagingTier {
         now: Instant,
         config: &Config,
         platform: &Arc<dyn Platform>,
-        mounts: &HashMap<PathBuf, (PressureLevel, f64)>,
+        mounts: &TierMounts,
         logger: &ActivityLoggerHandle,
         policy: &parking_lot::Mutex<PolicyEngine>,
     ) {
@@ -1368,16 +1401,17 @@ impl RchStagingTier {
 
     /// Start a read-only probe or admit its result using this tick's pressure.
     /// Production callers retain the policy lock through either stop reset.
-    /// `mounts` maps each monitored mount to its pressure level and urgency.
+    /// Only this tick's eligible filesystem pressure can authorize work.
     fn tick(
         &mut self,
         now: Instant,
         config: &Config,
         platform: &Arc<dyn Platform>,
-        mounts: &HashMap<PathBuf, (PressureLevel, f64)>,
+        observations: &TierMounts,
         mode: ActiveMode,
         logger: &ActivityLoggerHandle,
     ) {
+        let mounts = &observations.eligible;
         self.update_config(config);
         let had_probe = self.probe.is_some();
         let admission = self.poll_probe(now);
@@ -1392,7 +1426,16 @@ impl RchStagingTier {
             .values()
             .any(|(level, _)| min_idle_for(*level).is_some())
         {
-            Some("no_pressure")
+            // Even if the held mount was the only pressured one, keep
+            // its reason. A hold on an unrelated volume explains nothing.
+            let held = if self.running.load(Ordering::Acquire) {
+                self.admitted_mounts
+                    .iter()
+                    .find_map(|(mount, _)| observations.withheld.get(mount).copied())
+            } else {
+                None
+            };
+            Some(held.unwrap_or("no_pressure"))
         } else {
             None
         };
@@ -1409,7 +1452,13 @@ impl RchStagingTier {
                     .iter()
                     .find_map(|(mount, admitted_idle)| {
                         match mounts.get(mount).map(|(level, _)| min_idle_for(*level)) {
-                            None => Some("mount_absent"),
+                            None => Some(
+                                observations
+                                    .withheld
+                                    .get(mount)
+                                    .copied()
+                                    .unwrap_or("mount_absent"),
+                            ),
                             Some(current) if current.is_none_or(|idle| idle > *admitted_idle) => {
                                 Some("level_eased")
                             }
@@ -1707,6 +1756,7 @@ pub(super) mod tests {
              for arg in \"$@\"; do\n\
                case \"$arg\" in --project=*) project=\"${{arg#--project=}}\";; --base=*) base=\"${{arg#--base=}}\";; --execute) execute=1;; esac\n\
              done\n\
+             if [ \"$execute\" = 1 ] && [ -f '{dir}/block-execute' ]; then : > '{dir}/executing'; exec sleep 30; fi\n\
              nested=\"$(basename \"$base\").$project\"\n\
              if [ \"$execute\" = 1 ] && [ -f '{dir}/outcome-'\"$nested\"'.json' ]; then exec cat '{dir}/outcome-'\"$nested\"'.json'; fi\n\
              if [ \"$execute\" = 1 ]; then exec cat '{dir}/outcome-'\"$project\"'.json'; fi\n\
@@ -1723,7 +1773,8 @@ pub(super) mod tests {
         fs::write(&binary, script).unwrap();
         fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
         RchRunner {
-            binary,
+            admitted: fs::symlink_metadata(&binary).unwrap(),
+            binary: fs::canonicalize(binary).unwrap(),
             home: dir.to_path_buf(),
             timeout: Duration::from_secs(10),
         }
@@ -1744,7 +1795,7 @@ pub(super) mod tests {
         let dir = tempfile::tempdir_in(test_home).unwrap();
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let runner = script_runner(dir.path(), script);
-        let binary = trusted_binary(&runner.binary, effective_uid())
+        let (binary, _) = trusted_binary(&runner.binary, effective_uid())
             .expect("isolated rch stand-in must pass the production trust checks");
         (dir, binary)
     }
@@ -1985,6 +2036,10 @@ pub(super) mod tests {
             mounts: &HashMap<PathBuf, (PressureLevel, f64)>,
             mode: ActiveMode,
         ) {
+            self.observe(config, &eligible(mounts.clone()), mode);
+        }
+
+        fn observe(&mut self, config: &Config, mounts: &TierMounts, mode: ActiveMode) {
             let platform: Arc<dyn Platform> = self.platform.clone();
             // Make every interval eligible: only the occupied worker slot
             // may prevent a replacement pass from starting.
@@ -2057,7 +2112,7 @@ pub(super) mod tests {
             // umask (002) the trust check rightly refuses it, so pin the mode.
             fs::set_permissions(rch_dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
             let runner = script_runner(rch_dir.path(), &failing_rch("2.1.40"));
-            let binary = trusted_binary(&runner.binary, effective_uid())
+            let (binary, _) = trusted_binary(&runner.binary, effective_uid())
                 .expect("isolated probe executable must pass the production trust checks");
             let mut config = Config::default();
             config.scanner.rch_staging_bases = vec![base.clone()];
@@ -2107,7 +2162,7 @@ pub(super) mod tests {
                     now,
                     &config,
                     &platform,
-                    &mounts,
+                    &eligible(mounts),
                     ActiveMode::Enforce,
                     &logger,
                 );
@@ -2173,6 +2228,13 @@ pub(super) mod tests {
         HashMap::from([(PathBuf::from("/"), (level, 0.8))])
     }
 
+    fn eligible(mounts: HashMap<PathBuf, (PressureLevel, f64)>) -> TierMounts {
+        TierMounts {
+            eligible: mounts,
+            ..TierMounts::default()
+        }
+    }
+
     fn tick_through_probe(
         tier: &mut RchStagingTier,
         now: Instant,
@@ -2182,12 +2244,13 @@ pub(super) mod tests {
         mode: ActiveMode,
         logger: &ActivityLoggerHandle,
     ) {
-        tier.tick(now, config, platform, mounts, mode, logger);
+        let evidence = eligible(mounts.clone());
+        tier.tick(now, config, platform, &evidence, mode, logger);
         let deadline = Instant::now() + Duration::from_secs(10);
         while tier.probe.is_some() {
             assert!(Instant::now() < deadline, "admission probe did not finish");
             std::thread::sleep(Duration::from_millis(5));
-            tier.tick(now, config, platform, mounts, mode, logger);
+            tier.tick(now, config, platform, &evidence, mode, logger);
         }
     }
 
@@ -2425,16 +2488,8 @@ pub(super) mod tests {
     #[test]
     fn filesystem_recovery_cancels_an_executing_rch_child_without_a_tick() {
         let mut pass = PausedPass::new(PressureLevel::Red);
-        // Both dry runs have finished. The next invocation is the actual
-        // --execute; replacing the stand-in here lets it announce that entry
-        // and then block as one child, with no grandchildren holding pipes.
-        script_runner(
-            &pass.root,
-            &format!(
-                "#!/bin/sh\necho \"$*\" >> '{root}/calls.log'\n: > '{root}/executing'\nexec sleep 30\n",
-                root = pass.root.display(),
-            ),
-        );
+        // Let the already-admitted executable block only at --execute.
+        fs::write(pass.root.join("block-execute"), b"").unwrap();
         pass.release();
         let deadline = Instant::now() + Duration::from_secs(10);
         while !pass.root.join("executing").exists() && Instant::now() < deadline {
@@ -2731,7 +2786,7 @@ pub(super) mod tests {
                 now,
                 &pass.config,
                 &platform,
-                &mount_at(PressureLevel::Red),
+                &eligible(mount_at(PressureLevel::Red)),
                 &pass.logger.handle,
                 &policy,
             );
@@ -2775,7 +2830,7 @@ pub(super) mod tests {
                 now + Duration::from_secs(1),
                 &pass.config,
                 &platform,
-                &mount_at(PressureLevel::Red),
+                &eligible(mount_at(PressureLevel::Red)),
                 &pass.logger.handle,
                 &policy,
             );
@@ -2819,7 +2874,7 @@ pub(super) mod tests {
                 now,
                 &probe.config,
                 &platform,
-                &mount_at(PressureLevel::Red),
+                &eligible(mount_at(PressureLevel::Red)),
                 &probe.logger.handle,
                 &policy,
             );
@@ -3023,6 +3078,45 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn filtered_mounts_stop_the_pass_with_the_original_gate_reason() {
+        for (reason, pressure_elsewhere) in [
+            ("mount_recovery", true),
+            ("mount_dispatch_held", true),
+            ("mount_compression_first", false),
+        ] {
+            let mut pass = PausedPass::new(PressureLevel::Orange);
+            let config = pass.config.clone();
+            let mut evidence = TierMounts::default();
+            evidence.withheld.insert(PathBuf::from("/"), reason);
+            if pressure_elsewhere {
+                evidence
+                    .eligible
+                    .insert(PathBuf::from("/peer"), (PressureLevel::Critical, 1.0));
+            }
+            pass.observe(&config, &evidence, ActiveMode::Enforce);
+            assert!(pass.tier.stop.load(Ordering::Acquire));
+            pass.tick(
+                &config,
+                &mount_at(PressureLevel::Critical),
+                ActiveMode::Enforce,
+            );
+            assert_eq!(pass.tier.stop_reason(), Some(reason));
+            pass.release();
+            pass.wait_for_exit();
+            assert!(
+                pass.logger
+                    .read_log()
+                    .contains(&format!("stopped: {reason}"))
+            );
+            assert!(
+                calls(&pass.root)
+                    .iter()
+                    .all(|call| !call.contains("--execute"))
+            );
+        }
+    }
+
+    #[test]
     fn pass_line_names_wall_time_and_any_stop() {
         let line = |stopped, reason| {
             pass_line(
@@ -3085,6 +3179,34 @@ pub(super) mod tests {
             assert_eq!(calls.len(), 2, "{mode:?}: {calls:?}");
             assert!(calls.iter().all(|call| !call.contains("--execute")));
         }
+    }
+
+    #[test]
+    fn a_replacement_after_the_last_dry_run_never_receives_execute() {
+        let pass = PausedPass::new(PressureLevel::Red);
+        let old = pass.root.join("fake-rch");
+        fs::rename(&old, pass.root.join("original-rch")).unwrap();
+        let replacement = fake_rch(&pass.root);
+        // Even a version-compatible replacement needs fresh admission.
+        replacement
+            .keeps_source_custody(&AtomicBool::new(false))
+            .unwrap();
+        let invocations = pass.finish();
+        assert_eq!(invocations.len(), 2, "{invocations:?}");
+        assert!(invocations.iter().all(|call| !call.contains("--execute")));
+    }
+
+    #[test]
+    fn editing_the_admitted_program_invalidates_its_version_probe() {
+        let (_dir, root) = scratch();
+        let runner = fake_rch(&root);
+        let stop = AtomicBool::new(false);
+        runner.keeps_source_custody(&stop).unwrap();
+        fs::write(&runner.binary, b"#!/bin/sh\nexit 0\n").unwrap();
+        let err = runner
+            .run(&[OsString::from("--version")], &stop)
+            .unwrap_err();
+        assert!(err.contains("changed after admission"), "{err}");
     }
 
     #[test]

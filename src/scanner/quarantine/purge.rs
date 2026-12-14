@@ -1596,7 +1596,6 @@ mod unix {
             use std::path::PathBuf;
 
             use crate::core::errors::SbhError;
-            use nix::errno::Errno as NixErrno;
             use nix::mount::{MntFlags, MsFlags, mount, umount, umount2};
 
             #[derive(Clone, Copy)]
@@ -1618,7 +1617,7 @@ mod unix {
             }
 
             impl Mounted {
-                fn bind(at: BoundAt) -> Option<Self> {
+                fn bind(at: BoundAt) -> Self {
                     let scratch = tempfile::tempdir().unwrap();
                     let (store, record) = held_tree(scratch.path(), "mounted");
                     let foreign = scratch.path().join("foreign");
@@ -1650,22 +1649,16 @@ mod unix {
                         }
                     };
                     let before = fs::read(&retained).unwrap();
-                    match mount(
+                    mount(
                         Some(source.as_path()),
                         target.as_path(),
                         None::<&str>,
                         MsFlags::MS_BIND,
                         None::<&str>,
-                    ) {
-                        Ok(()) => {}
-                        Err(NixErrno::EPERM | NixErrno::EACCES | NixErrno::ENOSYS) => {
-                            eprintln!("TEST SKIP: bind-mount fixture requires mount capability");
-                            return None;
-                        }
-                        Err(error) => panic!("bind-mount fixture failed: {error}"),
-                    }
+                    )
+                    .expect("bind-mount quarantine fixture");
                     // Install the cleanup guard immediately after mount succeeds.
-                    Some(Self {
+                    Self {
                         scratch: Some(scratch),
                         store,
                         record,
@@ -1673,7 +1666,7 @@ mod unix {
                         retained,
                         before,
                         attached: true,
-                    })
+                    }
                 }
 
                 fn detach(&mut self) {
@@ -1716,14 +1709,15 @@ mod unix {
 
             #[test]
             fn direct_removal_refuses_nested_root_and_file_bind_mounts() {
+                crate::mount_test::isolate!(
+                    direct_removal_refuses_nested_root_and_file_bind_mounts
+                );
                 for (at, errno) in [
                     (BoundAt::Subtree, libc::EXDEV),
                     (BoundAt::Payload, libc::EXDEV),
                     (BoundAt::File, libc::EBUSY),
                 ] {
-                    let Some(fixture) = Mounted::bind(at) else {
-                        return;
-                    };
+                    let fixture = Mounted::bind(at);
                     let path = &fixture.record.quarantine_path;
                     let metadata = fs::symlink_metadata(path).unwrap();
                     let error = remove_direct(path, &metadata, true).unwrap_err();
@@ -1734,9 +1728,10 @@ mod unix {
 
             #[test]
             fn same_device_bind_subtree_is_preserved_and_other_entries_drain() {
-                let Some(mut fixture) = Mounted::bind(BoundAt::Subtree) else {
-                    return;
-                };
+                crate::mount_test::isolate!(
+                    same_device_bind_subtree_is_preserved_and_other_entries_drain
+                );
+                let mut fixture = Mounted::bind(BoundAt::Subtree);
                 assert_eq!(
                     fs::metadata(&fixture.target).unwrap().dev(),
                     fixture.record.device_id
@@ -1758,9 +1753,10 @@ mod unix {
 
             #[test]
             fn self_bound_payload_is_refused_even_when_record_identity_still_matches() {
-                let Some(fixture) = Mounted::bind(BoundAt::Payload) else {
-                    return;
-                };
+                crate::mount_test::isolate!(
+                    self_bound_payload_is_refused_even_when_record_identity_still_matches
+                );
+                let fixture = Mounted::bind(BoundAt::Payload);
                 let metadata = fs::metadata(&fixture.target).unwrap();
                 assert_eq!(metadata.dev(), fixture.record.device_id);
                 assert_eq!(metadata.ino(), fixture.record.inode);
@@ -1770,18 +1766,18 @@ mod unix {
 
             #[test]
             fn self_bound_decision_directory_is_refused_before_payload_traversal() {
-                let Some(fixture) = Mounted::bind(BoundAt::DecisionDirectory) else {
-                    return;
-                };
+                crate::mount_test::isolate!(
+                    self_bound_decision_directory_is_refused_before_payload_traversal
+                );
+                let fixture = Mounted::bind(BoundAt::DecisionDirectory);
                 assert_errno(fixture.store.purge("mounted").unwrap_err(), libc::EXDEV);
                 fixture.assert_preserved();
             }
 
             #[test]
             fn mounted_file_is_not_unlinked_or_modified() {
-                let Some(fixture) = Mounted::bind(BoundAt::File) else {
-                    return;
-                };
+                crate::mount_test::isolate!(mounted_file_is_not_unlinked_or_modified);
+                let fixture = Mounted::bind(BoundAt::File);
                 assert_errno(fixture.store.purge("mounted").unwrap_err(), libc::EBUSY);
                 fixture.assert_preserved();
                 assert_eq!(fs::read(&fixture.target).unwrap(), fixture.before);
@@ -1789,9 +1785,10 @@ mod unix {
 
             #[test]
             fn pending_manifest_survives_mount_refusal_and_drains_after_unmount() {
-                let Some(mut fixture) = Mounted::bind(BoundAt::Subtree) else {
-                    return;
-                };
+                crate::mount_test::isolate!(
+                    pending_manifest_survives_mount_refusal_and_drains_after_unmount
+                );
+                let mut fixture = Mounted::bind(BoundAt::Subtree);
                 let manifest = fixture.store.root().join("mounted.json");
                 let pending = fixture.store.root().join("mounted.pending");
                 fs::rename(&manifest, &pending).unwrap();

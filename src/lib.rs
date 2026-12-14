@@ -45,6 +45,9 @@ pub mod update_handoff;
 #[cfg(test)]
 mod decision_plane_tests;
 
+#[cfg(all(test, target_os = "linux"))]
+mod mount_test;
+
 /// A real private directory for Unix socket tests. RCH's job TMPDIR can be
 /// 85 bytes before tempfile adds a directory and the test adds its socket.
 #[cfg(all(test, unix))]
