@@ -1,5 +1,6 @@
 //! Top-level CLI definition and dispatch.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -16115,13 +16116,31 @@ fn run_lease_watch(_args: &LeaseWatchArgs) -> Result<(), CliError> {
 #[derive(Debug, Clone)]
 struct ScoredScanEntry {
     score: CandidacyScore,
-    trace: Option<Box<ScanTrace>>,
+    trace: Option<Box<ScanTraceEvidence>>,
 }
 
 impl ScoredScanEntry {
-    fn explanation(&self) -> &ScanTrace {
-        self.trace.as_deref().expect("trace requested by --explain")
+    fn explanation(&self) -> ScanTrace {
+        self.trace
+            .as_deref()
+            .expect("trace requested by --explain")
+            .render(&self.score)
     }
+}
+
+/// Retain only facts absent from the score. The walk may observe hundreds of
+/// thousands of paths, but only the displayed rows need a formatted trace.
+/// Rendering must never re-probe a process or a path after admission.
+#[derive(Debug, Clone)]
+struct ScanTraceEvidence {
+    min_age: u64,
+    checked: bool,
+    is_open: bool,
+    open_fds: usize,
+    executables: usize,
+    mappings: usize,
+    incomplete: Option<String>,
+    sacred: Cow<'static, str>,
 }
 
 #[derive(Debug, Clone)]
@@ -16145,94 +16164,105 @@ fn build_scan_trace(
     active_reference_checked: bool,
     sacred_overlaps: &[protection::SacredOverlap],
 ) -> ScanTrace {
-    let open_fd_count = input
-        .active_references
-        .processes
-        .iter()
-        .map(|process| process.open_file_descriptors)
-        .sum::<usize>();
-    let running_exec_count = input
-        .active_references
-        .processes
-        .iter()
-        .filter(|process| process.running_executable)
-        .count();
-    let mmap_region_count = input
-        .active_references
-        .processes
-        .iter()
-        .map(|process| process.mmap_regions)
-        .sum::<usize>();
-    let active_reference_incomplete = input.active_references.incomplete_reason.as_deref();
+    ScanTraceEvidence::capture(
+        input,
+        min_file_age_seconds,
+        active_reference_checked,
+        sacred_overlaps,
+    )
+    .render(score)
+}
 
-    ScanTrace {
-        pattern_name: input.classification.pattern_name.to_string(),
-        category: format!("{:?}", input.classification.category),
-        mtime_check: if input.age.as_secs() < min_file_age_seconds {
-            format!(
-                "age {}s below minimum {}s",
-                input.age.as_secs(),
-                min_file_age_seconds
-            )
+impl ScanTraceEvidence {
+    fn capture(
+        input: &CandidateInput,
+        min_age: u64,
+        checked: bool,
+        sacred_overlaps: &[protection::SacredOverlap],
+    ) -> Self {
+        let mut evidence = Self {
+            min_age,
+            checked,
+            is_open: input.is_open,
+            open_fds: 0,
+            executables: 0,
+            mappings: 0,
+            incomplete: None,
+            sacred: sacred_overlap_check_trace(input, sacred_overlaps),
+        };
+        if checked {
+            for process in &input.active_references.processes {
+                evidence.open_fds += process.open_file_descriptors;
+                evidence.executables += usize::from(process.running_executable);
+                evidence.mappings += process.mmap_regions;
+            }
+            if evidence.open_fds == 0 && !input.is_open {
+                evidence
+                    .incomplete
+                    .clone_from(&input.active_references.incomplete_reason);
+            }
+        }
+        evidence
+    }
+
+    fn render(&self, score: &CandidacyScore) -> ScanTrace {
+        const SKIPPED: &str = "skipped below active-reference size threshold";
+        let age = score.age.as_secs();
+        let outcome = if age < self.min_age { "below" } else { "meets" };
+        let count_check = |count, label| {
+            if !self.checked {
+                SKIPPED.to_owned()
+            } else if count > 0 {
+                format!("{count} {label}")
+            } else {
+                "clear".to_owned()
+            }
+        };
+        let fd_check = if !self.checked || self.open_fds > 0 {
+            count_check(self.open_fds, "open file descriptor(s)")
+        } else if self.is_open {
+            "open file detected by fallback scanner".to_owned()
         } else {
-            format!(
-                "age {}s meets minimum {}s",
-                input.age.as_secs(),
-                min_file_age_seconds
-            )
-        },
-        fd_check: if !active_reference_checked {
-            "skipped below active-reference size threshold".to_string()
-        } else if open_fd_count > 0 {
-            format!("{open_fd_count} open file descriptor(s)")
-        } else if input.is_open {
-            "open file detected by fallback scanner".to_string()
-        } else if let Some(reason) = active_reference_incomplete {
-            reason.to_string()
-        } else {
-            "clear".to_string()
-        },
-        exec_check: if !active_reference_checked {
-            "skipped below active-reference size threshold".to_string()
-        } else if running_exec_count > 0 {
-            format!("{running_exec_count} running executable(s)")
-        } else {
-            "clear".to_string()
-        },
-        mmap_check: if !active_reference_checked {
-            "skipped below active-reference size threshold".to_string()
-        } else if mmap_region_count > 0 {
-            format!("{mmap_region_count} mmap region(s)")
-        } else {
-            "clear".to_string()
-        },
-        sacred_overlap_check: sacred_overlap_check_trace(input, sacred_overlaps),
-        final_confidence: score.decision.posterior_abandoned,
-        final_action: format!("{:?}", score.decision.action),
-        veto_reason: score.veto_reason.as_ref().map(ToString::to_string),
+            self.incomplete.as_deref().unwrap_or("clear").to_owned()
+        };
+        ScanTrace {
+            pattern_name: score.classification.pattern_name.to_string(),
+            category: format!("{:?}", score.classification.category),
+            mtime_check: format!("age {age}s {outcome} minimum {}s", self.min_age),
+            fd_check,
+            exec_check: count_check(self.executables, "running executable(s)"),
+            mmap_check: count_check(self.mappings, "mmap region(s)"),
+            sacred_overlap_check: self.sacred.to_string(),
+            final_confidence: score.decision.posterior_abandoned,
+            final_action: format!("{:?}", score.decision.action),
+            veto_reason: score.veto_reason.as_deref().map(str::to_owned),
+        }
     }
 }
 
 fn sacred_overlap_check_trace(
     input: &CandidateInput,
     sacred_overlaps: &[protection::SacredOverlap],
-) -> String {
+) -> Cow<'static, str> {
     sacred_overlaps.first().map_or_else(
         || {
             if input.excluded {
-                "matched protection or exclusion".to_string()
+                Cow::Borrowed("matched protection or exclusion")
             } else if input.signals.has_git {
-                "contains .git".to_string()
+                Cow::Borrowed("contains .git")
             } else {
-                "clear".to_string()
+                Cow::Borrowed("clear")
             }
         },
         |overlap| {
             let extra = sacred_overlaps.len().saturating_sub(1);
             if extra == 0 {
-                overlap.summary()
+                Cow::Owned(overlap.summary())
             } else {
-                format!("{}; and {extra} more sacred overlap(s)", overlap.summary())
+                Cow::Owned(format!(
+                    "{}; and {extra} more sacred overlap(s)",
+                    overlap.summary()
+                ))
             }
         },
     )
@@ -16426,7 +16456,7 @@ fn scan_report_rows(
         if rejection != WalkRejection::Admitted {
             let report_only = report_if_held(&entry.score);
             if report_only || explain {
-                let reason = entry.score.veto_reason.get_or_insert_with(|| {
+                entry.score.veto_reason.get_or_insert_with(|| {
                     if rejection == WalkRejection::Uncovered {
                         "cleanup scope contains a directory the scan could not cover".into()
                     } else if entry.score.decision.category_suspended {
@@ -16437,13 +16467,9 @@ fn scan_report_rows(
                         "cleanup scope overlaps a vetoed or suspended observation, directly or through an identity alias".into()
                     }
                 });
-                if let Some(trace) = &mut entry.trace {
-                    trace.veto_reason = Some(reason.to_string());
-                    trace.final_action = "Keep".to_string();
-                }
+                entry.score.decision.action =
+                    storage_ballast_helper::scanner::scoring::DecisionAction::Keep;
                 if report_only {
-                    entry.score.decision.action =
-                        storage_ballast_helper::scanner::scoring::DecisionAction::Keep;
                     rows.report_only.push(entry);
                 } else {
                     rows.rejected.push(entry);
@@ -16499,7 +16525,7 @@ fn scan_entry_json(entry: &ScoredScanEntry, explain: bool) -> Value {
     if explain && let Some(obj) = item.as_object_mut() {
         obj.insert(
             "explanation".to_string(),
-            scan_trace_json(entry.explanation()),
+            scan_trace_json(&entry.explanation()),
         );
     }
     item
@@ -16754,7 +16780,7 @@ fn run_scan(cli: &Cli, args: &ScanArgs) -> Result<(), CliError> {
         .count();
 
     let visibility_gap = cli_visibility_gap();
-    let scored_entries = walk.score_preview(
+    let scored_entries = walk.score_preview_ranked(
         |entry| {
             let (mut candidate, cheap_score, reference_size) =
                 nominate_cli_entry(entry, &registry, &engine, now, 0.0, args.min_score)?;
@@ -16802,9 +16828,8 @@ fn run_scan(cli: &Cli, args: &ScanArgs) -> Result<(), CliError> {
                 |_| args.explain,
             );
             let trace = (args.explain && args.top != 0).then(|| {
-                Box::new(build_scan_trace(
+                Box::new(ScanTraceEvidence::capture(
                     &candidate,
-                    observation.score(),
                     min_file_age_seconds,
                     active_reference_checked,
                     &sacred_overlaps,
@@ -16813,6 +16838,8 @@ fn run_scan(cli: &Cli, args: &ScanArgs) -> Result<(), CliError> {
             Some((observation, trace))
         },
         |score, held| retain_scan_row(score, held, args),
+        args.top,
+        report_if_held,
     );
     let rows = scan_report_rows(
         scored_entries.map(|(score, trace, reason)| (ScoredScanEntry { score, trace }, reason)),
@@ -16992,7 +17019,7 @@ fn run_scan(cli: &Cli, args: &ScanArgs) -> Result<(), CliError> {
                         json!({
                             "path": entry.score.path.to_string_lossy(),
                             "veto_reason": entry.score.veto_reason.as_deref(),
-                            "explanation": scan_trace_json(entry.explanation()),
+                            "explanation": scan_trace_json(&entry.explanation()),
                         })
                     })
                     .collect::<Vec<_>>();
@@ -21568,6 +21595,11 @@ fn emergency_quarantine_records(
                 .as_ref()
                 == Some(binding)
                 && let Ok(mut peer) = alias.inventory()
+                && emergency_quarantine_store_binding(&alias)
+                    .ok()
+                    .flatten()
+                    .as_ref()
+                    == Some(binding)
             {
                 peer.records = Vec::new();
                 spellings.push((alias, peer));
@@ -30841,7 +30873,7 @@ daemon_rss_hard_limit_bytes = 524288000 # raised once already
             is_open: false,
             excluded: false,
         };
-        let trace = build_scan_trace(&input, &score, 0, false, &[]);
+        let trace = ScanTraceEvidence::capture(&input, 0, false, &[]);
         ScoredScanEntry {
             score,
             trace: Some(Box::new(trace)),
@@ -30998,7 +31030,7 @@ daemon_rss_hard_limit_bytes = 524288000 # raised once already
             if explain {
                 assert_eq!(rows.rejected.len(), 1);
                 assert_eq!(rows.rejected[0].score.path, Path::new("/a"));
-                let trace = scan_trace_json(rows.rejected[0].explanation());
+                let trace = scan_trace_json(&rows.rejected[0].explanation());
                 assert_eq!(trace["final_action"], "Keep");
                 assert!(
                     trace["veto_reason"]
@@ -31168,6 +31200,50 @@ daemon_rss_hard_limit_bytes = 524288000 # raised once already
         assert!(trace.veto_reason.as_deref().is_some_and(|reason| {
             reason.contains("Cannot reclaim safely") && reason.contains("pid 42 (rustc)")
         }));
+    }
+
+    #[test]
+    fn scan_trace_uses_captured_checks_and_the_final_scope_decision() {
+        let mut input = CandidateInput {
+            path: PathBuf::from("/tmp/cargo-target-held"),
+            size_bytes: 4096,
+            age: Duration::from_secs(60),
+            classification:
+                storage_ballast_helper::scanner::patterns::ArtifactClassification::unknown(),
+            signals: storage_ballast_helper::scanner::patterns::StructuralSignals::default(),
+            active_references: ActiveReferenceSummary::default(),
+            is_open: true,
+            excluded: false,
+        };
+        input.active_references.mark_incomplete("partial survey");
+        let overlap = protection::SacredOverlap {
+            candidate_path: input.path.clone(),
+            matched_path: input.path.join(".git"),
+            pattern: ".git".into(),
+            kind: protection::SacredOverlapKind::ContainsSacred,
+            source: storage_ballast_helper::platform::types::SacredPathSource::Builtin,
+            reason: "source checkout".into(),
+        };
+        let expected = format!("{}; and 1 more sacred overlap(s)", overlap.summary());
+        let evidence = ScanTraceEvidence::capture(&input, 120, true, &[overlap.clone(), overlap]);
+        let engine = ScoringEngine::from_config(
+            &storage_ballast_helper::core::config::ScoringConfig::default(),
+            0,
+        )
+        .without_evidence_ledger();
+        let mut score = engine.score_candidate(&input, 0.0);
+        drop(input);
+        score.veto_reason = Some("held after alias resolution".into());
+        score.decision.action = storage_ballast_helper::scanner::scoring::DecisionAction::Keep;
+        let trace = evidence.render(&score);
+        assert_eq!(trace.fd_check, "open file detected by fallback scanner");
+        assert_eq!(trace.mtime_check, "age 60s below minimum 120s");
+        assert_eq!(trace.sacred_overlap_check, expected);
+        assert_eq!(trace.final_action, "Keep");
+        assert_eq!(
+            trace.veto_reason.as_deref(),
+            Some("held after alias resolution")
+        );
     }
 
     #[test]

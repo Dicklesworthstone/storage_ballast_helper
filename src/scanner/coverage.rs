@@ -1,6 +1,7 @@
 //! Final traversal receipts used to admit recursive cleanup scopes.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -341,42 +342,104 @@ impl CleanupWalk {
     /// be rejected by an omitted descendant, ancestor or identity alias.
     pub fn score_preview<T>(
         &self,
-        mut score_entry: impl FnMut(&WalkEntry) -> Option<(WalkScore, T)>,
+        score_entry: impl FnMut(&WalkEntry) -> Option<(WalkScore, T)>,
         retain: impl Fn(&CandidacyScore, bool) -> bool,
     ) -> impl Iterator<Item = (CandidacyScore, T, WalkRejection)> {
+        self.score_preview_ranked(score_entry, retain, usize::MAX, |_| false)
+    }
+
+    /// Bound display details for rows already certain to be rejected.
+    /// Report-only vetoes rank by descending size, other vetoes by path.
+    /// Each group retains at most `top` direct vetoes. Callers still rank the
+    /// returned rows after coverage and alias checks can add more rejections.
+    /// Potential admissions and source witnesses always reach those checks.
+    pub fn score_preview_ranked<T>(
+        &self,
+        mut score_entry: impl FnMut(&WalkEntry) -> Option<(WalkScore, T)>,
+        retain: impl Fn(&CandidacyScore, bool) -> bool,
+        top: usize,
+        report_only: impl Fn(&CandidacyScore) -> bool,
+    ) -> impl Iterator<Item = (CandidacyScore, T, WalkRejection)> {
+        fn keep_best<K: Ord, V>(group: &mut BTreeMap<K, V>, top: usize, key: K, value: V) {
+            if group.len() == top {
+                if group
+                    .last_key_value()
+                    .is_none_or(|(worst, _)| worst <= &key)
+                {
+                    return;
+                }
+                group.pop_last();
+            }
+            group.insert(key, value);
+        }
+
         let mut rows = Vec::new();
+        let mut reports = BTreeMap::new();
+        let mut rejected = BTreeMap::new();
         let mut omitted_vetoes = vec![false; self.entries.len()];
-        for (entry, veto) in self.entries.iter().zip(&mut omitted_vetoes) {
+        for (index, (entry, veto)) in self.entries.iter().zip(&mut omitted_vetoes).enumerate() {
             let Some((observation, detail)) = score_entry(entry) else {
                 continue;
             };
             let score = observation.score();
             let held = hard_veto(score);
-            if retain(score, held) {
-                rows.push((observation, Some(detail)));
-            } else if observation.source_markers.is_empty()
+            let selected = retain(score, held);
+            if observation.source_markers.is_empty()
                 && score.path == entry.path
                 && score.identity == Some(entry.metadata.identity())
             {
-                // The walk already owns the exact path and identity. Fold
-                // the veto into that record instead of duplicating it.
-                *veto = held;
-            } else {
-                // Keep witnesses for revalidation at admission, including
-                // source markers that may narrow a recursive veto.
-                rows.push((observation, None));
+                // The walk owns this exact observation. Even a veto that loses
+                // its display slot must protect all ancestors and aliases.
+                if !selected {
+                    *veto = held;
+                    continue;
+                }
+                if held && top < self.entries.len() {
+                    *veto = true;
+                    if report_only(score) {
+                        let key = (Reverse(score.size_bytes), index);
+                        keep_best(&mut reports, top, key, (observation, detail));
+                    } else {
+                        let key = (entry.path.as_path(), index);
+                        keep_best(&mut rejected, top, key, (observation, detail));
+                    }
+                    continue;
+                }
             }
+            // Markers can narrow a recursive veto only after revalidation.
+            rows.push((index, observation, selected.then_some(detail)));
         }
         let reasons = self.rejections_with_markers(
             rows.iter()
-                .map(|(row, _)| (row.score(), row.source_markers.as_slice())),
+                .map(|(_, row, _)| (row.score(), row.source_markers.as_slice())),
             Some(&omitted_vetoes),
         );
-        rows.into_iter()
+        let mut checked = rows
+            .into_iter()
             .zip(reasons)
-            .filter_map(|((row, detail), reason)| {
-                detail.map(|value| (row.into_score(), value, reason))
+            .filter_map(|((index, row, detail), reason)| {
+                detail.map(|value| (index, (row.into_score(), value, reason)))
             })
+            .peekable();
+
+        // Restore walk order for stable ties with propagated holds. Only the
+        // bounded display rows need sorting; checked rows are already ordered.
+        let mut direct: Vec<_> = reports
+            .into_iter()
+            .map(|((_, index), row)| (index, row))
+            .chain(rejected.into_iter().map(|((_, index), row)| (index, row)))
+            .collect();
+        direct.sort_unstable_by_key(|(index, _)| Reverse(*index));
+        std::iter::from_fn(move || {
+            if let Some((index, _)) = direct.last()
+                && checked.peek().is_none_or(|(next, _)| index < next)
+            {
+                let (_, (row, detail)) = direct.pop()?;
+                Some((row.into_score(), detail, WalkRejection::Veto))
+            } else {
+                checked.next().map(|(_, row)| row)
+            }
+        })
     }
 
     fn rejections_with_markers<'a>(
@@ -500,6 +563,125 @@ impl CleanupWalk {
 mod tests {
     use super::*;
     use crate::platform::pal::{MockPlatform, MountPoint, PlatformPaths};
+
+    fn ranked_preview_walk(root: &Path) -> CleanupWalk {
+        // The parent will inherit a veto and tie in size with both big
+        // report-only rows. The earlier direct tie is lexically last.
+        let names = [
+            "small",
+            "parent",
+            "big-z",
+            "parent/clear",
+            "mirror",
+            "mirror/held",
+            "a-held",
+            "big-a",
+            "project",
+            "project/output",
+        ];
+        for name in names {
+            std::fs::create_dir_all(root.join(name)).unwrap();
+        }
+        let mut walk = CleanupWalk::collect(
+            WalkerConfig {
+                root_paths: vec![root.to_path_buf()],
+                max_depth: 8,
+                follow_symlinks: false,
+                cross_devices: false,
+                parallelism: 1,
+                excluded_paths: HashSet::new(),
+                opaque_pruning: false,
+            },
+            ProtectionRegistry::marker_only(),
+        )
+        .unwrap();
+        walk.entries.sort_by_key(|entry| {
+            names
+                .iter()
+                .position(|name| root.join(name) == entry.path)
+                .unwrap()
+        });
+        // Simulate an alias without a bind mount. Even when mirror/held
+        // falls outside the display limit, its veto must still reach parent.
+        let parent = identity_for_path(&root.join("parent"), false).unwrap();
+        let alias = walk
+            .entries
+            .iter_mut()
+            .find(|e| e.path.ends_with("mirror"))
+            .unwrap();
+        alias.metadata.inode = parent.inode;
+        walk
+    }
+
+    #[test]
+    fn ranked_preview_bounds_details_and_preserves_alias_and_marker_vetoes() {
+        use crate::core::config::ScoringConfig;
+        use crate::scanner::patterns::ArtifactClassification;
+        use crate::scanner::scoring::{ActiveReferenceSummary, CandidateInput, ScoringEngine};
+        use std::rc::Rc;
+
+        let tmp = tempfile::tempdir_in("/tmp").unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let walk = ranked_preview_walk(&root);
+        let marker = root.join("project/Cargo.toml");
+        std::fs::write(&marker, "").unwrap();
+        let marker_id = identity_for_path(&marker, false).unwrap();
+        let engine = ScoringEngine::from_config(&ScoringConfig::default(), 0);
+        for top in [0, 1] {
+            let details = Rc::new(());
+            let preview = walk.score_preview_ranked(
+                |entry| {
+                    assert!(Rc::strong_count(&details) <= 1 + 2 * top);
+                    let path = entry.path.strip_prefix(&root).unwrap().to_str().unwrap();
+                    let direct =
+                        matches!(path, "small" | "big-z" | "big-a" | "a-held" | "mirror/held");
+                    let input = CandidateInput {
+                        path: entry.path.clone(),
+                        size_bytes: if path == "small" { 1 } else { 100 },
+                        age: Duration::from_hours(24),
+                        classification: ArtifactClassification::unknown(),
+                        signals: entry.structural_signals,
+                        active_references: ActiveReferenceSummary::default(),
+                        is_open: false,
+                        excluded: false,
+                    };
+                    let score = if direct || path == "project" {
+                        engine.hard_veto(&input, "held")
+                    } else {
+                        engine.score_candidate(&input, 0.0)
+                    };
+                    let mut row = WalkScore::new(score, entry);
+                    if path == "project" {
+                        row.source_markers.push((marker.clone(), marker_id));
+                    }
+                    Some((row, direct.then(|| Rc::clone(&details))))
+                },
+                |score, _| !score.path.ends_with("mirror"),
+                top,
+                |score| {
+                    ["small", "big-a", "big-z", "parent"]
+                        .iter()
+                        .any(|name| score.path.ends_with(name))
+                },
+            );
+            assert_eq!(Rc::strong_count(&details), 1 + 2 * top);
+            let rows: Vec<_> = preview
+                .map(|(score, _, reason)| (score.path, reason))
+                .collect();
+            let mut expected = vec![(root.join("parent"), WalkRejection::Veto)];
+            if top == 1 {
+                expected.push((root.join("big-z"), WalkRejection::Veto));
+            }
+            expected.push((root.join("parent/clear"), WalkRejection::Admitted));
+            if top == 1 {
+                expected.push((root.join("a-held"), WalkRejection::Veto));
+            }
+            expected.push((root.join("project"), WalkRejection::Veto));
+            expected.push((root.join("project/output"), WalkRejection::Admitted));
+            assert_eq!(rows, expected);
+            assert_eq!(Rc::strong_count(&details), 1);
+        }
+    }
 
     #[test]
     #[allow(clippy::too_many_lines)]
