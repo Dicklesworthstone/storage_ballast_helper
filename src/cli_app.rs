@@ -17808,7 +17808,12 @@ fn discover_undo_entries(roots: &[PathBuf], exact_hint: Option<&Path>) -> UndoIn
     let mut seen = BTreeSet::new();
     let mut reported = BTreeSet::new();
     for (canonical_store, spellings) in physical {
-        push_undo_issues(&mut inventory, &mut reported, &canonical_store, &spellings);
+        push_inventory_issues(
+            &mut inventory.errors,
+            &mut reported,
+            &canonical_store,
+            &spellings,
+        );
         for (store, inspected) in spellings {
             push_undo_records(
                 &mut inventory,
@@ -17832,8 +17837,8 @@ fn discover_undo_entries(roots: &[PathBuf], exact_hint: Option<&Path>) -> UndoIn
 /// payload path in the spelling it was written through, so reading the same
 /// store through an alias reports that payload as escaping its decision
 /// directory: an issue is real only when every spelling of the store reports it.
-fn push_undo_issues(
-    inventory: &mut UndoInventory,
+fn push_inventory_issues(
+    errors: &mut Vec<(PathBuf, String)>,
     reported: &mut BTreeSet<(PathBuf, PathBuf)>,
     canonical_store: &Path,
     spellings: &[(QuarantineStore, QuarantineInventory)],
@@ -17859,9 +17864,7 @@ fn push_undo_issues(
             if reported_by.iter().all(|keys| keys.contains(&key))
                 && reported.insert((canonical_store.to_path_buf(), key))
             {
-                inventory
-                    .errors
-                    .push((issue.path.clone(), issue.error.clone()));
+                errors.push((issue.path.clone(), issue.error.clone()));
             }
         }
     }
@@ -20671,6 +20674,8 @@ struct EmergencyQuarantineReport {
     metadata_only_entries: usize,
     skips: InteractiveSkips,
     errors: Vec<DeletionError>,
+    // Unreadable records are coverage gaps. No removal was attempted for them.
+    inventory_issues: Vec<(PathBuf, String)>,
     deferred_entries: usize,
     budget_exhausted: bool,
     unfinished: bool,
@@ -20767,6 +20772,9 @@ impl EmergencyQuarantineReport {
             "metadata_only_entries": self.metadata_only_entries,
             "items_skipped": self.skips.total,
             "items_failed": self.errors.len(),
+            "inventory_issues": self.inventory_issues.iter().map(|(path, error)| {
+                json!({"path": path.to_string_lossy(), "error": error})
+            }).collect::<Vec<_>>(),
             "deferred_entries": self.deferred_entries,
             "budget_exhausted": self.budget_exhausted,
             "unfinished": self.unfinished,
@@ -21498,6 +21506,59 @@ fn emergency_quarantine_store_binding(
     Ok(Some((resolved, identity)))
 }
 
+/// Reconcile gaps against other live spellings of this store, just as undo
+/// does. Only the inventory read through the current path supplies candidates
+/// for confirmation or removal. Never substitute a record from an alias.
+fn emergency_quarantine_records(
+    store: &QuarantineStore,
+    binding: &(PathBuf, FsIdentity),
+    paths: &BTreeSet<PathBuf>,
+    reported: &mut BTreeSet<(PathBuf, PathBuf)>,
+    report: &mut EmergencyQuarantineReport,
+) -> Option<Vec<QuarantineRecord>> {
+    let mut inspected = match store.inventory() {
+        Ok(inspected) => inspected,
+        Err(error) => {
+            report.errors.push(DeletionError {
+                path: store.root().to_path_buf(),
+                error: error.to_string(),
+                error_code: error.code().to_string(),
+                recoverable: error.is_retryable(),
+            });
+            report.unfinished = true;
+            return None;
+        }
+    };
+    let records = std::mem::take(&mut inspected.records);
+    if !inspected.is_complete() {
+        let mut spellings = vec![(store.clone(), inspected)];
+        for path in paths {
+            if path == store.root() {
+                continue;
+            }
+            let alias = QuarantineStore::at(path.clone());
+            if emergency_quarantine_store_binding(&alias)
+                .ok()
+                .flatten()
+                .as_ref()
+                == Some(binding)
+                && let Ok(mut peer) = alias.inventory()
+            {
+                peer.records = Vec::new();
+                spellings.push((alias, peer));
+            }
+        }
+        push_inventory_issues(
+            &mut report.inventory_issues,
+            reported,
+            &binding.0,
+            &spellings,
+        );
+        report.unfinished |= !report.inventory_issues.is_empty();
+    }
+    Some(records)
+}
+
 struct EmergencyQuarantineApproval {
     record: QuarantineRecord,
     parent: PathBuf,
@@ -21526,8 +21587,10 @@ fn drain_emergency_quarantine(
     let mut report = EmergencyQuarantineReport::default();
     let scopes = capture_cleanup_roots(roots);
     let mut seen = HashSet::new();
-    for path in emergency_quarantine_stores(&scopes) {
-        let store = QuarantineStore::at(path);
+    let mut reported = BTreeSet::new();
+    let paths = emergency_quarantine_stores(&scopes);
+    for path in &paths {
+        let store = QuarantineStore::at(path.clone());
         let store_binding = match emergency_quarantine_store_binding(&store) {
             Ok(Some(identity)) => identity,
             Ok(None) => continue,
@@ -21542,17 +21605,14 @@ fn drain_emergency_quarantine(
                 continue;
             }
         };
-        let records = match store.records() {
-            Ok(records) => records,
-            Err(error) => {
-                report.errors.push(DeletionError {
-                    path: store.root().to_path_buf(),
-                    error: error.to_string(),
-                    error_code: error.code().to_string(),
-                    recoverable: error.is_retryable(),
-                });
-                continue;
-            }
+        let Some(records) = emergency_quarantine_records(
+            &store,
+            &store_binding,
+            &paths,
+            &mut reported,
+            &mut report,
+        ) else {
+            continue;
         };
         let initial_ids: HashSet<_> = records
             .iter()
@@ -21619,24 +21679,15 @@ fn drain_emergency_quarantine(
         // Preserve reviewed entries even if their origin changed during the
         // prompt: the live gate must explicitly defer them. New entries inside
         // the selected scopes remain unapproved; unrelated siblings are omitted.
-        let records = match store.records() {
-            Ok(records) => records
-                .into_iter()
-                .filter(|record| {
-                    approved.contains_key(&record.decision_id)
-                        || (!initial_ids.contains(&record.decision_id)
-                            && emergency_quarantine_origin_selected(&scopes, record))
-                })
-                .collect::<Vec<_>>(),
-            Err(error) => {
-                report.errors.push(DeletionError {
-                    path: store.root().to_path_buf(),
-                    error: error.to_string(),
-                    error_code: error.code().to_string(),
-                    recoverable: error.is_retryable(),
-                });
-                continue;
-            }
+        let Some(mut records) = emergency_quarantine_records(
+            &store,
+            &store_binding,
+            &paths,
+            &mut reported,
+            &mut report,
+        ) else {
+            report.deferred_entries = report.deferred_entries.saturating_add(approved.len());
+            continue;
         };
         if emergency_quarantine_store_binding(&store)
             .ok()
@@ -21651,6 +21702,20 @@ fn drain_emergency_quarantine(
             report.unfinished = true;
             continue;
         }
+        // Even an apparently clean second inventory cannot certify a
+        // reviewed entry that vanished completely during confirmation.
+        let mut missing = approved.len();
+        records.retain(|record| {
+            if approved.contains_key(&record.decision_id) {
+                missing = missing.saturating_sub(1);
+                true
+            } else {
+                !initial_ids.contains(&record.decision_id)
+                    && emergency_quarantine_origin_selected(&scopes, record)
+            }
+        });
+        report.deferred_entries = report.deferred_entries.saturating_add(missing);
+        report.unfinished |= missing != 0;
         let now = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap_or_default()
@@ -21820,6 +21885,12 @@ fn finish_emergency_report(
                     "  Includes {} permanently removed quarantine item(s), estimated {}.",
                     quarantine.removals.len(),
                     format_bytes(quarantine.bytes_freed),
+                );
+            }
+            for (path, error) in &quarantine.inventory_issues {
+                println!(
+                    "  Quarantine inventory incomplete at {}: {error}",
+                    path.display()
                 );
             }
             if quarantine.unfinished {
@@ -30313,6 +30384,100 @@ daemon_rss_hard_limit_bytes = 524288000 # raised once already
         );
         assert!(report.unfinished);
         assert_eq!(report.deferred_entries, 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn emergency_quarantine_damaged_manifest_does_not_hide_incomplete_recovery() {
+        for during_confirmation in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let root = directory.path().canonicalize().unwrap();
+            let (store, _) = undo_fixture(&root, "damaged", RecoveryState::Intact);
+            let held = store.record("damaged").unwrap().unwrap();
+            undo_fixture(&root, "healthy", RecoveryState::Intact);
+            let manifest = store.root().join("damaged.json");
+            if !during_confirmation {
+                std::fs::write(&manifest, b"{").unwrap();
+            }
+            let report = drain_emergency_quarantine(
+                std::slice::from_ref(&root),
+                &EmergencyArgs::default(),
+                |record, _, _| assert_eq!(record.decision_id, "healthy"),
+                |_| {},
+                &|_| None,
+                |_, reviewed| {
+                    assert_eq!(reviewed.len(), 1 + usize::from(during_confirmation));
+                    if during_confirmation {
+                        std::fs::write(&manifest, b"{").unwrap();
+                    }
+                    Ok(true)
+                },
+            )
+            .unwrap();
+            assert_eq!(report.removals.len(), 1);
+            assert_eq!(report.bytes_freed, 3);
+            assert_eq!(report.deferred_entries, usize::from(during_confirmation));
+            assert!(report.unfinished);
+            assert!(report.errors.is_empty());
+            assert_eq!(
+                report
+                    .inventory_issues
+                    .iter()
+                    .filter(|(path, _)| path == &manifest)
+                    .count(),
+                1,
+                "report a damaged manifest once across both inventories"
+            );
+            assert!(
+                report.payload()["inventory_issues"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|issue| issue["path"] == manifest.to_string_lossy().as_ref())
+            );
+            assert_eq!(
+                std::fs::read(held.quarantine_path.join("a.o")).unwrap(),
+                b"obj"
+            );
+            assert!(store.record("healthy").unwrap().is_none());
+            let mut total = empty_emergency_report();
+            report.merge_into(&mut total);
+            assert_eq!(total.items_failed, 0);
+            assert_eq!(
+                emergency_completion_result(&total, &report, &[])
+                    .unwrap_err()
+                    .exit_code(),
+                4
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn emergency_quarantine_missing_reviewed_entry_never_counts_as_a_release() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let (store, _) = undo_fixture(&root, "moved", RecoveryState::Intact);
+        let held = store.record("moved").unwrap().unwrap();
+        let report = drain_emergency_quarantine(
+            std::slice::from_ref(&root),
+            &EmergencyArgs::default(),
+            |_, _, _| panic!("a missing entry must not produce a receipt"),
+            |_| {},
+            &|_| None,
+            |_, _| {
+                std::fs::rename(store.root().join("moved.json"), root.join("saved.json")).unwrap();
+                std::fs::rename(&held.quarantine_path, root.join("saved")).unwrap();
+                Ok(true)
+            },
+        )
+        .unwrap();
+        assert!(report.inventory_issues.is_empty());
+        assert!(report.unfinished);
+        assert_eq!(report.deferred_entries, 1);
+        assert_eq!(report.bytes_freed, 0);
+        assert!(report.removals.is_empty());
+        assert_eq!(std::fs::read(root.join("saved/a.o")).unwrap(), b"obj");
     }
 
     #[cfg(unix)]
