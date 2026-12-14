@@ -35,6 +35,8 @@
 //! The `rch` it runs must be owned, together with every directory above it, by
 //! root or the daemon's user and be writable by no one else.
 
+mod process;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
@@ -311,11 +313,11 @@ impl RchRunner {
         if stop.load(Ordering::Acquire) {
             return Err("rch stopped with the pass".to_string());
         }
-        let mut command = Command::new(self.checked_program()?);
+        let mut command = Command::new(&self.binary);
         if stop.load(Ordering::Acquire) {
             return Err("rch stopped with the pass".to_string());
         }
-        let mut child = command
+        command
             .args(args)
             .env_clear()
             .env("PATH", CHILD_PATH)
@@ -325,40 +327,33 @@ impl RchRunner {
             .current_dir("/")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|error| format!("cannot start {}: {error}", self.binary.display()))?;
+            .stderr(Stdio::piped());
         let deadline = Instant::now() + self.timeout;
-        let result = capture_output(&mut child, deadline, self.timeout, stop);
-        // Capture owns the pipes on this worker. Every failure closes them
-        // before stopping the direct child; no detached reader can survive
-        // the invocation or retain its output while later projects run.
-        if result.is_err() {
-            let _ = child.kill();
-        }
-        let _ = child.wait();
-        result
+        let mut child = process::ChildGroup::spawn(&mut command, deadline, stop, || {
+            self.checked_program().map(|_| ())
+        })?;
+        // Capture owns both pipes. The guard owns the unreaped leader and its
+        // private process group, including RCH's mutating shell/worker helpers.
+        capture_output(&mut child, deadline, self.timeout, stop)
     }
 }
 
 fn capture_output(
-    child: &mut std::process::Child,
+    child: &mut process::ChildGroup,
     deadline: Instant,
     timeout: Duration,
     stop: &AtomicBool,
 ) -> Result<Vec<u8>, String> {
     let mut stdout = child
-        .stdout
-        .take()
+        .take_stdout()
         .ok_or_else(|| "rch stdout pipe is missing".to_string())?;
     let mut stderr = child
-        .stderr
-        .take()
+        .take_stderr()
         .ok_or_else(|| "rch stderr pipe is missing".to_string())?;
     nonblocking_pipes(&stdout, &stderr)?;
     let mut out = PipeCapture::default();
     let mut err = PipeCapture::default();
-    let mut status = None;
+    let mut exited = false;
     loop {
         if stop.load(Ordering::Acquire) {
             return Err("rch stopped with the pass".to_string());
@@ -372,10 +367,15 @@ fn capture_output(
         let err_progress = err
             .drain_ready(&mut stderr)
             .map_err(|error| format!("reading rch stderr failed: {error}"))?;
-        if status.is_none() {
-            status = child
-                .try_wait()
-                .map_err(|error| format!("waiting for rch failed: {error}"))?;
+        if out.truncated {
+            return Err(format!("rch wrote over {MAX_OUTPUT_BYTES} bytes"));
+        }
+        if !exited {
+            match child.has_exited() {
+                Ok(observed) => exited = observed,
+                Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                Err(error) => return Err(format!("waiting for rch failed: {error}")),
+            }
         }
         // A descendant can retain a pipe after rch itself exits. Keep the same
         // stop and deadline checks until both EOFs; an unfinished or failed
@@ -386,22 +386,18 @@ fn capture_output(
         if Instant::now() >= deadline {
             return Err(format!("rch timed out after {} s", timeout.as_secs()));
         }
-        if let Some(status) = status.as_ref()
-            && out.eof
-            && err.eof
-        {
+        if exited && out.eof && err.eof {
+            let status = child
+                .finish()
+                .map_err(|error| format!("finishing rch failed: {error}"))?;
             if !status.success() {
                 return Err(format!("rch exited with {status}: {}", tail(&err.kept)));
-            }
-            if out.truncated {
-                return Err(format!("rch wrote over {MAX_OUTPUT_BYTES} bytes"));
             }
             return Ok(out.kept);
         }
         if !out_progress && !err_progress {
             std::thread::sleep(
-                Duration::from_millis(20)
-                    .min(deadline.saturating_duration_since(Instant::now())),
+                Duration::from_millis(20).min(deadline.saturating_duration_since(Instant::now())),
             );
         }
     }
@@ -4204,7 +4200,7 @@ pub(super) mod tests {
         let mut capture = PipeCapture::default();
         assert!(!capture.drain_ready(&mut pipe).unwrap());
         assert!(!capture.eof);
-        assert!(capture.kept.is_empty());
+        assert_eq!(capture.kept, [] as [u8; 0]);
         assert!(capture.drain_ready(&mut pipe).unwrap());
         assert!(capture.eof);
         assert_eq!(capture.kept, b"ready");
@@ -4217,7 +4213,10 @@ pub(super) mod tests {
         let error = capture.drain_ready(&mut failed).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::PermissionDenied);
         assert_eq!(capture.kept, b"partial");
-        assert!(!capture.eof, "a read failure cannot establish complete output");
+        assert!(
+            !capture.eof,
+            "a read failure cannot establish complete output"
+        );
     }
 
     #[test]
@@ -4291,12 +4290,16 @@ pub(super) mod tests {
             );
             let mut runner = script_runner(dir, &script);
             runner.timeout = Duration::from_secs(30);
-            (runner, Self { dir: dir.to_path_buf() })
+            (
+                runner,
+                Self {
+                    dir: dir.to_path_buf(),
+                },
+            )
         }
 
-        /// Signal zero only observes our direct child's lifetime. Waiting
-        /// until it is reaped exercises capture after exit, not cancellation
-        /// of a command that is still running.
+        /// Observe exit without requiring a reap: the waitable leader pins
+        /// the process-group ID while a descendant retains either pipe.
         fn wait_for_child_exit(&self) -> bool {
             let deadline = Instant::now() + Duration::from_secs(5);
             while Instant::now() < deadline {
@@ -4306,10 +4309,7 @@ pub(super) mod tests {
                 if let Some(pid) = pid
                     && pid > 0
                     && self.dir.join("holding-pipe").exists()
-                    && nix::sys::signal::kill(
-                        nix::unistd::Pid::from_raw(pid),
-                        None::<nix::sys::signal::Signal>,
-                    ) == Err(nix::errno::Errno::ESRCH)
+                    && child_exit_is_observed(pid)
                 {
                     return true;
                 }
@@ -4373,7 +4373,10 @@ pub(super) mod tests {
         let result = rx.recv_timeout(Duration::from_secs(5));
         drop(held);
         worker.join().unwrap();
-        assert!(child_exited, "rch must exit while its descendant holds stdout");
+        assert!(
+            child_exited,
+            "rch must exit while its descendant holds stdout"
+        );
         let error = result
             .expect("post-exit output capture ignored its deadline")
             .unwrap_err();
@@ -4405,13 +4408,234 @@ pub(super) mod tests {
         assert!(error.contains("stopped"), "{error}");
         assert!(started.elapsed() < Duration::from_secs(10));
 
+        // Once stdout exceeds its limit, the response is unusable. Refuse
+        // immediately even when the writer then stays alive with both pipes.
         let flood = format!(
-            "#!/bin/sh\nexec head -c {} /dev/zero\n",
+            "#!/bin/sh\nhead -c {} /dev/zero\nexec sleep 30\n",
             MAX_OUTPUT_BYTES + 1
         );
         let runner = script_runner(&root, &flood);
         let error = runner.run(&[], &AtomicBool::new(false)).unwrap_err();
         assert!(error.contains("over"), "{error}");
+    }
+
+    /// A fake RCH command with a shell helper and a grandchild that mutates
+    /// only after the test releases it. This models the real cache-clean
+    /// chain: rch -> sh -> rch-wkr staging-gc.
+    struct CleanupDescendant {
+        dir: PathBuf,
+    }
+
+    impl CleanupDescendant {
+        fn new(dir: &Path, mode: &str) -> (RchRunner, Self) {
+            let worker = dir.join("cleanup-worker.sh");
+            fs::write(
+                &worker,
+                "#!/bin/sh\n\
+                 : > \"$1/cleanup-ready\"\n\
+                 count=600\n\
+                 while [ ! -f \"$1/release-cleanup\" ] && [ \"$count\" -gt 0 ]; do\n\
+                   sleep 0.05\n\
+                   count=$((count - 1))\n\
+                 done\n\
+                 if [ -f \"$1/release-cleanup\" ]; then printf changed > \"$1/mutated\"; fi\n\
+                 : > \"$1/cleanup-finished\"\n",
+            )
+            .unwrap();
+            let parent_stdio = if mode == "closed_stdio" {
+                "exec >/dev/null 2>&1"
+            } else {
+                ""
+            };
+            let helper_stdio = if mode == "silent_exit" {
+                "exec >/dev/null 2>&1"
+            } else {
+                ""
+            };
+            let parent_end = if matches!(mode, "exit" | "silent_exit") {
+                "printf 'complete reply\\n'; exit 0"
+            } else {
+                "wait; printf 'complete reply\\n'"
+            };
+            let script = format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' \"$$\" > '{dir}/cleanup-leader'\n\
+                 {parent_stdio}\n\
+                 (\n\
+                   {helper_stdio}\n\
+                   /bin/sh '{dir}/cleanup-worker.sh' '{dir}' &\n\
+                   wait\n\
+                 ) &\n\
+                 count=600\n\
+                 while [ ! -f '{dir}/cleanup-ready' ] && [ \"$count\" -gt 0 ]; do\n\
+                   sleep 0.05\n\
+                   count=$((count - 1))\n\
+                 done\n\
+                 {parent_end}\n",
+                dir = dir.display()
+            );
+            let mut runner = script_runner(dir, &script);
+            runner.timeout = Duration::from_secs(15);
+            (
+                runner,
+                Self {
+                    dir: dir.to_path_buf(),
+                },
+            )
+        }
+
+        fn ready(&self) -> bool {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                if self.dir.join("cleanup-ready").exists() {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            false
+        }
+
+        fn leader_exited(&self) -> bool {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                let pid = fs::read_to_string(self.dir.join("cleanup-leader"))
+                    .ok()
+                    .and_then(|text| text.trim().parse::<i32>().ok());
+                if pid.is_some_and(child_exit_is_observed) {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            false
+        }
+
+        fn release_and_observe(&self) -> bool {
+            fs::write(self.dir.join("release-cleanup"), b"").unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !self.dir.join("cleanup-finished").exists() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            self.dir.join("mutated").exists()
+        }
+    }
+
+    impl Drop for CleanupDescendant {
+        fn drop(&mut self) {
+            // Release an old runner's surviving helper even if a test fails.
+            // Never signal a PID obtained from a fixture file.
+            let _ = fs::write(self.dir.join("release-cleanup"), b"");
+        }
+    }
+
+    /// Observe a direct child's exit without requiring the runner to reap it.
+    /// The retained leader is exactly what pins a cancellation's group ID.
+    fn child_exit_is_observed(pid: i32) -> bool {
+        if pid <= 0 {
+            return false;
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
+            matches!(
+                waitid(
+                    WaitId::Pid(Pid::from_raw(pid).unwrap()),
+                    WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
+                ),
+                Ok(Some(_)) | Err(rustix::io::Errno::CHILD)
+            )
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            nix::sys::signal::kill(
+                nix::unistd::Pid::from_raw(pid),
+                None::<nix::sys::signal::Signal>,
+            ) == Err(nix::errno::Errno::ESRCH)
+        }
+    }
+
+    #[test]
+    fn stopping_rch_prevents_its_cleanup_grandchild_from_mutating() {
+        let mut survived = Vec::new();
+        for mode in ["running", "closed_stdio", "exit"] {
+            let (_temp, root) = scratch();
+            let (runner, cleanup) = CleanupDescendant::new(&root, mode);
+            let stop = Arc::new(AtomicBool::new(false));
+            let (tx, rx) = mpsc::sync_channel(1);
+            let worker = {
+                let stop = Arc::clone(&stop);
+                std::thread::spawn(move || {
+                    let _ = tx.send(runner.run(&[], &stop));
+                })
+            };
+            let ready = cleanup.ready();
+            let exited = mode != "exit" || cleanup.leader_exited();
+            stop.store(true, Ordering::Release);
+            let result = rx.recv_timeout(Duration::from_secs(3));
+            let mutated = cleanup.release_and_observe();
+            worker.join().unwrap();
+            assert!(ready, "{mode}: cleanup grandchild did not reach its gate");
+            assert!(
+                exited,
+                "fixture leader must exit before post-exit cancellation"
+            );
+            let error = result.expect("rch ignored cancellation").unwrap_err();
+            assert!(error.contains("stopped"), "{mode}: {error}");
+            if mutated {
+                survived.push(mode);
+            }
+        }
+        assert!(
+            survived.is_empty(),
+            "cleanup continued after the pass was revoked: {survived:?}"
+        );
+    }
+
+    #[test]
+    fn timeout_and_success_do_not_leave_cleanup_descendants_running() {
+        let mut survived = Vec::new();
+        for mode in ["timeout", "silent_exit"] {
+            let (_temp, root) = scratch();
+            let (mut runner, cleanup) = CleanupDescendant::new(&root, mode);
+            if mode == "timeout" {
+                runner.timeout = Duration::from_secs(2);
+            }
+            let (tx, rx) = mpsc::sync_channel(1);
+            let worker = std::thread::spawn(move || {
+                let _ = tx.send(runner.run(&[], &AtomicBool::new(false)));
+            });
+            let ready = cleanup.ready();
+            let result = rx.recv_timeout(Duration::from_secs(5));
+            let mutated = cleanup.release_and_observe();
+            worker.join().unwrap();
+            assert!(ready, "{mode}: cleanup grandchild did not reach its gate");
+            let result = result.expect("rch outlived its deadline");
+            if mode == "timeout" {
+                let error = result.unwrap_err();
+                assert!(error.contains("timed out"), "{error}");
+            } else {
+                assert_eq!(result.unwrap(), b"complete reply\n");
+            }
+            if mutated {
+                survived.push(mode);
+            }
+        }
+        assert!(
+            survived.is_empty(),
+            "cleanup outlived its invocation: {survived:?}"
+        );
+    }
+
+    #[test]
+    fn the_same_cleanup_grandchild_can_finish_while_authority_is_live() {
+        let (_temp, root) = scratch();
+        let (runner, cleanup) = CleanupDescendant::new(&root, "running");
+        let worker = std::thread::spawn(move || runner.run(&[], &AtomicBool::new(false)));
+        let ready = cleanup.ready();
+        let mutated = cleanup.release_and_observe();
+        let result = worker.join().unwrap();
+        assert!(ready, "cleanup grandchild did not reach its gate");
+        assert!(mutated, "the mutation control did not run");
+        assert_eq!(result.unwrap(), b"complete reply\n");
     }
 
     struct Logger {
