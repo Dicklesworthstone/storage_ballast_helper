@@ -7112,6 +7112,7 @@ mod tests {
                     seconds_to_red: Some(estimate.seconds_to_threshold),
                     seconds_to_full: Some(estimate.seconds_to_exhaustion),
                     forecast: None,
+                    scorecard: None,
                 },
             );
             let mut model = DashboardModel::new(

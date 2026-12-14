@@ -20285,6 +20285,8 @@ struct MountForecast {
     tte_lo: Option<f64>,
     /// The daemon's calibration block, passed through to JSON.
     forecast: Option<Value>,
+    /// Independent of the current runway, including when the mount is idle.
+    scorecard: Option<Value>,
 }
 
 impl MountForecast {
@@ -20306,6 +20308,7 @@ impl MountForecast {
                 .and_then(|f| f.get("tte_lo_s"))
                 .and_then(Value::as_f64),
             forecast: rate.get("forecast").cloned().filter(|f| !f.is_null()),
+            scorecard: rate.get("scorecard").filter(|v| v.is_object()).cloned(),
         })
     }
 
@@ -20425,10 +20428,18 @@ impl MountForecast {
         }
     }
 
-    /// Below the configured confidence the estimator is still warming up:
-    /// the numbers are shown but not acted on.
+    /// Older state files have no per-mount false-alarm adjustment.
+    fn confidence_floor(&self, configured: f64) -> f64 {
+        self.scorecard
+            .as_ref()
+            .and_then(|card| card.get("effective_min_confidence"))
+            .and_then(Value::as_f64)
+            .filter(|value| (0.0..=1.0).contains(value))
+            .unwrap_or(configured)
+    }
+
     fn warming(&self, min_confidence: f64) -> bool {
-        self.confidence < min_confidence
+        self.confidence < self.confidence_floor(min_confidence)
     }
 
     fn to_json(&self, min_confidence: f64) -> Value {
@@ -20442,6 +20453,7 @@ impl MountForecast {
             "seconds_to_red_point": self.point_seconds_to_red(),
             "seconds_to_red_lo": self.tte_lo,
             "forecast": self.forecast,
+            "scorecard": self.scorecard,
             "seconds_to_full": self.seconds_to_full.filter(|_| !runway_unknown),
             "runway_unknown": runway_unknown,
             "warming": self.warming(min_confidence),
@@ -20517,6 +20529,7 @@ fn rate_line(mount: &str, forecast: &MountForecast, min_confidence: f64) -> Stri
             )
         });
     let status = if forecast.warming(min_confidence) {
+        let min_confidence = forecast.confidence_floor(min_confidence);
         format!(
             "warming (confidence {:.2} < {min_confidence:.2})",
             forecast.confidence
@@ -20524,8 +20537,20 @@ fn rate_line(mount: &str, forecast: &MountForecast, min_confidence: f64) -> Stri
     } else {
         format!("confidence {:.2}", forecast.confidence)
     };
+    let evidence = forecast
+        .scorecard
+        .as_ref()
+        .and_then(|card| {
+            let early = card.get("early_crossings_total")?.as_u64()?;
+            let false_alarms = card.get("actionable_false_alarms_total")?.as_u64()?;
+            let resolved = card.get("actionable_resolved_total")?.as_u64()?;
+            (early > 0 || resolved > 0).then(|| {
+                format!(", early Red crossings {early}, false alarms {false_alarms}/{resolved}")
+            })
+        })
+        .unwrap_or_default();
     format!(
-        "  {mount:<20}  {rate_str:<12} {trend:<10} accel {accel_str:<12} {horizon}, {status}{projection}"
+        "  {mount:<20}  {rate_str:<12} {trend:<10} accel {accel_str:<12} {horizon}, {status}{projection}{evidence}"
     )
 }
 
@@ -31405,6 +31430,7 @@ daemon_rss_hard_limit_bytes = 524288000 # raised once already
                 seconds_to_full: Some(4000.0),
                 tte_lo: None,
                 forecast: None,
+                scorecard: None,
             })
         );
         assert_eq!(MountForecast::from_rate(&fresh["rates"]["/srv"]), None);
@@ -31452,6 +31478,36 @@ daemon_rss_hard_limit_bytes = 524288000 # raised once already
     }
 
     #[test]
+    fn forecast_scorecard_survives_idle_samples_and_tracks_the_mount_confidence_floor() {
+        let card = json!({
+            "early_crossings_total": 2,
+            "actionable_false_alarms_total": 3,
+            "actionable_resolved_total": 5,
+            "effective_min_confidence": 0.8,
+        });
+        let mut rate = json!({
+            "bytes_per_sec": 0.0, "confidence": 0.7, "forecast": null, "scorecard": card,
+        });
+        let forecast = MountForecast::from_rate(&rate)
+            .unwrap()
+            .remaining_after(Duration::from_secs(60));
+        let output = forecast.to_json(0.6);
+        assert_eq!(output["scorecard"], card);
+        assert_eq!(output["warming"], true);
+        assert!(output["forecast"].is_null());
+        let line = rate_line("/data", &forecast, 0.6);
+        assert!(line.contains("0.70 < 0.80"), "{line}");
+        assert!(
+            line.contains("early Red crossings 2, false alarms 3/5"),
+            "{line}"
+        );
+        for invalid in [json!(null), json!(-0.01), json!(1.1), json!("unknown")] {
+            rate["scorecard"]["effective_min_confidence"] = invalid;
+            assert!(!MountForecast::from_rate(&rate).unwrap().warming(0.6));
+        }
+    }
+
+    #[test]
     fn rate_line_shows_the_horizon_and_marks_warming_below_min_confidence() {
         let confident = MountForecast {
             bytes_per_sec: 1_048_576.0,
@@ -31462,6 +31518,7 @@ daemon_rss_hard_limit_bytes = 524288000 # raised once already
             seconds_to_full: None,
             tte_lo: None,
             forecast: None,
+            scorecard: None,
         };
         let line = rate_line("/data", &confident, 0.6);
         assert!(line.contains("/data"), "{line}");

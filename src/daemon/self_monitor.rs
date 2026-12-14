@@ -1263,6 +1263,9 @@ pub struct MountRateState {
     /// (`monitor::conformal`); what the controllers act on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forecast: Option<crate::monitor::guardrails::ForecastSnapshot>,
+    /// Per-filesystem outcomes remain visible even without a current horizon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scorecard: Option<crate::monitor::guardrails::ForecastScorecard>,
 }
 
 /// Health of one daemon thread.
@@ -2561,6 +2564,7 @@ mod state_schema_tests {
                 seconds_to_red: Some(900.0),
                 seconds_to_full: Some(3600.0),
                 forecast: None,
+                scorecard: None,
             },
         );
         v2.threads = ThreadsState {

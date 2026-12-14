@@ -155,6 +155,8 @@ pub struct ConformalCalibrator {
     pending: VecDeque<Pending>,
     alpha: f64,
     resolved_total: u64,
+    missed_total: u64,
+    early_crossings_total: u64,
     last_enrolled_at: Option<Instant>,
     last_observed_at: Option<Instant>,
 }
@@ -171,6 +173,8 @@ impl ConformalCalibrator {
             pending: VecDeque::new(),
             alpha,
             resolved_total: 0,
+            missed_total: 0,
+            early_crossings_total: 0,
             last_enrolled_at: None,
             last_observed_at: None,
         }
@@ -200,10 +204,25 @@ impl ConformalCalibrator {
         self.pending.len()
     }
 
-    /// Predictions resolved since the calibrator was created.
+    /// Predictions resolved since creation or the last reset.
     #[must_use]
     pub fn resolved_total(&self) -> u64 {
         self.resolved_total
+    }
+
+    /// Resolved predictions whose time to Red was shorter than the lower
+    /// bound at issue. The count survives eviction from the rolling window.
+    #[must_use]
+    pub fn missed_total(&self) -> u64 {
+        self.missed_total
+    }
+
+    /// Observed crossings that arrived before at least one issued bound.
+    /// Overlapping predictions can all miss on a single crossing. Recording
+    /// an isolated calibration pair supplies no distinct crossing evidence.
+    #[must_use]
+    pub fn early_crossings_total(&self) -> u64 {
+        self.early_crossings_total
     }
 
     /// `Warming` below `warmup` resolved samples, else `Calibrated`.
@@ -344,6 +363,9 @@ impl ConformalCalibrator {
             }
         }
         self.pending = keep;
+        if crossed && batch.missed > 0 {
+            self.early_crossings_total = self.early_crossings_total.saturating_add(1);
+        }
         batch
     }
 
@@ -394,6 +416,9 @@ impl ConformalCalibrator {
             .mul_add(target - err_value, self.alpha)
             .clamp(-0.5, 1.0);
         self.resolved_total = self.resolved_total.saturating_add(1);
+        if err {
+            self.missed_total = self.missed_total.saturating_add(1);
+        }
         Some(!err)
     }
 
@@ -404,6 +429,8 @@ impl ConformalCalibrator {
         self.pending.clear();
         self.alpha = (1.0 - self.config.coverage_target).clamp(0.0, 1.0);
         self.resolved_total = 0;
+        self.missed_total = 0;
+        self.early_crossings_total = 0;
         self.last_enrolled_at = None;
         self.last_observed_at = None;
     }
@@ -419,6 +446,44 @@ mod quantile_tests;
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn overlapping_misses_count_one_early_crossing_and_survive_window_eviction() {
+        let mut c = ConformalCalibrator::new(ConformalConfig {
+            window: 3,
+            ..ConformalConfig::default()
+        });
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        assert!(c.enroll(at(0), 10.0));
+        assert!(c.enroll(at(1), 20.0));
+        assert!(c.enroll(at(2), 30.0));
+        // The first forecast hit its bound exactly. The other two missed.
+        let batch = c.observe(at(10), true);
+        assert_eq!((batch.covered, batch.missed), (1, 2));
+        assert_eq!(c.observe(at(10), true), ResolvedBatch::default());
+        assert_eq!(c.observe(at(9), true), ResolvedBatch::default());
+        assert!(c.enroll(at(11), 30.0));
+        assert_eq!(c.discard_pending(), 1);
+        assert_eq!(c.observe(at(12), true), ResolvedBatch::default());
+        for second in 13..16 {
+            assert!(c.enroll(at(second), 1.0));
+            assert_eq!(c.observe(at(second + 1), false).covered, 1);
+        }
+        assert_eq!(c.coverage_empirical(), Some(1.0));
+        assert_eq!(c.resolved_total(), 6);
+        assert_eq!(c.missed_total(), 2);
+        assert_eq!(c.early_crossings_total(), 1);
+
+        assert!(c.enroll(at(17), 10.0));
+        assert_eq!(c.observe(at(18), true).missed, 1);
+        assert_eq!(c.missed_total(), 3);
+        assert_eq!(c.early_crossings_total(), 2);
+        c.reset();
+        assert_eq!(c.resolved_total(), 0);
+        assert_eq!(c.missed_total(), 0);
+        assert_eq!(c.early_crossings_total(), 0);
+    }
 
     /// A small deterministic generator (xorshift) for reproducible noise.
     struct Rng(u64);

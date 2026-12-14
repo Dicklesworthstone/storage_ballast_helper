@@ -229,6 +229,7 @@ fn render_at(state: &DaemonState, git_sha: &str, now: chrono::DateTime<chrono::U
     families.push(level);
     families.push(fill_rate);
     families.push(tte);
+    families.extend(forecast_families(state));
     families.extend(quota_families(state, now));
 
     let mut capability = Family::new(
@@ -470,6 +471,75 @@ fn render_at(state: &DaemonState, git_sha: &str, now: chrono::DateTime<chrono::U
         family.render(&mut out);
     }
     out
+}
+
+/// The two denominators differ. Several overlapping calibration forecasts can
+/// resolve together, while only one actionable window is open per mount.
+fn forecast_families(state: &DaemonState) -> Vec<Family> {
+    let mut resolved = Family::new(
+        "sbh_mount_forecast_calibration_resolved_total",
+        "Resolved lower bounds on time to Red since calibration began.",
+        "counter",
+    );
+    let mut missed = Family::new(
+        "sbh_mount_forecast_calibration_missed_total",
+        "Issued lower bounds that exceeded the observed time to Red.",
+        "counter",
+    );
+    let mut early = Family::new(
+        "sbh_mount_forecast_early_crossings_total",
+        "Distinct Red crossings earlier than at least one issued lower bound.",
+        "counter",
+    );
+    let mut actions = Family::new(
+        "sbh_mount_forecast_actionable_resolved_total",
+        "Actionable prediction windows with known outcomes.",
+        "counter",
+    );
+    let mut false_alarms = Family::new(
+        "sbh_mount_forecast_false_alarms_total",
+        "Uninterrupted actionable windows that expired before reaching Red.",
+        "counter",
+    );
+    let mut confidence = Family::new(
+        "sbh_mount_forecast_min_confidence",
+        "Effective confidence floor for predictive actions on this mount.",
+        "gauge",
+    );
+    let mut pending = Family::new(
+        "sbh_mount_forecast_pending",
+        "Forecast windows awaiting an outcome by kind.",
+        "gauge",
+    );
+    for mount in &state.pressure.mounts {
+        let Some(card) = state.rates.get(&mount.path).and_then(|rate| rate.scorecard) else {
+            continue;
+        };
+        let labels = [("mount", mount.path.as_str())];
+        resolved.sample(&labels, card.calibration_resolved_total);
+        missed.sample(&labels, card.calibration_missed_total);
+        early.sample(&labels, card.early_crossings_total);
+        actions.sample(&labels, card.actionable_resolved_total);
+        false_alarms.sample(&labels, card.actionable_false_alarms_total);
+        confidence.sample(&labels, finite(card.effective_min_confidence));
+        pending.sample(
+            &[labels[0], ("kind", "calibration")],
+            card.calibration_pending,
+        );
+        pending.sample(
+            &[labels[0], ("kind", "actionable")],
+            card.actionable_pending,
+        );
+    }
+    vec![
+        resolved,
+        missed,
+        early,
+        actions,
+        false_alarms,
+        confidence,
+        pending,
+    ]
 }
 
 /// Quota observations are independent of physical free space and reclamation.
@@ -1086,6 +1156,7 @@ mod tests {
                 seconds_to_red: Some(3600.0),
                 seconds_to_full: None,
                 forecast: None,
+                scorecard: None,
             },
         );
         DaemonState {
@@ -1460,6 +1531,37 @@ mod tests {
         assert_ne!(samples[0], samples[1]);
         assert!(samples[0].contains("mount_native_hex=\"2f746d702f71756f74612dfe\""));
         assert!(samples[1].contains("mount_native_hex=\"2f746d702f71756f74612dff\""));
+    }
+
+    #[test]
+    fn forecast_metrics_separate_crossings_and_forecasts_without_a_current_horizon() {
+        let mut state = sample_state();
+        assert!(!render(&state, "abc").contains("sbh_mount_forecast_"));
+        let rate = state.rates.get_mut("/data").unwrap();
+        rate.seconds_to_red = None;
+        rate.scorecard = Some(crate::monitor::guardrails::ForecastScorecard {
+            calibration_resolved_total: 20,
+            calibration_missed_total: 4,
+            early_crossings_total: 1,
+            actionable_resolved_total: 5,
+            actionable_realized_total: 3,
+            actionable_false_alarms_total: 2,
+            effective_min_confidence: 0.75,
+            ..Default::default()
+        });
+        let text = render(&state, "abc");
+        validate_exposition(&text).unwrap();
+        for line in [
+            r#"sbh_mount_forecast_calibration_resolved_total{mount="/data"} 20"#,
+            r#"sbh_mount_forecast_calibration_missed_total{mount="/data"} 4"#,
+            r#"sbh_mount_forecast_early_crossings_total{mount="/data"} 1"#,
+            r#"sbh_mount_forecast_actionable_resolved_total{mount="/data"} 5"#,
+            r#"sbh_mount_forecast_false_alarms_total{mount="/data"} 2"#,
+            r#"sbh_mount_forecast_min_confidence{mount="/data"} 0.75"#,
+            r#"sbh_mount_forecast_pending{mount="/data",kind="actionable"} 0"#,
+        ] {
+            assert!(text.lines().any(|sample| sample == line), "{line}");
+        }
     }
 
     #[test]

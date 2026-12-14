@@ -10922,9 +10922,11 @@ impl MonitoringDaemon {
             // The confidence floor comes from this filesystem's completed,
             // uninterrupted forecast windows. Another mount's predictions or
             // pressure cannot tighten it.
-            let effective_min_conf = monitor
-                .prediction_scorecard
-                .dynamic_min_confidence(self.config.pressure.prediction.min_confidence);
+            let mut scorecard = monitor.prediction_scorecard.snapshot(
+                &monitor.conformal,
+                self.config.pressure.prediction.min_confidence,
+            );
+            let effective_min_conf = scorecard.effective_min_confidence;
             if !matches!(pred_action, PredictiveAction::Clear)
                 && rate_estimate.confidence < effective_min_conf
             {
@@ -10954,6 +10956,7 @@ impl MonitoringDaemon {
                 }
             }
 
+            scorecard.actionable_pending = monitor.prediction_scorecard.pending();
             if pred_action.severity() > self.last_predictive_action.severity() {
                 self.last_predictive_action = pred_action.clone();
             }
@@ -11001,6 +11004,7 @@ impl MonitoringDaemon {
                     seconds_to_red: predicted_seconds.filter(|_| !runway_unknown),
                     seconds_to_full: finite_positive(rate_estimate.seconds_to_exhaustion)
                         .filter(|_| !runway_unknown),
+                    scorecard: Some(scorecard),
                     forecast: interval.as_ref().map(|i| {
                         ForecastSnapshot::from_interval(
                             i,
@@ -34430,6 +34434,12 @@ mod tests {
             assert_eq!(response.level, PressureLevel::Red);
             assert_eq!(monitor.conformal.pending(), 0);
             assert_eq!(monitor.conformal.resolved_total(), 3);
+            let card = monitor.prediction_scorecard.snapshot(
+                &monitor.conformal,
+                config.pressure.prediction.min_confidence,
+            );
+            assert_eq!(card.calibration_missed_total, 3);
+            assert_eq!(card.early_crossings_total, 1);
             assert_eq!(monitor.conformal.coverage_empirical(), Some(0.0));
         }
     }
@@ -35135,6 +35145,10 @@ mod tests {
                         let scorecard = &daemon.mount_monitors[&mount].prediction_scorecard;
                         assert_eq!(scorecard.resolved_forecasts(), 0);
                         assert_eq!(scorecard.pending(), usize::from(second < 2));
+                        let published = daemon.mount_responses[0].rate.scorecard.unwrap();
+                        assert_eq!(published.actionable_pending, scorecard.pending());
+                        assert_eq!(published.actionable_resolved_total, 0);
+                        assert_eq!(published.actionable_false_alarms_total, 0);
                         assert!(
                             (scorecard.dynamic_min_confidence(base_confidence) - base_confidence)
                                 .abs()

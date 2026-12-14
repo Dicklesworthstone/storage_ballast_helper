@@ -814,6 +814,34 @@ struct PredictionObservation {
     reached_red: bool,
 }
 
+/// Prediction evidence for one filesystem, including periods with no current
+/// runway. Calibration totals span the current calibrator's lifetime, while
+/// actionable totals span the current filesystem monitor's lifetime. A new
+/// coverage target can restart calibration independently of the action policy.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct ForecastScorecard {
+    /// Time-to-Red predictions resolved by a crossing or elapsed horizon.
+    pub calibration_resolved_total: u64,
+    /// Predictions whose issued lower bound exceeded the actual time to Red.
+    pub calibration_missed_total: u64,
+    /// Distinct Red crossings that invalidated at least one such bound.
+    pub early_crossings_total: u64,
+    /// Time-to-Red predictions still awaiting evidence.
+    pub calibration_pending: usize,
+    /// Actionable windows with a known outcome. Censored windows are excluded.
+    pub actionable_resolved_total: u64,
+    /// Actionable windows in which the filesystem reached Red or worse.
+    pub actionable_realized_total: u64,
+    /// Uninterrupted actionable windows that expired without reaching Red.
+    pub actionable_false_alarms_total: u64,
+    /// Independently confirmed interventions that prevented a crossing.
+    pub actionable_interventions_total: u64,
+    /// Outstanding actionable windows, including any held open after censoring.
+    pub actionable_pending: usize,
+    /// Confidence floor in force after applying the rolling false-alarm penalty.
+    pub effective_min_confidence: f64,
+}
+
 /// Tracks issued predictions against subsequent observations of one filesystem.
 ///
 /// A future forecast is not a false alarm just because the issuing sample is
@@ -831,6 +859,9 @@ struct PredictionObservation {
 pub struct PredictionScorecard {
     outcomes: VecDeque<PredictionOutcome>,
     max_outcomes: usize,
+    realized_total: u64,
+    false_alarms_total: u64,
+    interventions_total: u64,
     pending: Option<PendingPrediction>,
     last_observation: Option<PredictionObservation>,
     last_enrolled_at: Option<Instant>,
@@ -843,6 +874,9 @@ impl PredictionScorecard {
         Self {
             outcomes: VecDeque::with_capacity(max_outcomes.min(1024)),
             max_outcomes: max_outcomes.max(1),
+            realized_total: 0,
+            false_alarms_total: 0,
+            interventions_total: 0,
             pending: None,
             last_observation: None,
             last_enrolled_at: None,
@@ -965,14 +999,17 @@ impl PredictionScorecard {
         let outcome = if !was_actionable {
             PredictionOutcome::Inactive
         } else if was_realized {
+            self.realized_total = self.realized_total.saturating_add(1);
             PredictionOutcome::Realized
         } else if cleanup_ran {
             // Prediction triggered cleanup and pressure didn't hit Red.
             // This is the system working correctly, NOT a false alarm.
+            self.interventions_total = self.interventions_total.saturating_add(1);
             PredictionOutcome::Intervened
         } else {
             // Prediction said danger, no cleanup ran, and pressure never hit Red.
             // This is a genuine false alarm.
+            self.false_alarms_total = self.false_alarms_total.saturating_add(1);
             PredictionOutcome::FalseAlarm
         };
         self.outcomes.push_back(outcome);
@@ -1025,6 +1062,30 @@ impl PredictionScorecard {
         // Scale penalty: 0.30→0, 1.0→0.20.
         let penalty = ((far - 0.30) / 0.70) * 0.20;
         (base_confidence + penalty).min(0.95)
+    }
+
+    /// Publish cumulative evidence without extending the rolling penalty window.
+    #[must_use]
+    pub fn snapshot(
+        &self,
+        conformal: &crate::monitor::conformal::ConformalCalibrator,
+        base_confidence: f64,
+    ) -> ForecastScorecard {
+        ForecastScorecard {
+            calibration_resolved_total: conformal.resolved_total(),
+            calibration_missed_total: conformal.missed_total(),
+            early_crossings_total: conformal.early_crossings_total(),
+            calibration_pending: conformal.pending(),
+            actionable_resolved_total: self
+                .realized_total
+                .saturating_add(self.false_alarms_total)
+                .saturating_add(self.interventions_total),
+            actionable_realized_total: self.realized_total,
+            actionable_false_alarms_total: self.false_alarms_total,
+            actionable_interventions_total: self.interventions_total,
+            actionable_pending: self.pending(),
+            effective_min_confidence: self.dynamic_min_confidence(base_confidence),
+        }
     }
 
     /// Number of outcomes recorded.
@@ -1961,6 +2022,61 @@ mod tests {
             count <= 10,
             "e_process should allow recovery within 10 observations, took {count}"
         );
+    }
+
+    #[test]
+    fn scorecard_preserves_distinct_crossings_and_action_outcomes_after_penalties_expire() {
+        use crate::monitor::conformal::{ConformalCalibrator, ConformalConfig};
+
+        let mut calibration = ConformalCalibrator::new(ConformalConfig::default());
+        let mut actions = PredictionScorecard::new(2);
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let horizon = Duration::from_secs(10);
+        assert!(calibration.enroll(at(0), 30.0));
+        assert!(calibration.enroll(at(1), 40.0));
+        assert_eq!(calibration.observe(at(5), true).missed, 2);
+        assert!(calibration.enroll(at(6), 60.0));
+
+        actions.observe(at(0), 1000, false, horizon);
+        assert!(actions.enroll(at(0), horizon));
+        actions.observe(at(5), 100, true, horizon);
+        actions.observe(at(6), 1000, false, horizon);
+        assert!(actions.enroll(at(6), horizon));
+        actions.observe(at(16), 900, false, horizon);
+        let alarm = actions.snapshot(&calibration, 0.7);
+        assert!(alarm.effective_min_confidence > 0.7);
+        assert_eq!(alarm.actionable_false_alarms_total, 1);
+        actions.record(true, false, true);
+        assert!(actions.enroll(at(16), horizon));
+        actions.censor_pending();
+        actions.observe(at(26), 800, false, horizon);
+        actions.observe(at(27), 700, false, horizon);
+        assert_eq!(actions.resolved_forecasts(), 0);
+        assert!(actions.enroll(at(27), horizon));
+        let snapshot = actions.snapshot(&calibration, 0.7);
+        assert_eq!(snapshot.calibration_resolved_total, 2);
+        assert_eq!(snapshot.calibration_missed_total, 2);
+        assert_eq!(snapshot.early_crossings_total, 1);
+        assert_eq!(snapshot.calibration_pending, 1);
+        assert_eq!(snapshot.actionable_resolved_total, 3);
+        assert_eq!(snapshot.actionable_realized_total, 1);
+        assert_eq!(snapshot.actionable_false_alarms_total, 1);
+        assert_eq!(snapshot.actionable_interventions_total, 1);
+        assert_eq!(snapshot.actionable_pending, 1);
+        assert!((snapshot.effective_min_confidence - 0.7).abs() < f64::EPSILON);
+        let encoded = serde_json::to_value(snapshot).unwrap();
+        assert_eq!(
+            serde_json::from_value::<ForecastScorecard>(encoded).unwrap(),
+            snapshot
+        );
+
+        actions.discard_pending();
+        calibration.reset();
+        let reset = actions.snapshot(&calibration, 0.7);
+        assert_eq!(reset.calibration_resolved_total, 0);
+        assert_eq!(reset.actionable_pending, 0);
+        assert_eq!(reset.actionable_resolved_total, 3);
     }
 
     #[test]
