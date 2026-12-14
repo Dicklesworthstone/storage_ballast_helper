@@ -1351,7 +1351,9 @@ impl ReclaimableAllocation {
 /// - Skips excluded and protected paths
 /// - Bounded by `max_depth` to prevent runaway traversal
 pub struct DirectoryWalker {
-    config: WalkerConfig,
+    // A resumed scan can include 50,000 barren-directory exclusions. Workers
+    // outlive the walker, but all read the same immutable configuration.
+    config: Arc<WalkerConfig>,
     protection: Arc<parking_lot::RwLock<ProtectionRegistry>>,
     heartbeat: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Shared cancellation flag. When set to `true`, walker threads exit promptly
@@ -1376,7 +1378,7 @@ pub struct DirectoryWalker {
 impl DirectoryWalker {
     pub fn new(config: WalkerConfig, protection: ProtectionRegistry) -> Self {
         Self {
-            config,
+            config: Arc::new(config),
             protection: Arc::new(parking_lot::RwLock::new(protection)),
             heartbeat: None,
             cancel: Arc::new(AtomicBool::new(false)),
@@ -1556,7 +1558,7 @@ impl DirectoryWalker {
         for _ in 0..work.worker_count(self.config.parallelism, self.config.cross_devices) {
             let work = Arc::clone(&work);
             let result_tx = result_tx.clone();
-            let config = self.config.clone();
+            let config = Arc::clone(&self.config);
             let protection = Arc::clone(&self.protection);
             let heartbeat = self.heartbeat.clone();
             let cancel = Arc::clone(&self.cancel);
@@ -5006,6 +5008,32 @@ mod tests {
         let paths: Vec<_> = entries.iter().map(|e| e.path.clone()).collect();
         assert!(paths.contains(&tmp.path().join("keep")));
         assert!(!paths.contains(&tmp.path().join("skip")));
+    }
+
+    #[test]
+    fn workers_share_exclusions_after_the_walker_is_dropped() {
+        let tmp = TempDir::new().unwrap();
+        let keep = tmp.path().join("keep");
+        let skip = tmp.path().join("skip");
+        fs::create_dir(&keep).unwrap();
+        fs::create_dir_all(skip.join("nested")).unwrap();
+        let mut config = test_config(tmp.path());
+        config.excluded_paths.insert(skip);
+        config.parallelism = 4;
+        // Use every configured worker even on a single btrfs device.
+        config.cross_devices = true;
+        let pause = Arc::new(AtomicBool::new(true));
+        let walker = DirectoryWalker::new(config, ProtectionRegistry::marker_only())
+            .with_pause_token(Arc::clone(&pause));
+        let stream = walker.stream().unwrap();
+        // Paused workers cannot finish before we inspect their ownership.
+        assert_eq!(
+            Arc::strong_count(&walker.config),
+            1 + walker.config.parallelism
+        );
+        drop(walker);
+        pause.store(false, Ordering::Release);
+        assert_eq!(stream.map(|entry| entry.path).collect::<Vec<_>>(), [keep]);
     }
 
     #[cfg(unix)]
