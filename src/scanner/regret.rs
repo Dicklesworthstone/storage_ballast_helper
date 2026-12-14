@@ -1065,14 +1065,12 @@ impl RegretDetector {
     ) -> Vec<DecisionOutcome> {
         let mut outcomes = Vec::new();
         self.watches.retain(|pending| {
-            if let Some(outcome) =
-                pending.outcome(now, now, observed_at_unix, Sighting::Indeterminate)
-            {
-                outcomes.push(outcome);
-                false
-            } else {
-                true
-            }
+            pending
+                .outcome(now, now, observed_at_unix, Sighting::Indeterminate)
+                .is_none_or(|outcome| {
+                    outcomes.push(outcome);
+                    false
+                })
         });
         outcomes
     }
@@ -1106,14 +1104,12 @@ impl RegretDetector {
             let observation_started = clock();
             let sighting = look(&pending.watch);
             let observed_at = clock();
-            if let Some(outcome) =
-                pending.outcome(observation_started, observed_at, now_unix(), sighting)
-            {
-                outcomes.push(outcome);
-                false
-            } else {
-                true
-            }
+            pending
+                .outcome(observation_started, observed_at, now_unix(), sighting)
+                .is_none_or(|outcome| {
+                    outcomes.push(outcome);
+                    false
+                })
         });
         outcomes
     }
@@ -2525,7 +2521,13 @@ mod tests {
         );
         assert_eq!(detector.pending(), 1);
         assert_eq!(
-            detector.probe_batch(1).pop().unwrap().pending.watch.decision_id,
+            detector
+                .probe_batch(1)
+                .pop()
+                .unwrap()
+                .pending
+                .watch
+                .decision_id,
             "later"
         );
     }
@@ -2554,7 +2556,9 @@ mod tests {
                     at,
                     1,
                     2,
-                    Sighting::Recreated { parent_in_use: true },
+                    Sighting::Recreated {
+                        parent_in_use: true
+                    },
                     502,
                 )])
                 .is_empty()
@@ -2657,7 +2661,9 @@ mod tests {
                 at,
                 29,
                 30,
-                Sighting::Recreated { parent_in_use: true },
+                Sighting::Recreated {
+                    parent_in_use: true,
+                },
                 101,
             ),
             observed_probe(
@@ -2665,7 +2671,9 @@ mod tests {
                 at,
                 59,
                 61,
-                Sighting::Recreated { parent_in_use: true },
+                Sighting::Recreated {
+                    parent_in_use: true,
+                },
                 102,
             ),
             observed_probe(probes.next().unwrap(), at, 59, 61, Sighting::Absent, 103),
@@ -2730,7 +2738,9 @@ mod tests {
             at,
             1,
             2,
-            Sighting::Recreated { parent_in_use: true },
+            Sighting::Recreated {
+                parent_in_use: true,
+            },
             200,
         );
         assert!(detector.apply_results(vec![stale]).is_empty());
@@ -2760,7 +2770,9 @@ mod tests {
         let first = probes.next().unwrap();
         let duplicate = first.clone();
         let second = probes.next().unwrap();
-        let sighting = Sighting::Recreated { parent_in_use: true };
+        let sighting = Sighting::Recreated {
+            parent_in_use: true,
+        };
         let outcomes = detector.apply_results(vec![
             observed_probe(second, at, 1, 2, sighting, 300),
             observed_probe(first, at, 3, 4, sighting, 301),
@@ -2823,7 +2835,9 @@ mod tests {
                         at,
                         1,
                         2,
-                        Sighting::Recreated { parent_in_use: true },
+                        Sighting::Recreated {
+                            parent_in_use: true
+                        },
                         399,
                     )])
                     .is_empty()

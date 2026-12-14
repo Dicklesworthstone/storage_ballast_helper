@@ -122,8 +122,7 @@ impl RegretWorker {
                                 break;
                             }
                         }
-                    })
-                {
+                    }) {
                     Ok(worker) => {
                         self.pending = Some(Pending {
                             receiver,
@@ -208,7 +207,9 @@ mod tests {
                 |_| {
                     started_tx.send(()).unwrap();
                     release_rx.recv().unwrap();
-                    Sighting::Recreated { parent_in_use: true }
+                    Sighting::Recreated {
+                        parent_in_use: true,
+                    }
                 },
             )
         });
@@ -229,14 +230,21 @@ mod tests {
         }
         assert!(
             worker
-                .poll_with(&detector, at + Duration::from_secs(31), Arc::clone(&observe))
+                .poll_with(
+                    &detector,
+                    at + Duration::from_secs(31),
+                    Arc::clone(&observe)
+                )
                 .is_empty()
         );
         assert!(worker.pending.is_some(), "timeout must retain the worker");
         assert_eq!(calls.load(Ordering::Relaxed), 1);
 
-        let outcomes =
-            worker.poll_with(&detector, at + Duration::from_secs(61), Arc::clone(&observe));
+        let outcomes = worker.poll_with(
+            &detector,
+            at + Duration::from_secs(61),
+            Arc::clone(&observe),
+        );
         assert_eq!(outcomes.len(), 1);
         assert_eq!(outcomes[0].decision_id, "old");
         assert_eq!(outcomes[0].outcome, Outcome::Unknown);
@@ -244,7 +252,11 @@ mod tests {
         assert_eq!(detector.lock().pending(), 1);
         assert!(
             worker
-                .poll_with(&detector, at + Duration::from_secs(62), Arc::clone(&observe))
+                .poll_with(
+                    &detector,
+                    at + Duration::from_secs(62),
+                    Arc::clone(&observe)
+                )
                 .is_empty()
         );
         assert!(worker.pending.is_some());
@@ -283,7 +295,9 @@ mod tests {
         let handle = thread::spawn(move || {
             let first = first.observe_with_clock(
                 || at + Duration::from_secs(59),
-                |_| Sighting::Recreated { parent_in_use: true },
+                |_| Sighting::Recreated {
+                    parent_in_use: true,
+                },
             );
             sender.send(first).unwrap();
             first_tx.send(()).unwrap();
@@ -312,8 +326,11 @@ mod tests {
         };
         let observe: Observer = Arc::new(|_| panic!("must not launch another worker"));
         first_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        let first =
-            worker.poll_with(&detector, at + Duration::from_secs(59), Arc::clone(&observe));
+        let first = worker.poll_with(
+            &detector,
+            at + Duration::from_secs(59),
+            Arc::clone(&observe),
+        );
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].outcome, Outcome::Regret);
         assert_eq!(worker.pending.as_ref().unwrap().received, 1);
@@ -322,7 +339,11 @@ mod tests {
         complete_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(
             worker
-                .poll_with(&detector, at + Duration::from_secs(61), Arc::clone(&observe))
+                .poll_with(
+                    &detector,
+                    at + Duration::from_secs(61),
+                    Arc::clone(&observe)
+                )
                 .is_empty(),
             "a fully reported batch must not trigger unavailable-observer expiry"
         );
@@ -368,7 +389,9 @@ mod tests {
                         blocked_tx.send(()).unwrap();
                         release_rx.recv().unwrap();
                     }
-                    Sighting::Recreated { parent_in_use: true }
+                    Sighting::Recreated {
+                        parent_in_use: true,
+                    }
                 },
             )
         });
@@ -381,8 +404,11 @@ mod tests {
         // Seeing the second lookup start proves that the first receipt was
         // already sent; the second is still blocked when the monitor polls.
         blocked_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        let outcomes =
-            worker.poll_with(&detector, at + Duration::from_secs(91), Arc::clone(&observe));
+        let outcomes = worker.poll_with(
+            &detector,
+            at + Duration::from_secs(91),
+            Arc::clone(&observe),
+        );
         assert_eq!(
             outcomes
                 .iter()

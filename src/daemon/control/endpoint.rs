@@ -12,7 +12,9 @@ use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt as _};
+use std::os::unix::fs::{
+    DirBuilderExt as _, MetadataExt as _, OpenOptionsExt, PermissionsExt as _,
+};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -130,6 +132,28 @@ impl Drop for EndpointGuard {
     }
 }
 
+// A predictable fallback under a sticky root may have been pre-created by
+// somebody else. Never follow, repair, or clean up a conflicting entry.
+fn prepare_private_parent(path: &Path) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.mode(0o700);
+    match builder.create(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
+    }
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.is_dir()
+        || meta.uid() != nix::unistd::geteuid().as_raw()
+        || meta.mode() & 0o777 != 0o700
+    {
+        return Err(occupied(
+            "control socket fallback needs a private owned directory",
+        ));
+    }
+    Ok(())
+}
+
 /// Bind with an owner-only, independently linked, nonblocking lifetime lease.
 pub(super) fn bind(path: &Path) -> io::Result<(UnixListener, EndpointGuard)> {
     let absolute = std::path::absolute(path)?;
@@ -142,7 +166,20 @@ pub(super) fn bind(path: &Path) -> io::Result<(UnixListener, EndpointGuard)> {
     let parent_path = absolute.parent().ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidInput, "control socket has no parent")
     })?;
-    fs::create_dir_all(parent_path)?;
+    if parent_path == super::short_socket_parent() {
+        let root = fs::symlink_metadata(super::SYSTEM_SOCKET_ROOT)?;
+        if !root.is_dir()
+            || root.uid() != 0
+            || (root.mode() & 0o022 != 0 && root.mode() & 0o1000 == 0)
+        {
+            return Err(occupied(
+                "untrusted system temporary directory for control socket",
+            ));
+        }
+        prepare_private_parent(parent_path)?;
+    } else {
+        fs::create_dir_all(parent_path)?;
+    }
     let parent_path = fs::canonicalize(parent_path)?;
     let resolved = parent_path.join(name);
     // Reject unsupported/overlong addresses before touching an existing entry.
@@ -306,8 +343,23 @@ mod tests {
     }
 
     #[test]
+    fn private_parent_refuses_symlinks_and_permissive_directories_without_repair() {
+        let temp = crate::socket_test_dir();
+        let parent = temp.path().join("private");
+        prepare_private_parent(&parent).unwrap();
+        prepare_private_parent(&parent).unwrap();
+        let alias = temp.path().join("alias");
+        symlink(&parent, &alias).unwrap();
+        assert!(prepare_private_parent(&alias).is_err());
+        assert_eq!(fs::read_link(&alias).unwrap(), parent);
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(prepare_private_parent(&parent).is_err());
+        assert_eq!(fs::metadata(&parent).unwrap().mode() & 0o777, 0o755);
+    }
+
+    #[test]
     fn an_existing_regular_file_is_never_treated_as_a_stale_socket() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::socket_test_dir();
         let path = temp.path().join("control.sock");
         fs::write(&path, b"not a socket; preserve me").unwrap();
         assert!(ControlServer::start(&path, "secret", Arc::new(Echo)).is_err());
@@ -317,7 +369,7 @@ mod tests {
     #[test]
     fn endpoint_symlinks_and_dangling_symlinks_are_left_untouched() {
         for dangling in [false, true] {
-            let temp = tempfile::tempdir().unwrap();
+            let temp = crate::socket_test_dir();
             let path = temp.path().join("control.sock");
             let target = temp.path().join("elsewhere");
             if !dangling {
@@ -334,7 +386,7 @@ mod tests {
 
     #[test]
     fn a_live_server_keeps_its_endpoint_when_another_server_starts() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::socket_test_dir();
         let path = temp.path().join("control.sock");
         let first = ControlServer::start(&path, "first", Arc::new(Echo)).unwrap();
         let inode = fs::symlink_metadata(&path).unwrap().ino();
@@ -359,7 +411,7 @@ mod tests {
     fn dropping_the_guard_unlocks_a_lease_a_forked_child_still_holds() {
         // A child forked while the lease was open holds its file description,
         // and with it the lock, until exec closes it (bd-skat).
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::socket_test_dir();
         let path = temp.path().join("control.sock");
         let (listener, guard) = bind(&path).unwrap();
         let child_copy = guard.lease.try_clone().unwrap();
@@ -375,7 +427,7 @@ mod tests {
     #[test]
     fn a_lease_released_moments_later_does_not_refuse_the_restart() {
         // A previous owner exited while its forked child still held the lock.
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::socket_test_dir();
         let path = temp.path().join("control.sock");
         drop(bind(&path).unwrap());
         let leftover =
@@ -393,7 +445,7 @@ mod tests {
 
     #[test]
     fn an_unleased_live_listener_is_not_unlinked() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::socket_test_dir();
         let path = temp.path().join("control.sock");
         let listener = UnixListener::bind(&path).unwrap();
         let inode = fs::symlink_metadata(&path).unwrap().ino();
@@ -409,7 +461,7 @@ mod tests {
 
     #[test]
     fn confirmed_stale_socket_recovers_with_private_permissions() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::socket_test_dir();
         let path = temp.path().join("control.sock");
         close_until_stale(UnixListener::bind(&path).unwrap(), &path);
         let (listener, guard) = bind(&path).unwrap();
@@ -425,7 +477,7 @@ mod tests {
 
     #[test]
     fn lease_inode_survives_shutdown_and_is_reused_on_restart() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::socket_test_dir();
         let path = temp.path().join("control.sock");
         let lease = temp.path().join("control.sock.lock");
         let (listener, guard) = bind(&path).unwrap();
@@ -445,7 +497,7 @@ mod tests {
 
     #[test]
     fn independent_names_in_a_shared_directory_have_independent_leases() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::socket_test_dir();
         let (first, first_guard) = bind(&temp.path().join("first.sock")).unwrap();
         let (second, second_guard) = bind(&temp.path().join("second.sock")).unwrap();
         drop(first);
@@ -458,7 +510,7 @@ mod tests {
     #[test]
     fn shutdown_preserves_a_replacement_file_or_socket() {
         for replacement_socket in [false, true] {
-            let temp = tempfile::tempdir().unwrap();
+            let temp = crate::socket_test_dir();
             let path = temp.path().join("control.sock");
             let (old, guard) = bind(&path).unwrap();
             fs::rename(&path, temp.path().join("old.sock")).unwrap();
@@ -483,7 +535,7 @@ mod tests {
 
     #[test]
     fn parent_replacement_cannot_redirect_shutdown_cleanup() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::socket_test_dir();
         let parent = temp.path().join("current");
         let path = parent.join("control.sock");
         let (old, guard) = bind(&path).unwrap();
@@ -502,7 +554,7 @@ mod tests {
     #[test]
     fn lease_links_and_nonprivate_leases_are_rejected_without_modification() {
         for kind in ["symlink", "hardlink", "public"] {
-            let temp = tempfile::tempdir().unwrap();
+            let temp = crate::socket_test_dir();
             let path = temp.path().join("control.sock");
             let target = temp.path().join("important");
             let lease = temp.path().join("control.sock.lock");
@@ -528,7 +580,7 @@ mod tests {
 
     #[test]
     fn fifo_endpoint_is_refused_without_opening_it() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::socket_test_dir();
         let path = temp.path().join("control.sock");
         nix::unistd::mkfifo(
             &path,
@@ -541,7 +593,7 @@ mod tests {
 
     #[test]
     fn lease_replacement_is_detected_before_endpoint_mutation() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::socket_test_dir();
         let path = temp.path().join("control.sock");
         let (listener, guard) = bind(&path).unwrap();
         let lease = temp.path().join("control.sock.lock");
@@ -558,7 +610,7 @@ mod tests {
 
     #[test]
     fn parent_aliases_share_one_endpoint_lease() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::socket_test_dir();
         let parent = temp.path().join("real");
         fs::create_dir(&parent).unwrap();
         let alias = temp.path().join("alias");

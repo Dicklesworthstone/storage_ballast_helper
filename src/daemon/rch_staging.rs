@@ -3491,10 +3491,16 @@ pub(super) mod tests {
         assert_ne!(fs::canonicalize(alias.join("clean/tree")).unwrap(), idle);
         resume_tx.send(()).unwrap();
         let report = worker.join().unwrap();
-        assert_eq!(report.removed_count, 0, "{report:?}; retained={root:?}");
+        assert_eq!(
+            report.removed_count,
+            0,
+            "{report:?}, retained={}",
+            root.display()
+        );
         assert!(
             calls(&root).iter().all(|call| !call.contains("--execute")),
-            "{report:?}; retained={root:?}"
+            "{report:?}, retained={}",
+            root.display()
         );
     }
 

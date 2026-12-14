@@ -4118,7 +4118,7 @@ mod tests {
         if !rsync_available() {
             return;
         }
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::socket_test_dir();
         let unit = marked_tree(tmp.path());
         // A live server's socket is the only sign of use (bd-zx8b).
         let _listener = std::os::unix::net::UnixListener::bind(unit.join("server.sock")).unwrap();

@@ -38,6 +38,8 @@ struct SnapshotPlatform {
     directories: Vec<(i32, PathBuf)>,
     complete: AtomicBool,
     build_reads: AtomicUsize,
+    fresh_map_reads: AtomicUsize,
+    map_on_renewal: bool,
 }
 
 impl SnapshotPlatform {
@@ -47,6 +49,8 @@ impl SnapshotPlatform {
             directories,
             complete: AtomicBool::new(complete),
             build_reads: AtomicUsize::new(0),
+            fresh_map_reads: AtomicUsize::new(0),
+            map_on_renewal: false,
         }
     }
 }
@@ -98,6 +102,21 @@ impl Platform for SnapshotPlatform {
         })
     }
     fn mmap_regions_under(&self, _: &Path) -> Result<Vec<MappedRegion>> {
+        Ok(Vec::new())
+    }
+    fn mmap_regions_under_fresh(&self, path: &Path) -> Result<Vec<MappedRegion>> {
+        // Mutation probes must take a new observation, even after a clean
+        // batch snapshot. The ordinary (cacheable) query above stays empty.
+        let sample = self.fresh_map_reads.fetch_add(1, Ordering::SeqCst);
+        if self.map_on_renewal && sample > 0 {
+            return Ok(vec![MappedRegion {
+                pid: 42,
+                path: path.to_path_buf(),
+                start_address: None,
+                end_address: None,
+                protection: None,
+            }]);
+        }
         Ok(Vec::new())
     }
     fn build_directories_in_use(&self) -> Vec<(i32, PathBuf)> {
@@ -297,13 +316,33 @@ fn recovered_coverage_is_observed_on_the_next_batch_not_latched_as_a_path_failur
     assert_eq!(held.items_deleted, 0);
     assert_eq!(held.skipped_by_reason.get("open_scan_incomplete"), Some(&1));
     assert!(held.backoff_candidates.is_empty());
+    assert_eq!(platform.build_reads.load(Ordering::SeqCst), 1);
+    assert_eq!(platform.fresh_map_reads.load(Ordering::SeqCst), 0);
     platform.complete.store(true, Ordering::SeqCst);
     let released = executor.execute(&plan, None);
     assert_eq!(released.items_deleted, 1, "{released:?}");
     assert_eq!(released.items_failed, 0);
     assert_eq!(released.items_skipped, 0);
     assert!(!item.path.exists());
+    // One incomplete batch, then fresh evidence at admission and at unlink.
+    assert_eq!(platform.build_reads.load(Ordering::SeqCst), 3);
+    assert_eq!(platform.fresh_map_reads.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn a_mapping_acquired_after_build_admission_vetoes_the_unlink() {
+    let (_temp, root) = scratch();
+    let item = artifact(&root, "target/debug/object.o");
+    let mut platform = SnapshotPlatform::new(&root, Vec::new(), true);
+    platform.map_on_renewal = true;
+    let platform = Arc::new(platform);
+    let executor = executor(&root, Arc::clone(&platform), DeletionMode::Unlink);
+    let report = executor.execute(&plan(vec![item.clone()], DeletionMode::Unlink), None);
     assert_eq!(platform.build_reads.load(Ordering::SeqCst), 2);
+    assert_eq!(platform.fresh_map_reads.load(Ordering::SeqCst), 2);
+    assert_eq!(report.items_deleted, 0);
+    assert_eq!(report.skipped_by_reason.get("file_open"), Some(&1));
+    assert_eq!(fs::read(&item.path).unwrap(), PAYLOAD);
 }
 
 #[test]

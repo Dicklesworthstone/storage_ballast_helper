@@ -45,6 +45,18 @@ pub mod update_handoff;
 #[cfg(test)]
 mod decision_plane_tests;
 
+/// A real private directory for Unix socket tests. RCH's job TMPDIR can be
+/// 85 bytes before tempfile adds a directory and the test adds its socket.
+#[cfg(all(test, unix))]
+pub(crate) fn socket_test_dir() -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in("/tmp")
+        .expect("short private directory for a Unix socket fixture")
+}
+
 /// A scratch directory for a test whose fixture must not sit inside a Git
 /// checkout. Under rch, `TMPDIR` is `<mirror>/.rch-tmp`, and most workers'
 /// mirrors are Git checkouts, so a fixture there is repository content to

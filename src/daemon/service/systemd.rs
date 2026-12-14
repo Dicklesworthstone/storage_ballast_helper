@@ -1948,7 +1948,7 @@ mod watchdog_tests {
     fn sd_notify_send_delivers_ready_and_stopping_to_a_path_socket() {
         use std::os::unix::net::UnixDatagram;
 
-        let dir = tempfile::tempdir().expect("temp dir");
+        let dir = crate::socket_test_dir();
         let socket_path = dir.path().join("notify.sock");
         let listener = UnixDatagram::bind(&socket_path).expect("bind notify socket");
         listener

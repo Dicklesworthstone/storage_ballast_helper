@@ -2642,8 +2642,8 @@ mod tests {
     fn a_native_listener_is_resolved_from_the_actual_kernel_table() {
         use std::os::fd::AsRawFd as _;
         use std::os::unix::net::UnixListener;
-        let fixture = Fixture::new();
-        let path = fixture.root.join("bound.sock");
+        let fixture = crate::socket_test_dir();
+        let path = fixture.path().join("bound.sock");
         let listener = UnixListener::bind(&path).unwrap();
         let target = fs::read_link(format!("/proc/self/fd/{}", listener.as_raw_fd())).unwrap();
         let inode = socket_inode(&target).unwrap();

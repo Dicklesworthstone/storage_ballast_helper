@@ -88,21 +88,59 @@ pub fn control_socket_path(state_file: &Path) -> PathBuf {
 
 /// Where the daemon actually binds.
 ///
-/// The sibling of `state.json` unless that path is too long for a Unix
-/// socket address, in which case a short path under the temp directory
-/// named by a hash of the preferred path. The chosen path is written into
-/// `daemon.lock`, so clients never derive it.
+/// Prefer the sibling of `state.json`, then the hashed name in the temporary
+/// directory. A managed TMPDIR can itself consume the entire socket address.
+/// In that case use a private, per-user directory checked at bind time.
+/// Clients discover the selected address from `daemon.lock`.
 #[must_use]
 pub fn resolve_control_socket_path(state_file: &Path) -> PathBuf {
+    socket_path_in(state_file, &std::env::temp_dir())
+}
+
+fn socket_path_in(state_file: &Path, temp: &Path) -> PathBuf {
     use std::hash::{Hash as _, Hasher as _};
 
     let preferred = control_socket_path(state_file);
-    if preferred.as_os_str().len() <= MAX_SOCKET_PATH_BYTES {
+    if socket_path_fits(&preferred) {
         return preferred;
     }
     let mut hasher = std::hash::DefaultHasher::new();
     preferred.hash(&mut hasher);
-    std::env::temp_dir().join(format!("sbh-control-{:016x}.sock", hasher.finish()))
+    let name = format!("sbh-control-{:016x}.sock", hasher.finish());
+    let candidate = temp.join(&name);
+    if socket_path_fits(&candidate) {
+        candidate
+    } else {
+        short_socket_parent().join(name)
+    }
+}
+
+fn socket_path_fits(path: &Path) -> bool {
+    // Clients use the recorded name, while endpoint::bind resolves its parent.
+    // A short symlink can hide a long directory. A new parent may not exist yet.
+    if path.as_os_str().len() > MAX_SOCKET_PATH_BYTES || path.to_str().is_none() {
+        return false;
+    }
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    let Ok(parent) = parent.canonicalize() else {
+        return true;
+    };
+    path.file_name()
+        .is_some_and(|name| parent.join(name).as_os_str().len() <= MAX_SOCKET_PATH_BYTES)
+}
+
+const SYSTEM_SOCKET_ROOT: &str = if cfg!(target_os = "macos") {
+    "/private/tmp"
+} else {
+    "/tmp"
+};
+
+fn short_socket_parent() -> PathBuf {
+    // Use the physical system temporary root, including on macOS where /tmp
+    // itself is a symlink. Never derive this fallback from the oversized path.
+    Path::new(SYSTEM_SOCKET_ROOT).join(format!(".sbh-control-{}", nix::unistd::geteuid()))
 }
 
 /// What a client needs to talk to the running daemon: the socket it bound
@@ -1029,7 +1067,7 @@ mod tests {
 
     #[test]
     fn server_replaces_a_stale_socket_answers_with_the_token_and_refuses_without_it() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::socket_test_dir();
         let state = temp.path().join("state.json");
         let socket = control_socket_path(&state);
         // A closed listener leaves a real stale socket, not a regular file
@@ -1080,7 +1118,7 @@ mod tests {
     #[allow(clippy::needless_collect)]
     #[test]
     fn server_rate_limits_a_flood_and_bounds_concurrent_connections() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::socket_test_dir();
         let socket = temp.path().join("control.sock");
         let server = ControlServer::start(
             &socket,
@@ -1129,11 +1167,10 @@ mod tests {
             "{}",
             resolved.display()
         );
-        assert!(
-            resolved.starts_with(std::env::temp_dir()),
-            "{}",
-            resolved.display()
-        );
+        let temp = crate::socket_test_dir();
+        let short_fallback = socket_path_in(&long, temp.path());
+        assert_eq!(short_fallback.parent(), Some(temp.path()));
+        assert_eq!(resolved.file_name(), short_fallback.file_name());
         assert_eq!(
             resolved,
             resolve_control_socket_path(&long),
@@ -1143,6 +1180,56 @@ mod tests {
             resolved,
             resolve_control_socket_path(&PathBuf::from(format!("/{}/state.json", "e".repeat(120))))
         );
+    }
+
+    #[test]
+    fn long_socket_fallback_bounds_both_names_and_preserves_the_complete_hash() {
+        let state = PathBuf::from(format!("/{}/state.json", "d".repeat(120)));
+        let short = socket_path_in(&state, Path::new("/tmp"));
+        let name = short.file_name().unwrap();
+        let exact = PathBuf::from(format!(
+            "/{}",
+            "x".repeat(MAX_SOCKET_PATH_BYTES - name.len() - 2)
+        ));
+        assert_eq!(socket_path_in(&state, &exact), exact.join(name));
+        let too_long = PathBuf::from(format!("{}x", exact.display()));
+        let fallback = socket_path_in(&state, &too_long);
+        assert_eq!(fallback, short_socket_parent().join(name));
+        assert!(fallback.as_os_str().len() <= MAX_SOCKET_PATH_BYTES);
+        assert_eq!(
+            fallback,
+            socket_path_in(&state, &PathBuf::from("é".repeat(85)))
+        );
+        assert_ne!(fallback, socket_path_in(&state.join("other"), &too_long));
+    }
+
+    #[test]
+    fn short_alias_to_a_long_socket_parent_uses_a_bindable_address() {
+        let root = crate::socket_test_dir();
+        let parent = root.path().join("p".repeat(120));
+        std::fs::create_dir(&parent).unwrap();
+        let alias = root.path().join("alias");
+        std::os::unix::fs::symlink(&parent, &alias).unwrap();
+        let socket = socket_path_in(&alias.join("state.json"), &alias);
+        assert_eq!(socket.parent().unwrap(), short_socket_parent());
+    }
+
+    #[test]
+    fn daemon_lock_advertises_the_actual_long_state_endpoint() {
+        use crate::daemon::self_monitor::DaemonLock;
+
+        let root = crate::socket_test_dir();
+        let state = root.path().join("d".repeat(120)).join("state.json");
+        let lock = DaemonLock::acquire(&state).unwrap();
+        let socket = lock.control_socket_path();
+        assert!(socket.as_os_str().len() <= MAX_SOCKET_PATH_BYTES);
+        let server = ControlServer::start(socket, lock.token(), Arc::new(EchoBackend)).unwrap();
+        let endpoint = read_endpoint(&state).unwrap();
+        assert_eq!(endpoint.socket, socket);
+        let reply = request(&endpoint.socket, &endpoint.token, "ping", &json!({})).unwrap();
+        assert!(reply.ok);
+        server.stop();
+        assert!(!socket.exists());
     }
 
     #[test]

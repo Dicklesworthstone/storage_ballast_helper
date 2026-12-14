@@ -818,6 +818,7 @@ fn read_history_pages(plan: &HistoryReadPlan, now: SystemTime) -> Option<History
 }
 
 /// Maximum live deletion observations retained across cleanup bursts.
+///
 /// Additional deletions receive an explicit Unknown outcome without evicting
 /// watches whose original observation windows have not completed.
 pub const REGRET_MAX_PENDING_WATCHES: usize = 4096;
@@ -42042,12 +42043,20 @@ mod tests {
         );
         if blind {
             assert!(path.exists(), "a blind daemon removed a candidate");
-            assert!(daemon.regret.cache_redeletions(SystemTime::now()).is_empty());
+            assert!(
+                daemon
+                    .regret
+                    .cache_redeletions(SystemTime::now())
+                    .is_empty()
+            );
             return;
         }
         assert!(!path.exists(), "the admitted candidate was removed");
         assert_eq!(
-            daemon.regret.cache_redeletions(SystemTime::now()).get(&path),
+            daemon
+                .regret
+                .cache_redeletions(SystemTime::now())
+                .get(&path),
             Some(&1),
         );
         assert!(daemon.regret.calibrator.lock().summary("GoCache").is_none());

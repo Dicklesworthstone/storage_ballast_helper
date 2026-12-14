@@ -57,7 +57,7 @@ fn admission_reserves_capacity_before_any_worker_can_run() {
 
 #[test]
 fn a_lost_reply_after_ballast_dispatch_reports_an_unknown_outcome() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = crate::socket_test_dir();
     let path = directory.path().join("control.sock");
     let listener = UnixListener::bind(&path).unwrap();
     let server = thread::spawn(move || {
