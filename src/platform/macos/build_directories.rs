@@ -21,9 +21,37 @@ const MAX_DECLARED_PATH_BYTES: usize = 8 * 1024 * 1024;
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ProcessIdentity {
     pid: i32,
-    started: (u64, u64),
+    generation: sbh_mach::ProcessGeneration,
     name: Vec<u8>,
     real_uid: u32,
+}
+
+/// The native identity itself straddled an exec. Keep this distinct from a
+/// failed syscall so even an unprivileged observer can retry proven churn.
+#[derive(Debug)]
+struct GenerationChanged;
+
+impl std::fmt::Display for GenerationChanged {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("process executed while its identity was read")
+    }
+}
+
+impl std::error::Error for GenerationChanged {}
+
+fn read_in_generation<T>(
+    mut generation: impl FnMut() -> io::Result<sbh_mach::ProcessGeneration>,
+    read: impl FnOnce() -> io::Result<T>,
+) -> io::Result<(sbh_mach::ProcessGeneration, T)> {
+    let before = generation()?;
+    let observation = read()?;
+    if generation()? != before {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            GenerationChanged,
+        ));
+    }
+    Ok((before, observation))
 }
 
 trait ProcessAccess {
@@ -57,7 +85,10 @@ impl ProcessAccess for NativeProcesses {
     }
 
     fn identity(&self, pid: i32) -> io::Result<ProcessIdentity> {
-        let raw = super::libproc::proc_pidinfo_task_all(pid)?;
+        let (generation, raw) = read_in_generation(
+            || sbh_mach::proc_pid_generation(pid),
+            || super::libproc::proc_pidinfo_task_all(pid),
+        )?;
         if u32::try_from(pid).ok() != Some(raw.pbsd.pbi_pid.0) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -77,7 +108,7 @@ impl ProcessAccess for NativeProcesses {
         }
         Ok(ProcessIdentity {
             pid,
-            started: (raw.pbsd.pbi_start_tvsec, raw.pbsd.pbi_start_tvusec),
+            generation,
             name,
             real_uid: raw.pbsd.pbi_ruid,
         })
@@ -137,6 +168,80 @@ mod tests {
     use std::collections::BTreeMap;
     use std::fs;
     use std::process::{Child, Command, Stdio};
+
+    #[test]
+    fn native_identity_metadata_is_bound_to_one_exec_generation() {
+        let before = sbh_mach::ProcessGeneration {
+            unique_id: 100,
+            exec_version: 1,
+        };
+        for after in [
+            before,
+            sbh_mach::ProcessGeneration {
+                unique_id: 100,
+                exec_version: 2,
+            },
+            sbh_mach::ProcessGeneration {
+                unique_id: 101,
+                exec_version: 1,
+            },
+        ] {
+            let mut generations = [before, after].into_iter();
+            let calls = RefCell::new(Vec::new());
+            let result = read_in_generation(
+                || {
+                    calls.borrow_mut().push("generation");
+                    Ok(generations.next().unwrap())
+                },
+                || {
+                    calls.borrow_mut().push("metadata");
+                    Ok("same executable name and uid")
+                },
+            );
+            assert_eq!(*calls.borrow(), ["generation", "metadata", "generation"]);
+            if after == before {
+                assert_eq!(result.unwrap(), (before, "same executable name and uid"));
+            } else {
+                let error = result.unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+                assert!(error.get_ref().unwrap().is::<GenerationChanged>());
+            }
+        }
+    }
+
+    #[test]
+    fn unreadable_native_identity_is_not_mislabeled_as_observed_exec() {
+        let generation = sbh_mach::ProcessGeneration {
+            unique_id: 100,
+            exec_version: 1,
+        };
+        for code in [libc::ESRCH, libc::EACCES, libc::EIO] {
+            for fail_metadata in [false, true] {
+                let reads = Cell::new(0);
+                let error = read_in_generation(
+                    || {
+                        reads.set(reads.get() + 1);
+                        if !fail_metadata && reads.get() == 2 {
+                            Err(io::Error::from_raw_os_error(code))
+                        } else {
+                            Ok(generation)
+                        }
+                    },
+                    || {
+                        if fail_metadata {
+                            Err(io::Error::from_raw_os_error(code))
+                        } else {
+                            Ok(())
+                        }
+                    },
+                )
+                .unwrap_err();
+                assert_eq!(error.raw_os_error(), Some(code));
+                assert!(error.get_ref().is_none());
+                assert_eq!(reads.get(), if fail_metadata { 1 } else { 2 });
+            }
+        }
+    }
 
     struct FixtureProcess {
         name: Vec<u8>,
@@ -223,14 +328,15 @@ mod tests {
                 // Keep changing on every read: a single transition is now
                 // re-observed, but persistent instability must never publish
                 // an observation assembled across process identities.
-                started: (
-                    100 + if self.changed == Some(pid) {
-                        u64::try_from(count).unwrap()
-                    } else {
-                        0
-                    },
-                    0,
-                ),
+                generation: sbh_mach::ProcessGeneration {
+                    unique_id: 100
+                        + if self.changed == Some(pid) {
+                            u64::try_from(count).unwrap()
+                        } else {
+                            0
+                        },
+                    exec_version: 0,
+                },
                 name: self.processes[&pid].name.clone(),
                 real_uid: 1000,
             })

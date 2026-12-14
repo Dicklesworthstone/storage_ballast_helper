@@ -21,6 +21,10 @@ fn gone(error: &io::Error) -> bool {
     error.raw_os_error() == Some(libc::ESRCH)
 }
 
+fn generation_changed(error: &io::Error) -> bool {
+    matches!(error.get_ref(), Some(cause) if cause.is::<super::GenerationChanged>())
+}
+
 /// Rounds in which a process whose native read failed is observed again.
 const RETRY_ROUNDS: usize = 10;
 /// Pause before each retry round. Ten rounds wait half a second in all.
@@ -37,8 +41,9 @@ enum Observed {
     /// missing evidence revokes coverage. Without root, other users' processes
     /// fail the same reads for good, so there is nothing to wait for.
     Unreadable,
-    /// Both identity reads succeeded but disagreed. Retry the whole observation
-    /// even without root: this is observed process churn, not missing privilege.
+    /// Identity observations disagreed, including the generation reads around
+    /// one native name lookup. Retry the whole observation even without root:
+    /// this is observed process churn, not missing privilege.
     Changed,
     /// A sweep budget ran out: coverage is revoked and the sweep stops.
     Exhausted,
@@ -143,6 +148,7 @@ fn observe(
     let before = match access.identity(pid) {
         Ok(identity) => identity,
         Err(error) if gone(&error) => return Observed::Settled(true),
+        Err(error) if generation_changed(&error) => return Observed::Changed,
         Err(_) => return Observed::Unreadable,
     };
     if before.pid != pid || before.name.is_empty() {
@@ -190,6 +196,7 @@ fn observe(
     match access.identity(pid) {
         Ok(after) if after == before => {}
         Err(error) if gone(&error) => return Observed::Settled(true),
+        Err(error) if generation_changed(&error) => return Observed::Changed,
         Err(_) => return Observed::Unreadable,
         // An exec or a reused pid invalidates all of this observation's paths,
         // but need not make the entire sweep incomplete. Observe the new
@@ -294,6 +301,9 @@ mod tests {
         real_uid: u32,
     }
 
+    // These independent switches exercise privilege, faults, and exec versus
+    // PID reuse, including combinations that are not states of one machine.
+    #[allow(clippy::struct_excessive_bools)]
     struct Fixture {
         processes: BTreeMap<i32, Process>,
         fault: Option<(i32, &'static str, usize, i32)>,
@@ -305,6 +315,8 @@ mod tests {
         privileged: bool,
         changed: Option<i32>,
         changes_persist: bool,
+        exec_changed: bool,
+        identity_change_at: Option<(i32, usize)>,
         replacement: Option<(i32, Process)>,
         reads: RefCell<Vec<(i32, &'static str)>>,
         now: Cell<Instant>,
@@ -327,6 +339,8 @@ mod tests {
                 privileged: true,
                 changed: None,
                 changes_persist: false,
+                exec_changed: false,
+                identity_change_at: None,
                 replacement: None,
                 reads: RefCell::new(Vec::new()),
                 now: Cell::new(Instant::now()),
@@ -429,6 +443,12 @@ mod tests {
         }
         fn identity(&self, pid: i32) -> io::Result<ProcessIdentity> {
             let count = self.read(pid, "identity")?;
+            if self.identity_change_at == Some((pid, count)) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    super::super::GenerationChanged,
+                ));
+            }
             let generation = if self.changed != Some(pid) {
                 0
             } else if self.changes_persist {
@@ -439,7 +459,14 @@ mod tests {
             let process = self.process(pid);
             Ok(ProcessIdentity {
                 pid,
-                started: (100 + generation, 0),
+                generation: sbh_mach::ProcessGeneration {
+                    unique_id: 100 + if self.exec_changed { 0 } else { generation },
+                    exec_version: if self.exec_changed {
+                        i32::try_from(generation).unwrap()
+                    } else {
+                        0
+                    },
+                },
                 name: process.name.clone(),
                 real_uid: process.real_uid,
             })
@@ -905,13 +932,16 @@ mod tests {
 
     #[test]
     fn changed_identity_cannot_certify_absence_or_mix_builders() {
-        for privileged in [false, true] {
+        for (privileged, exec_changed) in
+            [(false, false), (false, true), (true, false), (true, true)]
+        {
             let mut fixture = Fixture {
                 // An identity that keeps changing never produces a bracketed
                 // observation, even after every allowed retry.
                 changed: Some(41),
                 changes_persist: true,
                 privileged,
+                exec_changed,
                 ..Fixture::default()
             };
             fixture.add(41, "rustc", b"CARGO_TARGET_DIR=/mixed\0");
@@ -926,15 +956,26 @@ mod tests {
 
     #[test]
     fn exec_and_pid_reuse_are_reobserved_without_mixing_argument_or_cwd_records() {
-        for (privileged, reused_pid) in [(false, false), (false, true), (true, false), (true, true)]
-        {
+        for (privileged, reused_pid, same_image) in [
+            (false, false, false),
+            (false, true, false),
+            (false, false, true),
+            (true, false, false),
+            (true, true, false),
+            (true, false, true),
+        ] {
             let mut fixture = Fixture {
                 privileged,
+                exec_changed: same_image,
                 ..Fixture::default()
             };
             fixture.add(
                 41,
-                if reused_pid { "rustc" } else { "cargo" },
+                if reused_pid || same_image {
+                    "rustc"
+                } else {
+                    "cargo"
+                },
                 b"CARGO_TARGET_DIR=../unverified-previous\0",
             );
             fixture.add(42, "rustc", b"CARGO_TARGET_DIR=/kept\0");
@@ -943,7 +984,7 @@ mod tests {
             let mut process = replacement.processes.remove(&41).unwrap();
             process.cwd = Some("/replacement/workspace".into());
             fixture.replacement = Some((41, process));
-            fixture.changed = reused_pid.then_some(41);
+            fixture.changed = (reused_pid || same_image).then_some(41);
             assert_eq!(
                 fixture.collect(Limits::default()),
                 (
@@ -956,7 +997,7 @@ mod tests {
                     ],
                     true
                 ),
-                "privileged: {privileged}, pid reused: {reused_pid}"
+                "privileged: {privileged}, pid reused: {reused_pid}, same image: {same_image}"
             );
             assert_eq!(fixture.pauses.get(), 1);
             assert_eq!(
@@ -989,10 +1030,37 @@ mod tests {
     }
 
     #[test]
-    fn identity_transition_retries_keep_the_original_deadline() {
-        for privileged in [false, true] {
+    fn exec_inside_one_native_identity_read_is_retried_without_root() {
+        for (privileged, nth) in [(false, 1), (false, 2), (true, 1), (true, 2)] {
             let mut fixture = Fixture {
                 privileged,
+                identity_change_at: Some((41, nth)),
+                ..Fixture::default()
+            };
+            fixture.add(41, "rustc", b"CARGO_TARGET_DIR=/current\0");
+            fixture.add(42, "rustc", b"CARGO_TARGET_DIR=/kept\0");
+            assert_eq!(
+                fixture.collect(Limits::default()),
+                (
+                    vec![
+                        (41, PathBuf::from("/current")),
+                        (42, PathBuf::from("/kept"))
+                    ],
+                    true
+                )
+            );
+            assert_eq!(fixture.pauses.get(), 1);
+        }
+    }
+
+    #[test]
+    fn identity_transition_retries_keep_the_original_deadline() {
+        for (privileged, exec_changed) in
+            [(false, false), (false, true), (true, false), (true, true)]
+        {
+            let mut fixture = Fixture {
+                privileged,
+                exec_changed,
                 changed: Some(41),
                 ..Fixture::default()
             };
@@ -1024,6 +1092,7 @@ mod tests {
         let mut fixture = Fixture {
             privileged: false,
             changed: Some(41),
+            exec_changed: true,
             fault: Some((41, "arguments", 2, libc::EACCES)),
             fault_persists: true,
             ..Fixture::default()

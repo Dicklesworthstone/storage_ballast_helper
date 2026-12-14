@@ -2,7 +2,7 @@
 //!
 //! Native enumeration is not an atomic process snapshot. Access failures and
 //! exhausted work budgets are missing evidence, never an empty safe inventory.
-//! Process identities bracket descriptor reads; positive observations from
+//! Process generations bracket descriptor reads; positive observations from
 //! other processes survive a failed or changed process. No argv is inspected.
 
 use std::collections::BTreeSet;
@@ -13,14 +13,16 @@ use std::time::{Duration, Instant};
 use super::{
     OpenFile, OpenFileKind, OpenFileMode, OpenFilesResult, ProcFdInfo, ProcFdType,
     macos_process_path_variants, observed_process_path_under_root, open_file_kind, open_file_mode,
-    proc_listpids_safe, proc_pid_list_fds, proc_pidfdinfo_vnode_path, proc_pidinfo_task_all,
+    proc_listpids_safe, proc_pid_list_fds, proc_pidfdinfo_vnode_path,
 };
 use crate::platform::macos::libproc::native_or;
 use crate::platform::types::{OPEN_FILES_MAX_PIDS, OPEN_FILES_SCAN_BUDGET};
+use sbh_mach::ProcessGeneration;
 
 const MAX_DESCRIPTORS: usize = 262_144;
 const MAX_DESCRIPTORS_PER_PID: usize = 131_072;
 const MAX_RETAINED_PATH_BYTES: usize = 8 * 1024 * 1024;
+const MAX_GENERATION_RESTARTS: usize = 2;
 
 #[derive(Clone, Copy)]
 struct Limits {
@@ -47,7 +49,7 @@ trait ProcessAccess {
     type Descriptor;
 
     fn pids(&self) -> io::Result<Vec<i32>>;
-    fn identity(&self, pid: i32) -> io::Result<(u64, u64)>;
+    fn identity(&self, pid: i32) -> io::Result<ProcessGeneration>;
     fn descriptors(&self, pid: i32) -> io::Result<Vec<Self::Descriptor>>;
     fn reference(
         &self,
@@ -70,12 +72,8 @@ impl ProcessAccess for NativeProcesses {
         proc_listpids_safe()
     }
 
-    fn identity(&self, pid: i32) -> io::Result<(u64, u64)> {
-        let info = proc_pidinfo_task_all(pid)?;
-        if u32::try_from(pid).ok() != Some(info.pbsd.pbi_pid.0) {
-            return Err(io::Error::other("process identity changed"));
-        }
-        Ok((info.pbsd.pbi_start_tvsec, info.pbsd.pbi_start_tvusec))
+    fn identity(&self, pid: i32) -> io::Result<ProcessGeneration> {
+        sbh_mach::proc_pid_generation(pid)
     }
 
     fn descriptors(&self, pid: i32) -> io::Result<Vec<ProcFdInfo>> {
@@ -194,7 +192,7 @@ fn collect_with(
     let mut visited = BTreeSet::new();
     let mut descriptors_seen = 0_usize;
     let mut retained_bytes = 0_usize;
-    for (seen, pid) in pids.into_iter().enumerate() {
+    'processes: for (seen, pid) in pids.into_iter().enumerate() {
         if seen >= limits.pids || !in_budget() {
             incomplete(&mut result, "macOS process discovery budget exhausted");
             break;
@@ -209,111 +207,150 @@ fn collect_with(
             );
             continue;
         }
-        let before = match access.identity(pid) {
-            Ok(identity) => identity,
-            Err(error) => {
-                if !gone(&error) {
-                    incomplete(&mut result, "macOS process identity was unreadable");
-                }
-                continue;
-            }
-        };
-        if !in_budget() {
-            incomplete(
-                &mut result,
-                "macOS descriptor inspection deadline exhausted",
-            );
-            break;
-        }
-        let descriptors = match access.descriptors(pid) {
-            Ok(descriptors) => descriptors,
-            Err(error) => {
-                if !gone(&error) {
-                    incomplete(
-                        &mut result,
-                        "macOS process descriptor inventory was unreadable",
-                    );
-                }
-                continue;
-            }
-        };
         let first = result.files.len();
         let bytes_before = retained_bytes;
-        let mut exited = false;
-        let mut stop = false;
-        for (within_pid, descriptor) in descriptors.into_iter().enumerate() {
-            if !in_budget() || descriptors_seen >= limits.descriptors {
-                incomplete(&mut result, "macOS descriptor inspection budget exhausted");
-                stop = true;
-                break;
+        let complete_before = result.complete;
+        let reason_before = result.incomplete_reason.clone();
+        let mut within_pid = 0;
+        let mut restarts = 0;
+        loop {
+            if !in_budget() {
+                incomplete(
+                    &mut result,
+                    "macOS descriptor inspection deadline exhausted",
+                );
+                break 'processes;
             }
-            if within_pid >= limits.per_pid {
-                incomplete(&mut result, "macOS per-process descriptor limit exhausted");
-                break;
-            }
-            descriptors_seen += 1;
-            match access.reference(pid, descriptor, roots) {
-                Ok(Some(reference)) => {
-                    let bytes = reference.path.as_os_str().as_encoded_bytes().len();
-                    if bytes > limits.bytes.saturating_sub(retained_bytes) {
-                        incomplete(&mut result, "macOS descriptor pathname budget exhausted");
-                        stop = true;
-                        break;
+            let before = match access.identity(pid) {
+                Ok(identity) => identity,
+                Err(error) => {
+                    if !gone(&error) {
+                        incomplete(&mut result, "macOS process identity was unreadable");
                     }
-                    retained_bytes += bytes;
-                    result.files.push(reference);
+                    continue 'processes;
                 }
-                Ok(None) => {}
-                Err(error) if gone(&error) => {
-                    exited = true;
+            };
+            if !in_budget() {
+                incomplete(
+                    &mut result,
+                    "macOS descriptor inspection deadline exhausted",
+                );
+                break 'processes;
+            }
+            let descriptors = match access.descriptors(pid) {
+                Ok(descriptors) => descriptors,
+                Err(error) => {
+                    if !gone(&error) {
+                        incomplete(
+                            &mut result,
+                            "macOS process descriptor inventory was unreadable",
+                        );
+                    }
+                    continue 'processes;
+                }
+            };
+            let mut exited = false;
+            let mut stop = false;
+            let mut pid_exhausted = false;
+            for descriptor in descriptors {
+                if !in_budget() || descriptors_seen >= limits.descriptors {
+                    incomplete(&mut result, "macOS descriptor inspection budget exhausted");
+                    stop = true;
                     break;
                 }
-                // A descriptor can close after its inventory was read. Only
-                // the descriptor-level EBADF is benign; list/identity errors
-                // with the same errno still represent missing coverage.
-                Err(error) if error.raw_os_error() == Some(libc::EBADF) => {}
-                // A native ENOENT for a descriptor is an open file that was
-                // unlinked (Spotlight's mds held one): it lies under no root.
-                Err(error) if error.raw_os_error() == Some(libc::ENOENT) => {}
-                // As root every descriptor is readable except those the kernel
-                // guards: routined's SQLite caches refuse PROC_PIDFDVNODEPATHINFO
-                // with EPERM even to root, on every Mac. They are system
-                // daemons' own container files; counting them as unknown use
-                // left coverage incomplete on every pass, so nothing was ever
-                // deleted. Without root, EPERM is a missing privilege and
-                // still revokes coverage.
-                Err(error) if access.privileged() && error.raw_os_error() == Some(libc::EPERM) => {}
-                Err(_) => incomplete(&mut result, "macOS descriptor metadata was unreadable"),
-            }
-        }
-        let verified = if exited {
-            false
-        } else if !in_budget() {
-            incomplete(
-                &mut result,
-                "macOS descriptor inspection deadline exhausted",
-            );
-            stop = true;
-            false
-        } else {
-            match access.identity(pid) {
-                Ok(after) if after == before => true,
-                Err(error) if gone(&error) => false,
-                _ => {
-                    incomplete(
-                        &mut result,
-                        "macOS process changed during descriptor inspection",
-                    );
-                    false
+                if within_pid >= limits.per_pid {
+                    incomplete(&mut result, "macOS per-process descriptor limit exhausted");
+                    pid_exhausted = true;
+                    break;
+                }
+                descriptors_seen += 1;
+                within_pid += 1;
+                match access.reference(pid, descriptor, roots) {
+                    Ok(Some(reference)) => {
+                        let bytes = reference.path.as_os_str().as_encoded_bytes().len();
+                        if bytes > limits.bytes.saturating_sub(retained_bytes) {
+                            incomplete(&mut result, "macOS descriptor pathname budget exhausted");
+                            stop = true;
+                            break;
+                        }
+                        retained_bytes += bytes;
+                        result.files.push(reference);
+                    }
+                    Ok(None) => {}
+                    Err(error) if gone(&error) => {
+                        exited = true;
+                        break;
+                    }
+                    // A descriptor can close after its inventory was read. Only
+                    // the descriptor-level EBADF is benign; list/identity errors
+                    // with the same errno still represent missing coverage.
+                    Err(error) if error.raw_os_error() == Some(libc::EBADF) => {}
+                    // A native ENOENT for a descriptor is an open file that was
+                    // unlinked (Spotlight's mds held one): it lies under no root.
+                    Err(error) if error.raw_os_error() == Some(libc::ENOENT) => {}
+                    // As root every descriptor is readable except those the kernel
+                    // guards: routined's SQLite caches refuse PROC_PIDFDVNODEPATHINFO
+                    // with EPERM even to root, on every Mac. They are system
+                    // daemons' own container files; counting them as unknown use
+                    // left coverage incomplete on every pass, so nothing was ever
+                    // deleted. Without root, EPERM is a missing privilege and
+                    // still revokes coverage.
+                    Err(error)
+                        if access.privileged() && error.raw_os_error() == Some(libc::EPERM) => {}
+                    Err(_) => incomplete(&mut result, "macOS descriptor metadata was unreadable"),
                 }
             }
-        };
-        if !verified {
-            // Never combine descriptor data from two incarnations of one PID.
-            result.files.truncate(first);
-            retained_bytes = bytes_before;
-        }
-        if stop {
+            let mut changed = false;
+            let verified = if exited {
+                false
+            } else if !in_budget() {
+                incomplete(
+                    &mut result,
+                    "macOS descriptor inspection deadline exhausted",
+                );
+                stop = true;
+                false
+            } else {
+                match access.identity(pid) {
+                    Ok(after) if after == before => true,
+                    Ok(_) => {
+                        changed = true;
+                        false
+                    }
+                    Err(error) if gone(&error) => false,
+                    Err(_) => {
+                        incomplete(
+                            &mut result,
+                            "macOS process changed during descriptor inspection",
+                        );
+                        false
+                    }
+                }
+            };
+            if !verified {
+                // Exec can replace descriptor numbers without changing the PID or
+                // start time. Discard the entire superseded inventory.
+                result.files.truncate(first);
+                retained_bytes = bytes_before;
+            }
+            if changed {
+                if !stop && !pid_exhausted && restarts < MAX_GENERATION_RESTARTS {
+                    restarts += 1;
+                    // Only this generation's missing evidence is replaced. Earlier
+                    // processes' coverage stays unchanged, and attempted descriptor
+                    // work still counts against both the global and per-PID limits.
+                    result.complete = complete_before;
+                    result.incomplete_reason.clone_from(&reason_before);
+                    continue;
+                }
+                incomplete(
+                    &mut result,
+                    "macOS process kept changing during descriptor inspection",
+                );
+            }
+            if stop {
+                break 'processes;
+            }
             break;
         }
     }
@@ -342,6 +379,10 @@ mod tests {
     struct Fixture {
         pids: Vec<i32>,
         files: BTreeMap<i32, Vec<i32>>,
+        after_exec_files: BTreeMap<i32, Vec<i32>>,
+        exec_once: Option<i32>,
+        exec_churn: Option<i32>,
+        identity_fault_at: Option<(usize, i32)>,
         fault: Option<(i32, &'static str, i32)>,
         changed: Option<i32>,
         calls: RefCell<Vec<(i32, &'static str)>>,
@@ -356,6 +397,10 @@ mod tests {
             Self {
                 pids: vec![41, 42],
                 files: BTreeMap::from([(41, vec![0, 1]), (42, vec![0])]),
+                after_exec_files: BTreeMap::new(),
+                exec_once: None,
+                exec_churn: None,
+                identity_fault_at: None,
                 fault: None,
                 changed: None,
                 calls: RefCell::new(Vec::new()),
@@ -383,6 +428,28 @@ mod tests {
         fn scan(&self, limits: Limits) -> OpenFilesResult {
             collect_with(self, &[PathBuf::from("/scan")], limits).unwrap()
         }
+
+        fn count(&self, pid: i32, field: &'static str) -> usize {
+            self.calls
+                .borrow()
+                .iter()
+                .filter(|call| **call == (pid, field))
+                .count()
+        }
+
+        fn reference_count(&self, pid: i32) -> usize {
+            self.count(pid, "fd0") + self.count(pid, "fd1")
+        }
+
+        fn execs_with_new_descriptors() -> Self {
+            Self {
+                pids: vec![41],
+                files: BTreeMap::from([(41, vec![0])]),
+                after_exec_files: BTreeMap::from([(41, vec![7])]),
+                exec_once: Some(41),
+                ..Self::default()
+            }
+        }
     }
 
     impl ProcessAccess for Fixture {
@@ -394,20 +461,38 @@ mod tests {
             Ok(self.pids.clone())
         }
 
-        fn identity(&self, pid: i32) -> io::Result<(u64, u64)> {
+        fn identity(&self, pid: i32) -> io::Result<ProcessGeneration> {
             self.record(pid, "identity")?;
-            let count = self
-                .calls
-                .borrow()
-                .iter()
-                .filter(|call| **call == (pid, "identity"))
-                .count();
-            Ok((100 + u64::from(self.changed == Some(pid) && count > 1), 0))
+            let count = self.count(pid, "identity");
+            if let Some((nth, code)) = self.identity_fault_at
+                && count == nth
+            {
+                return Err(io::Error::from_raw_os_error(code));
+            }
+            let exec_version = if self.exec_churn == Some(pid) {
+                i32::try_from(self.count(pid, "descriptors")).unwrap()
+            } else {
+                i32::from(self.exec_once == Some(pid) && self.reference_count(pid) > 0)
+            };
+            Ok(ProcessGeneration {
+                unique_id: 100
+                    + if self.changed == Some(pid) {
+                        u64::try_from(count).unwrap()
+                    } else {
+                        0
+                    },
+                exec_version,
+            })
         }
 
         fn descriptors(&self, pid: i32) -> io::Result<Vec<i32>> {
             self.record(pid, "descriptors")?;
-            Ok(self.files.get(&pid).cloned().unwrap_or_default())
+            let files = if self.exec_once == Some(pid) && self.reference_count(pid) > 0 {
+                &self.after_exec_files
+            } else {
+                &self.files
+            };
+            Ok(files.get(&pid).cloned().unwrap_or_default())
         }
 
         fn reference(&self, pid: i32, fd: i32, roots: &[PathBuf]) -> io::Result<Option<OpenFile>> {
@@ -555,6 +640,114 @@ mod tests {
         assert!(!result.complete);
         assert_eq!(result.files.len(), 1);
         assert_eq!(result.files[0].pid, 42);
+    }
+
+    #[test]
+    fn exec_reenumerates_descriptors_and_replaces_superseded_evidence() {
+        let fixture = Fixture::execs_with_new_descriptors();
+        let result = fixture.scan(Limits {
+            bytes: "/scan/pid-41/fd-7".len(),
+            ..Limits::default()
+        });
+        assert!(result.complete);
+        assert_eq!(result.files.len(), 1);
+        assert_eq!(result.files[0].fd, Some(7));
+        assert_eq!(result.files[0].path, PathBuf::from("/scan/pid-41/fd-7"));
+        assert_eq!(fixture.count(41, "descriptors"), 2);
+        assert_eq!(fixture.count(41, "identity"), 4);
+    }
+
+    #[test]
+    fn persistent_exec_never_certifies_an_empty_descriptor_inventory() {
+        let fixture = Fixture {
+            pids: vec![41],
+            files: BTreeMap::new(),
+            exec_churn: Some(41),
+            ..Fixture::default()
+        };
+        let result = fixture.scan(Limits::default());
+        assert!(!result.complete);
+        assert!(result.files.is_empty());
+        assert_eq!(
+            fixture.count(41, "descriptors"),
+            MAX_GENERATION_RESTARTS + 1
+        );
+        assert_eq!(
+            fixture.count(41, "identity"),
+            2 * (MAX_GENERATION_RESTARTS + 1)
+        );
+    }
+
+    #[test]
+    fn a_recovered_exec_does_not_repair_another_processes_missing_coverage() {
+        let mut fixture = Fixture {
+            pids: vec![42, 41],
+            fault: Some((42, "fd0", libc::EACCES)),
+            ..Fixture::execs_with_new_descriptors()
+        };
+        fixture.files.insert(42, vec![0]);
+        let result = fixture.scan(Limits::default());
+        assert!(!result.complete);
+        assert_eq!(result.files.len(), 1);
+        assert_eq!(result.files[0].pid, 41);
+        assert_eq!(result.files[0].fd, Some(7));
+        assert_eq!(
+            result.incomplete_reason.as_deref(),
+            Some("macOS descriptor metadata was unreadable")
+        );
+    }
+
+    #[test]
+    fn exec_retries_cannot_renew_descriptor_or_wall_clock_budgets() {
+        for limits in [
+            Limits {
+                descriptors: 1,
+                ..Limits::default()
+            },
+            Limits {
+                per_pid: 1,
+                ..Limits::default()
+            },
+        ] {
+            let fixture = Fixture::execs_with_new_descriptors();
+            let result = fixture.scan(limits);
+            assert!(!result.complete);
+            assert!(result.files.is_empty());
+            assert_eq!(fixture.reference_count(41), 1);
+        }
+        assert!(
+            Fixture::execs_with_new_descriptors()
+                .scan(Limits {
+                    descriptors: 2,
+                    per_pid: 2,
+                    ..Limits::default()
+                })
+                .complete
+        );
+        let fixture = Fixture {
+            step: Duration::from_secs(1),
+            ..Fixture::execs_with_new_descriptors()
+        };
+        let result = fixture.scan(Limits {
+            time: Duration::from_secs(5),
+            ..Limits::default()
+        });
+        assert!(!result.complete);
+        assert!(result.files.is_empty());
+        assert_eq!(fixture.count(41, "identity"), 2);
+        assert_eq!(fixture.count(41, "descriptors"), 1);
+    }
+
+    #[test]
+    fn a_newly_unreadable_generation_cannot_reuse_earlier_descriptor_evidence() {
+        let fixture = Fixture {
+            identity_fault_at: Some((3, libc::EACCES)),
+            ..Fixture::execs_with_new_descriptors()
+        };
+        let result = fixture.scan(Limits::default());
+        assert!(!result.complete);
+        assert!(result.files.is_empty());
+        assert_eq!(fixture.count(41, "descriptors"), 1);
     }
 
     #[test]
