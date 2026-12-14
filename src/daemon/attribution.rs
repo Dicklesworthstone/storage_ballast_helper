@@ -376,11 +376,10 @@ struct Level {
 
 /// Knuth's estimate of a tree's allocated bytes. A probe walks one random
 /// path down the tree and weights each directory's own bytes by the product
-/// of the fan-outs above it; the mean is unbiased for any tree shape, so a
-/// tree too large to walk is ranked by its size rather than by the part of it
-/// a budget reached. Every child of the root gets its own probes, so a large
-/// child is never missed by chance; children the budget does not reach count
-/// as average. Levels are read once and reused. `None` when no child was.
+/// of the fan-outs above it. The mean of complete random probes is unbiased.
+/// A budget cut can leave some root children unsampled. Their listing order
+/// is not random, so only credit their own observed directory blocks. Levels
+/// are read once and reused. Return `None` when no child was sampled.
 ///
 /// The children are probed round-robin, one probe each per pass. Probing
 /// them one after another let an expensive first child spend the whole
@@ -395,7 +394,7 @@ fn estimate_tree(
     deadline: Instant,
     choose: &mut impl FnMut(usize) -> usize,
 ) -> Option<u64> {
-    let top = read_level(root, device, work, allowance, deadline, choose)?;
+    let top = read_level(root, device, work, allowance, deadline, choose, FILE_SAMPLE)?;
     if top.children.is_empty() {
         return Some(top.own);
     }
@@ -404,13 +403,31 @@ fn estimate_tree(
     let mut levels: HashMap<u64, Level> = HashMap::new();
     // (sum of samples, probes finished) per child of the root.
     let mut probed = vec![(0.0_f64, 0_u32); top.children.len()];
-    'passes: for _ in 0..per_child {
-        for ((name, stat), (total, done)) in top.children.iter().zip(probed.iter_mut()) {
+    'passes: for pass in 0..per_child {
+        for (index, ((name, stat), (total, done))) in
+            top.children.iter().zip(probed.iter_mut()).enumerate()
+        {
+            if work.remaining == 0
+                || *allowance == 0
+                || Instant::now() >= deadline.min(work.deadline)
+            {
+                break 'passes;
+            }
             let Ok(child) = open_directory(root, name, stat) else {
                 continue;
             };
+            // Share the first pass across flat siblings even when 32 file
+            // stats per child would exhaust the budget. Keep the reservoir
+            // uniform by choosing its capacity before reading any names.
+            let file_sample = if pass == 0 {
+                let share = *allowance / (top.children.len() - index);
+                share.saturating_sub(1).clamp(1, FILE_SAMPLE)
+            } else {
+                FILE_SAMPLE
+            };
             let mut sampler = Sampler {
                 levels: &mut levels,
+                file_sample,
                 device,
                 work: &mut *work,
                 allowance: &mut *allowance,
@@ -424,28 +441,26 @@ fn estimate_tree(
             *done += 1;
         }
     }
-    let (mut sum, mut reached) = (0.0_f64, 0_u32);
-    for (total, done) in &probed {
-        if *done > 0 {
-            sum += total / f64::from(*done);
-            reached += 1;
-        }
+    let mut bytes = top.own;
+    let mut reached = false;
+    for ((_, stat), (total, done)) in top.children.iter().zip(probed) {
+        let contribution = if done == 0 {
+            stat_blocks(stat).unwrap_or(0)
+        } else {
+            reached = true;
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let mean = (total / f64::from(done)) as u64;
+            mean
+        };
+        bytes = bytes.saturating_add(contribution);
     }
-    if reached == 0 {
-        return None;
-    }
-    #[allow(
-        clippy::cast_precision_loss,
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss
-    )]
-    let children = (sum * top.children.len() as f64 / f64::from(reached)) as u64;
-    Some(top.own.saturating_add(children))
+    reached.then_some(bytes)
 }
 
 /// The state [`estimate_tree`]'s probes share.
 struct Sampler<'a, C: FnMut(usize) -> usize> {
     levels: &'a mut HashMap<u64, Level>,
+    file_sample: usize,
     device: u64,
     work: &'a mut WorkBudget,
     allowance: &'a mut usize,
@@ -475,6 +490,7 @@ impl<C: FnMut(usize) -> usize> Sampler<'_, C> {
                             self.allowance,
                             self.deadline,
                             self.choose,
+                            self.file_sample,
                         ) else {
                             break 'probes;
                         };
@@ -503,7 +519,7 @@ impl<C: FnMut(usize) -> usize> Sampler<'_, C> {
 }
 
 /// List one directory for [`estimate_tree`]. Entry types come from the
-/// listing; directories are `stat`ed, and a reservoir of [`FILE_SAMPLE`]
+/// listing; directories are `stat`ed, and a reservoir of up to [`FILE_SAMPLE`]
 /// files sizes the rest. `None` when the budget runs out or it cannot be read.
 fn read_level(
     directory: &File,
@@ -512,11 +528,12 @@ fn read_level(
     allowance: &mut usize,
     deadline: Instant,
     choose: &mut impl FnMut(usize) -> usize,
+    file_sample: usize,
 ) -> Option<Level> {
     let mut own = directory.metadata().ok()?.blocks().checked_mul(512)?;
     let mut entries = Dir::read_from(directory).ok()?;
     let mut children = Vec::new();
-    let (mut files, mut sample) = (0_usize, Vec::with_capacity(FILE_SAMPLE));
+    let (mut files, mut sample) = (0_usize, Vec::with_capacity(file_sample));
     let mut listed = 0_usize;
     while let Some(entry) = entries.read() {
         if listed.is_multiple_of(LISTED_PER_UNIT) && !work.take(allowance, deadline) {
@@ -533,7 +550,7 @@ fn read_level(
         let kind = entry.file_type();
         if kind == FileType::RegularFile {
             // Reservoir sampling keeps a uniform sample of any number of files.
-            if sample.len() < FILE_SAMPLE {
+            if sample.len() < file_sample {
                 sample.push(name.to_owned());
             } else if let Some(slot) = sample.get_mut(choose(files + 1)) {
                 name.clone_into(slot);
@@ -1323,6 +1340,49 @@ mod tests {
         assert!(
             (low..=high).contains(&estimated),
             "estimate {estimated} is not within 10% of the tree's {exact} bytes"
+        );
+    }
+
+    #[test]
+    fn a_partial_first_pass_only_credits_probed_files_and_observed_directory_blocks() {
+        let tree = tempfile::tempdir().unwrap();
+        let mut file_bytes = Vec::new();
+        for index in 0..15 {
+            let dir = tree.path().join(format!("branch-{index}"));
+            fs::create_dir(&dir).unwrap();
+            let data = dir.join("data");
+            let size = if index == 0 { 1 << 20 } else { 8192 };
+            fs::write(&data, vec![1u8; size]).unwrap();
+            file_bytes.push(fs::metadata(data).unwrap().blocks() * 512);
+        }
+        let exact = allocated_tree(tree.path());
+        let directories = exact - file_bytes.iter().sum::<u64>();
+        // The root listing and 15 stats cost 16. Two more units buy one
+        // listing and one file. This works in any filesystem listing order.
+        assert_eq!(estimate_within(tree.path(), 16, &mut |_| 0), None);
+        let partial = estimate_within(tree.path(), 18, &mut |_| 0).unwrap();
+        assert!(file_bytes.contains(&(partial - directories)));
+        assert!(partial <= exact);
+        assert_eq!(estimate_within(tree.path(), 46, &mut |_| 0), Some(exact));
+    }
+
+    #[test]
+    fn tight_first_pass_shares_file_samples_across_skewed_flat_children() {
+        let tree = tempfile::tempdir().unwrap();
+        for (name, size) in [("large", 65536), ("small", 4096), ("middle", 16384)] {
+            let dir = tree.path().join(name);
+            fs::create_dir(&dir).unwrap();
+            for index in 0..32 {
+                fs::write(dir.join(format!("file-{index}")), vec![3u8; size]).unwrap();
+            }
+        }
+        // Four units for the root and three per child (one listing and
+        // two uniform file samples). No child can afford all 32 stats.
+        let exact = allocated_tree(tree.path());
+        assert_eq!(estimate_within(tree.path(), 13, &mut |_| 0), Some(exact));
+        assert_eq!(
+            estimate_within(tree.path(), 13, &mut |n| n - 1),
+            Some(exact)
         );
     }
 
