@@ -898,13 +898,35 @@ impl ScannerEventSource {
         Self::start_at(config, Instant::now())
     }
 
+    /// Begin a subscription. On Linux, native discovery and installation run
+    /// on the retained worker; coverage stays incomplete until a later drain
+    /// verifies and publishes the result.
     #[must_use]
     pub fn start_at(config: EventSourceConfig, now: Instant) -> Self {
         #[cfg(target_os = "linux")]
         let tracker = DirtyRootTracker::new(config.root_paths());
         let rates = EventRateTracker::default();
+        #[cfg(target_os = "linux")]
+        let install_initial = config.mode != ScannerEventSourceMode::ReconciliationOnly
+            && config.watch_budget > 0
+            && !config.root_paths().is_empty();
+        #[cfg(target_os = "linux")]
+        let plan = if install_initial {
+            // Root lookup, recursive discovery, and watch registration can
+            // each block in the kernel. Startup and config replacement must
+            // leave the scanner available to reconcile other mounts while
+            // the same bounded worker used for repairs installs coverage.
+            EventSourcePlan::reconciliation_only(
+                config.root_paths(),
+                "recursive inotify initial subscription pending",
+            )
+        } else {
+            // Opt-out, zero budget, and no roots require no filesystem I/O.
+            EventSourcePlan::with_rates(&config, &rates, now)
+        };
+        #[cfg(not(target_os = "linux"))]
         let plan = EventSourcePlan::with_rates(&config, &rates, now);
-        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+        #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
         let mut capability = EventSourceCapability::from_plan(&plan);
         let mut pending = EventInvalidation::empty();
         pending.mark_plan_gaps(&plan);
@@ -930,42 +952,13 @@ impl ScannerEventSource {
                     EventSourceBackend::ReconciliationOnly
                 }
             }
-            EventBackendKind::RecursiveInotify => {
-                #[cfg(target_os = "linux")]
-                {
-                    match LinuxInotifyBackend::start(&plan.watched_dirs, config.watch_budget)
-                        .and_then(|backend| backend.bind_roots(plan.root_bindings.clone(), now))
-                    {
-                        Ok(backend) => EventSourceBackend::RecursiveInotify(Box::new(backend)),
-                        Err(err) => {
-                            capability.selected_backend = EventBackendKind::ReconciliationOnly;
-                            capability.complete = false;
-                            capability.watched_dirs = 0;
-                            capability.frontier_dirs = 0;
-                            capability.dirty_roots = config.root_paths().to_vec();
-                            capability.recursive_inotify =
-                                recursive_inotify_probe(EventBackendKind::ReconciliationOnly);
-                            capability.reason = format!("recursive inotify unavailable: {err}");
-                            pending.mark_all_roots(
-                                config.root_paths(),
-                                capability.reason.clone(),
-                                true,
-                            );
-                            EventSourceBackend::ReconciliationOnly
-                        }
-                    }
-                }
-                #[cfg(not(target_os = "linux"))]
-                {
-                    EventSourceBackend::ReconciliationOnly
-                }
-            }
-            EventBackendKind::Fanotify | EventBackendKind::ReconciliationOnly => {
-                EventSourceBackend::ReconciliationOnly
-            }
+            EventBackendKind::RecursiveInotify
+            | EventBackendKind::Fanotify
+            | EventBackendKind::ReconciliationOnly => EventSourceBackend::ReconciliationOnly,
         };
 
-        Self {
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+        let mut source = Self {
             config,
             capability,
             #[cfg(target_os = "linux")]
@@ -983,7 +976,13 @@ impl ScannerEventSource {
             absent_audit: None,
             #[cfg(target_os = "linux")]
             consecutive_repairs: 0,
+        };
+        #[cfg(target_os = "linux")]
+        if install_initial {
+            let invalidation = watch_rebuild::admit(&mut source, now);
+            source.pending.merge(invalidation);
         }
+        source
     }
 
     #[must_use]
@@ -1303,10 +1302,13 @@ mod tests {
         let roots = vec![healthy.clone(), later.clone()];
         let t0 = Instant::now();
         let mut source = ScannerEventSource::start_at(event_config(&roots, 16), t0);
+        #[cfg(target_os = "linux")]
+        let startup = watch_rebuild::finish_rebuild(&mut source, t0);
+        #[cfg(target_os = "macos")]
+        let startup = source.drain_at(t0);
         assert!(source.capability().complete);
         assert!(!source.capability().dirty_roots.contains(&later));
         assert_eq!(source.capability().watched_dirs, 1);
-        let startup = source.drain_at(t0);
         assert!(startup.requires_index_generation_bump());
         for seconds in [29, 30, 59] {
             #[cfg(target_os = "linux")]
@@ -1379,6 +1381,7 @@ mod tests {
         let t0 = Instant::now();
         let config = event_config(std::slice::from_ref(&root), 4);
         let mut source = ScannerEventSource::start_at(config.clone(), t0);
+        watch_rebuild::finish_rebuild(&mut source, t0);
         assert!(source.capability().complete);
         assert_eq!(
             source.capability().selected_backend,
@@ -1997,12 +2000,14 @@ mod tests {
         use std::thread;
         use std::time::{Duration, Instant};
 
+        let _serial = watch_rebuild::test_serial();
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("root");
         let nested = root.join("nested");
         fs::create_dir(&root).unwrap();
         fs::create_dir(&nested).unwrap();
         let mut source = ScannerEventSource::start(event_config(std::slice::from_ref(&root), 16));
+        watch_rebuild::finish_rebuild(&mut source, Instant::now());
         if source.capability().selected_backend != EventBackendKind::RecursiveInotify {
             return;
         }
@@ -2053,10 +2058,10 @@ mod tests {
         let t0 = Instant::now();
         let mut source =
             ScannerEventSource::start_at(event_config(std::slice::from_ref(&root), 3), t0);
+        let startup = watch_rebuild::finish_rebuild(&mut source, t0);
         if source.capability().selected_backend != EventBackendKind::RecursiveInotify {
             return;
         }
-        let startup = source.drain_at(t0);
         assert_eq!(source.capability().watched_dirs, 3);
         assert_eq!(source.capability().frontier_dirs, 1);
         assert!(source.capability().dirty_roots.contains(&x));
@@ -2331,8 +2336,9 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn complete_startup_revokes_checkpoint_evidence_changed_while_offline() {
+    fn startup_revokes_offline_and_pre_subscription_checkpoint_evidence() {
         use crate::scanner::index::ScannerIndexLoadStatus;
+        let _serial = watch_rebuild::test_serial();
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("root");
         fs::create_dir_all(root.join("proj/target/debug")).unwrap();
@@ -2364,10 +2370,14 @@ mod tests {
             ScannerEventSource::start_at(event_config(std::slice::from_ref(&root), 16), t0);
         assert_eq!(
             source.capability().selected_backend,
-            EventBackendKind::RecursiveInotify
+            EventBackendKind::ReconciliationOnly
         );
-        assert!(source.capability().complete);
-        let startup = source.drain_at(t0);
+        assert!(!source.capability().complete);
+        assert_eq!(source.capability().watched_dirs, 0);
+        assert!(source.rebuild.is_some());
+        // Consume only the pre-subscription notice so completion cannot race
+        // this check. Publication still goes through the real drain/handoff.
+        let startup = std::mem::replace(&mut source.pending, EventInvalidation::empty());
         assert!(startup.dirty_roots().contains(&root));
         assert!(startup.requires_index_generation_bump());
         assert!(startup.reason_summary().contains("BackendRestart"));
@@ -2382,8 +2392,27 @@ mod tests {
             2,
             "keep discovery hints and backoff, not old replay authority"
         );
-        // Startup revocation is consumed once. A quiet steady-state poll
-        // does not invalidate newly reconciled candidates all over again.
+        // Reconciliation may produce evidence while the initial worker is
+        // still installing watches. The handoff must revoke that evidence
+        // independently of the already-consumed offline-history notice.
+        loaded.upsert(candidate.clone());
+        assert_eq!(loaded.ranked_records(SystemTime::UNIX_EPOCH, 1).len(), 1);
+        let handoff = watch_rebuild::finish_rebuild(&mut source, t0);
+        assert!(handoff.requires_index_generation_bump());
+        assert!(handoff.requires_discovery_reset());
+        assert!(handoff.dirty_roots().contains(&root));
+        assert!(handoff.reason_summary().contains("watch coverage rebuilt"));
+        assert!(!handoff.reason_summary().contains("BackendRestart"));
+        handoff.apply_to_index(&mut loaded);
+        assert!(loaded.ranked_records(SystemTime::UNIX_EPOCH, 1).is_empty());
+        assert_eq!(
+            source.capability().selected_backend,
+            EventBackendKind::RecursiveInotify
+        );
+        assert!(source.capability().complete);
+        assert_eq!(source.stats().replans, 0);
+        // Once publication is consumed, a quiet steady-state poll leaves
+        // newly reconciled candidates replayable.
         loaded.upsert(candidate.clone());
         let quiet = source.drain_at(t0 + Duration::from_secs(1));
         assert!(!quiet.requires_reconciliation());

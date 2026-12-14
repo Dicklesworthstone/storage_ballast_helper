@@ -8,7 +8,7 @@
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -18,8 +18,12 @@ use storage_ballast_helper::scanner::events::{
 };
 use storage_ballast_helper::scanner::index::{ScannerCandidateIndex, ScannerIndexContext};
 
-fn source(root: &Path, budget: usize, now: Instant) -> ScannerEventSource {
-    ScannerEventSource::start_at(
+fn source(
+    root: &Path,
+    budget: usize,
+    now: Instant,
+) -> (ScannerEventSource, EventInvalidation) {
+    subscribed(
         EventSourceConfig::from_scanner_config(
             &[root.to_path_buf()],
             &ScannerConfig {
@@ -29,6 +33,31 @@ fn source(root: &Path, budget: usize, now: Instant) -> ScannerEventSource {
         ),
         now,
     )
+}
+
+fn watch_turn() -> MutexGuard<'static, ()> {
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Complete the real asynchronous initial installation and return its
+/// invalidation so coverage-gap tests can apply it to their index.
+fn subscribed(
+    config: EventSourceConfig,
+    now: Instant,
+) -> (ScannerEventSource, EventInvalidation) {
+    let _turn = watch_turn();
+    wait_rebuild_exit();
+    let mut source = ScannerEventSource::start_at(config, now);
+    let startup = until(&mut source, now, |_, invalidation| {
+        let reasons = invalidation.reason_summary();
+        reasons.contains("recursive inotify watch coverage rebuilt")
+            || reasons.contains("recursive inotify replan failed")
+    });
+    assert!(startup.requires_index_generation_bump());
+    assert_eq!(source.stats().replans, 0, "initial installation is not a repair");
+    wait_rebuild_exit();
+    (source, startup)
 }
 
 fn until(
@@ -65,14 +94,25 @@ fn rebuild_worker_exited() -> bool {
         })
 }
 
+fn wait_rebuild_exit() {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !rebuild_worker_exited() {
+        assert!(
+            Instant::now() < deadline,
+            "the rebuild worker kept its admission slot"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
 /// Admit the watch rebuild that is due at `at` and drain until it has been
 /// handed off or has failed. Rebuilds run on a worker thread: the drain that
 /// admits one reports nothing, and a later drain delivers the handoff, which
 /// is also when the next repair interval starts. Tests in this file share the
 /// process's single admission slot, so they take turns.
 fn rebuilt(source: &mut ScannerEventSource, at: Instant) -> EventInvalidation {
-    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
-    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    let _turn = watch_turn();
+    wait_rebuild_exit();
     let before = source.stats().replans;
     // Wait for the handoff's own reason, not for the capability text: the
     // old backend keeps draining meanwhile and may rewrite that text.
@@ -87,14 +127,7 @@ fn rebuilt(source: &mut ScannerEventSource, at: Instant) -> EventInvalidation {
         before + 1,
         "exactly one rebuild is admitted for a due repair"
     );
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !rebuild_worker_exited() {
-        assert!(
-            Instant::now() < deadline,
-            "the rebuild worker kept its admission slot"
-        );
-        thread::sleep(Duration::from_millis(1));
-    }
+    wait_rebuild_exit();
     all
 }
 
@@ -122,7 +155,7 @@ fn moved_in_populated_tree_gets_descendant_watches_without_another_topology_even
     fs::create_dir_all(incoming.join("deep/deeper")).unwrap();
     fs::write(incoming.join("kept"), b"retain the incoming tree").unwrap();
     let now = Instant::now();
-    let mut events = source(&root, 16, now);
+    let (mut events, _) = source(&root, 16, now);
     assert_eq!(
         events.capability().selected_backend,
         EventBackendKind::RecursiveInotify
@@ -163,7 +196,7 @@ fn identical_pathnames_after_root_replacement_do_not_reuse_old_inode_watches() {
     fs::write(root.join("deep/kept"), b"retain old data").unwrap();
     let inode = fs::metadata(&root).unwrap().ino();
     let now = Instant::now();
-    let mut events = source(&root, 16, now);
+    let (mut events, _) = source(&root, 16, now);
     assert_eq!(
         events.capability().selected_backend,
         EventBackendKind::RecursiveInotify
@@ -216,7 +249,7 @@ fn a_root_missing_at_startup_can_recover_without_any_old_backend_traffic() {
         .unwrap()
         .join("not-yet-mounted");
     let now = Instant::now();
-    let mut events = source(&root, 16, now);
+    let (mut events, _) = source(&root, 16, now);
     assert_eq!(
         events.capability().selected_backend,
         EventBackendKind::ReconciliationOnly
@@ -253,7 +286,7 @@ fn persistent_fallback_failures_are_paced_and_eventually_recover() {
     let root = base.join("blocked");
     fs::write(&root, b"preserve the blocking file").unwrap();
     let now = Instant::now();
-    let mut events = source(&root, 16, now);
+    let (mut events, _) = source(&root, 16, now);
     let _ = events.drain_at(now);
     // One attempt per repair interval, and the interval restarts when an
     // attempt completes: nothing is admitted in the 29 s after each one.
@@ -294,7 +327,7 @@ fn repeated_subtree_replacement_reuses_watch_capacity_and_restores_deep_events()
     let mut current = root.join("project-0");
     fs::create_dir_all(current.join("deep")).unwrap();
     let mut at = Instant::now();
-    let mut events = source(&root, 3, at);
+    let (mut events, _) = source(&root, 3, at);
     assert!(events.capability().complete);
     assert_eq!(events.capability().watched_dirs, 3);
     let _ = events.drain_at(at);
@@ -332,7 +365,7 @@ fn repeated_subtree_replacement_reuses_watch_capacity_and_restores_deep_events()
 fn quiet_instance_handoff_explicitly_invalidates_the_old_index_generation() {
     let (_temp, _base, root) = root_fixture();
     let now = Instant::now();
-    let mut events = source(&root, 16, now);
+    let (mut events, _) = source(&root, 16, now);
     assert!(events.capability().complete);
     let _ = events.drain_at(now);
     let mut index = ScannerCandidateIndex::new(ScannerIndexContext {
@@ -357,7 +390,7 @@ fn quiet_instance_handoff_explicitly_invalidates_the_old_index_generation() {
 fn large_real_event_bursts_produce_bounded_conservative_invalidation() {
     let (_temp, _base, root) = root_fixture();
     let now = Instant::now();
-    let mut events = source(&root, 16, now);
+    let (mut events, _) = source(&root, 16, now);
     assert!(events.capability().complete);
     let _ = events.drain_at(now);
     for n in 0..2048 {
@@ -401,10 +434,9 @@ fn file_only_flat_directories_exhaust_planning_without_claiming_complete_coverag
     );
 
     let now = Instant::now();
-    let mut events = ScannerEventSource::start_at(config, now);
+    let (mut events, startup) = subscribed(config, now);
     assert!(!events.capability().complete);
     assert_eq!(events.capability().watched_dirs, 1);
-    let startup = events.drain_at(now);
     assert!(startup.requires_index_generation_bump());
     assert!(startup.dirty_roots().contains(&root));
     sees_write(
@@ -427,12 +459,11 @@ fn candidate_budget_gaps_revoke_replay_and_can_recover_after_root_replacement() 
     )
     .unwrap();
     let now = Instant::now();
-    let mut events = source(&root, 1, now);
+    let (mut events, startup) = source(&root, 1, now);
     assert!(!events.capability().complete);
     assert_eq!(events.capability().watched_dirs, 1);
     // Previously every child was retained despite the four-candidate budget;
     // the plan reported individual frontier children, not unenumerated root coverage.
-    let startup = events.drain_at(now);
     assert!(startup.dirty_roots().contains(&root), "{startup:?}");
     let mut index = ScannerCandidateIndex::new(ScannerIndexContext {
         root_fingerprint: "bounded-plan-root".into(),
@@ -475,7 +506,7 @@ fn bounded_periodic_replan_keeps_an_independent_root_observable() {
             ..ScannerConfig::default()
         },
     );
-    let mut events = ScannerEventSource::start_at(config, now);
+    let (mut events, _) = subscribed(config, now);
     assert!(events.capability().complete);
     let _ = events.drain_at(now);
     for n in 0..16_384 {

@@ -1,7 +1,8 @@
-//! Off-thread Linux watch rebuilds with a nonblocking, fail-closed handoff.
+//! Off-thread Linux watch installation with a nonblocking, fail-closed handoff.
 //!
-//! The live backend keeps draining while discovery and registration run. One
-//! process-wide admission slot bounds abandoned workers even across repeated
+//! Startup leaves reconciliation active; rebuilds keep the live backend
+//! draining while discovery and registration run. One process-wide admission
+//! slot bounds abandoned workers even across repeated
 //! event-source replacements. A kernel-blocked operation cannot be interrupted,
 //! but it cannot block the scanner or cause replacement workers to accumulate.
 //! The slot is released only when the worker actually exits, not on cancellation.
@@ -511,16 +512,30 @@ pub(super) fn poll_or_start(source: &mut ScannerEventSource, now: Instant) -> Ev
         };
     }
 
-    source.planned_at = now;
     source.replans = source.replans.saturating_add(1);
+    admit(source, now)
+}
+
+/// Initial subscriptions and repairs share one process-wide worker slot and
+/// the same cancellation, publication, and retirement lifecycle. Initial
+/// admission does not count as a replan.
+pub(super) fn admit(source: &mut ScannerEventSource, now: Instant) -> EventInvalidation {
+    source.planned_at = now;
     match Rebuild::start(source.config.clone(), source.rates.clone(), now) {
         Ok(mut task) => {
             task.admitted_at = Some(now);
             source.rebuild = Some(task);
             // Keep actual old coverage and counters. A running worker has
             // not yet installed usable replacement coverage for the caller.
-            source.capability.reason =
-                "recursive inotify rebuild running; previous backend retained".to_string();
+            source.capability.reason = match &source.backend {
+                EventSourceBackend::ReconciliationOnly => {
+                    "recursive inotify subscription pending; reconciliation remains active"
+                }
+                EventSourceBackend::RecursiveInotify(_) => {
+                    "recursive inotify rebuild running; previous backend retained"
+                }
+            }
+            .to_string();
             EventInvalidation::empty()
         }
         Err(error) => failed(source, &error),
@@ -684,6 +699,141 @@ mod tests {
     }
 
     #[test]
+    fn startup_obeys_an_abandoned_workers_slot_and_retries_after_it_exits() {
+        let _serial = test_serial();
+        let temp = tempfile::tempdir().unwrap();
+        let old_root = temp.path().join("old-root");
+        let root = temp.path().join("current-root");
+        fs::create_dir(&old_root).unwrap();
+        fs::create_dir(&root).unwrap();
+        let admission = global_gate();
+        let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+        let (release_tx, release_rx) = mpsc::sync_channel(1);
+        let (cancelled_tx, cancelled_rx) = mpsc::sync_channel(1);
+        let abandoned = Rebuild::spawn(Arc::clone(&admission), move |cancelled| {
+            entered_tx.send(()).unwrap();
+            release_rx.recv_timeout(TEST_WAIT).unwrap();
+            cancelled_tx
+                .send(cancelled.load(Ordering::Acquire))
+                .unwrap();
+            Ok(empty_prepared())
+        })
+        .unwrap();
+        entered_rx.recv_timeout(TEST_WAIT).unwrap();
+        drop(abandoned);
+
+        // Dropping a blocked old installation cannot free its slot. Both a
+        // fresh source and a config replacement must return without native
+        // lookup or a second worker, keeping reconciliation available.
+        let now = Instant::now();
+        for configured_root in [&old_root, &root] {
+            let config = EventSourceConfig::from_scanner_config(
+                std::slice::from_ref(configured_root),
+                &ScannerConfig::default(),
+            );
+            let mut source = ScannerEventSource::start_at(config, now);
+            assert!(source.rebuild.is_none());
+            assert!(admission.load(Ordering::Acquire));
+            assert_eq!(
+                source.capability().selected_backend,
+                EventBackendKind::ReconciliationOnly
+            );
+            assert!(!source.capability().complete);
+            assert_eq!(source.capability().watched_dirs, 0);
+            assert!(source.capability().reason.contains("still running"));
+            let startup = source.drain_at(now);
+            assert!(startup.requires_index_generation_bump());
+            assert!(startup.requires_discovery_reset());
+            assert!(startup.dirty_roots().contains(configured_root));
+            assert_eq!(source.stats().replans, 0);
+        }
+
+        let config = EventSourceConfig::from_scanner_config(
+            std::slice::from_ref(&root),
+            &ScannerConfig::default(),
+        );
+        let mut current = ScannerEventSource::start_at(config, now);
+        current.drain_at(now);
+        release_tx.send(()).unwrap();
+        assert!(cancelled_rx.recv_timeout(TEST_WAIT).unwrap());
+        wait_free(&admission);
+
+        let retry_at = now + WATCH_REPAIR_INTERVAL;
+        let early = retry_at.checked_sub(Duration::from_nanos(1)).unwrap();
+        assert!(!current.drain_at(early).requires_reconciliation());
+        assert!(current.rebuild.is_none());
+        current.drain_at(retry_at);
+        assert!(current.rebuild.is_some());
+        assert!(!current.capability().complete);
+        let handoff = finish_rebuild(&mut current, retry_at);
+        assert!(handoff.requires_index_generation_bump());
+        assert!(handoff.dirty_roots().contains(&root));
+        assert!(!handoff.dirty_roots().contains(&old_root));
+        assert!(current.capability().complete);
+        assert_eq!(current.capability().watched_dirs, 1);
+        assert_eq!(current.stats().replans, 1);
+        let current_event = root.join("canary");
+        let old_event = old_root.join("canary");
+        fs::write(&current_event, b"current config is covered").unwrap();
+        fs::write(&old_event, b"retired config stays separate").unwrap();
+        let observed = current.drain_at(retry_at);
+        assert!(observed.dirty_paths().contains(&current_event));
+        assert!(!observed.dirty_paths().contains(&old_event));
+        wait_free(&admission);
+    }
+
+    #[test]
+    fn startup_without_native_roots_does_not_attempt_worker_admission() {
+        let _serial = test_serial();
+        let _permit = Permit::acquire(global_gate()).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let config = EventSourceConfig::from_scanner_config(
+            &[temp.path().join("absent")],
+            &ScannerConfig::default(),
+        );
+        for (config, reason, complete) in [
+            (
+                EventSourceConfig {
+                    mode: ScannerEventSourceMode::ReconciliationOnly,
+                    ..config.clone()
+                },
+                "forces reconciliation-only",
+                false,
+            ),
+            (
+                EventSourceConfig {
+                    watch_budget: 0,
+                    ..config.clone()
+                },
+                "event_watch_budget is 0",
+                false,
+            ),
+            (
+                EventSourceConfig {
+                    root_paths: Vec::new(),
+                    ..config
+                },
+                "plan covers all current directories",
+                true,
+            ),
+        ] {
+            let now = Instant::now();
+            let mut source = ScannerEventSource::start_at(config, now);
+            assert!(source.rebuild.is_none());
+            assert_eq!(source.capability().complete, complete);
+            assert!(source.capability().reason.contains(reason));
+            assert_eq!(source.capability().watched_dirs, 0);
+            assert!(source.drain_at(now).requires_index_generation_bump());
+            assert!(
+                !source
+                    .drain_at(now + WATCH_REPAIR_INTERVAL)
+                    .requires_reconciliation()
+            );
+            assert_eq!(source.stats().replans, 0);
+        }
+    }
+
+    #[test]
     fn abandoned_and_rejected_prepared_watches_return_to_the_worker() {
         let temp = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(temp.path()).unwrap();
@@ -748,7 +898,7 @@ mod tests {
         );
         let now = Instant::now();
         let mut source = ScannerEventSource::start_at(config.clone(), now);
-        source.drain_at(now);
+        finish_rebuild(&mut source, now);
         let plan = EventSourcePlan::with_rates(&config, &EventRateTracker::default(), now);
         assert!(plan.complete);
         assert!(plan.absent_roots.contains(&later));
@@ -834,7 +984,7 @@ mod tests {
         );
         let now = Instant::now();
         let mut source = ScannerEventSource::start_at(config.clone(), now);
-        source.drain_at(now);
+        finish_rebuild(&mut source, now);
         let prepared = build(
             &config,
             &EventRateTracker::default(),
@@ -922,7 +1072,8 @@ mod tests {
         let now = Instant::now();
         let due = now + WATCH_REPAIR_INTERVAL;
         let mut source = ScannerEventSource::start_at(config.clone(), now);
-        source.drain_at(now);
+        finish_rebuild(&mut source, now);
+        wait_free(&global_gate());
         let (entered_tx, entered_rx) = mpsc::sync_channel(1);
         let (release_tx, release_rx) = mpsc::sync_channel(1);
         let (cancelled_tx, cancelled_rx) = mpsc::sync_channel(1);
@@ -968,7 +1119,7 @@ mod tests {
 
         assert!(absent_gate.load(Ordering::Acquire));
         let mut replacement = ScannerEventSource::start_at(config, due);
-        replacement.drain_at(due);
+        finish_rebuild(&mut replacement, due);
         for _ in 0..20 {
             assert!(!poll_absent_roots(
                 &mut replacement,
@@ -1001,6 +1152,7 @@ mod tests {
 
     #[test]
     fn absent_audit_rejects_failures_and_expired_success_without_renewing_evidence() {
+        let _serial = test_serial();
         for (result, age) in [
             (Ok(RootAuditOutcome::AbsentRootChanged), Duration::ZERO),
             (
@@ -1017,7 +1169,8 @@ mod tests {
             );
             let now = Instant::now();
             let mut source = ScannerEventSource::start_at(config, now);
-            source.drain_at(now);
+            finish_rebuild(&mut source, now);
+            wait_free(&global_gate());
             let (sender, completed) = mpsc::sync_channel(1);
             sender.send(result).unwrap();
             let cancelled = Arc::new(AtomicBool::new(false));
@@ -1050,7 +1203,7 @@ mod tests {
         );
         let now = Instant::now();
         let mut source = ScannerEventSource::start_at(config.clone(), now);
-        source.drain_at(now);
+        finish_rebuild(&mut source, now);
         let cancelled = Arc::new(AtomicBool::new(false));
         let (sender, completed) = mpsc::sync_channel(1);
         source.absent_audit = Some(RootAudit {
@@ -1095,6 +1248,7 @@ mod tests {
     }
 
     fn fixture() -> (tempfile::TempDir, ScannerEventSource, PathBuf, Instant) {
+        let _serial = test_serial();
         let temp = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(temp.path()).unwrap().join("root");
         fs::create_dir_all(root.join("project")).unwrap();
@@ -1107,12 +1261,13 @@ mod tests {
         );
         let now = Instant::now();
         let mut source = ScannerEventSource::start_at(config, now);
+        finish_rebuild(&mut source, now);
+        wait_free(&global_gate());
         assert_eq!(
             source.capability().selected_backend,
             EventBackendKind::RecursiveInotify
         );
         assert!(source.capability().complete);
-        source.drain_at(now);
         (temp, source, root, now)
     }
 

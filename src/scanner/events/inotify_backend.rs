@@ -88,6 +88,7 @@ struct LinuxInotifyEvent {
 }
 
 impl LinuxInotifyBackend {
+    #[cfg(test)]
     pub(super) fn start(paths: &[PathBuf], max_watches: usize) -> io::Result<Self> {
         let started = Instant::now();
         Self::start_with_check(paths, max_watches, || {
@@ -840,6 +841,7 @@ mod tests {
 
     #[test]
     fn configured_root_aliases_share_watches_and_receive_real_events() {
+        let _serial = super::super::watch_rebuild::test_serial();
         let temp = tempfile::tempdir().unwrap();
         let base = fs::canonicalize(temp.path()).unwrap();
         let physical = base.join("physical");
@@ -857,6 +859,7 @@ mod tests {
         );
         let now = Instant::now();
         let mut source = ScannerEventSource::start_at(config, now);
+        super::super::watch_rebuild::finish_rebuild(&mut source, now);
         assert!(source.capability().complete, "{:?}", source.capability());
         assert_eq!(source.capability().watched_dirs, 3);
         source.drain_at(now);
@@ -908,6 +911,7 @@ mod tests {
         );
         let now = Instant::now();
         let mut source = ScannerEventSource::start_at(config, now);
+        super::super::watch_rebuild::finish_rebuild(&mut source, now);
         assert!(source.capability().complete);
         source.drain_at(now);
         fs::rename(&alias, base.join("previous-alias")).unwrap();
@@ -1363,6 +1367,7 @@ mod tests {
         let (_temp, config) = fixture();
         let now = Instant::now();
         let mut source = ScannerEventSource::start_at(config, now);
+        super::super::watch_rebuild::finish_rebuild(&mut source, now);
         assert_eq!(
             source.capability().selected_backend,
             EventBackendKind::RecursiveInotify
