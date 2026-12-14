@@ -405,6 +405,16 @@ pick_checksum_manifest_name() {
   printf '%s' "SHA256SUMS"
 }
 
+release_asset_names() {
+  if command -v jq >/dev/null 2>&1; then
+    jq -r '.assets[]?.name | strings'
+  else
+    # Minimal hosts may have only curl. Extract every simple name even if
+    # the entire release is on one line. Only known asset patterns can win.
+    grep -Eo '"name"[[:space:]]*:[[:space:]]*"[A-Za-z0-9_.-]+"' | cut -d '"' -f 4
+  fi
+}
+
 probe_release_assets() {
   # Queries the GitHub API to discover what assets actually exist in the
   # target release, then sets ASSET_FORMAT to one of:
@@ -445,7 +455,7 @@ probe_release_assets() {
   fi
   if [[ -z "$asset_json" ]] && command -v curl >/dev/null 2>&1; then
     asset_json="$(curl -fsSL "https://api.github.com/$api_path" 2>/dev/null \
-                  | sed -n 's/.*"name" *: *"\([^"]*\)".*/\1/p' || true)"
+                  | release_asset_names || true)"
   fi
 
   # Determine download base URL
@@ -495,8 +505,7 @@ probe_release_assets() {
   # Probe strategy 3: raw binary. Naming has changed between releases
   # (sbh_linux_amd64 today, sbh-linux-x86_64 historically), so try each
   # known convention against the asset list the API gave us.
-  local raw_name raw_candidate
-  raw_name="$(map_target_to_raw_name "$TARGET_TRIPLE")"
+  local raw_candidate
 
   while IFS= read -r raw_candidate; do
     [[ -n "$raw_candidate" ]] || continue
@@ -1236,6 +1245,10 @@ main() {
   resolve_destination
   normalize_tag
   build_urls
+
+  # The repository also ships a fuzz package with binaries. Keep the
+  # preview and the invocation on the same unambiguous package and bin.
+  local -a source_install=(cargo install --git "https://github.com/${REPO}.git" storage_ballast_helper --bin "$PROGRAM")
   finish_phase "resolved prerequisites and artifact contract"
 
   if [[ "$VERIFY" -eq 0 ]]; then
@@ -1248,7 +1261,7 @@ main() {
       log_header "sbh installer (dry-run)"
       if [[ "$ASSET_FORMAT" == "none" ]]; then
         log_info "No pre-built binary found for ${TARGET_TRIPLE}"
-        log_info "Would fall back to: cargo install --git https://github.com/${REPO}.git"
+        log_info "Would fall back to: ${source_install[*]}"
       else
         log_info "Asset format: ${ASSET_FORMAT}"
         log_info "Would download: ${ASSET_URL}"
@@ -1279,8 +1292,8 @@ main() {
     if ! command -v cargo >/dev/null 2>&1; then
       die "No release binary for ${TARGET_TRIPLE} and cargo is not installed. Install Rust via https://rustup.rs and retry, or manually download from https://github.com/${REPO}/releases"
     fi
-    log_info "Running: cargo install --git https://github.com/${REPO}.git"
-    if ! cargo install --git "https://github.com/${REPO}.git" 2>&1; then
+    log_info "Running: ${source_install[*]}"
+    if ! "${source_install[@]}" 2>&1; then
       die "cargo install from git (https://github.com/${REPO}.git) failed"
     fi
     finish_phase "built and installed via cargo"

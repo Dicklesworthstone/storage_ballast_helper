@@ -2725,6 +2725,66 @@ fn e2e_install_script_probes_the_same_asset_names_as_the_rust_contract() {
     }
 }
 
+/// Reproduce the release-discovery path on an ACFS host without gh auth.
+/// Feed the shell installer transport responses only, including an archive
+/// followed by its sidecar on the same line, as in compact GitHub JSON.
+#[test]
+fn install_script_compact_release_and_source_fallback() {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/install.sh");
+    let tools = tempfile::tempdir().unwrap();
+    for (name, body) in [
+        ("gh", "exit 1"),
+        (
+            "uname",
+            r#"case "$1" in -s) echo Linux;; -m) echo x86_64;; *) exit 1;; esac"#,
+        ),
+        (
+            "curl",
+            r#"case "$*" in *api.github.com/*) printf '%s\n' "$RELEASE";; *) exit 22;; esac"#,
+        ),
+    ] {
+        let path = tools.path().join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let preview = |assets: &str| {
+        let output = std::process::Command::new("bash")
+            .arg(&script)
+            .arg("--dry-run")
+            .env_clear()
+            .env("PATH", format!("{}:/usr/bin:/bin", tools.path().display()))
+            .env("HOME", tools.path())
+            .env("RELEASE", assets)
+            .output()
+            .expect("run installer dry-run");
+        let log = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.status.success(), "{log}");
+        log
+    };
+    let archive = "sbh-v1.2.3-x86_64-unknown-linux-gnu.tar.xz";
+    let release = serde_json::json!({"assets": [
+        {"name": archive}, {"name": format!("{archive}.sha256")}
+    ]});
+    let log = preview(&release.to_string());
+    let url = format!(
+        "https://github.com/Dicklesworthstone/storage_ballast_helper/releases/latest/download/{archive}"
+    );
+    assert!(log.contains(&format!("Would download: {url}\n")), "{log}");
+    assert!(log.contains(&format!("checksum: {url}.sha256")), "{log}");
+    assert!(!log.contains("Would fall back"), "{log}");
+
+    let log = preview(r#"{"assets":[{"name":"sbh-v1.2.3-aarch64-unknown-linux-gnu.tar.xz"}]}"#);
+    assert!(
+        log.contains("cargo install --git https://github.com/Dicklesworthstone/storage_ballast_helper.git storage_ballast_helper --bin sbh"),
+        "{log}"
+    );
+    assert!(!log.contains("Would download:"), "{log}");
+}
+
 /// `scripts/changelog_check.sh` gates a release on its CHANGELOG entry: a
 /// tag needs exactly one heading, carrying `**[release]**` iff the tag has
 /// release assets. The release workflow runs it with `--expect-release`.
