@@ -100,13 +100,21 @@ fn empty_report(manager: &BallastManager) -> ProvisionReport {
     }
 }
 
-fn valid_managed_bytes(manager: &BallastManager) -> u64 {
-    manager
-        .inventory()
-        .iter()
-        .filter(|file| file.integrity_ok)
-        .map(|file| file.size)
-        .fold(0, u64::saturating_add)
+#[derive(Default)]
+struct VerifiedBytes {
+    total: u64,
+    configured: u64,
+}
+
+fn verified_bytes(manager: &BallastManager) -> VerifiedBytes {
+    let mut bytes = VerifiedBytes::default();
+    for file in manager.inventory().iter().filter(|file| file.integrity_ok) {
+        bytes.total = bytes.total.saturating_add(file.size);
+        if file.index as usize <= manager.config().file_count {
+            bytes.configured = bytes.configured.saturating_add(file.size);
+        }
+    }
+    bytes
 }
 
 fn missing_bytes(target: u64, adopted: u64, managed: u64) -> u64 {
@@ -153,6 +161,7 @@ fn grow(
         .count();
     let target = pool.manager.configured_pool_bytes();
     let adopted = pool.stranded.bytes();
+    let mut verified = verified_bytes(&pool.manager);
 
     for _ in 0..max_files.min(pool.expected_count()) {
         if let Err(error) = check_permission(pool, guard) {
@@ -161,8 +170,7 @@ fn grow(
             report.errors.push(error.to_string());
             break;
         }
-        let before = valid_managed_bytes(&pool.manager);
-        if missing_bytes(target, adopted, before) == 0 {
+        if missing_bytes(target, adopted, verified.total) == 0 {
             break;
         }
         // Keep the full config. Each step still rechecks actual file integrity
@@ -194,7 +202,16 @@ fn grow(
         if halt {
             break;
         }
-        if valid_managed_bytes(&pool.manager) <= before {
+        // Explicit growth prunes verified surplus slots under the lock before
+        // replacing a configured slot. The first replacement can therefore
+        // leave total bytes flat or lower. Require real configured progress,
+        // then recompute the deficit from all surviving reserve. Guarded
+        // growth preserves surplus and must also increase the total.
+        let before = verified;
+        verified = verified_bytes(&pool.manager);
+        if verified.configured <= before.configured
+            || (guard.is_some() && verified.total <= before.total)
+        {
             report.errors.push(
                 "created ballast did not increase verified reserve; stopping growth".to_string(),
             );
@@ -261,6 +278,88 @@ mod tests {
 
     fn file(dir: &Path, index: u32) -> PathBuf {
         dir.join(format!("SBH_BALLAST_FILE_{index:05}.dat"))
+    }
+
+    fn mixed_reserve(surplus_size: u64) -> (tempfile::TempDir, BallastPool) {
+        let (temp, pool) = fixture(4, UNIT, 1, UNIT);
+        // A previous configuration left one verified slot above the new
+        // count. Use a real slot with its original index, size and header.
+        let seed = temp.path().join("seed");
+        let mut old = BallastManager::new_unfloored(seed.clone(), config(5, surplus_size)).unwrap();
+        assert_eq!(old.provision(None).unwrap().files_created, 5);
+        fs::create_dir_all(&pool.ballast_dir).unwrap();
+        fs::rename(file(&seed, 5), file(&pool.ballast_dir, 5)).unwrap();
+        (temp, pool)
+    }
+
+    #[test]
+    fn explicit_growth_replaces_pruned_surplus_and_fills_the_remaining_deficit() {
+        for surplus_size in [UNIT, 2 * UNIT] {
+            let (_temp, mut pool) = mixed_reserve(surplus_size);
+            pool.manager.refresh_inventory();
+            assert_eq!(pool.releasable_bytes(), UNIT + surplus_size);
+            let report = provision(&mut pool, None).unwrap();
+            assert!(report.errors.is_empty(), "{report:?}");
+            assert_eq!(report.files_created, 3);
+            assert_eq!(report.total_bytes, 3 * UNIT);
+            assert_eq!(report.created.len(), 3);
+            assert!(!file(&pool.ballast_dir, 5).exists());
+            assert_eq!(pool.stranded.bytes(), UNIT);
+            assert_eq!(verified_bytes(&pool.manager).configured, 3 * UNIT);
+            assert_eq!(pool.releasable_bytes(), 4 * UNIT);
+            assert_eq!(provision(&mut pool, None).unwrap().files_created, 0);
+        }
+    }
+
+    #[test]
+    fn one_slot_refill_reports_progress_even_when_surplus_was_pruned() {
+        let (_temp, mut pool) = mixed_reserve(UNIT);
+        for count in 1..=3 {
+            let report = replenish_one(&mut pool, None).unwrap();
+            assert!(report.errors.is_empty(), "{report:?}");
+            assert_eq!(report.files_created, 1);
+            assert_eq!(pool.actual_count(), count);
+        }
+        assert_eq!(replenish_one(&mut pool, None).unwrap().files_created, 0);
+        assert_eq!(pool.releasable_bytes(), 4 * UNIT);
+    }
+
+    #[test]
+    fn guarded_growth_credits_surplus_and_full_mixed_reserve_remains_untouched() {
+        let (_temp, mut pool) = mixed_reserve(2 * UNIT);
+        let surplus = file(&pool.ballast_dir, 5);
+        let original = fs::read(&surplus).unwrap();
+        let report = provision_guarded(&mut pool, None, &|| true).unwrap();
+        assert!(report.errors.is_empty(), "{report:?}");
+        assert_eq!(report.files_created, 1);
+        assert_eq!(pool.releasable_bytes(), 4 * UNIT);
+        let again = provision(&mut pool, Some(&|| panic!("already covered"))).unwrap();
+        assert!(again.errors.is_empty(), "{again:?}");
+        assert_eq!(again.files_created, 0);
+        assert_eq!(fs::read(surplus).unwrap(), original);
+    }
+
+    #[test]
+    fn a_creation_receipt_without_verified_allocation_still_stops_growth() {
+        use crate::platform::pal::MockPlatform;
+        use std::sync::Arc;
+
+        let (_temp, mut pool) = mixed_reserve(UNIT);
+        // This platform reports zero allocated blocks for all new slots.
+        pool.manager = BallastManager::with_platform(
+            pool.ballast_dir.clone(),
+            config(4, UNIT),
+            Arc::new(MockPlatform::healthy()),
+        )
+        .unwrap();
+        pool.manager.set_provision_floor(0.0);
+        pool.manager.set_skip_fallocate(true);
+        let report = provision(&mut pool, None).unwrap();
+        assert_eq!(report.files_created, 1, "{report:?}");
+        assert_eq!(report.errors.len(), 1);
+        assert!(report.errors[0].contains("did not increase verified reserve"));
+        assert_eq!(verified_bytes(&pool.manager).configured, 0);
+        assert!(!file(&pool.ballast_dir, 2).exists());
     }
 
     #[test]
@@ -367,7 +466,7 @@ mod tests {
         fs::write(file(&pool.ballast_dir, 1), b"partial old allocation").unwrap();
         let report = provision(&mut pool, None).unwrap();
         assert_eq!(report.files_created, 2);
-        assert_eq!(valid_managed_bytes(&pool.manager), 2 * UNIT);
+        assert_eq!(verified_bytes(&pool.manager).total, 2 * UNIT);
         assert_eq!(pool.expected_count(), 3);
         assert!(report.errors.is_empty());
     }
@@ -482,7 +581,7 @@ mod tests {
             } else {
                 fs::write(&damaged, vec![7; usize::try_from(UNIT).unwrap()]).unwrap();
             }
-            assert_eq!(valid_managed_bytes(&pool.manager), 3 * UNIT);
+            assert_eq!(verified_bytes(&pool.manager).total, 3 * UNIT);
             let report = replenish_one_guarded(&mut pool, &|| true).unwrap();
             assert_eq!(report.files_created, 1, "sparse={sparse}: {report:?}");
             assert_eq!(report.total_bytes, UNIT);
