@@ -59,7 +59,7 @@ use crate::scanner::protection::{
     self, MARKER_FILENAME, StowawayScanConfig, TRUNCATED_OVERLAP_PATTERN,
 };
 use crate::scanner::walker::{
-    FsEntryKind, FsIdentity, collect_active_reference_index, identity_for_path,
+    FsEntryKind, FsIdentity, collect_active_reference_index, entry_metadata, identity_for_path,
 };
 use crate::tuning::writeback::human_bytes;
 
@@ -607,42 +607,127 @@ fn check_trees<'a>(
     platform: &dyn Platform,
 ) -> Result<(), &'static str> {
     let catalog = protection::sacred_paths_from_protected_patterns(&config.scanner.protected_paths);
-    let resolved = paths
+    let checked = paths
         .into_iter()
         .map(|path| check_on_disk(path, config, &catalog))
         .collect::<Result<Vec<_>, _>>()?;
-    if resolved.is_empty() {
+    if checked.is_empty() {
         return Ok(());
     }
+    let resolved: Vec<_> = checked.iter().map(|tree| tree.resolved.clone()).collect();
     // One process scan for the project; it keys what it finds by the
     // resolved paths.
     let references = collect_active_reference_index(platform, &resolved);
+    for tree in &checked {
+        tree.check_current()?;
+    }
     if resolved
         .iter()
         .any(|path| !references.summary_for(path).is_empty())
     {
         return Err("in_use");
     }
+    // A native process query may block while a project is replaced or a
+    // protection marker is installed. Its old snapshot cannot approve the
+    // replacement, and rch does not perform sbh's marker checks itself.
+    for tree in &checked {
+        tree.recheck(config, &catalog)?;
+    }
     Ok(())
 }
 
+/// The exact directory whose entries a dry run or protection check observed.
+/// A changed directory timestamp invalidates that listing too: an old tree
+/// moved into it may be prunable without ever having appeared in the plan.
+/// Keep both spellings: a parent symlink can be retargeted without changing the leaf's
+/// inode, and its new ancestors can have different protections.
+#[derive(Debug)]
+struct DirectoryWitness {
+    path: PathBuf,
+    resolved: PathBuf,
+    metadata: fs::Metadata,
+}
+
+impl DirectoryWitness {
+    fn capture(path: &Path) -> Result<Self, &'static str> {
+        let metadata = fs::symlink_metadata(path).map_err(|_| "unreadable")?;
+        if !metadata.is_dir() {
+            return Err("not_a_directory");
+        }
+        let resolved = fs::canonicalize(path).map_err(|_| "unreadable")?;
+        let witness = Self {
+            path: path.to_path_buf(),
+            resolved,
+            metadata,
+        };
+        witness.check_current()?;
+        Ok(witness)
+    }
+
+    fn matches_metadata(&self, current: &fs::Metadata) -> bool {
+        if entry_metadata(&self.metadata).identity() != entry_metadata(current).identity()
+            || self
+                .metadata
+                .modified()
+                .ok()
+                .zip(current.modified().ok())
+                .is_none_or(|(before, after)| before != after)
+        {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if self.metadata.ctime() != current.ctime()
+                || self.metadata.ctime_nsec() != current.ctime_nsec()
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn check_current(&self) -> Result<(), &'static str> {
+        if fs::symlink_metadata(&self.path)
+            .ok()
+            .is_none_or(|metadata| !self.matches_metadata(&metadata))
+            || fs::canonicalize(&self.path).ok().as_ref() != Some(&self.resolved)
+            || fs::symlink_metadata(&self.resolved)
+                .ok()
+                .is_none_or(|metadata| !self.matches_metadata(&metadata))
+        {
+            return Err("tree_changed");
+        }
+        Ok(())
+    }
+
+    /// Recheck protection even when the inode is unchanged: a marker added
+    /// while rch or a process query ran also withdraws permission to prune.
+    fn recheck(
+        &self,
+        config: &Config,
+        catalog: &[crate::platform::types::SacredPath],
+    ) -> Result<(), &'static str> {
+        self.check_current()?;
+        check_on_disk(&self.path, config, catalog)?;
+        self.check_current()?;
+        Ok(())
+    }
+}
+
 /// The checks that read only the tree and the paths above it; the tree's
-/// resolved path when it passes them.
+/// identity and resolved path when it passes them.
 fn check_on_disk(
     path: &Path,
     config: &Config,
     catalog: &[crate::platform::types::SacredPath],
-) -> Result<PathBuf, &'static str> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_dir() => {}
-        Ok(_) => return Err("not_a_directory"),
-        Err(_) => return Err("unreadable"),
-    }
-    let resolved = fs::canonicalize(path).map_err(|_| "unreadable")?;
-    if super::target_tier::is_excluded(&resolved, &config.scanner.excluded_paths) {
+) -> Result<DirectoryWitness, &'static str> {
+    let checked = DirectoryWitness::capture(path)?;
+    let resolved = &checked.resolved;
+    if super::target_tier::is_excluded(resolved, &config.scanner.excluded_paths) {
         return Err("excluded");
     }
-    if crate::scanner::deletion::is_hardcoded_source_tree(&resolved) {
+    if crate::scanner::deletion::is_hardcoded_source_tree(resolved) {
         return Err("source_tree");
     }
     // Any marker entry protects, even a dangling symlink or one that cannot
@@ -654,7 +739,7 @@ fn check_on_disk(
         }
     }
     let overlaps = protection::find_sacred_overlaps_with_config(
-        &resolved,
+        resolved,
         catalog,
         StowawayScanConfig {
             max_depth: MARKER_SCAN_DEPTH,
@@ -671,7 +756,8 @@ fn check_on_disk(
     if !overlaps.is_empty() {
         return Err("protected");
     }
-    Ok(resolved)
+    checked.check_current()?;
+    Ok(checked)
 }
 
 /// What one pass over one base found and did.
@@ -830,6 +916,14 @@ fn run_base(
         }
         let mut project_arg = OsString::from("--project=");
         project_arg.push(project);
+        let project_dir = base.join(project);
+        let project_witness = match DirectoryWitness::capture(&project_dir) {
+            Ok(witness) => witness,
+            Err(reason) => {
+                report.leave(reason);
+                continue;
+            }
+        };
         let fresh = match runner
             .run(
                 &clean_args(base, min_idle, std::slice::from_ref(&project_arg)),
@@ -853,9 +947,31 @@ fn run_base(
             .iter()
             .filter(|entry| entry.at_risk(min_idle))
             .map(|entry| entry.path.as_path());
-        if let Err(reason) = check_trees(at_risk, config, platform) {
-            // One refused tree no longer keeps its siblings (bd-rizv).
+        // An explicit --base augments rch's configured default base. A
+        // project-wide execute must not inherit permission to prune another
+        // filesystem just because its project has the same name.
+        let checked = if fresh.entries.iter().any(|entry| {
+            entry
+                .path
+                .parent()
+                .is_none_or(|parent| parent != project_dir && parent != project_witness.resolved)
+        }) {
+            Err("other_base")
+        } else {
+            check_trees(at_risk, config, platform)
+        };
+        if project_witness.check_current().is_err() {
+            report.leave("project_changed");
+            continue;
+        }
+        if let Err(reason) = checked {
             report.leave(reason);
+            // A substituted tree has no approval from this project's plan.
+            // Do not turn a stale identity into a fresh per-tree permission.
+            if reason == "tree_changed" {
+                continue;
+            }
+            // One refused tree no longer keeps its siblings (bd-rizv).
             prune_trees_individually(
                 base,
                 identity,
@@ -934,6 +1050,13 @@ fn prune_trees_individually(
 ) {
     let catalog = protection::sacred_paths_from_protected_patterns(&config.scanner.protected_paths);
     let project_dir = base.join(project);
+    let resolved_project = match fs::canonicalize(&project_dir) {
+        Ok(resolved) => resolved,
+        Err(_) => {
+            report.leave("unreadable");
+            return;
+        }
+    };
     let mut pruned_any = false;
     let mut attempted = 0usize;
     for entry in plan.entries.iter().filter(|entry| entry.prunes()) {
@@ -944,7 +1067,7 @@ fn prune_trees_individually(
         };
         // Only trees of this project under this base: the configured base rch
         // always sweeps too may spell another directory.
-        if parent != project_dir {
+        if parent != project_dir && parent != resolved_project {
             report.keep_tree("other_base");
             continue;
         }
@@ -956,8 +1079,8 @@ fn prune_trees_individually(
             continue;
         }
         attempted += 1;
-        let resolved = match check_on_disk(tree, config, &catalog) {
-            Ok(resolved) => resolved,
+        let checked = match check_on_disk(tree, config, &catalog) {
+            Ok(checked) => checked,
             Err(reason) => {
                 report.keep_tree(reason);
                 continue;
@@ -978,20 +1101,29 @@ fn prune_trees_individually(
             }
         };
         let whole_tree_idle = !inner.entries.is_empty()
-            && inner
-                .entries
-                .iter()
-                .all(|child| child.prunes() && child.path.parent() == Some(tree));
+            && inner.entries.iter().all(|child| {
+                child.prunes()
+                    && child
+                        .path
+                        .parent()
+                        .is_some_and(|parent| parent == tree || parent == checked.resolved)
+            });
         if !whole_tree_idle {
             report.keep_tree("tree_not_idle");
             continue;
         }
-        // Checked last, right before the destructive run, per tree.
-        if !collect_active_reference_index(platform, std::slice::from_ref(&resolved))
-            .summary_for(&resolved)
+        // Collect references, then renew the directory and its protection
+        // before the destructive run. Neither old snapshot grants permission
+        // to prune a substituted object.
+        if !collect_active_reference_index(platform, std::slice::from_ref(&checked.resolved))
+            .summary_for(&checked.resolved)
             .is_empty()
         {
             report.keep_tree("in_use");
+            continue;
+        }
+        if let Err(reason) = checked.recheck(config, &catalog) {
+            report.keep_tree(reason);
             continue;
         }
         if identity_for_path(base, true).ok() != Some(identity) {
@@ -1741,12 +1873,36 @@ pub(super) mod tests {
 
     impl PausedPass {
         fn new(level: PressureLevel) -> Self {
+            Self::with_split(level, false)
+        }
+
+        fn with_split(level: PressureLevel, split: bool) -> Self {
             let (dir, root) = scratch();
             let base = root.join("rch");
             let path = base.join("clean/tree");
             tree(&path);
             let runner = fake_rch(&root);
-            let planned = plan(&[(path.as_path(), 4096, 100, "prune")]);
+            let protected = base.join("clean/protected");
+            let planned = if split {
+                tree(&protected);
+                fs::write(protected.join(MARKER_FILENAME), "").unwrap();
+                fs::write(
+                    root.join("plan-clean.tree.json"),
+                    plan(&[(path.join("repo").as_path(), 4096, 100, "prune")]),
+                )
+                .unwrap();
+                fs::write(
+                    root.join("outcome-clean.tree.json"),
+                    envelope(&json!({"removed_count": 1, "removed_bytes": 4096, "failed": []})),
+                )
+                .unwrap();
+                plan(&[
+                    (path.as_path(), 4096, 100, "prune"),
+                    (protected.as_path(), 4096, 100, "prune"),
+                ])
+            } else {
+                plan(&[(path.as_path(), 4096, 100, "prune")])
+            };
             fs::write(root.join("plan.json"), &planned).unwrap();
             fs::write(root.join("plan-clean.json"), &planned).unwrap();
             fs::write(
@@ -1800,7 +1956,11 @@ pub(super) mod tests {
                 .expect("worker must reach the final safety check");
             assert!(pass.tier.running.load(Ordering::Acquire));
             assert!(!pass.tier.stop.load(Ordering::Acquire));
-            assert_eq!(calls(&pass.root).len(), 2, "both dry runs completed");
+            assert_eq!(
+                calls(&pass.root).len(),
+                if split { 3 } else { 2 },
+                "all dry runs completed before the final reference check"
+            );
             pass
         }
 
@@ -2984,6 +3144,259 @@ pub(super) mod tests {
         assert!(parse::<Plan>(failed.as_bytes()).unwrap_err().contains("E1"));
         assert!(parse::<Plan>(br#"{"success": true}"#).is_err());
         assert!(parse::<Plan>(b"Dry run over 1 base(s)").is_err());
+    }
+
+    #[test]
+    fn replaced_staging_trees_cannot_inherit_an_old_safety_check() {
+        for split in [false, true] {
+            let mut pass = PausedPass::with_split(PressureLevel::Red, split);
+            let path = pass.root.join("rch/clean/tree");
+            let original = identity_for_path(&path, false).unwrap();
+            fs::rename(&path, pass.root.join("original-tree")).unwrap();
+            tree(&path);
+            fs::write(path.join("repo/.sbh-protect"), "replacement is protected").unwrap();
+            assert_ne!(identity_for_path(&path, false).unwrap(), original);
+
+            pass.release();
+            pass.wait_for_exit();
+            assert!(!pass.tier.running.load(Ordering::Acquire));
+            let log = pass.logger.read_log();
+            let expected = if split {
+                "tree_changed"
+            } else {
+                "project_changed"
+            };
+            assert!(log.contains(expected), "{log}");
+            let calls = pass.finish();
+            assert!(
+                calls.iter().all(|call| !call.contains("--execute")),
+                "{calls:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_retargeted_project_alias_cannot_reuse_its_resolved_path_check() {
+        for split in [false, true] {
+            let mut pass = PausedPass::with_split(PressureLevel::Red, split);
+            let project = pass.root.join("rch/clean");
+            let moved = pass.root.join("moved-project");
+            let original = identity_for_path(&project.join("tree"), false).unwrap();
+            fs::rename(&project, &moved).unwrap();
+            std::os::unix::fs::symlink(&moved, &project).unwrap();
+            assert_eq!(
+                identity_for_path(&project.join("tree"), false).unwrap(),
+                original
+            );
+
+            pass.release();
+            pass.wait_for_exit();
+            assert!(!pass.tier.running.load(Ordering::Acquire));
+            let log = pass.logger.read_log();
+            let expected = if split {
+                "tree_changed"
+            } else {
+                "project_changed"
+            };
+            assert!(log.contains(expected), "{log}");
+            let calls = pass.finish();
+            assert!(
+                calls.iter().all(|call| !call.contains("--execute")),
+                "{calls:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_new_marker_on_the_same_tree_revokes_a_paused_prune() {
+        for split in [false, true] {
+            let mut pass = PausedPass::with_split(PressureLevel::Red, split);
+            let path = pass.root.join("rch/clean/tree");
+            let original = identity_for_path(&path, false).unwrap();
+            // This changes a deeper directory, leaving the tree and project
+            // entries unchanged. A generation check alone is insufficient.
+            fs::write(
+                path.join("repo/src/.sbh-protect"),
+                "new operator protection",
+            )
+            .unwrap();
+            assert_eq!(identity_for_path(&path, false).unwrap(), original);
+
+            pass.release();
+            pass.wait_for_exit();
+            assert!(!pass.tier.running.load(Ordering::Acquire));
+            let log = pass.logger.read_log();
+            assert!(log.contains("protected="), "{log}");
+            let calls = pass.finish();
+            assert!(
+                calls.iter().all(|call| !call.contains("--execute")),
+                "{calls:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn newly_arrived_old_trees_cannot_expand_an_approved_plan() {
+        for split in [false, true] {
+            let mut pass = PausedPass::with_split(PressureLevel::Red, split);
+            let inventory = if split {
+                pass.root.join("rch/clean/tree")
+            } else {
+                pass.root.join("rch/clean")
+            };
+            let modified = fs::metadata(&inventory).unwrap().modified().unwrap();
+            let incoming = pass.root.join("incoming-old-tree");
+            tree(&incoming);
+            fs::write(
+                incoming.join("repo/.sbh-protect"),
+                "not in the approved plan",
+            )
+            .unwrap();
+            let old = std::time::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+            for entry in [
+                incoming.clone(),
+                incoming.join("repo"),
+                incoming.join("repo/.sbh-protect"),
+                incoming.join("repo/src"),
+                incoming.join("repo/src/lib.rs"),
+            ] {
+                fs::File::open(entry).unwrap().set_modified(old).unwrap();
+            }
+            fs::rename(&incoming, inventory.join("arrived-after-dry-run")).unwrap();
+            // A restored mtime is not evidence that the listing stayed the
+            // same; the native change timestamp must still revoke it.
+            fs::File::open(&inventory)
+                .unwrap()
+                .set_times(fs::FileTimes::new().set_modified(modified))
+                .unwrap();
+
+            pass.release();
+            pass.wait_for_exit();
+            assert!(!pass.tier.running.load(Ordering::Acquire));
+            let log = pass.logger.read_log();
+            let expected = if split {
+                "tree_changed"
+            } else {
+                "project_changed"
+            };
+            assert!(log.contains(expected), "{log}");
+            let calls = pass.finish();
+            assert!(
+                calls.iter().all(|call| !call.contains("--execute")),
+                "{calls:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_listed_foreign_base_cannot_expand_the_admitted_pruning_scope() {
+        let (_temp, root) = scratch();
+        let base = root.join("rch");
+        let own = base.join("shared/tree");
+        let outside = root.join("other-base/shared/tree");
+        tree(&own);
+        tree(&outside);
+        let runner = fake_rch(&root);
+        let expanded = plan(&[
+            (own.as_path(), 4096, 100, "prune"),
+            (outside.as_path(), 8192, 100, "prune"),
+        ]);
+        fs::write(root.join("plan.json"), &expanded).unwrap();
+        fs::write(root.join("plan-shared.json"), &expanded).unwrap();
+        fs::write(
+            root.join("plan-shared.tree.json"),
+            plan(&[(own.join("repo").as_path(), 4096, 100, "prune")]),
+        )
+        .unwrap();
+        fs::write(
+            root.join("outcome-shared.tree.json"),
+            envelope(&json!({"removed_count": 1, "removed_bytes": 4096})),
+        )
+        .unwrap();
+        fs::write(
+            root.join("outcome-shared.json"),
+            envelope(&json!({"removed_count": 2, "removed_bytes": 12288})),
+        )
+        .unwrap();
+
+        let report = run_base(
+            &base,
+            identity_for_path(&base, true).unwrap(),
+            Duration::from_hours(48),
+            &Config::default(),
+            &MockPlatform::healthy(),
+            &runner,
+            &AtomicBool::new(false),
+        );
+        assert_eq!(report.error, None);
+        assert_eq!(report.removed_count, 1);
+        assert_eq!(report.projects, 0);
+        assert_eq!(report.split_projects, 1);
+        assert_eq!(report.left.get("other_base"), Some(&1));
+        assert_eq!(report.trees_kept.get("other_base"), Some(&1));
+        let executions: Vec<_> = calls(&root)
+            .into_iter()
+            .filter(|call| call.contains("--execute"))
+            .collect();
+        assert_eq!(
+            executions,
+            [format!(
+                "--json cache clean --older=48h --base={} --project=tree --execute",
+                base.join("shared").display()
+            )]
+        );
+    }
+
+    #[test]
+    fn a_stable_base_alias_can_prune_a_canonical_tree_individually() {
+        let (_temp, root) = scratch();
+        let actual_base = root.join("rch");
+        let alias_base = root.join("rch-alias");
+        let idle = actual_base.join("shared/idle");
+        let protected = actual_base.join("shared/protected");
+        tree(&idle);
+        tree(&protected);
+        fs::write(protected.join(MARKER_FILENAME), "").unwrap();
+        std::os::unix::fs::symlink(&actual_base, &alias_base).unwrap();
+        let runner = fake_rch(&root);
+        let planned = plan(&[
+            (idle.as_path(), 4096, 100, "prune"),
+            (protected.as_path(), 8192, 100, "prune"),
+        ]);
+        fs::write(root.join("plan.json"), &planned).unwrap();
+        fs::write(root.join("plan-shared.json"), &planned).unwrap();
+        fs::write(
+            root.join("plan-shared.idle.json"),
+            plan(&[(idle.join("repo").as_path(), 4096, 100, "prune")]),
+        )
+        .unwrap();
+        fs::write(
+            root.join("outcome-shared.idle.json"),
+            envelope(&json!({"removed_count": 1, "removed_bytes": 4096})),
+        )
+        .unwrap();
+
+        let report = run_base(
+            &alias_base,
+            identity_for_path(&alias_base, true).unwrap(),
+            Duration::from_hours(48),
+            &Config::default(),
+            &MockPlatform::healthy(),
+            &runner,
+            &AtomicBool::new(false),
+        );
+        assert_eq!(report.error, None);
+        assert_eq!(report.removed_count, 1);
+        assert_eq!(report.split_projects, 1);
+        assert_eq!(report.trees_kept.get("protected"), Some(&1));
+        assert!(!report.trees_kept.contains_key("other_base"));
+        assert_eq!(
+            calls(&root)
+                .iter()
+                .filter(|call| call.contains("--execute"))
+                .count(),
+            1
+        );
     }
 
     #[test]

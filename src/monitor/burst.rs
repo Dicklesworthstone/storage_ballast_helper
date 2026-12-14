@@ -689,9 +689,12 @@ pub struct BurstStats {
     last_persist: Option<Instant>,
     dirty: bool,
     background: Option<snapshot::Background>,
-    /// A reused mount must never inherit the old cache after its tracker was
-    /// explicitly replaced while the startup read was still outstanding.
+    /// A reused or retired mount must never inherit the old cache after its
+    /// tracker changed while the startup read was still outstanding.
     load_invalidated: BTreeSet<PathBuf>,
+    /// Bound invalidation metadata even when native startup I/O never returns.
+    /// Dropping the optional old cache never discards live measurements.
+    load_discarded: bool,
 }
 
 impl BurstStats {
@@ -705,6 +708,7 @@ impl BurstStats {
             dirty: false,
             background: None,
             load_invalidated: BTreeSet::new(),
+            load_discarded: false,
         }
     }
 
@@ -746,7 +750,7 @@ impl BurstStats {
         let snapshot::LoadResult::Complete(loaded) = update.loaded else {
             return;
         };
-        if let Some(loaded) = loaded {
+        if let Some(loaded) = loaded.filter(|_| !self.load_discarded) {
             for (mount, older) in loaded.mounts {
                 if self.load_invalidated.contains(&mount) {
                     continue;
@@ -762,6 +766,7 @@ impl BurstStats {
             }
         }
         self.load_invalidated.clear();
+        self.load_discarded = false;
     }
 
     #[must_use]
@@ -844,14 +849,36 @@ impl BurstStats {
         // continuing native authority for automatic reserve growth.
         self.automatic_mounts.remove(mount);
         self.dirty = true;
-        if self
-            .background
-            .as_ref()
-            .is_some_and(snapshot::Background::loading)
-        {
-            self.load_invalidated.insert(mount.to_path_buf());
-        }
+        self.invalidate_loaded_mount(mount);
         self.mounts.entry(mount.to_path_buf()).or_default()
+    }
+
+    /// Retire a filesystem only after its last watched owner has gone. A
+    /// missing observation alone does not justify forgetting its history.
+    #[cfg(feature = "daemon")]
+    pub(crate) fn forget_mount(&mut self, mount: &Path) {
+        self.mounts.remove(mount);
+        self.automatic_mounts.remove(mount);
+        self.dirty = true;
+        self.invalidate_loaded_mount(mount);
+    }
+
+    fn invalidate_loaded_mount(&mut self, mount: &Path) {
+        if !self.load_discarded
+            && self
+                .background
+                .as_ref()
+                .is_some_and(snapshot::Background::loading)
+        {
+            // A slow startup read must not resurrect the retired tracker.
+            self.load_invalidated.insert(mount.to_path_buf());
+            if self.load_invalidated.len() > snapshot::MAX_MOUNTS {
+                // Forgetting individual tombstones could restore an old
+                // filesystem. Ignore the optional cache as a whole instead.
+                self.load_invalidated.clear();
+                self.load_discarded = true;
+            }
+        }
     }
 
     /// Discard only this mount's unfinished window after reserve growth.
