@@ -55,6 +55,7 @@ fn sample_volume(mount: &str, available: usize, total: usize) -> BallastVolume {
         files_available: available,
         files_total: total,
         releasable_bytes: (available as u64) * 1_073_741_824,
+        configured_bytes: Some((total as u64) * 1_073_741_824),
         reserve_state: BallastReserveState::classify(
             (total as u64) * 1_073_741_824,
             (available as u64) * 1_073_741_824,
@@ -76,6 +77,7 @@ fn skipped_volume(mount: &str, reason: &str) -> BallastVolume {
         files_available: 0,
         files_total: 0,
         releasable_bytes: 0,
+        configured_bytes: None,
         reserve_state: BallastReserveState::Unconfigured,
         inventory_authoritative: false,
         refill_blockers: vec![],
@@ -1191,6 +1193,7 @@ fn ballast_volume_unconfigured_status() {
         files_available: 0,
         files_total: 0,
         releasable_bytes: 0,
+        configured_bytes: Some(0),
         reserve_state: BallastReserveState::classify(0, 0, true),
         inventory_authoritative: true,
         refill_blockers: vec![],

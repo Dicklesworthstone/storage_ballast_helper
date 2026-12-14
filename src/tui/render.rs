@@ -3059,7 +3059,6 @@ fn frame_ballast_detail_styled<'a>(model: &'a DashboardModel, theme: &'a Theme) 
     }
 }
 
-#[allow(clippy::cast_precision_loss)]
 fn styled_volume_detail<'a>(
     vol: &'a BallastVolume,
     theme: &'a Theme,
@@ -3100,6 +3099,10 @@ fn styled_volume_detail<'a>(
             ),
         ]),
         Line::from_spans([
+            Span::styled("  configured  ", Style::default().fg(muted)),
+            Span::styled(vol.configured_bytes_label(), Style::default().fg(secondary)),
+        ]),
+        Line::from_spans([
             Span::styled("  status      ", Style::default().fg(muted)),
             styled_badge(status, status_color),
         ]),
@@ -3130,9 +3133,8 @@ fn styled_volume_detail<'a>(
             ),
         ]));
     }
-    // File fill gauge.
-    if vol.inventory_authoritative && vol.files_total > 0 {
-        let fill_pct = (vol.files_available as f64 / vol.files_total as f64) * 100.0;
+    // Byte coverage stays accurate for mixed-size and adopted reserve files.
+    if let Some(fill_pct) = vol.reserve_fill_percent() {
         let mut row = vec![Span::styled("  fill        ", Style::default().fg(muted))];
         row.extend(segmented_gauge(fill_pct, 20, &theme.palette));
         lines.push(Line::from_spans(row));
@@ -6187,6 +6189,7 @@ fn render_volume_detail(
     let _ = writeln!(out, "  strategy:   {}", vol.strategy);
     let _ = writeln!(out, "  files:      {}", vol.files_label());
     let _ = writeln!(out, "  releasable: {}", vol.bytes_label());
+    let _ = writeln!(out, "  configured: {}", vol.configured_bytes_label());
     if let Some(quarantine) = quarantine {
         let _ = writeln!(out, "  quarantine: {quarantine}");
     }
@@ -6207,10 +6210,8 @@ fn render_volume_detail(
         let _ = writeln!(out, "  refill:     {}", reason.explanation());
     }
 
-    // File fill gauge.
-    if vol.inventory_authoritative && vol.files_total > 0 {
-        #[allow(clippy::cast_precision_loss)]
-        let fill_pct = (vol.files_available as f64 / vol.files_total as f64) * 100.0;
+    // Byte coverage stays accurate for mixed-size and adopted reserve files.
+    if let Some(fill_pct) = vol.reserve_fill_percent() {
         let bar = gauge(fill_pct, 20);
         let _ = writeln!(out, "  fill: {bar}");
     }
@@ -8513,6 +8514,7 @@ mod tests {
             files_available: available,
             files_total: total,
             releasable_bytes: releasable,
+            configured_bytes: Some(total as u64 * 1_073_741_824),
             reserve_state: crate::ballast::coordinator::BallastReserveState::classify(
                 total as u64 * 1_073_741_824,
                 releasable,
@@ -8626,13 +8628,58 @@ mod tests {
         for text in [headless, styled_list, styled_detail] {
             assert!(text.contains("UNKNOWN"), "{text}");
             assert!(text.contains("unknown/10"), "{text}");
-            assert!(!text.contains("10.0 GB"), "{text}");
+            assert!(
+                text.lines()
+                    .filter(|line| !line.contains("configured"))
+                    .all(|line| !line.contains("10.0 GB")),
+                "only the explicit target may retain known bytes: {text}"
+            );
         }
         assert!(
             styled_volume_detail(&model.ballast_volumes[0], &theme, None)
                 .to_plain_text()
                 .contains("observation is stale")
         );
+    }
+
+    #[test]
+    fn ballast_detail_gauges_follow_byte_targets_for_mixed_size_files() {
+        const GIB: u64 = 1_073_741_824;
+        let theme = Theme::for_terminal(160, AccessibilityProfile::default());
+        for (available, releasable, target, percent) in [
+            (20, 20 * 8 * 1_048_576, 2 * GIB, "8%"),
+            (1, 3 * GIB, 2 * GIB, "100%"),
+            (1, 3 * GIB, 4 * GIB, "75%"),
+        ] {
+            let mut volume = sample_ballast_volume("/data", available, 2, releasable, false);
+            volume.configured_bytes = Some(target);
+            let mut plain = String::new();
+            render_volume_detail(&volume, &theme, None, &mut plain);
+            let styled = styled_volume_detail(&volume, &theme, None).to_plain_text();
+            for text in [plain, styled] {
+                let fill = text.lines().find(|line| line.contains("fill")).unwrap();
+                assert!(fill.ends_with(percent), "{text}");
+                let configured = text
+                    .lines()
+                    .find(|line| line.contains("configured"))
+                    .unwrap();
+                assert!(configured.contains(&human_bytes(target)), "{text}");
+            }
+        }
+
+        let mut legacy = sample_ballast_volume("/data", 5, 5, 5 * GIB, false);
+        legacy.configured_bytes = None;
+        let mut plain = String::new();
+        render_volume_detail(&legacy, &theme, None, &mut plain);
+        let styled = styled_volume_detail(&legacy, &theme, None).to_plain_text();
+        for text in [plain, styled] {
+            assert!(!text.lines().any(|line| line.contains("fill")), "{text}");
+            let configured = text
+                .lines()
+                .find(|line| line.contains("configured"))
+                .unwrap();
+            assert!(configured.contains("unknown"), "{text}");
+        }
     }
 
     #[test]

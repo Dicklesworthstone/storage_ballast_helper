@@ -164,6 +164,7 @@ pub fn update(model: &mut DashboardModel, msg: DashboardMsg) -> DashboardCmd {
                         files_available: 0,
                         files_total: ds.ballast.total,
                         releasable_bytes: 0,
+                        configured_bytes: None,
                         reserve_state: crate::ballast::coordinator::BallastReserveState::Unknown,
                         inventory_authoritative: false,
                         refill_blockers: vec![
@@ -857,7 +858,13 @@ fn open_ballast_confirmation(model: &mut DashboardModel, action: ConfirmAction) 
         {
             Some(format!("No ballast file available to release on {mount}"))
         }
-        ConfirmAction::BallastReplenish if volume.files_available >= volume.files_total => {
+        ConfirmAction::BallastReplenish if volume.skipped => {
+            Some(format!("Ballast pool on {mount} is skipped"))
+        }
+        ConfirmAction::BallastReplenish if volume.configured_bytes == Some(0) => {
+            Some(format!("No ballast reserve configured on {mount}"))
+        }
+        ConfirmAction::BallastReplenish if volume.is_full() => {
             Some(format!("Ballast pool on {mount} is already full"))
         }
         _ => None,
@@ -3014,6 +3021,7 @@ mod tests {
             files_available: available,
             files_total: total,
             releasable_bytes: available as u64 * 1_073_741_824,
+            configured_bytes: Some(total as u64 * 1_073_741_824),
             reserve_state: crate::ballast::coordinator::BallastReserveState::classify(
                 total as u64 * 1_073_741_824,
                 available as u64 * 1_073_741_824,
@@ -3155,6 +3163,100 @@ mod tests {
         let cmd = update(&mut model, DashboardMsg::Key(make_key(KeyCode::Escape)));
         assert!(matches!(cmd, DashboardCmd::None), "{cmd:?}");
         assert!(model.active_overlay.is_none());
+    }
+
+    #[test]
+    fn ballast_replenish_uses_configured_bytes_instead_of_file_counts() {
+        const GIB: u64 = 1_073_741_824;
+        let mut model = test_model();
+        model.screen = Screen::Ballast;
+
+        // Twenty adopted 8 MiB files are far below the two-GiB target,
+        // although their count exceeds the two configured slots.
+        let mut small_files = sample_volume("/data", 20, 2);
+        small_files.releasable_bytes = 20 * 8 * 1_048_576;
+        small_files.reserve_state = crate::ballast::coordinator::BallastReserveState::Critical;
+        model.ballast_volumes = vec![small_files];
+        update(&mut model, DashboardMsg::Key(make_key(KeyCode::Char('p'))));
+        assert_eq!(
+            model.active_overlay,
+            Some(Overlay::Confirmation(ConfirmAction::BallastReplenish))
+        );
+        let cmd = update(&mut model, DashboardMsg::Key(make_key(KeyCode::Enter)));
+        assert!(
+            matches!(cmd, DashboardCmd::ReplenishBallast { ref mount, .. } if mount == "/data")
+        );
+
+        // One larger adopted file can already protect the full configured
+        // reserve. A missing configured slot alone is not a refill deficit.
+        let mut large_file = sample_volume("/data", 1, 2);
+        large_file.releasable_bytes = 3 * GIB;
+        large_file.reserve_state = crate::ballast::coordinator::BallastReserveState::Healthy;
+        model.ballast_volumes[0] = large_file;
+        update(&mut model, DashboardMsg::Key(make_key(KeyCode::Char('p'))));
+        assert!(model.active_overlay.is_none());
+        assert!(
+            model
+                .notifications
+                .iter()
+                .any(|n| n.message.contains("already full"))
+        );
+
+        // Use the pool's explicit target, including a changed per-mount size;
+        // deriving it from slot count and a default file size would be wrong.
+        model.ballast_volumes[0].configured_bytes = Some(4 * GIB);
+        model.ballast_volumes[0].reserve_state =
+            crate::ballast::coordinator::BallastReserveState::Depleted;
+        update(&mut model, DashboardMsg::Key(make_key(KeyCode::Char('p'))));
+        assert_eq!(
+            model.active_overlay,
+            Some(Overlay::Confirmation(ConfirmAction::BallastReplenish))
+        );
+    }
+
+    #[test]
+    fn ballast_replenish_does_not_infer_fullness_from_legacy_or_stale_counts() {
+        let mut model = test_model();
+        model.screen = Screen::Ballast;
+        let mut legacy = sample_volume("/data", 5, 5);
+        legacy.configured_bytes = None;
+        model.ballast_volumes = vec![legacy];
+        update(&mut model, DashboardMsg::Key(make_key(KeyCode::Char('p'))));
+        assert_eq!(
+            model.active_overlay,
+            Some(Overlay::Confirmation(ConfirmAction::BallastReplenish))
+        );
+
+        model.active_overlay = None;
+        model.ballast_volumes[0].configured_bytes = Some(5 * 1_073_741_824);
+        model.ballast_volumes[0].inventory_authoritative = false;
+        update(&mut model, DashboardMsg::Key(make_key(KeyCode::Char('p'))));
+        assert_eq!(
+            model.active_overlay,
+            Some(Overlay::Confirmation(ConfirmAction::BallastReplenish))
+        );
+
+        model.active_overlay = None;
+        model.ballast_volumes[0].configured_bytes = Some(0);
+        update(&mut model, DashboardMsg::Key(make_key(KeyCode::Char('p'))));
+        assert!(model.active_overlay.is_none());
+        assert!(
+            model
+                .notifications
+                .iter()
+                .any(|n| n.message.contains("No ballast reserve configured"))
+        );
+
+        model.ballast_volumes[0].configured_bytes = None;
+        model.ballast_volumes[0].skipped = true;
+        update(&mut model, DashboardMsg::Key(make_key(KeyCode::Char('p'))));
+        assert!(model.active_overlay.is_none());
+        assert!(
+            model
+                .notifications
+                .iter()
+                .any(|n| n.message.contains("is skipped"))
+        );
     }
 
     #[test]
