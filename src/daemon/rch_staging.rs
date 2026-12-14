@@ -78,6 +78,8 @@ const PASS_BUDGET: Duration = Duration::from_mins(30);
 const MAX_PROJECTS: usize = 128;
 /// Output kept from one rch invocation; more is a failed run.
 const MAX_OUTPUT_BYTES: usize = 16 << 20;
+/// Bound each pipe's work before polling its peer and command cancellation.
+const PIPE_READS_PER_POLL: usize = 16;
 /// Bound both the number of names and the escaped text in a pass summary.
 const MAX_AUDIT_PATHS: usize = 32;
 const MAX_AUDIT_BYTES: usize = 6 * 1024;
@@ -327,75 +329,150 @@ impl RchRunner {
             .spawn()
             .map_err(|error| format!("cannot start {}: {error}", self.binary.display()))?;
         let deadline = Instant::now() + self.timeout;
-        let stdout = drain(child.stdout.take());
-        let stderr = drain(child.stderr.take());
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break status,
-                Ok(None) if Instant::now() < deadline && !stop.load(Ordering::Acquire) => {
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-                waited => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(match waited {
-                        Err(error) => format!("waiting for rch failed: {error}"),
-                        _ if stop.load(Ordering::Acquire) => {
-                            "rch stopped with the pass".to_string()
-                        }
-                        _ => format!("rch timed out after {} s", self.timeout.as_secs()),
-                    });
-                }
-            }
-        };
-        let collect = |pipe: mpsc::Receiver<(Vec<u8>, bool)>| {
-            pipe.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                .unwrap_or_default()
-        };
-        let (out, out_truncated) = collect(stdout);
-        let (err, _) = collect(stderr);
-        if !status.success() {
-            return Err(format!("rch exited with {status}: {}", tail(&err)));
+        let result = capture_output(&mut child, deadline, self.timeout, stop);
+        // Capture owns the pipes on this worker. Every failure closes them
+        // before stopping the direct child; no detached reader can survive
+        // the invocation or retain its output while later projects run.
+        if result.is_err() {
+            let _ = child.kill();
         }
-        if out_truncated {
-            return Err(format!("rch wrote over {MAX_OUTPUT_BYTES} bytes"));
-        }
-        Ok(out)
+        let _ = child.wait();
+        result
     }
 }
 
-/// Read a pipe to its end on a thread, keeping the first
-/// `MAX_OUTPUT_BYTES`; the flag says whether more was discarded. Draining
-/// keeps the child from blocking on a full pipe.
-fn drain(pipe: Option<impl Read + Send + 'static>) -> mpsc::Receiver<(Vec<u8>, bool)> {
-    let (tx, rx) = mpsc::sync_channel(1);
-    let Some(mut pipe) = pipe else {
-        let _ = tx.send((Vec::new(), false));
-        return rx;
-    };
-    // When the thread cannot start, the sender goes with the closure and the
-    // receiver reads nothing.
-    let _ = std::thread::Builder::new()
-        .name("sbh-rch-pipe".to_string())
-        .spawn(move || {
-            let mut kept = Vec::new();
-            let mut truncated = false;
-            let mut buffer = vec![0u8; 64 * 1024];
-            loop {
-                match pipe.read(&mut buffer) {
-                    Ok(0) => break,
-                    Ok(count) => {
-                        let room = MAX_OUTPUT_BYTES.saturating_sub(kept.len());
-                        truncated |= count > room;
-                        kept.extend_from_slice(&buffer[..count.min(room)]);
-                    }
-                    Err(error) if error.kind() == ErrorKind::Interrupted => {}
-                    Err(_) => break,
-                }
+fn capture_output(
+    child: &mut std::process::Child,
+    deadline: Instant,
+    timeout: Duration,
+    stop: &AtomicBool,
+) -> Result<Vec<u8>, String> {
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "rch stdout pipe is missing".to_string())?;
+    let mut stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "rch stderr pipe is missing".to_string())?;
+    nonblocking_pipes(&stdout, &stderr)?;
+    let mut out = PipeCapture::default();
+    let mut err = PipeCapture::default();
+    let mut status = None;
+    loop {
+        if stop.load(Ordering::Acquire) {
+            return Err("rch stopped with the pass".to_string());
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("rch timed out after {} s", timeout.as_secs()));
+        }
+        let out_progress = out
+            .drain_ready(&mut stdout)
+            .map_err(|error| format!("reading rch stdout failed: {error}"))?;
+        let err_progress = err
+            .drain_ready(&mut stderr)
+            .map_err(|error| format!("reading rch stderr failed: {error}"))?;
+        if status.is_none() {
+            status = child
+                .try_wait()
+                .map_err(|error| format!("waiting for rch failed: {error}"))?;
+        }
+        // A descendant can retain a pipe after rch itself exits. Keep the same
+        // stop and deadline checks until both EOFs; an unfinished or failed
+        // read is never an empty success.
+        if stop.load(Ordering::Acquire) {
+            return Err("rch stopped with the pass".to_string());
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("rch timed out after {} s", timeout.as_secs()));
+        }
+        if let Some(status) = status.as_ref()
+            && out.eof
+            && err.eof
+        {
+            if !status.success() {
+                return Err(format!("rch exited with {status}: {}", tail(&err.kept)));
             }
-            let _ = tx.send((kept, truncated));
-        });
-    rx
+            if out.truncated {
+                return Err(format!("rch wrote over {MAX_OUTPUT_BYTES} bytes"));
+            }
+            return Ok(out.kept);
+        }
+        if !out_progress && !err_progress {
+            std::thread::sleep(
+                Duration::from_millis(20)
+                    .min(deadline.saturating_duration_since(Instant::now())),
+            );
+        }
+    }
+}
+
+/// Keep both pipes on the already-retained pass worker. The same safe fcntl
+/// pattern is used by the executor's bounded Git queries.
+fn nonblocking_pipes(
+    stdout: &std::process::ChildStdout,
+    stderr: &std::process::ChildStderr,
+) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use nix::fcntl::{FcntlArg, OFlag, fcntl};
+
+        for pipe in [
+            std::os::fd::AsFd::as_fd(stdout),
+            std::os::fd::AsFd::as_fd(stderr),
+        ] {
+            let flags = OFlag::from_bits_retain(
+                fcntl(pipe, FcntlArg::F_GETFL)
+                    .map_err(|error| format!("reading rch pipe flags failed: {error}"))?,
+            );
+            fcntl(pipe, FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK))
+                .map_err(|error| format!("setting rch nonblocking output failed: {error}"))?;
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (stdout, stderr);
+        Err("nonblocking rch output is not supported on this platform".to_string())
+    }
+}
+
+#[derive(Debug, Default)]
+struct PipeCapture {
+    kept: Vec<u8>,
+    truncated: bool,
+    eof: bool,
+}
+
+impl PipeCapture {
+    /// Drain a bounded slice of currently readable data. A continuously
+    /// writing stream or repeated EINTR cannot starve its peer or cancellation.
+    /// WouldBlock keeps the pipe pending; only a zero-byte read establishes EOF.
+    fn drain_ready(&mut self, pipe: &mut impl Read) -> std::io::Result<bool> {
+        if self.eof {
+            return Ok(false);
+        }
+        let mut progress = false;
+        let mut buffer = [0u8; 8192];
+        for _ in 0..PIPE_READS_PER_POLL {
+            match pipe.read(&mut buffer) {
+                Ok(0) => {
+                    self.eof = true;
+                    break;
+                }
+                Ok(count) => {
+                    progress = true;
+                    let room = MAX_OUTPUT_BYTES.saturating_sub(self.kept.len());
+                    self.truncated |= count > room;
+                    self.kept.extend_from_slice(&buffer[..count.min(room)]);
+                }
+                Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(progress)
+    }
 }
 
 /// The version in `rch --version` output (`rch 2.1.40 (commit ...)`). A
@@ -4053,6 +4130,254 @@ pub(super) mod tests {
         let report = run(&runner);
         assert_eq!(report.left.get("rch_failed"), Some(&1), "{report:?}");
         assert!(calls(&root).iter().all(|call| !call.contains("--execute")));
+    }
+
+    #[test]
+    fn a_pipe_poll_yields_after_bounded_reads_even_when_interrupted() {
+        struct AlwaysReady {
+            reads: usize,
+            interrupted: bool,
+        }
+
+        impl Read for AlwaysReady {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                self.reads += 1;
+                assert!(
+                    self.reads <= PIPE_READS_PER_POLL,
+                    "one pipe must yield before starving its peer and cancellation"
+                );
+                if self.interrupted {
+                    return Err(std::io::Error::from(ErrorKind::Interrupted));
+                }
+                buffer.fill(b'x');
+                Ok(buffer.len())
+            }
+        }
+
+        for interrupted in [false, true] {
+            let mut pipe = AlwaysReady {
+                reads: 0,
+                interrupted,
+            };
+            let mut capture = PipeCapture::default();
+            assert_eq!(capture.drain_ready(&mut pipe).unwrap(), !interrupted);
+            assert_eq!(pipe.reads, PIPE_READS_PER_POLL);
+            assert!(!capture.eof);
+            assert!(!capture.truncated);
+
+            let mut peer = PipeCapture::default();
+            assert!(peer.drain_ready(&mut &b"peer"[..]).unwrap());
+            assert_eq!(peer.kept, b"peer");
+            assert!(peer.eof);
+        }
+    }
+
+    #[test]
+    fn pipe_capture_distinguishes_pending_eof_and_failed_reads() {
+        struct PendingThenData(u8);
+
+        impl Read for PendingThenData {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                let step = self.0;
+                self.0 += 1;
+                match step {
+                    0 => Err(std::io::Error::from(ErrorKind::Interrupted)),
+                    1 => Err(std::io::Error::from(ErrorKind::WouldBlock)),
+                    2 => {
+                        buffer[..5].copy_from_slice(b"ready");
+                        Ok(5)
+                    }
+                    _ => Ok(0),
+                }
+            }
+        }
+
+        struct FailedRead;
+
+        impl Read for FailedRead {
+            fn read(&mut self, _buffer: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::from(ErrorKind::PermissionDenied))
+            }
+        }
+
+        let mut pipe = PendingThenData(0);
+        let mut capture = PipeCapture::default();
+        assert!(!capture.drain_ready(&mut pipe).unwrap());
+        assert!(!capture.eof);
+        assert!(capture.kept.is_empty());
+        assert!(capture.drain_ready(&mut pipe).unwrap());
+        assert!(capture.eof);
+        assert_eq!(capture.kept, b"ready");
+        let reads_at_eof = pipe.0;
+        assert!(!capture.drain_ready(&mut pipe).unwrap());
+        assert_eq!(pipe.0, reads_at_eof);
+
+        let mut capture = PipeCapture::default();
+        let mut failed = (&b"partial"[..]).chain(FailedRead);
+        let error = capture.drain_ready(&mut failed).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+        assert_eq!(capture.kept, b"partial");
+        assert!(!capture.eof, "a read failure cannot establish complete output");
+    }
+
+    #[test]
+    fn pipe_capture_preserves_exact_output_limit() {
+        for extra in [0, 1] {
+            let size = u64::try_from(MAX_OUTPUT_BYTES + extra).unwrap();
+            let mut source = std::io::repeat(b'x').take(size);
+            let mut capture = PipeCapture::default();
+            while !capture.eof {
+                capture.drain_ready(&mut source).unwrap();
+                assert!(capture.kept.len() <= MAX_OUTPUT_BYTES);
+            }
+            assert_eq!(capture.kept.len(), MAX_OUTPUT_BYTES);
+            assert_eq!(capture.truncated, extra != 0);
+            assert!(capture.kept.iter().all(|byte| *byte == b'x'));
+        }
+    }
+
+    #[test]
+    fn rch_drains_both_full_pipes_before_reporting_success_or_exit_failure() {
+        let (_temp, root) = scratch();
+        let runner = script_runner(
+            &root,
+            "#!/bin/sh\nhead -c 262144 /dev/zero\nhead -c 262144 /dev/zero >&2\nprintf 'done\\n'\n",
+        );
+        let out = runner.run(&[], &AtomicBool::new(false)).unwrap();
+        assert_eq!(out.len(), 262_149);
+        assert!(out[..262_144].iter().all(|byte| *byte == 0));
+        assert_eq!(&out[262_144..], b"done\n");
+
+        let runner = script_runner(
+            &root,
+            "#!/bin/sh\nhead -c 262144 /dev/zero\nhead -c 262144 /dev/zero >&2\nprintf '\\nexpected failure\\n' >&2\nexit 7\n",
+        );
+        let error = runner.run(&[], &AtomicBool::new(false)).unwrap_err();
+        assert!(error.contains("exited"), "{error}");
+        assert!(error.ends_with("expected failure"), "{error}");
+    }
+
+    /// Keep one inherited pipe open after the command exits. Releasing the
+    /// descendant by a file also cleans up a failed assertion without signals
+    /// or a long-lived background sleeper.
+    struct HeldRchPipe {
+        dir: PathBuf,
+    }
+
+    impl HeldRchPipe {
+        fn new(dir: &Path, stream: &str) -> (RchRunner, Self) {
+            let close_peer = match stream {
+                "stdout" => "exec 2>/dev/null",
+                "stderr" => "exec >/dev/null",
+                _ => panic!("unsupported pipe {stream}"),
+            };
+            let script = format!(
+                "#!/bin/sh\n\
+                 (\n\
+                   {close_peer}\n\
+                   : > '{dir}/holding-pipe'\n\
+                   count=1200\n\
+                   while [ ! -f '{dir}/release-pipe' ] && [ \"$count\" -gt 0 ]; do\n\
+                     sleep 0.05\n\
+                     count=$((count - 1))\n\
+                   done\n\
+                   : > '{dir}/pipe-finished'\n\
+                 ) &\n\
+                 printf '%s\\n' \"$$\" > '{dir}/rch-pid'\n\
+                 printf 'complete reply\\n'\n\
+                 printf 'diagnostic\\n' >&2\n\
+                 exit 0\n",
+                dir = dir.display()
+            );
+            let mut runner = script_runner(dir, &script);
+            runner.timeout = Duration::from_secs(30);
+            (runner, Self { dir: dir.to_path_buf() })
+        }
+
+        /// Signal zero only observes our direct child's lifetime. Waiting
+        /// until it is reaped exercises capture after exit, not cancellation
+        /// of a command that is still running.
+        fn wait_for_child_exit(&self) -> bool {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                let pid = fs::read_to_string(self.dir.join("rch-pid"))
+                    .ok()
+                    .and_then(|text| text.trim().parse::<i32>().ok());
+                if let Some(pid) = pid
+                    && pid > 0
+                    && self.dir.join("holding-pipe").exists()
+                    && nix::sys::signal::kill(
+                        nix::unistd::Pid::from_raw(pid),
+                        None::<nix::sys::signal::Signal>,
+                    ) == Err(nix::errno::Errno::ESRCH)
+                {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            false
+        }
+    }
+
+    impl Drop for HeldRchPipe {
+        fn drop(&mut self) {
+            let _ = fs::write(self.dir.join("release-pipe"), b"");
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while self.dir.join("holding-pipe").exists()
+                && !self.dir.join("pipe-finished").exists()
+                && Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+
+    #[test]
+    fn a_finished_rch_still_obeys_stop_while_either_pipe_is_inherited() {
+        for stream in ["stdout", "stderr"] {
+            let (_temp, root) = scratch();
+            let (runner, held) = HeldRchPipe::new(&root, stream);
+            let stop = Arc::new(AtomicBool::new(false));
+            let (tx, rx) = mpsc::sync_channel(1);
+            let worker = {
+                let stop = Arc::clone(&stop);
+                std::thread::spawn(move || {
+                    let _ = tx.send(runner.run(&[], &stop));
+                })
+            };
+            let child_exited = held.wait_for_child_exit();
+            stop.store(true, Ordering::Release);
+            let result = rx.recv_timeout(Duration::from_secs(3));
+            // Release before any assertion or join so even the old blocked
+            // reader implementation can exit cleanly when this test fails.
+            drop(held);
+            worker.join().unwrap();
+            assert!(child_exited, "rch must have exited while {stream} is held");
+            let error = result
+                .expect("post-exit output capture ignored cancellation")
+                .unwrap_err();
+            assert!(error.contains("stopped"), "{stream}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_finished_rch_with_an_inherited_pipe_times_out_instead_of_returning_empty_success() {
+        let (_temp, root) = scratch();
+        let (mut runner, held) = HeldRchPipe::new(&root, "stdout");
+        runner.timeout = Duration::from_secs(2);
+        let (tx, rx) = mpsc::sync_channel(1);
+        let worker = std::thread::spawn(move || {
+            let _ = tx.send(runner.run(&[], &AtomicBool::new(false)));
+        });
+        let child_exited = held.wait_for_child_exit();
+        let result = rx.recv_timeout(Duration::from_secs(5));
+        drop(held);
+        worker.join().unwrap();
+        assert!(child_exited, "rch must exit while its descendant holds stdout");
+        let error = result
+            .expect("post-exit output capture ignored its deadline")
+            .unwrap_err();
+        assert!(error.contains("timed out"), "{error}");
     }
 
     #[test]
