@@ -625,6 +625,13 @@ impl BallastReleaseController {
         }
     }
 
+    /// Retire history only after discovery no longer routes a pool or worker
+    /// through this mount. Temporary missing observations keep their ledger.
+    #[cfg(feature = "daemon")]
+    pub(crate) fn forget_mount(&mut self, mount_path: &Path) {
+        self.states.remove(mount_path);
+    }
+
     /// Set release efficiency for `mount_path` (for test setup or persistence restore).
     pub fn set_release_efficiency(&mut self, mount_path: &Path, efficiency: f64) {
         let state = self.states.entry(mount_path.to_path_buf()).or_default();

@@ -24,7 +24,7 @@ use super::{
 };
 
 const MAX_BYTES: usize = 16 * 1024 * 1024;
-const MAX_MOUNTS: usize = 1024;
+pub(super) const MAX_MOUNTS: usize = 1024;
 const MAX_CENTROIDS: usize = DIGEST_COMPRESSION * 2;
 const MAX_PATH_BYTES: usize = 4096;
 const SPAWN_RETRY: Duration = Duration::from_secs(30);
@@ -811,6 +811,83 @@ mod tests {
             22,
             "load is merged only once"
         );
+    }
+
+    #[cfg(feature = "daemon")]
+    #[test]
+    fn burst_cache_blocked_load_cannot_restore_a_retired_mount() {
+        let mut initial = history(20);
+        initial
+            .mounts
+            .push((PathBuf::from("/reused"), initial.mounts[0].1.clone()));
+        initial
+            .mounts
+            .push((PathBuf::from("/untouched"), initial.mounts[0].1.clone()));
+        let fixture = Fixture::new(Some(initial));
+        let stats = fixture.stats(true);
+        fixture
+            .read_started
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        let mut stats = update_without_waiting(stats, |stats| {
+            let now = Instant::now();
+            for mount in [Path::new("/data"), Path::new("/reused")] {
+                stats.record_cycle(mount, Duration::from_secs(10));
+                stats.observe(mount, now, 100);
+                stats.observe(mount, now + Duration::from_secs(10), 200);
+                assert!(stats.automatic_estimate(mount, 8192).is_some());
+                stats.forget_mount(mount);
+                assert!(stats.mount(mount).is_none());
+                assert!(stats.automatic_estimate(mount, 8192).is_none());
+            }
+            // A new filesystem can reuse the same spelling before the old
+            // startup read returns. Its live baseline must stay independent.
+            stats.observe(Path::new("/reused"), now + Duration::from_secs(20), 500);
+        });
+        fixture.read_release.send(()).unwrap();
+        poll_until(&mut stats, |stats| {
+            !stats.background.as_ref().unwrap().loading()
+        });
+        assert!(stats.mount(Path::new("/data")).is_none());
+        assert!(stats.automatic_estimate(Path::new("/data"), 8192).is_none());
+        assert_eq!(stats.mount(Path::new("/reused")).unwrap().windows(), 0);
+        assert_eq!(stats.mount(Path::new("/untouched")).unwrap().windows(), 20);
+        assert!(stats.load_invalidated.is_empty());
+        assert!(stats.dirty, "retirement must be persisted");
+    }
+
+    #[cfg(feature = "daemon")]
+    #[test]
+    fn burst_cache_retirement_tombstones_are_bounded_while_load_stalls() {
+        let fixture = Fixture::new(Some(history(20)));
+        let stats = fixture.stats(true);
+        fixture
+            .read_started
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        let mut stats = update_without_waiting(stats, |stats| {
+            for index in 0..=MAX_MOUNTS * 2 {
+                stats.forget_mount(&PathBuf::from(format!("/retired-{index}")));
+                assert!(stats.load_invalidated.len() <= MAX_MOUNTS);
+            }
+            assert!(stats.load_discarded);
+            assert!(stats.load_invalidated.is_empty());
+            // Live observations remain useful even after the old optional
+            // cache was abandoned to bound retirement metadata.
+            let mount = Path::new("/data");
+            let now = Instant::now();
+            stats.record_cycle(mount, Duration::from_secs(10));
+            stats.observe(mount, now, 100);
+            stats.observe(mount, now + Duration::from_secs(10), 200);
+        });
+        fixture.read_release.send(()).unwrap();
+        poll_until(&mut stats, |stats| {
+            !stats.background.as_ref().unwrap().loading()
+        });
+        assert_eq!(stats.mount(Path::new("/data")).unwrap().windows(), 1);
+        assert!(stats.automatic_estimate(Path::new("/data"), 8192).is_some());
+        assert!(stats.load_invalidated.is_empty());
+        assert!(!stats.load_discarded);
     }
 
     #[test]

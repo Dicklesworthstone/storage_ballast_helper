@@ -11109,13 +11109,122 @@ impl MonitoringDaemon {
         self.self_monitor
             .set_pressure_observation_gaps(self.pressure_observation_recovery.gaps.clone());
 
-        // Clean up monitors for unmounted/disappeared volumes?
-        // For now we keep them; volume churn is rare in typical operation.
+        self.retire_unwatched_mounts();
 
         worst_response.ok_or_else(|| crate::core::errors::SbhError::FsStats {
             path: PathBuf::from("/"),
             details: "internal error: stats collected but no response generated".to_string(),
         })
+    }
+
+    /// Retire runtime history after the last query stops owning a mount and
+    /// discovery no longer routes reserve work through it. Failed or delayed
+    /// probes retain their source ownership, so a telemetry outage cannot
+    /// erase a controller, recovery incident or forecast history.
+    fn retire_unwatched_mounts(&mut self) {
+        if !self.pressure_observation_recovery.initialized
+            || self.pressure_observation_recovery.topology_changed
+            || self.discovery_pending()
+        {
+            return;
+        }
+        let mut watched: HashSet<&Path> = self
+            .pressure_observation_recovery
+            .sources
+            .values()
+            .map(|source| source.mount.as_path())
+            .chain(
+                self.mount_responses
+                    .iter()
+                    .map(|tick| tick.filesystem_response.causing_mount.as_path()),
+            )
+            .collect();
+        for (alias, pool) in self.ballast_coordinator.mount_pool_routes() {
+            watched.insert(alias);
+            watched.insert(pool);
+        }
+        let retired: HashSet<PathBuf> = self
+            .mount_monitors
+            .keys()
+            .chain(self.mount_controllers.keys())
+            .filter(|mount| {
+                !watched.contains(mount.as_path()) && !self.mount_has_retained_work(mount)
+            })
+            .cloned()
+            .collect();
+        if retired.is_empty() {
+            return;
+        }
+
+        let retired_devices: HashSet<_> = retired
+            .iter()
+            .filter_map(|mount| self.mount_monitors.get(mount))
+            .filter_map(|monitor| monitor.last_observation.as_ref())
+            .filter_map(|observation| observation.sample.mount_device_id())
+            .collect();
+        for mount in &retired {
+            self.shared_executor_config
+                .predictive_reclaim
+                .write()
+                .revoke_mount(mount);
+            self.recovery_probes.cancel_mount(mount);
+            self.notification_manager.forget_mount_recovery(mount);
+            self.recovery_notifications.remove(mount);
+            self.mount_monitors.remove(mount);
+            self.mount_controllers.remove(mount);
+            self.undelivered_wakes.remove(mount);
+            self.mount_rates.remove(mount);
+            self.catalog_root_cache.remove(mount);
+            self.catalog_epochs.remove(mount);
+            self.emergency_mounts.remove(mount);
+            self.last_forecast_log.remove(mount);
+            self.last_scan_admission.remove(mount);
+            self.last_reclaim_notify.remove(mount);
+            self.attribution_reported.remove(mount);
+            self.attribution_pressured_since.remove(mount);
+            self.floor_limited.remove(mount);
+            self.initial_provision.remove(mount);
+            self.ballast_growth_completed.remove(mount);
+            self.ballast_growth_routes.remove(mount);
+            self.ballast_refill_blockers.remove(mount);
+            self.release_controller.forget_mount(mount);
+            self.burst_stats.forget_mount(mount);
+        }
+        self.last_predictive_warning.retain(|key, _| match key {
+            PredictiveWarningKey::Path(mount) => !retired.contains(mount),
+            PredictiveWarningKey::Device(device) => {
+                !retired_devices.contains(device)
+                    || self.mount_monitors.values().any(|monitor| {
+                        monitor
+                            .last_observation
+                            .as_ref()
+                            .is_some_and(|observation| {
+                                observation.sample.mount_device_id() == Some(*device)
+                            })
+                    })
+            }
+        });
+    }
+
+    fn mount_has_retained_work(&self, mount: &Path) -> bool {
+        let device = self
+            .mount_monitors
+            .get(mount)
+            .and_then(|monitor| monitor.last_observation.as_ref())
+            .and_then(|observation| observation.sample.mount_device_id());
+        let pool = self.ballast_workload_pool_mount(mount);
+        self.pending_recovery.contains(mount)
+            || self
+                .mount_controllers
+                .get(mount)
+                .is_some_and(|controller| controller.state() == MountState::Recovery)
+            || self
+                .shared_executor_config
+                .recovery_holds
+                .blocks(mount, device)
+            || self.ballast_releaser.busy_mount(&pool)
+            || self.ballast_replenisher.busy_mount(&pool)
+            || self.ballast_control.busy_mount(&pool)
     }
 
     fn report_pressure_changes(&mut self, now: Instant) {
@@ -24184,6 +24293,147 @@ mod tests {
         observations.begin_tick(&paths);
         assert!(std::mem::take(&mut observations.topology_changed));
         assert!(!observations.topology_changed);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retired_mount_history_is_bounded_without_forgetting_failed_observations() {
+        let mut fixture = RegretDaemonFixture::new();
+        let daemon = &mut fixture.daemon;
+        let query = fixture.directory.path().join("watched-root");
+        let at = Instant::now();
+        for generation in 0..64 {
+            let mount = fixture
+                .directory
+                .path()
+                .join(format!("volume-{generation}"));
+            let sample = native_pressure_sample(&mount, "transient", 1_000, 500, at);
+            daemon
+                .mount_monitors
+                .insert(mount.clone(), MountMonitor::new(&daemon.config));
+            daemon.mount_controllers.insert(
+                mount.clone(),
+                MountController::new(mount.clone(), MountControllerConfig::default()),
+            );
+            daemon.mount_rates.insert(mount.clone(), 123.0);
+            daemon.last_forecast_log.insert(mount.clone(), at);
+            daemon
+                .catalog_epochs
+                .insert(mount.clone(), (PressureLevel::Green, at));
+            daemon.release_controller.on_released(&mount, 2);
+            daemon.burst_stats.observe(&mount, at, 100);
+            daemon
+                .pressure_observation_recovery
+                .begin_tick(std::slice::from_ref(&query));
+            assert!(
+                daemon
+                    .pressure_observation_recovery
+                    .observe_source(&query, &sample)
+            );
+
+            // No successful counters this tick: its last native owner and
+            // all learned history must survive even a prolonged outage.
+            for _ in 0..3 {
+                daemon
+                    .pressure_observation_recovery
+                    .begin_tick(std::slice::from_ref(&query));
+                daemon
+                    .pressure_observation_recovery
+                    .fail_source(&query, "volume unavailable".into());
+                daemon.retire_unwatched_mounts();
+                assert!(daemon.mount_monitors.contains_key(&mount));
+                assert!(daemon.burst_stats.mount(&mount).is_some());
+                assert_eq!(daemon.release_controller.released_since_green(&mount), 2);
+            }
+
+            // Removing the watch is authoritative, but its replacement plan
+            // must finish before old runtime state can be released.
+            daemon.pressure_observation_recovery.begin_tick(&[]);
+            daemon.discovery = Some(RetainedDiscovery::default());
+            daemon.discovery.as_mut().unwrap().request();
+            daemon.retire_unwatched_mounts();
+            assert!(daemon.mount_monitors.contains_key(&mount));
+            daemon.discovery = Some(RetainedDiscovery::default());
+            daemon.retire_unwatched_mounts();
+            assert!(!daemon.mount_monitors.contains_key(&mount));
+            assert!(!daemon.mount_controllers.contains_key(&mount));
+            assert!(!daemon.mount_rates.contains_key(&mount));
+            assert!(!daemon.last_forecast_log.contains_key(&mount));
+            assert!(!daemon.catalog_epochs.contains_key(&mount));
+            assert!(daemon.burst_stats.mount(&mount).is_none());
+            assert_eq!(daemon.release_controller.released_since_green(&mount), 0);
+        }
+        assert!(daemon.mount_monitors.is_empty());
+        assert!(daemon.mount_controllers.is_empty());
+        assert_eq!(daemon.burst_stats.mounts().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retired_mounts_keep_recovery_obligations_and_current_reserve_routes() {
+        let (mut fixture, pool) = ballast_release_fixture();
+        let daemon = &mut fixture.daemon;
+        let pending = fixture.directory.path().join("pending");
+        let recovering = fixture.directory.path().join("recovering");
+        let held = fixture.directory.path().join("held");
+        for mount in [&pool, &pending, &recovering, &held] {
+            daemon
+                .mount_monitors
+                .insert(mount.clone(), MountMonitor::new(&daemon.config));
+            daemon.mount_controllers.insert(
+                mount.clone(),
+                MountController::new(mount.clone(), MountControllerConfig::default()),
+            );
+        }
+        let at = Instant::now();
+        daemon.pending_recovery.insert(pending.clone());
+        daemon
+            .mount_controllers
+            .get_mut(&recovering)
+            .unwrap()
+            .observe(MountTickInput {
+                level: PressureLevel::Critical,
+                urgency: 1.0,
+                free_pct: 1.0,
+                seconds_to_red: None,
+                prediction_confident: false,
+                surface: MountSurface::default(),
+                releasable_ballast: false,
+                recovery_needed: true,
+                recovery_probe_ok: None,
+                wake: WakeSignals::default(),
+                now: at,
+            });
+        assert!(
+            daemon
+                .shared_executor_config
+                .recovery_holds
+                .note_failure(&held, None, at)
+        );
+        daemon.pressure_observation_recovery.begin_tick(&[]);
+        daemon.retire_unwatched_mounts();
+        for mount in [&pool, &pending, &recovering, &held] {
+            assert!(
+                daemon.mount_monitors.contains_key(mount),
+                "{}",
+                mount.display()
+            );
+            assert!(
+                daemon.mount_controllers.contains_key(mount),
+                "{}",
+                mount.display()
+            );
+        }
+        assert!(
+            daemon
+                .shared_executor_config
+                .recovery_holds
+                .blocks(&held, None)
+        );
+        assert_eq!(
+            daemon.mount_controllers[&recovering].state(),
+            MountState::Recovery
+        );
     }
 
     #[cfg(unix)]
