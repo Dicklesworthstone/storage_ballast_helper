@@ -434,8 +434,12 @@ fn estimate_tree(
                 deadline,
                 choose: &mut *choose,
             };
+            // A probe fails when the budget runs out, which the check above
+            // ends every pass on, or at a directory it cannot follow: one
+            // unreadable or replaced since it was listed. That loses only
+            // this probe; the siblings after it are still sampled.
             let Some(sample) = sampler.probe_mean(&child, 1) else {
-                break 'passes;
+                continue;
             };
             *total += sample;
             *done += 1;
@@ -1336,6 +1340,54 @@ mod tests {
             turn % len
         };
         let estimated = estimate_within(tree.path(), 300, alternate).unwrap();
+        let (low, high) = (exact - exact / 10, exact + exact / 10);
+        assert!(
+            (low..=high).contains(&estimated),
+            "estimate {estimated} is not within 10% of the tree's {exact} bytes"
+        );
+    }
+
+    /// A probe that meets a directory it cannot follow loses only itself.
+    /// Ending every pass there left each later sibling unreached, so one
+    /// unreadable path in a consumer (a folder macOS privacy controls hide
+    /// from the daemon) could drop it below `/Applications` in a space report.
+    #[test]
+    fn a_probe_that_cannot_follow_a_directory_does_not_end_the_estimate() {
+        let tree = tempfile::tempdir().unwrap();
+        for child in 0..4 {
+            for sub in ["s0", "s1"] {
+                let dir = tree.path().join(format!("c{child}")).join(sub);
+                fs::create_dir_all(&dir).unwrap();
+                fs::write(dir.join("data"), vec![7u8; 4096]).unwrap();
+            }
+        }
+        let exact = allocated_tree(tree.path());
+        let root = tree.path();
+        let (mut turn, mut replaced) = (0_usize, false);
+        // The first choice is made in the first child probed, after it was
+        // listed. Every `s0` is then replaced by a new directory holding the
+        // same file: the size is unchanged, but that child's listing names the
+        // old `s0`, so following it fails.
+        let replace_then_alternate = &mut |len: usize| {
+            if replaced {
+                turn += 1;
+                turn % len
+            } else {
+                replaced = true;
+                for child in 0..4 {
+                    let parent = root.join(format!("c{child}"));
+                    let fresh = parent.join("s0.new");
+                    fs::create_dir(&fresh).unwrap();
+                    fs::rename(parent.join("s0").join("data"), fresh.join("data")).unwrap();
+                    fs::remove_dir(parent.join("s0")).unwrap();
+                    fs::rename(&fresh, parent.join("s0")).unwrap();
+                }
+                0
+            }
+        };
+        let estimated = estimate(root, replace_then_alternate)
+            .expect("the siblings after the failed probe are still sampled");
+        assert!(replaced);
         let (low, high) = (exact - exact / 10, exact + exact / 10);
         assert!(
             (low..=high).contains(&estimated),
