@@ -3895,6 +3895,7 @@ pub fn collect_active_reference_index_cached(
 }
 
 /// Return the shared process evidence and its original collection start time.
+///
 /// Cache hits preserve that timestamp, so retaining callers cannot extend an
 /// older snapshot's lifetime by starting a second TTL at lookup time.
 #[must_use]

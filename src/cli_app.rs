@@ -31520,7 +31520,7 @@ daemon_rss_hard_limit_bytes = 524288000 # raised once already
         let snapshot = cli_reference_snapshot(&mut slow_cache, &roots, ttl, now, || {
             (
                 ActiveReferenceIndex::empty(),
-                now - ttl - Duration::from_secs(1),
+                now.checked_sub(ttl + Duration::from_secs(1)).unwrap(),
             )
         });
         let summary = snapshot.summary_for_candidate(&candidate, None, ttl);

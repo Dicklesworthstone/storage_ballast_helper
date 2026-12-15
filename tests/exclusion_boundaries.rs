@@ -3,6 +3,7 @@
 
 #![cfg(unix)]
 
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::fs;
 use std::os::unix::fs::symlink;
@@ -419,7 +420,7 @@ fn bounded_streamed_preview_holds_enclosing_scope_when_entries_remain_unseen() {
     fs::write(hidden.join(".sbh-protect"), b"keep").unwrap();
     let registry = ArtifactPatternRegistry::default();
     let engine = ScoringEngine::from_config(&ScoringConfig::default(), 0).without_evidence_ledger();
-    let mut scored_paths = Vec::new();
+    let scored_paths = RefCell::new(Vec::new());
     let preview = CleanupWalk::stream_preview_ranked_bounded(
         preview_config(&root, false),
         ProtectionRegistry::marker_only(),
@@ -428,7 +429,7 @@ fn bounded_streamed_preview_holds_enclosing_scope_when_entries_remain_unseen() {
             time_budget: Duration::from_secs(30),
         },
         |entry| {
-            scored_paths.push(entry.path.clone());
+            scored_paths.borrow_mut().push(entry.path.clone());
             preview_score(entry, &registry, &engine)
         },
         |_, _| true,
@@ -439,7 +440,10 @@ fn bounded_streamed_preview_holds_enclosing_scope_when_entries_remain_unseen() {
     assert_eq!(preview.budget_stop, Some(CleanupWalkStop::EntryLimit));
     assert_eq!(preview.scanned_entries, 1);
     let rows: Vec<_> = preview.rows.collect();
-    assert_eq!(scored_paths, [enclosing.clone()]);
+    assert_eq!(
+        scored_paths.borrow().as_slice(),
+        std::slice::from_ref(&enclosing)
+    );
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].0.path, enclosing);
     assert_eq!(rows[0].2, WalkRejection::Uncovered);
@@ -455,7 +459,7 @@ fn bounded_streamed_preview_with_zero_time_never_calls_the_scorer() {
     cache(&path);
     let registry = ArtifactPatternRegistry::default();
     let engine = ScoringEngine::from_config(&ScoringConfig::default(), 0).without_evidence_ledger();
-    let mut calls = 0;
+    let calls = Cell::new(0);
     let preview = CleanupWalk::stream_preview_ranked_bounded(
         preview_config(&root, true),
         ProtectionRegistry::marker_only(),
@@ -464,7 +468,7 @@ fn bounded_streamed_preview_with_zero_time_never_calls_the_scorer() {
             time_budget: Duration::ZERO,
         },
         |entry| {
-            calls += 1;
+            calls.set(calls.get() + 1);
             preview_score(entry, &registry, &engine)
         },
         |_, _| true,
@@ -476,7 +480,7 @@ fn bounded_streamed_preview_with_zero_time_never_calls_the_scorer() {
     assert_eq!(preview.scanned_entries, 0);
     assert_eq!(preview.opaque_pruned_dirs, 0);
     assert_eq!(preview.rows.count(), 0);
-    assert_eq!(calls, 0);
+    assert_eq!(calls.get(), 0);
     assert_eq!(fs::read(path.join("artifact.bin")).unwrap(), PAYLOAD);
 }
 
@@ -494,13 +498,13 @@ fn bounded_streamed_preview_charges_scoring_time_and_keeps_completed_independent
         max_entries: 32,
         time_budget: Duration::from_secs(1),
     };
-    let mut scored_paths = Vec::new();
+    let scored_paths = RefCell::new(Vec::new());
     let preview = CleanupWalk::stream_preview_ranked_bounded(
         preview_config(&root, true),
         ProtectionRegistry::marker_only(),
         limits,
         |entry| {
-            scored_paths.push(entry.path.clone());
+            scored_paths.borrow_mut().push(entry.path.clone());
             let score = preview_score(entry, &registry, &engine);
             // Consume the entire allowance inside scoring. This is a lower
             // bound on work, not an assertion about scheduler responsiveness.
@@ -517,12 +521,12 @@ fn bounded_streamed_preview_charges_scoring_time_and_keeps_completed_independent
     assert_eq!(preview.opaque_pruned_dirs, 1);
     let rows: Vec<_> = preview.rows.collect();
     assert_eq!(
-        scored_paths.len(),
+        scored_paths.borrow().len(),
         1,
         "expired scoring cannot start another candidate"
     );
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].0.path, scored_paths[0]);
+    assert_eq!(rows[0].0.path, scored_paths.borrow()[0]);
     assert_eq!(rows[0].2, WalkRejection::Admitted);
     assert!(!rows[0].0.ledger.summary.is_empty());
     assert!(!rows[0].0.ledger.terms.is_empty());

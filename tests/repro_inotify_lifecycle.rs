@@ -18,11 +18,7 @@ use storage_ballast_helper::scanner::events::{
 };
 use storage_ballast_helper::scanner::index::{ScannerCandidateIndex, ScannerIndexContext};
 
-fn source(
-    root: &Path,
-    budget: usize,
-    now: Instant,
-) -> (ScannerEventSource, EventInvalidation) {
+fn source(root: &Path, budget: usize, now: Instant) -> (ScannerEventSource, EventInvalidation) {
     subscribed(
         EventSourceConfig::from_scanner_config(
             &[root.to_path_buf()],
@@ -42,10 +38,7 @@ fn watch_turn() -> MutexGuard<'static, ()> {
 
 /// Complete the real asynchronous initial installation and return its
 /// invalidation so coverage-gap tests can apply it to their index.
-fn subscribed(
-    config: EventSourceConfig,
-    now: Instant,
-) -> (ScannerEventSource, EventInvalidation) {
+fn subscribed(config: EventSourceConfig, now: Instant) -> (ScannerEventSource, EventInvalidation) {
     let _turn = watch_turn();
     wait_rebuild_exit();
     let mut source = ScannerEventSource::start_at(config, now);
@@ -55,7 +48,11 @@ fn subscribed(
             || reasons.contains("recursive inotify replan failed")
     });
     assert!(startup.requires_index_generation_bump());
-    assert_eq!(source.stats().replans, 0, "initial installation is not a repair");
+    assert_eq!(
+        source.stats().replans,
+        0,
+        "initial installation is not a repair"
+    );
     wait_rebuild_exit();
     (source, startup)
 }
