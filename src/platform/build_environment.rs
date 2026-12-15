@@ -228,23 +228,41 @@ pub fn references_with_layout(
     paths
 }
 
+/// The directory every expansion of a Cargo `build-dir` value lies in, or
+/// `None` when only Cargo can tell. A value without placeholders is returned
+/// whole. Cargo expands `{workspace-path-hash}` to hex digits and a path
+/// separator, so a template whose only placeholders are that one never leaves
+/// the literal directory before its first placeholder:
+/// `/data/build/cargo/{workspace-path-hash}` stays in `/data/build/cargo`.
+/// `{workspace-root}` and `{cargo-cache-home}` can name any directory, and a
+/// process cwd does not establish its workspace, so they stay unresolved.
+/// Never manufacture a literal brace-named path from a template.
+pub fn cargo_build_dir_bound(value: &[u8]) -> Option<&[u8]> {
+    let is_brace = |byte: &u8| *byte == b'{' || *byte == b'}';
+    let Some(first) = value.iter().position(is_brace) else {
+        return Some(value);
+    };
+    let mut rest = &value[first..];
+    while let Some(next) = rest.iter().position(is_brace) {
+        rest = rest[next..].strip_prefix(b"{workspace-path-hash}")?;
+    }
+    let separator = value[..first].iter().rposition(|byte| *byte == b'/')?;
+    // `/{workspace-path-hash}` is bounded only by the root itself.
+    Some(&value[..separator.max(1)])
+}
+
 /// `CARGO_BUILD_BUILD_DIR` names a template only Cargo can expand. Observers
 /// count it as missing evidence, as they do the same template in a config file.
 pub fn unresolved_cargo_build_directory(environ: &[u8]) -> bool {
     nonempty(environ, b"CARGO_BUILD_BUILD_DIR")
-        .is_some_and(|value| value.contains(&b'{') || value.contains(&b'}'))
+        .is_some_and(|value| cargo_build_dir_bound(value).is_none())
 }
 
 fn cargo_build_directory(environ: &[u8], cwd: Option<&Path>) -> Option<PathBuf> {
     let value = nonempty(environ, b"CARGO_BUILD_BUILD_DIR")?;
-    // Cargo expands {workspace-root}, {workspace-path-hash}, and
-    // {cargo-cache-home}. A process cwd does not establish its workspace;
-    // never manufacture a literal brace-named path from an unresolved template.
-    // The child's resolved OUT_DIR/--out-dir remain independent positives.
-    if value.contains(&b'{') || value.contains(&b'}') {
-        return None;
-    }
-    directory(Some(value), cwd)
+    // An unresolved template yields nothing here; the child's resolved
+    // OUT_DIR/--out-dir remain independent positives.
+    directory(Some(cargo_build_dir_bound(value)?), cwd)
 }
 
 fn home_subdir(environ: &[u8], subdir: &str) -> Option<PathBuf> {
@@ -773,9 +791,15 @@ mod tests {
     fn unresolved_cargo_templates_do_not_manufacture_literal_paths() {
         for template in [
             "{workspace-root}/build",
-            "/shared/{workspace-path-hash}",
             "{cargo-cache-home}/build",
             "/shared/{unknown}",
+            // A hash placeholder does not bound a template that also names
+            // the workspace, a stray brace, or no literal directory.
+            "/shared/{workspace-path-hash}/{workspace-root}",
+            "/shared/{workspace-path-hash}}",
+            "/shared/{workspace-path-hash",
+            "objects-{workspace-path-hash}",
+            "{workspace-path-hash}",
         ] {
             let env = format!(
                 "CARGO_BUILD_BUILD_DIR={template}\0CARGO_TARGET_DIR=/final\0OUT_DIR=/resolved-output\0"
@@ -801,6 +825,50 @@ mod tests {
         ] {
             assert!(!unresolved_cargo_build_directory(env));
         }
+    }
+
+    /// Cargo expands `{workspace-path-hash}` to hex digits and a separator, so
+    /// a template with only that placeholder stays inside its literal prefix.
+    /// Treating it as unresolved held every candidate on ts1, whose
+    /// `~/.cargo/config.toml` sets `build-dir = "/data/build/cargo/{workspace-path-hash}"`,
+    /// while any Cargo build ran: sbh at Critical deleted nothing as the disk
+    /// filled to 0 bytes (2026-12-14).
+    #[test]
+    fn workspace_path_hash_templates_resolve_to_their_literal_directory() {
+        for (template, bound) in [
+            (
+                "/data/build/cargo/{workspace-path-hash}",
+                "/data/build/cargo",
+            ),
+            ("/shared/{workspace-path-hash}/objects", "/shared"),
+            ("/shared/pre-{workspace-path-hash}-post", "/shared"),
+            (
+                "/shared/{workspace-path-hash}/{workspace-path-hash}",
+                "/shared",
+            ),
+            ("/{workspace-path-hash}", "/"),
+            ("objects/{workspace-path-hash}", "objects"),
+            ("/literal", "/literal"),
+        ] {
+            assert_eq!(
+                cargo_build_dir_bound(template.as_bytes()),
+                Some(bound.as_bytes()),
+                "{template}"
+            );
+        }
+        let env = b"CARGO_BUILD_BUILD_DIR=/data/build/cargo/{workspace-path-hash}\0CARGO_TARGET_DIR=/final\0";
+        assert!(!unresolved_cargo_build_directory(env));
+        for layout in [CacheLayout::Linux, CacheLayout::MacOs] {
+            assert_eq!(
+                references_with_layout(layout, Tool::Rust, env, Some(Path::new("/project"))),
+                paths(&["/final", "/data/build/cargo"])
+            );
+        }
+        let relative = b"CARGO_BUILD_BUILD_DIR=objects/{workspace-path-hash}\0";
+        assert_eq!(
+            references(Tool::Rust, relative, Some(Path::new("/project"))),
+            paths(&["/project/objects"])
+        );
     }
 
     #[test]

@@ -14,6 +14,8 @@ use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
+use super::build_environment;
+
 mod default_outputs;
 
 const FILE_BYTES: usize = 64 * 1024;
@@ -496,11 +498,20 @@ fn parse(raw: &[u8]) -> Option<Parsed> {
             parsed.target_override = build.get("target-dir").is_some();
             for key in ["target-dir", "build-dir"] {
                 if let Some(value) = build.get(key) {
-                    if let Some(value) = value.as_str().filter(|value| {
-                        !value.is_empty()
-                            && value.len() <= MAX_PATH_BYTES
-                            && !(key == "build-dir" && (value.contains('{') || value.contains('}')))
-                    }) {
+                    if let Some(value) = value
+                        .as_str()
+                        .filter(|value| !value.is_empty() && value.len() <= MAX_PATH_BYTES)
+                        .and_then(|value| {
+                            if key == "build-dir" {
+                                // A template resolves to the directory every
+                                // expansion lies in, or not at all.
+                                build_environment::cargo_build_dir_bound(value.as_bytes())
+                                    .map(|bound| &value[..bound.len()])
+                            } else {
+                                Some(value)
+                            }
+                        })
+                    {
                         parsed.destinations.push(value.to_owned());
                     } else {
                         parsed.incomplete = true;
@@ -1112,6 +1123,62 @@ mod tests {
         assert!(
             files.reads.len() - before < 16,
             "a cycle must not repeat I/O"
+        );
+    }
+
+    /// ts1's `~/.cargo/config.toml` sets this template. Read as unresolved, it
+    /// left every running Cargo build's observation incomplete, so sbh held
+    /// every candidate while the disk filled (2026-12-14). Every expansion lies
+    /// in the literal prefix, which is now the observed destination.
+    #[test]
+    fn workspace_path_hash_build_dir_observes_its_literal_directory() {
+        let mut files = Files::default();
+        files.put("/work/project/Cargo.toml", "[workspace]");
+        files.put(
+            "/work/project/.cargo/config.toml",
+            "[build]\nbuild-dir = '/data/build/cargo/{workspace-path-hash}'",
+        );
+        let found = files.observe(&mut Resolver::default(), ARGV, b"");
+        assert!(found.complete, "{:?}", found.incomplete);
+        assert!(
+            found
+                .directories
+                .contains(&PathBuf::from("/data/build/cargo")),
+            "{:?}",
+            found.directories
+        );
+        assert!(
+            found
+                .directories
+                .iter()
+                .all(|path| !path.to_string_lossy().contains('{')),
+            "{:?}",
+            found.directories
+        );
+
+        let found = Resolver::default().observe(
+            b"cargo\0--config=build.build-dir='/inline/{workspace-path-hash}'\0",
+            b"HOME=/home/builder\0",
+            Some(Path::new("/work")),
+            Some(1000),
+            |_, _| Err(io::ErrorKind::NotFound.into()),
+        );
+        assert!(found.complete, "{:?}", found.incomplete);
+        assert!(
+            found.directories.contains(&PathBuf::from("/inline")),
+            "{:?}",
+            found.directories
+        );
+
+        let mut files = Files::default();
+        files.put(
+            "/work/project/.cargo/config.toml",
+            "[build]\nbuild-dir = '/data/{workspace-path-hash}/{workspace-root}'",
+        );
+        let found = files.observe(&mut Resolver::default(), ARGV, b"");
+        assert!(
+            !found.complete,
+            "a workspace-root placeholder stays unresolved"
         );
     }
 
