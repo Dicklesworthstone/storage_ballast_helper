@@ -379,9 +379,19 @@ impl ScanBackoff {
         }
         if from_events {
             let base = Duration::from_secs(interval_secs.max(1));
-            return self
+            if self
                 .last_empty_at
-                .is_some_and(|last| now.saturating_duration_since(last) < base);
+                .is_some_and(|last| now.saturating_duration_since(last) < base)
+            {
+                return true;
+            }
+            // A dirty-root event pass waits only the base interval. An event
+            // pass that walks every root (Orange and above) is a full walk and
+            // is paced like one: waiting only the base interval re-walked a
+            // barren tree every ~90 s at Critical for days (hz3, 2026-12-14).
+            if !walks_every_root {
+                return false;
+            }
         }
         if walks_every_root {
             return empty_pass_cooldown_active(
@@ -1087,6 +1097,61 @@ mod tests {
         assert_eq!(state.full_walk_consecutive_empty(), 4);
         assert!(state.cooldown_active(&orange, false, true, 5, at(120)));
         assert!(!state.cooldown_active(&orange, false, true, 5, at(131)));
+    }
+
+    /// An event pass at Orange and above walks every root, so the full-walk
+    /// backoff paces it. Before, it waited only the base interval: hz3 at
+    /// Critical re-walked its whole tree every ~96 s, 1,526 empty passes in a
+    /// row, and every pressured host did 9 to 146 empty full walks an hour.
+    #[test]
+    fn event_passes_that_walk_every_root_keep_the_full_walk_backoff() {
+        let start = Instant::now();
+        let at = |secs: u64| start + Duration::from_secs(secs);
+        for (level, release_secs) in [
+            (PressureLevel::Orange, 32 * 90),
+            (PressureLevel::Red, 300),
+            (PressureLevel::Critical, 300),
+        ] {
+            let mut backoffs = ScanBackoffs::default();
+            let scan = request("/fixture", level);
+            let state = backoffs.for_request(&scan, start);
+            for _ in 0..6 {
+                state.record_empty(false, level, true, start);
+            }
+            state.last_pass_level = Some(level);
+            assert!(
+                state.cooldown_active(&scan, true, true, 90, at(91)),
+                "{level:?}: an event full walk waits out the full-walk backoff"
+            );
+            assert!(
+                state.cooldown_active(&scan, true, true, 90, at(release_secs - 1)),
+                "{level:?}"
+            );
+            assert!(
+                !state.cooldown_active(&scan, true, true, 90, at(release_secs + 1)),
+                "{level:?}: released at the capped full-walk cooldown"
+            );
+            assert!(
+                !state.cooldown_active(&scan, true, false, 90, at(91)),
+                "{level:?}: a dirty-root event pass still waits only the base interval"
+            );
+        }
+    }
+
+    /// An event full walk waits at least the base interval even while Red or
+    /// Critical would let a pressure-driven pass skip pacing.
+    #[test]
+    fn event_full_walks_still_wait_the_base_interval_under_rising_danger() {
+        let start = Instant::now();
+        let mut backoffs = ScanBackoffs::default();
+        let critical = request("/fixture", PressureLevel::Critical);
+        let state = backoffs.for_request(&critical, start);
+        state.record_empty(false, PressureLevel::Critical, true, start);
+        let soon = start + Duration::from_secs(30);
+        assert!(!state.cooldown_active(&critical, false, true, 90, soon));
+        assert!(state.cooldown_active(&critical, true, true, 90, soon));
+        let later = start + Duration::from_secs(91);
+        assert!(!state.cooldown_active(&critical, true, true, 90, later));
     }
 
     /// Terminal idle at Red is reached by empty full walks, not by dirty-root passes.

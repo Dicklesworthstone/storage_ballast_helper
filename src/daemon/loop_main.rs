@@ -1708,20 +1708,31 @@ fn empty_pass_cooldown_active(
     {
         return false;
     }
-    let cooldown = if request.pressure_level >= PressureLevel::Red {
-        if consecutive_empty_passes < TERMINAL_IDLE_EMPTY_PASSES {
-            // Rising danger overrides pacing while a rescan can still
-            // plausibly make progress.
-            return false;
-        }
-        // Terminal idle: nothing was reclaimable for several passes in a row.
-        // Keep pacing even under Red/Critical, but wake on a shorter timer
-        // than the fully backed-off interval.
+    if request.pressure_level >= PressureLevel::Red
+        && consecutive_empty_passes < TERMINAL_IDLE_EMPTY_PASSES
+    {
+        // Rising danger overrides pacing while a rescan can still
+        // plausibly make progress.
+        return false;
+    }
+    let cooldown =
+        terminal_idle_rescan_wait(cooldown, request.pressure_level, consecutive_empty_passes);
+    last_empty_pass_at.is_some_and(|last| now.duration_since(last) < cooldown)
+}
+
+/// The cooldown an empty streak actually waits. Terminal idle at Red/Critical
+/// (nothing reclaimable for several passes in a row) keeps pacing, but wakes on
+/// a shorter timer than the fully backed-off interval.
+fn terminal_idle_rescan_wait(
+    cooldown: Duration,
+    level: PressureLevel,
+    consecutive_empty_passes: u32,
+) -> Duration {
+    if level >= PressureLevel::Red && consecutive_empty_passes >= TERMINAL_IDLE_EMPTY_PASSES {
         cooldown.min(TERMINAL_IDLE_PRESSURED_RESCAN_CAP)
     } else {
         cooldown
-    };
-    last_empty_pass_at.is_some_and(|last| now.duration_since(last) < cooldown)
+    }
 }
 
 /// A pressure-driven request at a higher level than the last completed pass:
@@ -19898,15 +19909,21 @@ fn scanner_thread_main(
                     walked_every_root,
                     Instant::now(),
                 );
-                let next_secs = backoff
-                    .cooldown(current_scanner_config.min_rescan_interval_secs)
-                    .as_secs();
+                let consecutive_empty_passes = backoff.consecutive_empty();
+                let next_secs = terminal_idle_rescan_wait(
+                    backoff.cooldown(current_scanner_config.min_rescan_interval_secs),
+                    request_level,
+                    consecutive_empty_passes,
+                )
+                .as_secs();
                 if next_secs > 0 {
-                    let consecutive_empty_passes = backoff.consecutive_empty();
                     let full_walks = backoff.full_walk_consecutive_empty();
-                    let full_walk_secs = backoff
-                        .full_walk_cooldown(current_scanner_config.min_rescan_interval_secs)
-                        .as_secs();
+                    let full_walk_secs = terminal_idle_rescan_wait(
+                        backoff.full_walk_cooldown(current_scanner_config.min_rescan_interval_secs),
+                        request_level,
+                        full_walks,
+                    )
+                    .as_secs();
                     let scope = if walked_every_root {
                         "full walk"
                     } else {
