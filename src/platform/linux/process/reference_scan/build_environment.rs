@@ -105,10 +105,13 @@ pub(super) fn sweep(proc: &impl ProcAccess, proc_root: &Path, limits: Limits) ->
         } else {
             proc.link(&process.join("cwd")).ok()
         };
-        let paths = if matches!(tool, Tool::Go | Tool::Compiler) {
+        let (argv, paths) = if matches!(tool, Tool::Go | Tool::Compiler) {
             // The shared invocation parser has no CLI destinations for these
             // families yet. Do not add a proc read that supplies no evidence.
-            build_environment::references(tool, &environ, cwd.as_deref())
+            (
+                Vec::new(),
+                build_environment::references(tool, &environ, cwd.as_deref()),
+            )
         } else {
             let argv = metadata(
                 &mut sweep,
@@ -167,9 +170,16 @@ pub(super) fn sweep(proc: &impl ProcAccess, proc_root: &Path, limits: Limits) ->
                     }
                 }
             }
-            paths
+            (argv, paths)
         };
-        if tool == Tool::Rust && build_environment::unresolved_cargo_build_directory(&environ) {
+        if tool == Tool::Rust
+            && !cargo_config::is_cargo(&argv)
+            && build_invocation::has_unresolved_rust_child_build_dir(
+                &argv,
+                &environ,
+                cwd.as_deref(),
+            )
+        {
             result.missing(
                 pid,
                 "environ",
@@ -926,5 +936,60 @@ mod tests {
                 (fixture.pid, PathBuf::from("/intermediate"))
             ]
         );
+    }
+
+    #[test]
+    fn workspace_root_env_template_resolves_for_cargo_and_concrete_rustc_children() {
+        let fixture = Fixture::new();
+        fs::write(fixture.root.join("Cargo.toml"), "[workspace]\n").unwrap();
+        let expected_build_dir = fixture.root.join("target/e2e-build/main");
+        let rustc_out = expected_build_dir.join("debug/deps");
+
+        // Parent cargo-rch-real with CARGO_BUILD_BUILD_DIR={workspace-root}/...
+        fixture.install(
+            fixture.pid,
+            "cargo-rch-real",
+            b"HOME=/builder\0CARGO_BUILD_BUILD_DIR={workspace-root}/target/e2e-build/main\0",
+            b"cargo-rch-real\0test\0--locked\0",
+        );
+        // Child rustc inherits CARGO_BUILD_BUILD_DIR but carries concrete --out-dir.
+        let child_pid = fixture.pid + 1;
+        fixture.install(
+            child_pid,
+            "rustc",
+            b"HOME=/builder\0CARGO_BUILD_BUILD_DIR={workspace-root}/target/e2e-build/main\0",
+            format!("rustc\0lib.rs\0--out-dir={}\0", rustc_out.display()).as_bytes(),
+        );
+        let found = fixture.collect(&NativeProc);
+        assert!(
+            found.complete,
+            "{:?}",
+            found.denied.as_ref().map(|d| d.error.to_string())
+        );
+        assert!(
+            found
+                .directories
+                .contains(&(fixture.pid, expected_build_dir)),
+            "{:?}",
+            found.directories
+        );
+        assert!(
+            found.directories.contains(&(child_pid, rustc_out)),
+            "{:?}",
+            found.directories
+        );
+
+        // A bare rustc child without --out-dir / -C incremental / OUT_DIR still fails closed.
+        let bare_fixture = Fixture::new();
+        fs::write(bare_fixture.root.join("Cargo.toml"), "[workspace]\n").unwrap();
+        bare_fixture.install(
+            bare_fixture.pid,
+            "rustc",
+            b"HOME=/builder\0CARGO_BUILD_BUILD_DIR={workspace-root}/target/e2e-build/main\0",
+            b"rustc\0lib.rs\0",
+        );
+        let bare = bare_fixture.collect(&NativeProc);
+        assert!(!bare.complete);
+        assert_eq!(bare.denied.unwrap().file, "environ");
     }
 }

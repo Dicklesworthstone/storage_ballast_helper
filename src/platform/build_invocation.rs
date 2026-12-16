@@ -59,6 +59,56 @@ pub fn references(
     paths
 }
 
+/// Whether a non-Cargo Rust child process (`rustc`, `rustdoc`, `clippy-driver`,
+/// or a Cargo build script) carries concrete output evidence (`--out-dir`,
+/// `-C incremental=`, or `OUT_DIR=`) that supersedes an inherited Cargo
+/// `{workspace-root}` / `{cargo-cache-home}` `CARGO_BUILD_BUILD_DIR` template.
+///
+/// Only Cargo expands `CARGO_BUILD_BUILD_DIR`; compiler and build-script
+/// children receive concrete paths from Cargo. Returning `false` when no
+/// concrete output is observed keeps unknown or bare invocations fail-closed.
+#[must_use]
+pub fn rust_child_has_concrete_output(argv: &[u8], environment: &[u8], cwd: Option<&Path>) -> bool {
+    if build_environment::has_resolved_out_dir(environment, cwd) {
+        return true;
+    }
+    let Some(invocation) = invocation(Tool::Rust, argv) else {
+        return false;
+    };
+    matches!(invocation.program, b"rustc" | b"rustdoc" | b"clippy-driver")
+        && (command_directory(&invocation, cwd).is_some()
+            || incremental_directory(&invocation, cwd).is_some())
+}
+
+/// Whether a non-Cargo Rust process's `CARGO_BUILD_BUILD_DIR` value remains
+/// unresolved after checking `{cargo-cache-home}` expansion and concrete child
+/// compiler/build-script outputs (`--out-dir`, `-C incremental=`, `OUT_DIR=`).
+///
+/// Unknown or malformed templates always return `true` (fail closed).
+#[must_use]
+pub fn has_unresolved_rust_child_build_dir(
+    argv: &[u8],
+    environment: &[u8],
+    cwd: Option<&Path>,
+) -> bool {
+    match build_environment::cargo_build_dir_env(environment) {
+        build_environment::CargoBuildDirEnv::Unset
+        | build_environment::CargoBuildDirEnv::Valid(
+            build_environment::CargoBuildDirTemplate::Literal(_),
+        ) => false,
+        build_environment::CargoBuildDirEnv::Valid(
+            build_environment::CargoBuildDirTemplate::CargoCacheHome(_),
+        ) => {
+            build_environment::unresolved_cargo_build_directory_with_cwd(environment, cwd)
+                && !rust_child_has_concrete_output(argv, environment, cwd)
+        }
+        build_environment::CargoBuildDirEnv::Valid(
+            build_environment::CargoBuildDirTemplate::WorkspaceRoot(_),
+        ) => !rust_child_has_concrete_output(argv, environment, cwd),
+        build_environment::CargoBuildDirEnv::Invalid => true,
+    }
+}
+
 // By reference: `slice::split` hands its predicate a `&u8`.
 #[allow(clippy::trivially_copy_pass_by_ref)]
 fn nul(byte: &u8) -> bool {

@@ -16,6 +16,8 @@ use std::ffi::OsString;
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 
+const MAX_PATH_BYTES: usize = 8192;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tool {
     Rust,
@@ -228,15 +230,79 @@ pub fn references_with_layout(
     paths
 }
 
+/// Parsed Cargo `build.build-dir` / `CARGO_BUILD_BUILD_DIR` template.
+///
+/// Only templates whose expansion is provably bounded by a known base
+/// directory are accepted; arbitrary or misplaced placeholders return `None`
+/// so observers fail closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CargoBuildDirTemplate<'a> {
+    /// Already bounded to a literal directory (no placeholders, or only
+    /// `{workspace-path-hash}` after a literal `/` prefix).
+    Literal(&'a [u8]),
+    /// Starts with `{workspace-root}` followed by an optional relative suffix
+    /// bounded before any `{workspace-path-hash}`.
+    WorkspaceRoot(&'a [u8]),
+    /// Starts with `{cargo-cache-home}` followed by an optional relative suffix
+    /// bounded before any `{workspace-path-hash}`.
+    CargoCacheHome(&'a [u8]),
+}
+
+fn bounded_template_suffix(after: &[u8]) -> Option<&[u8]> {
+    if after.is_empty() {
+        return Some(b"");
+    }
+    let rest = after.strip_prefix(b"/")?;
+    if rest.is_empty() || rest.starts_with(b"/") {
+        return None;
+    }
+    let is_brace = |byte: &u8| *byte == b'{' || *byte == b'}';
+    let Some(first) = rest.iter().position(is_brace) else {
+        return Some(rest);
+    };
+    let mut tail = &rest[first..];
+    while let Some(next) = tail.iter().position(is_brace) {
+        tail = tail[next..].strip_prefix(b"{workspace-path-hash}")?;
+    }
+    // Everything before the last '/' preceding the first `{workspace-path-hash}`
+    // stays a fixed subdirectory under the placeholder root; if no '/' precedes
+    // it, the placeholder root itself bounds every expansion.
+    let bound = rest[..first]
+        .iter()
+        .rposition(|byte| *byte == b'/')
+        .map_or(&b""[..], |separator| &rest[..separator]);
+    Some(bound)
+}
+
+/// Parse a Cargo `build-dir` value into either a literal bound or a recognized
+/// root-anchored template (`{workspace-root}` or `{cargo-cache-home}`).
+#[must_use]
+pub fn parse_cargo_build_dir_template(value: &[u8]) -> Option<CargoBuildDirTemplate<'_>> {
+    if value.is_empty() {
+        return None;
+    }
+    if let Some(bound) = cargo_build_dir_bound(value) {
+        return Some(CargoBuildDirTemplate::Literal(bound));
+    }
+    if let Some(after) = value.strip_prefix(b"{workspace-root}") {
+        return bounded_template_suffix(after).map(CargoBuildDirTemplate::WorkspaceRoot);
+    }
+    if let Some(after) = value.strip_prefix(b"{cargo-cache-home}") {
+        return bounded_template_suffix(after).map(CargoBuildDirTemplate::CargoCacheHome);
+    }
+    None
+}
+
 /// The directory every expansion of a Cargo `build-dir` value lies in, or
 /// `None` when only Cargo can tell. A value without placeholders is returned
 /// whole. Cargo expands `{workspace-path-hash}` to hex digits and a path
 /// separator, so a template whose only placeholders are that one never leaves
 /// the literal directory before its first placeholder:
 /// `/data/build/cargo/{workspace-path-hash}` stays in `/data/build/cargo`.
-/// `{workspace-root}` and `{cargo-cache-home}` can name any directory, and a
-/// process cwd does not establish its workspace, so they stay unresolved.
-/// Never manufacture a literal brace-named path from a template.
+/// `{workspace-root}` and `{cargo-cache-home}` require caller context (manifest
+/// discovery or Cargo home), so `cargo_build_dir_bound` leaves them to
+/// [`parse_cargo_build_dir_template`]. Never manufacture a literal brace-named
+/// path from a template.
 pub fn cargo_build_dir_bound(value: &[u8]) -> Option<&[u8]> {
     let is_brace = |byte: &u8| *byte == b'{' || *byte == b'}';
     let Some(first) = value.iter().position(is_brace) else {
@@ -251,18 +317,99 @@ pub fn cargo_build_dir_bound(value: &[u8]) -> Option<&[u8]> {
     Some(&value[..separator.max(1)])
 }
 
-/// `CARGO_BUILD_BUILD_DIR` names a template only Cargo can expand. Observers
-/// count it as missing evidence, as they do the same template in a config file.
+/// Resolve Cargo's `{cargo-cache-home}` directory from process environment:
+/// `CARGO_HOME`, or `$HOME/.cargo` when the environment is complete.
+#[must_use]
+pub fn cargo_cache_home(environ: &[u8], cwd: Option<&Path>) -> Option<PathBuf> {
+    if let Some(home) = nonempty(environ, b"CARGO_HOME") {
+        return directory(Some(home), cwd);
+    }
+    if environ.ends_with(b"\0") {
+        return directory(nonempty(environ, b"HOME"), cwd).map(|home| home.join(".cargo"));
+    }
+    None
+}
+
+/// Observed state of `CARGO_BUILD_BUILD_DIR` in a process environment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CargoBuildDirEnv<'a> {
+    /// Unset or empty.
+    Unset,
+    /// Set to a recognized literal or root-anchored template.
+    Valid(CargoBuildDirTemplate<'a>),
+    /// Set to a template with unrecognized or misplaced placeholders.
+    Invalid,
+}
+
+/// Inspect `CARGO_BUILD_BUILD_DIR` in the process environment.
+#[must_use]
+pub fn cargo_build_dir_env(environ: &[u8]) -> CargoBuildDirEnv<'_> {
+    let Some(value) = nonempty(environ, b"CARGO_BUILD_BUILD_DIR") else {
+        return CargoBuildDirEnv::Unset;
+    };
+    parse_cargo_build_dir_template(value).map_or(CargoBuildDirEnv::Invalid, CargoBuildDirEnv::Valid)
+}
+
+/// Whether `OUT_DIR` in the process environment yields a usable concrete
+/// directory (as Cargo supplies to build-script children).
+#[must_use]
+pub fn has_resolved_out_dir(environ: &[u8], cwd: Option<&Path>) -> bool {
+    directory(nonempty(environ, b"OUT_DIR"), cwd).is_some()
+}
+
+/// `CARGO_BUILD_BUILD_DIR` names a template that cannot be resolved from the
+/// process environment alone.
+#[cfg(test)]
 pub fn unresolved_cargo_build_directory(environ: &[u8]) -> bool {
-    nonempty(environ, b"CARGO_BUILD_BUILD_DIR")
-        .is_some_and(|value| cargo_build_dir_bound(value).is_none())
+    unresolved_cargo_build_directory_with_cwd(environ, None)
+}
+
+/// Like [`unresolved_cargo_build_directory`], also resolving `{cargo-cache-home}`
+/// when `CARGO_HOME` or `HOME` is usable with `cwd`.
+pub fn unresolved_cargo_build_directory_with_cwd(environ: &[u8], cwd: Option<&Path>) -> bool {
+    let Some(value) = nonempty(environ, b"CARGO_BUILD_BUILD_DIR") else {
+        return false;
+    };
+    match parse_cargo_build_dir_template(value) {
+        Some(CargoBuildDirTemplate::Literal(_)) => false,
+        Some(CargoBuildDirTemplate::CargoCacheHome(suffix)) => {
+            join_template_suffix(cargo_cache_home(environ, cwd), suffix).is_none()
+        }
+        Some(CargoBuildDirTemplate::WorkspaceRoot(_)) | None => true,
+    }
+}
+
+fn join_template_suffix(base: Option<PathBuf>, suffix: &[u8]) -> Option<PathBuf> {
+    let base = base?;
+    if !base.is_absolute() {
+        return None;
+    }
+    let path = if suffix.is_empty() {
+        base
+    } else {
+        if suffix.len() > MAX_PATH_BYTES || suffix.starts_with(b"/") {
+            return None;
+        }
+        let suffix_path = PathBuf::from(OsString::from_vec(suffix.to_vec()));
+        if suffix_path.is_absolute() {
+            return None;
+        }
+        base.join(suffix_path)
+    };
+    (path.as_os_str().as_encoded_bytes().len() <= MAX_PATH_BYTES).then_some(path)
 }
 
 fn cargo_build_directory(environ: &[u8], cwd: Option<&Path>) -> Option<PathBuf> {
     let value = nonempty(environ, b"CARGO_BUILD_BUILD_DIR")?;
     // An unresolved template yields nothing here; the child's resolved
     // OUT_DIR/--out-dir remain independent positives.
-    directory(Some(cargo_build_dir_bound(value)?), cwd)
+    match parse_cargo_build_dir_template(value)? {
+        CargoBuildDirTemplate::Literal(bound) => directory(Some(bound), cwd),
+        CargoBuildDirTemplate::CargoCacheHome(suffix) => {
+            join_template_suffix(cargo_cache_home(environ, cwd), suffix)
+        }
+        CargoBuildDirTemplate::WorkspaceRoot(_) => None,
+    }
 }
 
 fn home_subdir(environ: &[u8], subdir: &str) -> Option<PathBuf> {

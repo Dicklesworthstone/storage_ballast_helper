@@ -2,8 +2,8 @@
 //!
 //! This is a deny-only observer, not Cargo's configuration evaluator. Retain
 //! destinations from all observed layers rather than guessing which override
-//! wins. Never run Cargo, evaluate aliases, expand workspace templates, or read
-//! this process's HOME. Only an identified Cargo invocation enters this module.
+//! wins. Never run Cargo, evaluate aliases, or read this process's HOME. Only
+//! an identified Cargo invocation enters this module.
 //! The cache lives for one process sweep: neither absence nor a destination is
 //! remembered across sweeps. Observations are not atomic filesystem snapshots.
 
@@ -14,7 +14,7 @@ use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use super::build_environment;
+use super::build_environment::{self, CargoBuildDirEnv, CargoBuildDirTemplate};
 
 mod default_outputs;
 
@@ -48,6 +48,8 @@ struct Include {
 #[derive(Clone, Default)]
 struct Parsed {
     destinations: Vec<String>,
+    workspace_build_dirs: Vec<String>,
+    cache_home_build_dirs: Vec<String>,
     includes: Vec<Include>,
     incomplete: bool,
     target_override: bool,
@@ -73,12 +75,28 @@ pub struct Resolver {
     passwd: Option<Vec<u8>>,
 }
 
+enum CachedCargoHome {
+    Unchecked,
+    Known(PathBuf),
+    Unknown,
+}
+
 struct Observation {
     paths: BTreeSet<PathBuf>,
     complete: bool,
     reason: Option<String>,
     visits: usize,
     target_override: bool,
+    workspace_roots: Option<Vec<PathBuf>>,
+    cargo_home: CachedCargoHome,
+}
+
+#[derive(Clone, Copy)]
+struct ObserveContext<'a> {
+    argv: &'a [u8],
+    environment: &'a [u8],
+    cwd: Option<&'a Path>,
+    uid: Option<u32>,
 }
 
 impl Observation {
@@ -88,6 +106,18 @@ impl Observation {
         self.complete = false;
         if self.reason.is_none() {
             self.reason = Some(reason.to_string());
+        }
+    }
+
+    fn insert_path(&mut self, path: PathBuf) {
+        if path.as_os_str().as_encoded_bytes().len() > MAX_PATH_BYTES {
+            self.incomplete("a configured output directory is too long");
+        } else if !self.paths.contains(&path) && self.paths.len() >= MAX_DESTINATIONS {
+            self.incomplete(format_args!(
+                "more than {MAX_DESTINATIONS} configured output directories"
+            ));
+        } else {
+            self.paths.insert(path);
         }
     }
 
@@ -106,15 +136,28 @@ impl Observation {
             self.incomplete("a relative configured output directory has no absolute base");
             return;
         };
-        if path.as_os_str().as_encoded_bytes().len() > MAX_PATH_BYTES {
-            self.incomplete("a configured output directory is too long");
-        } else if !self.paths.contains(&path) && self.paths.len() >= MAX_DESTINATIONS {
-            self.incomplete(format_args!(
-                "more than {MAX_DESTINATIONS} configured output directories"
-            ));
-        } else {
-            self.paths.insert(path);
+        self.insert_path(path);
+    }
+
+    fn add_template_suffix(&mut self, base: &Path, suffix: &[u8]) {
+        if !base.is_absolute() {
+            self.incomplete("a resolved template base is not an absolute path");
+            return;
         }
+        if suffix.is_empty() {
+            self.insert_path(base.to_path_buf());
+            return;
+        }
+        if suffix.len() > MAX_PATH_BYTES || suffix.starts_with(b"/") {
+            self.incomplete("a configured template suffix is invalid or too long");
+            return;
+        }
+        let suffix_path = PathBuf::from(std::ffi::OsString::from_vec(suffix.to_vec()));
+        if suffix_path.is_absolute() {
+            self.incomplete("a configured template suffix is not relative");
+            return;
+        }
+        self.insert_path(base.join(suffix_path));
     }
 }
 
@@ -154,6 +197,8 @@ impl Resolver {
             target_override: [b"CARGO_TARGET_DIR".as_slice(), b"CARGO_BUILD_TARGET_DIR"]
                 .iter()
                 .any(|key| env_value(environment, key).is_some_and(|value| !value.is_empty())),
+            workspace_roots: None,
+            cargo_home: CachedCargoHome::Unchecked,
         };
         if !is_cargo(argv) {
             return Evidence {
@@ -163,6 +208,12 @@ impl Resolver {
             };
         }
         let cwd = cwd.filter(|path| path.is_absolute());
+        let ctx = ObserveContext {
+            argv,
+            environment,
+            cwd,
+            uid,
+        };
         if let Some(cwd) = cwd {
             for (index, directory) in cwd.ancestors().enumerate() {
                 if index >= MAX_ANCESTORS {
@@ -171,38 +222,43 @@ impl Resolver {
                     ));
                     break;
                 }
-                self.directory(&directory.join(".cargo"), &mut observation, &mut read);
+                self.directory(&directory.join(".cargo"), ctx, &mut observation, &mut read);
             }
         } else {
             observation.incomplete("the working directory is unknown");
         }
         // Complete explicit environment entries remain useful even if a later
         // entry was truncated. Defaults require the complete environment.
-        let home = env_value(environment, b"CARGO_HOME").filter(|value| !value.is_empty());
+        let home = self.resolve_cargo_home(ctx, &mut observation, &mut read, true);
         if let Some(home) = home {
-            if let Some(home) = byte_path(home, cwd) {
-                self.directory(&home, &mut observation, &mut read);
-            } else {
-                observation.incomplete("CARGO_HOME is not a usable path");
-            }
-        } else if environment.is_empty() || environment.ends_with(b"\0") {
-            // Cargo's home without CARGO_HOME: HOME as given (relative to the
-            // working directory), or the account's passwd home when HOME is
-            // unset or empty, as for a systemd unit or `env -i` (bd-ny5j #2).
-            let home = env_value(environment, b"HOME")
-                .filter(|home| !home.is_empty())
-                .map_or_else(
-                    || uid.and_then(|uid| self.account_home(uid, &mut read)),
-                    |home| byte_path(home, cwd),
+            self.directory(&home, ctx, &mut observation, &mut read);
+        }
+        self.command_line(ctx, &mut observation, &mut read);
+        match build_environment::cargo_build_dir_env(environment) {
+            CargoBuildDirEnv::Unset
+            | CargoBuildDirEnv::Valid(CargoBuildDirTemplate::Literal(_)) => {}
+            CargoBuildDirEnv::Valid(CargoBuildDirTemplate::WorkspaceRoot(suffix)) => {
+                self.expand_workspace_template(
+                    suffix,
+                    "CARGO_BUILD_BUILD_DIR template is unresolved",
+                    ctx,
+                    &mut observation,
+                    &mut read,
                 );
-            match home {
-                Some(home) => self.directory(&home.join(".cargo"), &mut observation, &mut read),
-                None => observation.incomplete(
-                    "Cargo's home is unknown: no usable HOME and no passwd home for the real uid",
-                ),
+            }
+            CargoBuildDirEnv::Valid(CargoBuildDirTemplate::CargoCacheHome(suffix)) => {
+                self.expand_cache_home_template(
+                    suffix,
+                    "CARGO_BUILD_BUILD_DIR template is unresolved",
+                    ctx,
+                    &mut observation,
+                    &mut read,
+                );
+            }
+            CargoBuildDirEnv::Invalid => {
+                observation.incomplete("CARGO_BUILD_BUILD_DIR template is unresolved");
             }
         }
-        self.command_line(argv, cwd, &mut observation, &mut read);
         // Resolve the manifest's default output scope before the first
         // compiler child or artifact exists. An observed target override
         // suppresses that default; an independent build-dir override does not.
@@ -218,6 +274,110 @@ impl Resolver {
             complete: observation.complete,
             incomplete: observation.reason,
         }
+    }
+
+    fn resolve_cargo_home(
+        &mut self,
+        ctx: ObserveContext<'_>,
+        observation: &mut Observation,
+        read: &mut impl FnMut(&Path, usize) -> io::Result<Vec<u8>>,
+        record_missing: bool,
+    ) -> Option<PathBuf> {
+        match &observation.cargo_home {
+            CachedCargoHome::Known(path) => return Some(path.clone()),
+            CachedCargoHome::Unknown => return None,
+            CachedCargoHome::Unchecked => {}
+        }
+        let resolved = if let Some(home) =
+            env_value(ctx.environment, b"CARGO_HOME").filter(|v| !v.is_empty())
+        {
+            byte_path(home, ctx.cwd).map_or_else(
+                || {
+                    if record_missing {
+                        observation.incomplete("CARGO_HOME is not a usable path");
+                    }
+                    None
+                },
+                Some,
+            )
+        } else if ctx.environment.is_empty() || ctx.environment.ends_with(b"\0") {
+            // Cargo's home without CARGO_HOME: HOME as given (relative to the
+            // working directory), or the account's passwd home when HOME is
+            // unset or empty, as for a systemd unit or `env -i`.
+            let home = env_value(ctx.environment, b"HOME")
+                .filter(|home| !home.is_empty())
+                .map_or_else(
+                    || ctx.uid.and_then(|uid| self.account_home(uid, read)),
+                    |home| byte_path(home, ctx.cwd),
+                );
+            home.map_or_else(
+                || {
+                    if record_missing {
+                        observation.incomplete(
+                                "Cargo's home is unknown: no usable HOME and no passwd home for the real uid",
+                            );
+                    }
+                    None
+                },
+                |home| Some(home.join(".cargo")),
+            )
+        } else {
+            None
+        };
+        if let Some(path) = &resolved {
+            observation.cargo_home = CachedCargoHome::Known(path.clone());
+        } else if record_missing {
+            observation.cargo_home = CachedCargoHome::Unknown;
+        }
+        resolved
+    }
+
+    fn resolve_workspace_roots(
+        &mut self,
+        ctx: ObserveContext<'_>,
+        observation: &mut Observation,
+        read: &mut impl FnMut(&Path, usize) -> io::Result<Vec<u8>>,
+    ) -> Vec<PathBuf> {
+        if let Some(cached) = &observation.workspace_roots {
+            return cached.clone();
+        }
+        let request = default_outputs::workspace_request(ctx.argv);
+        let roots = self.workspace_roots(request, ctx.cwd, observation, read);
+        observation.workspace_roots = Some(roots.clone());
+        roots
+    }
+
+    fn expand_workspace_template(
+        &mut self,
+        suffix: &[u8],
+        unresolved_reason: impl std::fmt::Display,
+        ctx: ObserveContext<'_>,
+        observation: &mut Observation,
+        read: &mut impl FnMut(&Path, usize) -> io::Result<Vec<u8>>,
+    ) {
+        let roots = self.resolve_workspace_roots(ctx, observation, read);
+        if roots.is_empty() {
+            observation.incomplete(unresolved_reason);
+            return;
+        }
+        for root in roots {
+            observation.add_template_suffix(&root, suffix);
+        }
+    }
+
+    fn expand_cache_home_template(
+        &mut self,
+        suffix: &[u8],
+        unresolved_reason: impl std::fmt::Display,
+        ctx: ObserveContext<'_>,
+        observation: &mut Observation,
+        read: &mut impl FnMut(&Path, usize) -> io::Result<Vec<u8>>,
+    ) {
+        let Some(home) = self.resolve_cargo_home(ctx, observation, read, false) else {
+            observation.incomplete(unresolved_reason);
+            return;
+        };
+        observation.add_template_suffix(&home, suffix);
     }
 
     /// The home directory `/etc/passwd` gives `uid`. Accounts known only to
@@ -308,6 +468,7 @@ impl Resolver {
     fn directory(
         &mut self,
         directory: &Path,
+        ctx: ObserveContext<'_>,
         observation: &mut Observation,
         read: &mut impl FnMut(&Path, usize) -> io::Result<Vec<u8>>,
     ) {
@@ -316,10 +477,17 @@ impl Resolver {
         // An unreadable legacy file is not proof of its absence.
         match self.cached(&legacy, read) {
             Cached::Missing => {
-                self.file(&directory.join("config.toml"), true, 0, observation, read);
+                self.file(
+                    &directory.join("config.toml"),
+                    true,
+                    0,
+                    ctx,
+                    observation,
+                    read,
+                );
             }
             Cached::Unavailable(reason) => observation.incomplete(reason),
-            Cached::Present(_) => self.file(&legacy, false, 0, observation, read),
+            Cached::Present(_) => self.file(&legacy, false, 0, ctx, observation, read),
         }
     }
 
@@ -328,6 +496,7 @@ impl Resolver {
         path: &Path,
         optional: bool,
         depth: usize,
+        ctx: ObserveContext<'_>,
         observation: &mut Observation,
         read: &mut impl FnMut(&Path, usize) -> io::Result<Vec<u8>>,
     ) {
@@ -348,15 +517,34 @@ impl Resolver {
                 // File-defined values are relative to TWO levels above the
                 // config file, including files supplied with --config.
                 let base = path.parent().and_then(Path::parent);
+                let unresolved_reason = format!(
+                    "{} has a build directory or include sbh cannot resolve",
+                    path.display()
+                );
                 if parsed.incomplete {
-                    observation.incomplete(format_args!(
-                        "{} has a build directory or include sbh cannot resolve",
-                        path.display()
-                    ));
+                    observation.incomplete(&unresolved_reason);
                 }
                 observation.target_override |= parsed.target_override;
                 for value in parsed.destinations {
                     observation.add(base, &value);
+                }
+                for suffix in parsed.workspace_build_dirs {
+                    self.expand_workspace_template(
+                        suffix.as_bytes(),
+                        &unresolved_reason,
+                        ctx,
+                        observation,
+                        read,
+                    );
+                }
+                for suffix in parsed.cache_home_build_dirs {
+                    self.expand_cache_home_template(
+                        suffix.as_bytes(),
+                        &unresolved_reason,
+                        ctx,
+                        observation,
+                        read,
+                    );
                 }
                 for include in parsed.includes {
                     // Include paths, unlike build paths, are relative to the
@@ -370,7 +558,14 @@ impl Resolver {
                         observation.incomplete("a relative include has no base directory");
                         continue;
                     };
-                    self.file(&included, include.optional, depth + 1, observation, read);
+                    self.file(
+                        &included,
+                        include.optional,
+                        depth + 1,
+                        ctx,
+                        observation,
+                        read,
+                    );
                 }
             }
         }
@@ -378,12 +573,13 @@ impl Resolver {
 
     fn command_line(
         &mut self,
-        argv: &[u8],
-        cwd: Option<&Path>,
+        ctx: ObserveContext<'_>,
         observation: &mut Observation,
         read: &mut impl FnMut(&Path, usize) -> io::Result<Vec<u8>>,
     ) {
-        let mut operands = argv[..argv.len() - 1].split(|byte| *byte == 0).skip(1);
+        let mut operands = ctx.argv[..ctx.argv.len() - 1]
+            .split(|byte| *byte == 0)
+            .skip(1);
         let mut count = 0;
         while let Some(arg) = operands.next() {
             if arg == b"--" {
@@ -416,21 +612,38 @@ impl Resolver {
                 // Inline values are argv bytes: describe, never quote them.
                 match parse(value) {
                     Some(parsed) => {
+                        const INLINE_UNRESOLVED: &str = "an inline --config value has an include or a build directory \
+                             sbh cannot resolve";
                         if parsed.incomplete || !parsed.includes.is_empty() {
-                            observation.incomplete(
-                                "an inline --config value has an include or a build directory \
-                                 sbh cannot resolve",
-                            );
+                            observation.incomplete(INLINE_UNRESOLVED);
                         }
                         observation.target_override |= parsed.target_override;
                         for value in parsed.destinations {
-                            observation.add(cwd, &value);
+                            observation.add(ctx.cwd, &value);
+                        }
+                        for suffix in parsed.workspace_build_dirs {
+                            self.expand_workspace_template(
+                                suffix.as_bytes(),
+                                INLINE_UNRESOLVED,
+                                ctx,
+                                observation,
+                                read,
+                            );
+                        }
+                        for suffix in parsed.cache_home_build_dirs {
+                            self.expand_cache_home_template(
+                                suffix.as_bytes(),
+                                INLINE_UNRESOLVED,
+                                ctx,
+                                observation,
+                                read,
+                            );
                         }
                     }
                     None => observation.incomplete("an inline --config value is not TOML"),
                 }
-            } else if let Some(path) = byte_path(value, cwd) {
-                self.file(&path, false, 0, observation, read);
+            } else if let Some(path) = byte_path(value, ctx.cwd) {
+                self.file(&path, false, 0, ctx, observation, read);
             } else {
                 observation.incomplete("a --config file path is not usable");
             }
@@ -501,18 +714,36 @@ fn parse(raw: &[u8]) -> Option<Parsed> {
                     if let Some(value) = value
                         .as_str()
                         .filter(|value| !value.is_empty() && value.len() <= MAX_PATH_BYTES)
-                        .and_then(|value| {
-                            if key == "build-dir" {
-                                // A template resolves to the directory every
-                                // expansion lies in, or not at all.
-                                build_environment::cargo_build_dir_bound(value.as_bytes())
-                                    .map(|bound| &value[..bound.len()])
-                            } else {
-                                Some(value)
-                            }
-                        })
                     {
-                        parsed.destinations.push(value.to_owned());
+                        if key == "build-dir" {
+                            // A template resolves to the directory every
+                            // expansion lies in (or via observed workspace/cache
+                            // home roots), or fails closed.
+                            match build_environment::parse_cargo_build_dir_template(
+                                value.as_bytes(),
+                            ) {
+                                Some(CargoBuildDirTemplate::Literal(bound)) => {
+                                    parsed.destinations.push(value[..bound.len()].to_owned());
+                                }
+                                Some(CargoBuildDirTemplate::WorkspaceRoot(suffix)) => {
+                                    if let Ok(suffix) = std::str::from_utf8(suffix) {
+                                        parsed.workspace_build_dirs.push(suffix.to_owned());
+                                    } else {
+                                        parsed.incomplete = true;
+                                    }
+                                }
+                                Some(CargoBuildDirTemplate::CargoCacheHome(suffix)) => {
+                                    if let Ok(suffix) = std::str::from_utf8(suffix) {
+                                        parsed.cache_home_build_dirs.push(suffix.to_owned());
+                                    } else {
+                                        parsed.incomplete = true;
+                                    }
+                                }
+                                None => parsed.incomplete = true,
+                            }
+                        } else {
+                            parsed.destinations.push(value.to_owned());
+                        }
                     } else {
                         parsed.incomplete = true;
                     }
@@ -1375,9 +1606,17 @@ mod tests {
             reason: None,
             visits: 0,
             target_override: false,
+            workspace_roots: None,
+            cargo_home: CachedCargoHome::Unchecked,
         };
         let mut resolver = Resolver::default();
-        resolver.file(&path, true, 0, &mut observation, &mut |path, limit| {
+        let ctx = ObserveContext {
+            argv: ARGV,
+            environment: b"",
+            cwd: Some(temp.path()),
+            uid: None,
+        };
+        resolver.file(&path, true, 0, ctx, &mut observation, &mut |path, limit| {
             read_file_with(path, limit, || fs::rename(path, &saved).unwrap())
         });
         assert!(
@@ -1468,5 +1707,165 @@ mod tests {
         assert!(is_pseudo_filesystem(0xde5e_81e4_u32));
         assert!(!is_pseudo_filesystem(0xef53_i64), "ext4");
         assert!(!is_pseudo_filesystem(-1_i64));
+    }
+
+    #[test]
+    fn workspace_root_build_dir_templates_resolve_from_manifest() {
+        // 1. Config-file `{workspace-root}` with an explicit `[workspace]` manifest.
+        let mut files = Files::default();
+        files.put("/work/project/Cargo.toml", "[workspace]");
+        files.put(
+            "/work/project/.cargo/config.toml",
+            "[build]\nbuild-dir = '{workspace-root}/target/e2e-build/main'",
+        );
+        let found = files.observe(&mut Resolver::default(), ARGV, b"HOME=/builder\0");
+        assert!(found.complete, "{:?}", found.incomplete);
+        assert!(
+            found
+                .directories
+                .contains(&PathBuf::from("/work/project/target/e2e-build/main")),
+            "{:?}",
+            found.directories
+        );
+        assert!(
+            found
+                .directories
+                .contains(&PathBuf::from("/work/project/target")),
+            "{:?}",
+            found.directories
+        );
+
+        // 2. Implicit workspace (package under ancestor `[workspace]`) preserves both
+        //    candidate roots as deny-only scopes, including combined `{workspace-path-hash}`.
+        let mut files = Files::default();
+        files.put("/work/Cargo.toml", "[workspace]");
+        files.put("/work/project/Cargo.toml", "[package]\nname='member'");
+        let found = files.observe(
+            &mut Resolver::default(),
+            b"cargo-rch-real\0test\0--target-dir=/final\0",
+            b"HOME=/builder\0CARGO_BUILD_BUILD_DIR={workspace-root}/build/{workspace-path-hash}\0",
+        );
+        assert!(found.complete, "{:?}", found.incomplete);
+        assert!(
+            found.directories.contains(&PathBuf::from("/work/build")),
+            "{:?}",
+            found.directories
+        );
+        assert!(
+            found
+                .directories
+                .contains(&PathBuf::from("/work/project/build")),
+            "{:?}",
+            found.directories
+        );
+
+        // 3. Explicit `--manifest-path` and `package.workspace` move `{workspace-root}`.
+        //    Note: relative `package.workspace` preserves `..` without lexical
+        //    erasure (for symlink safety), so register the exact joined path in
+        //    the in-memory fixture map.
+        let mut files = Files::default();
+        files.put("/elsewhere/crates/sub/../../Cargo.toml", "[workspace]");
+        files.put(
+            "/elsewhere/crates/sub/Cargo.toml",
+            "[package]\nname='sub'\nworkspace='../..'",
+        );
+        let found = files.observe(
+            &mut Resolver::default(),
+            b"cargo\0build\0--manifest-path=/elsewhere/crates/sub/Cargo.toml\0",
+            b"HOME=/builder\0CARGO_BUILD_BUILD_DIR={workspace-root}/target/e2e-build/main\0",
+        );
+        assert!(found.complete, "{:?}", found.incomplete);
+        assert!(
+            found.directories.contains(&PathBuf::from(
+                "/elsewhere/crates/sub/../../target/e2e-build/main"
+            )),
+            "{:?}",
+            found.directories
+        );
+    }
+
+    #[test]
+    fn cargo_cache_home_and_edge_build_dir_templates_fail_closed() {
+        // 1. Relative `cargo -C` fails closed rather than guessing whether chdir ran.
+        let mut files = Files::default();
+        files.put("/work/project/Cargo.toml", "[workspace]");
+        let found = files.observe(
+            &mut Resolver::default(),
+            b"cargo\0-C\0subdir\0build\0",
+            b"HOME=/builder\0CARGO_BUILD_BUILD_DIR={workspace-root}/objects\0",
+        );
+        assert!(!found.complete);
+
+        // 2. Absolute `cargo -C /other` resolves the moved workspace cleanly.
+        let mut files = Files::default();
+        files.put("/other/Cargo.toml", "[workspace]");
+        let found = files.observe(
+            &mut Resolver::default(),
+            b"cargo\0-C\0/other\0build\0",
+            b"HOME=/builder\0CARGO_BUILD_BUILD_DIR={workspace-root}/objects\0",
+        );
+        assert!(found.complete, "{:?}", found.incomplete);
+        assert!(
+            found.directories.contains(&PathBuf::from("/other/objects")),
+            "{:?}",
+            found.directories
+        );
+
+        // 3. Without any manifest, `{workspace-root}` never falls back to cwd alone.
+        let mut files = Files::default();
+        let found = files.observe(
+            &mut Resolver::default(),
+            ARGV,
+            b"HOME=/builder\0CARGO_BUILD_BUILD_DIR={workspace-root}/objects\0",
+        );
+        assert!(!found.complete);
+        assert!(
+            !found
+                .directories
+                .contains(&PathBuf::from("/work/project/objects"))
+        );
+
+        // 4. `{cargo-cache-home}` resolves via CARGO_HOME, HOME/.cargo, or passwd home.
+        let mut files = Files::default();
+        files.put(
+            "/work/project/.cargo/config.toml",
+            "[build]\nbuild-dir = '{cargo-cache-home}/build/{workspace-path-hash}'",
+        );
+        let found = files.observe(
+            &mut Resolver::default(),
+            ARGV,
+            b"CARGO_HOME=/custom-cargo\0",
+        );
+        assert!(found.complete, "{:?}", found.incomplete);
+        assert!(
+            found
+                .directories
+                .contains(&PathBuf::from("/custom-cargo/build")),
+            "{:?}",
+            found.directories
+        );
+        let found_passwd = files.observe(&mut Resolver::default(), ARGV, b"");
+        assert!(found_passwd.complete, "{:?}", found_passwd.incomplete);
+        assert!(
+            found_passwd
+                .directories
+                .contains(&PathBuf::from("/builder/.cargo/build")),
+            "{:?}",
+            found_passwd.directories
+        );
+
+        // 5. Malformed or misplaced placeholders still fail closed.
+        let mut files = Files::default();
+        files.put("/work/project/Cargo.toml", "[workspace]");
+        for bad in [
+            "{workspace-root}//etc",
+            "{workspace-root}/{unknown}",
+            "{cargo-cache-home}suffix",
+            "/data/{workspace-path-hash}/{workspace-root}",
+        ] {
+            let env = format!("HOME=/builder\0CARGO_BUILD_BUILD_DIR={bad}\0");
+            let found = files.observe(&mut Resolver::default(), ARGV, env.as_bytes());
+            assert!(!found.complete, "must fail closed for {bad}");
+        }
     }
 }

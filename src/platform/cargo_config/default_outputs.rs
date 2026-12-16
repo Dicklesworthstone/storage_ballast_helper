@@ -50,48 +50,108 @@ impl Resolver {
         observation: &mut Observation,
         read: &mut impl FnMut(&Path, usize) -> io::Result<Vec<u8>>,
     ) {
+        let roots = self.workspace_roots_for_manifest(request, cwd, observation, read);
+        for root in roots {
+            observation.add(Some(&root), "target");
+        }
+    }
+
+    /// Resolve all candidate Cargo workspace roots (deny-only) for expanding
+    /// `{workspace-root}` templates. Never falls back to `cwd` alone when no
+    /// manifest is observed.
+    pub(super) fn workspace_roots(
+        &mut self,
+        request: WorkspaceRequest<'_>,
+        cwd: Option<&Path>,
+        observation: &mut Observation,
+        read: &mut impl FnMut(&Path, usize) -> io::Result<Vec<u8>>,
+    ) -> Vec<PathBuf> {
+        match request {
+            WorkspaceRequest::Manifest(manifest) => {
+                self.workspace_roots_for_manifest(manifest, cwd, observation, read)
+            }
+            WorkspaceRequest::ChangedDirAbsolute { dir, manifest } => {
+                let mut roots = Vec::new();
+                let target_dir = byte_path(dir, None);
+                if let Some(dir_path) = target_dir.as_deref() {
+                    for root in self.workspace_roots_for_manifest(
+                        manifest,
+                        Some(dir_path),
+                        observation,
+                        read,
+                    ) {
+                        if !roots.contains(&root) {
+                            roots.push(root);
+                        }
+                    }
+                }
+                if cwd.is_some() && cwd != target_dir.as_deref() {
+                    for root in self.workspace_roots_for_manifest(manifest, cwd, observation, read)
+                    {
+                        if !roots.contains(&root) {
+                            roots.push(root);
+                        }
+                    }
+                }
+                roots
+            }
+            WorkspaceRequest::Unresolvable(reason) => {
+                observation.incomplete(reason);
+                Vec::new()
+            }
+        }
+    }
+
+    fn workspace_roots_for_manifest(
+        &mut self,
+        request: ManifestRequest<'_>,
+        cwd: Option<&Path>,
+        observation: &mut Observation,
+        read: &mut impl FnMut(&Path, usize) -> io::Result<Vec<u8>>,
+    ) -> Vec<PathBuf> {
         let selected = if let ManifestRequest::Explicit(explicit) = request {
             let Some(path) = byte_path(explicit, cwd) else {
                 observation.incomplete("--manifest-path is not a usable path");
-                return;
+                return Vec::new();
             };
             match self.cached(&path, read) {
                 Cached::Present(parsed) => Some((path, parsed.manifest)),
                 Cached::Missing => {
                     observation.incomplete(format_args!("{} is missing", path.display()));
-                    return;
+                    return Vec::new();
                 }
                 Cached::Unavailable(reason) => {
                     observation.incomplete(reason);
-                    return;
+                    return Vec::new();
                 }
             }
         } else {
             self.find_manifest(cwd, false, observation, read)
         };
         let Some((path, manifest)) = selected else {
-            return;
+            return Vec::new();
         };
         let Some(directory) = path.parent() else {
             observation.incomplete(format_args!("{} has no directory", path.display()));
-            return;
+            return Vec::new();
         };
         if manifest.invalid || (!manifest.package && !manifest.workspace) {
             observation.incomplete(format_args!(
                 "{} is neither a package nor a workspace manifest sbh can read",
                 path.display()
             ));
-            return;
+            return Vec::new();
         }
+        let mut roots = Vec::new();
         if manifest.workspace {
-            observation.add(Some(directory), "target");
+            roots.push(directory.to_path_buf());
         } else if let Some(external) = manifest.external_workspace {
             let Some(workspace) = byte_path(external.as_bytes(), Some(directory)) else {
                 observation.incomplete(format_args!(
                     "{} names an unusable package.workspace path",
                     path.display()
                 ));
-                return;
+                return Vec::new();
             };
             // Cargo expects this exact directory to be a workspace root,
             // not another member pointing elsewhere. Never follow a cycle.
@@ -100,7 +160,7 @@ impl Resolver {
                 Cached::Present(parsed)
                     if parsed.manifest.workspace && !parsed.manifest.invalid =>
                 {
-                    observation.add(Some(&workspace), "target");
+                    roots.push(workspace);
                 }
                 Cached::Unavailable(reason) => observation.incomplete(reason),
                 _ => observation.incomplete(format_args!(
@@ -110,13 +170,16 @@ impl Resolver {
                 )),
             }
         } else {
-            observation.add(Some(directory), "target");
+            roots.push(directory.to_path_buf());
             if let Some((workspace, _)) =
                 self.find_manifest(directory.parent(), true, observation, read)
+                && let Some(workspace_dir) = workspace.parent()
+                && !roots.iter().any(|existing| existing == workspace_dir)
             {
-                observation.add(workspace.parent(), "target");
+                roots.push(workspace_dir.to_path_buf());
             }
         }
+        roots
     }
 
     fn find_manifest(
@@ -163,6 +226,75 @@ impl Resolver {
 pub(super) enum ManifestRequest<'a> {
     Search,
     Explicit(&'a [u8]),
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum WorkspaceRequest<'a> {
+    Manifest(ManifestRequest<'a>),
+    ChangedDirAbsolute {
+        dir: &'a [u8],
+        manifest: ManifestRequest<'a>,
+    },
+    Unresolvable(&'static str),
+}
+
+/// Extract manifest and `-C` directory overrides from a Cargo command line for
+/// resolving `{workspace-root}` build-dir templates. Fails closed when `-C`
+/// specifies a relative directory (because the observer cannot tell whether
+/// Cargo has already called `chdir`) or when `--manifest-path` / `-C` has an
+/// invalid operand.
+pub(super) fn workspace_request(argv: &[u8]) -> WorkspaceRequest<'_> {
+    let Some(raw) = argv.strip_suffix(b"\0") else {
+        return WorkspaceRequest::Unresolvable("argv is not a complete Cargo command line");
+    };
+    let mut operands = raw.split(|byte| *byte == 0);
+    if operands.next().is_none() {
+        return WorkspaceRequest::Unresolvable("argv is empty");
+    }
+    let mut manifest = ManifestRequest::Search;
+    let mut changed_dir: Option<&[u8]> = None;
+    while let Some(arg) = operands.next() {
+        if arg == b"--" {
+            break;
+        }
+        if arg == b"-C" {
+            let Some(dir) = operands.next() else {
+                return WorkspaceRequest::Unresolvable("cargo -C has no directory operand");
+            };
+            if dir.is_empty() || !dir.starts_with(b"/") {
+                return WorkspaceRequest::Unresolvable(
+                    "cargo -C with a relative directory cannot safely resolve {workspace-root}",
+                );
+            }
+            changed_dir = Some(dir);
+        } else if let Some(dir) = arg.strip_prefix(b"-C") {
+            let dir = dir.strip_prefix(b"=").unwrap_or(dir);
+            if dir.is_empty() || !dir.starts_with(b"/") {
+                return WorkspaceRequest::Unresolvable(
+                    "cargo -C with a relative directory cannot safely resolve {workspace-root}",
+                );
+            }
+            changed_dir = Some(dir);
+        } else if arg == b"--manifest-path" {
+            let Some(value) = operands.next() else {
+                return WorkspaceRequest::Unresolvable("--manifest-path has no value");
+            };
+            if value.is_empty() || value.starts_with(b"-") {
+                return WorkspaceRequest::Unresolvable("--manifest-path is not a usable path");
+            }
+            manifest = ManifestRequest::Explicit(value);
+        } else if let Some(value) = arg.strip_prefix(b"--manifest-path=") {
+            if value.is_empty() {
+                return WorkspaceRequest::Unresolvable("--manifest-path is not a usable path");
+            }
+            manifest = ManifestRequest::Explicit(value);
+        } else if (arg == b"--config" || cargo_value_option(arg)) && operands.next().is_none() {
+            return WorkspaceRequest::Unresolvable("a Cargo option has no operand");
+        }
+    }
+    changed_dir.map_or(WorkspaceRequest::Manifest(manifest), |dir| {
+        WorkspaceRequest::ChangedDirAbsolute { dir, manifest }
+    })
 }
 
 /// Only known local build commands without a target-dir override need defaults.

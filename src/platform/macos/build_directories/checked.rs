@@ -213,7 +213,8 @@ fn observe(
         arguments.environment,
         cwd.as_deref(),
     );
-    if tool == Tool::Rust && cargo_config::is_cargo(arguments.argv) {
+    let is_cargo = tool == Tool::Rust && cargo_config::is_cargo(arguments.argv);
+    if is_cargo {
         // A build can wait for downloads or a cache lock before opening
         // any output. Configured and default output scopes must protect
         // its whole tree during that descriptor-free interval too.
@@ -238,7 +239,12 @@ fn observe(
         }
     }
     if tool == Tool::Rust
-        && build_environment::unresolved_cargo_build_directory(arguments.environment)
+        && !is_cargo
+        && build_invocation::has_unresolved_rust_child_build_dir(
+            arguments.argv,
+            arguments.environment,
+            cwd.as_deref(),
+        )
     {
         // Cargo expands these templates from its workspace context. An
         // omitted unresolved path is missing evidence, not an idle scope.
@@ -643,6 +649,8 @@ mod tests {
 
     #[test]
     fn cargo_environment_templates_hold_the_batch_on_macos_too() {
+        // Unrecognized templates always hold the batch even when concrete
+        // output flags are present.
         for name in ["cargo", "rustc"] {
             let mut fixture = Fixture::default();
             let args = if name == "cargo" {
@@ -654,7 +662,7 @@ mod tests {
                 41,
                 name,
                 &args,
-                b"HOME=/builder\0CARGO_BUILD_BUILD_DIR={cargo-cache-home}/objects\0OUT_DIR=/resolved-output\0",
+                b"HOME=/builder\0CARGO_BUILD_BUILD_DIR={unknown-placeholder}/objects\0OUT_DIR=/resolved-output\0",
             );
             let (paths, complete) = fixture.collect(Limits::default());
             assert!(!complete, "{name}");
@@ -666,6 +674,34 @@ mod tests {
                     .any(|(_, path)| path.to_string_lossy().contains('{'))
             );
         }
+
+        // `{cargo-cache-home}` with a usable HOME resolves cleanly on macOS too,
+        // and `{workspace-root}` resolves when the workspace manifest is observed.
+        let mut fixture = Fixture::default();
+        fixture.put_configuration("/workspace/Cargo.toml", "[workspace]");
+        fixture.invocation(
+            41,
+            "cargo",
+            &["cargo", "build", "--target-dir=/known-final"],
+            b"HOME=/builder\0CARGO_BUILD_BUILD_DIR={workspace-root}/objects\0",
+        );
+        fixture.invocation(
+            42,
+            "rustc",
+            &["rustc", "lib.rs", "--out-dir=/workspace/objects/debug/deps"],
+            b"HOME=/builder\0CARGO_BUILD_BUILD_DIR={workspace-root}/objects\0",
+        );
+        fixture.invocation(
+            43,
+            "cargo",
+            &["cargo", "build", "--target-dir=/known-final"],
+            b"HOME=/builder\0CARGO_BUILD_BUILD_DIR={cargo-cache-home}/objects\0",
+        );
+        let (paths, complete) = fixture.collect(Limits::default());
+        assert!(complete, "{paths:?}");
+        assert!(paths.contains(&(41, "/workspace/objects".into())));
+        assert!(paths.contains(&(42, "/workspace/objects/debug/deps".into())));
+        assert!(paths.contains(&(43, "/builder/.cargo/objects".into())));
     }
 
     #[test]
