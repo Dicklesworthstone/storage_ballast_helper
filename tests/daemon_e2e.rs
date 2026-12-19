@@ -418,11 +418,10 @@ impl DaemonRun {
         assert!(status.success(), "kill {sig} failed");
     }
 
-    /// CPU seconds the daemon reports in `state.json` as a fraction of the
-    /// wall time since spawn (`None` until the state file exists).
-    pub fn cpu_ratio(&self) -> Option<f64> {
-        let cpu = self.state()?.get("cpu_secs_total")?.as_f64()?;
-        Some(cpu / self.started.elapsed().as_secs_f64())
+    /// Sample both clocks together. A persisted CPU count can miss the
+    /// final part of a measurement window between state writes.
+    pub fn cpu_sample(&self) -> (f64, f64) {
+        (self.proc_cpu_secs(), self.wall_secs())
     }
 
     /// The daemon's CPU time right now from the kernel (user + system), so
@@ -435,9 +434,9 @@ impl DaemonRun {
         let fields: Vec<&str> = tail.split_whitespace().collect();
         let ticks: u64 = fields[11].parse::<u64>().unwrap() + fields[12].parse::<u64>().unwrap();
         let hz = nix::unistd::sysconf(nix::unistd::SysconfVar::CLK_TCK)
-            .ok()
-            .flatten()
-            .unwrap_or(100);
+            .expect("query clock ticks per second")
+            .filter(|hz| *hz > 0)
+            .expect("positive clock ticks per second");
         ticks as f64 / hz as f64
     }
 
@@ -451,6 +450,11 @@ impl DaemonRun {
             .expect("run ps for the daemon's CPU time");
         let text = String::from_utf8_lossy(&output.stdout);
         let text = text.trim();
+        assert!(
+            output.status.success() && !text.is_empty(),
+            "no live CPU reading for daemon {}: {output:?}",
+            self.child.id()
+        );
         let (days, clock) = text.split_once('-').map_or((0.0, text), |(days, clock)| {
             (days.parse::<f64>().expect("ps cputime days"), clock)
         });
@@ -1111,7 +1115,8 @@ fn injected_orange_mount_reclaims_only_the_stale_target() {
             .exists(),
         "the git project root survives"
     );
-    let cpu = run.cpu_ratio().unwrap_or(f64::NAN);
+    let (cpu_secs, wall_secs) = run.cpu_sample();
+    let cpu = cpu_secs / wall_secs;
     let _ = writeln!(std::io::stderr(), "host-layout daemon cpu share: {cpu:.4}");
     let status = run.stop();
     assert!(status.success(), "{status}");
@@ -3170,8 +3175,12 @@ fn special_locations_stay_quiet_at_fourteen_percent_of_a_large_volume() {
     let record = run.mount_record(&root).unwrap();
     assert_eq!(record["level"], "orange", "{record}");
     assert_eq!(record["idle_reason"], "no_root_path_on_device", "{record}");
-    let cpu = run.cpu_ratio().unwrap();
-    let _ = writeln!(std::io::stderr(), "idle daemon cpu share: {cpu:.4}");
+    let (cpu_secs, wall_secs) = run.cpu_sample();
+    let cpu = cpu_secs / wall_secs;
+    let _ = writeln!(
+        std::io::stderr(),
+        "idle daemon cpu share: {cpu:.4} ({cpu_secs:.2} s over {wall_secs:.2} s)"
+    );
     assert!(cpu < 0.02, "idle daemon used {cpu:.4} of a CPU");
     let status = run.stop();
     assert!(status.success(), "{status}");
@@ -3598,8 +3607,7 @@ fn run_expensive_scanner(cpu_budget_pct: u8, wall: Duration) -> (f64, f64, usize
         |run| run.wall_secs() >= wall.as_secs_f64(),
     )
     .unwrap_or_else(|e| panic!("[budget {cpu_budget_pct}] {e}"));
-    let cpu = run.proc_cpu_secs();
-    let elapsed = run.wall_secs();
+    let (cpu, elapsed) = run.cpu_sample();
     let exceeded = run.stderr_count("cpu budget exceeded");
     // Keep the scratch dir alive with the run; the caller stops it.
     std::mem::forget(dir);
