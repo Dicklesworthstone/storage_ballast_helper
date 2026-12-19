@@ -24,7 +24,51 @@ mod native {
     // IO still consumes a slot. This bounds owned leaders, not all descendants.
     const MAX_OWNED_LEADERS: usize = 8;
     static OWNED: AtomicUsize = AtomicUsize::new(0);
-    static DEFERRED: Mutex<Vec<OwnedChild>> = Mutex::new(Vec::new());
+    static DEFERRED: Mutex<DeferredChildren> = Mutex::new(DeferredChildren {
+        children: Vec::new(),
+        reaping: false,
+    });
+
+    struct DeferredChildren {
+        children: Vec<OwnedChild>,
+        reaping: bool,
+    }
+
+    impl DeferredChildren {
+        fn poll(&mut self) {
+            self.children
+                .retain_mut(|child| !child.terminate_and_reap());
+        }
+
+        fn enqueue(child: OwnedChild) {
+            let mut pending = DEFERRED.lock();
+            pending.children.push(child);
+            if !pending.reaping {
+                // Retain ownership even if the OS refuses a thread. The
+                // next admission still polls, and the next drop retries.
+                pending.reaping = std::thread::Builder::new()
+                    .name("sbh-rch-reap".into())
+                    .spawn(Self::reap_until_empty)
+                    .is_ok();
+            }
+        }
+
+        // A cancelled pass may be the last one. Never wait on its caller
+        // for a child stuck in kernel I/O, or let it delay a ready peer.
+        fn reap_until_empty() {
+            let mut delay = Duration::from_millis(10);
+            loop {
+                std::thread::sleep(delay);
+                let mut pending = DEFERRED.lock();
+                pending.poll();
+                if pending.children.is_empty() {
+                    pending.reaping = false;
+                    return;
+                }
+                delay = (delay * 2).min(Duration::from_secs(1));
+            }
+        }
+    }
 
     struct Permit;
 
@@ -39,9 +83,7 @@ mod native {
                 }
                 // Poll each retained child once, without blocking. Completed
                 // children return their slots before another spawn is tried.
-                DEFERRED
-                    .lock()
-                    .retain_mut(|child| !child.terminate_and_reap());
+                DEFERRED.lock().poll();
                 if OWNED
                     .try_update(Ordering::AcqRel, Ordering::Acquire, |owned| {
                         (owned < MAX_OWNED_LEADERS).then_some(owned + 1)
@@ -205,7 +247,7 @@ mod native {
             {
                 // A permit was reserved before spawn, so the queue plus live
                 // invocations can never hold more than MAX_OWNED_LEADERS entries.
-                DEFERRED.lock().push(owned);
+                DeferredChildren::enqueue(owned);
             }
         }
     }
@@ -231,6 +273,28 @@ mod native {
                 std::thread::sleep(Duration::from_millis(5));
             }
             child
+        }
+
+        #[test]
+        fn deferred_leader_is_reaped_without_another_admission() {
+            let mut child = exited_child();
+            let owned = child.owned.take().unwrap();
+            let pid = Pid::from_child(&owned.child);
+            DeferredChildren::enqueue(owned);
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                // NOWAIT cannot reap the fixture on the worker's behalf.
+                match waitid(
+                    WaitId::Pid(pid),
+                    WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
+                ) {
+                    Err(rustix::io::Errno::CHILD) => break,
+                    Ok(Some(status)) => assert_eq!(status.exit_status(), Some(7)),
+                    result => panic!("unexpected child state: {result:?}"),
+                }
+                assert!(Instant::now() < deadline, "leader was never reaped");
+                std::thread::sleep(Duration::from_millis(5));
+            }
         }
 
         #[test]
