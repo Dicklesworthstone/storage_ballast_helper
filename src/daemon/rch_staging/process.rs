@@ -43,13 +43,19 @@ mod native {
         fn enqueue(child: OwnedChild) {
             let mut pending = DEFERRED.lock();
             pending.children.push(child);
-            if !pending.reaping {
+            if pending.reaping {
+                return;
+            }
+            pending.reaping = true;
+            drop(pending);
+            if std::thread::Builder::new()
+                .name("sbh-rch-reap".into())
+                .spawn(Self::reap_until_empty)
+                .is_err()
+            {
                 // Retain ownership even if the OS refuses a thread. The
                 // next admission still polls, and the next drop retries.
-                pending.reaping = std::thread::Builder::new()
-                    .name("sbh-rch-reap".into())
-                    .spawn(Self::reap_until_empty)
-                    .is_ok();
+                DEFERRED.lock().reaping = false;
             }
         }
 
@@ -59,13 +65,13 @@ mod native {
             let mut delay = Duration::from_millis(10);
             loop {
                 std::thread::sleep(delay);
+                delay = (delay * 2).min(Duration::from_secs(1));
                 let mut pending = DEFERRED.lock();
                 pending.poll();
                 if pending.children.is_empty() {
                     pending.reaping = false;
                     return;
                 }
-                delay = (delay * 2).min(Duration::from_secs(1));
             }
         }
     }
