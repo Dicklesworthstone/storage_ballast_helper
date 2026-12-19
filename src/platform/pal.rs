@@ -429,6 +429,13 @@ pub trait Platform: Send + Sync {
         self.fs_stats(path)
     }
 
+    /// Whether capacity comes from a virtual device identified by the
+    /// mount's reported device name, independently of the host directory.
+    /// This affects observation sharing only, never filesystem authority.
+    fn has_virtual_capacity(&self, _path: &Path) -> bool {
+        false
+    }
+
     /// Whether capacity observations use independently refreshed metadata.
     fn has_capacity_metadata(&self) -> bool {
         false

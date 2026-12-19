@@ -103,6 +103,10 @@ impl FsStatsSample {
         self.mount_directory_identity().map(|(device, _)| device)
     }
 
+    pub(crate) fn has_virtual_capacity(&self) -> bool {
+        self.auxiliary.as_ref().is_some_and(|a| a.virtual_capacity)
+    }
+
     pub(crate) fn mount_directory_identity(&self) -> Option<(u64, u64)> {
         self.auxiliary
             .as_ref()
@@ -208,6 +212,7 @@ pub(crate) fn kernel_mount_id_for_path(path: &Path) -> std::io::Result<Option<u6
 struct AuxiliaryEvidence {
     inode_stats: Option<InodeStats>,
     is_ram_backed: bool,
+    virtual_capacity: bool,
     directory_identity: Option<(u64, u64)>,
     mount_directory: Option<ObservedDirectory>,
     resolved_query: PathBuf,
@@ -778,6 +783,7 @@ fn collect_background_sample(platform: &dyn Platform, path: &Path) -> Result<FsS
         auxiliary: Some(AuxiliaryEvidence {
             inode_stats,
             is_ram_backed,
+            virtual_capacity: platform.has_virtual_capacity(&owner.path),
             directory_identity,
             mount_directory,
             resolved_query,

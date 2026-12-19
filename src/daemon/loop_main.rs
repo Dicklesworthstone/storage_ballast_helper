@@ -2839,6 +2839,10 @@ enum RamReclaimBehavior {
 /// no statistics, cleanup scope, directory descriptor or mutation permission.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum PressureObservationKey {
+    Virtual {
+        device: String,
+        fs_type: String,
+    },
     Device {
         device: u64,
         fs_type: String,
@@ -2854,6 +2858,15 @@ enum PressureObservationKey {
 impl PressureObservationKey {
     fn of(sample: &FsStatsSample) -> Self {
         let owner = sample.mount_owner();
+        // Equal-size injected volumes can share a host device without
+        // sharing counters. Only an explicitly shared virtual device makes
+        // them aliases. Keep native identities for all filesystem actions.
+        if sample.has_virtual_capacity() {
+            return Self::Virtual {
+                device: owner.device,
+                fs_type: owner.fs_type,
+            };
+        }
         sample.mount_device_id().map_or_else(
             || Self::Owner {
                 path: owner.path.clone(),
@@ -27845,6 +27858,59 @@ mod tests {
                 "fresh explicitly scoped RAM relief retains its existing exception"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pressure_observation_keeps_virtual_devices_apart_on_one_host_volume() {
+        use crate::platform::test_overlay::{InjectedFsTable, TestOverlayPlatform};
+
+        let directory = crate::tempdir_outside_git();
+        let root = directory.path();
+        let first = root.join("first");
+        let second = root.join("second");
+        let alias = root.join("alias");
+        for path in [&first, &second, &alias] {
+            std::fs::create_dir(path).unwrap();
+        }
+        let table = serde_json::json!({"mounts": [
+            {"path": first, "total": 1000, "free": 500, "device": "shared"},
+            {"path": second, "total": 1000, "free": 80},
+            {"path": alias, "total": 1000, "free": 500, "device": "shared"}
+        ]});
+        let platform = TestOverlayPlatform::new(
+            Arc::new(MockPlatform::healthy()),
+            InjectedFsTable::parse(&table.to_string()).unwrap(),
+        );
+        let collector = FsStatsCollector::new(Arc::new(platform), Duration::ZERO);
+        let source = collector.collect_admission_sample(&first).unwrap();
+        let peer = collector.collect_admission_sample(&second).unwrap();
+        let shared = collector.collect_admission_sample(&alias).unwrap();
+        assert!(source.mount_device_id().is_some());
+        assert_eq!(source.mount_device_id(), peer.mount_device_id());
+        assert!(source.same_capacity_as(&peer));
+        let key = PressureObservationKey::of(&source);
+        assert_ne!(key, PressureObservationKey::of(&peer));
+        assert_eq!(key, PressureObservationKey::of(&shared));
+
+        let mut recovery = PressureObservationRecovery::default();
+        let paths = [first.clone(), second.clone(), alias.clone()];
+        recovery.begin_tick(&paths);
+        assert!(recovery.observe_source(&second, &peer));
+        recovery.observe_level(&peer, PressureLevel::Red);
+        recovery.finish_tick(Instant::now());
+        recovery.begin_tick(&paths);
+        assert_eq!(
+            recovery.classify_source(&first, &source),
+            SourceFreshness::Current
+        );
+        assert!(recovery.observe_source(&alias, &shared));
+        recovery.observe_level(&shared, PressureLevel::Green);
+        recovery.finish_tick(Instant::now());
+        assert_eq!(
+            recovery.classify_source(&first, &source),
+            SourceFreshness::OlderThanAlias
+        );
     }
 
     #[cfg(unix)]

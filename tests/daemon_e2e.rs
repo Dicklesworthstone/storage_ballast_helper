@@ -1795,6 +1795,11 @@ fn red_pressure_releases_the_whole_pool_before_scanning() {
     // The two releases and the next observation below the boundary all
     // belong to a single crossing after a flat, healthy start.
     let crossings = payload["forecast"]["crossings_by_day"].as_array().unwrap();
+    assert_eq!(
+        crossings.len(),
+        1,
+        "the quiet root never crossed: {payload}"
+    );
     let row = crossings
         .iter()
         .find(|row| row["mount"].as_str() == fixture_mount.to_str())

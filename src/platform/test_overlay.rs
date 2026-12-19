@@ -316,6 +316,10 @@ impl Platform for TestOverlayPlatform {
         self.inner.has_capacity_metadata()
     }
 
+    fn has_virtual_capacity(&self, path: &Path) -> bool {
+        self.table.owner(path).is_some() || self.inner.has_virtual_capacity(path)
+    }
+
     fn refresh_capacity_metadata(&self) -> Result<()> {
         self.inner.refresh_capacity_metadata()
     }
