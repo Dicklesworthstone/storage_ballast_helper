@@ -6835,6 +6835,20 @@ fn run_stats(cli: &Cli, args: &StatsArgs) -> Result<(), CliError> {
         );
     }
 
+    let forecast_window = specific_window.unwrap_or(Duration::from_hours(24 * 30));
+    let days = engine
+        .forecast_crossings_by_day(forecast_window)
+        .map_err(|e| CliError::Runtime(e.to_string()))?;
+    if !days.is_empty() {
+        let total: u64 = days.iter().map(|row| row.crossings).sum();
+        let early: u64 = days.iter().map(|row| row.early_crossings).sum();
+        let unknown: u64 = days.iter().map(|row| row.without_forecast).sum();
+        println!(
+            "Over {}, recorded {total} Red crossings ({early} earlier than forecast, {unknown} without a pending forecast)",
+            window_label(forecast_window)
+        );
+    }
+
     // Top patterns.
     if args.top_patterns > 0 {
         let window = specific_window.unwrap_or(std::time::Duration::from_hours(24));
@@ -6922,84 +6936,15 @@ fn run_stats(cli: &Cli, args: &StatsArgs) -> Result<(), CliError> {
     Ok(())
 }
 
-#[allow(clippy::too_many_lines)]
 fn run_stats_json(
     engine: &StatsEngine<'_>,
     args: &StatsArgs,
     specific_window: Option<std::time::Duration>,
 ) -> Result<(), CliError> {
-    let mut payload = if let Some(window) = specific_window {
-        let ws = engine
-            .window_stats(window)
-            .map_err(|e| CliError::Runtime(e.to_string()))?;
-        let full = engine
-            .export_json()
-            .map_err(|e| CliError::Runtime(e.to_string()))?;
-        // Filter to just the requested window.
-        let windows = full
-            .get("windows")
-            .and_then(|w| w.as_array())
-            .cloned()
-            .unwrap_or_default();
-        let matched: Vec<_> = windows
-            .into_iter()
-            .filter(|w| w.get("window_secs").and_then(Value::as_u64) == Some(window.as_secs()))
-            .collect();
-        if matched.is_empty() {
-            // Build from the queried stats directly.
-            json!({
-                "command": "stats",
-                "window_secs": window.as_secs(),
-                "window_label": window_label(window),
-                "deletions": {
-                    "count": ws.deletions.count,
-                    "total_bytes_freed": ws.deletions.total_bytes_freed,
-                    "total_bytes_freed_basis": FREED_BYTES_BASIS,
-                    "purged_count": ws.deletions.purged_count,
-                    "purged_bytes": ws.deletions.purged_bytes,
-                    "avg_size": ws.deletions.avg_size,
-                    "median_size": ws.deletions.median_size,
-                    "failures": ws.deletions.failures,
-                    "failures_by_reason": ws
-                        .deletions
-                        .failures_by_reason
-                        .iter()
-                        .map(|f| json!({ "code": f.code, "count": f.count }))
-                        .collect::<Vec<_>>(),
-                    "avg_age_hours": ws.deletions.avg_age_hours,
-                },
-                "ballast": {
-                    "files_released": ws.ballast.files_released,
-                    "files_replenished": ws.ballast.files_replenished,
-                    "current_inventory": ws.ballast.current_inventory,
-                    "bytes_available": ws.ballast.bytes_available,
-                },
-                "policy": {
-                    "transitions": ws.policy.transitions,
-                    "last_transition": ws.policy.last_transition,
-                },
-                "pressure": {
-                    "current_level": ws.pressure.current_level.as_str(),
-                    "worst_level": ws.pressure.worst_level_reached.as_str(),
-                    "current_free_pct": ws.pressure.current_free_pct,
-                    "transitions": ws.pressure.transitions,
-                },
-            })
-        } else {
-            json!({
-                "command": "stats",
-                "windows": matched,
-            })
-        }
-    } else {
-        let mut full = engine
-            .export_json()
-            .map_err(|e| CliError::Runtime(e.to_string()))?;
-        if let Some(obj) = full.as_object_mut() {
-            obj.insert("command".to_string(), json!("stats"));
-        }
-        full
-    };
+    let mut payload = engine
+        .export_json_for_window(specific_window)
+        .map_err(|e| CliError::Runtime(e.to_string()))?;
+    payload["command"] = json!("stats");
 
     // Attach top_patterns if requested.
     if args.top_patterns > 0 {

@@ -1792,6 +1792,16 @@ fn red_pressure_releases_the_whole_pool_before_scanning() {
         .unwrap_or_else(|| payload.clone());
     assert_eq!(window["ballast"]["files_released"], 2, "{payload}");
     assert_eq!(window["ballast"]["current_inventory"], 0, "{payload}");
+    // The two releases and the next observation below the boundary all
+    // belong to a single crossing after a flat, healthy start.
+    let crossings = payload["forecast"]["crossings_by_day"].as_array().unwrap();
+    let row = crossings
+        .iter()
+        .find(|row| row["mount"].as_str() == fixture_mount.to_str())
+        .unwrap_or_else(|| panic!("missing crossing for {fixture_mount:?} in {payload}"));
+    assert_eq!(row["crossings"], 1, "{payload}");
+    assert_eq!(row["without_forecast"], 1, "{payload}");
+    assert_eq!(row["early_crossings"], 0, "{payload}");
     assert!(
         window["policy"]["transitions"].as_u64().is_some(),
         "{payload}"

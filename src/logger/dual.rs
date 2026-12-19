@@ -147,6 +147,11 @@ pub enum ActivityEvent {
     Info {
         message: String,
     },
+    /// Each crossing contributes to historical stats, even when its counts
+    /// repeat. Keep these records out of the diagnostic coalescer.
+    ForecastCrossing {
+        message: String,
+    },
     /// A condition worth acting on that is not a failure of sbh itself
     /// (a temp root filling fast, a mount sbh cannot act on). Logged with
     /// warning severity; `Error` stays reserved for failures.
@@ -982,7 +987,7 @@ fn event_to_log_entry(event: &ActivityEvent) -> LogEntry {
             e.ok = Some(true);
             e
         }
-        ActivityEvent::Info { message } => {
+        ActivityEvent::Info { message } | ActivityEvent::ForecastCrossing { message } => {
             let mut e = LogEntry::new(EventType::Info, Severity::Info);
             e.details = Some(message.clone());
             e.ok = Some(true);
@@ -1186,22 +1191,24 @@ pub(crate) fn event_to_activity_row(event: &ActivityEvent) -> Option<ActivityRow
             error_message: Some(message.clone()),
             details: None,
         }),
-        ActivityEvent::Info { message } => Some(ActivityRow {
-            timestamp: ts,
-            event_type: "info".to_string(),
-            severity: "info".to_string(),
-            path: None,
-            size_bytes: None,
-            score: None,
-            score_factors: None,
-            pressure_level: None,
-            free_pct: None,
-            duration_ms: None,
-            success: 1,
-            error_code: None,
-            error_message: None,
-            details: Some(message.clone()),
-        }),
+        ActivityEvent::Info { message } | ActivityEvent::ForecastCrossing { message } => {
+            Some(ActivityRow {
+                timestamp: ts,
+                event_type: "info".to_string(),
+                severity: "info".to_string(),
+                path: None,
+                size_bytes: None,
+                score: None,
+                score_factors: None,
+                pressure_level: None,
+                free_pct: None,
+                duration_ms: None,
+                success: 1,
+                error_code: None,
+                error_message: None,
+                details: Some(message.clone()),
+            })
+        }
         ActivityEvent::Warning { code, message } => Some(ActivityRow {
             timestamp: ts,
             event_type: "info".to_string(),
@@ -2283,6 +2290,34 @@ mod tests {
 
         let contents = std::fs::read_to_string(dir.path().join("test.jsonl")).unwrap();
         assert_eq!(contents.lines().count(), 2);
+    }
+
+    #[test]
+    fn forecast_crossings_are_not_coalesced_as_repeated_diagnostics() {
+        let dir = tempfile::tempdir().unwrap();
+        let (handle, join) = spawn_logger(test_config(dir.path())).unwrap();
+        for _ in 0..5 {
+            handle.send(ActivityEvent::ForecastCrossing {
+                message: r#"forecast crossing {"mount":"/data","resolved":3,"missed":2}"#.into(),
+            });
+        }
+        handle.shutdown();
+        join.join().unwrap();
+
+        let log = std::fs::read_to_string(dir.path().join("test.jsonl")).unwrap();
+        assert_eq!(log.matches("forecast crossing ").count(), 5);
+        #[cfg(feature = "sqlite")]
+        {
+            let db = SqliteLogger::open(&dir.path().join("test.db")).unwrap();
+            let days = crate::logger::stats::StatsEngine::new(&db)
+                .forecast_crossings_by_day(std::time::Duration::from_hours(1))
+                .unwrap();
+            assert_eq!(days.iter().map(|row| row.early_crossings).sum::<u64>(), 5);
+            assert_eq!(
+                days.iter().map(|row| row.missed_at_crossing).sum::<u64>(),
+                10
+            );
+        }
     }
 
     #[test]

@@ -7,7 +7,7 @@
 #![allow(missing_docs)]
 
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
 use rusqlite::params;
@@ -78,6 +78,19 @@ pub struct ForecastCoverageDay {
     pub samples: u64,
     /// Forecast lines aggregated.
     pub lines: u64,
+}
+
+/// Native transitions into Red on one mount, grouped by UTC log date.
+/// Only forecasts still pending at the crossing contribute to these counts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ForecastCrossingDay {
+    pub day: String,
+    pub mount: String,
+    pub crossings: u64,
+    pub without_forecast: u64,
+    pub early_crossings: u64,
+    pub resolved_at_crossing: u64,
+    pub missed_at_crossing: u64,
 }
 
 /// One day's scanner cost, aggregated from `scan_complete` events.
@@ -705,6 +718,55 @@ impl<'a> StatsEngine<'a> {
         })
     }
 
+    /// Count observed crossings separately from missed predictions. Older
+    /// periodic coverage samples cannot establish whether a crossing occurred.
+    pub fn forecast_crossings_by_day(&self, window: Duration) -> Result<Vec<ForecastCrossingDay>> {
+        #[derive(serde::Deserialize)]
+        struct Crossing {
+            mount: String,
+            resolved: u64,
+            missed: u64,
+        }
+
+        let mut stmt = self.db.connection().prepare(
+            "SELECT substr(timestamp, 1, 10), details FROM activity_log
+             WHERE event_type = 'info' AND details LIKE 'forecast crossing %'
+               AND timestamp >= ?1",
+        )?;
+        let rows = stmt.query_map(params![since_timestamp(window)], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut days = BTreeMap::new();
+        for row in rows {
+            let (day, details) = row?;
+            let Some(crossing) = details
+                .strip_prefix("forecast crossing ")
+                .and_then(|s| serde_json::from_str::<Crossing>(s).ok())
+                .filter(|c| c.missed <= c.resolved && !c.mount.is_empty())
+            else {
+                continue;
+            };
+            let entry = days
+                .entry((day.clone(), crossing.mount.clone()))
+                .or_insert_with(|| ForecastCrossingDay {
+                    day,
+                    mount: crossing.mount,
+                    crossings: 0,
+                    without_forecast: 0,
+                    early_crossings: 0,
+                    resolved_at_crossing: 0,
+                    missed_at_crossing: 0,
+                });
+            entry.crossings += 1;
+            entry.without_forecast += u64::from(crossing.resolved == 0);
+            entry.early_crossings += u64::from(crossing.missed > 0);
+            entry.resolved_at_crossing =
+                entry.resolved_at_crossing.saturating_add(crossing.resolved);
+            entry.missed_at_crossing = entry.missed_at_crossing.saturating_add(crossing.missed);
+        }
+        Ok(days.into_values().collect())
+    }
+
     /// Empirical coverage of the conformal time-to-red bound per day, from
     /// the daemon's `forecast mount=..` info lines (one per filling mount
     /// per minute): the field audit of `pressure.prediction.coverage_target`.
@@ -724,31 +786,34 @@ impl<'a> StatsEngine<'a> {
         let mut days: Vec<ForecastCoverageDay> = Vec::new();
         for row in rows {
             let (timestamp, details) = row?;
+            // Mount names may contain spaces and text such as "coverage=1".
+            // Find the daemon's trailing fields before parsing their values.
             let field = |name: &str| {
                 details
                     .split_whitespace()
+                    .rev()
                     .find_map(|kv| kv.strip_prefix(name))
-                    .and_then(|v| v.parse::<f64>().ok())
             };
-            let Some(coverage) = field("coverage=") else {
+            let Some(coverage) = field("coverage=")
+                .and_then(|v| v.parse::<f64>().ok())
+                .filter(|v| (0.0..=1.0).contains(v))
+            else {
                 continue;
             };
-            let samples = field("samples=").unwrap_or(0.0);
+            let samples = field("samples=")
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0);
             let day = timestamp.chars().take(10).collect::<String>();
             match days.last_mut() {
                 Some(last) if last.day == day => {
                     last.lines += 1;
                     last.coverage += (coverage - last.coverage) / last.lines as f64;
-                    #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
-                    {
-                        last.samples = last.samples.max(samples.max(0.0) as u64);
-                    }
+                    last.samples = last.samples.max(samples);
                 }
                 _ => days.push(ForecastCoverageDay {
                     day,
                     coverage,
-                    #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
-                    samples: samples.max(0.0) as u64,
+                    samples,
                     lines: 1,
                 }),
             }
@@ -814,8 +879,17 @@ impl<'a> StatsEngine<'a> {
 
     /// Export all standard-window stats as JSON for agent consumption.
     pub fn export_json(&self) -> Result<serde_json::Value> {
-        let windows = self.summary()?;
-        let json_windows: Vec<serde_json::Value> = windows
+        self.export_json_for_window(None)
+    }
+
+    /// Query just the requested window, keeping the CLI's flat custom-window
+    /// shape and its `windows` array for standard durations.
+    pub fn export_json_for_window(&self, window: Option<Duration>) -> Result<serde_json::Value> {
+        let windows = match window {
+            Some(duration) => vec![self.window_stats(duration)?],
+            None => self.summary()?,
+        };
+        let mut json_windows: Vec<serde_json::Value> = windows
             .iter()
             .map(|w| {
                 serde_json::json!({
@@ -870,17 +944,25 @@ impl<'a> StatsEngine<'a> {
             })
             .collect();
 
-        let coverage_by_day = self
-            .forecast_coverage_by_day(Duration::from_hours(24 * 30))
-            .unwrap_or_default();
-        let scanner_days = self
-            .scanner_stats(Duration::from_hours(24 * 7))
-            .unwrap_or_default();
-        Ok(serde_json::json!({
-            "windows": json_windows,
-            "forecast": { "coverage_by_day": coverage_by_day },
-            "scanner": scanner_json(&scanner_days),
-        }))
+        let mut payload = if let [one] = json_windows.as_mut_slice()
+            && window.is_some_and(|d| !STANDARD_WINDOWS.contains(&d))
+        {
+            one.take()
+        } else {
+            serde_json::json!({ "windows": json_windows })
+        };
+        let history = window.unwrap_or(Duration::from_hours(24 * 30));
+        payload["forecast"] = serde_json::json!({
+            "coverage_by_day": self.forecast_coverage_by_day(history)?,
+            "crossings_by_day": self.forecast_crossings_by_day(history)?,
+        });
+        if window.is_none() {
+            let scanner_days = self
+                .scanner_stats(Duration::from_hours(24 * 7))
+                .unwrap_or_default();
+            payload["scanner"] = scanner_json(&scanner_days);
+        }
+        Ok(payload)
     }
 
     /// Scanner cost per UTC day over the window, from `scan_complete` events.
@@ -2444,6 +2526,80 @@ mod tests {
         assert_eq!(top[0].size_bytes, 5_000_000);
         assert_eq!(top[1].size_bytes, 4_000_000);
         assert_eq!(top[2].size_bytes, 3_000_000);
+    }
+
+    #[test]
+    fn forecast_crossings_count_events_separately_from_misses_in_each_window() {
+        let (_dir, db) = temp_db();
+        let engine = StatsEngine::new(&db);
+        let recent = ts(1);
+        let log = |timestamp: &str, details: &str| {
+            db.log_activity(&ActivityRow {
+                event_type: "info".to_owned(),
+                ..scan_complete_row(timestamp.to_owned(), Some(details.to_owned()))
+            })
+            .unwrap();
+        };
+        log(
+            &recent,
+            "forecast mount=/work coverage=1 samples=999 tte_lo=5 coverage=0.25 samples=4",
+        );
+        log(&recent, "forecast mount=/x coverage=NaN samples=500");
+        log(&recent, "forecast mount=/x coverage=1.5 samples=500");
+        log(&ts(120), "forecast mount=/x coverage=0.5 samples=5");
+        let short = Some(Duration::from_mins(15));
+        let legacy = engine.export_json_for_window(short).unwrap();
+        assert_eq!(
+            legacy["forecast"]["crossings_by_day"],
+            serde_json::json!([])
+        );
+
+        let mount = "/work \"disk\" coverage=1";
+        let crossing = |path, resolved, missed| {
+            let details = serde_json::json!({
+                "mount": path, "resolved": resolved, "missed": missed
+            });
+            format!("forecast crossing {details}")
+        };
+        log(&recent, &crossing(mount, 3, 2));
+        log(&recent, &crossing(mount, 1, 0));
+        log(&recent, &crossing(mount, 0, 0));
+        log(&recent, &crossing(mount, 1, 2));
+        log(&recent, &crossing("", 1, 1));
+        log(&recent, "forecast crossing invalid");
+        log(&recent, &crossing("/other", 2, 1));
+        log(&ts(25 * 60), &crossing(mount, 4, 3));
+
+        let json = engine.export_json_for_window(short).unwrap();
+        assert_eq!(json["window_secs"], 900);
+        assert!(json.get("windows").is_none());
+        assert_eq!(
+            json["forecast"]["coverage_by_day"],
+            serde_json::json!([{
+                "day": &recent[..10], "coverage": 0.25, "samples": 4, "lines": 1
+            }])
+        );
+        let rows = json["forecast"]["crossings_by_day"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["mount"], "/other");
+        assert_eq!(
+            rows[1],
+            serde_json::json!({
+                "day": &recent[..10], "mount": mount, "crossings": 3,
+                "without_forecast": 1, "early_crossings": 1,
+                "resolved_at_crossing": 4, "missed_at_crossing": 2
+            })
+        );
+
+        let week = engine
+            .export_json_for_window(Some(Duration::from_hours(168)))
+            .unwrap();
+        assert_eq!(week["windows"].as_array().unwrap().len(), 1);
+        assert_eq!(week["windows"][0]["window_secs"], 604_800);
+        let days = week["forecast"]["crossings_by_day"].as_array().unwrap();
+        assert_eq!(days.len(), 3);
+        assert_eq!(days[0]["missed_at_crossing"], 3);
+        assert_eq!(engine.export_json().unwrap()["forecast"], week["forecast"]);
     }
 
     #[test]

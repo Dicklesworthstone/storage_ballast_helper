@@ -2496,6 +2496,16 @@ alpha_t+1 = alpha_t + 0.01 * ((1 - coverage_target) - err_t)
 
 The controllers act on `tte_lo`: it is the PID feedforward input, the mount controller's seconds-to-red, and the predictive policy's estimate (the time to exhaustion is shrunk by the same factor). Below 30 resolved samples the bound is the point estimate and the state is `warming`. `pressure.prediction.coverage_target` (0.90) sets the guarantee; `sbh status` shows `red in >=<lo> (point <estimate>)`, `sbh check --predict` uses the bound, `state.json` carries `rates.<mount>.forecast`, decision records carry the bound and coverage at decision time, and the daemon logs a `forecast mount=.. tte_point=.. tte_lo=.. alpha=.. coverage=.. samples=..` line per filling mount per minute that `sbh stats --json` aggregates as `forecast.coverage_by_day`.
 
+Use `sbh stats --window 7d --json` to compare forecasts with observed entries
+into Red. The `forecast.crossings_by_day` rows group recorded crossings by
+UTC day and mount. A crossing counts once in `early_crossings` if it came
+before any pending lower bound, even when several predictions missed.
+`resolved_at_crossing` and `missed_at_crossing` count those individual
+predictions. `without_forecast` counts crossings with no pending prediction.
+Both forecast reports use the requested window, or 30 days by default.
+Only retained records count. An empty list from an older daemon or a gap
+in logging gives no evidence about how often Red was reached.
+
 If calibration collapses the bound to zero or below one percent of a positive
 point estimate, the lower bound cannot support an informative deadline. This
 also covers the first tiny positive bounds as calibration recovers from severe

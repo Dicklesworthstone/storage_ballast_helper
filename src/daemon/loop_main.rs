@@ -87,7 +87,7 @@ use crate::logger::dual::{
 use crate::logger::jsonl::JsonlConfig;
 use crate::logger::sqlite::{HistoryPage, HistoryWatermark, SqliteLogger};
 use crate::monitor::burst::BurstStats;
-use crate::monitor::conformal::{ConformalCalibrator, ConformalConfig, TteInterval};
+use crate::monitor::conformal::{ConformalCalibrator, ConformalConfig, ResolvedBatch, TteInterval};
 use crate::monitor::ewma::{DiskRateEstimator, RateEstimate};
 use crate::monitor::fs_stats::background::BoundedObserver;
 use crate::monitor::fs_stats::{FsStatsCollector, FsStatsSample, ObservedDirectory};
@@ -3370,6 +3370,8 @@ struct MountSampleUpdate {
     fresh: bool,
     forecast_fresh: bool,
     filesystem_changed: bool,
+    // Belongs to this native update only, never to the cached observation.
+    red_crossing: Option<ResolvedBatch>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -3611,6 +3613,19 @@ fn predictive_warning_event(
         confidence,
         action_level,
     })
+}
+
+// Keep crossings separate from the sampled coverage report. A single Red
+// crossing can invalidate many outstanding forecasts, or have none at all.
+fn forecast_crossing_event(mount: &Path, batch: ResolvedBatch) -> ActivityEvent {
+    let details = serde_json::json!({
+        "mount": mount.to_string_lossy(),
+        "resolved": batch.resolved,
+        "missed": batch.missed,
+    });
+    ActivityEvent::ForecastCrossing {
+        message: format!("forecast crossing {details}"),
+    }
 }
 
 /// Once per `FORECAST_LOG_INTERVAL` per filling mount, the calibration
@@ -4508,6 +4523,7 @@ impl MountMonitor {
         let forecast_paused = self.prepare_ballast_forecast(observed_at, config);
         self.refresh_cached_forecast(config, forecast_paused);
 
+        let mut red_crossing = None;
         if fresh {
             let threshold_bytes = Self::red_threshold(config, sample.stats.total_bytes);
             let rate = if forecast_paused {
@@ -4519,7 +4535,7 @@ impl MountMonitor {
                     threshold_bytes,
                     max_gap,
                 );
-                self.observe_guard(
+                red_crossing = self.observe_guard(
                     sample.collected_at,
                     sample.stats.available_bytes,
                     threshold_bytes,
@@ -4544,6 +4560,7 @@ impl MountMonitor {
             fresh,
             forecast_fresh: fresh && !forecast_paused,
             filesystem_changed,
+            red_crossing,
         }
     }
 
@@ -4660,7 +4677,8 @@ impl MountMonitor {
         available_bytes: u64,
         threshold_bytes: u64,
         rate_estimate: &RateEstimate,
-    ) -> GuardDiagnostics {
+    ) -> Option<ResolvedBatch> {
+        let mut crossing = None;
         // A reload or capacity change can move the effective boundary. Old
         // pending forecasts describe a different event; crossing the new
         // boundary must not resolve them as successes or failures.
@@ -4716,6 +4734,9 @@ impl MountMonitor {
                 let crossed = previous.available_bytes > threshold_bytes
                     && available_bytes <= threshold_bytes;
                 let resolved = self.conformal.observe(now, crossed);
+                if crossed {
+                    crossing = Some(resolved);
+                }
                 for _ in 0..resolved.covered {
                     self.guard.observe_coverage(true);
                 }
@@ -4756,7 +4777,7 @@ impl MountMonitor {
             predicted_tte,
         });
 
-        self.guard.diagnostics()
+        crossing
     }
 }
 
@@ -10642,7 +10663,12 @@ impl MonitoringDaemon {
                 fresh,
                 forecast_fresh,
                 filesystem_changed,
+                red_crossing,
             } = monitor.observe_filesystem(sample, &self.config);
+            if let Some(batch) = red_crossing {
+                self.logger_handle
+                    .send(forecast_crossing_event(&mount_path, batch));
+            }
             let MountObservation {
                 sample,
                 rate: rate_estimate,
@@ -34754,6 +34780,20 @@ mod tests {
             sample.stats.available_bytes = red_entry - GIB;
             sample.stats.free_bytes = sample.stats.available_bytes;
             let crossing = monitor.observe_filesystem(sample.clone(), &config);
+            assert_eq!(
+                crossing.red_crossing,
+                Some(ResolvedBatch {
+                    resolved: 3,
+                    covered: 0,
+                    missed: 3,
+                })
+            );
+            assert!(
+                monitor
+                    .observe_filesystem(sample.clone(), &config)
+                    .red_crossing
+                    .is_none()
+            );
             assert_eq!(crossing.observation.rate.seconds_to_threshold, 0.0);
             assert!(!monitor.forecast_interval(0.0).runway_unknown());
             let response = monitor.pressure_controller.update(
@@ -35882,7 +35922,7 @@ mod tests {
             estimator.update(5 * GIB, start + Duration::from_secs(1), GIB);
             let at = start + Duration::from_secs(2);
             let estimate = estimator.update(4 * GIB, at, GIB);
-            monitor.observe_guard(at, 4 * GIB, GIB, &estimate);
+            assert!(monitor.observe_guard(at, 4 * GIB, GIB, &estimate).is_none());
             assert_eq!(monitor.conformal.pending(), 1);
             assert_eq!(monitor.conformal.resolved_total(), 0);
 
@@ -35890,7 +35930,11 @@ mod tests {
             // away. Neither move says whether the old forecast was correct.
             let at = start + Duration::from_secs(3);
             let estimate = estimator.update(3 * GIB, at, next_boundary);
-            monitor.observe_guard(at, 3 * GIB, next_boundary, &estimate);
+            assert!(
+                monitor
+                    .observe_guard(at, 3 * GIB, next_boundary, &estimate)
+                    .is_none()
+            );
             assert_eq!(monitor.conformal.resolved_total(), 0);
             assert_eq!(monitor.conformal.samples(), 0);
             assert_eq!(

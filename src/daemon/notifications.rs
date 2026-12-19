@@ -431,9 +431,16 @@ impl NotificationEvent {
                 ..
             } => {
                 let pct = confidence * 100.0;
-                format!(
-                    "Predicted disk full on {mount} in {minutes_remaining:.0}m (confidence: {pct:.0}%)"
-                )
+                let when = if *minutes_remaining == 0.0 {
+                    "now".to_owned()
+                } else if *minutes_remaining < 1.0 / 60.0 {
+                    "in under 1s".to_owned()
+                } else if *minutes_remaining < 1.0 {
+                    format!("in {:.0}s", minutes_remaining * 60.0)
+                } else {
+                    format!("in {minutes_remaining:.0}m")
+                };
+                format!("Predicted disk full on {mount} {when} (confidence: {pct:.0}%)")
             }
             Self::CleanupCompleted {
                 items_deleted,
@@ -1900,6 +1907,29 @@ mod tests {
             free_pct: 5.2,
         };
         assert_eq!(event.level(), NotificationLevel::Red);
+    }
+
+    #[test]
+    fn predictive_warning_distinguishes_positive_seconds_from_now() {
+        for (minutes_remaining, when) in [
+            (0.0, "now"),
+            (0.001, "in under 1s"),
+            (0.05, "in 3s"),
+            (0.5, "in 30s"),
+            (1.0, "in 1m"),
+        ] {
+            let event = NotificationEvent::PredictiveWarning {
+                mount: "/data".to_owned(),
+                minutes_remaining,
+                confidence: 0.92,
+                action_level: NotificationLevel::Critical,
+            };
+            assert_eq!(
+                event.summary(),
+                format!("Predicted disk full on /data {when} (confidence: 92%)")
+            );
+            assert_eq!(event.level(), NotificationLevel::Critical);
+        }
     }
 
     #[test]
