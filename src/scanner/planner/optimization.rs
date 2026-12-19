@@ -195,6 +195,10 @@ pub struct BatchPlan {
     pub chosen: Vec<PlannedItem>,
     /// Plannable candidates the budget or batch size left out.
     pub skipped_for_budget: Vec<PlannedItem>,
+    /// Eligible observations which cannot advance this objective. A larger
+    /// budget or a later batch cannot make the same observation useful.
+    #[serde(default)]
+    pub skipped_for_no_gain: Vec<PlannedItem>,
     /// Alternatives overlapping a chosen path or observed filesystem identity.
     /// Their bytes are not additional reclaimable space. Older persisted
     /// plans did not distinguish these from budget skips.
@@ -210,12 +214,21 @@ pub struct BatchPlan {
 }
 
 impl BatchPlan {
+    /// Include plans that explain only skipped observations in the ledger.
+    #[must_use]
+    pub fn has_decisions(&self) -> bool {
+        !self.chosen.is_empty()
+            || !self.skipped_for_budget.is_empty()
+            || !self.skipped_for_overlap.is_empty()
+            || !self.skipped_for_no_gain.is_empty()
+    }
+
     /// One line for the log: `level=.. target_bytes=.. planned_bytes=..
     /// risk_budget=.. risk_used=.. chosen=n skipped_for_budget=m`.
     #[must_use]
     pub fn summary_line(&self) -> String {
         format!(
-            "level={} target_bytes={} planned_bytes={} risk_budget={} risk_used={:.2} chosen={} skipped_for_budget={} top_n_risk={:.2} skipped_for_overlap={} objective={}",
+            "level={} target_bytes={} planned_bytes={} risk_budget={} risk_used={:.2} chosen={} skipped_for_budget={} top_n_risk={:.2} skipped_for_overlap={} objective={} skipped_for_no_gain={}",
             self.level,
             self.target_bytes
                 .map_or_else(|| "none".to_string(), |b| b.to_string()),
@@ -227,8 +240,50 @@ impl BatchPlan {
             self.skipped_for_budget.len(),
             self.top_n_risk,
             self.skipped_for_overlap.len(),
-            self.objective.label()
+            self.objective.label(),
+            self.skipped_for_no_gain.len()
         )
+    }
+
+    /// Explain one decision using the issued plan, including skip-only batches.
+    #[must_use]
+    pub fn explain_decision(&self, decision_id: &str) -> Option<String> {
+        let matches = |item: &PlannedItem| item.decision_id == decision_id;
+        if let Some(item) = self.chosen.iter().find(|item| matches(item)) {
+            return self.explain_choice(item.rank);
+        }
+        if self.skipped_for_overlap.iter().any(matches) {
+            return Some("skipped: overlaps a selected path or filesystem identity".to_owned());
+        }
+        let item = self
+            .skipped_for_no_gain
+            .iter()
+            .chain(&self.skipped_for_budget)
+            .find(|item| matches(item))?;
+        // Older records put zero-gain observations in the budget list.
+        // A verified zero-byte directory still has value for inode relief.
+        if item.bytes == 0 && (self.objective == PlanObjective::Bytes || item.value == 0.0) {
+            let reason = match self.objective {
+                PlanObjective::Bytes => "skipped: no reclaimable bytes estimated",
+                PlanObjective::ArtifactRemovals => {
+                    "skipped: zero bytes and no verified directory for inode relief"
+                }
+            };
+            return Some(reason.to_owned());
+        }
+        let reason = match self.risk_budget {
+            Some(budget) if self.risk_used + item.expected_loss > budget + 1e-9 => {
+                format!("risk budget ({:.2} of {budget:.2} used)", self.risk_used)
+            }
+            _ => "batch limit".to_owned(),
+        };
+        Some(format!(
+            "skipped for {reason}: {} at posterior {:.2} (loss {:.1}) at {}",
+            format_bytes(item.bytes),
+            item.posterior,
+            item.expected_loss,
+            self.level
+        ))
     }
 
     /// Why the item at `rank` was chosen, for `explain`.
@@ -601,7 +656,7 @@ fn lower_risk_cover(
 ///
 /// Candidates that are not plannable (vetoed, suspended, invalid evidence,
 /// `Keep`, or `Review` outside Critical) are dropped silently; the rest are
-/// either chosen or listed under `skipped_for_budget`/`skipped_for_overlap`.
+/// chosen or explained by gain, budget or overlap, unless the target is met.
 /// Byte totals exclude lexical overlaps and repeated observed identities.
 /// A hard-vetoed or suspended observation blocks other spellings of its
 /// identity before optimization. Invalid loss units or risk bounds fail
@@ -638,6 +693,11 @@ pub(super) fn partition_batch(
         .filter(|candidate| candidate.vetoed || candidate.decision.category_suspended)
         .filter_map(|candidate| candidate.identity)
         .collect();
+    // Admission above must see even a zero-byte veto or identity alias.
+    // Once admitted, keep zero-gain observations out of both rankings and
+    // out of the streaming retry buffer. Inode relief can still use an
+    // observed directory even when no allocated bytes would be released.
+    let mut no_gain = Vec::new();
     let mut plannable: Vec<(PlannedItem, CandidacyScore)> = candidates
         .into_iter()
         .filter(|c| valid_loss && plannable(c, include_review))
@@ -645,8 +705,22 @@ pub(super) fn partition_batch(
             c.identity
                 .is_none_or(|identity| !blocked_identities.contains(&identity))
         })
-        .map(|c| (item(&c, request.false_positive_loss, request.objective), c))
+        .filter_map(|c| {
+            let planned = item(&c, request.false_positive_loss, request.objective);
+            if request.objective.has_gain(&c) {
+                Some((planned, c))
+            } else {
+                no_gain.push(planned);
+                None
+            }
+        })
         .collect();
+    no_gain.sort_by(|a, b| {
+        a.path
+            .cmp(&b.path)
+            .then_with(|| a.decision_id.cmp(&b.decision_id))
+            .then_with(|| a.posterior.total_cmp(&b.posterior))
+    });
 
     // The comparison set: top-N by score for the same target.
     let (top_n_bytes, top_n_risk) = {
@@ -676,10 +750,7 @@ pub(super) fn partition_batch(
             }
             // A duplicate or descendant must not consume a comparison slot
             // or count the same resource toward the objective twice.
-            if (request.objective == PlanObjective::ArtifactRemovals
-                && !request.objective.has_gain(score))
-                || selected.overlaps(score)
-            {
+            if selected.overlaps(score) {
                 continue;
             }
             selected.insert(score);
@@ -721,11 +792,7 @@ pub(super) fn partition_batch(
         let next_risk = risk_used + planned.expected_loss;
         let over_budget =
             !next_risk.is_finite() || risk_budget.is_some_and(|budget| next_risk > budget + 1e-9);
-        // Byte cleanup must not take an empty live build target. Inode relief
-        // may instead remove an independently admitted, observed directory:
-        // its own inode is useful even when allocated-byte reclaim is zero.
-        if !request.objective.has_gain(score)
-            || target_met
+        if target_met
             || chosen_idx.len() >= request.max_items
             || over_budget
             || selected.overlaps(score)
@@ -815,6 +882,7 @@ pub(super) fn partition_batch(
         risk_used,
         chosen,
         skipped_for_budget: skipped,
+        skipped_for_no_gain: no_gain,
         skipped_for_overlap: overlapping,
         top_n_risk,
         top_n_bytes,
@@ -1150,6 +1218,7 @@ mod tests {
         let (_, plan) = plan_batch(Vec::new(), &request(PressureLevel::Green, None, None));
         let mut value = serde_json::to_value(&plan).unwrap();
         value.as_object_mut().unwrap().remove("skipped_for_overlap");
+        value.as_object_mut().unwrap().remove("skipped_for_no_gain");
         value.as_object_mut().unwrap().remove("objective");
         let decoded: BatchPlan = serde_json::from_value(value).unwrap();
         assert_eq!(decoded.objective, PlanObjective::Bytes);
@@ -1370,6 +1439,7 @@ mod tests {
             .chosen
             .iter()
             .chain(&plan.skipped_for_budget)
+            .chain(&plan.skipped_for_no_gain)
             .chain(&plan.skipped_for_overlap)
         {
             assert!(item.posterior.is_finite());

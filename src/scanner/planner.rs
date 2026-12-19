@@ -53,7 +53,8 @@ pub fn plan_batch(
 /// overlapping the chosen set: a caller whose dispatch fails can retry all of
 /// them, while a successful dispatch must exclude its paths and identities
 /// from later batches. Hard-vetoed, suspended and otherwise inadmissible
-/// observations are never returned as deferred work.
+/// observations are never returned as deferred work. An observation with
+/// no gain for this objective is explained once and also leaves the buffer.
 ///
 /// Scores move between the two result vectors; the streaming scanner does not
 /// clone its entire candidate buffer merely to preserve unchosen alternatives.
@@ -531,6 +532,86 @@ mod tests {
             false_positive_loss: 50.0,
             include_review: true,
         }
+    }
+
+    #[test]
+    fn zero_gain_is_explained_once_without_consuming_a_comparison_slot() {
+        let mut empty = candidate("/cache/empty", 0, Some((7, 1)));
+        empty.total_score = 1.0;
+        let useful = candidate("/cache/useful", 4096, Some((7, 2)));
+        let mut req = request(None);
+        req.max_items = 1;
+        let (chosen, deferred, plan) = partition_batch(vec![empty.clone(), useful.clone()], &req);
+        assert_eq!(chosen, [useful]);
+        assert!(deferred.is_empty());
+        assert_eq!(plan.top_n_bytes, 4096);
+        assert!((plan.top_n_risk - plan.risk_used).abs() < f64::EPSILON);
+        assert!(plan.skipped_for_budget.is_empty());
+        assert_eq!(plan.skipped_for_no_gain.len(), 1);
+        assert_eq!(plan.skipped_for_no_gain[0].path, empty.path);
+        assert!(plan.summary_line().contains("skipped_for_no_gain=1"));
+
+        let (chosen, deferred, plan) = partition_batch(vec![empty.clone()], &req);
+        assert!(chosen.is_empty() && deferred.is_empty());
+        assert!(plan.has_decisions());
+        assert!(plan.top_n_risk.abs() < f64::EPSILON);
+        assert!(plan.risk_used.abs() < f64::EPSILON);
+        assert!(!plan_batch(Vec::new(), &req).1.has_decisions());
+
+        req.objective = PlanObjective::ArtifactRemovals;
+        let (chosen, deferred, plan) = partition_batch(vec![empty.clone()], &req);
+        assert_eq!(chosen, [empty]);
+        assert!(deferred.is_empty() && plan.skipped_for_no_gain.is_empty());
+    }
+
+    #[test]
+    fn explain_distinguishes_batch_limits_risk_overlap_and_inode_evidence() {
+        let first = candidate("/cache/large", 4096, Some((7, 1)));
+        let alias = candidate("/cache/alias", 4096, Some((7, 1)));
+        let second = candidate("/cache/other", 512, Some((7, 2)));
+        let mut req = request(None);
+        req.max_items = 1;
+        let (_, plan) = plan_batch(vec![first, alias, second.clone()], &req);
+        let explain = |plan: &BatchPlan| {
+            plan.explain_decision(&plan.skipped_for_budget[0].decision_id)
+                .unwrap()
+        };
+        assert!(explain(&plan).contains("batch limit"));
+        assert!(
+            plan.explain_decision(&plan.skipped_for_overlap[0].decision_id)
+                .unwrap()
+                .contains("overlaps")
+        );
+        req.risk_budget = Some(0.0);
+        let (_, plan) = plan_batch(vec![second], &req);
+        assert!(explain(&plan).contains("risk budget"));
+
+        req.objective = PlanObjective::ArtifactRemovals;
+        let (_, plan) = plan_batch(
+            vec![
+                candidate("/cache/verified", 0, Some((7, 3))),
+                candidate("/cache/unknown", 0, None),
+            ],
+            &req,
+        );
+        assert!(explain(&plan).contains("risk budget"));
+        assert!(
+            plan.explain_decision(&plan.skipped_for_no_gain[0].decision_id)
+                .unwrap()
+                .contains("no verified directory")
+        );
+    }
+
+    #[test]
+    fn zero_byte_alias_still_transmits_a_veto_before_gain_filtering() {
+        let candidates = vec![
+            candidate("/cache/alias", 0, Some((7, 1))),
+            candidate("/cache/tree", 4096, Some((7, 1))),
+            veto(candidate("/cache/alias/busy", 0, Some((7, 2)))),
+        ];
+        let (chosen, deferred, plan) = partition_batch(candidates, &request(None));
+        assert!(chosen.is_empty() && deferred.is_empty());
+        assert!(!plan.has_decisions());
     }
 
     #[test]

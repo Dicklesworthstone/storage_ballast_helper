@@ -21016,7 +21016,7 @@ fn executor_thread_main(
             approved_candidates,
             &batch.plan_request(shared_config, max_batch_size),
         );
-        if !batch_plan.chosen.is_empty() || !batch_plan.skipped_for_budget.is_empty() {
+        if batch_plan.has_decisions() {
             let line = batch_plan.summary_line();
             eprintln!("[SBH-PLANNER] {line}");
             logger.send(ActivityEvent::Info {
