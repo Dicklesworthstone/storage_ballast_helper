@@ -506,7 +506,7 @@ sbh --json lease renew --extend 30m
 | `sbh doctor --system` | Check host kernel tuning (writeback / dirty-page limits), whether each ballast pool covers the reserve its observed write bursts require, and that the daemon's own files do not live on a volume it reclaims |
 | `sbh doctor --service [--user]` | Compare the installed systemd unit (or launchd plist) with what sbh generates: FAIL on missing hardening, a different `Type=`/binary, a drop-in overriding hardening, or a `Condition*=` gate that keeps the unit from starting; WARN on foreign drop-ins and cosmetic differences |
 | `sbh service --systemd reinstall-unit [--purge-dropins]` | Rewrite the unit from the generator with a timestamped backup beside it and `daemon-reload`; drop-ins stay in effect unless `--purge-dropins` moves them into the backup directory |
-| `sbh explain (--id ID \| --last N \| --path P \| --since W) [--level 0-3]` | Explain recorded cleanup decisions: the daemon records one per evaluated candidate, `sbh clean` records its plan; ids are stable per artifact version and appear in `scan --json` and `artifact_delete` events |
+| `sbh explain (--id ID \| --last N \| --path P \| --since W) [--level 0-3]` | The daemon records each evaluated candidate. `sbh clean` records its plan and up to one page of direct vetoes, including during dry runs. IDs are stable per artifact version and appear in `scan --json` and `artifact_delete` events. |
 
 On macOS, `sbh doctor --pal` adds PASS/WARN/FAIL checks for the binary signature,
 Gatekeeper assessment, launchd service state, Full Disk Access, APFS inventory,

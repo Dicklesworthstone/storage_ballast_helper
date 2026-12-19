@@ -502,6 +502,8 @@ struct ServiceLogsArgs {
     tail: usize,
 }
 
+const EXPLAIN_DEFAULT_LIMIT: usize = 20;
+
 #[derive(Debug, Clone, Args, Serialize, Default)]
 #[command(
     group = clap::ArgGroup::new("selector").required(true).multiple(false),
@@ -539,7 +541,7 @@ struct ExplainArgs {
     #[arg(long, default_value_t = 2, value_name = "LEVEL")]
     level: u8,
     /// Maximum records for --path and --since.
-    #[arg(long, default_value_t = 20, value_name = "N")]
+    #[arg(long, default_value_t = EXPLAIN_DEFAULT_LIMIT, value_name = "N")]
     limit: usize,
 }
 
@@ -17329,15 +17331,16 @@ fn print_scan_ab_summary(
 /// for the daemon. Best effort: a ledger that cannot be opened (typically a
 /// root-owned daemon database) is mentioned in verbose mode and skipped.
 /// Returns the number of records written.
-fn record_cli_decisions(
+fn record_cli_decisions<'a>(
     cli: &Cli,
     config: &Config,
-    candidates: &[CandidacyScore],
+    candidates: impl IntoIterator<Item = &'a CandidacyScore>,
     dry_run: bool,
 ) -> usize {
     use storage_ballast_helper::scanner::decision_record::{DecisionRecordBuilder, PolicyMode};
 
-    if candidates.is_empty() {
+    let mut candidates = candidates.into_iter().peekable();
+    if candidates.peek().is_none() {
         return 0;
     }
     let db = match SqliteLogger::open(&config.paths.sqlite_db) {
@@ -17359,7 +17362,6 @@ fn record_cli_decisions(
     };
     let mut builder = DecisionRecordBuilder::new();
     candidates
-        .iter()
         .map(|candidate| builder.build(candidate, mode, None, None, None))
         .filter(|record| db.log_decision(record).is_ok())
         .count()
@@ -18337,18 +18339,27 @@ fn run_clean(cli: &Cli, args: &CleanArgs) -> Result<(), CliError> {
             );
             Some((observation, ()))
         },
-        // Keep full ledgers for every possible plan member. Rejected and
-        // below-threshold rows still supply all scope and alias evidence,
-        // without retaining their display or decision-record payloads.
-        |score, held| !held && score.total_score >= args.min_score,
-        0,
+        // Keep all possible plan members and one page of direct vetoes.
+        // The walker still checks every scope and alias before returning.
+        |score, held| score.vetoed || (!held && score.total_score >= args.min_score),
+        EXPLAIN_DEFAULT_LIMIT,
         |_| false,
     )
     .map_err(|e| CliError::Runtime(e.to_string()))?;
     let protected_count = walker.protection().read().list_protections().len();
-    let scored: Vec<CandidacyScore> = rows
-        .filter_map(|(score, (), reason)| (reason == WalkRejection::Admitted).then_some(score))
-        .collect();
+    let mut scored = Vec::new();
+    let mut vetoes = Vec::new();
+    for (score, (), reason) in rows {
+        if score.vetoed {
+            // Marker-bearing rows undergo late checks outside the walker's
+            // ranked veto buffer. Bound their combined ledger cost too.
+            if vetoes.len() < EXPLAIN_DEFAULT_LIMIT {
+                vetoes.push(score);
+            }
+        } else if reason == WalkRejection::Admitted {
+            scored.push(score);
+        }
+    }
 
     let scan_elapsed = start.elapsed();
 
@@ -18369,10 +18380,11 @@ fn run_clean(cli: &Cli, args: &CleanArgs) -> Result<(), CliError> {
         ..Default::default()
     };
     let executor = clean_executor_with_receipts(deletion_config, &config.paths.sqlite_db);
-    // Record every scored, non-vetoed candidate (keep, review and delete
-    // verdicts alike) before planning, so `sbh explain` can also answer
-    // "why was this kept?" for CLI runs.
-    let recorded_decisions = record_cli_decisions(cli, &config, &scored, args.dry_run);
+    // Keep the plan members newest in history. A walk that refused every
+    // candidate should still explain the holds. Only admissions reach planning.
+    let recorded_decisions =
+        record_cli_decisions(cli, &config, vetoes.iter().chain(&scored), args.dry_run);
+    drop(vetoes);
     // W1 planner: the set that reaches --target-free with the least expected
     // loss inside the mount's risk budget, in that order.
     let (chosen, batch_plan) = plan_cli_cleanup(

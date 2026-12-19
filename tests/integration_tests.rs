@@ -4097,6 +4097,9 @@ fn clean_and_scan_agree_on_what_the_walker_classifies_by_structure() {
     fs::create_dir_all(&state_dir).unwrap();
     build_walk_classification_fixture(&scan_root);
     let scan_root = scan_root.canonicalize().unwrap();
+    // The second cache stays in use even on a host with full visibility.
+    let busy = scan_root.join("ci-gocache-2");
+    let _reader = fs::File::open(busy.join("a1/obj-d")).unwrap();
     let config_path = dir.path().join("config.toml");
     fs::write(
         &config_path,
@@ -4143,23 +4146,28 @@ enabled = false
     );
     assert_cli_success(&clean, "clean --dry-run --json");
 
-    // clean records every candidate it scores (keep verdicts included). On
-    // its name alone the store's target scored as a cargo target and was
-    // recorded; the walk only descends into it, and so does clean now.
+    // Scoring vetoes must remain explainable even when no candidate is
+    // admitted. The walk only descends into the store's unclassified target.
     let last = common::run_cli_case(
         "explain_after_walk_classified_clean",
         &["--config", &config_arg, "explain", "--last", "50", "--json"],
     );
     assert_cli_success(&last, "explain --last 50 --json");
-    let recorded: Vec<String> = parse_json_stdout(&last)["decisions"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default()
+    let history = parse_json_stdout(&last);
+    let decisions = history["decisions"].as_array().expect("decision history");
+    let held = decisions
         .iter()
-        .filter_map(|d| d["path"].as_str().map(str::to_string))
+        .find(|d| d["path"].as_str().is_some_and(|p| Path::new(p) == busy))
+        .expect("clean must record the busy cache decision");
+    assert_eq!(held["policy_mode"], "dry_run");
+    assert_eq!(held["vetoed"], true, "{held}");
+    assert!(held["veto_reason"].as_str().is_some_and(|s| !s.is_empty()));
+    let recorded: Vec<_> = decisions
+        .iter()
+        .filter_map(|d| d["path"].as_str())
         .collect();
     assert!(
-        recorded.iter().any(|p| p.ends_with("ci-gocache-1")) || !common::sees_every_process(),
+        recorded.iter().any(|p| p.ends_with("ci-gocache-1")),
         "clean scored the Go build cache as scan does: {recorded:?}"
     );
     assert!(
@@ -4167,41 +4175,50 @@ enabled = false
         "the store's own target was scored as a cargo target: {recorded:?}"
     );
 
-    // Deleting the cache (a probed category) needs a complete open-file
-    // sweep, so only a user who sees every process can show it chosen.
-    if !common::sees_every_process() {
-        eprintln!("skipped the Go-cache half: this user cannot see every process");
-        return;
-    }
-    let chosen: Vec<String> = clean
-        .stdout
+    assert_walk_cache_plan(&clean.stdout, &scan_root, &busy);
+}
+
+#[cfg(target_os = "linux")]
+fn assert_walk_cache_plan(stdout: &str, scan_root: &Path, busy: &Path) {
+    let chosen: Vec<String> = stdout
         .lines()
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
         .find(|v| v.get("plan").is_some())
         .and_then(|report| report["plan"]["chosen"].as_array().cloned())
-        .unwrap_or_default()
+        .expect("clean must report its chosen set even when it is empty")
         .iter()
         .filter_map(|c| c["path"].as_str().map(str::to_string))
         .collect();
+    assert!(
+        !chosen.iter().any(|path| Path::new(path) == busy),
+        "{chosen:?}"
+    );
     let cache_path = scan_root.join("ci-gocache-1").to_string_lossy().to_string();
+    if !common::sees_every_process() {
+        assert!(
+            !chosen.contains(&cache_path),
+            "partial visibility: {chosen:?}"
+        );
+        return;
+    }
     assert!(
         chosen.contains(&cache_path),
-        "clean must nominate the Go build cache scan nominates: {chosen:?}\n{}",
-        clean.stdout
+        "clean must nominate the Go build cache scan nominates: {chosen:?}\n{stdout}"
     );
 }
 
-/// Under `scan_root`, all idle for 72 h: a Go build cache under an arbitrary
-/// name (`trim.txt` and two-hex shard dirs), an hfdt-style store with its
-/// own unmarked `target/`, and a real cargo target beside its manifest
-/// (scored, and recorded, on any host, so the ledger the test reads exists).
+/// The fixture contains two Go build caches with arbitrary names, an hfdt
+/// store with an unmarked `target/`, and a Cargo target beside its manifest.
+/// All mtimes are 72 hours old.
 #[cfg(target_os = "linux")]
 fn build_walk_classification_fixture(scan_root: &Path) {
-    let cache = scan_root.join("ci-gocache-1");
-    fs::create_dir_all(cache.join("a1")).unwrap();
-    fs::create_dir_all(cache.join("ff")).unwrap();
-    fs::write(cache.join("trim.txt"), "go build cache\n").unwrap();
-    fs::write(cache.join("a1").join("obj-d"), vec![7u8; 1 << 20]).unwrap();
+    for name in ["ci-gocache-1", "ci-gocache-2"] {
+        let cache = scan_root.join(name);
+        fs::create_dir_all(cache.join("a1")).unwrap();
+        fs::create_dir_all(cache.join("ff")).unwrap();
+        fs::write(cache.join("trim.txt"), "go build cache\n").unwrap();
+        fs::write(cache.join("a1").join("obj-d"), vec![7u8; 1 << 20]).unwrap();
+    }
     let store = scan_root.join("store-a");
     fs::create_dir_all(store.join("target/doctor-undo/10726d")).unwrap();
     fs::write(store.join("hfdt.sqlite"), b"SQLite format 3\0").unwrap();
