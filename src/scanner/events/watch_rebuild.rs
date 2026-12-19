@@ -607,22 +607,39 @@ const TEST_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 // Only tests using the real process-wide admission gate serialize with each
 // other. Protocol tests inject independent gates and still run concurrently.
 #[cfg(test)]
-pub(super) fn test_serial() -> std::sync::MutexGuard<'static, ()> {
+pub fn test_serial() -> std::sync::MutexGuard<'static, ()> {
     static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let guard = SERIAL
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    wait_free(&global_gate());
+    wait_free(&root_audit_gate());
+    wait_free(&absent_root_audit_gate());
+    guard
+}
+
+#[cfg(test)]
+fn wait_free(gate: &AtomicBool) {
     let deadline = Instant::now() + TEST_WAIT;
-    let gate = global_gate();
-    let absent_gate = absent_root_audit_gate();
-    while gate.load(Ordering::Acquire) || absent_gate.load(Ordering::Acquire) {
+    while gate.load(Ordering::Acquire) {
         assert!(
             Instant::now() < deadline,
-            "previous rebuild did not release its admission slot"
+            "worker leaked its admission permit"
         );
         thread::sleep(std::time::Duration::from_millis(1));
     }
-    guard
+}
+
+/// Keep the first real scan strictly before the native handoff. The worker
+/// may build immediately, but publication still requires root verification.
+#[cfg(test)]
+pub fn hold_root_verification() -> impl Drop {
+    Permit::acquire(root_audit_gate()).expect("exclusive root verification")
+}
+
+#[cfg(test)]
+pub fn wait_for_watch_handoff() {
+    wait_free(&global_gate());
 }
 
 #[cfg(test)]
@@ -667,17 +684,6 @@ mod tests {
 
     fn gate() -> Arc<AtomicBool> {
         Arc::new(AtomicBool::new(false))
-    }
-
-    fn wait_free(gate: &AtomicBool) {
-        let deadline = Instant::now() + TEST_WAIT;
-        while gate.load(Ordering::Acquire) {
-            assert!(
-                Instant::now() < deadline,
-                "worker leaked its admission permit"
-            );
-            thread::sleep(Duration::from_millis(1));
-        }
     }
 
     fn ready(task: &mut Rebuild) -> io::Result<Prepared> {
@@ -1115,7 +1121,11 @@ mod tests {
         assert!(!source.capability().complete);
         assert!(source.capability().absent_roots.is_empty());
         assert!(source.absent_audit.is_none());
+        // Revoking absence admitted a repair. Dropping the source cancels
+        // it, but only the worker can give back the installation permit.
+        assert!(source.rebuild.is_some());
         drop(source);
+        wait_free(&global_gate());
 
         assert!(absent_gate.load(Ordering::Acquire));
         let mut replacement = ScannerEventSource::start_at(config, due);

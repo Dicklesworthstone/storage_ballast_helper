@@ -119,7 +119,7 @@ use crate::scanner::deletion::{
 };
 use crate::scanner::engine::{ScannerEngine, SelectedScannerEngine};
 use crate::scanner::events::{
-    EventInvalidation, EventSourceConfig, EventSourceStats, ScannerEventSource,
+    EventBackendKind, EventInvalidation, EventSourceConfig, EventSourceStats, ScannerEventSource,
 };
 use crate::scanner::index::{
     CandidateIndexRecord, IndexedIdentity, ReplayObjective, ScannerCandidateIndex,
@@ -5833,6 +5833,31 @@ fn current_event_source_config(
     source?
         .matches_config(&event_config)
         .then_some(event_config)
+}
+
+/// Native subscription can finish on either an idle poll or a scan. Report
+/// the actual backend at handoff, even when the poll schedules no work.
+fn report_event_backend(
+    source: &ScannerEventSource,
+    last: &mut Option<EventBackendKind>,
+    logger: &ActivityLoggerHandle,
+) {
+    let capability = source.capability();
+    if *last == Some(capability.selected_backend) {
+        return;
+    }
+    *last = Some(capability.selected_backend);
+    logger.send(ActivityEvent::Info {
+        message: format!(
+            "scanner_events: backend={} complete={} watched_dirs={} frontier_dirs={} dirty_roots={} reason={}",
+            capability.selected_backend,
+            capability.complete,
+            capability.watched_dirs,
+            capability.frontier_dirs,
+            capability.dirty_roots.len(),
+            capability.reason
+        ),
+    });
 }
 
 /// Poll the event source while the scanner is idle and, when events left
@@ -17313,6 +17338,7 @@ fn scanner_thread_main(
     let mut last_budget_warning: Option<Instant> = None;
     let mut scanner_index: Option<ScannerCandidateIndex> = None;
     let mut scanner_event_source: Option<ScannerEventSource> = None;
+    let mut reported_event_backend = None;
     // bd-rc-master-ajg1.8.8: while idle the scanner drains the event source
     // itself, so a change at Green becomes a pass scoped to its project
     // instead of waiting for the next maintenance walk. The invalidation is
@@ -17420,13 +17446,17 @@ fn scanner_thread_main(
                         request
                     } else {
                         let event_config = shared_scanner_config.read().clone();
-                        let Some(request) = event_triggered_request(
+                        let event_request = event_triggered_request(
                             scanner_event_source.as_mut(),
                             &mut pending_event_invalidation,
                             &mut last_event_poll,
                             &mut event_request_templates,
                             &event_config,
-                        ) else {
+                        );
+                        if let Some(source) = &scanner_event_source {
+                            report_event_backend(source, &mut reported_event_backend, logger);
+                        }
+                        let Some(request) = event_request else {
                             continue;
                         };
                         request_from_events = true;
@@ -17714,24 +17744,12 @@ fn scanner_thread_main(
                 // removed roots) must not remain queued across this restart.
                 pending_event_invalidation = PendingScannerEvents::default();
                 scanner_event_source = Some(ScannerEventSource::start(event_config));
-                if let Some(source) = scanner_event_source.as_ref() {
-                    let capability = source.capability();
-                    logger.send(ActivityEvent::Info {
-                        message: format!(
-                            "scanner_events: backend={} complete={} watched_dirs={} frontier_dirs={} dirty_roots={} reason={}",
-                            capability.selected_backend,
-                            capability.complete,
-                            capability.watched_dirs,
-                            capability.frontier_dirs,
-                            capability.dirty_roots.len(),
-                            capability.reason
-                        ),
-                    });
-                }
+                reported_event_backend = None;
             }
             if let Some(source) = scanner_event_source.as_mut() {
                 let invalidation = pending_event_invalidation
                     .take_invalidation(source.drain(), &current_scanner_config.root_paths);
+                report_event_backend(source, &mut reported_event_backend, logger);
                 scan_cursor.invalidate_events(&invalidation);
                 scanner_event_dirty_roots = pending_event_invalidation
                     .select_for_request(&request.paths, &current_scanner_config.root_paths);
@@ -48701,6 +48719,8 @@ mod tests {
     #[test]
     #[allow(clippy::too_many_lines)]
     fn scanner_memory_posture_preserves_reclaim_and_unfinished_discovery() {
+        let _serial = crate::scanner::events::test_serial();
+        let verification = crate::scanner::events::hold_root_verification();
         let temp = temp_root_scratch_dir();
         let root = temp.path().join("scan-root");
         let make_target = |project: &Path| {
@@ -48836,6 +48856,11 @@ mod tests {
                 let limited = report()?;
                 let mut recovery_batches = retire();
 
+                // Critical work must proceed without coverage. Publish the
+                // native watches while idle, before the Green recovery walk,
+                // so its successor really can rely on unchanged coverage.
+                drop(verification);
+                crate::scanner::events::wait_for_watch_handoff();
                 executor_config.set_scan_posture(ScanAggressiveness::Normal);
                 send(request_for(PressureLevel::Green))?;
                 let recovered = report()?;
@@ -48939,6 +48964,12 @@ mod tests {
             "ordinary recovery must discover the deferred subtree before any forced request",
         );
         let log = std::fs::read_to_string(log_path).unwrap();
+        assert_eq!(
+            log.matches("scanner_events: backend=recursive-inotify complete=true")
+                .count(),
+            1,
+            "the idle handoff must install full coverage once: {log}"
+        );
         assert!(log.contains("scanner posture deferred recursive discovery"));
         assert!(log.contains("catalog scan: 1 root(s) probed, 1 skipped as recently used"));
     }
@@ -57478,6 +57509,7 @@ cat plan.json
     #[test]
     #[allow(clippy::too_many_lines)]
     fn scanner_event_subscriptions_survive_alternating_passes_and_restart_on_reload() {
+        let _serial = crate::scanner::events::test_serial();
         let temp = temp_root_scratch_dir();
         let root_a = temp.path().join("a");
         let root_b = temp.path().join("b");
@@ -57494,6 +57526,9 @@ cat plan.json
         config.scanner.parallelism = 1;
         config.scanner.event_watch_budget = 64;
         config.scanner.active_reference_min_size_bytes = u64::MAX;
+        // Idle wakeups after an empty pass observe the event cooldown even
+        // without a disk sample. Let it elapse before the next two-second poll.
+        config.scanner.min_rescan_interval_secs = 1;
         let log_path = temp.path().join("activity.jsonl");
         let (logger, logger_join) = spawn_logger(DualLoggerConfig {
             sqlite_path: None,
@@ -57546,6 +57581,7 @@ cat plan.json
                     &Mutex::new(PolicyEngine::new(PolicyConfig::default())),
                 );
             });
+            let mut initial = true;
             for (path, dirty, catalog) in [
                 (&root_a, true, false),
                 // A bounded catalog probe cannot acknowledge an ordinary
@@ -57562,7 +57598,9 @@ cat plan.json
             ] {
                 if path == &replacement {
                     scanner_config.write().root_paths = vec![replacement.clone()];
+                    initial = true;
                 }
+                let verification = initial.then(crate::scanner::events::hold_root_verification);
                 // No invented disk sample: synthetic requests without one
                 // use the existing pacing exemption, leaving scope selection
                 // and the native event backend fully active.
@@ -57580,23 +57618,34 @@ cat plan.json
                     });
                 }
                 scan_tx.send(request).unwrap();
-                let report = report_rx
-                    .recv_timeout(Duration::from_secs(10))
-                    .expect("each selected pass must report bounded completion");
-                match report {
-                    WorkerReport::ScanCompleted {
-                        root_stats,
-                        timed_out,
-                        ..
-                    } => {
-                        assert!(!timed_out);
-                        assert_eq!(root_stats.len(), 1, "a pass cannot visit another root");
-                        assert_eq!(&root_stats[0].path, path);
-                        assert_eq!(root_stats[0].dirty, dirty, "{}", path.display());
+                let expect_pass = || {
+                    let report = report_rx
+                        .recv_timeout(Duration::from_secs(10))
+                        .expect("each selected pass must report bounded completion");
+                    match report {
+                        WorkerReport::ScanCompleted {
+                            root_stats,
+                            timed_out,
+                            ..
+                        } => {
+                            assert!(!timed_out);
+                            assert_eq!(root_stats.len(), 1, "a pass cannot visit another root");
+                            assert_eq!(&root_stats[0].path, path);
+                            assert_eq!(root_stats[0].dirty, dirty, "{}", path.display());
+                        }
+                        other @ WorkerReport::DeletionCompleted { .. } => {
+                            panic!("unexpected scanner report: {other:?}")
+                        }
                     }
-                    other @ WorkerReport::DeletionCompleted { .. } => {
-                        panic!("unexpected scanner report: {other:?}")
-                    }
+                };
+                expect_pass();
+                if let Some(permit) = verification {
+                    // The first scan ran under reconciliation. Publication
+                    // must itself wake that scope and discard evidence from
+                    // the unobserved interval, with no new monitor request.
+                    drop(permit);
+                    expect_pass();
+                    initial = false;
                 }
             }
             drop(scan_tx);
@@ -57615,16 +57664,18 @@ cat plan.json
             .lines()
             .filter(|line| line.contains("\"event\":\"scan_complete\""))
             .collect();
-        assert_eq!(completions.len(), 8, "{log}");
+        assert_eq!(completions.len(), 10, "{log}");
         assert_eq!(
             log.matches("catalog scan: 1 root(s) probed, 1 skipped as recently used")
                 .count(),
             2,
             "both pending and already reconciled catalog scopes must be probed: {log}"
         );
-        for completion in completions {
+        // Exactly one revocation at startup and one at native handoff
+        // per configured root set. Alternating scopes cannot add another.
+        for (completion, generation) in completions.iter().zip([1, 2, 2, 2, 2, 2, 2, 2, 1, 2]) {
             assert!(
-                completion.contains("index_event_generation=1 "),
+                completion.contains(&format!("index_event_generation={generation} ")),
                 "{completion}"
             );
         }

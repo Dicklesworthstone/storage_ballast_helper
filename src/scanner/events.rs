@@ -30,6 +30,8 @@ use inotify_backend::LinuxInotifyBackend;
 mod watch_planner;
 #[cfg(target_os = "linux")]
 mod watch_rebuild;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use watch_rebuild::{hold_root_verification, test_serial, wait_for_watch_handoff};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum EventBackendKind {
