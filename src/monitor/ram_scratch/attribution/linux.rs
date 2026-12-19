@@ -51,14 +51,20 @@ impl PendingEntries {
         }
     }
 
-    fn pop_next(&mut self) -> Option<(PathBuf, usize)> {
+    // Reuse one buffer across siblings, even on a mount with a million
+    // names. Only a descent needs its own copy of a directory prefix.
+    fn pop_next(&mut self, path: &mut PathBuf) -> Option<usize> {
         if let Some(first) = self.first.take() {
-            return Some((first, 0));
+            *path = first;
+            return Some(0);
         }
         loop {
             let directory = self.directories.last_mut()?;
             if let Some(name) = directory.names.next() {
-                return Some((directory.relative.join(name), directory.depth));
+                path.clear();
+                path.push(&directory.relative);
+                path.push(name);
+                return Some(directory.depth);
             }
             self.directories.pop();
         }
@@ -126,19 +132,14 @@ impl Probe {
     }
 
     fn open(&self, relative: &Path, directory: bool) -> io::Result<File> {
-        // Attribution opens descendants only. Reject original spellings
-        // before Path can normalize dots or slashes, even on the native path.
-        let bytes = relative.as_os_str().as_encoded_bytes();
-        if bytes
-            .split(|byte| *byte == b'/')
-            .any(|name| name.is_empty() || name == b"." || name == b".." || name.contains(&0))
-        {
+        // open_checked validates the original bytes on both syscall paths.
+        // It permits the pinned root itself, but attribution only opens children.
+        if relative.as_os_str() == "." {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "scratch attribution requires normal relative components",
             ));
         }
-        self.budget()?;
         let flags = if directory {
             OFlags::RDONLY | OFlags::DIRECTORY
         } else {
@@ -172,7 +173,7 @@ impl Probe {
                 }
             }
         }
-        names.sort();
+        names.sort_unstable();
         Ok((names, complete))
     }
 
@@ -183,7 +184,8 @@ impl Probe {
         let mut newest = newest_time(metadata);
         let initial = (metadata.dev(), metadata.ino());
         let mut pending = PendingEntries::new(relative);
-        while let Some((relative, depth)) = pending.pop_next() {
+        let mut relative = PathBuf::new();
+        while let Some(depth) = pending.pop_next(&mut relative) {
             if let Err(error) = self.budget() {
                 self.issue(error.to_string());
                 complete = false;

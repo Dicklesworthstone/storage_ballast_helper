@@ -196,6 +196,32 @@ fn output_is_top_bounded_and_preserves_native_names() {
 }
 
 #[test]
+fn pending_entries_reuse_path_storage_across_depth_changes() {
+    use std::os::unix::ffi::OsStringExt;
+
+    let mut pending = PendingEntries::new(Path::new("root"));
+    let mut path = PathBuf::new();
+    assert_eq!(pending.pop_next(&mut path), Some(0));
+    assert_eq!(path, Path::new("root"));
+    path.reserve(256);
+    let capacity = path.capacity();
+    pending.descend(&path, 0, vec!["nested".into(), "z".into()]);
+    assert_eq!(pending.pop_next(&mut path), Some(1));
+    assert_eq!(path, Path::new("root/nested"));
+    pending.descend(&path, 1, vec![OsString::from_vec(b"child-\xff".to_vec())]);
+    assert_eq!(pending.pop_next(&mut path), Some(2));
+    assert_eq!(
+        path.as_os_str().as_encoded_bytes(),
+        b"root/nested/child-\xff"
+    );
+    assert_eq!(path.capacity(), capacity);
+    assert_eq!(pending.pop_next(&mut path), Some(1));
+    assert_eq!(path, Path::new("root/z"));
+    assert_eq!(path.capacity(), capacity);
+    assert_eq!(pending.pop_next(&mut path), None);
+}
+
+#[test]
 fn wide_nested_trees_preserve_byte_totals_depth_and_native_tie_order() {
     use std::os::unix::ffi::OsStringExt;
 
@@ -430,6 +456,7 @@ fn fallback_refuses_mount_crossings_and_noncanonical_relative_paths() {
         "tmp/../proc",
         "tmp/./x",
         "tmp//x",
+        "tmp/x\0y",
         "tmp/",
     ] {
         let error = probe.open(Path::new(path), false).unwrap_err();
