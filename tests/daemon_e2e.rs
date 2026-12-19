@@ -1812,6 +1812,7 @@ fn red_pressure_releases_the_whole_pool_before_scanning() {
         .arg(&run.config_path)
         .args(["stats", "--window", "90m"])
         .env_remove("SBH_TEST_MODE")
+        .env("SBH_OUTPUT_FORMAT", "human")
         .output()
         .expect("run human sbh stats");
     assert!(human.status.success(), "{human:?}");
