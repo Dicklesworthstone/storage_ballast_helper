@@ -1802,6 +1802,20 @@ fn red_pressure_releases_the_whole_pool_before_scanning() {
     assert_eq!(row["crossings"], 1, "{payload}");
     assert_eq!(row["without_forecast"], 1, "{payload}");
     assert_eq!(row["early_crossings"], 0, "{payload}");
+    let human = Command::new(common::sbh_bin_path())
+        .arg("--config")
+        .arg(&run.config_path)
+        .args(["stats", "--window", "90m"])
+        .env_remove("SBH_TEST_MODE")
+        .output()
+        .expect("run human sbh stats");
+    assert!(human.status.success(), "{human:?}");
+    let text = String::from_utf8_lossy(&human.stdout);
+    assert!(
+        text.contains("Red crossings over 90 min (1 recorded"),
+        "{text}"
+    );
+    assert!(text.contains("1 without a pending forecast"), "{text}");
     assert!(
         window["policy"]["transitions"].as_u64().is_some(),
         "{payload}"

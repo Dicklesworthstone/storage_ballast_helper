@@ -6845,7 +6845,7 @@ fn run_stats(cli: &Cli, args: &StatsArgs) -> Result<(), CliError> {
         let early: u64 = days.iter().map(|row| row.early_crossings).sum();
         let unknown: u64 = days.iter().map(|row| row.without_forecast).sum();
         println!(
-            "Over {}, recorded {total} Red crossings ({early} earlier than forecast, {unknown} without a pending forecast)",
+            "Red crossings over {} ({total} recorded, {early} earlier than forecast, {unknown} without a pending forecast)",
             window_label(forecast_window)
         );
     }

@@ -2757,13 +2757,15 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn notification_child_timeout_reaps_a_stalled_command() {
+        // Check the same executable first so a missing tool cannot look
+        // like a successfully interrupted child.
         assert!(run_notification_command(
-            Command::new("/bin/sh").args(["-c", "exit 0"]),
+            Command::new("sleep").arg("0"),
             Duration::from_secs(1),
         ));
         let started = Instant::now();
         assert!(!run_notification_command(
-            Command::new("/bin/sh").args(["-c", "exec sleep 30"]),
+            Command::new("sleep").arg("30"),
             Duration::from_millis(50),
         ));
         assert!(started.elapsed() < Duration::from_secs(2));

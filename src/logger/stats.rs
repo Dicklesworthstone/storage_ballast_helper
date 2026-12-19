@@ -2633,10 +2633,12 @@ mod tests {
             )
         })
         .unwrap();
-        assert!(engine.export_json().unwrap()["forecast"]["coverage_by_day"]
-            .as_array()
-            .unwrap()
-            .is_empty());
+        assert!(
+            engine.export_json().unwrap()["forecast"]["coverage_by_day"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
         for window in [Duration::from_secs(10_000_000_000_000), Duration::MAX] {
             let payload = engine.export_json_for_window(Some(window)).unwrap();
             assert_eq!(payload["window_secs"], window.as_secs());
