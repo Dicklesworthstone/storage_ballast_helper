@@ -2236,27 +2236,7 @@ fn run_explain_why_not(
 fn planner_explanation(line: &str, decision_id: &str) -> Option<String> {
     let json = line.split_once(" json=")?.1;
     let plan: BatchPlan = serde_json::from_str(json).ok()?;
-    if let Some(item) = plan
-        .chosen
-        .iter()
-        .find(|item| item.decision_id == decision_id)
-    {
-        return plan.explain_choice(item.rank);
-    }
-    plan.skipped_for_budget
-        .iter()
-        .find(|item| item.decision_id == decision_id)
-        .map(|item| {
-            format!(
-                "skipped for budget: {} at posterior {:.2} (loss {:.1}) did not fit the remaining budget of {} at {}",
-                format_bytes(item.bytes),
-                item.posterior,
-                item.expected_loss,
-                plan.risk_budget
-                    .map_or_else(|| "unbounded".to_string(), |b| format!("{b:.1}")),
-                plan.level
-            )
-        })
+    plan.explain_decision(decision_id)
 }
 
 /// One physical filesystem's independent cleanup objective and risk budget.
@@ -2641,6 +2621,9 @@ fn plan_cli_cleanup_with(
         summary
             .skipped_for_budget
             .extend(plan.skipped_for_budget.iter().cloned());
+        summary
+            .skipped_for_no_gain
+            .extend(plan.skipped_for_no_gain.iter().cloned());
         summary
             .skipped_for_overlap
             .extend(plan.skipped_for_overlap.iter().cloned());
@@ -11956,7 +11939,19 @@ struct DoctorCommandOutcome {
 }
 
 fn run_doctor_command(program: &str, args: &[String]) -> std::io::Result<DoctorCommandOutcome> {
-    let output = std::process::Command::new(program).args(args).output()?;
+    use std::process::Command;
+
+    // Only the checks below choose a program. Arguments stay separate even
+    // when a repository, executable or signing identity contains spaces.
+    let mut check = match program {
+        "gh" => Command::new("gh"),
+        "security" => Command::new("/usr/bin/security"),
+        "xcrun" => Command::new("/usr/bin/xcrun"),
+        "codesign" => Command::new("/usr/bin/codesign"),
+        "spctl" => Command::new("/usr/sbin/spctl"),
+        _ => return Err(std::io::ErrorKind::InvalidInput.into()),
+    };
+    let output = check.args(args).output()?;
     Ok(DoctorCommandOutcome {
         success: output.status.success(),
         exit_code: output.status.code(),
@@ -17430,7 +17425,7 @@ fn record_cli_decisions(
 fn record_cli_plan(cli: &Cli, config: &Config, batch_plan: &BatchPlan) {
     use storage_ballast_helper::logger::sqlite::ActivityRow;
 
-    if batch_plan.chosen.is_empty() && batch_plan.skipped_for_budget.is_empty() {
+    if !batch_plan.has_decisions() {
         return;
     }
     let db = match SqliteLogger::open(&config.paths.sqlite_db) {
@@ -23463,70 +23458,36 @@ fn setup_completions(
 }
 
 fn setup_verify(bin_dir: &Path, mode: OutputMode) -> SetupStepResult {
-    let binary = bin_dir.join("sbh");
-
     if mode == OutputMode::Human {
         println!("Verification: checking sbh binary");
     }
 
-    // Check binary exists.
-    if !binary.exists() {
-        // Try with .exe on Windows.
-        let binary_exe = bin_dir.join("sbh.exe");
-        if !binary_exe.exists() {
-            return SetupStepResult {
+    match storage_ballast_helper::cli::update::installed_sbh_version(bin_dir) {
+        Ok(version) => {
+            if mode == OutputMode::Human {
+                println!("  Binary OK: {version}");
+            }
+            SetupStepResult {
                 step: "verify".to_string(),
-                success: false,
-                message: format!("sbh binary not found at {}", binary.display()),
-                remediation: Some(format!(
-                    "Ensure sbh is installed at {} or specify --bin-dir",
-                    bin_dir.display()
-                )),
-            };
-        }
-    }
-
-    // Try running sbh --version.
-    match std::process::Command::new(&binary)
-        .arg("--version")
-        .output()
-    {
-        Ok(output) => {
-            if output.status.success() {
-                let version_str = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                if mode == OutputMode::Human {
-                    println!("  Binary OK: {version_str}");
-                }
-                SetupStepResult {
-                    step: "verify".to_string(),
-                    success: true,
-                    message: format!("binary verified: {version_str}"),
-                    remediation: None,
-                }
-            } else {
-                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-                SetupStepResult {
-                    step: "verify".to_string(),
-                    success: false,
-                    message: format!(
-                        "sbh --version exited with code {}: {stderr}",
-                        output.status.code().unwrap_or(-1)
-                    ),
-                    remediation: Some(
-                        "The binary may be corrupted. Re-run the installer.".to_string(),
-                    ),
-                }
+                success: true,
+                message: format!("binary verified: {version}"),
+                remediation: None,
             }
         }
-        Err(e) => SetupStepResult {
-            step: "verify".to_string(),
-            success: false,
-            message: format!("failed to execute sbh: {e}"),
-            remediation: Some(format!(
-                "Ensure sbh is executable and at {}",
-                binary.display()
-            )),
-        },
+        Err(error) => {
+            if mode == OutputMode::Human {
+                eprintln!("  Verification failed: {error}");
+            }
+            SetupStepResult {
+                step: "verify".to_string(),
+                success: false,
+                message: error,
+                remediation: Some(format!(
+                    "Check the sbh executable in {} or specify --bin-dir",
+                    bin_dir.display()
+                )),
+            }
+        }
     }
 }
 
@@ -27557,6 +27518,49 @@ daemon_rss_hard_limit_bytes = 524288000 # raised once already
             cli_filesystem_target(&config, &recovered, Some(50.0)).1,
             Some(0)
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cli_filesystem_plan_explains_zero_gain_even_with_unlimited_budget() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.paths.sqlite_db = directory.path().join("activity.sqlite3");
+        let cli = Cli::try_parse_from(["sbh", "clean", "--dry-run"]).unwrap();
+        let candidates = vec![
+            cli_filesystem_candidate("/first/empty", 1, 1, 0),
+            cli_filesystem_candidate("/second/empty", 2, 1, 0),
+        ];
+        let capacities = [("/first", 1, 1), ("/second", 2, 1)];
+        let (chosen, plan) = plan_cli_cleanup_with(
+            &config,
+            &[PathBuf::from("/first"), PathBuf::from("/second")],
+            candidates.clone(),
+            None,
+            2,
+            |_, _| Ok(None),
+            |path| cli_filesystem_observation(path, &candidates, &capacities),
+        )
+        .unwrap();
+        assert!(chosen.is_empty());
+        assert_eq!(plan.summary.skipped_for_no_gain.len(), 2);
+        assert!(plan.summary.skipped_for_budget.is_empty());
+        for filesystem in plan.filesystems {
+            let batch = filesystem.plan;
+            assert!(batch.risk_budget.is_none());
+            assert!(batch.has_decisions());
+            assert_eq!(batch.skipped_for_no_gain.len(), 1);
+            record_cli_plan(&cli, &config, &batch);
+            let id = &batch.skipped_for_no_gain[0].decision_id;
+            let db = SqliteLogger::open(&config.paths.sqlite_db).unwrap();
+            let rows = db.planner_events_for_decision(id).unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(
+                planner_explanation(&rows[0], id).as_deref(),
+                Some("skipped: no reclaimable bytes estimated")
+            );
+            assert!(planner_explanation(&rows[0], "unknown").is_none());
+        }
     }
 
     #[cfg(unix)]
@@ -35315,6 +35319,12 @@ daemon_rss_hard_limit_bytes = 524288000 # raised once already
                 .any(|r| r.config_key == "scanner.min_file_age_minutes"),
             "expected min_file_age recommendation for high failure rate",
         );
+    }
+
+    #[test]
+    fn doctor_refuses_unrecognized_tools_before_spawn() {
+        let error = run_doctor_command("unknown-tool", &[]).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
     }
 
     #[test]

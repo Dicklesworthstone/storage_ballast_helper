@@ -360,6 +360,14 @@ The default ballast pool is `~/.local/share/sbh/ballast` for Linux user installs
 
 Precedence is: `--config`, then `SBH_CONFIG`, then the platform default. On macOS, setting `SBH_USE_XDG_PATHS=1`, setting `XDG_CONFIG_HOME`/`XDG_DATA_HOME`, or already having `~/.config/sbh/config.toml` without a native App Support config opts into the XDG layout.
 
+### Verify an installation
+
+Run `sbh setup --verify` to check the executable beside the running CLI, or
+`sbh setup --verify --bin-dir "$HOME/.local/bin"` to check a specific install.
+Use a directory you trust. This runs its `sbh --version`, even in dry-run mode.
+The check allows five seconds and expects one version line such as `sbh 0.9.6`.
+It checks that the executable works. Signature verification is a separate step.
+
 ### Install Wizard
 
 Running `sbh install --wizard` launches guided setup:
@@ -1474,6 +1482,12 @@ When uncertainty is too high to decide, the artifact is placed in a **Review** c
 #### Batch Planning
 
 When a byte target is known (`sbh clean --target-free N`, or the bytes a pressured mount needs to return to Green), the executor no longer takes the top-N candidates by composite score. The batch planner (`src/scanner/planner.rs`) orders the approved candidates by expected reclaim per unit of expected loss (`(1 - posterior) * false_positive_loss`) and takes them while the level's batch size, the risk budget and the target allow, stopping as soon as the target is met: a 40 GiB candidate at posterior 0.85 comes before a 200 MiB one at 0.95. The risk budget is `scoring.batch_risk_budget_by_level` times one false-positive loss (Green 1x, Yellow 2x, Orange 5x, Red 10x, Critical unbounded). Review candidates are never planned outside `sbh emergency`, ties break on bytes then path so identical inputs plan identically, and every batch logs `[SBH-PLANNER] level=.. target_bytes=.. planned_bytes=.. risk_budget=.. risk_used=.. chosen=n skipped_for_budget=m top_n_risk=..` plus a `planner` activity event carrying the plan. `sbh clean --json` and `sbh scan --json` carry the plan as a `plan` block, and `sbh explain --id` quotes it: "chosen 1st: 40.0 GiB at posterior 0.85 (loss 7.5 of budget 250.0) because it reaches the target with 50% of the risk the top-scored set would use".
+
+If an eligible artifact has no estimated reclaimable bytes, the byte planner
+lists it under `skipped_for_no_gain`. Raising the risk budget won't select it.
+An inode recovery plan can still use a verified directory with zero allocated
+bytes. Use `sbh explain --id <decision-id>` to distinguish these cases from
+overlap with another selection, a full batch, or a risk limit.
 
 Manual cleanup plans each physical filesystem independently. Free space on a
 healthy filesystem cannot satisfy another filesystem's target or consume its
