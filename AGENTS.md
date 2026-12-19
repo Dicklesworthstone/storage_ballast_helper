@@ -733,6 +733,7 @@ Every tunable default and hard-coded limit the daemon runs with, read from the c
 | logger | `DAEMON_MAX_ROTATED_FILES` | `5` | Rotated JSONL files kept | `src/logger/jsonl.rs` |
 | logger | `DAEMON_FSYNC_INTERVAL_SECS` | `30` | JSONL fsync cadence in the daemon | `src/logger/jsonl.rs` |
 | logger | `FALLBACK_MAX_BYTES` | `16 MiB` | Cap of the fallback log when the primary path fails | `src/logger/jsonl.rs` |
+| stats | `DEFAULT_FORECAST_HISTORY_DAYS` | `30` | Days of forecast history shown by default | `src/logger/stats.rs` |
 | control | `MAX_CONCURRENT_CONNECTIONS` | `8` | Control-socket clients served at once | `src/daemon/control.rs` |
 | control | `MAX_REQUESTS_PER_SECOND` | `10` | Control-socket request rate limit | `src/daemon/control.rs` |
 | control | `MAX_LINE_BYTES` | `64 KiB` | Longest request line accepted | `src/daemon/control.rs` |

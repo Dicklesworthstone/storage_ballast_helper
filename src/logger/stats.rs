@@ -17,6 +17,11 @@ use crate::logger::sqlite::SqliteLogger;
 
 // ──────────────────── standard time windows ────────────────────
 
+/// Lookback for both forecast reports when no stats window is requested.
+pub const DEFAULT_FORECAST_HISTORY_DAYS: u64 = 30;
+pub const DEFAULT_FORECAST_HISTORY: Duration =
+    Duration::from_hours(24 * DEFAULT_FORECAST_HISTORY_DAYS);
+
 /// The standard time windows used for aggregation.
 pub const STANDARD_WINDOWS: &[Duration] = &[
     Duration::from_mins(10),   // 10 minutes
@@ -951,7 +956,7 @@ impl<'a> StatsEngine<'a> {
         } else {
             serde_json::json!({ "windows": json_windows })
         };
-        let history = window.unwrap_or(Duration::from_hours(24 * 30));
+        let history = window.unwrap_or(DEFAULT_FORECAST_HISTORY);
         payload["forecast"] = serde_json::json!({
             "coverage_by_day": self.forecast_coverage_by_day(history)?,
             "crossings_by_day": self.forecast_crossings_by_day(history)?,

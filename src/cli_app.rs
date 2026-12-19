@@ -52,7 +52,7 @@ use storage_ballast_helper::daemon::service::{
 use storage_ballast_helper::logger::dual::ActivityEvent;
 use storage_ballast_helper::logger::sqlite::SqliteLogger;
 use storage_ballast_helper::logger::stats::{
-    RamScratchFreshness, RamScratchNotice, StatsEngine, window_label,
+    DEFAULT_FORECAST_HISTORY, RamScratchFreshness, RamScratchNotice, StatsEngine, window_label,
 };
 use storage_ballast_helper::monitor::burst::BurstStats;
 use storage_ballast_helper::monitor::conformal::runway_is_unknown;
@@ -6836,7 +6836,7 @@ fn run_stats(cli: &Cli, args: &StatsArgs) -> Result<(), CliError> {
         );
     }
 
-    let forecast_window = specific_window.unwrap_or(Duration::from_hours(24 * 30));
+    let forecast_window = specific_window.unwrap_or(DEFAULT_FORECAST_HISTORY);
     let days = engine
         .forecast_crossings_by_day(forecast_window)
         .map_err(|e| CliError::Runtime(e.to_string()))?;

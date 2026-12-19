@@ -1759,6 +1759,13 @@ pub fn constants() -> Vec<ConstantDoc> {
             "src/logger/jsonl.rs",
         ),
         constant(
+            "stats",
+            "DEFAULT_FORECAST_HISTORY_DAYS",
+            crate::logger::stats::DEFAULT_FORECAST_HISTORY_DAYS,
+            "Days of forecast history shown by default",
+            "src/logger/stats.rs",
+        ),
+        constant(
             "control",
             "MAX_CONCURRENT_CONNECTIONS",
             crate::daemon::control::MAX_CONCURRENT_CONNECTIONS,

@@ -2502,7 +2502,8 @@ UTC day and mount. A crossing counts once in `early_crossings` if it came
 before any pending lower bound, even when several predictions missed.
 `resolved_at_crossing` and `missed_at_crossing` count those individual
 predictions. `without_forecast` counts crossings with no pending prediction.
-Both forecast reports use the requested window, or 30 days by default.
+Both forecast reports use the requested window, or
+<!-- claim:constants.stats.DEFAULT_FORECAST_HISTORY_DAYS -->30<!-- /claim --> days by default.
 Only retained records count. An empty list from an older daemon or a gap
 in logging gives no evidence about how often Red was reached.
 
