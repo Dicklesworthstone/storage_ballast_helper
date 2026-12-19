@@ -40,6 +40,14 @@ mod native {
                 .retain_mut(|child| !child.terminate_and_reap());
         }
 
+        // Only the worker can relinquish its slot. Admissions can also
+        // empty the queue while the worker is asleep.
+        fn poll_worker(&mut self) -> bool {
+            self.poll();
+            self.reaping = !self.children.is_empty();
+            self.reaping
+        }
+
         fn enqueue(child: OwnedChild) {
             let mut pending = DEFERRED.lock();
             pending.children.push(child);
@@ -65,13 +73,11 @@ mod native {
             let mut delay = Duration::from_millis(10);
             loop {
                 std::thread::sleep(delay);
-                delay = (delay * 2).min(Duration::from_secs(1));
-                let mut pending = DEFERRED.lock();
-                pending.poll();
-                if pending.children.is_empty() {
-                    pending.reaping = false;
+                let more = DEFERRED.lock().poll_worker();
+                if !more {
                     return;
                 }
+                delay = (delay * 2).min(Duration::from_secs(1));
             }
         }
     }
