@@ -1175,9 +1175,13 @@ fn download_release_signature(
     availability: OnlineSignature,
     directory: &Path,
 ) -> std::result::Result<Option<PathBuf>, String> {
-    if availability == OnlineSignature::Absent {
-        return Ok(None);
-    }
+    // Only an incomplete inventory needs the endpoint to settle absence.
+    // A published sidecar must still be retrieved successfully.
+    let accept_not_found = match availability {
+        OnlineSignature::Absent => return Ok(None),
+        OnlineSignature::Published => false,
+        OnlineSignature::Unknown => true,
+    };
     let name = asset.sigstore_bundle_name();
     let path = directory.join(&name);
     let url = contract.asset_url_for_tag_and_name(tag, &name);
@@ -1210,7 +1214,7 @@ fn download_release_signature(
     let status = String::from_utf8_lossy(&output.stdout);
     match status.trim() {
         "200" => Ok(Some(path)),
-        "404" if availability == OnlineSignature::Unknown => Ok(None),
+        "404" if accept_not_found => Ok(None),
         code => Err(format!(
             "signature download failed for {name} (HTTP {code}); \
              a published or unverified signature cannot be silently skipped"
@@ -1567,7 +1571,10 @@ fn run_binary_trust_command(
     program: &str,
     args: &[String],
 ) -> std::io::Result<BinaryTrustCommandOutput> {
-    let output = Command::new(program).args(args).output()?;
+    if program != "codesign" {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    let output = Command::new("/usr/bin/codesign").args(args).output()?;
     Ok(BinaryTrustCommandOutput {
         success: output.status.success(),
         code: output.status.code(),
@@ -1594,6 +1601,12 @@ fn binary_trust_command_detail(output: &BinaryTrustCommandOutput) -> String {
 
 fn verify_binary_execution(path: &Path) -> std::result::Result<(), String> {
     execution_probe::verify(path, Duration::from_secs(30))
+}
+
+/// Check the sbh executable in this installation directory and return its
+/// version line. This checks that the command works, not its signing identity.
+pub fn installed_sbh_version(bin_dir: &Path) -> Result<String, String> {
+    execution_probe::installed_version(bin_dir, Duration::from_secs(5))
 }
 
 fn tempdir_for_update() -> std::result::Result<PathBuf, String> {
