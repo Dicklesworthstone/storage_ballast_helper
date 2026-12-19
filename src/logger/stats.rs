@@ -1396,11 +1396,12 @@ fn scanner_json(days: &[ScannerDayStat]) -> serde_json::Value {
 
 // ──────────────────── utility functions ────────────────────
 
-/// Compute an ISO 8601 timestamp for "now minus duration".
-#[allow(clippy::cast_possible_wrap)]
+/// Windows older than the calendar include all retained history.
 fn since_timestamp(window: Duration) -> String {
-    let now = chrono::Utc::now();
-    let since = now - chrono::Duration::from_std(window).unwrap_or(chrono::Duration::MAX);
+    let since = chrono::Duration::from_std(window)
+        .ok()
+        .and_then(|delta| chrono::Utc::now().checked_sub_signed(delta))
+        .unwrap_or(chrono::DateTime::<chrono::Utc>::MIN_UTC);
     since.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
@@ -1412,12 +1413,14 @@ fn timestamp_delta_secs(a: &str, b: &str) -> Option<f64> {
     Some((tb - ta).num_milliseconds() as f64 / 1000.0)
 }
 
-/// Human-readable label for a duration.
+/// Use the largest unit that describes the entire requested window exactly.
 pub fn window_label(d: Duration) -> String {
     let secs = d.as_secs();
-    if secs < 3600 {
+    if secs < 60 || !secs.is_multiple_of(60) {
+        format!("{secs} sec")
+    } else if !secs.is_multiple_of(3600) {
         format!("{} min", secs / 60)
-    } else if secs < 86400 {
+    } else if !secs.is_multiple_of(86400) {
         let h = secs / 3600;
         if h == 1 {
             "1 hour".to_string()
@@ -2619,7 +2622,34 @@ mod tests {
     }
 
     #[test]
+    fn stats_window_beyond_the_calendar_includes_retained_history() {
+        let (_dir, db) = temp_db();
+        let engine = StatsEngine::new(&db);
+        db.log_activity(&ActivityRow {
+            event_type: "info".to_owned(),
+            ..scan_complete_row(
+                ts(60 * 24 * 60),
+                Some("forecast mount=/ coverage=0.75 samples=4".into()),
+            )
+        })
+        .unwrap();
+        assert!(engine.export_json().unwrap()["forecast"]["coverage_by_day"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        for window in [Duration::from_secs(10_000_000_000_000), Duration::MAX] {
+            let payload = engine.export_json_for_window(Some(window)).unwrap();
+            assert_eq!(payload["window_secs"], window.as_secs());
+            assert_eq!(payload["forecast"]["coverage_by_day"][0]["samples"], 4);
+        }
+    }
+
+    #[test]
     fn window_label_formatting() {
+        assert_eq!(window_label(Duration::from_secs(30)), "30 sec");
+        assert_eq!(window_label(Duration::from_secs(90)), "90 sec");
+        assert_eq!(window_label(Duration::from_mins(90)), "90 min");
+        assert_eq!(window_label(Duration::from_hours(36)), "36 hours");
         assert_eq!(window_label(Duration::from_mins(10)), "10 min");
         assert_eq!(window_label(Duration::from_mins(30)), "30 min");
         assert_eq!(window_label(Duration::from_hours(1)), "1 hour");

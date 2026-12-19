@@ -6685,7 +6685,9 @@ fn parse_window_duration(s: &str) -> Result<std::time::Duration, CliError> {
         "d" | "day" => 86400,
         _ => return Err(CliError::User(format!("unknown window suffix: {suffix}"))),
     };
-    Ok(std::time::Duration::from_secs(n * multiplier))
+    n.checked_mul(multiplier)
+        .map(Duration::from_secs)
+        .ok_or_else(|| CliError::User(format!("window is too large: {s}")))
 }
 
 /// Where a system-scope daemon keeps its activity database when this
@@ -6794,7 +6796,6 @@ fn run_stats(cli: &Cli, args: &StatsArgs) -> Result<(), CliError> {
         .map(parse_window_duration)
         .transpose()?;
 
-    // JSON mode: delegate to export_json or build custom payload.
     if output_mode(cli) == OutputMode::Json {
         return run_stats_json(&engine, args, specific_window);
     }
@@ -34460,6 +34461,16 @@ daemon_rss_hard_limit_bytes = 524288000 # raised once already
         assert!(parse_window_duration("").is_err());
         assert!(parse_window_duration("abc").is_err());
         assert!(parse_window_duration("10x").is_err());
+        for suffix in ["", "min", "h", "day"] {
+            assert!(matches!(
+                parse_window_duration(&format!("{}{suffix}", u64::MAX)),
+                Err(CliError::User(_))
+            ));
+        }
+        assert_eq!(
+            parse_window_duration(&format!("{}s", u64::MAX)).unwrap(),
+            Duration::from_secs(u64::MAX)
+        );
     }
 
     #[test]
