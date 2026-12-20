@@ -1488,6 +1488,7 @@ impl RchStagingTier {
         self.update_config(config);
         let had_probe = self.probe.is_some();
         let admission = self.poll_probe(now);
+        let running = self.running.load(Ordering::Acquire);
         let off = if config.scanner.rch_staging_bases.is_empty()
             || config.scanner.dry_run
             || config.policy.kill_switch
@@ -1499,16 +1500,16 @@ impl RchStagingTier {
             .values()
             .any(|(level, _)| min_idle_for(*level).is_some())
         {
-            // Even if the held mount was the only pressured one, keep
-            // its reason. A hold on an unrelated volume explains nothing.
-            let held = if self.running.load(Ordering::Acquire) {
+            // Prefer a known hold on an admitted mount. Otherwise let the
+            // running pass check its own samples below, even if it was the
+            // only pressured mount. A missing sample cannot prove recovery.
+            if running && !self.admitted_mounts.is_empty() {
                 self.admitted_mounts
                     .iter()
                     .find_map(|(mount, _)| observations.withheld.get(mount).copied())
             } else {
-                None
-            };
-            Some(held.unwrap_or("no_pressure"))
+                Some("no_pressure")
+            }
         } else {
             None
         };
@@ -1516,7 +1517,7 @@ impl RchStagingTier {
             self.stop_running_pass(reason);
             return;
         }
-        if self.running.load(Ordering::Acquire) {
+        if running {
             // A missing mount is missing authority. Partial recovery also
             // revokes a pass whose age cutoff is now too aggressive, e.g.
             // a Critical (24 h) pass after the mount returns to Red (48 h).
@@ -3148,6 +3149,36 @@ pub(super) mod tests {
                 .all(|byte| byte.is_ascii_digit()),
             "{log}"
         );
+    }
+
+    #[test]
+    fn sole_pressured_mount_distinguishes_absent_sample_from_recovery() {
+        for (sample, reason) in [
+            (HashMap::new(), "mount_absent"),
+            (mount_at(PressureLevel::Yellow), "level_eased"),
+        ] {
+            let mut pass = PausedPass::new(PressureLevel::Orange);
+            let config = pass.config.clone();
+            pass.tick(&config, &sample, ActiveMode::Enforce);
+            assert!(pass.tier.stop.load(Ordering::Acquire));
+            assert_eq!(pass.tier.stop_reason(), Some(reason));
+            pass.tick(
+                &config,
+                &mount_at(PressureLevel::Orange),
+                ActiveMode::Enforce,
+            );
+            assert_eq!(pass.tier.stop_reason(), Some(reason));
+            pass.release();
+            pass.wait_for_exit();
+            assert!(
+                pass.logger
+                    .read_log()
+                    .contains(&format!("stopped: {reason}"))
+            );
+            let commands = calls(&pass.root);
+            assert_eq!(commands.len(), 2);
+            assert!(commands.iter().all(|call| !call.contains("--execute")));
+        }
     }
 
     #[test]
