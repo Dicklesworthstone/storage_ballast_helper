@@ -10816,6 +10816,36 @@ fn quarantine_retry_entries(config: &Config) -> (Vec<StuckEntry>, Vec<String>) {
     (stuck, unreadable)
 }
 
+fn quarantine_entry_status(entry: &StuckEntry) -> Value {
+    json!({
+        "decision_id": entry.decision_id,
+        "path": entry.path,
+        "failures": entry.failures,
+        "last_error": entry.reason(),
+        "policy_hold": entry.policy_hold,
+        "needs_operator": entry.needs_operator(),
+        "next_retry_at": entry.next_retry_at(),
+    })
+}
+
+fn quarantine_entry_detail(entry: &StuckEntry) -> String {
+    if entry.policy_hold.is_some() {
+        return format!("{} (policy hold) {}", entry.path.display(), entry.reason());
+    }
+    let state = if entry.needs_operator() {
+        "needs operator"
+    } else {
+        "retry scheduled"
+    };
+    format!(
+        "{} ({state}) after {} failed drain{}: {}",
+        entry.path.display(),
+        entry.failures,
+        if entry.failures == 1 { "" } else { "s" },
+        entry.reason(),
+    )
+}
+
 fn quarantine_stuck_doctor_check(config: &Config) -> DoctorCheck {
     let (stuck, unreadable) = quarantine_retry_entries(config);
     if stuck.is_empty() && !unreadable.is_empty() {
@@ -10847,29 +10877,34 @@ fn quarantine_stuck_doctor_check(config: &Config) -> DoctorCheck {
     let worst = &stuck[0];
     let needs_operator = stuck.iter().filter(|entry| entry.needs_operator()).count();
     let mut detail = format!(
-        "{} entr{} will not unlink; {needs_operator} need operator intervention. Worst is {} after {} failed drain{} ({})",
+        "{} stuck entr{}, {needs_operator} need operator intervention. {}",
         stuck.len(),
         if stuck.len() == 1 { "y" } else { "ies" },
-        worst.path.display(),
-        worst.failures,
-        if worst.failures == 1 { "" } else { "s" },
-        worst.last_error,
+        quarantine_entry_detail(worst),
     );
     if !unreadable.is_empty() {
         detail.push_str("; could not inspect ");
         detail.push_str(&unreadable.join(", "));
     }
+    let remediation = if worst.policy_hold.is_some() {
+        format!(
+            "Review the original path for {} with `sbh undo --list`. The daemon checks the policy again on the next eligible sweep.",
+            worst.decision_id
+        )
+    } else {
+        format!(
+            "Inspect {} and correct the reported failure. To attempt recovery use \
+             `sbh undo {}`; an explicit `sbh emergency` can retry permanent removal under pressure.",
+            worst.path.display(),
+            worst.decision_id,
+        )
+    };
     doctor_check(
         "quarantine.stuck",
         "Quarantine drain",
         "FAIL",
         detail,
-        Some(format!(
-            "Inspect {} and correct the reported failure. To attempt recovery use \
-             `sbh undo {}`; an explicit `sbh emergency` can retry permanent removal under pressure.",
-            worst.path.display(),
-            worst.decision_id,
-        )),
+        Some(remediation),
     )
 }
 
@@ -13804,18 +13839,7 @@ fn render_status(
                     if stuck_entries.len() == 1 { "y" } else { "ies" },
                 );
                 for entry in stuck_entries.iter().take(3) {
-                    let state = if entry.needs_operator() {
-                        "needs operator"
-                    } else {
-                        "retry scheduled"
-                    };
-                    println!(
-                        "    {} ({state}) after {} failed drain{}: {}",
-                        entry.path.display(),
-                        entry.failures,
-                        if entry.failures == 1 { "" } else { "s" },
-                        entry.last_error,
-                    );
+                    println!("    {}", quarantine_entry_detail(entry));
                 }
             }
 
@@ -13981,14 +14005,7 @@ fn render_status(
                 "quarantine": {
                     "needs_operator_count": needs_operator,
                     "unreadable_roots": unreadable_quarantine_roots,
-                    "stuck_entries": stuck_entries.iter().map(|entry| json!({
-                        "decision_id": entry.decision_id,
-                        "path": entry.path,
-                        "failures": entry.failures,
-                        "last_error": entry.last_error,
-                        "needs_operator": entry.needs_operator(),
-                        "next_retry_at": entry.next_retry_at(),
-                    })).collect::<Vec<_>>(),
+                    "stuck_entries": stuck_entries.iter().map(quarantine_entry_status).collect::<Vec<_>>(),
                 },
                 "daemon_running": daemon_running,
                 "source": status_source,

@@ -112,7 +112,25 @@ cannot indefinitely hold the monitor or unrelated emergency cleanup. Held
 inventory is updated from completed observations; an unavailable observation
 does not replace the previous inventory with a fabricated zero.
 
-## Failed purges
+## Policy holds and failed purges
+
+When an ordinary sweep reaches an entry protected by a marker, a configured
+path, an exclusion or a suspended category, the daemon records the reason in
+its `.stuck` sidecar. It also keeps the entry if it cannot verify the original
+path. `sbh status --json` shows the latest observed `policy_hold`, sets
+`needs_operator` to true and leaves `next_retry_at` null. The human display,
+`last_error` and `sbh doctor --system` explain the current hold. A hold
+preserves any earlier failure count. The next eligible sweep checks policy
+again and writes only when the hold changes.
+
+New target-only moves record the physical root that admitted them. A definite
+Cargo target or tagged cache admitted through this tier can drain when that
+root is also excluded from general scanning. Only the exact root exclusion
+is waived. The root must still be configured and both spellings of the
+original path must remain below it. Markers, protected paths, nested or
+ancestor exclusions and suspended categories still apply. Older records
+without target-only provenance stay held under an exclusion. Use
+`sbh undo --list --root <scan-root>` to inspect their original paths.
 
 A failed purge records its error and attempt count in a `.stuck` sidecar. When
 the store can persist that marker, automatic expiry, size-cap and pressure

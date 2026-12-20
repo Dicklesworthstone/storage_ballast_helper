@@ -1829,6 +1829,12 @@ also require a new inventory before held bytes are reported again. See
 [quarantine recovery](docs/quarantine-recovery.md)
 for the cancellation and shared resource-allowance rules.
 
+`sbh status --json` reports the last observed policy hold for each affected
+entry under `quarantine.stuck_entries`. The daemon rechecks holds on eligible
+sweeps. New target-only moves retain their admitting root so an exact
+general-scanner exclusion of that root alone cannot strand them. Markers
+and configured protections still win.
+
 Queued deletion batches also recheck policy and dry-run before each candidate
 mutation. Enforce-to-Canary transitions defer the remaining candidates for
 fresh quota evaluation. A pause, fallback, or kill-switch transition revokes
