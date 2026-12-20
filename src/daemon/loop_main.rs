@@ -48724,16 +48724,15 @@ mod tests {
     // fixture its own real gates, just as separate daemons have in production.
     #[cfg(target_os = "linux")]
     fn run_with_own_watch_worker(fixture: fn()) {
-        const CHILD: &str = "SBH_TEST_WATCH_WORKER_CHILD";
-        if std::env::var_os(CHILD).is_some() {
+        let current = thread::current();
+        let name = current.name().expect("named libtest thread");
+        let args = ["--exact", name, "--test-threads=1", "--nocapture"];
+        if std::env::args_os().skip(1).eq(args) {
             fixture();
             return;
         }
-        let current = thread::current();
-        let name = current.name().expect("named libtest thread");
         let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", name, "--test-threads=1", "--nocapture"])
-            .env(CHILD, "1")
+            .args(args)
             .output()
             .expect("launch isolated scanner fixture");
         let stdout = String::from_utf8_lossy(&output.stdout);
