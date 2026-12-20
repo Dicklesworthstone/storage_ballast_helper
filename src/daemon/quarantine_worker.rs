@@ -2711,6 +2711,137 @@ mod tests {
     }
 
     #[test]
+    fn target_only_quarantine_renews_exact_root_and_reports_legacy_policy_holds() {
+        use crate::scanner::deletion::{DeletionConfig, DeletionExecutor, DeletionMode};
+        use crate::scanner::patterns::ArtifactCategory;
+        use std::os::unix::fs::MetadataExt;
+
+        for pressured in [false, true] {
+            let mut fixture = Fixture::new(pressured);
+            fs::create_dir_all(&fixture.root).unwrap();
+            let root = fs::canonicalize(&fixture.root).unwrap();
+            let parent = root.join("dsr-build-root");
+            let target = parent.join("dsr-source-1/cargo-target");
+            fs::create_dir_all(target.join("debug")).unwrap();
+            fs::write(target.join("debug/a.o"), b"retained").unwrap();
+            fs::write(
+                target.join("CACHEDIR.TAG"),
+                b"Signature: 8a477f597d28d172789f06886806bc55\n",
+            )
+            .unwrap();
+            assert!(crate::daemon::target_tier::still_pure(&target));
+            let mut config = fixture.daemon.config.clone();
+            config.scanner.target_only_roots = vec![root.clone()];
+            fixture.daemon.apply_config_reload(Ok(config.clone()));
+            let mut candidate = super::super::tests::test_candidate(target.to_str().unwrap(), 3.0);
+            candidate.classification.category = ArtifactCategory::CacheDir;
+            candidate.identity = Some(crate::scanner::walker::identity_for_path(&target, false).unwrap());
+            candidate.size_bytes = 8;
+            let executor = DeletionExecutor::new(
+                DeletionConfig {
+                    check_open_files: false,
+                    require_identity: true,
+                    mode: DeletionMode::Quarantine,
+                    quarantine_roots: vec![fixture.root.clone()],
+                    quarantine_ttl: Duration::ZERO,
+                    ..Default::default()
+                },
+                None,
+            )
+            .with_target_only_root(Some(root.clone()));
+            let report = executor.execute(&executor.plan(vec![candidate]), None);
+            assert_eq!(report.items_quarantined, 1, "{:?}", report.skipped_by_reason);
+            let store = QuarantineStore::under(&fixture.root);
+            let record = store.records().unwrap().pop().unwrap();
+            assert_eq!(record.decision.as_ref().unwrap()["target_only_root"], root.to_str().unwrap());
+            let sidecar = store.root().join(format!("{}.stuck", record.decision_id));
+            let legacy = serde_json::json!({
+                "decision_id": record.decision_id, "path": record.quarantine_path,
+                "failures": 143806, "first_failed_at": 1, "last_failed_at": 2,
+                "last_error": "quarantine payload identity changed"
+            });
+            fs::write(&sidecar, legacy.to_string()).unwrap();
+            config.scanner.excluded_paths = vec![root.clone()];
+            config.scanner.dry_run = true;
+            fixture.daemon.apply_config_reload(Ok(config.clone()));
+            fs::write(parent.join(".sbh-protect"), b"").unwrap();
+            fixture.sweep(pressured);
+            assert_eq!(fs::read_to_string(&sidecar).unwrap(), legacy.to_string());
+
+            config.scanner.dry_run = false;
+            fixture.daemon.apply_config_reload(Ok(config.clone()));
+            assert_eq!(fixture.sweep(pressured).held_bytes, Some(8));
+            let held = store.inspect_stuck_entries().unwrap().pop().unwrap();
+            assert_eq!(held.policy_hold, Some(PolicyHold::Marker));
+            assert!(held.reason().contains(".sbh-protect"));
+            assert_eq!((held.failures, held.retry_failures), (143_806, 0));
+            assert!(held.needs_operator());
+            assert_eq!(held.next_retry_at(), None);
+            let inode = fs::metadata(&sidecar).unwrap().ino();
+            fixture.sweep(pressured);
+            assert_eq!(fs::metadata(&sidecar).unwrap().ino(), inode);
+
+            // The original parents have gone. Removing tier consent leaves
+            // only the exclusion, and invalidates an already admitted sweep.
+            fs::rename(&parent, root.join("archived")).unwrap();
+            let admitted = QuarantineSweepContext::new(&fixture.daemon);
+            config.scanner.target_only_roots.clear();
+            fixture.daemon.apply_config_reload(Ok(config.clone()));
+            assert!(!admitted.current(None));
+            assert_eq!(fixture.sweep(pressured).held_bytes, Some(8));
+            assert_eq!(
+                store.inspect_stuck_entries().unwrap()[0].policy_hold,
+                Some(PolicyHold::Excluded)
+            );
+            assert_eq!(fs::read(record.quarantine_path.join("debug/a.o")).unwrap(), b"retained");
+            config.scanner.target_only_roots = vec![root];
+            fixture.daemon.apply_config_reload(Ok(config));
+            assert_eq!(fixture.sweep(pressured).held_bytes, Some(0));
+            assert!(!sidecar.exists());
+            assert!(!record.quarantine_path.exists());
+            assert!(store.records().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn quarantine_target_exception_requires_tier_evidence_and_keeps_narrower_exclusions() {
+        use std::os::unix::fs::symlink;
+
+        let fixture = Fixture::new(false);
+        let mut record = fixture.hold("a", "CacheDir", Duration::ZERO);
+        let root = fs::canonicalize(&fixture.root).unwrap();
+        let mut scanner = fixture.daemon.config.scanner.clone();
+        scanner.target_only_roots = vec![root.clone()];
+        scanner.excluded_paths = vec![root.clone()];
+        let excluded = Err(PolicyHold::Excluded);
+        // A legacy or ordinary cache has no target-only evidence.
+        assert_eq!(authorize_original_path(&record, &scanner, true), excluded);
+        record.original_path = root.join("a/target");
+        record.decision.as_mut().unwrap()["target_only_root"] = serde_json::json!(root);
+        assert_eq!(authorize_original_path(&record, &scanner, true), Ok(()));
+        assert_eq!(authorize_original_path(&record, &scanner, false), excluded);
+        for extra in [root.parent().unwrap().to_path_buf(), root.join("a"), root.join("a/target/keep")] {
+            scanner.excluded_paths.push(extra);
+            assert_eq!(authorize_original_path(&record, &scanner, true), excluded);
+            scanner.excluded_paths.pop();
+        }
+        scanner.protected_paths.push(root.display().to_string());
+        assert_eq!(authorize_original_path(&record, &scanner, true), Err(PolicyHold::Protected));
+        scanner.protected_paths.clear();
+        for (category, certainty) in [("GoCache", "Definite"), ("RustTarget", "Probable")] {
+            let mut weak = record.clone();
+            let decision = weak.decision.as_mut().unwrap();
+            decision["category"] = serde_json::json!(category);
+            decision["certainty"] = serde_json::json!(certainty);
+            assert_eq!(authorize_original_path(&weak, &scanner, true), excluded);
+        }
+        // The current spelling escapes the original root through a rebuilt parent.
+        fs::rename(root.join("a"), root.join("retired")).unwrap();
+        symlink(fixture.directory.path(), root.join("a")).unwrap();
+        assert_eq!(authorize_original_path(&record, &scanner, true), excluded);
+    }
+
+    #[test]
     fn quarantine_protection_renews_config_aliases_without_a_discovery_cache_delay() {
         use std::os::unix::fs::symlink;
 

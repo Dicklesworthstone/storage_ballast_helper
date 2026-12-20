@@ -44731,7 +44731,7 @@ mod tests {
         logger_join.join().unwrap();
     }
 
-    fn test_candidate(path: &str, total_score: f64) -> CandidacyScore {
+    pub(super) fn test_candidate(path: &str, total_score: f64) -> CandidacyScore {
         CandidacyScore {
             path: PathBuf::from(path),
             identity: None,
