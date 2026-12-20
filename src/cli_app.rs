@@ -25988,8 +25988,8 @@ daemon_rss_hard_limit_bytes = 524288000 # raised once already
             "failures": 143_806, "first_failed_at": 1, "last_failed_at": 2,
             "last_error": "quarantine payload identity changed",
         });
-        config.scanner.excluded_paths = config.scanner.root_paths.clone();
-        config.scanner.target_only_roots = config.scanner.root_paths.clone();
+        config.scanner.excluded_paths = vec![directory.path().to_path_buf()];
+        config.scanner.target_only_roots = vec![directory.path().to_path_buf()];
         config.scanner.protected_paths.clear();
         std::fs::write(&path, marker.to_string()).unwrap();
         let (excluded, _) = quarantine_retry_entries(&config);

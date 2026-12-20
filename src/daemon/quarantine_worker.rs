@@ -866,9 +866,10 @@ fn target_only_exclusion_permitted(
         )
 }
 
-/// Read-only explanation for a legacy retry marker before the first sweep
-/// with policy reporting. No hold here implies nothing about live dispatch,
-/// device identity, suspension or other requirements for removal.
+/// Explain a legacy retry marker before the first upgraded sweep.
+///
+/// A clear path still requires live dispatch, device identity and category
+/// checks before removal.
 #[must_use]
 pub fn quarantine_path_hold(
     record: &QuarantineRecord,
