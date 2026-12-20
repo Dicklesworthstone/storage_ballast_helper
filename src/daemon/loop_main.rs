@@ -154,6 +154,7 @@ use crate::scanner::walker::{
 
 #[path = "quarantine_worker.rs"]
 mod quarantine_worker;
+pub use quarantine_worker::quarantine_path_hold;
 use quarantine_worker::{QuarantineFirst, QuarantineSweepContext, QuarantineSweeper};
 
 #[path = "regret_worker.rs"]

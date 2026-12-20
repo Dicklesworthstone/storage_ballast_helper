@@ -36,7 +36,7 @@ use storage_ballast_helper::core::config::{
     update_sacred_config,
 };
 use storage_ballast_helper::daemon::loop_main::{
-    DaemonArgs as RuntimeDaemonArgs, MonitoringDaemon,
+    DaemonArgs as RuntimeDaemonArgs, MonitoringDaemon, quarantine_path_hold,
 };
 use storage_ballast_helper::daemon::mount_controller::{MountStateRecord, ReclaimCapability};
 use storage_ballast_helper::daemon::process_io_history::ProcessIoHistory;
@@ -10807,8 +10807,24 @@ fn quarantine_retry_entries(config: &Config) -> (Vec<StuckEntry>, Vec<String>) {
     let mut stuck = Vec::new();
     let mut unreadable: Vec<String> = Vec::new();
     for root in &config.scanner.root_paths {
-        match QuarantineStore::under(root).inspect_stuck_entries() {
-            Ok(entries) => stuck.extend(entries),
+        let store = QuarantineStore::under(root);
+        match store.inspect_stuck_entries() {
+            Ok(entries) => {
+                for mut entry in entries {
+                    // Legacy markers would otherwise advertise immediate
+                    // retry until an upgraded daemon can run in Enforce.
+                    if entry.policy_hold.is_none() && entry.retry_failures == 0 {
+                        match store.record(&entry.decision_id) {
+                            Ok(Some(record)) => {
+                                entry.policy_hold = quarantine_path_hold(&record, &config.scanner);
+                            }
+                            Ok(None) => continue,
+                            Err(error) => unreadable.push(format!("{}: {error}", root.display())),
+                        }
+                    }
+                    stuck.push(entry);
+                }
+            }
             Err(e) => unreadable.push(format!("{}: {e}", root.display())),
         }
     }
@@ -25967,12 +25983,21 @@ daemon_rss_hard_limit_bytes = 524288000 # raised once already
             .quarantine(&source, "held", 8, Duration::ZERO, None)
             .unwrap();
         let path = store.root().join("held.stuck");
-        let marker = json!({
+        let mut marker = json!({
             "decision_id": "held", "path": record.quarantine_path,
-            "failures": 143806, "first_failed_at": 1, "last_failed_at": 2,
-            "last_error": "quarantine payload identity changed", "policy_hold": "marker",
+            "failures": 143_806, "first_failed_at": 1, "last_failed_at": 2,
+            "last_error": "quarantine payload identity changed",
         });
+        config.scanner.excluded_paths = config.scanner.root_paths.clone();
+        config.scanner.target_only_roots = config.scanner.root_paths.clone();
+        config.scanner.protected_paths.clear();
         std::fs::write(&path, marker.to_string()).unwrap();
+        let (excluded, _) = quarantine_retry_entries(&config);
+        assert_eq!(
+            quarantine_entry_status(&excluded[0])["policy_hold"],
+            "excluded"
+        );
+        std::fs::write(directory.path().join(".sbh-protect"), b"").unwrap();
         let (entries, unreadable) = quarantine_retry_entries(&config);
         assert!(unreadable.is_empty());
         assert_eq!(entries.len(), 1);
@@ -25993,6 +26018,14 @@ daemon_rss_hard_limit_bytes = 524288000 # raised once already
         assert!(check.message.contains(".sbh-protect"));
         assert!(!check.message.contains("identity changed"));
         assert!(!check.remediation.unwrap().contains("emergency"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), marker.to_string());
+        marker["policy_hold"] = json!("category_suspended");
+        std::fs::write(&path, marker.to_string()).unwrap();
+        let (persisted, _) = quarantine_retry_entries(&config);
+        assert_eq!(
+            quarantine_entry_status(&persisted[0])["policy_hold"],
+            "category_suspended"
+        );
         assert_eq!(std::fs::read_to_string(path).unwrap(), marker.to_string());
     }
 

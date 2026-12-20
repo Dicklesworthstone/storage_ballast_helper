@@ -866,6 +866,17 @@ fn target_only_exclusion_permitted(
         )
 }
 
+/// Read-only explanation for a legacy retry marker before the first sweep
+/// with policy reporting. No hold here implies nothing about live dispatch,
+/// device identity, suspension or other requirements for removal.
+#[must_use]
+pub fn quarantine_path_hold(
+    record: &QuarantineRecord,
+    scanner: &ScannerConfig,
+) -> Option<PolicyHold> {
+    authorize_original_path(record, scanner, true).err()
+}
+
 /// The original namespace remains the operator's protection boundary after a
 /// recoverable move. Check it independently of the store's own protect marker.
 fn authorize_original_path(
@@ -2783,7 +2794,7 @@ mod tests {
             let sidecar = store.root().join(format!("{}.stuck", record.decision_id));
             let legacy = serde_json::json!({
                 "decision_id": record.decision_id, "path": record.quarantine_path,
-                "failures": 143806, "first_failed_at": 1, "last_failed_at": 2,
+                "failures": 143_806, "first_failed_at": 1, "last_failed_at": 2,
                 "last_error": "quarantine payload identity changed"
             });
             fs::write(&sidecar, legacy.to_string()).unwrap();
