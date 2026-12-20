@@ -649,9 +649,10 @@ fn update_policy_hold(
     root: &Directory,
     record: &QuarantineRecord,
     hold: Option<PolicyHold>,
+    previous: io::Result<StuckEntry>,
 ) -> bool {
     let name = format!("{}.stuck", record.decision_id);
-    let mut marker = match root.read_json::<StuckEntry>(OsStr::new(&name)) {
+    let mut marker = match previous {
         Ok(marker) if marker.decision_id == record.decision_id => marker,
         Err(error) if error.kind() == io::ErrorKind::NotFound && hold.is_some() => StuckEntry {
             decision_id: record.decision_id.clone(),
@@ -699,17 +700,24 @@ pub(super) fn purge_with_budget_gate_and_receipts<S: Into<DrainSelection>>(
         &selected.decision_id,
         Some(selected),
         |lock, root, record| {
+            // A metadata read can block as well. Finish it before asking for
+            // the first live mutation decision, even for a missing sidecar.
+            let read_marker = |record: &QuarantineRecord| {
+                root.read_json::<StuckEntry>(OsStr::new(&format!("{}.stuck", record.decision_id)))
+            };
+            let previous = read_marker(record);
             let mut gate = |record: &QuarantineRecord| match gate(record).into() {
                 DrainSelection::Admit => true,
                 DrainSelection::Defer => false,
                 DrainSelection::Hold(reason) => {
-                    update_policy_hold(root, record, Some(reason));
+                    update_policy_hold(root, record, Some(reason), read_marker(record));
                     false
                 }
             };
             // Renew authority after clearing a previous hold. That write can
             // block while the live policy changes.
-            if !gate(record) || (update_policy_hold(root, record, None) && !gate(record)) {
+            if !gate(record) || (update_policy_hold(root, record, None, previous) && !gate(record))
+            {
                 return Ok(None);
             }
             if let Some(observer) = receipt.as_deref_mut() {

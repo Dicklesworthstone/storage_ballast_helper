@@ -348,14 +348,20 @@ impl DrainOutcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PolicyHold {
+    /// An exclusion overlaps the original path and no tier exception applies.
     Excluded,
+    /// An operator protection pattern covers the original path or its contents.
     Protected,
+    /// A protection marker exists at the original path or an ancestor.
     Marker,
+    /// Regret calibration suspended cleanup for the recorded category.
     CategorySuspended,
+    /// An alias, marker or pattern check could not establish the policy.
     UnverifiedPath,
 }
 
 impl PolicyHold {
+    /// Operator-facing explanation of the current refusal.
     #[must_use]
     pub const fn reason(self) -> &'static str {
         match self {
@@ -408,6 +414,7 @@ pub struct StuckEntry {
 }
 
 impl StuckEntry {
+    /// Prefer the active policy hold over a historical unlink failure.
     #[must_use]
     pub fn reason(&self) -> &str {
         match self.policy_hold {

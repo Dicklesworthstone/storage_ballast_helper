@@ -257,7 +257,7 @@ fn cap_inventory_current(
 /// verified expiry but never authorize cap-only removal or a complete held sum.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 #[cfg(any(test, feature = "daemon"))]
-pub(crate) fn sweep_maintenance_stores<S: Into<super::DrainSelection>>(
+pub fn sweep_maintenance_stores<S: Into<super::DrainSelection>>(
     stores: &[QuarantineStore],
     now_unix: u64,
     cap_bytes: Option<u64>,
