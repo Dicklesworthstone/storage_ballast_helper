@@ -307,6 +307,25 @@ impl Directory {
         Err(failure(unsupported()))
     }
 
+    /// Replace only the advisory sidecar under the locked descriptor.
+    /// Never follow a substituted marker or reopen a renamed store by path.
+    pub(super) fn replace_stuck(&self, marker: &super::super::StuckEntry) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            let name = format!("{}.stuck", marker.decision_id);
+            child_name(OsStr::new(&name))?;
+            let tmp = format!("{}.{}.tmp", marker.decision_id, rand::random::<u64>());
+            self.write_new_json(OsStr::new(&tmp), marker, |error| error)?;
+            if let Err(error) = rustix::fs::renameat(&self.file, &tmp, &self.file, &name) {
+                let _ = self.remove_file(OsStr::new(&tmp));
+                return Err(error.into());
+            }
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        Err(unsupported())
+    }
+
     /// Add an exclusive, descriptor-relative hard-link witness to an already
     /// written regular manifest. This allocates no additional inode.
     pub(super) fn link_file(&self, name: &OsStr, witness: &OsStr) -> io::Result<()> {

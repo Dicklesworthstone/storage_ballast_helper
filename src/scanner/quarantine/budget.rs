@@ -257,14 +257,14 @@ fn cap_inventory_current(
 /// verified expiry but never authorize cap-only removal or a complete held sum.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 #[cfg(any(test, feature = "daemon"))]
-pub fn sweep_maintenance_stores(
+pub(crate) fn sweep_maintenance_stores<S: Into<super::DrainSelection>>(
     stores: &[QuarantineStore],
     now_unix: u64,
     cap_bytes: Option<u64>,
     mut device: Option<u64>,
     max_steps: usize,
     current: &dyn Fn() -> bool,
-    select: &mut dyn FnMut(&QuarantineStore, &QuarantineRecord) -> bool,
+    select: &mut dyn FnMut(&QuarantineStore, &QuarantineRecord) -> S,
     gate: &mut dyn FnMut(&QuarantineStore, &QuarantineRecord) -> bool,
     recovery: &mut dyn FnMut(&QuarantineRecoveryFailure),
 ) -> MaintenanceSweepOutcome {

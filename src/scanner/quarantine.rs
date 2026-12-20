@@ -343,7 +343,45 @@ impl DrainOutcome {
     }
 }
 
-/// A quarantine entry that a drain has failed to unlink, persisted next to
+/// A durable reason for retaining a selected payload. Transient admission
+/// failures (such as an expired lease) never become operator holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PolicyHold {
+    Excluded,
+    Protected,
+    Marker,
+    CategorySuspended,
+    UnverifiedPath,
+}
+
+impl PolicyHold {
+    #[must_use]
+    pub const fn reason(self) -> &'static str {
+        match self {
+            Self::Excluded => "original path overlaps scanner.excluded_paths",
+            Self::Protected => "original path overlaps scanner.protected_paths",
+            Self::Marker => "original path or ancestor has a .sbh-protect marker",
+            Self::CategorySuspended => "cleanup suspended for this artifact category",
+            Self::UnverifiedPath => "could not verify protection of the original path",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum DrainSelection {
+    Admit,
+    Defer,
+    Hold(PolicyHold),
+}
+
+impl From<bool> for DrainSelection {
+    fn from(allowed: bool) -> Self {
+        if allowed { Self::Admit } else { Self::Defer }
+    }
+}
+
+/// A quarantine entry held by policy or a failed unlink, persisted next to
 /// the record so the state survives a daemon restart and `sbh doctor` can
 /// report it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -364,21 +402,39 @@ pub struct StuckEntry {
     pub last_failed_at: u64,
     /// The most recent error.
     pub last_error: String,
+    /// Last observed policy hold. Keep the real error history independent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_hold: Option<PolicyHold>,
 }
 
 impl StuckEntry {
+    #[must_use]
+    pub fn reason(&self) -> &str {
+        self.policy_hold.map_or(&self.last_error, PolicyHold::reason)
+    }
+
     /// Automatic sweeps have stopped. Explicit restore and emergency retain
     /// their normal identity, protection and confirmation checks.
     #[must_use]
     pub const fn needs_operator(&self) -> bool {
-        self.retry_failures >= MAX_PURGE_FAILURES
+        self.policy_hold.is_some() || self.retry_failures >= MAX_PURGE_FAILURES
     }
 
     /// Earliest Unix second an automatic purge can retry. A legacy marker is
     /// immediately eligible and a terminal marker has no scheduled retry.
     #[must_use]
     pub const fn next_retry_at(&self) -> Option<u64> {
-        if self.needs_operator() {
+        if self.policy_hold.is_some() {
+            None
+        } else {
+            self.failure_retry_at()
+        }
+    }
+
+    // Always renew policy on the next eligible sweep, even for a held
+    // record. A hold can neither reset nor exhaust the I/O retry budget.
+    const fn failure_retry_at(&self) -> Option<u64> {
+        if self.retry_failures >= MAX_PURGE_FAILURES {
             None
         } else if self.retry_failures == 0 {
             Some(0)
@@ -754,9 +810,13 @@ impl QuarantineStore {
             retry_failures: previous
                 .as_ref()
                 .map_or(1, |p| p.retry_failures.saturating_add(1)),
-            first_failed_at: previous.as_ref().map_or(now_unix, |p| p.first_failed_at),
+            first_failed_at: previous
+                .as_ref()
+                .filter(|p| p.failures > 0)
+                .map_or(now_unix, |p| p.first_failed_at),
             last_failed_at: now_unix,
             last_error: error.to_string(),
+            policy_hold: None,
         };
         // Best-effort: if the marker cannot be written the drain still
         // continues, it just retries this entry next sweep instead of
@@ -772,7 +832,7 @@ impl QuarantineStore {
     /// Automatic sweeps respect both a scheduled delay and a terminal hold.
     fn cooling_down(&self, decision_id: &str, now_unix: u64) -> bool {
         self.stuck(decision_id)
-            .is_some_and(|s| s.next_retry_at().is_none_or(|at| now_unix < at))
+            .is_some_and(|s| s.failure_retry_at().is_none_or(|at| now_unix < at))
     }
 
     /// Every entry a drain has failed to unlink, oldest failure first.
@@ -858,13 +918,13 @@ impl QuarantineStore {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn try_purge_with_receipts(
+    fn try_purge_with_receipts<S: Into<DrainSelection>>(
         &self,
         record: &QuarantineRecord,
         now_unix: u64,
         out: &mut DrainOutcome,
         budget: &mut PurgeBudget,
-        select: &mut impl FnMut(&QuarantineRecord) -> bool,
+        select: &mut impl FnMut(&QuarantineRecord) -> S,
         gate: &mut impl FnMut(&QuarantineRecord) -> bool,
         receipt: Option<&mut QuarantineReceiptObserver<'_>>,
         recovery: Option<&mut QuarantineRecoveryObserver<'_>>,
@@ -878,11 +938,12 @@ impl QuarantineStore {
             // This manifest was reopened beneath the locked store. Discovery
             // hints alone cannot assign an earlier lock/read failure a device.
             admitted_device = Some(fresh.device_id);
-            if select(fresh) {
-                gate(fresh)
-            } else {
-                filtered = true;
-                false
+            match select(fresh).into() {
+                DrainSelection::Admit => gate(fresh).into(),
+                refusal => {
+                    filtered = true;
+                    refusal
+                }
             }
         };
         // Charge attempted records as well as tree traversal, so a long run
@@ -1337,12 +1398,12 @@ impl QuarantineStore {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn drain_pressure_records(
+    fn drain_pressure_records<S: Into<DrainSelection>>(
         &self,
         records: &[QuarantineRecord],
         now_unix: u64,
         mode: SweepMode,
-        select: &mut impl FnMut(&QuarantineRecord) -> bool,
+        select: &mut impl FnMut(&QuarantineRecord) -> S,
         gate: &mut impl FnMut(&QuarantineRecord) -> bool,
         mut receipt: Option<&mut QuarantineReceiptObserver<'_>>,
         mut recovery: Option<&mut QuarantineRecoveryObserver<'_>>,
@@ -1434,11 +1495,11 @@ impl QuarantineStore {
     /// Inventory failures have no admitted device. The observer must retain
     /// revocation even after cancellation and must not perform native I/O.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn sweep_with_filters_gates_and_recovery(
+    pub(crate) fn sweep_with_filters_gates_and_recovery<S: Into<DrainSelection>>(
         &self,
         now_unix: u64,
         mode: SweepMode,
-        mut select: impl FnMut(&QuarantineRecord) -> bool,
+        mut select: impl FnMut(&QuarantineRecord) -> S,
         mut pressure_gate: impl FnMut(&QuarantineRecord) -> bool,
         mut maintenance_select: impl FnMut(&QuarantineRecord) -> bool,
         mut maintenance_gate: impl FnMut(&QuarantineRecord) -> bool,

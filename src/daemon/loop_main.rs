@@ -21130,6 +21130,7 @@ fn executor_thread_main(
             },
             Some(logger.clone()),
         )
+        .with_target_only_root(batch.target_only_root.clone())
         .with_recovery_observer({
             let shared = Arc::clone(shared_config);
             move |incident| {

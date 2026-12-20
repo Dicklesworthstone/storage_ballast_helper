@@ -15,7 +15,8 @@ use super::{
 };
 
 use crate::scanner::quarantine::{
-    DEFAULT_DRAIN_WORK, DrainOutcome, QuarantineRecoveryFailure, sweep_maintenance_stores,
+    DEFAULT_DRAIN_WORK, DrainOutcome, DrainSelection, PolicyHold, QuarantineRecoveryFailure,
+    sweep_maintenance_stores,
 };
 
 #[derive(Clone)]
@@ -818,21 +819,64 @@ impl SweepStores {
     }
 }
 
+/// The exception follows the tier that admitted this directory, never a
+/// generic cache or a path guessed from a legacy manifest. Both the original
+/// and its current resolution must remain strictly below that physical root.
+fn target_only_exclusion_permitted(
+    record: &QuarantineRecord,
+    scanner: &ScannerConfig,
+    spellings: &[PathBuf; 2],
+) -> bool {
+    use crate::daemon::target_tier;
+    use crate::scanner::patterns::ArtifactCategory;
+
+    let Some(root) = record
+        .decision
+        .as_ref()
+        .and_then(|value| value.get("target_only_root"))
+        .and_then(serde_json::Value::as_str)
+        .map(Path::new)
+    else {
+        return false;
+    };
+    if !matches!(
+        record.definite_category(),
+        Some(ArtifactCategory::RustTarget | ArtifactCategory::CacheDir)
+    ) || !record.identity_anchor.is_some_and(|anchor| anchor.is_directory)
+        || !root.is_absolute()
+        || root.parent().is_none()
+        || !spellings.iter().all(|path| path != root && path.starts_with(root))
+        || !root.is_dir()
+        || !std::fs::canonicalize(root).is_ok_and(|current| current == root)
+    {
+        return false;
+    }
+    let configured = scanner.target_only_roots.iter().any(|path| path == root)
+        || target_tier::expand_roots(&scanner.target_only_roots)
+            .iter()
+            .any(|path| std::fs::canonicalize(path).is_ok_and(|current| current == root));
+    configured
+        && !crate::scanner::protection::path_overlaps_exclusion(
+            &spellings[0],
+            &target_tier::exclusions_under(root, &scanner.excluded_paths),
+        )
+}
+
 /// The original namespace remains the operator's protection boundary after a
 /// recoverable move. Check it independently of the store's own protect marker.
 fn authorize_original_path(
     record: &QuarantineRecord,
     scanner: &ScannerConfig,
-) -> std::result::Result<(), SkipReason> {
+    allow_target_only: bool,
+) -> std::result::Result<(), PolicyHold> {
     use crate::scanner::protection;
 
     let spellings = protection::exclusion_path_spellings(&record.original_path)
-        .map_err(|_| SkipReason::SacredStowaway)?;
-    if protection::path_overlaps_exclusion(&spellings[0], &scanner.excluded_paths)
-        || protection::path_overlaps_current_protection(&spellings[0], &scanner.protected_paths)
-            .map_err(|_| SkipReason::SacredStowaway)?
+        .map_err(|_| PolicyHold::UnverifiedPath)?;
+    if protection::path_overlaps_current_protection(&spellings[0], &scanner.protected_paths)
+        .map_err(|_| PolicyHold::UnverifiedPath)?
     {
-        return Err(SkipReason::SacredStowaway);
+        return Err(PolicyHold::Protected);
     }
     for path in &spellings {
         for ancestor in path.ancestors() {
@@ -843,9 +887,15 @@ fn authorize_original_path(
                 Err(error)
                     if error.kind() == std::io::ErrorKind::NotADirectory
                         && ancestor == path.as_path() => {}
-                _ => return Err(SkipReason::SacredStowaway),
+                Ok(_) => return Err(PolicyHold::Marker),
+                Err(_) => return Err(PolicyHold::UnverifiedPath),
             }
         }
+    }
+    if protection::path_overlaps_exclusion(&spellings[0], &scanner.excluded_paths)
+        && !(allow_target_only && target_only_exclusion_permitted(record, scanner, &spellings))
+    {
+        return Err(PolicyHold::Excluded);
     }
     Ok(())
 }
@@ -869,7 +919,7 @@ impl QuarantineSweepContext {
         !self.shutdown.load(Ordering::Acquire)
             && lease.is_none_or(SweepLease::current)
             && self.policy.lock().transitions_total() == self.admitted_policy_transitions
-            && scanner_mutation_scope_matches(&self.admitted_scanner, &self.scanner.read(), false)
+            && scanner_mutation_scope_matches(&self.admitted_scanner, &self.scanner.read(), true)
     }
 
     fn publish_recovery_failure(&self, failure: &QuarantineRecoveryFailure) -> RecoveryIncident {
@@ -890,14 +940,14 @@ impl QuarantineSweepContext {
 
     /// A past move into quarantine does not override a later protection,
     /// exclusion or category suspension. Renew these for every cleanup mode.
-    fn authorize_record_policy(
-        &self,
-        record: &QuarantineRecord,
-    ) -> std::result::Result<(), SkipReason> {
+    fn record_policy(&self, record: &QuarantineRecord, allow_target_only: bool) -> DrainSelection {
         let scanner = self.scanner.read().clone();
-        authorize_original_path(record, &scanner)?;
-        if !scanner_mutation_scope_matches(&scanner, &self.scanner.read(), false) {
-            return Err(SkipReason::PolicyChanged);
+        let result = authorize_original_path(record, &scanner, allow_target_only);
+        if !scanner_mutation_scope_matches(&scanner, &self.scanner.read(), allow_target_only) {
+            return DrainSelection::Defer;
+        }
+        if let Err(hold) = result {
+            return DrainSelection::Hold(hold);
         }
         if let Some(category) = record.category()
             && self
@@ -906,9 +956,22 @@ impl QuarantineSweepContext {
                 .lock()
                 .suspended(&format!("{category:?}"), Instant::now())
         {
-            return Err(SkipReason::CategorySuspended);
+            return DrainSelection::Hold(PolicyHold::CategorySuspended);
         }
-        Ok(())
+        DrainSelection::Admit
+    }
+
+    fn authorize_record_policy(
+        &self,
+        record: &QuarantineRecord,
+        allow_target_only: bool,
+    ) -> std::result::Result<(), SkipReason> {
+        match self.record_policy(record, allow_target_only) {
+            DrainSelection::Admit => Ok(()),
+            DrainSelection::Defer => Err(SkipReason::PolicyChanged),
+            DrainSelection::Hold(PolicyHold::CategorySuspended) => Err(SkipReason::CategorySuspended),
+            DrainSelection::Hold(_) => Err(SkipReason::SacredStowaway),
+        }
     }
 
     pub(super) fn authorize_resource_record(
@@ -917,7 +980,7 @@ impl QuarantineSweepContext {
         record: &QuarantineRecord,
     ) -> std::result::Result<(), SkipReason> {
         if tick.ram_reclaim.is_none() && tick.inode_reclaim.is_none() {
-            return self.authorize_record_policy(record);
+            return self.authorize_record_policy(record, true);
         }
         let scanner = self.scanner.read().clone();
         match (&tick.ram_reclaim, &tick.inode_reclaim) {
@@ -939,7 +1002,7 @@ impl QuarantineSweepContext {
         if !scanner_mutation_scope_matches(&scanner, &self.scanner.read(), false) {
             return Err(SkipReason::PolicyChanged);
         }
-        self.authorize_record_policy(record)
+        self.authorize_record_policy(record, false)
     }
 
     fn authorize_mutation(&self, approved_mode: ActiveMode) -> std::result::Result<(), SkipReason> {
@@ -1149,23 +1212,7 @@ impl QuarantineSweepContext {
         prepared
     }
 
-    fn authorize_scoped_record(
-        &self,
-        prepared: &SweepStores,
-        store: &QuarantineStore,
-        record: &QuarantineRecord,
-    ) -> std::result::Result<(), SkipReason> {
-        if let Some(scope) = &prepared.scope {
-            let scanner = self.scanner.read().clone();
-            scope.authorize_record(store, record, &scanner.root_paths, scanner.cross_devices)?;
-            if !scanner_mutation_scope_matches(&scanner, &self.scanner.read(), false) {
-                return Err(SkipReason::PolicyChanged);
-            }
-        }
-        self.authorize_record_policy(record)
-    }
-
-    fn authorize_store(
+    fn authorize_store_scope(
         &self,
         prepared: &SweepStores,
         store: &QuarantineStore,
@@ -1180,7 +1227,14 @@ impl QuarantineSweepContext {
         {
             return Err(SkipReason::PolicyChanged);
         }
-        self.authorize_scoped_record(prepared, store, record)
+        if let Some(scope) = &prepared.scope {
+            let scanner = self.scanner.read().clone();
+            scope.authorize_record(store, record, &scanner.root_paths, scanner.cross_devices)?;
+            if !scanner_mutation_scope_matches(&scanner, &self.scanner.read(), true) {
+                return Err(SkipReason::PolicyChanged);
+            }
+        }
+        Ok(())
     }
 
     fn record_drain(
@@ -1253,25 +1307,30 @@ impl QuarantineSweepContext {
             &|| self.current(lease),
             &mut |store, record| {
                 let Some(owner) = prepared.owners.get(store.root()) else {
-                    return false;
+                    return DrainSelection::Defer;
                 };
                 let Some(tick) = task
                     .ticks()
                     .find(|tick| &tick.response.causing_mount == owner)
                 else {
-                    return false;
+                    return DrainSelection::Defer;
                 };
-                self.current(lease)
-                    && self.authorize_store(prepared, store, record).is_ok()
-                    && self
-                        .authorize_maintenance(
-                            owner,
-                            store.root(),
-                            tick.response.level,
-                            approved_mode,
-                        )
-                        .is_ok()
+                if !allow_mutation
+                    || !self.current(lease)
+                    || self.authorize_store_scope(prepared, store, record).is_err()
+                {
+                    return DrainSelection::Defer;
+                }
+                let selection = self.record_policy(record, true);
+                if self
+                    .authorize_maintenance(owner, store.root(), tick.response.level, approved_mode)
+                    .is_ok()
                     && self.current(lease)
+                {
+                    selection
+                } else {
+                    DrainSelection::Defer
+                }
             },
             &mut |store, record| {
                 let Some(owner) = prepared.owners.get(store.root()) else {
@@ -1284,7 +1343,8 @@ impl QuarantineSweepContext {
                     return false;
                 };
                 self.current(lease)
-                    && self.authorize_store(prepared, store, record).is_ok()
+                    && self.authorize_store_scope(prepared, store, record).is_ok()
+                    && self.authorize_record_policy(record, true).is_ok()
                     // Expiry has independent authority. Still-recoverable
                     // entries require the complete, unchanged volume capacity
                     // that justified their admission to this shared cap.
@@ -1443,12 +1503,28 @@ impl QuarantineSweepContext {
             let mut admitted_bytes = 0u64;
             let mut bytes_before_active = 0u64;
             let select = |record: &QuarantineRecord| {
-                self.current(lease)
+                if !self.current(lease) {
+                    return DrainSelection::Defer;
+                }
+                if task.resource_scoped() {
+                    // RAM and inode refusal is specific to that resource.
+                    // It cannot create a general operator hold.
+                    return (self.authorize_resource_record(&task.tick, record).is_ok()
+                        && self.current(lease))
+                    .into();
+                }
+                if self.authorize_store_scope(&prepared, store, record).is_err() {
+                    return DrainSelection::Defer;
+                }
+                let selection = self.record_policy(record, true);
+                if matches!(selection, DrainSelection::Hold(_))
                     && self
-                        .authorize_scoped_record(&prepared, store, record)
-                        .is_ok()
-                    && self.authorize_resource_record(&task.tick, record).is_ok()
-                    && self.current(lease)
+                        .authorize_maintenance(task.mount(), root, task.tick.response.level, approved_mode)
+                        .is_err()
+                {
+                    return DrainSelection::Defer;
+                }
+                if self.current(lease) { selection } else { DrainSelection::Defer }
             };
             let gate = |record: &QuarantineRecord| {
                 if !self.current(lease) {
@@ -1473,7 +1549,7 @@ impl QuarantineSweepContext {
                 {
                     return false;
                 }
-                self.authorize_store(&prepared, store, record).is_ok()
+                self.authorize_store_scope(&prepared, store, record).is_ok()
                     && self
                         .authorize_pressure(&task.tick, store, record, approved_mode)
                         .is_ok()
@@ -2618,7 +2694,18 @@ mod tests {
                 let store = QuarantineStore::under(&fixture.root);
                 assert_eq!(store.record("a").unwrap(), Some(kept));
                 assert!(store.record("b").unwrap().is_none());
-                assert!(store.stuck_entries().unwrap().is_empty());
+                let held = store.inspect_stuck_entries().unwrap();
+                assert_eq!(held.len(), 1, "{mode}: {restriction}");
+                let expected = match restriction {
+                    "marker" => PolicyHold::Marker,
+                    "suspended" => PolicyHold::CategorySuspended,
+                    "excluded" | "excluded-descendant" => PolicyHold::Excluded,
+                    _ => PolicyHold::Protected,
+                };
+                assert_eq!(held[0].policy_hold, Some(expected), "{mode}: {restriction}");
+                assert_eq!((held[0].failures, held[0].retry_failures), (0, 0));
+                assert!(held[0].needs_operator());
+                assert_eq!(held[0].next_retry_at(), None);
             }
         }
     }
@@ -2635,13 +2722,13 @@ mod tests {
         symlink(&outside, &alias).unwrap();
         let mut scanner = fixture.daemon.config.scanner.clone();
         scanner.protected_paths = vec![format!("{}/target/keep/**", alias.display())];
-        assert_eq!(authorize_original_path(&kept, &scanner), Ok(()));
+        assert_eq!(authorize_original_path(&kept, &scanner, true), Ok(()));
         let _ = crate::core::paths::resolve_absolute_path(&alias);
         fs::rename(&alias, fixture.directory.path().join("old-alias")).unwrap();
         symlink(kept.original_path.parent().unwrap(), &alias).unwrap();
         assert_eq!(
-            authorize_original_path(&kept, &scanner),
-            Err(SkipReason::SacredStowaway)
+            authorize_original_path(&kept, &scanner, true),
+            Err(PolicyHold::Protected)
         );
         assert_eq!(
             fs::read(kept.quarantine_path.join("payload.bin")).unwrap(),
@@ -2655,7 +2742,7 @@ mod tests {
         let rebuilt = fixture.hold("a", "RustTarget", Duration::from_hours(24));
         fs::write(&rebuilt.original_path, b"new artifact").unwrap();
         assert_eq!(
-            authorize_original_path(&rebuilt, &fixture.daemon.config.scanner),
+            authorize_original_path(&rebuilt, &fixture.daemon.config.scanner, true),
             Ok(())
         );
         assert_eq!(fixture.sweep(true).held_bytes, Some(0));
@@ -2669,7 +2756,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            authorize_original_path(&missing, &fixture.daemon.config.scanner),
+            authorize_original_path(&missing, &fixture.daemon.config.scanner, true),
             Ok(())
         );
         assert_eq!(fixture.sweep(true).held_bytes, Some(0));

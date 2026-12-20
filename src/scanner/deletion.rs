@@ -1339,6 +1339,7 @@ type UnlinkReceipt =
 /// The deletion executor: takes scored candidates and deletes them safely.
 pub struct DeletionExecutor {
     config: DeletionConfig,
+    target_only_root: Option<PathBuf>,
     logger: Option<ActivityLoggerHandle>,
     activity_observer: Option<ActivityObserver>,
     recovery_observer: Option<RecoveryObserver>,
@@ -1382,6 +1383,7 @@ impl DeletionExecutor {
     pub fn new(config: DeletionConfig, logger: Option<ActivityLoggerHandle>) -> Self {
         Self {
             config,
+            target_only_root: None,
             logger,
             activity_observer: None,
             recovery_observer: None,
@@ -1389,6 +1391,14 @@ impl DeletionExecutor {
             platform: None,
             reference_gate: reference_gate(None),
         }
+    }
+
+    /// Record the physical root from a target-only batch. Only this executor's
+    /// already authorized quarantine moves carry the tier's provenance.
+    #[cfg(any(feature = "daemon", test))]
+    pub(crate) fn with_target_only_root(mut self, root: Option<PathBuf>) -> Self {
+        self.target_only_root = root;
+        self
     }
 
     /// Observe execution events synchronously at their existing emission point.
@@ -3160,19 +3170,24 @@ impl DeletionExecutor {
                 checks.recovery,
             );
         };
+        // Preserve the original structural evidence for removal receipts and
+        // policy renewal even after the decision log ages out. A generic
+        // CacheDir classification alone cannot prove target-only admission.
+        let mut decision = serde_json::json!({
+            "category": format!("{:?}", candidate.classification.category),
+            "certainty": format!("{:?}", candidate.decision.certainty),
+            "score": candidate.total_score,
+        });
+        if let Some(root) = self.target_only_root.as_deref().and_then(Path::to_str) {
+            decision["target_only_root"] = serde_json::Value::from(root);
+        }
         match store.quarantine_checked(
             path,
             metadata,
             &decision_id,
             candidate.size_bytes,
             self.config.quarantine_ttl,
-            // Preserve the admitted structural evidence for the eventual
-            // permanent-removal receipt, even after decision-log retention.
-            Some(serde_json::json!({
-                "category": format!("{:?}", candidate.classification.category),
-                "certainty": format!("{:?}", candidate.decision.certainty),
-                "score": candidate.total_score,
-            })),
+            Some(decision),
             Some(&renew_authority),
             Some(&recover),
         ) {

@@ -15,6 +15,7 @@ use std::time::{Duration, SystemTime};
 use serde::{Serialize, de::DeserializeOwned};
 
 use super::budget::PurgeBudget;
+use super::{DrainSelection, PolicyHold, StuckEntry};
 use super::{
     QuarantineAnchor, QuarantineCompletion, QuarantineReceiptObserver, QuarantineReceiptOutcome,
     QuarantineRecord, QuarantineStore, QuarantineUnavailable, RecoveryState, RestoreOutcome,
@@ -641,15 +642,47 @@ pub(super) fn purge(store: &QuarantineStore, id: &str) -> Result<u64> {
     })
 }
 
+// Only a selection based on the locked manifest can change a policy hold.
+// Bookkeeping is best effort and grants no deletion authority. A refusal
+// must still retain the payload even if its marker cannot be persisted.
+fn update_policy_hold(root: &Directory, record: &QuarantineRecord, hold: Option<PolicyHold>) -> bool {
+    let name = format!("{}.stuck", record.decision_id);
+    let mut marker = match root.read_json::<StuckEntry>(OsStr::new(&name)) {
+        Ok(marker) if marker.decision_id == record.decision_id => marker,
+        Err(error) if error.kind() == io::ErrorKind::NotFound && hold.is_some() => StuckEntry {
+            decision_id: record.decision_id.clone(),
+            path: record.quarantine_path.clone(),
+            failures: 0,
+            retry_failures: 0,
+            first_failed_at: 0,
+            last_failed_at: 0,
+            last_error: String::new(),
+            policy_hold: None,
+        },
+        _ => return false,
+    };
+    if marker.policy_hold == hold {
+        return false;
+    }
+    if hold.is_none() && marker.failures == 0 {
+        let _ = root.remove_file(OsStr::new(&name));
+    } else {
+        marker.policy_hold = hold;
+        marker.path.clone_from(&record.quarantine_path);
+        let _ = root.replace_stuck(&marker);
+    }
+    true
+}
+
 /// A budget pause or pressure hold returns `None`. Lock contention or changed
 /// selection returns `WouldBlock`, which the batch layer defers without recording
 /// a stuck entry. The selected TTL, identity and decision must still match under
 /// the lock before pressure authority is renewed.
-pub(super) fn purge_with_budget_gate_and_receipts(
+pub(super) fn purge_with_budget_gate_and_receipts<S: Into<DrainSelection>>(
     store: &QuarantineStore,
     selected: &QuarantineRecord,
     budget: &mut PurgeBudget,
-    gate: &mut impl FnMut(&QuarantineRecord) -> bool,
+    gate: &mut impl FnMut(&QuarantineRecord) -> S,
     mut receipt: Option<&mut QuarantineReceiptObserver<'_>>,
 ) -> Result<Option<PurgeOutcome>> {
     if budget.exhausted() {
@@ -662,7 +695,17 @@ pub(super) fn purge_with_budget_gate_and_receipts(
         &selected.decision_id,
         Some(selected),
         |lock, root, record| {
-            if !gate(record) {
+            let mut gate = |record: &QuarantineRecord| match gate(record).into() {
+                DrainSelection::Admit => true,
+                DrainSelection::Defer => false,
+                DrainSelection::Hold(reason) => {
+                    update_policy_hold(root, record, Some(reason));
+                    false
+                }
+            };
+            // Renew authority after clearing a previous hold. That write can
+            // block while the live policy changes.
+            if !gate(record) || (update_policy_hold(root, record, None) && !gate(record)) {
                 return Ok(None);
             }
             if let Some(observer) = receipt.as_deref_mut() {
