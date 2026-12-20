@@ -48717,10 +48717,42 @@ mod tests {
         assert!(!shared.holds_recursive_scan(&request));
     }
 
+    // Ordinary scanner tests also start real inotify workers without taking
+    // test_serial. One can win the process-wide slot between that guard's
+    // initial check and either subscription. A busy slot intentionally defers
+    // repair for 30s, beyond these fixtures' 10s handoff deadline. Give each
+    // fixture its own real gates, just as separate daemons have in production.
+    #[cfg(target_os = "linux")]
+    fn run_with_own_watch_worker(fixture: fn()) {
+        const CHILD: &str = "SBH_TEST_WATCH_WORKER_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            fixture();
+            return;
+        }
+        let current = thread::current();
+        let name = current.name().expect("named libtest thread");
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--test-threads=1", "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .expect("launch isolated scanner fixture");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains("test result: ok. 1 passed; 0 failed;"),
+            "{name} did not pass in isolation: {stdout} {stderr}"
+        );
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn scanner_memory_posture_preserves_reclaim_and_unfinished_discovery() {
+        run_with_own_watch_worker(scanner_memory_posture_fixture);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::too_many_lines)]
+    fn scanner_memory_posture_fixture() {
         let _serial = crate::scanner::events::test_serial();
         let verification = crate::scanner::events::hold_root_verification();
         let temp = temp_root_scratch_dir();
@@ -57509,8 +57541,13 @@ cat plan.json
     /// and restart only when the configured root set really changes.
     #[cfg(target_os = "linux")]
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn scanner_event_subscriptions_survive_alternating_passes_and_restart_on_reload() {
+        run_with_own_watch_worker(scanner_event_subscription_fixture);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::too_many_lines)]
+    fn scanner_event_subscription_fixture() {
         let _serial = crate::scanner::events::test_serial();
         let temp = temp_root_scratch_dir();
         let root_a = temp.path().join("a");
@@ -57620,10 +57657,20 @@ cat plan.json
                     });
                 }
                 scan_tx.send(request).unwrap();
-                let expect_pass = || {
+                let expect_pass = |phase: &str| {
                     let report = report_rx
                         .recv_timeout(Duration::from_secs(10))
-                        .expect("each selected pass must report bounded completion");
+                        .unwrap_or_else(|error| {
+                            let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+                            let events: Vec<_> = log
+                                .lines()
+                                .filter(|line| line.contains("scanner_events: backend="))
+                                .collect();
+                            panic!(
+                                "scanner report {error} for {phase} on {} (catalog={catalog}), backend history {events:?}",
+                                path.display()
+                            );
+                        });
                     match report {
                         WorkerReport::ScanCompleted {
                             root_stats,
@@ -57640,13 +57687,13 @@ cat plan.json
                         }
                     }
                 };
-                expect_pass();
+                expect_pass("explicit request");
                 if let Some(permit) = verification {
                     // The first scan ran under reconciliation. Publication
                     // must itself wake that scope and discard evidence from
                     // the unobserved interval, with no new monitor request.
                     drop(permit);
-                    expect_pass();
+                    expect_pass("idle handoff");
                     initial = false;
                 }
             }
