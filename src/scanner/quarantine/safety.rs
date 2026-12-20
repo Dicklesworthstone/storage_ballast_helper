@@ -645,7 +645,11 @@ pub(super) fn purge(store: &QuarantineStore, id: &str) -> Result<u64> {
 // Only a selection based on the locked manifest can change a policy hold.
 // Bookkeeping is best effort and grants no deletion authority. A refusal
 // must still retain the payload even if its marker cannot be persisted.
-fn update_policy_hold(root: &Directory, record: &QuarantineRecord, hold: Option<PolicyHold>) -> bool {
+fn update_policy_hold(
+    root: &Directory,
+    record: &QuarantineRecord,
+    hold: Option<PolicyHold>,
+) -> bool {
     let name = format!("{}.stuck", record.decision_id);
     let mut marker = match root.read_json::<StuckEntry>(OsStr::new(&name)) {
         Ok(marker) if marker.decision_id == record.decision_id => marker,

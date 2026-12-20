@@ -25956,6 +25956,47 @@ daemon_rss_hard_limit_bytes = 524288000 # raised once already
     }
 
     #[test]
+    fn quarantine_status_and_doctor_show_hold_instead_of_stale_retry_without_writing() {
+        let directory = TempDir::new().unwrap();
+        let mut config = Config::default();
+        config.scanner.root_paths = vec![directory.path().to_path_buf()];
+        let store = QuarantineStore::under(directory.path());
+        let source = directory.path().join("target");
+        std::fs::create_dir(&source).unwrap();
+        let record = store
+            .quarantine(&source, "held", 8, Duration::ZERO, None)
+            .unwrap();
+        let path = store.root().join("held.stuck");
+        let marker = json!({
+            "decision_id": "held", "path": record.quarantine_path,
+            "failures": 143806, "first_failed_at": 1, "last_failed_at": 2,
+            "last_error": "quarantine payload identity changed", "policy_hold": "marker",
+        });
+        std::fs::write(&path, marker.to_string()).unwrap();
+        let (entries, unreadable) = quarantine_retry_entries(&config);
+        assert!(unreadable.is_empty());
+        assert_eq!(entries.len(), 1);
+        let status = quarantine_entry_status(&entries[0]);
+        assert_eq!(status["policy_hold"], "marker");
+        assert_eq!(status["needs_operator"], true);
+        assert_eq!(status.get("next_retry_at"), Some(&Value::Null));
+        assert_eq!(status["failures"], 143_806);
+        assert!(
+            status["last_error"]
+                .as_str()
+                .unwrap()
+                .contains(".sbh-protect")
+        );
+        assert!(!status.to_string().contains("identity changed"));
+        let check = quarantine_stuck_doctor_check(&config);
+        assert_eq!(check.status, "FAIL");
+        assert!(check.message.contains(".sbh-protect"));
+        assert!(!check.message.contains("identity changed"));
+        assert!(!check.remediation.unwrap().contains("emergency"));
+        assert_eq!(std::fs::read_to_string(path).unwrap(), marker.to_string());
+    }
+
+    #[test]
     fn writeback_doctor_check_not_applicable_on_unsupported_platform() {
         let platform = MockPlatform::healthy();
         let config = Config::default();

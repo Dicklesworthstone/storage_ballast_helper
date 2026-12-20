@@ -410,7 +410,10 @@ pub struct StuckEntry {
 impl StuckEntry {
     #[must_use]
     pub fn reason(&self) -> &str {
-        self.policy_hold.map_or(&self.last_error, PolicyHold::reason)
+        match self.policy_hold {
+            Some(hold) => hold.reason(),
+            None => &self.last_error,
+        }
     }
 
     /// Automatic sweeps have stopped. Explicit restore and emergency retain

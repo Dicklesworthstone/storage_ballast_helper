@@ -829,7 +829,7 @@ mod tests {
             Some(record.device_id.wrapping_add(1)),
             DEFAULT_DRAIN_WORK,
             &|| true,
-            &mut |_, _| panic!("foreign store cannot admit a record"),
+            &mut |_, _| -> bool { panic!("foreign store cannot admit a record") },
             &mut |_, _| panic!("foreign store cannot mutate"),
             &mut |_| panic!("device mismatch is not a filesystem recovery failure"),
         );

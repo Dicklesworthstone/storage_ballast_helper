@@ -842,10 +842,14 @@ fn target_only_exclusion_permitted(
     if !matches!(
         record.definite_category(),
         Some(ArtifactCategory::RustTarget | ArtifactCategory::CacheDir)
-    ) || !record.identity_anchor.is_some_and(|anchor| anchor.is_directory)
+    ) || !record
+        .identity_anchor
+        .is_some_and(|anchor| anchor.is_directory)
         || !root.is_absolute()
         || root.parent().is_none()
-        || !spellings.iter().all(|path| path != root && path.starts_with(root))
+        || !spellings
+            .iter()
+            .all(|path| path != root && path.starts_with(root))
         || !root.is_dir()
         || !std::fs::canonicalize(root).is_ok_and(|current| current == root)
     {
@@ -969,7 +973,9 @@ impl QuarantineSweepContext {
         match self.record_policy(record, allow_target_only) {
             DrainSelection::Admit => Ok(()),
             DrainSelection::Defer => Err(SkipReason::PolicyChanged),
-            DrainSelection::Hold(PolicyHold::CategorySuspended) => Err(SkipReason::CategorySuspended),
+            DrainSelection::Hold(PolicyHold::CategorySuspended) => {
+                Err(SkipReason::CategorySuspended)
+            }
             DrainSelection::Hold(_) => Err(SkipReason::SacredStowaway),
         }
     }
@@ -1513,18 +1519,30 @@ impl QuarantineSweepContext {
                         && self.current(lease))
                     .into();
                 }
-                if self.authorize_store_scope(&prepared, store, record).is_err() {
+                if self
+                    .authorize_store_scope(&prepared, store, record)
+                    .is_err()
+                {
                     return DrainSelection::Defer;
                 }
                 let selection = self.record_policy(record, true);
                 if matches!(selection, DrainSelection::Hold(_))
                     && self
-                        .authorize_maintenance(task.mount(), root, task.tick.response.level, approved_mode)
+                        .authorize_maintenance(
+                            task.mount(),
+                            root,
+                            task.tick.response.level,
+                            approved_mode,
+                        )
                         .is_err()
                 {
                     return DrainSelection::Defer;
                 }
-                if self.current(lease) { selection } else { DrainSelection::Defer }
+                if self.current(lease) {
+                    selection
+                } else {
+                    DrainSelection::Defer
+                }
             };
             let gate = |record: &QuarantineRecord| {
                 if !self.current(lease) {
@@ -2735,7 +2753,8 @@ mod tests {
             fixture.daemon.apply_config_reload(Ok(config.clone()));
             let mut candidate = super::super::tests::test_candidate(target.to_str().unwrap(), 3.0);
             candidate.classification.category = ArtifactCategory::CacheDir;
-            candidate.identity = Some(crate::scanner::walker::identity_for_path(&target, false).unwrap());
+            candidate.identity =
+                Some(crate::scanner::walker::identity_for_path(&target, false).unwrap());
             candidate.size_bytes = 8;
             let executor = DeletionExecutor::new(
                 DeletionConfig {
@@ -2750,10 +2769,17 @@ mod tests {
             )
             .with_target_only_root(Some(root.clone()));
             let report = executor.execute(&executor.plan(vec![candidate]), None);
-            assert_eq!(report.items_quarantined, 1, "{:?}", report.skipped_by_reason);
+            assert_eq!(
+                report.items_quarantined, 1,
+                "{:?}",
+                report.skipped_by_reason
+            );
             let store = QuarantineStore::under(&fixture.root);
             let record = store.records().unwrap().pop().unwrap();
-            assert_eq!(record.decision.as_ref().unwrap()["target_only_root"], root.to_str().unwrap());
+            assert_eq!(
+                record.decision.as_ref().unwrap()["target_only_root"],
+                root.to_str().unwrap()
+            );
             let sidecar = store.root().join(format!("{}.stuck", record.decision_id));
             let legacy = serde_json::json!({
                 "decision_id": record.decision_id, "path": record.quarantine_path,
@@ -2793,7 +2819,10 @@ mod tests {
                 store.inspect_stuck_entries().unwrap()[0].policy_hold,
                 Some(PolicyHold::Excluded)
             );
-            assert_eq!(fs::read(record.quarantine_path.join("debug/a.o")).unwrap(), b"retained");
+            assert_eq!(
+                fs::read(record.quarantine_path.join("debug/a.o")).unwrap(),
+                b"retained"
+            );
             config.scanner.target_only_roots = vec![root];
             fixture.daemon.apply_config_reload(Ok(config));
             assert_eq!(fixture.sweep(pressured).held_bytes, Some(0));
@@ -2820,13 +2849,20 @@ mod tests {
         record.decision.as_mut().unwrap()["target_only_root"] = serde_json::json!(root);
         assert_eq!(authorize_original_path(&record, &scanner, true), Ok(()));
         assert_eq!(authorize_original_path(&record, &scanner, false), excluded);
-        for extra in [root.parent().unwrap().to_path_buf(), root.join("a"), root.join("a/target/keep")] {
+        for extra in [
+            root.parent().unwrap().to_path_buf(),
+            root.join("a"),
+            root.join("a/target/keep"),
+        ] {
             scanner.excluded_paths.push(extra);
             assert_eq!(authorize_original_path(&record, &scanner, true), excluded);
             scanner.excluded_paths.pop();
         }
         scanner.protected_paths.push(root.display().to_string());
-        assert_eq!(authorize_original_path(&record, &scanner, true), Err(PolicyHold::Protected));
+        assert_eq!(
+            authorize_original_path(&record, &scanner, true),
+            Err(PolicyHold::Protected)
+        );
         scanner.protected_paths.clear();
         for (category, certainty) in [("GoCache", "Definite"), ("RustTarget", "Probable")] {
             let mut weak = record.clone();

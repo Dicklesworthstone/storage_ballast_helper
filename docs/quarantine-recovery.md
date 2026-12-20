@@ -69,9 +69,10 @@ Observe or fallback-safe mode. Pressure sweeps also honor shutdown and current
 scanner dry-run settings at these boundaries.
 
 Every automatic purge mode also renews the record's original-path protections,
-exclusions, and recorded-category suspension. Adding a protected path, an
-exclusion, or an ancestor `.sbh-protect` marker after quarantine keeps that payload
-held. Exact protected descendants and literal glob prefixes below the original
+exclusions, and recorded-category suspension. Adding a protected path or an
+ancestor `.sbh-protect` marker after quarantine keeps that payload held.
+Exclusions also hold entries except for the exact target-only root described
+below. Exact protected descendants and literal glob prefixes below the original
 path also protect the enclosing payload. Both lexical and freshly resolved
 spellings are checked, so retargeting a configured alias takes effect without
 waiting for the discovery cache. Missing literal paths still define protection;
