@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use super::{Limits, ProcessAccess};
-use crate::platform::build_environment::{self, CacheLayout, Tool};
+use crate::platform::build_environment::{CacheLayout, Tool};
 use crate::platform::process_arguments::darwin_arguments;
 use crate::platform::swiftpm;
 use crate::platform::{build_invocation, cargo_config};
