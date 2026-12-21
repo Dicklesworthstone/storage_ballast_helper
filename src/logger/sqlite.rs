@@ -868,7 +868,19 @@ impl SqliteLogger {
 
     /// The most recent decision with this stable id, plus how many records
     /// share it (an unchanged artifact re-decided over time).
+    ///
+    /// A ledger whose schema the daemon has not written yet holds no
+    /// decisions: the control socket can answer `explain` before the logger
+    /// thread creates `decision_log`, and that is "not found", not a SQL error.
     pub fn decision_by_id(&self, decision_id: &str) -> Result<Option<(DecisionRecord, usize)>> {
+        let has_ledger: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'decision_log'",
+            [],
+            |row| row.get(0),
+        )?;
+        if has_ledger == 0 {
+            return Ok(None);
+        }
         let count: usize = self.conn.query_row(
             "SELECT COUNT(*) FROM decision_log WHERE decision_id = ?1",
             params![decision_id],
@@ -2742,6 +2754,29 @@ mod tests {
             "read-only open created {}",
             missing.display()
         );
+    }
+
+    #[test]
+    fn explain_on_a_ledger_without_its_schema_yet_is_not_found() {
+        // The daemon's control socket can answer before the logger thread
+        // creates the schema: the file exists, decision_log does not.
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("fresh.db");
+        rusqlite::Connection::open(&db_path)
+            .unwrap()
+            .execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE unrelated (x INTEGER);")
+            .unwrap();
+
+        let ro = SqliteLogger::open_read_only(&db_path).unwrap();
+        assert!(
+            ro.decision_by_id("000000000000").unwrap().is_none(),
+            "a ledger with no decision_log holds no decisions"
+        );
+
+        // Once the schema exists, an unknown id is still not found.
+        drop(SqliteLogger::open(&db_path).unwrap());
+        let ro = SqliteLogger::open_read_only(&db_path).unwrap();
+        assert!(ro.decision_by_id("000000000000").unwrap().is_none());
     }
 
     #[test]
