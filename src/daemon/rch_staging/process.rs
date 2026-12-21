@@ -142,6 +142,14 @@ mod native {
             }
             match kill_process_group(pid, Signal::KILL) {
                 Ok(()) | Err(rustix::io::Errno::SRCH) => Ok(()),
+                // XNU's killpg skips zombies and answers EPERM, not ESRCH, when
+                // it finds no member it may signal. Once our leader has exited,
+                // a group holding only that unreaped leader gets EPERM, so the
+                // leader was never reaped and its slot never returned. A live
+                // member we may signal still receives SIGKILL above; a leader
+                // that has not exited keeps the error.
+                #[cfg(target_os = "macos")]
+                Err(rustix::io::Errno::PERM) if matches!(self.has_exited(), Ok(true)) => Ok(()),
                 Err(error) => Err(error.into()),
             }
         }
