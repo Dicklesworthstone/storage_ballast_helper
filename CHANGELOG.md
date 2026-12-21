@@ -4,6 +4,135 @@ All notable changes to `storage_ballast_helper` (`sbh`) are documented here.
 
 Versions with published GitHub Release assets are marked **[release]**. Versions without that marker were tagged or referenced in commit messages but not published as GitHub Releases. `scripts/changelog_check.sh --all` audits the markers against GitHub, and `scripts/dsr_release.sh publish` refuses to publish a tag that has no section here. Commit links point to the canonical repository at `https://github.com/Dicklesworthstone/storage_ballast_helper`.
 
+## v0.9.7 **[release]**
+
+Compare: [`v0.9.6...v0.9.7`](https://github.com/Dicklesworthstone/storage_ballast_helper/compare/v0.9.6...v0.9.7)
+
+About ninety changes since v0.9.6. On a pressured disk the daemon no longer
+re-walks every root every minute and a half, it holds less memory on wide
+trees, and it now sees Cargo builds whose `build-dir` uses a template. The
+deletion checks hold when a process execs, a path is re-bound, or a lock or
+`rch` binary is replaced during a pass. The space report no longer stretches
+one large directory over its siblings, and `sbh explain` covers cleanups that
+delete nothing.
+
+### Fixed: scanning
+
+- **Event passes at Orange and above are paced like full walks** (bd-zm3w).
+  At Orange and above an event pass walks every root, but the empty-pass
+  backoff waited only the base interval after it. One host at Critical
+  re-walked its whole barren tree every ~96 s, 1,526 empty passes in a row,
+  and every pressured host ran 9 to 146 empty full walks an hour. Those passes
+  now keep the full-walk backoff, and the idle wait at Red and above is capped
+  at 5 minutes.
+- **Cargo `build-dir` templates are resolved** (bd-7j5g, bd-s4tl). Any
+  templated `build.build-dir` counted as unresolved, so sbh observed nothing
+  there and the builds' intermediate output was invisible to discovery.
+  `{workspace-path-hash}` now resolves to its literal directory, and
+  `{workspace-root}` and `{cargo-cache-home}` resolve from the observed
+  manifest and environment, in Cargo config and in the environment. A template
+  sbh cannot resolve still fails closed.
+- **Linux: installing the first filesystem watches no longer blocks scans**
+  (bd-gxce). A slow configured filesystem could delay scans of healthy mounts
+  while inotify watches were installed. That work now runs on the existing
+  rebuild worker.
+
+### Fixed: deletion safety
+
+- **RCH cleanup approvals stay bound to the tree they approved.** A project or
+  tree plan is bound to its native identity, resolved spelling, mtime and
+  ctime, and markers are checked again after process inspection. A bind alias
+  that changes protected ancestry revokes the approval. A replaced `rch`
+  executable is refused for the rest of the pass (bd-srya). When a pass is
+  cancelled, times out or is revoked, RCH's helper processes are stopped and
+  reaped, even when no later staging pass runs (bd-294w), and output capture
+  stays cancellable.
+- **macOS: process checks follow exec.** Memory-map and descriptor inventories
+  are keyed to XNU's process generation, so a process that execs is read again
+  instead of looking unchanged. A short-lived exec or a reused PID is read
+  again within the sweep's deadline instead of blocking the batch (bd-pfh7).
+  Persistent changes and real permission failures still fail closed.
+- **A read-only config file is never replaced** (bd-gv8q). A config change
+  writes a new file and renames it into place, which needs only a writable
+  directory, so a config made read-only on purpose could still be replaced,
+  even by root. sbh now refuses unless the file itself is writable. A change
+  that writes nothing still succeeds.
+- **An unresolved protected alias refuses cleanup** (bd-gejq) and is reported
+  as `ContainmentIncomplete`.
+- **Live build directories stay protected** when candidates are scored by
+  file identity, in index replay, priority and recursive scans, and CLI probes.
+- **Ballast:** the temp root is canonicalized before a release, so a symlink
+  alias cannot release the wrong directory; the named ballast lock is checked
+  again before each unlink; a refill counts verified bytes rather than slot
+  counts, including in the dashboard.
+
+### Fixed: reports and explanations
+
+- **The space report no longer extrapolates one child over its siblings**
+  (bd-space-report-estimate-skew-1x0m, bd-4uzd). One expensive first child
+  used the whole probe budget and every unreached sibling was assumed to be
+  the same size: a 36 GiB project was reported as about 275.7 GiB. Children
+  are now probed in turn and only measured blocks are credited. A directory
+  the probe cannot follow no longer ends the estimate.
+- **`sbh explain`** tells a zero-gain observation from a budget or batch skip
+  (bd-dv4m), keeps an explanation when a clean run vetoes every candidate
+  (bd-3f3h), and answers `not_found` instead of `unavailable` for an id asked
+  before the daemon has created its decision ledger (bd-2cbb).
+- **`sbh stats`** labels the window it actually reports and refuses a duration
+  too large to represent instead of wrapping (bd-20ej).
+- **Forecasts** (bd-hosd, still open). Recurring build and reclaim phases are
+  forecast from their net drain. Status and Prometheus publish each mount's
+  forecast outcomes and effective action threshold, every entry
+  into Red is recorded, and `sbh stats --json` adds
+  `forecast.crossings_by_day`. Virtual volumes on one physical device keep
+  separate pressure histories (bd-ry35).
+- **Quarantine** (bd-5g4t, still in progress). An expired entry that a sweep
+  keeps now says why: `policy_hold` in status JSON, the status lines and
+  `sbh doctor --system`. A directory admitted by the target-only tier can
+  leave quarantine when its root is excluded but not otherwise protected.
+  Recovery reports damaged or missing entries even when the approved siblings
+  drain.
+- **RCH staging journals** name the planned trees apart from confirmed
+  removals (bd-n095), and keep the stop reason when the only pressured mount
+  leaves admission (bd-ayby).
+
+### Fixed: daemon
+
+- The control socket stays bindable when TMPDIR or the state path is longer
+  than the platform's socket limit (bd-x94j).
+- When the disk fills after a log file is open, complete JSONL batches go to a
+  capped fallback instead of being lost. Re-admitting a refused RAM log mirror
+  is bounded (bd-fhwt), and stderr log capping works only on the file it
+  verified.
+- Deletion-regret observation runs on its own worker, off the
+  pressure-monitoring thread, with at most 4,096 pending watches.
+- Histories of mounts that went away are released without losing recovery
+  state.
+
+### Changed
+
+- **Lower peak memory on wide scans** (bd-af3g, still open). Scans share
+  immutable open-path and active-reference snapshots, share resume exclusions
+  across workers, stream scoring with compact safety receipts, bound held
+  previews and keep scratch attribution to one prefix per depth. Every veto
+  and alias check is kept. The bead stays open for field numbers from the Mac
+  Studio.
+
+### Installer and update
+
+- `install.sh` reads compact GitHub release listings, discards a failed `gh`
+  listing so curl can still find the public assets, and names the package in
+  the `cargo install` fallback (bd-hr59).
+- `sbh update` and setup bound the installed binary's `--version` probe and the
+  signature fetch, and require a real version line (bd-8e2m).
+
+### Tests
+
+- Fixtures that failed only under load on shared Linux workers are isolated:
+  daemon, quarantine and accounting (bd-mgc5), privileged mount tests (bd-c4n2),
+  the real ext4 reserve tests (bd-1yt5, bd-tzl2), single-device Orange runs
+  (bd-v9h6, bd-bm42) and the inotify handoff fixtures (bd-gxce).
+
 ## v0.9.6 **[release]**
 
 Compare: [`v0.9.5...v0.9.6`](https://github.com/Dicklesworthstone/storage_ballast_helper/compare/v0.9.5...v0.9.6)
