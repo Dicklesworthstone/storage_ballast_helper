@@ -10,9 +10,11 @@ Versions with published GitHub Release assets are marked **[release]**. Versions
 sbh's systemd unit. The option is on by default. If `/` is under pressure and no
 scan root is on it, sbh now deletes old cache directories there: from Orange
 `/var/tmp/*` idle for 7 days, and from Red also any `~/.cache/*` idle for 14
-days. Idle means unchanged, so a cache that is only read counts as idle.
-`sbh scan --catalog /` lists each one with its level, `sbh protect` keeps one,
-and `scanner.catalog_roots_on_pressured_device = false` turns the cleanup off.
+days. Idle means not written, and not read where the mount records that. A
+`noatime` mount does not, and macOS hardly does, so a cache that is only read
+counts as idle there. `sbh scan --catalog /` lists each one with its level and
+says whether reads are recorded, `sbh protect` keeps one, and
+`scanner.catalog_roots_on_pressured_device = false` turns the cleanup off.
 
 ### Added
 
@@ -50,6 +52,11 @@ and `scanner.catalog_roots_on_pressured_device = false` turns the cleanup off.
   `sbh scan --catalog` reads each cache whole too. The
   ordinary pre-scan and the candidate index no longer pick folders inside such a
   cache: they went by the scanner's minimum age, not by the cache's own.
+- **A cache that is still being read is kept, where the mount records reads**
+  (bd-p1ht). Model weights and downloaded browsers are read every day and never
+  written, so they counted as idle after 14 days. A file read within the minimum
+  idle age now keeps its cache. `sbh scan --catalog` says when a mount does not
+  record reads; `sbh protect` is the only way to keep such a cache there.
 - **Catalog cleanup leaves the `/var/tmp` of a service alone** (bd-5ktk). systemd
   gives a service with `PrivateTmp=` its own `/var/tmp/systemd-private-*`. It stays
   empty and unchanged while the service writes nothing there, so it looked

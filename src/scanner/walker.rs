@@ -1117,13 +1117,15 @@ fn sample_tree_activity(
 pub enum TreeAge {
     /// Every entry was read and nothing changed after the cutoff.
     Old,
-    /// The root or an entry changed after the cutoff, or is dated later.
+    /// The root or an entry changed after the cutoff, or is dated later, or a
+    /// file was read after it. Not every mount records reads, see
+    /// [`mount_records_reads`](crate::platform::cleanup_catalog::mount_records_reads).
     Changed,
     /// The walk was stopped, or an entry could not be read.
     Unknown,
 }
 
-/// Read a whole tree for anything that changed after `cutoff`.
+/// Read a whole tree for anything that changed or was read after `cutoff`.
 ///
 /// [`tree_newest_mtime`] answers from a sample. This answers `Old` only when
 /// it has seen every entry, and stops at the first newer one. It follows no
@@ -1162,6 +1164,15 @@ pub(crate) fn whole_tree_age(
             // A copy or an unpacked archive keeps the old modification time.
             // Its birth, where the filesystem has one, is when it came here.
             if modified > cutoff || metadata.created().is_ok_and(|born| born > cutoff) {
+                return TreeAge::Changed;
+            }
+            // A cache may be read every day and never written. Every scan reads
+            // directories, this one too, and whoever verifies a cache tag reads
+            // that, so neither says that the cache is in use.
+            if metadata.is_file()
+                && metadata.accessed().is_ok_and(|read| read > cutoff)
+                && !entry.file_name().eq_ignore_ascii_case("CACHEDIR.TAG")
+            {
                 return TreeAge::Changed;
             }
             if metadata.is_dir() {
@@ -5984,6 +5995,30 @@ mod tests {
         assert_eq!(age(&tree), TreeAge::Changed);
     }
 
+    #[test]
+    fn a_file_read_lately_keeps_a_tree_that_was_written_long_ago() {
+        let tmp = TempDir::new().unwrap();
+        let tree = tmp.path().join("cache");
+        let inside = tree.join("models");
+        fs::create_dir_all(&inside).unwrap();
+        let (model, tag) = (inside.join("model.bin"), tree.join("CACHEDIR.TAG"));
+        fs::write(&model, b"").unwrap();
+        fs::write(&tag, b"").unwrap();
+        let next_month = SystemTime::now() + Duration::from_hours(30 * 24);
+        let age = || whole_tree_age(&tree, next_month - Duration::from_hours(14 * 24), || true);
+        let read = |path: &Path| {
+            let yesterday = next_month - Duration::from_hours(24);
+            filetime::set_file_atime(path, yesterday.into()).unwrap();
+        };
+        assert_eq!(age(), TreeAge::Old);
+        // Scans read these, whether or not anybody uses the cache.
+        read(&inside);
+        read(&tag);
+        assert_eq!(age(), TreeAge::Old);
+        read(&model);
+        assert_eq!(age(), TreeAge::Changed);
+    }
+
     /// macOS moves a birth time back along with the modification time, so only
     /// Linux can show this.
     #[cfg(target_os = "linux")]
@@ -6004,7 +6039,7 @@ mod tests {
 
         let copied = tree.join("model.bin");
         fs::write(&copied, b"").unwrap();
-        for (path, modified) in [
+        for (path, dated) in [
             (
                 &copied,
                 filetime::FileTime::from_unix_time(1_000_000_000, 0),
@@ -6014,7 +6049,7 @@ mod tests {
                 filetime::FileTime::from_last_modification_time(&untouched),
             ),
         ] {
-            filetime::set_file_mtime(path, modified).unwrap();
+            filetime::set_file_times(path, dated, dated).unwrap();
         }
         assert_eq!(whole_tree_age(&tree, cutoff, || true), TreeAge::Changed);
         fs::remove_file(&copied).unwrap();

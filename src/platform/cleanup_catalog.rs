@@ -398,6 +398,24 @@ pub fn catalog_roots_for_mount(
         .collect()
 }
 
+/// Whether a mount shows that a file was read, through its access time.
+///
+/// `noatime` mounts keep none. macOS moves one only for the first read after a
+/// write, so a cache that is read every day looks unread there as well.
+#[must_use]
+pub fn mount_records_reads(path: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use nix::sys::statvfs::{FsFlags, statvfs};
+        statvfs(path).is_ok_and(|stats| !stats.flags().contains(FsFlags::ST_NOATIME))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
 /// Device id of a path, for same-volume checks.
 #[must_use]
 pub fn device_of(path: &Path) -> Option<u64> {
@@ -689,7 +707,7 @@ const fn str_starts_with(text: &str, prefix: &str) -> bool {
 mod catalog_root_tests {
     use super::{
         AgeThreshold, CATALOG_ROOTS, CatalogRoot, CleanupConfidence, catalog_roots_for_mount,
-        device_of, expand_catalog_roots, user_homes,
+        device_of, expand_catalog_roots, mount_records_reads, user_homes,
     };
     use std::fs;
     use std::path::Path;
@@ -883,6 +901,28 @@ mod catalog_root_tests {
         }
         let _: &CatalogRoot = &CATALOG_ROOTS[0];
         assert!((CleanupConfidence::Likely.as_name_confidence() - 0.8).abs() < f64::EPSILON);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_mount_records_reads_exactly_when_one_moves_an_old_access_time() {
+        use std::time::SystemTime;
+
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("model.bin");
+        std::fs::write(&file, b"weights").unwrap();
+        let days_ago = |days: u64| {
+            filetime::FileTime::from(SystemTime::now() - AgeThreshold::from_days(days).minimum_age)
+        };
+        // Read once after it was written, as any cache in use has been.
+        filetime::set_file_times(&file, days_ago(40), days_ago(60)).unwrap();
+        std::fs::read(&file).unwrap();
+        let accessed = std::fs::metadata(&file).unwrap().accessed().unwrap();
+        assert_eq!(
+            mount_records_reads(directory.path()),
+            accessed.elapsed().unwrap() < AgeThreshold::from_days(1).minimum_age,
+            "last read is given as {accessed:?}"
+        );
     }
 }
 

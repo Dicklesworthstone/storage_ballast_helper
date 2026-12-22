@@ -1292,9 +1292,11 @@ directory, and so does a tree that cannot be read to the end within
 <!-- claim:constants.daemon.CATALOG_AGE_CHECK_BUDGET -->120 s<!-- /claim -->,
 all reads before its deletion together. A batch that has spent as long on such
 reads leaves its other catalog candidates for the next pass.
-Idle means unchanged: a cache that is only read looks idle, so protect one you
-want to keep. The `systemd-private-*` directories in `/var/tmp` belong to
-services and are never candidates.
+A file read within that age keeps the directory too, where the mount records
+reads. A `noatime` mount does not, and macOS records only the first read after a
+write, so a cache that is only read looks idle there. `sbh scan --catalog` says
+so; protect what you want to keep. The `systemd-private-*` directories in
+`/var/tmp` belong to services and are never candidates.
 
 An empty scan's idle backoff belongs to the resource it examined. If a mount
 switches between byte, inode, and swap pressure, its next actionable observation

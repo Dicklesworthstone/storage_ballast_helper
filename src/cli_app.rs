@@ -16630,7 +16630,7 @@ fn whole_root_is_old(root: &ExpandedCatalogRoot, now: SystemTime) -> Result<(), 
         || true,
     ) {
         TreeAge::Old => Ok(()),
-        TreeAge::Changed => Err("min idle not reached deeper inside".to_string()),
+        TreeAge::Changed => Err("a file in it was used more recently".to_string()),
         TreeAge::Unknown => Err("not all of it could be read in time".to_string()),
     }
 }
@@ -16670,6 +16670,7 @@ fn render_catalog_preview(cli: &Cli, config: &Config, mount: &Path) -> Result<()
         cleanup_catalog::catalog_roots_for_mount(cleanup_catalog::CATALOG_ROOTS, &homes, device);
     let table = BehaviorDispatchTable::from_config(&config.behavior)
         .map_err(|e| CliError::Runtime(format!("behavior config: {e}")))?;
+    let records_reads = cleanup_catalog::mount_records_reads(&mount);
     let now = SystemTime::now();
 
     let rows: Vec<Row> = roots
@@ -16734,6 +16735,13 @@ fn render_catalog_preview(cli: &Cli, config: &Config, mount: &Path) -> Result<()
                      sacred paths are checked again before each deletion.",
                     mount.display()
                 );
+                if !records_reads {
+                    println!(
+                        "  {} does not record when a file is read, so a cache that is read every \
+                         day and never written looks idle here. Keep one with `sbh protect DIR`.",
+                        mount.display()
+                    );
+                }
             }
         }
         OutputMode::Json => {
@@ -16744,6 +16752,7 @@ fn render_catalog_preview(cli: &Cli, config: &Config, mount: &Path) -> Result<()
                 "device": device,
                 "enabled": config.scanner.catalog_roots_on_pressured_device,
                 "rescan_interval_secs": config.scanner.catalog_rescan_interval_secs,
+                "records_reads": records_reads,
                 "homes": homes.iter().map(|h| h.to_string_lossy().into_owned()).collect::<Vec<_>>(),
                 "roots": rows.iter().map(|row| json!({
                     "path": row.path.to_string_lossy(),
@@ -25111,7 +25120,7 @@ mod tests {
         assert!(sampled.complete && sampled.idle > root.min_age);
         assert_eq!(
             whole_root_is_old(&root, next_month),
-            Err("min idle not reached deeper inside".to_string())
+            Err("a file in it was used more recently".to_string())
         );
     }
 
