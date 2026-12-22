@@ -60,6 +60,34 @@ pub fn sees_every_process() -> bool {
     true
 }
 
+/// Give `command` a home of its own in `dir`. `emergency` writes its receipts
+/// to the user's home and `explain` lists the ones it finds there, so without
+/// this a test leaves records behind and counts those of others.
+pub fn home_in<'a>(command: &'a mut Command, dir: &Path) -> &'a mut Command {
+    command
+        .env("HOME", dir.join("home"))
+        .env("XDG_STATE_HOME", dir.join("home/state"))
+}
+
+/// Whether an entry in a quarantine above `path` is closed to this user, as
+/// root's are. `emergency` drains those stores first and reports partial
+/// success when it cannot read one, whatever else it was asked to do.
+pub fn quarantine_above_is_closed(path: &Path) -> bool {
+    let closed = path
+        .ancestors()
+        .filter_map(|dir| fs::read_dir(dir.join(".sbh/quarantine")).ok())
+        .flatten()
+        .flatten()
+        .any(|entry| fs::File::open(entry.path()).is_err());
+    if closed {
+        eprintln!(
+            "skipped: another user's quarantine lies above {}",
+            path.display()
+        );
+    }
+    closed
+}
+
 // ──────────────────── CLI test runner ────────────────────
 
 pub struct CmdResult {

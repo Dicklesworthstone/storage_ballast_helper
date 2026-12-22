@@ -2399,15 +2399,22 @@ fn plan_cli_cleanup(
             })?;
             let identity = identity_for_path(path, false)?;
             let owner = identity_for_path(&stats.mount_point, false)?;
-            if identity.device_id != owner.device_id {
+            if !shares_mount(path, &identity, &stats.mount_point, &owner) {
                 return Err(CliError::Runtime(format!(
                     "filesystem ownership changed while planning {}",
                     path.display()
                 )));
             }
-            Ok((identity, stats.clone()))
+            Ok((identity, owner.device_id, stats.clone()))
         },
     )
+}
+
+/// Whether two observed entries draw on the same free space. A btrfs
+/// subvolume has its own device number inside its parent's mount.
+fn shares_mount(left: &Path, left_id: &FsIdentity, right: &Path, right_id: &FsIdentity) -> bool {
+    left_id.device_id == right_id.device_id
+        || storage_ballast_helper::monitor::fs_stats::on_same_kernel_mount(left, right)
 }
 
 fn cli_filesystem_key(device_id: u64, stats: &FsStats) -> (u64, Option<PathBuf>) {
@@ -2459,6 +2466,8 @@ fn add_cli_filesystem(
     Ok(())
 }
 
+/// `observe` gives an entry's identity, the device number of the mount that
+/// holds it, and that mount's capacity. The mount's number groups the entries.
 #[allow(clippy::too_many_lines)]
 fn plan_cli_cleanup_with(
     config: &Config,
@@ -2467,17 +2476,17 @@ fn plan_cli_cleanup_with(
     target_free: Option<f64>,
     max_items: usize,
     mut inode_goal: impl FnMut(&FsStats, u64) -> Result<Option<CliInodeGoal>, CliError>,
-    mut observe: impl FnMut(&Path) -> Result<(FsIdentity, FsStats), CliError>,
+    mut observe: impl FnMut(&Path) -> Result<(FsIdentity, u64, FsStats), CliError>,
 ) -> Result<(Vec<CandidacyScore>, CliCleanupPlan), CliError> {
     let mut groups = BTreeMap::new();
     // Include empty roots: no candidates on a full filesystem is an unmet
     // goal, even when a different requested filesystem is already healthy.
     for root in roots {
-        let (identity, stats) = observe(root)?;
-        add_cli_filesystem(&mut groups, identity.device_id, stats)?;
+        let (_, mount_device, stats) = observe(root)?;
+        add_cli_filesystem(&mut groups, mount_device, stats)?;
     }
     for candidate in admit_candidates(candidates) {
-        let (identity, stats) = observe(&candidate.path)?;
+        let (identity, mount_device, stats) = observe(&candidate.path)?;
         if candidate
             .identity
             .is_some_and(|expected| expected != identity)
@@ -2487,8 +2496,8 @@ fn plan_cli_cleanup_with(
                 candidate.path.display()
             )));
         }
-        let key = cli_filesystem_key(identity.device_id, &stats);
-        add_cli_filesystem(&mut groups, identity.device_id, stats)?;
+        let key = cli_filesystem_key(mount_device, &stats);
+        add_cli_filesystem(&mut groups, mount_device, stats)?;
         if let Some(group) = groups.get_mut(&key) {
             group.candidates.push(candidate);
         }
@@ -21162,7 +21171,7 @@ fn recovery_capacity_snapshot(
         || before.total_bytes == 0
         || before.available_bytes > before.free_bytes
         || before.free_bytes > before.total_bytes
-        || identity.device_id != owner.device_id
+        || !shares_mount(&resolved, &identity, &owner_path, &owner)
         || !lookup(&resolved)?.starts_with(lookup(&owner_path)?)
     {
         return Err("filesystem is read-only or its capacity/ownership is inconsistent".into());
@@ -21252,7 +21261,7 @@ fn emergency_ballast_needed(
         let Ok(binding) = &root.binding else {
             continue;
         };
-        if binding.1.device_id != identity.device_id {
+        if !shares_mount(&binding.0, &binding.1, directory, identity) {
             continue;
         }
         match recovery_capacity_snapshot(
@@ -27988,6 +27997,33 @@ daemon_rss_hard_limit_bytes = 524288000 # raised once already
         assert!(plan.summary.target_met);
     }
 
+    /// A btrfs subvolume has its own device number and its mount's free space.
+    #[cfg(unix)]
+    #[test]
+    fn cli_filesystem_plan_gives_a_mount_and_its_subvolume_one_target() {
+        let candidates = vec![
+            cli_filesystem_candidate("/data/a", 53, 1, 110),
+            cli_filesystem_candidate("/data/projects/b", 52, 2, 110),
+        ];
+        let (chosen, plan) = plan_cli_cleanup_with(
+            &Config::default(),
+            &[PathBuf::from("/data"), PathBuf::from("/data/projects")],
+            candidates.clone(),
+            Some(20.0),
+            10,
+            |_, device| {
+                assert_eq!(device, 53, "the mount's number, not the subvolume's");
+                Ok(None)
+            },
+            |path| cli_filesystem_observation(path, &candidates, &[("/data", 53, 100)]),
+        )
+        .unwrap();
+        assert_eq!(plan.filesystems.len(), 1);
+        assert_eq!(plan.summary.target_bytes, Some(100));
+        assert_eq!(chosen.len(), 1, "one target, met once");
+        assert!(plan.summary.target_met);
+    }
+
     #[cfg(unix)]
     #[test]
     fn cli_filesystem_plan_separates_apfs_volumes_with_shared_device_numbers() {
@@ -28008,13 +28044,13 @@ daemon_rss_hard_limit_bytes = 524288000 # raised once already
             2,
             |_, _| Ok(None),
             |path| {
-                let (identity, mut stats) = cli_filesystem_observation(
+                let (identity, mount_device, mut stats) = cli_filesystem_observation(
                     path,
                     &candidates,
                     &[("/Volumes/Healthy", 7, 800), ("/Volumes/Full", 7, 100)],
                 )?;
                 stats.fs_type = "apfs".to_string();
-                Ok((identity, stats))
+                Ok((identity, mount_device, stats))
             },
         )
         .unwrap();
@@ -28083,12 +28119,12 @@ daemon_rss_hard_limit_bytes = 524288000 # raised once already
             1,
             |_, _| Ok(None),
             |path| {
-                let (mut identity, stats) =
+                let (mut identity, mount_device, stats) =
                     cli_filesystem_observation(path, &candidates, &[("/full", 2, 1)])?;
                 if path.ends_with("a") {
                     identity.inode += 1;
                 }
-                Ok((identity, stats))
+                Ok((identity, mount_device, stats))
             },
         );
         assert!(
@@ -28103,10 +28139,10 @@ daemon_rss_hard_limit_bytes = 524288000 # raised once already
                 1,
                 |_, _| Ok(None),
                 |path| {
-                    let (identity, mut stats) =
+                    let (identity, mount_device, mut stats) =
                         cli_filesystem_observation(path, &candidates, &[("/full", 2, 0)])?;
                     stats.total_bytes = 0;
-                    Ok((identity, stats))
+                    Ok((identity, mount_device, stats))
                 },
             );
             assert!(
@@ -28290,7 +28326,7 @@ daemon_rss_hard_limit_bytes = 524288000 # raised once already
         path: &Path,
         candidates: &[CandidacyScore],
         capacities: &[(&str, u64, u64)],
-    ) -> Result<(FsIdentity, FsStats), CliError> {
+    ) -> Result<(FsIdentity, u64, FsStats), CliError> {
         let (mount, device, available) = capacities
             .iter()
             .filter(|(mount, _, _)| path.starts_with(mount))
@@ -28307,6 +28343,7 @@ daemon_rss_hard_limit_bytes = 524288000 # raised once already
             });
         Ok((
             identity,
+            *device,
             FsStats {
                 total_bytes: 1000,
                 available_bytes: *available,

@@ -127,6 +127,15 @@ says whether reads are recorded, `sbh protect` keeps one, and
   build directory with its own `.sbh-protect` was listed for deletion and counted
   as reclaimable: about 75 GiB of hz4's `/data/tmp`. Only `scan --explain` and
   `clean` looked for the marker. Nothing marked was ever deleted.
+- **`sbh scan`, `clean` and `emergency` work inside a btrfs subvolume**
+  (bd-acv9). A subvolume has its own device number inside its parent's mount, and
+  sbh took that for a disk that had changed under it. On trj, where
+  `/data/projects` is one, every such command there stopped with "filesystem
+  ownership changed while planning". The kernel's mount ID now decides. A
+  subvolume and the mount around it also share one free-space target, and
+  `emergency` can release a ballast pool that lies beside the subvolume. The
+  daemon still does not clean a scan root that is itself inside a nested
+  subvolume.
 - **`sbh explain --why-not` works beside a dangling symlink** (bd-st2c). One such
   link in the same parent made it fail with SBH-3002, and rch leaves them in
   `/data/tmp` whenever a build directory goes.

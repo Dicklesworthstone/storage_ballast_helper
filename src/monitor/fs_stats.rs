@@ -206,6 +206,24 @@ pub(crate) fn kernel_mount_id_for_path(path: &Path) -> std::io::Result<Option<u6
     }
 }
 
+/// Whether the kernel puts both entries on one mount.
+///
+/// They then share one pool of free space. Btrfs gives every subvolume a device
+/// number of its own, so two numbers can differ on one filesystem. An entry that
+/// is itself a symlink is never followed. False when either mount cannot be
+/// read, and off Linux, where the device number is all there is.
+#[must_use]
+pub fn on_same_kernel_mount(left: &Path, right: &Path) -> bool {
+    let mount = |path: &Path| {
+        let located = match (path.parent(), path.file_name()) {
+            (Some(parent), Some(name)) => parent.canonicalize().ok()?.join(name),
+            _ => path.canonicalize().ok()?,
+        };
+        kernel_mount_id_for_path(&located).ok()?
+    };
+    mount(left).is_some_and(|id| mount(right) == Some(id))
+}
+
 /// Background probes collect every native input needed by the pressure path.
 /// Synchronous callers retain their existing cost and have no auxiliary frame.
 #[derive(Debug, Clone)]

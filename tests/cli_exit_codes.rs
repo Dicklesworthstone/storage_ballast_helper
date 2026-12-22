@@ -10,9 +10,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 /// Run the binary in human output mode (stdout is a pipe here, which would
-/// otherwise select JSON); `--json` in `args` still wins.
+/// otherwise select JSON); `--json` in `args` still wins. Its home is beside
+/// the config.
 fn sbh(config: &Path, args: &[&str]) -> Output {
-    Command::new(common::sbh_bin_path())
+    let mut command = Command::new(common::sbh_bin_path());
+    common::home_in(&mut command, config.parent().unwrap())
         .arg("--config")
         .arg(config)
         .args(args)
@@ -1450,6 +1452,9 @@ fn cleanup_byte_target_reports_capacity_and_can_require_it() {
     let root = dir.path().join("root");
     let root = root.to_str().unwrap();
     for command in ["clean", "emergency"] {
+        if command == "emergency" && common::quarantine_above_is_closed(dir.path()) {
+            continue;
+        }
         for (target, required, expected) in [("100", false, 0), ("100", true, 1), ("0", true, 0)] {
             let mut args = vec!["--json", command, "--yes", root, "--target-free", target];
             if command == "emergency" && target == "100" {
@@ -1475,12 +1480,91 @@ fn cleanup_byte_target_reports_capacity_and_can_require_it() {
     }
 }
 
+/// bd-acv9: a btrfs subvolume has its own device number and shares the free
+/// space of the mount it lies in. Planning, capacity goals and the reserve
+/// beside it all have to work there.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_btrfs_subvolume_shares_the_free_space_of_the_mount_it_lies_in() {
+    use std::os::unix::fs::MetadataExt;
+
+    // Not in the build directory: rch stops a job that has another filesystem
+    // in there, and a subvolume looks like one.
+    let dir = tempfile::tempdir_in("/var/tmp").unwrap();
+    let config = config_in(dir.path());
+    let plain = dir.path().join("root");
+    let subvolume = dir.path().join("subvolume");
+    let made = Command::new("btrfs")
+        .args(["subvolume", "create"])
+        .arg(&subvolume)
+        .output();
+    if !made.is_ok_and(|output| output.status.success()) {
+        eprintln!("skipped: /var/tmp is not on btrfs");
+        return;
+    }
+    let device = |path: &Path| fs::metadata(path).unwrap().dev();
+    assert_ne!(device(&subvolume), device(&plain));
+    let run = |expected: i32, args: &[&str]| {
+        let output = sbh(&config, args);
+        assert_eq!(output.status.code(), Some(expected), "{args:?}: {output:?}");
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+    let (plain, inside) = (plain.to_str().unwrap(), subvolume.to_str().unwrap());
+
+    let scan = run(0, &["--json", "scan", plain, inside]);
+    assert_eq!(scan["plans_by_mount"].as_array().unwrap().len(), 1);
+
+    for command in ["clean", "emergency"] {
+        if command == "emergency" && common::quarantine_above_is_closed(dir.path()) {
+            return;
+        }
+        let args = [
+            "--json",
+            command,
+            "--yes",
+            inside,
+            "--target-free",
+            "0",
+            "--require-target",
+        ];
+        let report = run(0, &args);
+        let goal = &report["recovery_goals"][0];
+        assert!(goal["issue"].is_null(), "{report}");
+        assert_eq!(goal["targets_met"], true, "{report}");
+    }
+
+    let reserve = verified_ballast_fixture(dir.path(), 1);
+    assert_ne!(device(&reserve), device(&subvolume));
+    // Partial success: the reserve goes, and the disk is still not 100% free.
+    let args = [
+        "--json",
+        "emergency",
+        "--yes",
+        inside,
+        "--target-free",
+        "100",
+        "--force",
+        "--ballast-dir",
+        reserve.to_str().unwrap(),
+    ];
+    let report = run(4, &args);
+    assert_eq!(
+        report["recovery_goals"][0]["issue"],
+        serde_json::Value::Null
+    );
+    assert_eq!(report["ballast_release"]["files_released"], 1, "{report}");
+}
+
 /// A missing requested volume cannot prevent recovery of an independently
 /// verified live root, nor disappear from the final capacity report.
 #[cfg(unix)]
 #[test]
 fn verified_cleanup_recovers_live_roots_and_reports_missing_peers() {
     for command in ["clean", "emergency"] {
+        // `clean` deletes nothing while a process is hidden from it.
+        if command == "clean" && !common::sees_every_process() {
+            continue;
+        }
         for inode_goal in [false, true] {
             let directory = tempfile::tempdir_in("/tmp").unwrap();
             let config = config_in(directory.path());
