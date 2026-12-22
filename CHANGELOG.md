@@ -135,7 +135,7 @@ says whether reads are recorded, `sbh protect` keeps one, and
   subvolume and the mount around it also share one free-space target, and
   `emergency` can release a ballast pool that lies beside the subvolume. The
   daemon still does not clean a scan root that is itself inside a nested
-  subvolume.
+  subvolume (bd-401w); `sbh doctor --system` warns about one.
 - **`sbh emergency` no longer advises a rerun that cannot help** (bd-nk6r). When
   it could not read an entry in a quarantine, for example because root's daemon
   put it there, it ended with "rerun to continue". It now names the path and the

@@ -1514,6 +1514,22 @@ fn a_btrfs_subvolume_shares_the_free_space_of_the_mount_it_lies_in() {
     let scan = run(0, &["--json", "scan", plain, inside]);
     assert_eq!(scan["plans_by_mount"].as_array().unwrap().len(), 1);
 
+    // bd-401w: the daemon cannot clean a scan root in there yet; doctor says so.
+    let warned = |config: &Path| {
+        let output = sbh(config, &["--json", "doctor", "--system"]);
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let checks = report["system"]["checks"].as_array().unwrap();
+        let check = checks
+            .iter()
+            .find(|check| check["id"] == "scanner.nested_subvolume");
+        check.map(|check| check["message"].as_str().unwrap().to_owned())
+    };
+    assert_eq!(warned(&config), None);
+    let nested = dir.path().join("nested.toml");
+    let text = fs::read_to_string(&config).unwrap();
+    fs::write(&nested, text.replace(plain, inside)).unwrap();
+    assert!(warned(&nested).unwrap().contains(inside));
+
     for command in ["clean", "emergency"] {
         if command == "emergency" && common::quarantine_above_is_closed(dir.path()) {
             return;

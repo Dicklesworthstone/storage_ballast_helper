@@ -503,7 +503,7 @@ sbh --json lease renew --extend 30m
 | `sbh blame --deleted-open [--top N] [--timeout-secs N]` | Report allocated space held by deleted, still-open files and their process holders (Linux, read-only) |
 | `sbh dashboard` | Real-time TUI dashboard |
 | `sbh doctor --pal` | Validate platform integration and macOS runtime prerequisites |
-| `sbh doctor --system` | Check host kernel tuning (writeback / dirty-page limits), whether each ballast pool covers the reserve its observed write bursts require, and that the daemon's own files do not live on a volume it reclaims |
+| `sbh doctor --system` | Check host kernel tuning (writeback / dirty-page limits), whether each ballast pool covers the reserve its observed write bursts require, whether a scan root lies in a btrfs subvolume the daemon cannot clean, and that the daemon's own files do not live on a volume it reclaims |
 | `sbh doctor --service [--user]` | Compare the installed systemd unit (or launchd plist) with what sbh generates: FAIL on missing hardening, a different `Type=`/binary, a drop-in overriding hardening, or a `Condition*=` gate that keeps the unit from starting; WARN on foreign drop-ins and cosmetic differences |
 | `sbh service --systemd reinstall-unit [--purge-dropins]` | Rewrite the unit from the generator with a timestamped backup beside it and `daemon-reload`; drop-ins stay in effect unless `--purge-dropins` moves them into the backup directory |
 | `sbh explain (--id ID \| --last N \| --path P \| --since W) [--level 0-3]` | The daemon records each evaluated candidate. `sbh clean` records its plan and up to one page of direct vetoes, including during dry runs. IDs are stable per artifact version and appear in `scan --json` and `artifact_delete` events. |

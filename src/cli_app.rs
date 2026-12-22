@@ -10554,6 +10554,7 @@ fn system_doctor_checks(
             storage_ballast_helper::tuning::btrfs::SYSFS_ROOT,
         )),
     ));
+    checks.extend(nested_subvolume_doctor_check(platform, config));
     checks.extend(reserve_coverage_doctor_checks(config, bursts, pools));
     checks.push(logging_placement_doctor_check(platform, config, pools));
     checks.extend(reclaim_capability_doctor_checks(config));
@@ -11165,6 +11166,51 @@ fn writeback_doctor_check(platform: &dyn Platform, config: &Config) -> DoctorChe
             None,
         )
     }
+}
+
+/// bd-401w: the daemon admits a scan root by its mount's device number, and a
+/// btrfs subvolume inside a mount has its own. `sbh clean` goes by the mount.
+/// `None` when no scan root is in one.
+fn nested_subvolume_doctor_check(platform: &dyn Platform, config: &Config) -> Option<DoctorCheck> {
+    use storage_ballast_helper::scanner::walker::identity_for_path;
+
+    let in_nested_subvolume = |root: &&PathBuf| {
+        let observe = || {
+            let root = root.canonicalize().ok()?;
+            let mount = platform.fs_stats(&root).ok()?.mount_point;
+            let root_id = identity_for_path(&root, false).ok()?;
+            let mount_id = identity_for_path(&mount, false).ok()?;
+            Some(
+                root_id.device_id != mount_id.device_id
+                    && shares_mount(&root, &root_id, &mount, &mount_id),
+            )
+        };
+        observe() == Some(true)
+    };
+    let nested = config
+        .scanner
+        .root_paths
+        .iter()
+        .filter(in_nested_subvolume)
+        .map(|root| root.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    (!nested.is_empty()).then(|| {
+        doctor_check(
+            "scanner.nested_subvolume",
+            "Scan roots the daemon can clean",
+            "WARN",
+            format!(
+                "the daemon does not clean {nested} under pressure: a btrfs subvolume that is not \
+                 mounted by itself"
+            ),
+            Some(
+                "Mount the subvolume at that path (an fstab entry with subvol=), or clean it \
+                 with `sbh clean`, which works there."
+                    .to_string(),
+            ),
+        )
+    })
 }
 
 /// Every mounted btrfs volume, `None` when there is none.
