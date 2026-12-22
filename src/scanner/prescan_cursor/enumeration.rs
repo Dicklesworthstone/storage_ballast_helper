@@ -1123,6 +1123,22 @@ mod tests {
     }
 
     #[test]
+    fn a_cursor_with_its_own_read_ahead_sees_a_directory_as_it_is_now() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = make_root(temp.path(), "root", 3);
+        let configured = PrescanCursor::new();
+        let prepared = configured.read_entries(&root).unwrap();
+        fs::create_dir(root.join("added-later")).unwrap();
+
+        // Names one cursor prepared are what the others on the thread get.
+        assert_eq!(PrescanCursor::new().read_entries(&root).unwrap(), prepared);
+        let own = PrescanCursor::with_own_read_ahead();
+        let current = own.read_entries(&root).unwrap();
+        assert!(current.contains(&root.join("added-later")), "{current:?}");
+        assert_eq!(configured.read_entries(&root).unwrap(), prepared);
+    }
+
+    #[test]
     fn read_ahead_pool_does_not_outlive_its_last_cursor() {
         let temp = tempfile::tempdir().unwrap();
         let root = make_root(temp.path(), "root", 300);

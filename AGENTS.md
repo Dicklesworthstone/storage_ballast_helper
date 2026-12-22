@@ -760,7 +760,7 @@ Every tunable default and hard-coded limit the daemon runs with, read from the c
 | daemon | `THREAD_HEALTH_CHECK_INTERVAL` | `10 s` | Thread liveness check cadence | `src/daemon/loop_main.rs` |
 | daemon | `THREAD_STALL_THRESHOLD` | `60 s` | Heartbeat age that counts as a stall | `src/daemon/loop_main.rs` |
 | daemon | `CATALOG_PROBE_MAX_ENTRIES` | `50000` | Entries a catalog freshness probe may visit | `src/daemon/loop_main.rs` |
-| daemon | `CATALOG_PROBE_MAX_DEPTH` | `5` | Depth of a catalog freshness probe | `src/daemon/loop_main.rs` |
+| daemon | `CATALOG_AGE_CHECK_BUDGET` | `120 s` | Longest a catalog root may take to prove nothing in it changed | `src/daemon/loop_main.rs` |
 | daemon | `CANARY_REPROVE_MINUTES` | `30` | Clean minutes an automatic Canary needs to return to the intended mode | `src/daemon/policy.rs` |
 | daemon | `QUARANTINE_FIRST_CHANCE_SECS` | `5` | Seconds one automatic quarantine sweep may hold cleanup on its own mount | `src/daemon/loop_main.rs` |
 | daemon | `QUARANTINE_PRESSURE_RETRY_SECS` | `5` | Minimum seconds before a pressured mount receives another quarantine sweep | `src/daemon/loop_main.rs` |

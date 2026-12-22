@@ -319,11 +319,23 @@ pub fn user_homes(current_home: &Path) -> Vec<std::path::PathBuf> {
     homes
 }
 
+/// Whether a `*` child is the private `/var/tmp` systemd gave a service
+/// (`PrivateTmp=`).
+///
+/// A service that writes nothing there leaves it empty, untouched since the
+/// service started and open in no process, so nothing later can tell it from
+/// an abandoned directory. Deleting it takes the running service's `/var/tmp`
+/// away. systemd's own temp cleanup leaves these alone too, and clears the
+/// ones an earlier boot left behind.
+fn is_service_private_tmp(name: &std::ffi::OsStr) -> bool {
+    name.as_encoded_bytes().starts_with(b"systemd-private-")
+}
+
 /// Expand every template for every home into existing directories.
 ///
-/// A template's trailing `*` is resolved one level (directories only); a
-/// path already produced by an earlier (more specific) rule is not produced
-/// again by a later one.
+/// A template's trailing `*` is resolved one level (directories only, and
+/// never a service's private temp directory); a path already produced by an
+/// earlier (more specific) rule is not produced again by a later one.
 #[must_use]
 pub fn expand_catalog_roots(
     roots: &[CatalogRoot],
@@ -356,6 +368,7 @@ pub fn expand_catalog_roots(
                 let mut children: Vec<std::path::PathBuf> = entries
                     .filter_map(Result::ok)
                     .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+                    .filter(|entry| !is_service_private_tmp(&entry.file_name()))
                     .map(|entry| entry.path())
                     .collect();
                 children.sort();
@@ -783,6 +796,32 @@ mod catalog_root_tests {
         // Paths are unique across rules and homes.
         let mut seen = std::collections::HashSet::new();
         assert!(roots.iter().all(|r| seen.insert(r.path.clone())));
+    }
+
+    /// On trj the `/var/tmp/*` rule listed twelve of these, ten of them the
+    /// `/var/tmp` of services that were running.
+    #[test]
+    fn a_services_private_temp_directory_is_never_a_cleanup_root() {
+        let home = tempfile::tempdir().unwrap();
+        let service = "systemd-private-2f1c9a-redis-server.service-Xy12Ab";
+        for name in [service, "systemd-build", "old-job"] {
+            fs::create_dir_all(home.path().join("tmp").join(name).join("tmp")).unwrap();
+        }
+        let rule = CATALOG_ROOTS
+            .iter()
+            .find(|root| root.name == "catalog-var-tmp-entry")
+            .unwrap();
+        assert_eq!(rule.template, "/var/tmp/*");
+        let rule = CatalogRoot {
+            template: "$HOME/tmp/*",
+            ..*rule
+        };
+        let roots = expand_catalog_roots(&[rule], &[home.path().to_path_buf()]);
+        let names: Vec<_> = roots
+            .iter()
+            .filter_map(|root| root.path.file_name())
+            .collect();
+        assert_eq!(names, ["old-job", "systemd-build"]);
     }
 
     #[test]

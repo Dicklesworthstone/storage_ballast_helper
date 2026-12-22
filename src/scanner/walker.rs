@@ -1112,6 +1112,66 @@ fn sample_tree_activity(
     }
 }
 
+/// What reading a whole tree says about its age.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TreeAge {
+    /// Every entry was read and nothing changed after the cutoff.
+    Old,
+    /// The root or an entry changed after the cutoff, or is dated later.
+    Changed,
+    /// The walk was stopped, or an entry could not be read.
+    Unknown,
+}
+
+/// Read a whole tree for anything that changed after `cutoff`.
+///
+/// [`tree_newest_mtime`] answers from a sample. This answers `Old` only when
+/// it has seen every entry, and stops at the first newer one. It follows no
+/// symlink. `keep_going` is asked every 256 entries.
+pub(crate) fn whole_tree_age(
+    root: &Path,
+    cutoff: SystemTime,
+    mut keep_going: impl FnMut() -> bool,
+) -> TreeAge {
+    let Ok(top) = fs::symlink_metadata(root) else {
+        return TreeAge::Unknown;
+    };
+    if entry_metadata(&top).effective_age_timestamp() > cutoff {
+        return TreeAge::Changed;
+    }
+    let mut seen = 0usize;
+    let mut unread = vec![root.to_path_buf()];
+    while let Some(directory) = unread.pop() {
+        let Ok(entries) = fs::read_dir(&directory) else {
+            return TreeAge::Unknown;
+        };
+        for entry in entries {
+            if seen.is_multiple_of(256) && !keep_going() {
+                return TreeAge::Unknown;
+            }
+            seen += 1;
+            let Ok(entry) = entry else {
+                return TreeAge::Unknown;
+            };
+            let Ok((metadata, modified)) = entry
+                .metadata()
+                .and_then(|metadata| metadata.modified().map(|modified| (metadata, modified)))
+            else {
+                return TreeAge::Unknown;
+            };
+            // A copy or an unpacked archive keeps the old modification time.
+            // Its birth, where the filesystem has one, is when it came here.
+            if modified > cutoff || metadata.created().is_ok_and(|born| born > cutoff) {
+                return TreeAge::Changed;
+            }
+            if metadata.is_dir() {
+                unread.push(entry.path());
+            }
+        }
+    }
+    TreeAge::Old
+}
+
 impl WalkEntry {
     /// Whether the walk saw a marker immediately inside an ordinary project
     /// container. Only these observations can qualify for a narrower veto.
@@ -5859,6 +5919,111 @@ mod tests {
         let truncated = tree_newest_mtime(&tree, 1, TREE_IDLE_PROBE_MAX_DEPTH);
         assert!(!truncated.complete);
         assert!(truncated.allocated_bytes <= probe.allocated_bytes);
+    }
+
+    #[test]
+    fn a_whole_tree_is_old_only_when_every_entry_was_read_and_is_old() {
+        let tmp = TempDir::new().unwrap();
+        let tree = tmp.path().join("cache");
+        let deep = tree.join("a/b/c/d/e/f/g/h");
+        fs::create_dir_all(&deep).unwrap();
+        for index in 0..600 {
+            fs::write(tree.join(format!("entry-{index}")), b"").unwrap();
+        }
+        let next_month = SystemTime::now() + Duration::from_hours(30 * 24);
+        let cutoff = next_month - Duration::from_hours(14 * 24);
+        let age = |path: &Path| whole_tree_age(path, cutoff, || true);
+        let used = filetime::FileTime::from_system_time(next_month);
+        assert_eq!(age(&tree), TreeAge::Old);
+        assert_eq!(
+            whole_tree_age(&tree, SystemTime::UNIX_EPOCH, || true),
+            TreeAge::Changed,
+            "the root's own age counts"
+        );
+
+        // Told to stop partway, it cannot answer for the rest.
+        let mut asked = 0;
+        let stopped = whole_tree_age(&tree, cutoff, || {
+            asked += 1;
+            asked < 2
+        });
+        assert_eq!((stopped, asked), (TreeAge::Unknown, 2));
+        assert_eq!(age(&tmp.path().join("missing")), TreeAge::Unknown);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt, symlink};
+
+            // A link is an entry of its own; what it points to is not inside.
+            let outside = tmp.path().join("outside");
+            fs::write(&outside, b"").unwrap();
+            filetime::set_file_mtime(&outside, used).unwrap();
+            let link = deep.join("link");
+            symlink(&outside, &link).unwrap();
+            assert_eq!(age(&tree), TreeAge::Old);
+            filetime::set_symlink_file_times(&link, used, used).unwrap();
+            assert_eq!(age(&tree), TreeAge::Changed);
+            fs::remove_file(&link).unwrap();
+
+            let closed = tree.join("closed");
+            fs::create_dir(&closed).unwrap();
+            fs::set_permissions(&closed, fs::Permissions::from_mode(0o000)).unwrap();
+            let blind = fs::read_dir(&closed).is_err();
+            let answer = age(&tree);
+            fs::set_permissions(&closed, fs::Permissions::from_mode(0o700)).unwrap();
+            let expected = if blind {
+                TreeAge::Unknown
+            } else {
+                TreeAge::Old
+            };
+            assert_eq!(answer, expected);
+        }
+
+        fs::write(deep.join("used"), b"").unwrap();
+        filetime::set_file_mtime(deep.join("used"), used).unwrap();
+        assert_eq!(age(&tree), TreeAge::Changed);
+    }
+
+    /// macOS moves a birth time back along with the modification time, so only
+    /// Linux can show this.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_copy_that_arrived_lately_keeps_a_tree_whatever_its_modification_time() {
+        let tmp = TempDir::new().unwrap();
+        let tree = tmp.path().join("cache");
+        fs::create_dir(&tree).unwrap();
+        let untouched = fs::symlink_metadata(&tree).unwrap();
+        if untouched.created().is_err() {
+            eprintln!("skipped: this filesystem has no birth times");
+            return;
+        }
+        // The kernel stamps files with a coarse clock.
+        std::thread::sleep(Duration::from_millis(50));
+        let cutoff = SystemTime::now();
+        std::thread::sleep(Duration::from_millis(50));
+
+        let copied = tree.join("model.bin");
+        fs::write(&copied, b"").unwrap();
+        for (path, modified) in [
+            (
+                &copied,
+                filetime::FileTime::from_unix_time(1_000_000_000, 0),
+            ),
+            (
+                &tree,
+                filetime::FileTime::from_last_modification_time(&untouched),
+            ),
+        ] {
+            filetime::set_file_mtime(path, modified).unwrap();
+        }
+        assert_eq!(whole_tree_age(&tree, cutoff, || true), TreeAge::Changed);
+        fs::remove_file(&copied).unwrap();
+        filetime::set_file_mtime(
+            &tree,
+            filetime::FileTime::from_last_modification_time(&untouched),
+        )
+        .unwrap();
+        assert_eq!(whole_tree_age(&tree, cutoff, || true), TreeAge::Old);
     }
 
     #[test]

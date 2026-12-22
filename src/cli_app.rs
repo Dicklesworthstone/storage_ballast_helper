@@ -36,8 +36,8 @@ use storage_ballast_helper::core::config::{
     update_sacred_config,
 };
 use storage_ballast_helper::daemon::loop_main::{
-    DaemonArgs as RuntimeDaemonArgs, MonitoringDaemon, ProbedCatalogRoot, mildest_deletion_level,
-    probe_catalog_root, quarantine_path_hold,
+    CATALOG_AGE_CHECK_BUDGET, DaemonArgs as RuntimeDaemonArgs, MonitoringDaemon, ProbedCatalogRoot,
+    catalog_tree_age, mildest_deletion_level, probe_catalog_root, quarantine_path_hold,
 };
 use storage_ballast_helper::daemon::mount_controller::{MountStateRecord, ReclaimCapability};
 use storage_ballast_helper::daemon::policy::{BehaviorDispatchTable, disk_label};
@@ -101,9 +101,10 @@ use storage_ballast_helper::scanner::scoring::{
     ActiveReferenceSummary, CandidacyScore, CandidateInput, ScoringEngine, WalkScore,
 };
 use storage_ballast_helper::scanner::walker::{
-    ActiveReferenceIndex, ActiveReferenceScanConfig, DirectoryWalker, FsIdentity, WalkerConfig,
-    collect_active_reference_index_cached_with_timestamp, collect_open_path_ancestors,
-    collect_open_path_ancestors_shared_with_timestamp, is_path_open_by_ancestor,
+    ActiveReferenceIndex, ActiveReferenceScanConfig, DirectoryWalker, FsIdentity, TreeAge,
+    WalkerConfig, collect_active_reference_index_cached_with_timestamp,
+    collect_open_path_ancestors, collect_open_path_ancestors_shared_with_timestamp,
+    is_path_open_by_ancestor,
 };
 
 const LIVE_REFRESH_MIN_MS: u64 = 100;
@@ -16617,6 +16618,23 @@ fn catalog_root_verdict(
         .ok_or_else(|| "the behavior matrix never deletes it".to_string())
 }
 
+/// The daemon reads all of a root before it deletes it, and so does the
+/// preview. The probe that scored it stops early in a large one and passes
+/// over links.
+fn whole_root_is_old(root: &ExpandedCatalogRoot, now: SystemTime) -> Result<(), String> {
+    match catalog_tree_age(
+        &root.path,
+        root.min_age,
+        now,
+        CATALOG_AGE_CHECK_BUDGET,
+        || true,
+    ) {
+        TreeAge::Old => Ok(()),
+        TreeAge::Changed => Err("min idle not reached deeper inside".to_string()),
+        TreeAge::Unknown => Err("not all of it could be read in time".to_string()),
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 /// `sbh scan --catalog [MOUNT]`: the same derivation, probe and scoring the
 /// daemon runs for a pressured device with no configured root, so an operator
@@ -16658,6 +16676,8 @@ fn render_catalog_preview(cli: &Cli, config: &Config, mount: &Path) -> Result<()
         .iter()
         .filter_map(|root| {
             let probed = probe_catalog_root(root, now)?;
+            let verdict = catalog_root_verdict(root, &probed, config, &table, now)
+                .and_then(|level| whole_root_is_old(root, now).map(|()| level));
             Some(Row {
                 path: root.path.clone(),
                 rule: root.rule,
@@ -16667,7 +16687,7 @@ fn render_catalog_preview(cli: &Cli, config: &Config, mount: &Path) -> Result<()
                 size_complete: probed.complete,
                 idle_secs: probed.idle.as_secs(),
                 eligible: probed.idle >= root.min_age,
-                verdict: catalog_root_verdict(root, &probed, config, &table, now),
+                verdict,
             })
         })
         .collect();
@@ -25064,6 +25084,35 @@ mod tests {
                 "{marker}: {source:?}"
             );
         }
+    }
+
+    /// The daemon reads all of a cache before it deletes it, so the preview
+    /// must not promise more than the sample it scored. The sample passes over
+    /// links and still calls itself complete.
+    #[cfg(unix)]
+    #[test]
+    fn the_catalog_preview_reads_the_rest_of_a_root_its_sample_did_not_cover() {
+        let next_month = SystemTime::now() + Duration::from_hours(30 * 24);
+        let tree = tempfile::tempdir().unwrap();
+        let root = ExpandedCatalogRoot {
+            path: tree.path().to_path_buf(),
+            rule: "test-catalog-cache",
+            confidence:
+                storage_ballast_helper::platform::cleanup_catalog::CleanupConfidence::Likely,
+            min_age: Duration::from_hours(14 * 24),
+        };
+        let current = tree.path().join("current");
+        std::os::unix::fs::symlink("model.bin", &current).unwrap();
+        assert_eq!(whole_root_is_old(&root, next_month), Ok(()));
+
+        let used = filetime::FileTime::from_system_time(next_month);
+        filetime::set_symlink_file_times(&current, used, used).unwrap();
+        let sampled = probe_catalog_root(&root, next_month).unwrap();
+        assert!(sampled.complete && sampled.idle > root.min_age);
+        assert_eq!(
+            whole_root_is_old(&root, next_month),
+            Err("min idle not reached deeper inside".to_string())
+        );
     }
 
     #[cfg(unix)]

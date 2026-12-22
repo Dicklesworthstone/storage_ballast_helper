@@ -1984,9 +1984,9 @@ fn daemon_constants() -> Vec<ConstantDoc> {
         ),
         constant(
             "daemon",
-            "CATALOG_PROBE_MAX_DEPTH",
-            daemon::CATALOG_PROBE_MAX_DEPTH,
-            "Depth of a catalog freshness probe",
+            "CATALOG_AGE_CHECK_BUDGET",
+            fmt_duration(daemon::CATALOG_AGE_CHECK_BUDGET),
+            "Longest a catalog root may take to prove nothing in it changed",
             SOURCE,
         ),
         constant(

@@ -52,7 +52,9 @@ use crate::daemon::control::{
 use crate::daemon::coverage::{UncoveredMountTracker, UncoveredObservation};
 use crate::daemon::cpu_budget::{CpuBudget, MAX_TICK_YIELD, PassCpuGuard, paced_pct};
 use crate::daemon::discovery::{BootstrapDiscoverySnapshot, DiscoverySnapshot, RetainedDiscovery};
-use crate::daemon::filesystem_reclaim::{CatalogPass, DiscoveryScope, FilesystemReclaimScope};
+use crate::daemon::filesystem_reclaim::{
+    CatalogPass, CatalogReads, DiscoveryScope, FilesystemReclaimScope,
+};
 use crate::daemon::inode_reclaim::InodeReclaimRequest;
 use crate::daemon::mount_controller::{
     IdleReason, MountController, MountControllerConfig, MountState, MountStateRecord, MountSurface,
@@ -147,7 +149,7 @@ use crate::scanner::scoring::{
     ScoringEngine, cache_redeletion_counts, is_warm_cache,
 };
 use crate::scanner::walker::{
-    ActiveReferenceIndex, ActiveReferenceScanConfig, DirectoryWalker, FsIdentity,
+    ActiveReferenceIndex, ActiveReferenceScanConfig, DirectoryWalker, FsIdentity, TreeAge,
     WalkDispatchCursor, WalkEntry, WalkStream, WalkerConfig, collect_active_reference_index_cached,
     collect_open_path_ancestors_shared,
 };
@@ -1500,7 +1502,7 @@ impl ScanRequest {
         if let Some(scope) = self.filesystem_reclaim.as_mut() {
             let scope = Arc::make_mut(scope);
             scope.start_catalog_pass();
-            scope.admit_catalog_roots(&self.paths, platform, keep_going);
+            scope.admit_catalog_roots(&self.catalog_roots, platform, keep_going);
             self.paths = scope.scan_paths();
             self.catalog_roots
                 .retain(|root| self.paths.contains(&root.path));
@@ -3765,10 +3767,12 @@ fn mount_controller_config(config: &Config) -> MountControllerConfig {
 /// A catalog scan probes every derived root (a hundred or more under one
 /// home), so the per-root budget is what bounds the whole pass: a truncated
 /// probe reports a size lower bound and the tree's newest sampled mtime,
-/// which is enough to rank and gate the root.
+/// which is enough to rank the root and to pass over a recently used one.
+/// Deleting it takes [`catalog_tree_age`].
 pub const CATALOG_PROBE_MAX_ENTRIES: usize = 50_000;
-/// Depth budget for the catalog root probe.
-pub const CATALOG_PROBE_MAX_DEPTH: usize = 5;
+/// Longest one catalog root may take to prove that nothing in it changed, all
+/// reads before its deletion together. A tree that takes longer is kept.
+pub const CATALOG_AGE_CHECK_BUDGET: Duration = Duration::from_mins(2);
 
 /// Catalog results belong to the observed mount incarnation, not just a path.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -4076,7 +4080,9 @@ pub fn probe_catalog_root(
         &std_meta,
         true,
         CATALOG_PROBE_MAX_ENTRIES,
-        CATALOG_PROBE_MAX_DEPTH,
+        // The entry budget is the bound. A depth limit would leave part of
+        // the tree unread without the probe saying so.
+        usize::MAX,
     );
     // Nobody configured this directory, so only markers that speak against
     // deleting it count. A cache tag does not make it go sooner.
@@ -4118,6 +4124,25 @@ pub fn probe_catalog_root(
         },
         idle,
         complete: probe.complete,
+    })
+}
+
+/// Whether nothing in a catalog candidate changed for `min_age`, from reading
+/// the whole tree. [`probe_catalog_root`] reads a part of a large one.
+#[must_use]
+pub fn catalog_tree_age(
+    path: &Path,
+    min_age: Duration,
+    now: SystemTime,
+    budget: Duration,
+    mut keep_going: impl FnMut() -> bool,
+) -> TreeAge {
+    let Some(cutoff) = now.checked_sub(min_age) else {
+        return TreeAge::Unknown;
+    };
+    let started = Instant::now();
+    crate::scanner::walker::whole_tree_age(path, cutoff, || {
+        started.elapsed() < budget && keep_going()
     })
 }
 
@@ -6424,17 +6449,26 @@ impl PassLimits {
         if self.cpu.exhausted(now) {
             return Some(PassStop::Cpu);
         }
-        self.cpu
-            .allowance_secs()
-            .is_some_and(|allowance| self.cpu.spent_secs() >= allowance * PRESCAN_CPU_SHARE)
-            .then_some(PassStop::PrescanCpuShare)
+        self.cpu_share_spent(PRESCAN_CPU_SHARE)
+    }
+
+    /// Whether an unpaced pass has spent this share of its CPU allowance.
+    fn cpu_share_spent(&self, share: f64) -> Option<PassStop> {
+        (!self.cpu.is_paced()
+            && self
+                .cpu
+                .allowance_secs()
+                .is_some_and(|allowance| self.cpu.spent_secs() >= allowance * share))
+        .then_some(PassStop::PrescanCpuShare)
     }
 
     /// The limit on one turn of the pre-scan. A look inside a folder the walk
-    /// is waiting for may use what the whole pass has left.
+    /// is waiting for comes after the sweep, so the phase does not limit it,
+    /// but it leaves the walk that delivers the folder a share of the pass.
     fn shallow_stop(&mut self, inside_look: bool) -> Option<PassStop> {
         if inside_look {
             self.walk_stop()
+                .or_else(|| self.cpu_share_spent(INSIDE_LOOKS_CPU_SHARE))
         } else {
             self.prescan_stop()
         }
@@ -16270,8 +16304,11 @@ impl ScanSafety {
     }
 }
 
-/// Folders one pass looks inside ahead of its pre-scan sweep.
+/// Folders one pass looks inside after its pre-scan sweep.
 const INSIDE_LOOKS_PER_PASS: usize = 16;
+
+/// Share of a pass's CPU allowance that is gone when its looks stop.
+const INSIDE_LOOKS_CPU_SHARE: f64 = 0.75;
 
 /// Folders remembered per scan root while they wait for a look.
 const INSIDE_LOOKS_WAITING: usize = 64;
@@ -16289,8 +16326,8 @@ const INSIDE_LOOK_RETRY: Duration = Duration::from_mins(10);
 /// artifact in one that has to stay, and it must do so in the pass that
 /// deletes the folder. On hz4 most sweeps got through a single folder per
 /// pass, so nothing under `/data/tmp` qualified and 10 GB stood deletable for
-/// hours at Red. The next pass looks inside these folders first, largest
-/// first, and then resumes its sweep.
+/// hours at Red. The next pass looks inside these folders between its sweep
+/// and its walk, largest first.
 #[derive(Default)]
 struct InsideLooks {
     /// Folder → its scan root and size.
@@ -16562,7 +16599,9 @@ fn scanner_replay_records(
     platform: &dyn Platform,
 ) -> Vec<CandidateIndexRecord> {
     let limit = scanner_replay_limit(request, config);
-    if limit == 0 {
+    // A catalog pass probes each of its roots as one unit, under that root's
+    // own minimum age. Records from inside one know nothing of that age.
+    if limit == 0 || !request.catalog_roots.is_empty() {
         return Vec::new();
     }
     let now = SystemTime::now();
@@ -16574,7 +16613,6 @@ fn scanner_replay_records(
         || request.predictive_reclaim.is_some()
         || request.target_bytes.is_some()
         || request.pressure_level < PressureLevel::Orange
-        || !request.catalog_roots.is_empty()
         || config
             .dispatch_certainty_for(request.pressure_level, false, true)
             .is_err()
@@ -18689,9 +18727,6 @@ fn scanner_thread_main(
         } else {
             prescan_cursor.scoped_resume()
         };
-        // A look inside starts from the top of its folder and never moves the
-        // sweep's own position.
-        let mut look_cursor = prescan_cursor.scoped_read_ahead();
         let looks = if request.max_delete_batch > 0 && request.catalog_roots.is_empty() {
             inside_looks.due(&active_scan_paths)
         } else {
@@ -18712,19 +18747,35 @@ fn scanner_thread_main(
             prescan_engine.set_cache_redeletions(cache_redeletions.clone());
             prescan_engine.set_maintenance_pass(maintenance_pass);
             let mut admission = PrescanAdmission::new(&request, &current_scanner_config);
-            let prescan_root_order: Vec<PathBuf> = sweep_cursor
-                .root_order(&active_scan_paths)
-                .into_iter()
-                .map(Path::to_path_buf)
-                .collect();
-            let turns = looks
+            // A catalog root is one unit under its rule's own minimum age, so
+            // no sweep nominates anything inside one.
+            let prescan_root_order: Vec<PathBuf> = if request.catalog_roots.is_empty() {
+                sweep_cursor
+                    .root_order(&active_scan_paths)
+                    .into_iter()
+                    .map(Path::to_path_buf)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            // The looks follow the sweep: they may use what it leaves of the
+            // pass, so ahead of it they could leave it nothing.
+            let turns = prescan_root_order
                 .iter()
-                .map(|(root, folder)| (root, Some(folder)))
-                .chain(prescan_root_order.iter().map(|root| (root, None)));
+                .map(|root| (root, None))
+                .chain(looks.iter().map(|(root, folder)| (root, Some(folder))));
+            // A look starts from the top of its folder and reads it afresh. It
+            // never moves the sweep's position or takes its read-ahead.
+            let mut look_cursor = PrescanCursor::with_own_read_ahead();
+            let mut sweep_stop = None;
             'priority_roots: for (root, look) in turns {
                 let root = root.as_path();
                 let cursor = if look.is_some() {
+                    sweep_stop = sweep_stop.or_else(|| prescan_stop.take());
                     &mut look_cursor
+                } else if prescan_stop.is_some() {
+                    // The sweep is over; its other roots wait for next time.
+                    continue;
                 } else {
                     &mut *sweep_cursor
                 };
@@ -18735,9 +18786,16 @@ fn scanner_thread_main(
                     scanner_should_exit = true;
                     break;
                 }
+                if let Some(folder) = look
+                    && shallow_completed.contains(folder)
+                {
+                    // The sweep got to it in this pass.
+                    inside_looks.waiting.remove(folder);
+                    continue;
+                }
                 if let Some(stop) = limits.shallow_stop(look.is_some()) {
                     prescan_stop = Some(stop);
-                    break;
+                    continue;
                 }
                 let page = if let Some(folder) = look {
                     inside_looks.begin(folder, Instant::now());
@@ -18752,7 +18810,7 @@ fn scanner_thread_main(
                             scanner_should_exit = shutdown.load(Ordering::Relaxed);
                             prescan_stop = limits.prescan_stop();
                             cursor.complete_root(&active_scan_paths, root);
-                            break;
+                            continue;
                         }
                         Err(_) => {
                             // An unreadable root or busy reader admission must not
@@ -18770,12 +18828,7 @@ fn scanner_thread_main(
                     }
                     if let Some(stop) = limits.shallow_stop(look.is_some()) {
                         prescan_stop = Some(stop);
-                        break 'priority_roots;
-                    }
-                    if look.is_none() && shallow_completed.contains(&path) {
-                        // This pass already looked inside it.
-                        cursor.advance(root, &path);
-                        continue;
+                        continue 'priority_roots;
                     }
                     prescan_entries += 1;
                     let resumed = cursor.resumes_shallow_entry(root, &path);
@@ -18840,7 +18893,7 @@ fn scanner_thread_main(
                                     continue;
                                 }
                                 cursor.complete_root(&active_scan_paths, root);
-                                break 'priority_roots;
+                                continue 'priority_roots;
                             }
                             Err(_) => {
                                 // Preserve this unfinished branch on a read or
@@ -18853,7 +18906,7 @@ fn scanner_thread_main(
                         let candidate_path = candidate.path.clone();
                         if let Some(stop) = limits.shallow_stop(look.is_some()) {
                             prescan_stop = Some(stop);
-                            break 'priority_roots;
+                            continue 'priority_roots;
                         }
                         'score_candidate: {
                             // Bind classification, measurement and dispatch to the same
@@ -18892,25 +18945,20 @@ fn scanner_thread_main(
                                 prescan_stop = limits.shallow_stop(look.is_some());
                                 !scanner_should_exit && prescan_stop.is_none()
                             };
-                            let candidate_signals =
-                                match with_scan_permission(&mut prescan_permitted, |poll| {
+                            let Some(Ok(candidate_signals)) =
+                                with_scan_permission(&mut prescan_permitted, |poll| {
                                     crate::scanner::walker::read_structural_signals_while(
                                         &candidate_path,
                                         poll,
                                     )
-                                }) {
-                                    Some(Ok(signals)) => signals,
-                                    // A read error cannot earn this branch an EOF receipt.
-                                    // Retain its nominee and give other roots their turn.
-                                    Some(Err(_)) => {
-                                        cursor.complete_root(&active_scan_paths, root);
-                                        continue 'priority_roots;
-                                    }
-                                    None => {
-                                        cursor.complete_root(&active_scan_paths, root);
-                                        break 'priority_roots;
-                                    }
-                                };
+                                })
+                            else {
+                                // An unfinished read cannot earn this branch an EOF
+                                // receipt. Retain its nominee and give other roots
+                                // their turn.
+                                cursor.complete_root(&active_scan_paths, root);
+                                continue 'priority_roots;
+                            };
                             // As the walk would classify it (bd-10yj): the
                             // walker's opaque verdict first, so a tree it only
                             // descends into or protects is not nominated here on
@@ -18968,7 +19016,7 @@ fn scanner_thread_main(
                                     // Keep the unacknowledged nominee in its shallow
                                     // cursor. An unrelated root gets its turn first.
                                     cursor.complete_root(&active_scan_paths, root);
-                                    break 'priority_roots;
+                                    continue 'priority_roots;
                                 };
                                 probe_size = if complete {
                                     size.max(input.size_bytes)
@@ -19106,6 +19154,7 @@ fn scanner_thread_main(
                 // root (wrapping round), not at this one again.
                 cursor.complete_root(&active_scan_paths, root);
             }
+            prescan_stop = prescan_stop.or(sweep_stop);
             prescan_resume = sweep_cursor.describe();
         }
         if scanner_should_exit {
@@ -19982,7 +20031,7 @@ fn scanner_thread_main(
                 {
                     // The recursive walk pruned this unit. Its EOF cannot
                     // supply the missing prefix of a separate shallow walk,
-                    // so the next pass starts with that one.
+                    // so the next pass looks inside before it walks.
                     if request.max_delete_batch > 0
                         && inside_looks.ask(root, &entry.path, potential_bytes, Instant::now())
                     {
@@ -20192,7 +20241,7 @@ fn scanner_thread_main(
         if held_for_look > 0 {
             eprintln!(
                 "[SBH-SCANNER] {held_for_look} deletable folders directly under a scan root \
-                 ({} MiB) wait for a look inside; the next pass starts with the largest",
+                 ({} MiB) wait for a look inside; the next pass takes the largest first",
                 held_for_look_bytes >> 20,
             );
         }
@@ -21757,6 +21806,7 @@ fn executor_thread_main(
             }
             Ok(())
         };
+        let catalog_reads = std::cell::RefCell::new(CatalogReads::default());
         let authorize_candidate = |candidate: &CandidacyScore| {
             // A batch planned as a dry-run cannot mutate and still owes its
             // preview counts. Real batches must obey newly restrictive policy.
@@ -21773,6 +21823,29 @@ fn executor_thread_main(
                     SystemTime::now(),
                     heartbeat,
                 )?;
+                if let Some(scope) = &batch.filesystem_reclaim {
+                    let mut stopping = false;
+                    scope
+                        .authorize_catalog_age(
+                            candidate,
+                            SystemTime::now(),
+                            &mut catalog_reads.borrow_mut(),
+                            || {
+                                heartbeat.beat();
+                                stopping = shutdown.load(Ordering::Relaxed);
+                                !stopping
+                            },
+                        )
+                        // A read cut short by a shutdown says nothing about
+                        // the candidate and must not put it in backoff.
+                        .map_err(|reason| {
+                            if stopping {
+                                SkipReason::ShuttingDown
+                            } else {
+                                reason
+                            }
+                        })?;
+                }
                 authorize_resources(candidate, true)?;
             }
             regret.authorize_deletion(candidate, logger)?;
@@ -31387,6 +31460,102 @@ mod tests {
         );
     }
 
+    /// The scanner nominates a cache from a sample of it. The executor reads
+    /// the rest, and keeps a cache with a newer file deep inside.
+    #[cfg(unix)]
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "needs root: the executor sweeps the real host's processes"
+    )]
+    fn executor_reads_all_of_a_catalog_candidate_before_it_deletes_one() {
+        let mut fixture = RegretDaemonFixture::new();
+        let daemon = &mut fixture.daemon;
+        let scratch = temp_root_scratch_dir();
+        let mount = scratch.path().canonicalize().unwrap().join("system");
+        let [idle, used] = ["idle", "used"].map(|name| mount.join(name));
+        for cache in [&idle, &used] {
+            let deep = cache.join("a/b/c/d/e/f/g/h");
+            std::fs::create_dir_all(&deep).unwrap();
+            std::fs::write(deep.join("model.bin"), b"cache").unwrap();
+        }
+        // Anything from before this pass is old enough here; a birth time
+        // cannot be set back, so the file in use is dated ahead instead.
+        filetime::set_file_mtime(
+            used.join("a/b/c/d/e/f/g/h/model.bin"),
+            filetime::FileTime::from_system_time(SystemTime::now() + Duration::from_hours(1)),
+        )
+        .unwrap();
+
+        let platform = disk_pressure_platform(vec![
+            disk_pressure_sample("/", 1_000_000_000_000, 500_000_000_000),
+            separate_disk_pressure_sample(&mount.to_string_lossy(), 1_000_000, 100_000),
+        ]);
+        let mut config = daemon.config.clone();
+        config.scanner.catalog_roots_on_pressured_device = true;
+        config.scanner.quarantine_enabled = false;
+        daemon.apply_config_reload(Ok(config.clone()));
+        let pressured =
+            crate::monitor::fs_stats::collect_background_sample(&platform, &mount).unwrap();
+        let mut scope = FilesystemReclaimScope::for_catalog(
+            &pressured,
+            &config.scanner,
+            CatalogPass::default(),
+        )
+        .unwrap();
+        let roots = [&idle, &used].map(|path| ExpandedCatalogRoot {
+            path: path.clone(),
+            rule: "test-catalog-cache",
+            confidence: cleanup_catalog::CleanupConfidence::Definite,
+            min_age: Duration::ZERO,
+        });
+        scope.admit_catalog_roots(&roots, &platform, || true);
+        assert_eq!(scope.scan_paths(), [idle.clone(), used.clone()]);
+
+        let candidates = [&used, &idle].map(|path| {
+            let mut candidate = test_candidate(&path.to_string_lossy(), 2.0);
+            candidate.identity =
+                Some(crate::scanner::walker::identity_for_path(path, false).unwrap());
+            candidate.classification.category = ArtifactCategory::CacheDir;
+            candidate.decision.posterior_abandoned = 1.0;
+            candidate.decision.expected_loss_delete = 0.0;
+            candidate
+        });
+        let mut batch = test_ordinary_scoring_batch(
+            &config.scoring,
+            candidates[0].clone(),
+            PressureLevel::Green,
+        );
+        batch.candidates = candidates.to_vec();
+        batch.admitted_scanner = Arc::new(config.scanner);
+        batch.filesystem_reclaim = Some(Arc::new(scope));
+        let (send, receive) = bounded(1);
+        send.send(batch).unwrap();
+        drop(send);
+        let (reports, _report_rx) = bounded(4);
+        let (feedback, _feedback_rx) = bounded(4);
+        let shutdown = daemon.signal_handler.shutdown_token();
+        executor_thread_main(
+            &receive,
+            &daemon.logger_handle,
+            &daemon.shared_executor_config,
+            &daemon.shared_scanner_config,
+            &daemon.executor_heartbeat,
+            &reports,
+            &daemon.policy_engine,
+            &daemon.shared_guard_diagnostics,
+            &shutdown,
+            &feedback,
+            &platform.sacred_paths(),
+            &daemon.regret,
+            &platform,
+        );
+        assert!(used.exists(), "a cache in use was deleted");
+        // Without root the executor cannot see every process and keeps both.
+        let blind = !nix::unistd::Uid::effective().is_root();
+        assert_eq!(idle.exists(), blind);
+    }
+
     #[cfg(unix)]
     #[test]
     // The executor's open-file preflight always sweeps the real host, and a
@@ -35165,7 +35334,7 @@ mod tests {
             .rate
             .seconds_to_threshold;
         assert!(point > 1_000.0);
-        for _ in 0..30 {
+        for _ in 0..monitor.conformal.config().warmup {
             assert_eq!(monitor.conformal.record(point, 1.0, point), Some(false));
         }
         assert!(monitor.conformal.alpha() < 0.0);
@@ -50537,6 +50706,58 @@ mod tests {
         );
     }
 
+    /// A cache nobody configured is one unit under its rule's minimum age. The
+    /// pre-scan looked inside it with the scanner's own age of an hour, and
+    /// sent build output from a cache that was in use.
+    #[cfg(unix)]
+    #[test]
+    fn a_catalog_pass_nominates_nothing_inside_a_cache_that_is_in_use() {
+        let temp = temp_root_scratch_dir();
+        let cache = temp.path().join("cache");
+        let target = cache.join("project/target");
+        for child in ["debug/deps", "debug/incremental", "debug/.fingerprint"] {
+            std::fs::create_dir_all(target.join(child)).unwrap();
+        }
+        write_cargo_cachedir_tag(&target);
+        std::fs::write(target.join("debug/deps/libfixture.rlib"), [0xa5_u8; 8192]).unwrap();
+
+        let mut config = Config::default();
+        config.scanner.root_paths = vec![cache.clone()];
+        config.scanner.parallelism = 1;
+        config.scanner.min_file_age_minutes = 0;
+        config.scanner.active_reference_min_size_bytes = u64::MAX;
+        config.scoring.min_score = 0.0;
+        let platform: Arc<dyn Platform> = Arc::new(MockPlatform::healthy_native_root());
+        let regret = Arc::new(SharedRegret::new(&config));
+        let mut configured = event_test_request_for_config(vec![cache.clone()], &config.scanner);
+        configured.pressure_level = PressureLevel::Critical;
+        configured.urgency = 1.0;
+        let mut catalog = configured.clone();
+        catalog.catalog_roots = vec![ExpandedCatalogRoot {
+            path: cache,
+            rule: "test-catalog-cache",
+            confidence: cleanup_catalog::CleanupConfidence::Definite,
+            min_age: Duration::from_hours(14 * 24),
+        }];
+        for (name, request, expected) in [
+            ("configured", configured, vec![target]),
+            ("catalog", catalog, vec![]),
+        ] {
+            let state = temp.path().join(name);
+            std::fs::create_dir(&state).unwrap();
+            let (sent, reported) = run_scanner_queue_fixture(
+                &state,
+                &config,
+                config.scanner.clone(),
+                &platform,
+                vec![request],
+                &regret,
+            );
+            assert!(reported, "{name}");
+            assert_eq!(sent, expected, "{name}");
+        }
+    }
+
     /// bd-u87g: the walk prunes a build directory directly under a scan root,
     /// so it waits for the pre-scan to look inside. hz4's pre-scan got through
     /// one folder per pass, and 10 GB of such directories stood at Red for
@@ -50641,7 +50862,7 @@ mod tests {
     }
 
     #[test]
-    fn a_look_inside_may_use_what_the_pass_has_left_after_the_prescan_share() {
+    fn a_look_inside_may_outlast_the_prescan_share_but_leaves_the_walk_one() {
         let start = Instant::now();
         let spent = Arc::new(Mutex::new(0.0_f64));
         let handle = Arc::clone(&spent);
@@ -50655,6 +50876,11 @@ mod tests {
         for (cpu_secs, sweep, look) in [
             (3.0, None, None),
             (5.0, Some(PassStop::PrescanCpuShare), None),
+            (
+                7.0,
+                Some(PassStop::PrescanCpuShare),
+                Some(PassStop::PrescanCpuShare),
+            ),
             (9.0, Some(PassStop::Cpu), Some(PassStop::Cpu)),
         ] {
             *spent.lock() = cpu_secs;
@@ -58916,6 +59142,32 @@ cat plan.json
 
     /// Catalog scans run once per pressure epoch: a rising level or the
     /// rescan interval re-arms them, repeated ticks at the same level do not.
+    /// The probe stopped five levels down and still called the tree complete.
+    #[test]
+    fn a_catalog_probe_sees_a_new_file_however_deep_it_is() {
+        let temp = tempfile::tempdir().unwrap();
+        let deep = temp.path().join("a/b/c/d/e/f/g/h");
+        std::fs::create_dir_all(&deep).unwrap();
+        let used = deep.join("model.bin");
+        std::fs::write(&used, b"in use").unwrap();
+        let root = ExpandedCatalogRoot {
+            path: temp.path().to_path_buf(),
+            rule: "test-catalog-cache",
+            confidence: cleanup_catalog::CleanupConfidence::Definite,
+            min_age: Duration::from_hours(14 * 24),
+        };
+        let next_month = SystemTime::now() + Duration::from_hours(30 * 24);
+        let idle = || {
+            let probed = probe_catalog_root(&root, next_month).unwrap();
+            assert!(probed.complete);
+            probed.idle
+        };
+        assert!(idle() > root.min_age);
+        let yesterday = next_month - Duration::from_hours(24);
+        filetime::set_file_mtime(&used, filetime::FileTime::from_system_time(yesterday)).unwrap();
+        assert!(idle() < root.min_age);
+    }
+
     #[test]
     fn catalog_epoch_is_due_once_per_level_and_after_the_interval() {
         let now = Instant::now();
@@ -60315,14 +60567,21 @@ cat plan.json
                 structural_signals: StructuralSignals::default(),
             });
         }
-        let records = scanner_replay_records(
-            &index,
-            &request,
-            &scanner,
-            &config,
-            &MockPlatform::healthy(),
-        );
+        let replayed = |request: &ScanRequest| {
+            scanner_replay_records(&index, request, &scanner, &config, &MockPlatform::healthy())
+        };
+        let records = replayed(&request);
         assert_eq!(records.len(), 4);
+        // A catalog root is one unit: what is known from inside it says
+        // nothing about the age its rule asks for.
+        let mut catalog = request.clone();
+        catalog.catalog_roots = vec![ExpandedCatalogRoot {
+            path: PathBuf::from("/tmp"),
+            rule: "test-catalog-cache",
+            confidence: cleanup_catalog::CleanupConfidence::Definite,
+            min_age: Duration::from_hours(14 * 24),
+        }];
+        assert!(replayed(&catalog).is_empty());
         // Supply the fresh scores that successful revalidation would return;
         // persisted hints themselves never become deletion authority.
         let mut scored: Vec<_> = records

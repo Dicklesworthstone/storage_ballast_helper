@@ -782,6 +782,10 @@ pub enum SkipReason {
     /// An earlier operation in this request found EROFS or ENOSPC on this
     /// filesystem. Further mutations wait for a new recovery observation.
     FilesystemRecovery,
+    /// Reading other candidates used up the time one batch may spend on it.
+    /// Nothing is known against this one, so it must not enter backoff: the
+    /// slow candidates do, and leave it the next pass.
+    BatchTimeSpent,
 }
 
 impl SkipReason {
@@ -791,7 +795,7 @@ impl SkipReason {
     /// mapping a `skipped_by_reason` JSON key back to its prose. Previously this
     /// list was duplicated at each call site, so adding a variant silently left
     /// it unexplained. `all_covers_every_variant` guards completeness.
-    pub const ALL: [Self; 27] = [
+    pub const ALL: [Self; 28] = [
         Self::TargetFreeReached,
         Self::PathGone,
         Self::FileOpen,
@@ -819,6 +823,7 @@ impl SkipReason {
         Self::ContainmentIncomplete,
         Self::IncrementalQuarantineUnsupported,
         Self::FilesystemRecovery,
+        Self::BatchTimeSpent,
     ];
 
     /// Resolve a `skipped_by_reason` key back to its variant.
@@ -860,6 +865,7 @@ impl SkipReason {
             Self::ContainmentIncomplete => "containment_incomplete",
             Self::IncrementalQuarantineUnsupported => "incremental_quarantine_unsupported",
             Self::FilesystemRecovery => "filesystem_recovery",
+            Self::BatchTimeSpent => "batch_time_spent",
         }
     }
 
@@ -922,6 +928,9 @@ impl SkipReason {
             Self::FilesystemRecovery => {
                 "an earlier operation found a read-only or metadata-exhausted filesystem — \
                  further removals on it are paused for recovery"
+            }
+            Self::BatchTimeSpent => {
+                "reading other candidates used up this batch's time — left for the next pass"
             }
         }
     }
@@ -1050,6 +1059,7 @@ fn should_backoff_skip(reason: SkipReason) -> bool {
             | SkipReason::CompressionFirst
             | SkipReason::PressureUnavailable
             | SkipReason::IncrementalQuarantineUnsupported
+            | SkipReason::BatchTimeSpent
     )
 }
 
@@ -5534,6 +5544,7 @@ mod tests {
                 SkipReason::ContainmentIncomplete => 24,
                 SkipReason::IncrementalQuarantineUnsupported => 25,
                 SkipReason::FilesystemRecovery => 26,
+                SkipReason::BatchTimeSpent => 27,
             }
         }
         let mut seen = [false; SkipReason::ALL.len()];

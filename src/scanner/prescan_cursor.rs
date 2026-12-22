@@ -179,6 +179,16 @@ impl PrescanCursor {
         Self::default()
     }
 
+    /// A cursor at the very beginning that shares no read-ahead. It reads each
+    /// directory as it is now, and what other cursors prepared stays theirs.
+    #[must_use]
+    pub fn with_own_read_ahead() -> Self {
+        Self {
+            enumeration: Arc::default(),
+            ..Self::default()
+        }
+    }
+
     /// Load a bounded regular-file checkpoint, falling back to the beginning
     /// on missing, changed, corrupt or unsupported input. Never wait on a FIFO.
     #[must_use]

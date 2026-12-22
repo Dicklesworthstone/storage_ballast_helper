@@ -11,16 +11,18 @@
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering, fence};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::core::config::ScannerConfig;
+use crate::daemon::loop_main::{CATALOG_AGE_CHECK_BUDGET, catalog_tree_age};
 use crate::monitor::fs_stats::{
     FsStatsSample, ObservedDirectory, collect_background_sample, kernel_mount_id_for_path,
 };
+use crate::platform::cleanup_catalog::ExpandedCatalogRoot;
 use crate::platform::pal::{FsStats, MountPoint, Platform};
 use crate::scanner::deletion::SkipReason;
 use crate::scanner::scoring::CandidacyScore;
-use crate::scanner::walker::{FsEntryKind, identity_for_path};
+use crate::scanner::walker::{FsEntryKind, TreeAge, identity_for_path};
 
 /// One mount as it was observed. Authority through it ends when its owner,
 /// its directory or its place in the namespace changes.
@@ -77,10 +79,51 @@ struct AdmittedRoot {
     configured: Option<ObservedDirectory>,
     lookup: PathBuf,
     owner: MountPoint,
-    /// A catalog root's own mount. A service namespace can show one
-    /// filesystem as several mounts: under `ProtectSystem=strict`, `/` is
-    /// read-only and `/home` and `/var/tmp` are separate writable mounts.
-    catalog_mount: Option<ObservedMount>,
+    /// What cleans a catalog root, which has no configured ancestor.
+    catalog: Option<CatalogAuthority>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CatalogAuthority {
+    /// The root's own mount. A service namespace can show one filesystem as
+    /// several mounts: under `ProtectSystem=strict`, `/` is read-only and
+    /// `/home` and `/var/tmp` are separate writable mounts.
+    mount: ObservedMount,
+    /// How long the whole tree must have been unchanged.
+    min_age: Duration,
+}
+
+/// Time one executor batch has spent reading catalog candidates.
+///
+/// The executor renews its permissions several times before one removal, and
+/// each time the whole tree is read again. All reads of a candidate share
+/// [`CATALOG_AGE_CHECK_BUDGET`], and a batch that has spent as much starts no
+/// further one: a single thread deletes for every mount.
+#[derive(Debug, Default)]
+pub(crate) struct CatalogReads {
+    candidate: PathBuf,
+    on_candidate: Duration,
+    on_batch: Duration,
+}
+
+impl CatalogReads {
+    /// What is left for this candidate, or `None` when the batch has no time
+    /// to start on it.
+    fn left_for(&mut self, candidate: &Path) -> Option<Duration> {
+        if self.candidate != candidate {
+            if self.on_batch >= CATALOG_AGE_CHECK_BUDGET {
+                return None;
+            }
+            self.candidate = candidate.to_path_buf();
+            self.on_candidate = Duration::ZERO;
+        }
+        Some(CATALOG_AGE_CHECK_BUDGET.saturating_sub(self.on_candidate))
+    }
+
+    fn spent(&mut self, time: Duration) {
+        self.on_candidate += time;
+        self.on_batch += time;
+    }
 }
 
 /// Whether the scanner reached the catalog pass one request asked for.
@@ -180,7 +223,7 @@ impl FilesystemReclaimScope {
                 configured: Some(configured),
                 lookup: lookup.to_path_buf(),
                 owner: sample.mount_owner(),
-                catalog_mount: None,
+                catalog: None,
             });
         }
         (!admitted.is_empty()).then_some(Self {
@@ -238,7 +281,7 @@ impl FilesystemReclaimScope {
     /// such lookups, and their samples expired before the next tick (bd-5ktk).
     pub(crate) fn admit_catalog_roots(
         &mut self,
-        paths: &[PathBuf],
+        roots: &[ExpandedCatalogRoot],
         platform: &dyn Platform,
         mut keep_going: impl FnMut() -> bool,
     ) {
@@ -252,7 +295,7 @@ impl FilesystemReclaimScope {
         else {
             return;
         };
-        for path in paths {
+        for ExpandedCatalogRoot { path, min_age, .. } in roots {
             if !keep_going() {
                 return;
             }
@@ -264,7 +307,7 @@ impl FilesystemReclaimScope {
                 continue;
             }
             if let Ok(sample) = collect_background_sample(platform, path)
-                && let Some(root) = self.catalog_root(&sample, &pressured)
+                && let Some(root) = self.catalog_root(&sample, &pressured, *min_age)
             {
                 self.roots.push(root);
             }
@@ -275,6 +318,7 @@ impl FilesystemReclaimScope {
         &self,
         sample: &FsStatsSample,
         pressured: &FsStatsSample,
+        min_age: Duration,
     ) -> Option<AdmittedRoot> {
         let selected = sample.query_directory()?;
         let lookup = sample.resolved_query()?;
@@ -292,13 +336,50 @@ impl FilesystemReclaimScope {
                 configured: None,
                 lookup: lookup.to_path_buf(),
                 owner: mount.owner.clone(),
-                catalog_mount: Some(mount),
+                catalog: Some(CatalogAuthority { mount, min_age }),
             })
     }
 
     /// The mount that must hold this root's candidates.
     fn cleanup_mount<'a>(&'a self, root: &'a AdmittedRoot) -> &'a ObservedMount {
-        root.catalog_mount.as_ref().unwrap_or(&self.pressured)
+        root.catalog
+            .as_ref()
+            .map_or(&self.pressured, |catalog| &catalog.mount)
+    }
+
+    /// Whether a catalog candidate has been unchanged for as long as its rule
+    /// asks. The scanner nominated it from a bounded sample, some time ago; a
+    /// large cache can be in daily use where that sample did not look. This
+    /// reads the whole tree, so it belongs before a removal and not to the
+    /// checks repeated during one.
+    pub(crate) fn authorize_catalog_age(
+        &self,
+        candidate: &CandidacyScore,
+        now: SystemTime,
+        reads: &mut CatalogReads,
+        keep_going: impl FnMut() -> bool,
+    ) -> Result<(), SkipReason> {
+        let Some(min_age) = self
+            .roots
+            .iter()
+            .filter(|root| candidate.path.starts_with(&root.selected.original))
+            .filter_map(|root| root.catalog.as_ref())
+            .map(|catalog| catalog.min_age)
+            .max()
+        else {
+            return Ok(());
+        };
+        let budget = reads
+            .left_for(&candidate.path)
+            .ok_or(SkipReason::BatchTimeSpent)?;
+        let started = Instant::now();
+        let age = catalog_tree_age(&candidate.path, min_age, now, budget, keep_going);
+        reads.spent(started.elapsed());
+        match age {
+            TreeAge::Old => Ok(()),
+            TreeAge::Changed => Err(SkipReason::Vetoed),
+            TreeAge::Unknown => Err(SkipReason::ContainmentIncomplete),
+        }
     }
 
     /// Called on this request's private scope before publication. Streamed
@@ -789,6 +870,7 @@ mod tests {
     use std::time::Duration;
 
     use crate::monitor::fs_stats::FsStatsCollector;
+    use crate::platform::cleanup_catalog::CleanupConfidence;
     use crate::platform::pal::{MemoryInfo, MockPlatform, PlatformPaths};
     use crate::scanner::patterns::ArtifactClassification;
     use crate::scanner::scoring::{
@@ -882,6 +964,18 @@ mod tests {
         }
     }
 
+    fn catalog_roots(paths: &[PathBuf], min_age: Duration) -> Vec<ExpandedCatalogRoot> {
+        paths
+            .iter()
+            .map(|path| ExpandedCatalogRoot {
+                path: path.clone(),
+                rule: "test-catalog-cache",
+                confidence: CleanupConfidence::Definite,
+                min_age,
+            })
+            .collect()
+    }
+
     fn capture(
         platform: Arc<dyn Platform>,
         mount: &Path,
@@ -896,7 +990,8 @@ mod tests {
             let mut scope =
                 FilesystemReclaimScope::for_catalog(&mounted, scanner, CatalogPass::default())
                     .unwrap();
-            scope.admit_catalog_roots(paths, mounts.as_ref(), || true);
+            let roots = catalog_roots(paths, Duration::ZERO);
+            scope.admit_catalog_roots(&roots, mounts.as_ref(), || true);
             return scope;
         }
         let samples = paths
@@ -1436,12 +1531,115 @@ mod tests {
         // earlier admission.
         let replaced = platform_of("replacement", volumes(false));
         for (platform, keep_going) in [(&platform, false), (&replaced, true)] {
-            scope.admit_catalog_roots(&paths, platform.as_ref(), || keep_going);
+            let roots = catalog_roots(&paths, Duration::ZERO);
+            scope.admit_catalog_roots(&roots, platform.as_ref(), || keep_going);
             assert!(scope.admitted_paths().is_empty());
             assert!(!scope.contains_path(&cache));
             assert!(!scope.accepts_candidate(&item));
             assert_eq!(authorize(&scope, platform), Err(SkipReason::PolicyChanged));
         }
+    }
+
+    /// The scanner nominates a cache from a sample of it. A file in daily use
+    /// deeper than that sample must still keep the whole cache.
+    #[test]
+    fn a_catalog_candidate_goes_only_when_all_of_it_is_older_than_its_rule_asks() {
+        let temp = tempfile::tempdir().unwrap();
+        let mount = temp.path().canonicalize().unwrap();
+        let item = candidate(&mount.join("cache"));
+        let paths = [item.path.clone()];
+        let platform = platform(&mount, "original", false);
+        let mut scanner = scanner(&[]);
+        scanner.catalog_roots_on_pressured_device = true;
+        let mut scope = capture(Arc::clone(&platform), &mount, &paths, &scanner, true);
+        let min_age = Duration::from_hours(14 * 24);
+        let roots = catalog_roots(&paths, min_age);
+        scope.admit_catalog_roots(&roots, platform.as_ref(), || true);
+        assert_eq!(scope.scan_paths(), paths);
+
+        // The clock moves, not the files: a birth time cannot be set back.
+        let next_month = SystemTime::now() + Duration::from_hours(30 * 24);
+        let age = |now, keep_going: bool| {
+            scope.authorize_catalog_age(&item, now, &mut CatalogReads::default(), || keep_going)
+        };
+        assert_eq!(age(next_month, true), Ok(()));
+        assert_eq!(age(SystemTime::now(), true), Err(SkipReason::Vetoed));
+        assert_eq!(
+            age(next_month, false),
+            Err(SkipReason::ContainmentIncomplete)
+        );
+
+        let deep = item.path.join("a/b/c/d/e/f/g/h");
+        fs::create_dir_all(&deep).unwrap();
+        let used = deep.join("model.bin");
+        fs::write(&used, "in use").unwrap();
+        assert_eq!(age(next_month, true), Ok(()));
+        filetime::set_file_mtime(
+            &used,
+            filetime::FileTime::from_system_time(next_month - Duration::from_hours(24)),
+        )
+        .unwrap();
+        assert_eq!(age(next_month, true), Err(SkipReason::Vetoed));
+
+        // Only catalog cleanup has a rule to ask about.
+        let configured = capture(
+            Arc::clone(&platform),
+            &mount,
+            &paths,
+            &self::scanner(&paths),
+            false,
+        );
+        let mut used_up = CatalogReads {
+            on_batch: CATALOG_AGE_CHECK_BUDGET,
+            ..CatalogReads::default()
+        };
+        assert_eq!(
+            configured.authorize_catalog_age(&item, next_month, &mut used_up, || true),
+            Ok(())
+        );
+    }
+
+    /// The executor asks up to five times before one removal. Slow trees must
+    /// not hold its only thread for five budgets each.
+    #[test]
+    fn all_reads_of_a_catalog_candidate_share_one_budget_and_so_does_a_batch() {
+        let temp = tempfile::tempdir().unwrap();
+        let mount = temp.path().canonicalize().unwrap();
+        let [slow, next] = ["slow", "next"].map(|name| candidate(&mount.join(name)));
+        let paths = [slow.path.clone(), next.path.clone()];
+        for path in &paths {
+            fs::write(path.join("entry"), "cache").unwrap();
+        }
+        let platform = platform(&mount, "original", false);
+        let mut scanner = scanner(&[]);
+        scanner.catalog_roots_on_pressured_device = true;
+        let mut scope = capture(Arc::clone(&platform), &mount, &paths, &scanner, true);
+        let roots = catalog_roots(&paths, Duration::ZERO);
+        scope.admit_catalog_roots(&roots, platform.as_ref(), || true);
+
+        let ahead = SystemTime::now() + Duration::from_hours(1);
+        let mut reads = CatalogReads::default();
+        let mut ask = |item: &CandidacyScore, took: Duration| {
+            let answer = scope.authorize_catalog_age(item, ahead, &mut reads, || true);
+            reads.spent(took);
+            answer
+        };
+        let most = CATALOG_AGE_CHECK_BUDGET * 9 / 10;
+        assert_eq!(ask(&slow, most), Ok(()));
+        // Another candidate has its own time while the batch has some left.
+        assert_eq!(ask(&next, Duration::ZERO), Ok(()));
+        assert_eq!(ask(&next, Duration::from_secs(20)), Ok(()));
+        // The batch is over its time. One it has begun may still finish.
+        assert_eq!(ask(&next, CATALOG_AGE_CHECK_BUDGET), Ok(()));
+        assert_eq!(
+            ask(&next, Duration::ZERO),
+            Err(SkipReason::ContainmentIncomplete)
+        );
+        assert_eq!(
+            ask(&slow, Duration::ZERO),
+            Err(SkipReason::BatchTimeSpent),
+            "a candidate that was not read is not held against it"
+        );
     }
 
     /// The mounts of sbh's own unit, made by systemd: `/` is read-only and the
@@ -1504,7 +1702,8 @@ mod tests {
             FilesystemReclaimScope::for_catalog(&root, &scanner, CatalogPass::default()).unwrap();
         // `/etc` is on the read-only mount, and the grant is a mount point.
         let paths = [PathBuf::from("/etc"), granted.to_path_buf(), cache.clone()];
-        scope.admit_catalog_roots(&paths, platform.as_ref(), || true);
+        let roots = catalog_roots(&paths, Duration::ZERO);
+        scope.admit_catalog_roots(&roots, platform.as_ref(), || true);
         assert_eq!(scope.scan_paths(), [cache]);
         let authorized = scope
             .authorize_candidate(&item, &scanner, platform.as_ref())

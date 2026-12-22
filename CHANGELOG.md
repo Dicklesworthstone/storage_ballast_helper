@@ -10,8 +10,9 @@ Versions with published GitHub Release assets are marked **[release]**. Versions
 sbh's systemd unit. The option is on by default. If `/` is under pressure and no
 scan root is on it, sbh now deletes old cache directories there: from Orange
 `/var/tmp/*` idle for 7 days, and from Red also any `~/.cache/*` idle for 14
-days. `sbh scan --catalog /` lists each one with its level, and
-`scanner.catalog_roots_on_pressured_device = false` turns the cleanup off.
+days. Idle means unchanged, so a cache that is only read counts as idle.
+`sbh scan --catalog /` lists each one with its level, `sbh protect` keeps one,
+and `scanner.catalog_roots_on_pressured_device = false` turns the cleanup off.
 
 ### Added
 
@@ -40,6 +41,19 @@ days. `sbh scan --catalog /` lists each one with its level, and
   deletion. Two smaller faults hid behind this one: the daemon dropped the scan
   when its lookups of those directories were older than 10 s, and scan pacing
   could drop an accepted scan and still use up its 15-minute turn.
+- **Catalog cleanup reads a whole cache before it deletes it** (bd-5ktk). It
+  judged a cache by a sample of at most 50,000 entries and five levels, so one in
+  daily use below that counted as idle. All of it is now read right before the
+  deletion, and one newer file keeps it, as does one copied in with an old date.
+  A cache that takes longer than two minutes to read is kept, and a batch that
+  has spent two minutes on such reads leaves its other caches for the next pass.
+  `sbh scan --catalog` reads each cache whole too. The
+  ordinary pre-scan and the candidate index no longer pick folders inside such a
+  cache: they went by the scanner's minimum age, not by the cache's own.
+- **Catalog cleanup leaves the `/var/tmp` of a service alone** (bd-5ktk). systemd
+  gives a service with `PrivateTmp=` its own `/var/tmp/systemd-private-*`. It stays
+  empty and unchanged while the service writes nothing there, so it looked
+  abandoned. `sbh scan --catalog /` on trj listed ten that were in use.
 - **One wide folder no longer keeps the pre-scan from everything after it**
   (bd-vnv2). The priority pre-scan works through a root's folders by name and
   finished each before the next. On ts2 a folder of 56,130 run directories took
@@ -59,9 +73,9 @@ days. `sbh scan --catalog /` lists each one with its level, and
   directory, so it may go only after the pre-scan has looked inside it in the
   same pass. The walk dropped the others without a word. On hz4 most pre-scans
   got through one folder, so 10 GB of idle build output in `/data/tmp` stayed for
-  hours at Red. The next pass now starts with the folders the walk had to hold,
-  largest first, and the log says how many are waiting. What is checked before a
-  deletion has not changed.
+  hours at Red. The next pass now looks inside the folders the walk had to hold,
+  largest first, between its pre-scan and its walk. The log says how many are
+  waiting. What is checked before a deletion has not changed.
 - **A daemon that is waiting no longer checks the mount for scans it skips**
   (bd-du48). Under pressure the monitor asks for a scan on every tick, and a
   cooldown or the CPU budget holds most of them back. The scanner proved the
@@ -80,10 +94,11 @@ days. `sbh scan --catalog /` lists each one with its level, and
   counted as 429 misses, so the bound stayed at zero for more than eleven hours:
   `sbh status` reported the runway as unknown and the controllers treated any
   filling as imminent. At most 11 forecasts now overlap, spread over the time
-  they predict. In a replay of synthetic fill patterns the time without a usable
-  bound fell from 34-58% to 2-40%, and a stated bound came true more often in
-  every pattern. After an early crossing the guard can report low coverage for
-  longer than before.
+  they predict, and a forecast made before there is a bound no longer counts as a
+  miss. In a replay of synthetic fill patterns the time without a usable bound
+  fell from 34-58% to 0-24%, and a stated bound came true 49-81% of the time
+  instead of 37-76%. That is still short of the 90% target, and with a fill that
+  keeps accelerating the guard reports low coverage for longer than before.
 - **Catalog cleanup sees source trees when it scores.** Its probe never reported
   a `.git`, `Cargo.toml` or `Package.swift`, so a checkout in `~/.cache` was
   nominated on every pass and refused only by the last check before deletion.

@@ -1285,6 +1285,17 @@ show the pressured filesystem. This is what lets catalog cleanup relieve `/`
 under the generated systemd unit, where `/` itself is read-only and `/home`,
 `/root` and `/var/tmp` are separate mounts of it.
 
+It is also one unit, so the pre-scan nominates nothing inside it. The scanner
+ranks it from a sample, and the executor reads all of it right before the
+deletion. One file changed within the rule's minimum idle age keeps the whole
+directory, and so does a tree that cannot be read to the end within
+<!-- claim:constants.daemon.CATALOG_AGE_CHECK_BUDGET -->120 s<!-- /claim -->,
+all reads before its deletion together. A batch that has spent as long on such
+reads leaves its other catalog candidates for the next pass.
+Idle means unchanged: a cache that is only read looks idle, so protect one you
+want to keep. The `systemd-private-*` directories in `/var/tmp` belong to
+services and are never candidates.
+
 An empty scan's idle backoff belongs to the resource it examined. If a mount
 switches between byte, inode, and swap pressure, its next actionable observation
 wakes cleanup even when the reported pressure level stays the same. A delayed
@@ -2512,7 +2523,7 @@ err_t     = 1[tte_actual < tte_lo issued with the prediction]
 alpha_t+1 = alpha_t + 0.01 * ((1 - coverage_target) - err_t)
 ```
 
-The controllers act on `tte_lo`: it is the PID feedforward input, the mount controller's seconds-to-red, and the predictive policy's estimate (the time to exhaustion is shrunk by the same factor). Below 10 resolved samples (more for a `coverage_target` above the default) the bound is the point estimate and the state is `warming`. `pressure.prediction.coverage_target` (default <!-- claim:constants.prediction.coverage_target -->0.9<!-- /claim -->) sets the guarantee; `sbh status` shows `red in >=<lo> (point <estimate>)`, `sbh check --predict` uses the bound, `state.json` carries `rates.<mount>.forecast`, decision records carry the bound and coverage at decision time, and the daemon logs a `forecast mount=.. tte_point=.. tte_lo=.. alpha=.. coverage=.. samples=..` line per filling mount per minute that `sbh stats --json` aggregates as `forecast.coverage_by_day`.
+The controllers act on `tte_lo`: it is the PID feedforward input, the mount controller's seconds-to-red, and the predictive policy's estimate (the time to exhaustion is shrunk by the same factor). The state is `warming`, and the point estimate stands in, until the resolved samples support a bound (at least 10 of them, more for a `coverage_target` above the default) or the warm-up is over. After it, samples that support none give a zero bound. `pressure.prediction.coverage_target` (default <!-- claim:constants.prediction.coverage_target -->0.9<!-- /claim -->) sets the guarantee; `sbh status` shows `red in >=<lo> (point <estimate>)`, `sbh check --predict` uses the bound, `state.json` carries `rates.<mount>.forecast`, decision records carry the bound and coverage at decision time, and the daemon logs a `forecast mount=.. tte_point=.. tte_lo=.. alpha=.. coverage=.. samples=..` line per filling mount per minute that `sbh stats --json` aggregates as `forecast.coverage_by_day`.
 
 Use `sbh stats --window 7d --json` to compare forecasts with observed entries
 into Red. The `forecast.crossings_by_day` rows group recorded crossings by
