@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -829,6 +829,7 @@ pub struct MockPlatform {
     service_kind: ServiceKind,
     open_files_complete: bool,
     executables_complete: bool,
+    process_list_delay: Duration,
 }
 
 impl MockPlatform {
@@ -866,6 +867,7 @@ impl MockPlatform {
             service_kind: ServiceKind::None,
             open_files_complete: true,
             executables_complete: true,
+            process_list_delay: Duration::ZERO,
         }
     }
 
@@ -976,6 +978,13 @@ impl MockPlatform {
     #[must_use]
     pub fn with_open_files_complete(mut self, complete: bool) -> Self {
         self.open_files_complete = complete;
+        self
+    }
+
+    /// Let every process list take this long, as on a busy host.
+    #[must_use]
+    pub fn with_process_list_delay(mut self, delay: Duration) -> Self {
+        self.process_list_delay = delay;
         self
     }
 
@@ -1159,6 +1168,7 @@ impl Platform for MockPlatform {
     }
 
     fn process_list(&self) -> Result<Vec<ProcessInfo>> {
+        std::thread::sleep(self.process_list_delay);
         Ok(self.processes.clone())
     }
 

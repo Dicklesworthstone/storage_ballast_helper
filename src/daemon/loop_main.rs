@@ -6430,6 +6430,16 @@ impl PassLimits {
             .then_some(PassStop::PrescanCpuShare)
     }
 
+    /// The limit on one turn of the pre-scan. A look inside a folder the walk
+    /// is waiting for may use what the whole pass has left.
+    fn shallow_stop(&mut self, inside_look: bool) -> Option<PassStop> {
+        if inside_look {
+            self.walk_stop()
+        } else {
+            self.prescan_stop()
+        }
+    }
+
     fn prescan_turn(&self) -> PrescanTurn {
         PrescanTurn {
             started: Instant::now(),
@@ -16260,6 +16270,87 @@ impl ScanSafety {
     }
 }
 
+/// Folders one pass looks inside ahead of its pre-scan sweep.
+const INSIDE_LOOKS_PER_PASS: usize = 16;
+
+/// Folders remembered per scan root while they wait for a look.
+const INSIDE_LOOKS_WAITING: usize = 64;
+
+/// Longest one look inside may take.
+const INSIDE_LOOK_LIMIT: Duration = Duration::from_secs(30);
+
+/// How long a folder waits after one look before it may ask for the next.
+const INSIDE_LOOK_RETRY: Duration = Duration::from_mins(10);
+
+/// Build directories directly under a scan root that the recursive walk found
+/// deletable while the pre-scan had not looked inside them (bd-u87g).
+///
+/// The walk prunes these trees, so only the pre-scan's shallow walk sees an
+/// artifact in one that has to stay, and it must do so in the pass that
+/// deletes the folder. On hz4 most sweeps got through a single folder per
+/// pass, so nothing under `/data/tmp` qualified and 10 GB stood deletable for
+/// hours at Red. The next pass looks inside these folders first, largest
+/// first, and then resumes its sweep.
+#[derive(Default)]
+struct InsideLooks {
+    /// Folder → its scan root and size.
+    waiting: HashMap<PathBuf, (PathBuf, u64)>,
+    looked: HashMap<PathBuf, Instant>,
+}
+
+impl InsideLooks {
+    /// Whether the folder now waits for a look; one it had recently counts
+    /// for [`INSIDE_LOOK_RETRY`].
+    fn ask(&mut self, root: &Path, folder: &Path, bytes: u64, now: Instant) -> bool {
+        if self
+            .looked
+            .get(folder)
+            .is_some_and(|at| now.saturating_duration_since(*at) < INSIDE_LOOK_RETRY)
+        {
+            return false;
+        }
+        self.waiting
+            .insert(folder.to_path_buf(), (root.to_path_buf(), bytes));
+        let mut beside: Vec<_> = self
+            .waiting
+            .iter()
+            .filter(|(_, (other, _))| other == root)
+            .map(|(folder, (_, bytes))| (*bytes, std::cmp::Reverse(folder)))
+            .collect();
+        if beside.len() > INSIDE_LOOKS_WAITING {
+            // The walk finds the smallest again once the others are done.
+            beside.sort_unstable();
+            let smallest = beside[0].1.0.clone();
+            self.waiting.remove(&smallest);
+        }
+        true
+    }
+
+    /// `(root, folder)` pairs for this pass. Each keeps waiting until
+    /// [`Self::begin`], so a pass that stops early loses none of them.
+    fn due(&self, roots: &[PathBuf]) -> Vec<(PathBuf, PathBuf)> {
+        let mut due: Vec<_> = self
+            .waiting
+            .iter()
+            .filter(|(_, (root, _))| roots.contains(root))
+            .collect();
+        due.sort_by(|(a, (_, a_bytes)), (b, (_, b_bytes))| {
+            b_bytes.cmp(a_bytes).then_with(|| a.cmp(b))
+        });
+        due.into_iter()
+            .take(INSIDE_LOOKS_PER_PASS)
+            .map(|(folder, (root, _))| (root.clone(), folder.clone()))
+            .collect()
+    }
+
+    fn begin(&mut self, folder: &Path, now: Instant) {
+        self.waiting.remove(folder);
+        self.looked
+            .retain(|_, at| now.saturating_duration_since(*at) < INSIDE_LOOK_RETRY);
+        self.looked.insert(folder.to_path_buf(), now);
+    }
+}
+
 /// Keep a held candidate window from invoking the planner on every walker
 /// entry. Successful sends retain the immediate size trigger; a queue, risk,
 /// or behavior hold retries at the existing maximum-wait deadline instead.
@@ -17567,6 +17658,7 @@ fn scanner_thread_main(
     // (previously caused thousands of ContainsGit log entries per hour).
     let mut known_git_dirs: HashSet<PathBuf> = HashSet::new();
     let mut maintenance_keeps = MaintenanceKeepLog::default();
+    let mut inside_looks = InsideLooks::default();
     let mut last_scanner_engine_mode: Option<ScannerEngineMode> = None;
 
     // Empty results only pace the exact scope and resource objective that
@@ -17721,6 +17813,7 @@ fn scanner_thread_main(
             // A reload can change what a walk finds; earlier verdicts lapse.
             walked_roots.clear();
             walk_attempted.clear();
+            inside_looks = InsideLooks::default();
             admitted_root_order.reset();
             if prescan_cursor
                 .remember_walk_order(&admitted_root_order, &current_scanner_config.root_paths)
@@ -18596,9 +18689,17 @@ fn scanner_thread_main(
         } else {
             prescan_cursor.scoped_resume()
         };
+        // A look inside starts from the top of its folder and never moves the
+        // sweep's own position.
+        let mut look_cursor = prescan_cursor.scoped_read_ahead();
+        let looks = if request.max_delete_batch > 0 && request.catalog_roots.is_empty() {
+            inside_looks.due(&active_scan_paths)
+        } else {
+            Vec::new()
+        };
         let prescan_resume;
         {
-            let cursor: &mut PrescanCursor = if prescan_uses_cursor {
+            let sweep_cursor: &mut PrescanCursor = if prescan_uses_cursor {
                 &mut prescan_cursor
             } else {
                 &mut scratch_cursor
@@ -18611,13 +18712,22 @@ fn scanner_thread_main(
             prescan_engine.set_cache_redeletions(cache_redeletions.clone());
             prescan_engine.set_maintenance_pass(maintenance_pass);
             let mut admission = PrescanAdmission::new(&request, &current_scanner_config);
-            let prescan_root_order: Vec<PathBuf> = cursor
+            let prescan_root_order: Vec<PathBuf> = sweep_cursor
                 .root_order(&active_scan_paths)
                 .into_iter()
                 .map(Path::to_path_buf)
                 .collect();
-            'priority_roots: for root in &prescan_root_order {
+            let turns = looks
+                .iter()
+                .map(|(root, folder)| (root, Some(folder)))
+                .chain(prescan_root_order.iter().map(|root| (root, None)));
+            'priority_roots: for (root, look) in turns {
                 let root = root.as_path();
+                let cursor = if look.is_some() {
+                    &mut look_cursor
+                } else {
+                    &mut *sweep_cursor
+                };
                 if !request.permits_reclaim_path(root) {
                     continue;
                 }
@@ -18625,37 +18735,47 @@ fn scanner_thread_main(
                     scanner_should_exit = true;
                     break;
                 }
-                if let Some(stop) = limits.prescan_stop() {
+                if let Some(stop) = limits.shallow_stop(look.is_some()) {
                     prescan_stop = Some(stop);
                     break;
                 }
-                let root_entries = match limits.prescan_page(cursor, root, shutdown, heartbeat) {
-                    Ok(Some(entries)) => entries,
-                    Ok(None) => {
-                        // Preparation used this phase's allowance or observed
-                        // shutdown. Keep its read-ahead and give the next root
-                        // a turn without claiming this root was covered.
-                        scanner_should_exit = shutdown.load(Ordering::Relaxed);
-                        prescan_stop = limits.prescan_stop();
-                        cursor.complete_root(&active_scan_paths, root);
-                        break;
-                    }
-                    Err(_) => {
-                        // An unreadable root or busy reader admission must not
-                        // pin the cursor. Its incomplete page proof preserves
-                        // progress while the next root gets its turn.
-                        cursor.complete_root(&active_scan_paths, root);
-                        continue;
+                let page = if let Some(folder) = look {
+                    inside_looks.begin(folder, Instant::now());
+                    None
+                } else {
+                    match limits.prescan_page(cursor, root, shutdown, heartbeat) {
+                        Ok(Some(entries)) => Some(entries),
+                        Ok(None) => {
+                            // Preparation used this phase's allowance or observed
+                            // shutdown. Keep its read-ahead and give the next root
+                            // a turn without claiming this root was covered.
+                            scanner_should_exit = shutdown.load(Ordering::Relaxed);
+                            prescan_stop = limits.prescan_stop();
+                            cursor.complete_root(&active_scan_paths, root);
+                            break;
+                        }
+                        Err(_) => {
+                            // An unreadable root or busy reader admission must not
+                            // pin the cursor. Its incomplete page proof preserves
+                            // progress while the next root gets its turn.
+                            cursor.complete_root(&active_scan_paths, root);
+                            continue;
+                        }
                     }
                 };
-                for path in root_entries {
+                for path in look.cloned().into_iter().chain(page.into_iter().flatten()) {
                     if shutdown.load(Ordering::Relaxed) {
                         scanner_should_exit = true;
                         break 'priority_roots;
                     }
-                    if let Some(stop) = limits.prescan_stop() {
+                    if let Some(stop) = limits.shallow_stop(look.is_some()) {
                         prescan_stop = Some(stop);
                         break 'priority_roots;
+                    }
+                    if look.is_none() && shallow_completed.contains(&path) {
+                        // This pass already looked inside it.
+                        cursor.advance(root, &path);
+                        continue;
                     }
                     prescan_entries += 1;
                     let resumed = cursor.resumes_shallow_entry(root, &path);
@@ -18673,8 +18793,12 @@ fn scanner_thread_main(
                             || {
                                 heartbeat.beat();
                                 !shutdown.load(Ordering::Relaxed)
-                                    && limits.prescan_stop().is_none()
-                                    && !limits.prescan_turn_spent(&turn)
+                                    && limits.shallow_stop(look.is_some()).is_none()
+                                    && if look.is_some() {
+                                        turn.started.elapsed() < INSIDE_LOOK_LIMIT
+                                    } else {
+                                        !limits.prescan_turn_spent(&turn)
+                                    }
                             },
                             |candidate, depth| {
                                 prescan_disposition(
@@ -18698,8 +18822,13 @@ fn scanner_thread_main(
                             }
                             Ok(ShallowPoll::Pending) => {
                                 scanner_should_exit = shutdown.load(Ordering::Relaxed);
-                                prescan_stop = limits.prescan_stop();
+                                prescan_stop = limits.shallow_stop(look.is_some());
                                 if !scanner_should_exit && prescan_stop.is_none() {
+                                    if look.is_some() {
+                                        // Too large for one look. It stays held
+                                        // and may ask again later.
+                                        break;
+                                    }
                                     // Only this entry's turn is over.
                                     if cursor.set_aside_shallow(root, &path, &mark) {
                                         prescan_set_aside.push(path.clone());
@@ -18722,7 +18851,7 @@ fn scanner_thread_main(
                             }
                         };
                         let candidate_path = candidate.path.clone();
-                        if let Some(stop) = limits.prescan_stop() {
+                        if let Some(stop) = limits.shallow_stop(look.is_some()) {
                             prescan_stop = Some(stop);
                             break 'priority_roots;
                         }
@@ -18760,7 +18889,7 @@ fn scanner_thread_main(
                             let mut prescan_permitted = || {
                                 heartbeat.beat();
                                 scanner_should_exit = shutdown.load(Ordering::Relaxed);
-                                prescan_stop = limits.prescan_stop();
+                                prescan_stop = limits.shallow_stop(look.is_some());
                                 !scanner_should_exit && prescan_stop.is_none()
                             };
                             let candidate_signals =
@@ -18977,7 +19106,7 @@ fn scanner_thread_main(
                 // root (wrapping round), not at this one again.
                 cursor.complete_root(&active_scan_paths, root);
             }
-            prescan_resume = cursor.describe();
+            prescan_resume = sweep_cursor.describe();
         }
         if scanner_should_exit {
             break;
@@ -19392,6 +19521,8 @@ fn scanner_thread_main(
         let mut scored = deferred_candidates;
         let mut awaiting_coverage: Vec<CandidacyScore> = Vec::new();
         let mut confirmed_opaque = HashSet::new();
+        let mut held_for_look: usize = 0;
+        let mut held_for_look_bytes = 0u64;
         let mut unprocessed_entry = None;
 
         // Directory visits themselves live with their scan safety evidence.
@@ -19844,13 +19975,20 @@ fn scanner_thread_main(
                 let opaque = entry.opaque_tree.is_some();
                 if opaque
                     && request.catalog_roots.is_empty()
-                    && active_scan_paths
+                    && let Some(root) = active_scan_paths
                         .iter()
-                        .any(|root| entry.path.parent() == Some(root))
+                        .find(|root| entry.path.parent() == Some(root))
                     && !shallow_completed.contains(&entry.path)
                 {
                     // The recursive walk pruned this unit. Its EOF cannot
-                    // supply the missing prefix of a separate shallow walk.
+                    // supply the missing prefix of a separate shallow walk,
+                    // so the next pass starts with that one.
+                    if request.max_delete_batch > 0
+                        && inside_looks.ask(root, &entry.path, potential_bytes, Instant::now())
+                    {
+                        held_for_look += 1;
+                        held_for_look_bytes = held_for_look_bytes.saturating_add(potential_bytes);
+                    }
                     continue;
                 }
                 if opaque {
@@ -20051,6 +20189,13 @@ fn scanner_thread_main(
             total_scan_duration.as_secs_f64(),
             if scan_timed_out { " (timed out)" } else { "" },
         );
+        if held_for_look > 0 {
+            eprintln!(
+                "[SBH-SCANNER] {held_for_look} deletable folders directly under a scan root \
+                 ({} MiB) wait for a look inside; the next pass starts with the largest",
+                held_for_look_bytes >> 20,
+            );
+        }
         if scan_timed_out {
             // Operator-visible: a pass that ends on a budget has left part of
             // the tree unexamined, and which limit it was decides the fix
@@ -50194,11 +50339,15 @@ mod tests {
         scratch: &Path,
         config: &Config,
         current: ScannerConfig,
-        request: ScanRequest,
+        platform: &Arc<dyn Platform>,
+        requests: Vec<ScanRequest>,
         regret: &Arc<SharedRegret>,
     ) -> (Vec<PathBuf>, bool) {
-        let (scan_tx, scan_rx) = bounded(1);
-        scan_tx.send(request).unwrap();
+        let (scan_tx, scan_rx) = bounded(requests.len());
+        let (report_tx, report_rx) = bounded(2 * requests.len());
+        for request in requests {
+            scan_tx.send(request).unwrap();
+        }
         drop(scan_tx);
         let (logger, logger_join) = spawn_logger(DualLoggerConfig {
             sqlite_path: None,
@@ -50214,7 +50363,6 @@ mod tests {
         })
         .unwrap();
         let (del_tx, del_rx) = bounded(16);
-        let (report_tx, report_rx) = bounded(2);
         let (_feedback_tx, feedback_rx) = bounded(1);
         let (index_path, cursor_path) = scanner_state_paths(scratch);
         scanner_thread_main(
@@ -50223,7 +50371,7 @@ mod tests {
             &logger,
             &Arc::new(RwLock::new(config.scoring.clone())),
             &Arc::new(RwLock::new(current)),
-            &(Arc::new(MockPlatform::healthy()) as Arc<dyn Platform>),
+            platform,
             &ThreadHeartbeat::new("queued-root-test"),
             &report_tx,
             &Arc::new(AtomicBool::new(false)),
@@ -50303,7 +50451,8 @@ mod tests {
                 temp.path(),
                 &config,
                 current,
-                request,
+                &(Arc::new(MockPlatform::healthy()) as Arc<dyn Platform>),
+                vec![request],
                 &Arc::new(SharedRegret::new(&config)),
             );
             let allowed = case != "removed root";
@@ -50373,7 +50522,8 @@ mod tests {
             temp.path(),
             &config,
             config.scanner.clone(),
-            request,
+            &(Arc::new(MockPlatform::healthy()) as Arc<dyn Platform>),
+            vec![request],
             &regret,
         );
         assert!(reported);
@@ -50385,6 +50535,132 @@ mod tests {
             !sent.iter().any(|path| suspended.starts_with(path)),
             "a dispatched scope would erase the suspended cache: {sent:?}"
         );
+    }
+
+    /// bd-u87g: the walk prunes a build directory directly under a scan root,
+    /// so it waits for the pre-scan to look inside. hz4's pre-scan got through
+    /// one folder per pass, and 10 GB of such directories stood at Red for
+    /// hours. As there, the first deletable folder pays for the process sweep,
+    /// and that uses up the phase.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_the_prescan_never_reaches_is_looked_into_on_the_next_pass() {
+        let temp = temp_root_scratch_dir();
+        let root = temp.path().join("scan-root");
+        let [plain, marked, busy] =
+            ["a-target", "b-target", "c-target"].map(|name| root.join(name));
+        for target in [&plain, &marked, &busy] {
+            for child in ["debug/deps", "debug/incremental", "debug/.fingerprint"] {
+                std::fs::create_dir_all(target.join(child)).unwrap();
+            }
+            write_cargo_cachedir_tag(target);
+            std::fs::write(target.join("debug/deps/libfixture.rlib"), [0xa5_u8; 8192]).unwrap();
+        }
+        // Two that have to stay, for reasons below their top level.
+        std::fs::create_dir_all(marked.join("debug/keep")).unwrap();
+        std::fs::write(marked.join("debug/keep/.sbh-protect"), "").unwrap();
+        std::fs::create_dir_all(busy.join("debug/__pycache__")).unwrap();
+        std::fs::write(busy.join("debug/__pycache__/fixture.pyc"), [0u8; 4096]).unwrap();
+
+        let mut config = Config::default();
+        config.scanner.root_paths = vec![root.clone()];
+        config.scanner.parallelism = 1;
+        config.scanner.min_file_age_minutes = 0;
+        config.scanner.min_rescan_interval_secs = 0;
+        config.scanner.max_scan_duty_cycle_pct = 100;
+        config.scanner.active_reference_min_size_bytes = 0;
+        config.scanner.active_reference_cache_ttl_secs = 0;
+        config.scanner.prescan_time_budget_secs = 1;
+        config.scoring.min_score = 0.0;
+        let platform: Arc<dyn Platform> = Arc::new(
+            MockPlatform::healthy_native_root()
+                .with_process_list_delay(Duration::from_millis(1200)),
+        );
+        let regret = Arc::new(SharedRegret::new(&config));
+        for _ in 0..3 {
+            regret.calibrator.lock().record(
+                "PythonCache",
+                ArtifactCertainty::Definite,
+                Outcome::Regret,
+                Instant::now(),
+            );
+        }
+        assert!(
+            regret
+                .calibrator
+                .lock()
+                .suspended("PythonCache", Instant::now())
+        );
+        let mut request = event_test_request_for_config(vec![root], &config.scanner);
+        request.pressure_level = PressureLevel::Critical;
+        request.urgency = 1.0;
+        for (passes, expected) in [(1, vec![]), (2, vec![plain])] {
+            let state = temp.path().join(format!("state-{passes}"));
+            std::fs::create_dir(&state).unwrap();
+            let (sent, reported) = run_scanner_queue_fixture(
+                &state,
+                &config,
+                config.scanner.clone(),
+                &platform,
+                vec![request.clone(); passes],
+                &regret,
+            );
+            assert!(reported);
+            assert_eq!(sent, expected, "after {passes} passes");
+        }
+    }
+
+    #[test]
+    fn inside_looks_take_the_largest_first_and_wait_between_looks() {
+        let start = Instant::now();
+        let roots = [PathBuf::from("/data/tmp"), PathBuf::from("/tmp")];
+        let mut looks = InsideLooks::default();
+        assert!(looks.ask(&roots[1], &roots[1].join("other-target"), 1, start));
+        for index in 0..100_u64 {
+            let folder = roots[0].join(format!("target-{index:02}"));
+            assert!(looks.ask(&roots[0], &folder, 100 + index, start));
+        }
+        // The smallest of a wide root give way, not those of another root.
+        assert_eq!(looks.waiting.len(), INSIDE_LOOKS_WAITING + 1);
+        assert_eq!(looks.due(&roots[1..])[0].1, roots[1].join("other-target"));
+
+        let due = looks.due(&roots[..1]);
+        assert_eq!(due.len(), INSIDE_LOOKS_PER_PASS);
+        assert_eq!(due[0], (roots[0].clone(), roots[0].join("target-99")));
+        assert!(due.iter().all(|(root, _)| *root == roots[0]));
+
+        // A pass that stops before its first look keeps every one of them.
+        assert_eq!(looks.due(&roots[..1]), due);
+        looks.begin(&due[0].1, start);
+        assert_eq!(looks.due(&roots[..1])[0], due[1]);
+        // The walk finds the folder again on every pass.
+        assert!(!looks.ask(&roots[0], &due[0].1, 199, start + Duration::from_mins(9)));
+        assert_eq!(looks.due(&roots[..1])[0], due[1]);
+        assert!(looks.ask(&roots[0], &due[0].1, 199, start + INSIDE_LOOK_RETRY));
+        assert_eq!(looks.due(&roots[..1])[0], due[0]);
+    }
+
+    #[test]
+    fn a_look_inside_may_use_what_the_pass_has_left_after_the_prescan_share() {
+        let start = Instant::now();
+        let spent = Arc::new(Mutex::new(0.0_f64));
+        let handle = Arc::clone(&spent);
+        let mut limits = PassLimits::new(
+            start,
+            start + Duration::from_mins(15),
+            Duration::from_mins(1),
+            PassCpuGuard::new(Some(8.0), start, move || Some(*handle.lock()))
+                .with_sample_interval(Duration::ZERO),
+        );
+        for (cpu_secs, sweep, look) in [
+            (3.0, None, None),
+            (5.0, Some(PassStop::PrescanCpuShare), None),
+            (9.0, Some(PassStop::Cpu), Some(PassStop::Cpu)),
+        ] {
+            *spent.lock() = cpu_secs;
+            assert_eq!(limits.shallow_stop(false), sweep, "{cpu_secs} CPU-s");
+            assert_eq!(limits.shallow_stop(true), look, "{cpu_secs} CPU-s");
+        }
     }
 
     /// trj 2026-11-13: `/data/tmp/rch/ft-dsr-qualification-1031-c91` was a
