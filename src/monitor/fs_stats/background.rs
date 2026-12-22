@@ -142,7 +142,8 @@ impl<K, V> State<K, V> {
 /// Other paths and inventory discovery cannot occupy that final slot.
 /// Normal cache churn also cannot evict a priority root's completed evidence.
 /// Requests waiting for an ordinary slot are served in admission order, so
-/// repeated refreshes of early roots cannot starve later filesystems.
+/// repeated refreshes of early roots cannot starve later filesystems. Only a
+/// pressure tick's own batch goes ahead of them.
 /// Dropping this value detaches workers; it never waits for a blocked probe.
 pub struct BoundedObserver<K, V> {
     probe: Arc<Probe<K, V>>,
@@ -187,29 +188,59 @@ where
     }
 
     fn observe_at(&self, key: &K, priority: bool, now: Instant) -> Result<Observation<V>, String> {
-        let state = self.request_at(key, priority, now)?;
-        state.entries[key].result(now, state.max_age)
-    }
-
-    /// Request a key whose result a batch will read later.
-    pub(super) fn request(&self, key: K, priority: bool) -> BatchRequest<K> {
-        let epoch = self
-            .request_at(&key, priority, Instant::now())
-            .map(|state| state.epoch.expect("request admitted to a live epoch"));
-        BatchRequest { key, epoch }
-    }
-
-    fn request_at(
-        &self,
-        key: &K,
-        priority: bool,
-        now: Instant,
-    ) -> Result<std::sync::MutexGuard<'_, State<K, V>>, String> {
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.receive_ready(now);
+        let epoch = self.admit(&mut state, key, priority, now)?;
+        self.start_waiting(&mut state, epoch, now);
+        state.entries[key].result(now, state.max_age)
+    }
+
+    /// Request a pressure tick's keys together, ahead of other queued work;
+    /// `finish_batch` reads their results.
+    ///
+    /// Only a lookup starts queued probes, so what the last one before a sleep
+    /// left behind is still first in line at the next tick. A host with more
+    /// mounts than slots lost its configured mounts behind those leftovers,
+    /// up to every other tick (trj, 2026-12-22, bd-ayby). Batch keys that an
+    /// earlier tick left queued stay ahead of this tick's new ones.
+    pub(super) fn request_batch(&self, keys: &[(K, bool)]) -> Vec<BatchRequest<K>> {
+        let now = Instant::now();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.receive_ready(now);
+        let requests = keys
+            .iter()
+            .map(|(key, priority)| BatchRequest {
+                key: key.clone(),
+                epoch: self.admit(&mut state, key, *priority, now),
+            })
+            .collect();
+        let (mut first, others): (VecDeque<K>, VecDeque<K>) = std::mem::take(&mut state.waiting)
+            .into_iter()
+            .partition(|queued| keys.iter().any(|(key, _)| key == queued));
+        first.extend(others);
+        state.waiting = first;
+        if let Some(epoch) = state.epoch {
+            self.start_waiting(&mut state, epoch, now);
+        }
+        drop(state);
+        requests
+    }
+
+    /// Queue `key` if it is due for a refresh, and return the epoch it was
+    /// admitted to. The caller starts queued work.
+    fn admit(
+        &self,
+        state: &mut State<K, V>,
+        key: &K,
+        priority: bool,
+        now: Instant,
+    ) -> Result<u64, String> {
         let Some(epoch) = state.epoch else {
             return Err("filesystem observation epoch exhausted".to_string());
         };
@@ -242,9 +273,7 @@ where
         if needs_refresh && !state.waiting.contains(key) {
             state.waiting.push_back(key.clone());
         }
-        self.start_waiting(&mut state, epoch, now);
-
-        Ok(state)
+        Ok(epoch)
     }
 
     /// Finish a batch of already requested keys. A lookup for *any* key may
@@ -252,6 +281,8 @@ where
     /// cannot distinguish a refused request from a result ready in the cache.
     /// Read every result under one lock at the same cutoff, including keys
     /// whose earlier evidence expired or whose refresh failed while waiting.
+    /// A request queued behind healthy peers is waited for like one already
+    /// running, since `/` alone can answer while they hold every slot.
     pub(super) fn finish_batch(
         &self,
         requests: &[BatchRequest<K>],
@@ -276,14 +307,26 @@ where
                 self.start_waiting(&mut state, epoch, now);
             }
             let remaining = grace.saturating_sub(now.saturating_duration_since(started));
+            // A request still queued after `start_waiting` starts as soon as
+            // a peer frees its slot. Expect that while some peer has run for
+            // less than the grace; one that has run longer is stalled.
+            let slots_turn_over = state.entries.values().any(|entry| {
+                entry.pending.as_ref().is_some_and(|probe| {
+                    !probe.priority && now.saturating_duration_since(probe.started_at) < grace
+                })
+            });
             let waiting = !remaining.is_zero()
                 && requests.iter().any(|request| {
                     state.epoch.is_some_and(|epoch| request.epoch == Ok(epoch))
                         && state.entries.get(&request.key).is_some_and(|entry| {
                             entry.current(now, state.max_age).is_none()
-                                && entry.pending.as_ref().is_some_and(|probe| {
-                                    probe.started_at >= started && Some(probe.epoch) == state.epoch
-                                })
+                                && entry.pending.as_ref().map_or_else(
+                                    || slots_turn_over && state.waiting.contains(&request.key),
+                                    |probe| {
+                                        probe.started_at >= started
+                                            && Some(probe.epoch) == state.epoch
+                                    },
+                                )
                         })
                 });
             if !waiting {
@@ -536,7 +579,7 @@ mod tests {
             4,
         );
         let started = Instant::now();
-        let ssd = observer.request("ssd".to_string(), false);
+        let mut batch = observer.request_batch(&[("ssd".to_string(), false)]);
         // Exactly the race in the old tick: the first lookup returned
         // pending, then a later path (or the metadata request on macOS)
         // received the SSD result while scheduling its own probe.
@@ -551,12 +594,132 @@ mod tests {
             assert!(Instant::now() < deadline);
             std::thread::yield_now();
         }
-        let system = observer.request("system".to_string(), true);
-        assert_eq!(observer.pending_since(&ssd.key), None);
-        let (samples, _) =
-            observer.finish_batch(&[ssd, system], started, WAIT, Duration::from_millis(1));
+        batch.extend(observer.request_batch(&[("system".to_string(), true)]));
+        assert_eq!(observer.pending_since(&batch[0].key), None);
+        let (samples, _) = observer.finish_batch(&batch, started, WAIT, Duration::from_millis(1));
         assert_eq!(samples[0].as_ref().unwrap().value, 1);
         assert_eq!(samples[1].as_ref().unwrap().value, 80);
+    }
+
+    /// trj, 2026-12-22: requests for unconfigured mounts, left queued through
+    /// a throttled tick's 30 s sleep, took all 15 ordinary slots of the next
+    /// one. The batch ended as soon as `/` answered, `/data` read as absent,
+    /// and that revoked the rch staging pass there.
+    #[test]
+    fn pressure_batch_waits_for_a_request_queued_behind_healthy_peers() {
+        let observer = BoundedObserver::new(
+            Arc::new(|key: &String| {
+                if key.starts_with("peer") {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Ok(if key == "/" { 2 } else { 80 })
+            }),
+            CACHE,
+            CACHE,
+            2,
+            16,
+        );
+        for index in 0..5 {
+            assert!(observer.observe(&format!("peer-{index}"), false).is_err());
+        }
+        let started = Instant::now();
+        let requests =
+            observer.request_batch(&[("/".to_string(), true), ("/data".to_string(), false)]);
+        assert!(
+            observer.pending_since(&requests[1].key).is_none(),
+            "the fixture must queue the configured mount"
+        );
+        let (samples, waited) =
+            observer.finish_batch(&requests, started, WAIT, Duration::from_millis(1));
+        assert_eq!(samples[0].as_ref().unwrap().value, 2);
+        let data = samples[1].as_ref().expect("queued mount was not awaited");
+        assert_eq!(data.value, 80);
+        assert!(data.collected_at >= started);
+        assert!(waited < WAIT);
+    }
+
+    /// A slot held for longer than the grace belongs to a stalled probe, and
+    /// nothing queued behind it can be expected this tick. Waiting anyway
+    /// would hold every tick for the full grace while one mount hangs.
+    #[test]
+    fn pressure_batch_waits_behind_a_blocked_peer_only_until_it_counts_as_stalled() {
+        let (resume_tx, resume_rx) = sync_channel(1);
+        let resume_rx = Mutex::new(resume_rx);
+        let observer = BoundedObserver::new(
+            Arc::new(move |key: &String| {
+                if key == "stalled" {
+                    resume_rx.lock().unwrap().recv_timeout(WAIT * 2).unwrap();
+                }
+                Ok(80)
+            }),
+            CACHE,
+            CACHE,
+            2,
+            4,
+        );
+        assert!(observer.observe(&"stalled".into(), false).is_err());
+        let batch = |grace: Duration| {
+            let started = Instant::now();
+            let requests = observer.request_batch(&[("/data".to_string(), false)]);
+            let (samples, waited) =
+                observer.finish_batch(&requests, started, grace, Duration::from_millis(1));
+            assert!(
+                samples[0]
+                    .as_ref()
+                    .unwrap_err()
+                    .contains("worker limit reached")
+            );
+            (started.elapsed(), waited)
+        };
+        // Blocked for less than the grace: worth waiting for, but only so long.
+        let (elapsed, waited) = batch(Duration::from_millis(100));
+        assert!(!waited.is_zero());
+        assert!(elapsed < WAIT, "the grace did not bound the wait");
+        // Blocked for longer than the grace: stalled, so no wait at all.
+        let mut state = observer.state.lock().unwrap();
+        let probe = state.entries.get_mut("stalled").unwrap();
+        let probe = probe.pending.as_mut().unwrap();
+        probe.started_at = probe.started_at.checked_sub(WAIT).unwrap();
+        drop(state);
+        assert_eq!(batch(WAIT).1, Duration::ZERO);
+        resume_tx.send(()).unwrap();
+        await_idle(&observer, Instant::now());
+    }
+
+    #[test]
+    fn pressure_batch_goes_ahead_of_queued_work_and_keeps_its_own_order() {
+        let (resume_tx, resume_rx) = sync_channel(1);
+        let resume_rx = Mutex::new(resume_rx);
+        let observer = BoundedObserver::new(
+            Arc::new(move |key: &String| {
+                if key == "running" {
+                    resume_rx.lock().unwrap().recv_timeout(WAIT * 2).unwrap();
+                }
+                Ok(80)
+            }),
+            CACHE,
+            CACHE,
+            2,
+            8,
+        );
+        // The last tick left `late` behind; lookups between ticks added more.
+        for key in ["running", "other-1", "late", "other-2"] {
+            assert!(observer.observe(&key.to_string(), false).is_err());
+        }
+        let batch = [("early".to_string(), false), ("late".to_string(), false)];
+        observer.request_batch(&batch);
+        assert_eq!(
+            observer.state.lock().unwrap().waiting,
+            ["late", "early", "other-1", "other-2"]
+        );
+        // The overtaken requests are still served, in their own order.
+        resume_tx.send(()).unwrap();
+        assert_eq!(await_value(&observer, "other-2", false).value, 80);
+        let state = observer.state.lock().unwrap();
+        let started = |key: &str| state.entries[key].last_attempt.unwrap();
+        assert!(started("late") <= started("early"));
+        assert!(started("early") <= started("other-1"));
+        assert!(started("other-1") <= started("other-2"));
     }
 
     #[test]
@@ -587,7 +750,7 @@ mod tests {
             .unwrap()
             .last_attempt = first.collected_at.checked_sub(CACHE);
         let started = Instant::now();
-        let request = observer.request(key, false);
+        let requests = observer.request_batch(&[(key, false)]);
         assert_eq!(
             observer.state.lock().unwrap().entries["ssd"]
                 .observation
@@ -598,7 +761,7 @@ mod tests {
         );
         await_idle(&observer, Instant::now());
         let (samples, waited) =
-            observer.finish_batch(&[request], started, WAIT, Duration::from_millis(1));
+            observer.finish_batch(&requests, started, WAIT, Duration::from_millis(1));
         assert_eq!(samples[0].as_ref().unwrap_err(), "mount disconnected");
         assert_eq!(waited, Duration::ZERO);
     }
@@ -607,12 +770,12 @@ mod tests {
     fn pressure_batch_rejects_evidence_from_a_later_generation() {
         let observer = BoundedObserver::new(Arc::new(|_: &String| Ok(80)), CACHE, CACHE, 2, 4);
         let started = Instant::now();
-        let old = observer.request("ssd".to_string(), false);
+        let old = observer.request_batch(&[("ssd".to_string(), false)]);
         await_idle(&observer, started);
         observer.set_max_age(CACHE * 2);
         let _ = await_value(&observer, "ssd", false);
         let (samples, waited) =
-            observer.finish_batch(&[old], started, WAIT, Duration::from_millis(1));
+            observer.finish_batch(&old, started, WAIT, Duration::from_millis(1));
         assert!(samples[0].as_ref().unwrap_err().contains("invalidated"));
         assert_eq!(waited, Duration::ZERO);
     }

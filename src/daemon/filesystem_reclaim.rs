@@ -4,18 +4,72 @@
 //! but only artifacts on that mount may use its pressure or forecast. The
 //! immutable admission crosses scanner queues and is renewed before mutation.
 //! It holds observations, never directory descriptors that could block eject.
+//!
+//! A catalog root has no configured ancestor. It is cleaned through the mount
+//! that holds it, which must be writable and show the pressured filesystem.
 
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering, fence};
 use std::time::{Duration, Instant};
 
 use crate::core::config::ScannerConfig;
-use crate::monitor::fs_stats::{FsStatsSample, ObservedDirectory, kernel_mount_id_for_path};
+use crate::monitor::fs_stats::{
+    FsStatsSample, ObservedDirectory, collect_background_sample, kernel_mount_id_for_path,
+};
 use crate::platform::pal::{FsStats, MountPoint, Platform};
 use crate::scanner::deletion::SkipReason;
 use crate::scanner::scoring::CandidacyScore;
 use crate::scanner::walker::{FsEntryKind, identity_for_path};
+
+/// One mount as it was observed. Authority through it ends when its owner,
+/// its directory or its place in the namespace changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ObservedMount {
+    owner: MountPoint,
+    directory: ObservedDirectory,
+    lookup: PathBuf,
+}
+
+impl ObservedMount {
+    fn of(sample: &FsStatsSample) -> Option<Self> {
+        let directory = sample.mount_directory()?;
+        let owner = sample.mount_owner();
+        (directory.original == owner.path
+            && directory.identity.kind == FsEntryKind::Directory
+            && (!cfg!(target_os = "linux") || directory.kernel_mount_id.is_some())
+            && coherent_stats(&sample.stats, &owner))
+        .then(|| Self {
+            owner,
+            directory: directory.clone(),
+            lookup: sample.resolved_mount().to_path_buf(),
+        })
+    }
+
+    fn writable(sample: &FsStatsSample) -> Option<Self> {
+        Self::of(sample).filter(|_| !sample.stats.is_readonly)
+    }
+
+    fn binding_current(&self, platform: &dyn Platform) -> bool {
+        ObservedDirectory::collect(&self.owner.path).as_ref() == Some(&self.directory)
+            && platform.mount_identity(&self.owner.path).ok().as_ref() == Some(&self.owner)
+            && platform
+                .observe_mount_lookup_path(&self.owner.path)
+                .ok()
+                .as_ref()
+                == Some(&self.lookup)
+    }
+
+    /// Native mount IDs are required on Linux, including same-device binds.
+    fn holds(&self, resolved: &Path) -> bool {
+        identity_for_path(resolved, false)
+            .is_ok_and(|identity| identity.device_id == self.directory.identity.device_id)
+            && kernel_mount_id_for_path(resolved).is_ok_and(|mount_id| {
+                mount_id == self.directory.kernel_mount_id
+                    && (!cfg!(target_os = "linux") || mount_id.is_some())
+            })
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct AdmittedRoot {
@@ -23,19 +77,42 @@ struct AdmittedRoot {
     configured: Option<ObservedDirectory>,
     lookup: PathBuf,
     owner: MountPoint,
+    /// A catalog root's own mount. A service namespace can show one
+    /// filesystem as several mounts: under `ProtectSystem=strict`, `/` is
+    /// read-only and `/home` and `/var/tmp` are separate writable mounts.
+    catalog_mount: Option<ObservedMount>,
+}
+
+/// Whether the scanner reached the catalog pass one request asked for.
+///
+/// The monitor keeps one copy and the request carries the other. The scanner's
+/// pacing can drop a request it took from the queue, and that must not cost
+/// the mount its turn.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CatalogPass(Arc<AtomicBool>);
+
+impl CatalogPass {
+    /// Asked of the monitor's copy: the request is gone and never started.
+    pub(crate) fn was_dropped(&self) -> bool {
+        if Arc::strong_count(&self.0) != 1 {
+            return false;
+        }
+        // Pairs with the release of the request's copy, which comes after its
+        // store in `start_catalog_pass`.
+        fence(Ordering::Acquire);
+        !self.0.load(Ordering::Relaxed)
+    }
 }
 
 /// A pressure observation and the already-authorized directories it may use.
 /// Resource-specific permissions remain separate and intersect this scope.
 #[derive(Debug, Clone)]
 pub struct FilesystemReclaimScope {
-    owner: MountPoint,
-    mount_directory: ObservedDirectory,
-    mount_lookup: PathBuf,
+    pressured: ObservedMount,
     roots: Vec<AdmittedRoot>,
     cross_devices: bool,
     follow_symlinks: bool,
-    catalog: bool,
+    catalog: Option<CatalogPass>,
     /// Queue admission for one automatic pressure response. This telemetry
     /// receipt never changes filesystem permission or scan pacing equality.
     reaction_start: Option<Arc<ReclaimReactionStart>>,
@@ -58,13 +135,8 @@ impl FilesystemReclaimScope {
         paths: &[PathBuf],
         roots: &[FsStatsSample],
         scanner: &ScannerConfig,
-        catalog: bool,
     ) -> Option<Self> {
-        let mount_directory = verified_mount_directory(mount)?.clone();
-        let owner = mount.mount_owner();
-        if catalog && !scanner.catalog_roots_on_pressured_device {
-            return None;
-        }
+        let pressured = ObservedMount::writable(mount)?;
         let mut admitted = Vec::new();
         for path in paths {
             let Some(sample) = observed_path(roots, path) else {
@@ -76,28 +148,22 @@ impl FilesystemReclaimScope {
             let Some(lookup) = sample.resolved_query() else {
                 continue;
             };
-            let configured = if catalog {
-                None
-            } else {
-                let Some(configured) = scanner.root_paths.iter().find_map(|root| {
-                    let configured = observed_path(roots, root)?.query_directory()?;
-                    (selected.original.starts_with(&configured.original)
-                        && selected.resolved.starts_with(&configured.resolved)
-                        && (scanner.cross_devices || same_native_mount(selected, configured)))
-                    .then(|| configured.clone())
-                }) else {
-                    continue;
-                };
-                Some(configured)
+            let Some(configured) = scanner.root_paths.iter().find_map(|root| {
+                let configured = observed_path(roots, root)?.query_directory()?;
+                (selected.original.starts_with(&configured.original)
+                    && selected.resolved.starts_with(&configured.resolved)
+                    && (scanner.cross_devices || same_native_mount(selected, configured)))
+                .then(|| configured.clone())
+            }) else {
+                continue;
             };
-            let on_mount = sample.mount_owner() == owner
-                && sample.mount_directory() == Some(&mount_directory)
-                && same_native_mount(selected, &mount_directory);
+            let on_mount = sample.mount_owner() == pressured.owner
+                && sample.mount_directory() == Some(&pressured.directory)
+                && same_native_mount(selected, &pressured.directory);
             // Cross-device scanning is traversal permission only. A root on
             // a peer filesystem cannot contribute candidates; only a real
             // ancestor can lead the walker to the observed nested mount.
-            let leads_to_mount = !catalog
-                && scanner.cross_devices
+            let leads_to_mount = scanner.cross_devices
                 && mount.resolved_mount() != lookup
                 && mount.resolved_mount().starts_with(lookup);
             if !on_mount && !leads_to_mount {
@@ -111,21 +177,128 @@ impl FilesystemReclaimScope {
             }
             admitted.push(AdmittedRoot {
                 selected: selected.clone(),
-                configured,
+                configured: Some(configured),
                 lookup: lookup.to_path_buf(),
                 owner: sample.mount_owner(),
+                catalog_mount: None,
             });
         }
         (!admitted.is_empty()).then_some(Self {
-            owner,
-            mount_directory,
-            mount_lookup: mount.resolved_mount().to_path_buf(),
+            pressured,
             roots: admitted,
             cross_devices: scanner.cross_devices,
             follow_symlinks: scanner.follow_symlinks,
-            catalog,
+            catalog: None,
             reaction_start: None,
         })
+    }
+
+    /// The pressured mount's evidence for a catalog pass. It admits no root,
+    /// so it authorizes nothing until the scanner has observed the roots
+    /// (`admit_catalog_roots`). The mount itself may be read-only here.
+    pub(crate) fn for_catalog(
+        mount: &FsStatsSample,
+        scanner: &ScannerConfig,
+        pass: CatalogPass,
+    ) -> Option<Self> {
+        if !scanner.catalog_roots_on_pressured_device {
+            return None;
+        }
+        Some(Self {
+            pressured: ObservedMount::of(mount)?,
+            roots: Vec::new(),
+            cross_devices: scanner.cross_devices,
+            follow_symlinks: scanner.follow_symlinks,
+            catalog: Some(pass),
+            reaction_start: None,
+        })
+    }
+
+    /// The scanner's pacing let this catalog pass through; its turn is spent.
+    pub(crate) fn start_catalog_pass(&self) {
+        if let Some(pass) = &self.catalog {
+            pass.0.store(true, Ordering::Release);
+        }
+    }
+
+    /// This scope for pacing comparisons, which outlive the request. Holding
+    /// the request's catalog pass there would make a dropped request look live.
+    pub(super) fn for_pacing(self: &Arc<Self>) -> Arc<Self> {
+        if self.catalog.is_none() {
+            return Arc::clone(self);
+        }
+        let mut scope = Self::clone(self);
+        scope.catalog = Some(CatalogPass::default());
+        Arc::new(scope)
+    }
+
+    /// Observe catalog roots and admit those on a writable mount of the
+    /// pressured filesystem. This is filesystem work for the scanner thread:
+    /// the monitor's observation queue lost its pressured mounts behind 245
+    /// such lookups, and their samples expired before the next tick (bd-5ktk).
+    pub(crate) fn admit_catalog_roots(
+        &mut self,
+        paths: &[PathBuf],
+        platform: &dyn Platform,
+        mut keep_going: impl FnMut() -> bool,
+    ) {
+        self.roots.clear();
+        if self.catalog.is_none() {
+            return;
+        }
+        let Some(pressured) = collect_background_sample(platform, &self.pressured.owner.path)
+            .ok()
+            .filter(|sample| self.matches_sample(sample))
+        else {
+            return;
+        };
+        for path in paths {
+            if !keep_going() {
+                return;
+            }
+            if self
+                .roots
+                .iter()
+                .any(|root| root.selected.original == *path)
+            {
+                continue;
+            }
+            if let Ok(sample) = collect_background_sample(platform, path)
+                && let Some(root) = self.catalog_root(&sample, &pressured)
+            {
+                self.roots.push(root);
+            }
+        }
+    }
+
+    fn catalog_root(
+        &self,
+        sample: &FsStatsSample,
+        pressured: &FsStatsSample,
+    ) -> Option<AdmittedRoot> {
+        let selected = sample.query_directory()?;
+        let lookup = sample.resolved_query()?;
+        let mount = ObservedMount::writable(sample)?;
+        let same_filesystem = mount.directory.identity.device_id == self.device_id()
+            && mount.owner.fs_type == self.pressured.owner.fs_type
+            && sample.same_capacity_as(pressured);
+        (selected.original.is_absolute()
+            && same_filesystem
+            && same_native_mount(selected, &mount.directory)
+            // A mount point inside a cache shows some other directory's files.
+            && lookup != mount.lookup)
+            .then(|| AdmittedRoot {
+                selected: selected.clone(),
+                configured: None,
+                lookup: lookup.to_path_buf(),
+                owner: mount.owner.clone(),
+                catalog_mount: Some(mount),
+            })
+    }
+
+    /// The mount that must hold this root's candidates.
+    fn cleanup_mount<'a>(&'a self, root: &'a AdmittedRoot) -> &'a ObservedMount {
+        root.catalog_mount.as_ref().unwrap_or(&self.pressured)
     }
 
     /// Called on this request's private scope before publication. Streamed
@@ -166,33 +339,31 @@ impl FilesystemReclaimScope {
     }
 
     pub(super) fn device_id(&self) -> u64 {
-        self.mount_directory.identity.device_id
+        self.pressured.directory.identity.device_id
     }
 
     /// The native mount whose observation admitted this cleanup.
     #[must_use]
     pub fn mount(&self) -> &Path {
-        &self.owner.path
+        &self.pressured.owner.path
     }
 
     /// A forecast must belong to the same sampled mount incarnation as the
     /// scope it will authorize, even if a replacement reuses the pathname.
     pub(crate) fn matches_sample(&self, sample: &FsStatsSample) -> bool {
-        sample.mount_owner() == self.owner
-            && sample.mount_directory() == Some(&self.mount_directory)
-            && sample.resolved_mount() == self.mount_lookup
+        sample.mount_owner() == self.pressured.owner
+            && sample.mount_directory() == Some(&self.pressured.directory)
+            && sample.resolved_mount() == self.pressured.lookup
     }
 
     /// Whether completed scans inspected the same native scope. This is a
     /// pacing comparison, never mutation authority: a replacement mount or
     /// directory invalidates old empty-pass evidence even at the same path.
     pub(super) fn same_scan_scope(&self, other: &Self) -> bool {
-        self.owner == other.owner
-            && self.mount_directory == other.mount_directory
-            && self.mount_lookup == other.mount_lookup
+        self.pressured == other.pressured
             && self.cross_devices == other.cross_devices
             && self.follow_symlinks == other.follow_symlinks
-            && self.catalog == other.catalog
+            && self.catalog.is_some() == other.catalog.is_some()
             && self.roots.len() == other.roots.len()
             && self.roots.iter().all(|root| other.roots.contains(root))
     }
@@ -214,10 +385,13 @@ impl FilesystemReclaimScope {
         self.roots
             .iter()
             .map(|root| {
-                self.mount_lookup.strip_prefix(&root.lookup).map_or_else(
-                    |_| root.selected.original.clone(),
-                    |relative| root.selected.original.join(relative),
-                )
+                self.cleanup_mount(root)
+                    .lookup
+                    .strip_prefix(&root.lookup)
+                    .map_or_else(
+                        |_| root.selected.original.clone(),
+                        |relative| root.selected.original.join(relative),
+                    )
             })
             .collect()
     }
@@ -239,10 +413,11 @@ impl FilesystemReclaimScope {
             let Some(lookup) = candidate_lookup(root, &resolved) else {
                 return false;
             };
-            (lookup.starts_with(&self.mount_lookup) && self.path_on_mount(&resolved))
+            let mount = self.cleanup_mount(root);
+            (lookup.starts_with(&mount.lookup) && mount.holds(&resolved))
                 || (self.cross_devices
-                    && lookup != self.mount_lookup
-                    && self.mount_lookup.starts_with(lookup))
+                    && lookup != mount.lookup
+                    && mount.lookup.starts_with(lookup))
         })
     }
 
@@ -255,7 +430,7 @@ impl FilesystemReclaimScope {
             return false;
         };
         if !matches!(identity.kind, FsEntryKind::File | FsEntryKind::Directory)
-            || identity.device_id != self.mount_directory.identity.device_id
+            || identity.device_id != self.device_id()
             || identity_for_path(&candidate.path, false).ok() != Some(identity)
         {
             return false;
@@ -263,30 +438,37 @@ impl FilesystemReclaimScope {
         let Ok(resolved) = std::fs::canonicalize(&candidate.path) else {
             return false;
         };
-        self.path_on_mount(&resolved)
-            && self.roots.iter().any(|root| {
-                within_selection(root, &candidate.path, &resolved)
-                    && root_binding_current(root, self.follow_symlinks)
-                    && candidate_lookup(root, &resolved)
-                        .is_some_and(|path| path.starts_with(&self.mount_lookup))
-                    && traversal_allowed(
-                        &root.selected.original,
-                        &candidate.path,
-                        self.follow_symlinks,
-                    )
-            })
+        self.roots.iter().any(|root| {
+            let mount = self.cleanup_mount(root);
+            within_selection(root, &candidate.path, &resolved)
+                && mount.holds(&resolved)
+                && root_binding_current(root, self.follow_symlinks)
+                && candidate_lookup(root, &resolved)
+                    .is_some_and(|path| path.starts_with(&mount.lookup))
+                && traversal_allowed(
+                    &root.selected.original,
+                    &candidate.path,
+                    self.follow_symlinks,
+                )
+        })
     }
 
     /// Renew the observed mount incarnation and coherent writable capacity.
     /// Missing or replaced evidence defers work without artifact failure debt.
+    /// A catalog pass writes through each root's own mount, which
+    /// `authorize_candidate` renews, so its pressured mount may be read-only.
     pub fn authorize_mount(&self, platform: &dyn Platform) -> Result<(), SkipReason> {
-        if !self.mount_binding_current(platform) {
+        let mount = &self.pressured;
+        if !mount.binding_current(platform) {
             return Err(SkipReason::PolicyChanged);
         }
         let stats = platform
-            .observe_fs_stats(&self.owner.path)
+            .observe_fs_stats(&mount.owner.path)
             .map_err(|_| SkipReason::PolicyChanged)?;
-        if !valid_stats(&stats, &self.owner) || !self.mount_binding_current(platform) {
+        if !coherent_stats(&stats, &mount.owner)
+            || (stats.is_readonly && self.catalog.is_none())
+            || !mount.binding_current(platform)
+        {
             return Err(SkipReason::PolicyChanged);
         }
         Ok(())
@@ -305,7 +487,7 @@ impl FilesystemReclaimScope {
         if !self.accepts_candidate(candidate)
             || self.cross_devices != scanner.cross_devices
             || self.follow_symlinks != scanner.follow_symlinks
-            || (self.catalog && !scanner.catalog_roots_on_pressured_device)
+            || (self.catalog.is_some() && !scanner.catalog_roots_on_pressured_device)
         {
             return Err(SkipReason::PolicyChanged);
         }
@@ -324,36 +506,28 @@ impl FilesystemReclaimScope {
         if excluded(&candidate.path, &resolved, &scanner.excluded_paths) {
             return Err(SkipReason::PolicyChanged);
         }
+        let mount = self.cleanup_mount(root);
         let owner = platform
             .mount_identity(&candidate.path)
             .map_err(|_| SkipReason::PolicyChanged)?;
         let stats = platform
             .observe_fs_stats(&candidate.path)
             .map_err(|_| SkipReason::PolicyChanged)?;
-        if owner != self.owner
-            || !valid_stats(&stats, &self.owner)
+        if owner != mount.owner
+            || !coherent_stats(&stats, &mount.owner)
+            || stats.is_readonly
             || !platform
                 .observe_mount_lookup_path(&candidate.path)
-                .is_ok_and(|path| path.starts_with(&self.mount_lookup))
-            || !self.mount_binding_current(platform)
+                .is_ok_and(|path| path.starts_with(&mount.lookup))
+            || !mount.binding_current(platform)
             || !Self::root_current(root, scanner, platform)
             || !self.accepts_candidate(candidate)
             || candidate.path.canonicalize().ok().as_ref() != Some(&resolved)
-            || platform.mount_identity(&candidate.path).ok().as_ref() != Some(&self.owner)
+            || platform.mount_identity(&candidate.path).ok().as_ref() != Some(&mount.owner)
         {
             return Err(SkipReason::PolicyChanged);
         }
         Ok(resolved)
-    }
-
-    fn mount_binding_current(&self, platform: &dyn Platform) -> bool {
-        ObservedDirectory::collect(&self.owner.path).as_ref() == Some(&self.mount_directory)
-            && platform.mount_identity(&self.owner.path).ok().as_ref() == Some(&self.owner)
-            && platform
-                .observe_mount_lookup_path(&self.owner.path)
-                .ok()
-                .as_ref()
-                == Some(&self.mount_lookup)
     }
 
     fn root_current(root: &AdmittedRoot, scanner: &ScannerConfig, platform: &dyn Platform) -> bool {
@@ -390,18 +564,9 @@ impl FilesystemReclaimScope {
                 )
         })
     }
-
-    fn path_on_mount(&self, resolved: &Path) -> bool {
-        identity_for_path(resolved, false)
-            .is_ok_and(|identity| identity.device_id == self.mount_directory.identity.device_id)
-            && kernel_mount_id_for_path(resolved).is_ok_and(|mount_id| {
-                mount_id == self.mount_directory.kernel_mount_id
-                    && (!cfg!(target_os = "linux") || mount_id.is_some())
-            })
-    }
 }
 
-fn valid_stats(stats: &FsStats, owner: &MountPoint) -> bool {
+fn coherent_stats(stats: &FsStats, owner: &MountPoint) -> bool {
     if stats.mount_point != owner.path {
         return false;
     }
@@ -409,17 +574,6 @@ fn valid_stats(stats: &FsStats, owner: &MountPoint) -> bool {
         && stats.total_bytes > 0
         && stats.free_bytes <= stats.total_bytes
         && stats.available_bytes <= stats.free_bytes
-        && !stats.is_readonly
-}
-
-fn verified_mount_directory(sample: &FsStatsSample) -> Option<&ObservedDirectory> {
-    let directory = sample.mount_directory()?;
-    let owner = sample.mount_owner();
-    (directory.original == owner.path
-        && directory.identity.kind == FsEntryKind::Directory
-        && (!cfg!(target_os = "linux") || directory.kernel_mount_id.is_some())
-        && valid_stats(&sample.stats, &owner))
-    .then_some(directory)
 }
 
 fn observed_path<'a>(samples: &'a [FsStatsSample], path: &Path) -> Option<&'a FsStatsSample> {
@@ -429,8 +583,8 @@ fn observed_path<'a>(samples: &'a [FsStatsSample], path: &Path) -> Option<&'a Fs
         };
         directory.original == path
             && directory.original.is_absolute()
-            && verified_mount_directory(sample)
-                .is_some_and(|mount| same_native_mount(directory, mount))
+            && ObservedMount::writable(sample)
+                .is_some_and(|mount| same_native_mount(directory, &mount.directory))
     })
 }
 
@@ -516,7 +670,6 @@ fn excluded(original: &Path, resolved: &Path, exclusions: &[PathBuf]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
     use std::fs;
     use std::sync::Arc;
     use std::time::Duration;
@@ -567,25 +720,36 @@ mod tests {
         }
     }
 
+    fn volume(mount: &Path, readonly: bool) -> FsStats {
+        FsStats {
+            total_bytes: 100_000,
+            free_bytes: 10_000,
+            available_bytes: 9_000,
+            fs_type: "fixture".to_string(),
+            mount_point: mount.to_path_buf(),
+            is_readonly: readonly,
+        }
+    }
+
     fn platform(root: &Path, device: &str, readonly: bool) -> Arc<dyn Platform> {
+        platform_of(device, vec![volume(root, readonly)])
+    }
+
+    fn platform_of(device: &str, volumes: Vec<FsStats>) -> Arc<dyn Platform> {
         Arc::new(MockPlatform::new(
-            vec![MountPoint {
-                path: root.to_path_buf(),
-                device: device.to_string(),
-                fs_type: "fixture".to_string(),
-                is_ram_backed: false,
-            }],
-            HashMap::from([(
-                root.to_path_buf(),
-                FsStats {
-                    total_bytes: 100_000,
-                    free_bytes: 10_000,
-                    available_bytes: 9_000,
-                    fs_type: "fixture".to_string(),
-                    mount_point: root.to_path_buf(),
-                    is_readonly: readonly,
-                },
-            )]),
+            volumes
+                .iter()
+                .map(|stats| MountPoint {
+                    path: stats.mount_point.clone(),
+                    device: device.to_string(),
+                    fs_type: stats.fs_type.clone(),
+                    is_ram_backed: false,
+                })
+                .collect(),
+            volumes
+                .into_iter()
+                .map(|stats| (stats.mount_point.clone(), stats))
+                .collect(),
             MemoryInfo {
                 total_bytes: 100_000,
                 available_bytes: 90_000,
@@ -611,15 +775,22 @@ mod tests {
         scanner: &ScannerConfig,
         catalog: bool,
     ) -> FilesystemReclaimScope {
+        let mounts = Arc::clone(&platform);
         let collector = FsStatsCollector::new(platform, Duration::ZERO);
         let mounted = collector.collect_admission_sample(mount).unwrap();
+        if catalog {
+            let mut scope =
+                FilesystemReclaimScope::for_catalog(&mounted, scanner, CatalogPass::default())
+                    .unwrap();
+            scope.admit_catalog_roots(paths, mounts.as_ref(), || true);
+            return scope;
+        }
         let samples = paths
             .iter()
             .chain(scanner.root_paths.iter())
             .map(|path| collector.collect_admission_sample(path).unwrap())
             .collect::<Vec<_>>();
-        FilesystemReclaimScope::from_observed_roots(&mounted, paths, &samples, scanner, catalog)
-            .unwrap()
+        FilesystemReclaimScope::from_observed_roots(&mounted, paths, &samples, scanner).unwrap()
     }
 
     #[test]
@@ -926,6 +1097,152 @@ mod tests {
         );
     }
 
+    /// sbh's own unit sets `ProtectSystem=strict`: `/` is read-only and each
+    /// writable path is a separate mount of the same filesystem.
+    #[test]
+    fn catalog_roots_are_cleaned_only_through_their_own_writable_mount() {
+        let temp = tempfile::tempdir().unwrap();
+        let system = temp.path().join("system");
+        let home = system.join("home");
+        let frozen = system.join("frozen");
+        let larger = system.join("larger");
+        let foreign = system.join("foreign");
+        let cache = home.join("cache");
+        let bound = home.join("bound");
+        let refused = [
+            system.join("cache"),
+            frozen.join("cache"),
+            larger.join("cache"),
+            foreign.join("cache"),
+            bound.clone(),
+            home.join("missing"),
+        ];
+        for path in refused[..5].iter().chain([&cache]) {
+            fs::create_dir_all(path).unwrap();
+        }
+        let volumes = |home_readonly| {
+            vec![
+                volume(&system, true),
+                volume(&home, home_readonly),
+                volume(&frozen, true),
+                FsStats {
+                    total_bytes: 200_000,
+                    ..volume(&larger, false)
+                },
+                FsStats {
+                    fs_type: "other".to_string(),
+                    ..volume(&foreign, false)
+                },
+                volume(&bound, false),
+            ]
+        };
+        let platform = platform_of("original", volumes(false));
+        let mut scanner = scanner(&[]);
+        scanner.catalog_roots_on_pressured_device = true;
+        let paths: Vec<_> = refused.iter().chain([&cache]).cloned().collect();
+        let mut scope = capture(Arc::clone(&platform), &system, &paths, &scanner, true);
+        assert_eq!(scope.scan_paths(), std::slice::from_ref(&cache));
+
+        let item = candidate(&cache.join("target"));
+        let authorize = |scope: &FilesystemReclaimScope, platform: &Arc<dyn Platform>| {
+            scope.authorize_candidate(&item, &scanner, platform.as_ref())
+        };
+        assert!(scope.contains_path(&cache));
+        assert_eq!(
+            authorize(&scope, &platform),
+            Ok(item.path.canonicalize().unwrap())
+        );
+        for path in &refused {
+            assert!(!scope.contains_path(path), "{}", path.display());
+        }
+
+        // The root's own mount is renewed at the mutation, not only here.
+        let remounted = platform_of("original", volumes(true));
+        assert_eq!(
+            authorize(&scope, &remounted),
+            Err(SkipReason::PolicyChanged)
+        );
+
+        // Neither a pass cut short nor a replaced pressured mount keeps an
+        // earlier admission.
+        let replaced = platform_of("replacement", volumes(false));
+        for (platform, keep_going) in [(&platform, false), (&replaced, true)] {
+            scope.admit_catalog_roots(&paths, platform.as_ref(), || keep_going);
+            assert!(scope.admitted_paths().is_empty());
+            assert!(!scope.contains_path(&cache));
+            assert!(!scope.accepts_candidate(&item));
+            assert_eq!(authorize(&scope, platform), Err(SkipReason::PolicyChanged));
+        }
+    }
+
+    /// The mounts of sbh's own unit, made by systemd: `/` is read-only and the
+    /// granted directory is another mount of the same filesystem.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires root and a live systemd manager; creates only a disposable transient unit"]
+    fn native_strict_namespace_cleans_a_cache_of_the_read_only_root_filesystem() {
+        use std::process::Command;
+
+        use crate::platform::cleanup_catalog::device_of;
+
+        const GRANTED: &str = "SBH_TEST_STRICT_NAMESPACE_GRANT";
+        const NAME: &str = "daemon::filesystem_reclaim::tests::native_strict_namespace_cleans_a_cache_of_the_read_only_root_filesystem";
+        if let Some(granted) = std::env::var_os(GRANTED) {
+            clean_a_cache_in_a_strict_namespace(Path::new(&granted));
+            return;
+        }
+        assert!(nix::unistd::geteuid().is_root(), "run this proof as root");
+        let temp = tempfile::tempdir_in("/var/tmp").unwrap();
+        assert_eq!(
+            device_of(temp.path()),
+            device_of(Path::new("/")),
+            "this proof needs /var/tmp on the root filesystem"
+        );
+        let granted = temp.path().display();
+        let output = Command::new("systemd-run")
+            .args(["--wait", "--pipe", "--collect", "--quiet"])
+            .arg(format!("--unit=sbh-catalog-{}", std::process::id()))
+            .arg("--property=Type=oneshot")
+            .arg("--property=RuntimeMaxSec=60")
+            .arg("--property=ProtectSystem=strict")
+            .arg(format!("--property=ReadWritePaths={granted}"))
+            .arg(format!("--setenv={GRANTED}={granted}"))
+            .arg("--")
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--ignored", "--nocapture"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"),
+            "the unit must run exactly one test: {output:?}"
+        );
+        assert!(temp.path().join("cache").is_dir());
+        assert!(!temp.path().join("cache/target").exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    fn clean_a_cache_in_a_strict_namespace(granted: &Path) {
+        let platform = crate::platform::pal::detect_platform().unwrap();
+        let root = collect_background_sample(platform.as_ref(), Path::new("/")).unwrap();
+        assert!(root.stats.is_readonly, "ProtectSystem=strict is missing");
+        let cache = granted.join("cache");
+        fs::create_dir(&cache).unwrap();
+        let item = candidate(&cache.join("target"));
+        let mut scanner = scanner(&[]);
+        scanner.catalog_roots_on_pressured_device = true;
+        let mut scope =
+            FilesystemReclaimScope::for_catalog(&root, &scanner, CatalogPass::default()).unwrap();
+        // `/etc` is on the read-only mount, and the grant is a mount point.
+        let paths = [PathBuf::from("/etc"), granted.to_path_buf(), cache.clone()];
+        scope.admit_catalog_roots(&paths, platform.as_ref(), || true);
+        assert_eq!(scope.scan_paths(), [cache]);
+        let authorized = scope
+            .authorize_candidate(&item, &scanner, platform.as_ref())
+            .unwrap();
+        fs::remove_dir_all(authorized).unwrap();
+    }
+
     #[test]
     fn missing_mount_or_selected_directory_evidence_grants_no_authority() {
         let temp = tempfile::tempdir().unwrap();
@@ -941,13 +1258,11 @@ mod tests {
                 &paths,
                 std::slice::from_ref(&observed),
                 &scanner,
-                false,
             )
             .is_none()
         );
         assert!(
-            FilesystemReclaimScope::from_observed_roots(&observed, &paths, &[], &scanner, false,)
-                .is_none()
+            FilesystemReclaimScope::from_observed_roots(&observed, &paths, &[], &scanner).is_none()
         );
     }
 
@@ -1028,13 +1343,13 @@ mod tests {
         let platform = platform(temp.path(), "original", false);
         let original = capture(Arc::clone(&platform), temp.path(), &paths, &scanner, false);
         let item = candidate(&temp.path().join("target"));
-        let old_id = original.mount_directory.kernel_mount_id.unwrap();
+        let old_id = original.pressured.directory.kernel_mount_id.unwrap();
         for changed in [None, Some(old_id.wrapping_add(1))] {
             let mut scope = original.clone();
-            scope.mount_directory.kernel_mount_id = changed;
+            scope.pressured.directory.kernel_mount_id = changed;
             assert_eq!(
-                scope.mount_directory.identity,
-                original.mount_directory.identity
+                scope.pressured.directory.identity,
+                original.pressured.directory.identity
             );
             assert!(!scope.contains_path(temp.path()));
             assert!(!scope.accepts_candidate(&item));
@@ -1078,14 +1393,8 @@ mod tests {
         let mounted = collector.collect_admission_sample(&mount).unwrap();
         let parent = collector.collect_admission_sample(Path::new("/")).unwrap();
         assert!(
-            FilesystemReclaimScope::from_observed_roots(
-                &mounted,
-                &paths,
-                &[parent],
-                &scanner,
-                false,
-            )
-            .is_none()
+            FilesystemReclaimScope::from_observed_roots(&mounted, &paths, &[parent], &scanner,)
+                .is_none()
         );
     }
 }

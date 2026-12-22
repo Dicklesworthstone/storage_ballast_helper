@@ -52,7 +52,7 @@ use crate::daemon::control::{
 use crate::daemon::coverage::{UncoveredMountTracker, UncoveredObservation};
 use crate::daemon::cpu_budget::{CpuBudget, MAX_TICK_YIELD, PassCpuGuard, paced_pct};
 use crate::daemon::discovery::{BootstrapDiscoverySnapshot, DiscoverySnapshot, RetainedDiscovery};
-use crate::daemon::filesystem_reclaim::FilesystemReclaimScope;
+use crate::daemon::filesystem_reclaim::{CatalogPass, FilesystemReclaimScope};
 use crate::daemon::inode_reclaim::InodeReclaimRequest;
 use crate::daemon::mount_controller::{
     IdleReason, MountController, MountControllerConfig, MountState, MountStateRecord, MountSurface,
@@ -1488,6 +1488,24 @@ impl ScanRequest {
 
     fn has_resource_reclaim(&self) -> bool {
         self.ram_reclaim.is_some() || self.inode_reclaim.is_some()
+    }
+
+    /// Observe this catalog request's roots and keep those its filesystem
+    /// scope admits. Returns whether any is left to probe.
+    fn admit_catalog_roots(
+        &mut self,
+        platform: &dyn Platform,
+        keep_going: impl FnMut() -> bool,
+    ) -> bool {
+        if let Some(scope) = self.filesystem_reclaim.as_mut() {
+            let scope = Arc::make_mut(scope);
+            scope.start_catalog_pass();
+            scope.admit_catalog_roots(&self.paths, platform, keep_going);
+            self.paths = scope.scan_paths();
+            self.catalog_roots
+                .retain(|root| self.paths.contains(&root.path));
+        }
+        !self.catalog_roots.is_empty()
     }
 
     /// Empty-pass evidence names the request's actual candidate rules.
@@ -4017,49 +4035,66 @@ fn collect_catalog_observation(
     Ok(roots)
 }
 
-/// Turn derived catalog roots into opaque candidate units for the scanner
-/// loop. Each root is probed once (allocated size, newest mtime, structural
-/// markers); roots used more recently than their rule's minimum idle age are
-/// left alone. Returns the entries and how many roots were skipped as young.
-fn catalog_walk_entries(roots: &[ExpandedCatalogRoot]) -> (Vec<WalkEntry>, usize) {
-    let now = SystemTime::now();
-    let mut entries = Vec::with_capacity(roots.len());
-    let mut skipped_young = 0usize;
-    for root in roots {
-        let Ok(std_meta) = std::fs::symlink_metadata(&root.path) else {
-            continue;
-        };
-        if !std_meta.is_dir() {
-            continue;
-        }
-        let probe = crate::scanner::walker::tree_newest_mtime(
-            &root.path,
-            CATALOG_PROBE_MAX_ENTRIES,
-            CATALOG_PROBE_MAX_DEPTH,
-        );
-        let mut metadata = crate::scanner::walker::entry_metadata(&std_meta);
-        metadata.content_size_bytes = probe.allocated_bytes.max(metadata.size_bytes);
-        metadata.tree_last_modified = probe.newest_mtime;
-        let idle = now
-            .duration_since(metadata.effective_age_timestamp())
-            .unwrap_or(Duration::ZERO);
-        if idle < root.min_age {
-            skipped_young += 1;
-            continue;
-        }
-        let confidence = root.confidence.as_name_confidence();
-        let classification = ArtifactClassification {
-            pattern_name: Cow::Borrowed(root.rule),
-            category: crate::scanner::patterns::ArtifactCategory::CacheDir,
-            name_confidence: confidence,
-            structural_confidence: confidence,
-            combined_confidence: confidence,
-        };
-        entries.push(WalkEntry {
+/// One catalog root as an opaque candidate unit.
+#[derive(Debug, Clone)]
+pub struct ProbedCatalogRoot {
+    /// What the scanner scores.
+    pub entry: WalkEntry,
+    /// Time since the newest change the bounded probe saw.
+    pub idle: Duration,
+    /// Whether the probe saw the whole tree; otherwise the size is a lower
+    /// bound.
+    pub complete: bool,
+}
+
+/// Probe one catalog root once: allocated size, newest mtime and source
+/// markers. `None` when it is no longer a directory.
+///
+/// The scanner and `sbh scan --catalog` share this, so the preview judges what
+/// a pass judges.
+#[must_use]
+pub fn probe_catalog_root(
+    root: &ExpandedCatalogRoot,
+    now: SystemTime,
+) -> Option<ProbedCatalogRoot> {
+    let std_meta = std::fs::symlink_metadata(&root.path)
+        .ok()
+        .filter(std::fs::Metadata::is_dir)?;
+    let probe = crate::scanner::walker::marked_tree_probe(
+        &root.path,
+        &std_meta,
+        true,
+        CATALOG_PROBE_MAX_ENTRIES,
+        CATALOG_PROBE_MAX_DEPTH,
+    );
+    // Nobody configured this directory, so only markers that speak against
+    // deleting it count. A cache tag does not make it go sooner.
+    let structural_signals = StructuralSignals {
+        has_git: probe.signals.has_git,
+        has_cargo_toml: probe.signals.has_cargo_toml,
+        has_package_swift: probe.signals.has_package_swift,
+        ..StructuralSignals::default()
+    };
+    let mut metadata = crate::scanner::walker::entry_metadata(&std_meta);
+    metadata.content_size_bytes = probe.allocated_bytes.max(metadata.size_bytes);
+    metadata.tree_last_modified = probe.newest_mtime;
+    let idle = now
+        .duration_since(metadata.effective_age_timestamp())
+        .unwrap_or(Duration::ZERO);
+    let confidence = root.confidence.as_name_confidence();
+    let classification = ArtifactClassification {
+        pattern_name: Cow::Borrowed(root.rule),
+        category: crate::scanner::patterns::ArtifactCategory::CacheDir,
+        name_confidence: confidence,
+        structural_confidence: confidence,
+        combined_confidence: confidence,
+    };
+    Some(ProbedCatalogRoot {
+        entry: WalkEntry {
             path: root.path.clone(),
             metadata,
             depth: 0,
-            structural_signals: probe.signals,
+            structural_signals,
             is_open: false,
             opaque_tree: Some(crate::scanner::patterns::OpaqueTreeClassification {
                 disposition: OpaqueTreeDisposition::CandidateOpaque,
@@ -4069,22 +4104,54 @@ fn catalog_walk_entries(roots: &[ExpandedCatalogRoot]) -> (Vec<WalkEntry>, usize
                 tree_last_modified: None,
                 tree_activity_incomplete: false,
             }),
-        });
+        },
+        idle,
+        complete: probe.complete,
+    })
+}
+
+/// Turn derived catalog roots into candidates for the scanner loop. Roots used
+/// more recently than their rule's minimum idle age are left alone. Returns
+/// the entries and how many roots were skipped as young. `keep_going` is asked
+/// before each root.
+fn catalog_walk_entries(
+    roots: &[ExpandedCatalogRoot],
+    mut keep_going: impl FnMut() -> bool,
+) -> (Vec<WalkEntry>, usize) {
+    let now = SystemTime::now();
+    let mut entries = Vec::with_capacity(roots.len());
+    let mut skipped_young = 0usize;
+    for root in roots {
+        if !keep_going() {
+            break;
+        }
+        let Some(probed) = probe_catalog_root(root, now) else {
+            continue;
+        };
+        if probed.idle < root.min_age {
+            skipped_young += 1;
+        } else {
+            entries.push(probed.entry);
+        }
     }
     (entries, skipped_young)
 }
 
-/// Whether a catalog scan is due for a mount: never dispatched yet, the
-/// pressure level rose since the last one, or the rescan interval elapsed.
-fn catalog_epoch_due(
-    previous: Option<(PressureLevel, Instant)>,
+/// The last catalog scan sent for a mount.
+struct CatalogEpoch {
     level: PressureLevel,
-    now: Instant,
-    rescan_interval: Duration,
-) -> bool {
-    previous.is_none_or(|(prev_level, at)| {
-        level > prev_level || now.saturating_duration_since(at) >= rescan_interval
-    })
+    sent_at: Instant,
+    pass: CatalogPass,
+}
+
+impl CatalogEpoch {
+    /// Another catalog scan is due once the pressure level rose since this
+    /// one, the rescan interval elapsed, or the scanner dropped it unstarted.
+    fn due(&self, level: PressureLevel, now: Instant, rescan_interval: Duration) -> bool {
+        level > self.level
+            || now.saturating_duration_since(self.sent_at) >= rescan_interval
+            || self.pass.was_dropped()
+    }
 }
 
 /// The daemon-wide idle reason for `state.json`: when every mount is
@@ -4881,9 +4948,9 @@ pub struct MonitoringDaemon {
     /// One post-failure inode diagnostic and its deadline waiter. Finished
     /// decisions retain occupied native worker slots until both threads exit.
     pending_state_write_diagnosis: Option<PendingStateWriteDiagnosis>,
-    /// Last catalog scan per mount: the level it was dispatched at and when.
-    /// One catalog scan per pressure epoch; a rising level re-arms it.
-    catalog_epochs: HashMap<PathBuf, (PressureLevel, Instant)>,
+    /// Last catalog scan per mount. One catalog scan per pressure epoch; a
+    /// rising level re-arms it.
+    catalog_epochs: HashMap<PathBuf, CatalogEpoch>,
     /// Mounts currently at Critical: the `emergency` event is emitted once
     /// when a mount enters Critical, not on every tick it stays there.
     emergency_mounts: HashSet<PathBuf>,
@@ -6681,6 +6748,26 @@ pub(super) const fn min_certainty_for(action: CleanupAction) -> ArtifactCertaint
         }
         CleanupAction::AnyDefiniteCandidate => ArtifactCertainty::Unclear,
     }
+}
+
+/// The mildest pressure level at which some memory row of `table` deletes a
+/// candidate of this certainty that scoring wants gone.
+#[must_use]
+pub fn mildest_deletion_level(
+    table: &BehaviorDispatchTable,
+    certainty: ArtifactCertainty,
+) -> Option<PressureLevel> {
+    use crate::daemon::policy::{BEHAVIOR_DISK_LEVELS, BEHAVIOR_MEMORY_LEVELS};
+
+    BEHAVIOR_DISK_LEVELS.into_iter().find(|disk| {
+        *disk != PressureLevel::Green
+            && BEHAVIOR_MEMORY_LEVELS.into_iter().any(|memory| {
+                let mode = table.mode_for_levels(memory, *disk);
+                behavior_allows_scan(mode)
+                    && behavior_allows_delete_dispatch(mode)
+                    && certainty >= min_certainty_for(mode.cleanup_action)
+            })
+    })
 }
 
 /// Drop candidates below the behavior cell's certainty gate. Returns the kept
@@ -10397,11 +10484,12 @@ impl MonitoringDaemon {
         // 10 s) every lookup finds its evidence expired and its refresh just
         // started, and the whole tick failed: its authority was withdrawn,
         // which revoked every target-only pass in flight, about once a minute
-        // on one Mac and every 14 s at Critical (2026-11-20). Each path's
-        // first refresh started in this tick is waited for, briefly, until it
-        // delivers. A refused probe, one still stalled from an earlier tick,
-        // and any later refresh (an immediate refresh_after restarts a failing
-        // probe on every lookup) are not.
+        // on one Mac and every 14 s at Critical (2026-11-20). These paths go
+        // ahead of probes other work left queued, and each path's first
+        // refresh in this tick is waited for, briefly, until it delivers. A
+        // probe still stalled from an earlier tick, one queued behind only
+        // such probes, and any later refresh (an immediate refresh_after
+        // restarts a failing probe on every lookup) are not.
         self.pressure_observation_recovery.begin_tick(&paths);
         let (samples, waited) =
             self.fs_collector
@@ -11642,7 +11730,7 @@ impl MonitoringDaemon {
                 && tick.ram_reclaim.is_none()
                 && tick.inode_reclaim.is_none()
             {
-                self.filesystem_reclaim_scope(&mount, &observed_root_paths, false)
+                self.filesystem_reclaim_scope(&mount, &observed_root_paths)
                     .map_or_else(Vec::new, |scope| scope.admitted_paths())
             } else {
                 Vec::new()
@@ -11925,11 +12013,7 @@ impl MonitoringDaemon {
                         if roots_here.is_empty() && !catalog.is_empty() {
                             // Catalog surface: one bounded catalog scan per
                             // pressure epoch, re-armed by a rising level.
-                            let rescan = Duration::from_secs(
-                                self.config.scanner.catalog_rescan_interval_secs.max(1),
-                            );
-                            let previous = self.catalog_epochs.get(&mount).copied();
-                            if catalog_epoch_due(previous, tick.response.level, now, rescan) {
+                            if self.catalog_scan_due(&mount, tick.response.level, now) {
                                 pending_scans.push((
                                     &tick.response,
                                     Vec::new(),
@@ -13775,14 +13859,8 @@ impl MonitoringDaemon {
         &self,
         mount: &Path,
         paths: &[PathBuf],
-        catalog: bool,
     ) -> Option<Arc<FilesystemReclaimScope>> {
-        let sample = self.fs_collector.collect_admission_sample(mount).ok()?;
-        if sample.mount_owner().path != mount {
-            // A disappeared mount may now resolve to its parent filesystem.
-            // Its old pressure response cannot authorize that parent's data.
-            return None;
-        }
+        let sample = self.mount_admission_sample(mount)?;
         let roots: Vec<_> = paths
             .iter()
             .chain(
@@ -13794,14 +13872,43 @@ impl MonitoringDaemon {
             )
             .filter_map(|root| self.fs_collector.collect_admission_sample(root).ok())
             .collect();
-        FilesystemReclaimScope::from_observed_roots(
-            &sample,
-            paths,
-            &roots,
-            &self.config.scanner,
-            catalog,
-        )
-        .map(Arc::new)
+        FilesystemReclaimScope::from_observed_roots(&sample, paths, &roots, &self.config.scanner)
+            .map(Arc::new)
+    }
+
+    /// The pressured mount's own evidence. A disappeared mount may now resolve
+    /// to its parent filesystem, and its old pressure response cannot
+    /// authorize that parent's data.
+    fn mount_admission_sample(&self, mount: &Path) -> Option<FsStatsSample> {
+        self.fs_collector
+            .collect_admission_sample(mount)
+            .ok()
+            .filter(|sample| sample.mount_owner().path == mount)
+    }
+
+    /// Whether a catalog scan is due for `mount`. Mounts that show the same
+    /// filesystem (`/` and a service's `/var/lib/sbh`) derive the same catalog
+    /// roots, so a scan sent for one of them serves the others.
+    fn catalog_scan_due(&self, mount: &Path, level: PressureLevel, now: Instant) -> bool {
+        let rescan = Duration::from_secs(self.config.scanner.catalog_rescan_interval_secs.max(1));
+        let sample_of = |mount: &Path| {
+            self.mount_monitors
+                .get(mount)
+                .and_then(|monitor| monitor.last_observation.as_ref())
+                .map(|observation| &observation.sample)
+        };
+        let own = sample_of(mount);
+        self.catalog_epochs
+            .iter()
+            .filter(|(peer, _)| {
+                peer.as_path() == mount
+                    || own.zip(sample_of(peer)).is_some_and(|(own, peer)| {
+                        own.mount_device_id().is_some()
+                            && own.mount_device_id() == peer.mount_device_id()
+                            && own.same_capacity_as(peer)
+                    })
+            })
+            .all(|(_, epoch)| epoch.due(level, now, rescan))
     }
 
     fn send_scan_request(
@@ -13836,8 +13943,7 @@ impl MonitoringDaemon {
         ram_reclaim: Option<RamReclaimRequest>,
         inode_reclaim: Option<InodeReclaimRequest>,
     ) -> Option<ScanRequest> {
-        let filesystem_reclaim =
-            self.filesystem_reclaim_scope(&response.causing_mount, paths, false)?;
+        let filesystem_reclaim = self.filesystem_reclaim_scope(&response.causing_mount, paths)?;
         let paths = filesystem_reclaim.scan_paths();
 
         // W1 planner: the bytes that bring the pressured mount back to
@@ -14016,29 +14122,34 @@ impl MonitoringDaemon {
 
     /// Dispatch a catalog-only scan: the derived roots are the request's
     /// paths and its `catalog_roots`, so the scanner probes each as one
-    /// opaque candidate unit instead of walking.
+    /// opaque candidate unit instead of walking. The request carries only the
+    /// pressured mount's evidence; the scanner observes and admits the roots
+    /// when the pass starts (`ScanRequest::admit_catalog_roots`).
     fn send_catalog_scan_request(
         &mut self,
         scan_tx: &Sender<ScanRequest>,
         scan_rx: &Receiver<ScanRequest>,
         response: &crate::monitor::pid::PressureResponse,
-        mut catalog_roots: Vec<ExpandedCatalogRoot>,
+        catalog_roots: Vec<ExpandedCatalogRoot>,
     ) {
-        let paths = catalog_roots
-            .iter()
-            .map(|root| root.path.clone())
-            .collect::<Vec<_>>();
-        let Some(filesystem_reclaim) =
-            self.filesystem_reclaim_scope(&response.causing_mount, &paths, true)
+        let now = Instant::now();
+        if !self.catalog_scan_due(&response.causing_mount, response.level, now) {
+            // Another mount of this filesystem sent it earlier in this tick.
+            return;
+        }
+        let pass = CatalogPass::default();
+        let Some(filesystem_reclaim) = self
+            .mount_admission_sample(&response.causing_mount)
+            .and_then(|sample| {
+                FilesystemReclaimScope::for_catalog(&sample, &self.config.scanner, pass.clone())
+            })
         else {
             return;
         };
-        let paths = filesystem_reclaim.scan_paths();
-        catalog_roots.retain(|root| paths.contains(&root.path));
         let request = ScanRequest {
-            paths,
+            paths: catalog_roots.iter().map(|root| root.path.clone()).collect(),
             admitted_scanner: Arc::new(self.config.scanner.clone()),
-            filesystem_reclaim: Some(filesystem_reclaim),
+            filesystem_reclaim: Some(Arc::new(filesystem_reclaim)),
             predictive_reclaim: None,
             urgency: response.urgency,
             pressure_level: response.level,
@@ -14064,7 +14175,11 @@ impl MonitoringDaemon {
         ) {
             self.catalog_epochs.insert(
                 response.causing_mount.clone(),
-                (response.level, Instant::now()),
+                CatalogEpoch {
+                    level: response.level,
+                    sent_at: now,
+                    pass,
+                },
             );
         }
     }
@@ -14700,7 +14815,7 @@ impl MonitoringDaemon {
                     continue;
                 }
                 let Some(filesystem_reclaim) =
-                    self.filesystem_reclaim_scope(&stats.mount_point, &scan_paths, false)
+                    self.filesystem_reclaim_scope(&stats.mount_point, &scan_paths)
                 else {
                     continue;
                 };
@@ -17688,6 +17803,24 @@ fn scanner_thread_main(
             event_request_templates.pass_started(&request);
         }
         let pass_started_at = Instant::now();
+        // A catalog pass can probe hundreds of trees on this thread.
+        let probe_next_catalog_root = || {
+            heartbeat.beat();
+            !shutdown.load(Ordering::Relaxed)
+        };
+        if !request.catalog_roots.is_empty() {
+            let derived = request.catalog_roots.len();
+            let admitted = request.admit_catalog_roots(platform.as_ref(), probe_next_catalog_root);
+            let refused = derived - request.catalog_roots.len();
+            if refused > 0 {
+                eprintln!(
+                    "[SBH-SCANNER] catalog scan: {refused} of {derived} root(s) are not on a writable mount of the pressured filesystem"
+                );
+            }
+            if !admitted {
+                continue;
+            }
+        }
         let selected_scanner_engine =
             SelectedScannerEngine::for_mode(current_scanner_config.engine);
         let scanner_engine_mode = selected_scanner_engine.mode();
@@ -19086,7 +19219,8 @@ fn scanner_thread_main(
         } else {
             drop(walker_config);
             drop(protection);
-            let (entries, skipped_young) = catalog_walk_entries(&request.catalog_roots);
+            let (entries, skipped_young) =
+                catalog_walk_entries(&request.catalog_roots, probe_next_catalog_root);
             let probed: HashSet<_> = entries.iter().map(|entry| &entry.path).collect();
             for omitted in request
                 .catalog_roots
@@ -24440,6 +24574,15 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn catalog_epoch(level: PressureLevel, sent_at: Instant) -> CatalogEpoch {
+        CatalogEpoch {
+            level,
+            sent_at,
+            pass: CatalogPass::default(),
+        }
+    }
+
+    #[cfg(unix)]
     #[test]
     fn retired_mount_history_is_bounded_without_forgetting_failed_observations() {
         let mut fixture = RegretDaemonFixture::new();
@@ -24463,7 +24606,7 @@ mod tests {
             daemon.last_forecast_log.insert(mount.clone(), at);
             daemon
                 .catalog_epochs
-                .insert(mount.clone(), (PressureLevel::Green, at));
+                .insert(mount.clone(), catalog_epoch(PressureLevel::Green, at));
             daemon.release_controller.on_released(&mount, 2);
             daemon.burst_stats.observe(&mount, at, 100);
             daemon
@@ -26473,8 +26616,11 @@ mod tests {
         std::fs::create_dir(&blocked).unwrap();
         let platform = disk_pressure_platform(vec![
             disk_pressure_sample("/", 1_000_000, 500_000),
-            disk_pressure_sample(&special.to_string_lossy(), 1_000_000, 1_000),
-            disk_pressure_sample(&blocked.to_string_lossy(), 1_000_000, 500_000),
+            separate_disk_pressure_sample(&special.to_string_lossy(), 1_000_000, 1_000),
+            crate::platform::pal::FsStats {
+                fs_type: "mockfs-stalled".to_string(),
+                ..disk_pressure_sample(&blocked.to_string_lossy(), 1_000_000, 500_000)
+            },
         ])
         .with_home(fixture.directory.path());
         let (started_tx, started_rx) = bounded(1);
@@ -26541,9 +26687,15 @@ mod tests {
             let nested_free = if cross_device { 1_000 } else { 500_000 };
             let platform = disk_pressure_platform(vec![
                 disk_pressure_sample("/", 1_000_000, 500_000),
-                disk_pressure_sample(&healthy.to_string_lossy(), 1_000_000, 500_000),
-                disk_pressure_sample(&blocked.to_string_lossy(), 1_000_000, 500_000),
-                disk_pressure_sample(&pressured.to_string_lossy(), 1_000_000, nested_free),
+                separate_disk_pressure_sample(&healthy.to_string_lossy(), 1_000_000, 500_000),
+                crate::platform::pal::FsStats {
+                    fs_type: "mockfs-stalled".to_string(),
+                    ..disk_pressure_sample(&blocked.to_string_lossy(), 1_000_000, 500_000)
+                },
+                crate::platform::pal::FsStats {
+                    fs_type: "mockfs-nested".to_string(),
+                    ..disk_pressure_sample(&pressured.to_string_lossy(), 1_000_000, nested_free)
+                },
             ])
             .with_home(fixture.directory.path());
             let (started_tx, started_rx) = bounded(1);
@@ -26694,6 +26846,241 @@ mod tests {
         );
         assert!(!daemon.uncovered_tracker.has_pending_round());
         assert!(!daemon.mount_controllers.contains_key(&uncovered));
+    }
+
+    /// Counts and delays every probe below `slow`, as a busy host does.
+    #[cfg(target_os = "linux")]
+    struct SlowPathPlatform {
+        inner: MockPlatform,
+        slow: PathBuf,
+        delay: Duration,
+        probed: AtomicUsize,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Platform for SlowPathPlatform {
+        fn mount_identity(&self, path: &Path) -> Result<crate::platform::pal::MountPoint> {
+            if path != self.slow && path.starts_with(&self.slow) {
+                self.probed.fetch_add(1, Ordering::SeqCst);
+                thread::sleep(self.delay);
+            }
+            self.inner.mount_identity(path)
+        }
+
+        fn fs_stats(&self, path: &Path) -> Result<crate::platform::pal::FsStats> {
+            self.inner.fs_stats(path)
+        }
+
+        fn mount_points(&self) -> Result<Vec<crate::platform::pal::MountPoint>> {
+            self.inner.mount_points()
+        }
+
+        fn is_ram_backed(&self, path: &Path) -> Result<bool> {
+            self.inner.is_ram_backed(path)
+        }
+
+        fn default_paths(&self) -> crate::platform::pal::PlatformPaths {
+            self.inner.default_paths()
+        }
+
+        fn memory_info(&self) -> Result<crate::platform::pal::MemoryInfo> {
+            self.inner.memory_info()
+        }
+
+        fn service_manager(&self) -> Box<dyn crate::platform::pal::ServiceManager> {
+            self.inner.service_manager()
+        }
+    }
+
+    /// trj, 2026-12-22: probes of mounts no root covers, left queued when the
+    /// daemon went to sleep, took every ordinary slot of the next tick. It
+    /// saw `/` alone, so the pressured `/data` lost its response for the tick
+    /// and its rch staging pass was revoked as `mount_absent` (bd-ayby).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_tick_keeps_its_configured_mount_when_uncovered_probes_are_queued() {
+        let mut fixture = RegretDaemonFixture::new();
+        let configured = fixture.directory.path().join("configured");
+        std::fs::create_dir(&configured).unwrap();
+        let total = 20 * (1_u64 << 30);
+        let mut samples = vec![
+            disk_pressure_sample("/", total, total / 2),
+            separate_disk_pressure_sample(&configured.to_string_lossy(), total, total / 10),
+        ];
+        samples.extend(
+            (0..40).map(|index| disk_pressure_sample(&format!("/queued/{index:02}"), total, total)),
+        );
+        let platform = Arc::new(SlowPathPlatform {
+            inner: disk_pressure_platform(samples),
+            slow: PathBuf::from("/queued"),
+            delay: Duration::from_millis(40),
+            probed: AtomicUsize::new(0),
+        });
+        let daemon = &mut fixture.daemon;
+        daemon.platform = Arc::clone(&platform) as Arc<dyn Platform>;
+        daemon.config.scanner.root_paths = vec![configured.clone()];
+        daemon.config.pressure.poll_interval_ms = 250;
+        daemon.config.telemetry.fs_cache_ttl_ms = 5;
+        daemon.enable_background_filesystem_observations();
+        let max_age = MonitoringDaemon::filesystem_observation_max_age(&daemon.config);
+        let observed = |daemon: &MonitoringDaemon| {
+            daemon
+                .mount_responses
+                .iter()
+                .any(|tick| tick.filesystem_response.causing_mount == configured)
+        };
+        // The first probes started before any tick, so no tick waits for them.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !observed(daemon) {
+            assert!(Instant::now() < deadline, "the mount was never observed");
+            thread::sleep(Duration::from_millis(5));
+            let _ = daemon.check_pressure();
+        }
+
+        for _ in 0..3 {
+            // The tick's own round of uncovered mounts: more than there are
+            // slots, and nothing starts the rest while the daemon sleeps.
+            let before = platform.probed.load(Ordering::SeqCst);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            daemon.uncovered_tracker.invalidate();
+            while platform.probed.load(Ordering::SeqCst) == before {
+                assert!(Instant::now() < deadline, "no uncovered mount was probed");
+                daemon.refresh_uncovered_levels(Instant::now());
+                thread::sleep(Duration::from_millis(5));
+            }
+            thread::sleep(max_age * 2);
+            let started = platform.probed.load(Ordering::SeqCst) - before;
+            assert!(started < 40, "the fixture must leave probes queued");
+
+            daemon.check_pressure().expect("fresh observations");
+            assert!(
+                observed(daemon),
+                "the configured mount was lost behind queued probes"
+            );
+            assert!(daemon.pressure_sample_wait < PRESSURE_SAMPLE_GRACE);
+        }
+    }
+
+    /// trj, 2026-12-22: `/` was in Reclaim with 245 catalog roots and never
+    /// scanned one. Its daemon sees `/` read-only and `/home` as a separate
+    /// writable mount, and each tick queued all 245 lookups in front of the
+    /// next tick's own mounts (bd-5ktk).
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn one_tick_sends_a_read_only_mounts_catalog_pass_and_queues_no_root_probe() {
+        let mut fixture = RegretDaemonFixture::new();
+        let system = fixture.directory.path().join("system");
+        let home = system.join("home");
+        let state = system.join("state");
+        let caches: Vec<_> = (0..40)
+            .map(|index| home.join(format!("cache-{index:02}")))
+            .collect();
+        for directory in caches.iter().chain([&state]) {
+            std::fs::create_dir_all(directory).unwrap();
+        }
+        let volume = |mount: &Path| {
+            separate_disk_pressure_sample(&mount.to_string_lossy(), 1_000_000, 100_000)
+        };
+        let platform = Arc::new(SlowPathPlatform {
+            inner: disk_pressure_platform(vec![
+                disk_pressure_sample("/", 1_000_000, 900_000),
+                crate::platform::pal::FsStats {
+                    is_readonly: true,
+                    ..volume(&system)
+                },
+                volume(&home),
+                volume(&state),
+            ]),
+            slow: home,
+            delay: Duration::from_millis(1),
+            probed: AtomicUsize::new(0),
+        });
+        let daemon = &mut fixture.daemon;
+        daemon.platform = Arc::clone(&platform) as Arc<dyn Platform>;
+        daemon.config.scanner.excluded_paths.clear();
+        daemon.config.scanner.protected_paths.clear();
+        daemon.config.scanner.catalog_roots_on_pressured_device = true;
+        daemon.config.scanner.quarantine_enabled = false;
+        daemon.enable_background_filesystem_observations();
+        let catalog: Vec<_> = caches
+            .iter()
+            .map(|path| ExpandedCatalogRoot {
+                path: path.clone(),
+                rule: "fixture-cache",
+                confidence: cleanup_catalog::CleanupConfidence::Definite,
+                min_age: Duration::from_hours(1),
+            })
+            .collect();
+        // The fixture supplies the catalog; the pressure observations stay
+        // on the background workers, as in production.
+        daemon.catalog_observer = None;
+        for mount in [&system, &state] {
+            daemon
+                .catalog_root_cache
+                .insert(mount.clone(), (Instant::now(), catalog.clone()));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let sample = loop {
+                if let Ok(sample) = daemon.fs_collector.collect_admission_sample(mount) {
+                    break sample;
+                }
+                assert!(Instant::now() < deadline, "the mount was never observed");
+                thread::sleep(Duration::from_millis(5));
+            };
+            daemon
+                .mount_monitors
+                .entry(mount.clone())
+                .or_insert_with(|| MountMonitor::new(&daemon.config))
+                .observe_filesystem(sample, &daemon.config);
+        }
+        daemon.behavior_state.mode = mock_behavior_mode(
+            ScanAggressiveness::Aggressive,
+            CleanupAction::AnyDefiniteCandidate,
+            BallastAction::None,
+            NotificationPriority::Low,
+        );
+        let ticks = [&system, &state].map(|mount| quarantine_tick(PressureLevel::Critical, mount));
+        let (scan_tx, scan_rx) = bounded(SCANNER_CHANNEL_CAP);
+        let (del_tx, _del_rx) = bounded(4);
+        daemon.mount_responses = ticks.to_vec();
+        daemon.handle_pressure(&ticks[0].response, &scan_tx, &scan_rx, &del_tx);
+
+        let mut request = scan_rx
+            .try_recv()
+            .expect("the first tick must send the catalog pass");
+        assert!(
+            scan_rx.is_empty(),
+            "two mounts of one filesystem share one catalog pass",
+        );
+        assert_eq!(request.paths, caches);
+        assert_eq!(
+            platform.probed.load(Ordering::SeqCst),
+            0,
+            "no catalog root may join the pressure observations",
+        );
+        assert!(
+            !request.permits_reclaim_path(&caches[0]),
+            "a root nobody observed has no authority",
+        );
+
+        // The scanner's pacing drops the request: the next tick sends it again.
+        let level = PressureLevel::Critical;
+        assert!(!daemon.catalog_scan_due(&system, level, Instant::now()));
+        drop(request);
+        assert!(daemon.catalog_scan_due(&system, level, Instant::now()));
+        daemon.mount_responses = ticks.to_vec();
+        daemon.handle_pressure(&ticks[0].response, &scan_tx, &scan_rx, &del_tx);
+        request = scan_rx.try_recv().expect("a dropped pass is still due");
+
+        // The scanner starts it: the roots are observed there, on `/home`.
+        assert!(request.admit_catalog_roots(platform.as_ref(), || true));
+        assert_eq!(request.paths, caches);
+        assert_eq!(request.catalog_roots, catalog);
+        assert!(request.permits_reclaim_path(&caches[0]));
+        drop(request);
+        for mount in [&system, &state] {
+            assert!(!daemon.catalog_scan_due(mount, level, Instant::now()));
+        }
     }
 
     #[cfg(unix)]
@@ -30271,7 +30658,6 @@ mod tests {
             &scanner.root_paths,
             std::slice::from_ref(&sample),
             &scanner,
-            false,
         )
         .unwrap();
         scope.start_reaction(started_at, Duration::from_secs(5));
@@ -30874,7 +31260,7 @@ mod tests {
         daemon.platform = Arc::new(
             disk_pressure_platform(vec![
                 disk_pressure_sample("/", 1_000_000, 900_000),
-                disk_pressure_sample(&mount.to_string_lossy(), 1_000_000, 300_000),
+                separate_disk_pressure_sample(&mount.to_string_lossy(), 1_000_000, 300_000),
             ])
             .with_home(fixture.directory.path()),
         );
@@ -30925,7 +31311,7 @@ mod tests {
         daemon.target_tier.update_config(&daemon.config.scanner);
         daemon.platform = Arc::new(disk_pressure_platform(vec![
             disk_pressure_sample("/", 1_000_000, 900_000),
-            disk_pressure_sample(&mount.to_string_lossy(), 1_000_000, 1_000),
+            separate_disk_pressure_sample(&mount.to_string_lossy(), 1_000_000, 1_000),
         ]));
         daemon.enable_background_filesystem_observations();
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -31880,8 +32266,11 @@ mod tests {
         daemon.platform = Arc::new(RecoveryPlatform {
             inner: disk_pressure_platform(vec![
                 disk_pressure_sample("/", 1_000_000, 900_000),
-                disk_pressure_sample(&healthy.to_string_lossy(), 1_000_000, 1_000),
-                disk_pressure_sample(&blocked.to_string_lossy(), 1_000_000, 1_000),
+                separate_disk_pressure_sample(&healthy.to_string_lossy(), 1_000_000, 1_000),
+                crate::platform::pal::FsStats {
+                    fs_type: "mockfs-stalled".to_string(),
+                    ..disk_pressure_sample(&blocked.to_string_lossy(), 1_000_000, 1_000)
+                },
             ])
             .with_home(fixture.directory.path()),
             control: thread::current().id(),
@@ -35512,7 +35901,7 @@ mod tests {
         daemon.pending_recovery.insert(mount.clone());
         daemon
             .catalog_epochs
-            .insert(mount.clone(), (PressureLevel::Red, start));
+            .insert(mount.clone(), catalog_epoch(PressureLevel::Red, start));
         daemon
             .release_controller
             .set_release_efficiency(&mount, 0.2);
@@ -48772,10 +49161,28 @@ mod tests {
         };
         let shallow = make_target(&root.join("shallow"));
         let deep = make_target(&root.join("deep/one/two/three"));
-        let catalog = root.join("ordinary-data");
+        // As under `ProtectSystem=strict`: the pressured mount is read-only and
+        // the catalog root is on another, writable mount of its filesystem.
+        let system = temp.path().join("system");
+        let home = system.join("home");
+        let catalog = home.join("ordinary-data");
+        let elsewhere = root.join("ordinary-data");
         std::fs::create_dir_all(&catalog).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let volume = |mount: &Path| {
+            separate_disk_pressure_sample(&mount.to_string_lossy(), 1_000_000, 100_000)
+        };
+        let platform: Arc<dyn Platform> = Arc::new(disk_pressure_platform(vec![
+            disk_pressure_sample("/", 1_000_000_000_000, 500_000_000_000),
+            crate::platform::pal::FsStats {
+                is_readonly: true,
+                ..volume(&system)
+            },
+            volume(&home),
+        ]));
 
         let mut config = Config::default();
+        config.scanner.catalog_roots_on_pressured_device = true;
         config.scanner.engine = ScannerEngineMode::V2;
         config.scanner.root_paths = vec![root.clone()];
         config.scanner.parallelism = 1;
@@ -48808,7 +49215,6 @@ mod tests {
         .unwrap();
         let scoring = Arc::new(RwLock::new(config.scoring.clone()));
         let scanner = Arc::new(RwLock::new(config.scanner.clone()));
-        let platform: Arc<dyn Platform> = Arc::new(MockPlatform::healthy());
         let executor_config = Arc::new(SharedExecutorConfig::new(
             false,
             10,
@@ -48913,13 +49319,28 @@ mod tests {
 
                 executor_config.set_scan_posture(ScanAggressiveness::DefiniteOnly);
                 let mut catalog_request = request_for(PressureLevel::Yellow);
-                catalog_request.paths = vec![catalog.clone()];
-                catalog_request.catalog_roots = vec![ExpandedCatalogRoot {
-                    path: catalog.clone(),
-                    rule: "test-catalog-cache",
-                    confidence: cleanup_catalog::CleanupConfidence::Definite,
-                    min_age: Duration::MAX,
-                }];
+                // The second root is on `/`, so the pass must leave it out.
+                catalog_request.paths = vec![catalog.clone(), elsewhere.clone()];
+                catalog_request.catalog_roots = catalog_request
+                    .paths
+                    .iter()
+                    .map(|path| ExpandedCatalogRoot {
+                        path: path.clone(),
+                        rule: "test-catalog-cache",
+                        confidence: cleanup_catalog::CleanupConfidence::Definite,
+                        min_age: Duration::MAX,
+                    })
+                    .collect();
+                let pressured =
+                    crate::monitor::fs_stats::collect_background_sample(platform.as_ref(), &system)
+                        .map_err(|error| error.to_string())?;
+                catalog_request.filesystem_reclaim = FilesystemReclaimScope::for_catalog(
+                    &pressured,
+                    &config.scanner,
+                    CatalogPass::default(),
+                )
+                .map(Arc::new);
+                assert!(catalog_request.filesystem_reclaim.is_some());
                 send(catalog_request)?;
                 let catalog_report = report()?;
                 Ok((
@@ -57133,7 +57554,6 @@ cat plan.json
                 &paths,
                 std::slice::from_ref(&sample),
                 config,
-                false,
             )
             .unwrap(),
         )
@@ -57764,37 +58184,24 @@ cat plan.json
     fn catalog_epoch_is_due_once_per_level_and_after_the_interval() {
         let now = Instant::now();
         let interval = Duration::from_mins(15);
-        assert!(catalog_epoch_due(
-            None,
-            PressureLevel::Orange,
-            now,
-            interval
-        ));
-        let dispatched = Some((PressureLevel::Orange, now));
-        assert!(!catalog_epoch_due(
-            dispatched,
-            PressureLevel::Orange,
-            now + Duration::from_secs(10),
-            interval
-        ));
-        assert!(!catalog_epoch_due(
-            dispatched,
-            PressureLevel::Yellow,
-            now + Duration::from_secs(10),
-            interval
-        ));
-        assert!(catalog_epoch_due(
-            dispatched,
-            PressureLevel::Red,
-            now + Duration::from_secs(10),
-            interval
-        ));
-        assert!(catalog_epoch_due(
-            dispatched,
-            PressureLevel::Orange,
-            now + interval,
-            interval
-        ));
+        let soon = now + Duration::from_secs(10);
+        let pass = CatalogPass::default();
+        // The request's copy: the scan is still queued or running.
+        let request = pass.clone();
+        let sent = CatalogEpoch {
+            level: PressureLevel::Orange,
+            sent_at: now,
+            pass,
+        };
+        assert!(!sent.due(PressureLevel::Orange, soon, interval));
+        assert!(!sent.due(PressureLevel::Yellow, soon, interval));
+        assert!(sent.due(PressureLevel::Red, soon, interval));
+        assert!(sent.due(PressureLevel::Orange, now + interval, interval));
+        drop(request);
+        assert!(
+            sent.due(PressureLevel::Orange, soon, interval),
+            "a scan the scanner dropped unstarted is due again",
+        );
     }
 
     #[test]
@@ -58930,7 +59337,7 @@ cat plan.json
         let _ = rx.recv().unwrap();
         daemon.send_catalog_scan_request(&tx, &rx, &response, catalog.clone());
         assert_eq!(
-            daemon.catalog_epochs[&response.causing_mount].0,
+            daemon.catalog_epochs[&response.causing_mount].level,
             PressureLevel::Orange,
         );
         assert!(

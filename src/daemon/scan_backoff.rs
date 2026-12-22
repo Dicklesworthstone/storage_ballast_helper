@@ -101,7 +101,10 @@ impl ScanScope {
         Self {
             paths,
             catalog_roots,
-            filesystem: request.filesystem_reclaim.clone(),
+            filesystem: request
+                .filesystem_reclaim
+                .as_ref()
+                .map(FilesystemReclaimScope::for_pacing),
             ram: request.ram_reclaim.clone(),
             inodes: request.inode_reclaim.clone(),
             predictive_floor: request

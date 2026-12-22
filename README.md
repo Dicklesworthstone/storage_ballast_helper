@@ -1133,6 +1133,9 @@ Operator automation can override configuration via environment variables. These 
 | `SBH_TEST_SYSTEMCTL_CALLS` | test | Fixture log where the isolated systemd installer test records its stub systemctl calls |
 | `SBH_RCH_BIND_PARENT_MOUNT_NAMESPACE` | test | Parent mount namespace that the Linux RCH bind test must leave before mounting its fixture |
 | `SBH_TEST_MOUNT_PARENT` | test | Parent mount namespace checked by isolated Linux relocation and quarantine tests |
+| `SBH_TEST_STRICT_NAMESPACE_GRANT` | test | Writable fixture directory of the root-only test that cleans a cache under a strict systemd namespace |
+| `SBH_BTRFS_TEST_ROOT` | test | Disposable Btrfs mount the root-only native tests write to |
+| `SBH_BTRFS_TEST_IMAGE` | test | Image file behind `SBH_BTRFS_TEST_ROOT`, which the cold-walk test mounts again to drop cached inodes |
 <!-- sbh-docs:end -->
 
 ## Architecture
@@ -1181,7 +1184,10 @@ completed observations without waiting for native filesystem calls. The
 16-worker budget reserves one slot for `/`; mount inventory and optional APFS
 metadata refresh use independent jobs. Catalog discovery has a separate
 four-worker budget, so reading user homes or cache directories cannot block
-pressure-response dispatch. A blocked worker keeps its slot across reloads;
+pressure-response dispatch. The scanner observes the catalog's directories
+itself when their pass starts, so hundreds of them cannot crowd a mount's
+pressure observation out of these workers. A blocked worker keeps its slot
+across reloads;
 reloading cannot create an unbounded succession of replacement threads.
 RAM log-fallback eligibility also runs on a bounded worker. Pending or expired
 guard evidence keeps mirroring disabled, and the logger retains its separate
@@ -1270,8 +1276,14 @@ scope or replace weaker automatic work. Accepted operator and configuration
 requests stay queued, and distinct emergencies of equal severity retain their
 turns. Refreshes preserve queue position without merging cleanup paths or byte,
 inode and swap allowances. Among equally pressured mounts, a mount that could
-not obtain a queue slot runs ahead of repeatedly admitted peers. A rejected
-catalog request remains due for retry instead of consuming its scan epoch.
+not obtain a queue slot runs ahead of repeatedly admitted peers. A catalog
+request that the queue rejects, or that scan pacing drops before it starts,
+remains due for retry instead of consuming its scan epoch.
+
+A catalog directory is cleaned only through its own writable mount, which must
+show the pressured filesystem. This is what lets catalog cleanup relieve `/`
+under the generated systemd unit, where `/` itself is read-only and `/home`,
+`/root` and `/var/tmp` are separate mounts of it.
 
 An empty scan's idle backoff belongs to the resource it examined. If a mount
 switches between byte, inode, and swap pressure, its next actionable observation
@@ -3181,8 +3193,9 @@ The generated systemd unit file includes several layers of hardening:
 This keeps `sbh` at background priority. System-scope systemd units also add a cgroup CPU quota; v2 adds in-process scan budgeting so a relaxed or stale service override does not make the scanner unbounded.
 
 **Security sandboxing (system scope only):**
-- `ProtectSystem=strict` — mounts the entire filesystem read-only except explicitly allowed paths
-- `ReadWritePaths=` — only the data directory and watched paths are writable
+- `ProtectSystem=strict` — mounts the filesystem read-only except the paths below
+- `ReadWritePaths=` — the data directory and watched paths are writable
+- `ProtectHome=false` — `/home`, `/root` and `/run/user` stay writable too, so caches in home directories can be cleaned
 - `NoNewPrivileges=true` — prevents privilege escalation via setuid/setgid binaries
 - `ProtectKernelTunables=true` — blocks writes to `/proc/sys`, `/sys`
 - `ProtectControlGroups=true` — prevents cgroup manipulation

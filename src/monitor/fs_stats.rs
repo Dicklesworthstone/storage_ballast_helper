@@ -405,14 +405,13 @@ impl FsStatsCollector {
             );
         };
         let started = Instant::now();
-        let requests: Vec<_> = paths
+        let keys: Vec<_> = paths
             .iter()
-            .map(|path| {
-                background.request(ProbeRequest::Filesystem(path.clone()), is_system_root(path))
-            })
+            .map(|path| (ProbeRequest::Filesystem(path.clone()), is_system_root(path)))
             .collect();
+        let requests = background.request_batch(&keys);
         if self.platform.has_capacity_metadata() {
-            background.request(ProbeRequest::CapacityMetadata, false);
+            let _ = background.observe(&ProbeRequest::CapacityMetadata, false);
         }
         let (results, waited) = background.finish_batch(&requests, started, grace, poll);
         (
@@ -732,7 +731,12 @@ fn is_system_root(path: &Path) -> bool {
     path == Path::new("/")
 }
 
-fn collect_background_sample(platform: &dyn Platform, path: &Path) -> Result<FsStatsSample> {
+/// Collect one complete sample on the calling thread. It can block on a stuck
+/// filesystem, so only observation workers and the scanner thread call it.
+pub(crate) fn collect_background_sample(
+    platform: &dyn Platform,
+    path: &Path,
+) -> Result<FsStatsSample> {
     let collected_at = Instant::now();
     let resolved_query = platform.observe_mount_lookup_path(path)?;
     let query_directory = ObservedDirectory::collect(path);

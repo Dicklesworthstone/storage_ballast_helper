@@ -668,52 +668,123 @@ fn check_control_overlap(path: &Path, protected: &Path, subtree: bool) -> io::Re
 }
 
 fn check_active(path: &Path, own_fd: i32, platform: &dyn Platform) -> io::Result<()> {
-    let open = platform.open_files_under(path).map_err(other)?;
-    if !open.complete {
-        return Err(io::Error::other("open-file inspection was incomplete"));
-    }
-    // Exempt ONLY this pinned descriptor, not every file owned by this PID.
-    // stdout redirected into an input file must still veto compression.
-    if open
-        .files
-        .iter()
-        .any(|item| foreign_reference(item.pid, item.fd, own_fd))
-    {
-        return Err(io::Error::other("file has active open references"));
-    }
-    let executables = platform.executables_under(path).map_err(other)?;
-    if !executables.complete || !executables.processes.is_empty() {
-        return Err(io::Error::other(
-            "executable inspection incomplete or file is executing",
-        ));
-    }
-    // A scanner's cached absence verdict cannot admit a rewrite. A fresh
-    // query shares only sweep serialization and conservative failure backoff;
-    // contention is retried briefly before it vetoes the file.
-    let mut mapped = platform.mmap_regions_under_fresh(path);
-    for _ in 0..MMAP_RETRIES {
-        if mapped.is_ok() {
-            break;
+    let mut retries = INSPECTION_RETRIES;
+    inspect_until_complete(&mut retries, || {
+        let open = match platform.open_files_under(path) {
+            Ok(open) => open,
+            Err(error) => return Inspection::Incomplete(error.to_string()),
+        };
+        // Exempt ONLY this pinned descriptor, not every file owned by this
+        // PID. stdout redirected into an input file must still veto
+        // compression.
+        if let Some(item) = open
+            .files
+            .iter()
+            .find(|item| foreign_reference(item.pid, item.fd, own_fd))
+        {
+            return Inspection::InUse(format!(
+                "file has active open references (pid {})",
+                item.pid
+            ));
         }
-        std::thread::sleep(MMAP_RETRY_WAIT);
-        mapped = platform.mmap_regions_under_fresh(path);
-    }
-    if !mapped.map_err(other)?.is_empty() {
-        return Err(io::Error::other("file has active memory mappings"));
-    }
-    let (build_directories, build_complete) = platform.build_directories_in_use_checked();
-    if !build_complete {
-        return Err(io::Error::other(
+        Inspection::clear_if(
+            open.complete,
+            "open-file inspection was incomplete",
+            open.incomplete_reason.as_deref(),
+        )
+    })?;
+    inspect_until_complete(&mut retries, || {
+        let executables = match platform.executables_under(path) {
+            Ok(executables) => executables,
+            Err(error) => return Inspection::Incomplete(error.to_string()),
+        };
+        if let Some(process) = executables.processes.first() {
+            return Inspection::InUse(format!(
+                "file is executing (pid {} {})",
+                process.pid, process.name
+            ));
+        }
+        Inspection::clear_if(
+            executables.complete,
+            "executable inspection was incomplete",
+            executables.incomplete_reason.as_deref(),
+        )
+    })?;
+    // A scanner's cached absence verdict cannot admit a rewrite. A fresh
+    // query shares only sweep serialization and conservative failure backoff.
+    inspect_until_complete(&mut retries, || {
+        match platform.mmap_regions_under_fresh(path) {
+            Ok(mapped) if mapped.is_empty() => Inspection::Clear,
+            Ok(_) => Inspection::InUse("file has active memory mappings".into()),
+            Err(error) => Inspection::Incomplete(error.to_string()),
+        }
+    })?;
+    inspect_until_complete(&mut retries, || {
+        let (build_directories, complete) = platform.build_directories_in_use_checked();
+        if build_directories
+            .iter()
+            .any(|(_, root)| path.starts_with(root))
+        {
+            return Inspection::InUse("file is inside an active build directory".into());
+        }
+        Inspection::clear_if(
+            complete,
             "active build-directory inspection was incomplete",
-        ));
+            None,
+        )
+    })
+}
+
+/// What one whole-host process query showed about the file.
+enum Inspection {
+    /// Every process was accounted for and none uses the file.
+    Clear,
+    /// A process uses the file, whatever else the query missed.
+    InUse(String),
+    /// Some process could not be accounted for.
+    Incomplete(String),
+    /// As `Incomplete`, with the process named.
+    Unproven(String),
+}
+
+impl Inspection {
+    fn clear_if(complete: bool, incomplete: &str, reason: Option<&str>) -> Self {
+        match (complete, reason) {
+            (true, _) => Self::Clear,
+            (false, None) => Self::Incomplete(incomplete.into()),
+            (false, Some(reason)) => Self::Unproven(format!("{incomplete}: {reason}")),
+        }
     }
-    if build_directories
-        .iter()
-        .any(|(_, root)| path.starts_with(root))
-    {
-        return Err(io::Error::other("file is inside an active build directory"));
+}
+
+/// Repeat a whole-host process query until it accounts for every process.
+///
+/// One process starting or exiting mid-query leaves it incomplete: 1 of 30
+/// previews of an idle file on ts2 (2026-12-22). A rewrite repeats these
+/// queries every few seconds, so at that rate one lasting minutes usually
+/// stopped part-way. The queries of one check share `retries`, which bounds
+/// its wait. A query that never completes still refuses the file, and one
+/// that misses the same named process twice running (another user's, for a
+/// caller without root) refuses it at once.
+fn inspect_until_complete(
+    retries: &mut u32,
+    mut query: impl FnMut() -> Inspection,
+) -> io::Result<()> {
+    let mut last_unproven = None;
+    loop {
+        let (reason, unproven) = match query() {
+            Inspection::Clear => return Ok(()),
+            Inspection::InUse(reason) => return Err(io::Error::other(reason)),
+            Inspection::Incomplete(reason) => (reason, None),
+            Inspection::Unproven(reason) => (reason.clone(), Some(reason)),
+        };
+        if *retries == 0 || (unproven.is_some() && unproven == last_unproven) {
+            return Err(io::Error::other(reason));
+        }
+        last_unproven = unproven;
+        *retries -= 1;
+        std::thread::sleep(INSPECTION_RETRY_WAIT);
     }
-    Ok(())
 }
 
 fn foreign_reference(pid: i32, fd: Option<i32>, own_fd: i32) -> bool {
@@ -765,9 +836,10 @@ fn verify_path(path: &Path, file: &File, expected: FileStamp) -> io::Result<()> 
 /// Shortest gap between two open-file, executable and mapping checks of the
 /// file being rewritten.
 const ACTIVE_RECHECK_INTERVAL: Duration = Duration::from_secs(5);
-/// Retries of a mapping query that came back incomplete, and the wait between.
-const MMAP_RETRIES: u32 = 10;
-const MMAP_RETRY_WAIT: Duration = Duration::from_millis(500);
+/// Repeats one activity check may spend on incomplete process queries, and the
+/// wait before each.
+const INSPECTION_RETRIES: u32 = 10;
+const INSPECTION_RETRY_WAIT: Duration = Duration::from_millis(if cfg!(test) { 1 } else { 500 });
 
 /// Time a started file gets to be hashed, rewritten and hashed again: a minute
 /// plus 4 MiB/s (idle I/O priority on a loaded disk), at most an hour.

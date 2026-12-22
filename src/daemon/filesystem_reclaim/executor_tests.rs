@@ -44,7 +44,6 @@ impl Fixture {
                 std::slice::from_ref(&root),
                 &[root_sample],
                 &scanner,
-                false,
             )
             .expect("complete observed mount and root must admit a scope"),
         );
@@ -296,7 +295,6 @@ fn one_traversal_root_preserves_distinct_filesystem_queue_and_event_scopes() {
                 std::slice::from_ref(&fixture.root),
                 std::slice::from_ref(&root_sample),
                 &scanner,
-                false,
             )
             .expect("a cross-device parent may lead to its mounted child"),
         )

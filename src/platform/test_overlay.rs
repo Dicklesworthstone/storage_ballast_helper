@@ -927,10 +927,7 @@ mod tests {
             }
             fn executables_under_roots(&self, roots: &[PathBuf]) -> Result<ExecutablesResult> {
                 self.batch("executables", roots);
-                Ok(ExecutablesResult {
-                    processes: Vec::new(),
-                    complete: false,
-                })
+                Ok(ExecutablesResult::incomplete(Vec::new()))
             }
             fn mmap_regions_under(&self, _: &Path) -> Result<Vec<MappedRegion>> {
                 panic!("batch mapping scope must not be split")

@@ -4,6 +4,74 @@ All notable changes to `storage_ballast_helper` (`sbh`) are documented here.
 
 Versions with published GitHub Release assets are marked **[release]**. Versions without that marker were tagged or referenced in commit messages but not published as GitHub Releases. `scripts/changelog_check.sh --all` audits the markers against GitHub, and `scripts/dsr_release.sh publish` refuses to publish a tag that has no section here. Commit links point to the canonical repository at `https://github.com/Dicklesworthstone/storage_ballast_helper`.
 
+## Unreleased
+
+**Before upgrading:** catalog cleanup of `/` works again on hosts that run
+sbh's systemd unit. The option is on by default. If `/` is under pressure and no
+scan root is on it, sbh now deletes old cache directories there: from Orange
+`/var/tmp/*` idle for 7 days, and from Red also any `~/.cache/*` idle for 14
+days. `sbh scan --catalog /` lists each one with its level, and
+`scanner.catalog_roots_on_pressured_device = false` turns the cleanup off.
+
+### Added
+
+- **`sbh doctor --system` warns about a btrfs volume that is about to stall**
+  (bd-qwsc). With `dynamic_reclaim` on and under 10 GiB unallocated, the kernel
+  keeps moving nearly full chunks and every save waits for them, while `df` still
+  shows plenty of free space. One commit on ts2 took 280 s that way. The check
+  reports unallocated space and commit times, and names the settings to change.
+
+### Changed
+
+- **`sbh scan --catalog` says what would be deleted, and when.** It listed
+  directories as "eligible" once they were idle long enough and left the rest to
+  the reader. It now scores each one as the daemon does and names the mildest
+  pressure level that deletes it, or why it is kept. JSON output has
+  `deleted_from_level` and `kept_because`.
+
+### Fixed
+
+- **Catalog cleanup of `/` runs under sbh's systemd unit** (bd-5ktk). The unit
+  makes `/` read-only and shows `/home` and `/var/tmp` as separate writable
+  mounts. Since v0.7.16 a cleanup needed one writable mount holding both, so a
+  pressured `/` with no scan root was reported as reclaiming while nothing was
+  scanned. Each cache directory is now cleaned through its own writable mount,
+  which must show the pressured filesystem and is checked again before each
+  deletion. Two smaller faults hid behind this one: the daemon dropped the scan
+  when its lookups of those directories were older than 10 s, and scan pacing
+  could drop an accepted scan and still use up its 15-minute turn.
+- **Catalog cleanup sees source trees when it scores.** Its probe never reported
+  a `.git`, `Cargo.toml` or `Package.swift`, so a checkout in `~/.cache` was
+  nominated on every pass and refused only by the last check before deletion.
+- **`sbh doctor` no longer says the service cannot write to home directories.**
+  `ProtectSystem=strict` leaves `/home`, `/root` and `/run/user` writable unless
+  `ProtectHome=` closes them, and sbh's unit turns that off. Every `~/.cache`
+  folder was listed as missing a grant.
+- **A tick no longer loses a mount behind leftover probes** (bd-ayby). Probes
+  left queued by one tick took every ordinary worker slot of the next, so a
+  busy host saw `/` alone for that tick. Mounts under pressure got no response,
+  and a running rch staging pass was stopped as `mount_absent`. A tick's own
+  mounts now go ahead of leftovers.
+- **`sbh compress` no longer refuses an idle file because an unrelated process
+  was exiting or starting.** Proving that nothing has the file mapped or open
+  needs every process to be readable. A process caught in transition made the
+  check incomplete and the file was refused. The check is now repeated briefly.
+  A process that stays unreadable is still a refusal, and the reason names it.
+- **`sbh ballast verify` no longer calls new files on ZFS corrupted** (bd-m3ic).
+  ZFS counts a file's blocks up to 5 s after it is written, so `verify` right
+  after `provision` failed every file, and `replenish` then rewrote good files
+  and failed its own check. A file written in the last 10 s now gets until then
+  to be counted. One that stays short is still reported.
+
+### Tests
+
+- Releases now run the library, CLI and `sbh_mach` tests on a Mac (bd-qwe3):
+  the `native-macos` quality-gate stage, called by `scripts/dsr_native_checks.sh`.
+  Until now no gate ran the macOS code's tests.
+- Five daemon fixtures gave two mock filesystems one identity, so the later
+  reading of one could discard the other. Two of those tests failed in 4 of 15
+  repeated runs on a Mac before the fix and in none of 15 after it.
+
 ## v0.9.7 **[release]**
 
 Compare: [`v0.9.6...v0.9.7`](https://github.com/Dicklesworthstone/storage_ballast_helper/compare/v0.9.6...v0.9.7)

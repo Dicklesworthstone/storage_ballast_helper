@@ -64,6 +64,16 @@ impl Fixtures {
             String::from_utf8_lossy(&git.stderr)
         );
         let project_target = definite_target(&project, stale_age, 1024);
+        // A real project's manifest sits beside its `target`. Without it only
+        // a temp root such as /data/tmp makes the whole target one unit, and
+        // on /dev/shm the daemon took `target/debug` instead (bd-bzky).
+        for target in [&stale_target, &fresh_target, &project_target] {
+            fs::write(
+                target.with_file_name("Cargo.toml"),
+                "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            )
+            .unwrap();
+        }
         Self {
             root,
             stale_target,
@@ -1104,6 +1114,10 @@ fn injected_orange_mount_reclaims_only_the_stale_target() {
     assert!(
         maintenance_scans >= 1,
         "the reclaim must come from a maintenance pass"
+    );
+    assert!(
+        stale_path.with_file_name("Cargo.toml").is_file(),
+        "only the stale project's target goes"
     );
     assert!(fixtures.fresh_target.exists());
     assert!(

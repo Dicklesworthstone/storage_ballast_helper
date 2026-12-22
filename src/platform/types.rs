@@ -570,6 +570,10 @@ impl OpenFilesResult {
 pub struct ExecutablesResult {
     pub processes: Vec<ProcessInfo>,
     pub complete: bool,
+    /// The first process an incomplete sweep could not account for, when it
+    /// names one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incomplete_reason: Option<String>,
 }
 
 impl ExecutablesResult {
@@ -578,6 +582,7 @@ impl ExecutablesResult {
         Self {
             processes,
             complete: true,
+            incomplete_reason: None,
         }
     }
 
@@ -586,6 +591,7 @@ impl ExecutablesResult {
         Self {
             processes,
             complete: false,
+            incomplete_reason: None,
         }
     }
 }

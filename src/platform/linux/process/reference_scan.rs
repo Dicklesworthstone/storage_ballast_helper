@@ -135,6 +135,8 @@ struct Sweep<'a, P> {
     /// The first process whose descriptors a cap cut short, and that cap:
     /// otherwise the sweep is incomplete with nothing saying why.
     descriptor_limit: Option<(i32, usize)>,
+    /// The first process that could not be inspected and was not seen to exit.
+    unproven: Option<i32>,
     /// Bound socket paths by inode, read once, when the first socket
     /// descriptor is seen.
     unix_sockets: Option<unix_sockets::Table>,
@@ -149,8 +151,16 @@ impl<'a, P: ProcAccess> Sweep<'a, P> {
             complete: true,
             descriptors_seen: 0,
             descriptor_limit: None,
+            unproven: None,
             unix_sockets: None,
         }
+    }
+
+    fn comm(&self, proc_root: &Path, pid: i32) -> String {
+        self.proc
+            .read_bounded(&proc_root.join(pid.to_string()).join("comm"), 64)
+            .map(|raw| String::from_utf8_lossy(&raw).trim().to_string())
+            .unwrap_or_default()
     }
 
     /// Which process a descriptor cap cut short, if one did. It also travels
@@ -158,14 +168,25 @@ impl<'a, P: ProcAccess> Sweep<'a, P> {
     /// line and explain name the cause, not only this sweep's log line.
     fn descriptor_limit_reason(&self, proc_root: &Path) -> Option<String> {
         let (pid, limit) = self.descriptor_limit?;
-        let comm = self
-            .proc
-            .read_bounded(&proc_root.join(pid.to_string()).join("comm"), 64)
-            .map(|raw| String::from_utf8_lossy(&raw).trim().to_string())
-            .unwrap_or_default();
+        let comm = self.comm(proc_root, pid);
         Some(format!(
             "pid {pid} ({comm}) has more than {limit} open descriptors, past the sweep's limit"
         ))
+    }
+
+    /// Why the sweep is incomplete, when one process accounts for it.
+    fn incomplete_reason(&self, proc_root: &Path) -> Option<String> {
+        self.descriptor_limit_reason(proc_root).or_else(|| {
+            let pid = self.unproven?;
+            let comm = self.comm(proc_root, pid);
+            Some(format!("pid {pid} ({comm}) could not be inspected"))
+        })
+    }
+
+    /// `pid` may hold a reference this sweep could not see.
+    fn mark_unproven(&mut self, pid: i32) {
+        self.complete = false;
+        self.unproven.get_or_insert(pid);
     }
 
     /// The `[SBH-SAFETY]` explanation for a descriptor cap, if one was hit.
@@ -294,7 +315,7 @@ impl<'a, P: ProcAccess> Sweep<'a, P> {
             // confirmed gone, never for an inaccessible or still-live PID.
             Err(error) => {
                 if !disappeared(&error) || !self.proc.process_gone(&process) {
-                    self.complete = false;
+                    self.mark_unproven(pid);
                 }
                 return;
             }
@@ -315,7 +336,7 @@ impl<'a, P: ProcAccess> Sweep<'a, P> {
             }
             self.descriptors_seen += 1;
             let Ok(name) = entry else {
-                self.complete = false;
+                self.mark_unproven(pid);
                 continue;
             };
             let Some(fd) = name
@@ -323,7 +344,7 @@ impl<'a, P: ProcAccess> Sweep<'a, P> {
                 .filter(|name| !name.is_empty() && name.bytes().all(|b| b.is_ascii_digit()))
                 .and_then(|name| name.parse::<i32>().ok())
             else {
-                self.complete = false;
+                self.mark_unproven(pid);
                 continue;
             };
             let fd_path = fd_dir.join(&name);
@@ -332,7 +353,7 @@ impl<'a, P: ProcAccess> Sweep<'a, P> {
                 // The kernel may close an individual descriptor after readdir.
                 Err(error) if disappeared(&error) => continue,
                 Err(_) => {
-                    self.complete = false;
+                    self.mark_unproven(pid);
                     continue;
                 }
             };
@@ -356,7 +377,7 @@ impl<'a, P: ProcAccess> Sweep<'a, P> {
                     // Kernel pseudo-links must not become paths relative to
                     // sbh's cwd. Unknown relative targets are not absence
                     // evidence.
-                    self.complete = false;
+                    self.mark_unproven(pid);
                 }
                 continue;
             }
@@ -383,13 +404,13 @@ impl<'a, P: ProcAccess> Sweep<'a, P> {
             // gets the same bounded settle as an empty argv.
             Err(error) => {
                 if !disappeared(&error) || !self.exited_without_user_executable(&process, pid) {
-                    self.complete = false;
+                    self.mark_unproven(pid);
                 }
                 return;
             }
         };
         if !target.is_absolute() {
-            self.complete = false;
+            self.mark_unproven(pid);
             return;
         }
         let executable = resolve_absolute_path(&target);
@@ -824,10 +845,12 @@ fn open_files_with_roots(
         }
         sweep.fds(proc_root, pid, &roots, &mut files);
     }
-    let incomplete_reason = sweep.descriptor_limit_reason(proc_root);
-    if let Some(reason) = &incomplete_reason {
-        eprintln!("[SBH-SAFETY] open-file sweep incomplete: {reason}; candidates are held");
+    // Only a descriptor cap persists from sweep to sweep and needs an operator;
+    // a process missed once travels with the result instead of the log.
+    if let Some(note) = sweep.descriptor_limit_note(proc_root) {
+        eprintln!("{note}");
     }
+    let incomplete_reason = sweep.incomplete_reason(proc_root);
     // Include time spent in a failed/empty directory read in the one budget.
     sweep.expired();
     files.sort_by(|left, right| {
@@ -891,6 +914,7 @@ fn executables_with_roots(
     Ok(ExecutablesResult {
         processes,
         complete: sweep.complete,
+        incomplete_reason: sweep.incomplete_reason(proc_root),
     })
 }
 
@@ -1100,6 +1124,8 @@ mod tests {
             assert!(!result.complete, "error {code} must remain incomplete");
             assert_eq!(result.files.len(), 1);
             assert_eq!(result.files[0].path, retained);
+            let reason = result.incomplete_reason.unwrap();
+            assert!(reason.starts_with("pid 1 ("), "{reason}");
         }
     }
 
@@ -2106,7 +2132,13 @@ mod tests {
             assert!(!result.complete, "link error {code}");
             assert_eq!(result.processes.len(), 1);
             assert_eq!(result.processes[0].executable.as_ref(), Some(&retained));
+            let reason = result.incomplete_reason.unwrap();
+            assert!(reason.starts_with("pid 1 ("), "{reason}");
+            assert!(reason.ends_with("could not be inspected"), "{reason}");
         }
+        let whole = fixture.scan_executables(&NativeProc, Limits::default());
+        assert!(whole.complete);
+        assert_eq!(whole.incomplete_reason, None);
     }
 
     #[test]

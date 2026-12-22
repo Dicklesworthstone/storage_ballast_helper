@@ -994,49 +994,61 @@ pub(crate) fn replay_opaque_tree_probe(
     root_meta: &fs::Metadata,
     cross_devices: bool,
 ) -> OpaqueTreeProbe {
-    let root_device = device_id(root_meta);
-    let managed_git_deadline = crate::scanner::deletion::managed_checkout_deadline();
-    let mut signals = StructuralSignals::default();
-    let mut probe = sample_tree_activity(
+    marked_tree_probe(
         root,
+        root_meta,
+        cross_devices,
         TREE_IDLE_PROBE_MAX_ENTRIES,
         // The same entry budget bounds I/O, while a small, deeply nested
         // cache can contribute the blocks at the bottom of its tree.
         usize::MAX,
-        |depth, entry, meta| {
-            if !cross_devices && device_id(meta) != root_device {
-                return false;
+    )
+}
+
+/// [`tree_newest_mtime`] that also reports the markers the sample passed.
+pub(crate) fn marked_tree_probe(
+    root: &Path,
+    root_meta: &fs::Metadata,
+    cross_devices: bool,
+    max_entries: usize,
+    max_depth: usize,
+) -> OpaqueTreeProbe {
+    let root_device = device_id(root_meta);
+    let managed_git_deadline = crate::scanner::deletion::managed_checkout_deadline();
+    let mut signals = StructuralSignals::default();
+    let mut probe = sample_tree_activity(root, max_entries, max_depth, |depth, entry, meta| {
+        if !cross_devices && device_id(meta) != root_device {
+            return false;
+        }
+        if meta.file_type().is_symlink() {
+            // A source marker vetoes by name. A link to a cache tag or
+            // other positive marker cannot establish regenerability.
+            let name = entry.file_name();
+            if [b".git", b"HEAD"]
+                .iter()
+                .any(|marker| name.as_encoded_bytes().eq_ignore_ascii_case(*marker))
+            {
+                note_opaque_signal(
+                    root,
+                    &mut signals,
+                    depth,
+                    entry,
+                    false,
+                    managed_git_deadline,
+                );
             }
-            if meta.file_type().is_symlink() {
-                // A source marker vetoes by name. A link to a cache tag or
-                // other positive marker cannot establish regenerability.
-                let name = entry.file_name();
-                if [b".git", b"HEAD"]
-                    .iter()
-                    .any(|marker| name.as_encoded_bytes().eq_ignore_ascii_case(*marker))
-                {
-                    note_opaque_signal(
-                        root,
-                        &mut signals,
-                        depth,
-                        entry,
-                        false,
-                        managed_git_deadline,
-                    );
-                }
-                return false;
-            }
-            note_opaque_signal(
-                root,
-                &mut signals,
-                depth,
-                entry,
-                meta.is_dir(),
-                managed_git_deadline,
-            );
-            true
-        },
-    );
+            return false;
+        }
+        note_opaque_signal(
+            root,
+            &mut signals,
+            depth,
+            entry,
+            meta.is_dir(),
+            managed_git_deadline,
+        );
+        true
+    });
     probe.signals = signals;
     probe
 }
@@ -7382,6 +7394,74 @@ mod tests {
                 assert_eq!(unique, expected, "parallelism {parallelism}");
             }
         }
+    }
+
+    /// bd-gh0x: every cold lookup on btrfs takes one lock of the whole
+    /// subvolume. On ts2 (2026-10-18) an `sbh` walk with dozens of threads used
+    /// 78% of the host's CPU, nearly all of it spinning there. This is that
+    /// walk, which stats every file.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "needs root and a disposable btrfs image (native-btrfs stage)"]
+    fn native_cold_btrfs_walk_costs_no_more_cpu_with_more_threads() {
+        const DIRS: usize = 2_000;
+        const FILES: usize = 100;
+        let given = |name| PathBuf::from(std::env::var_os(name).expect(name));
+        let mount = given("SBH_BTRFS_TEST_ROOT");
+        let image = given("SBH_BTRFS_TEST_IMAGE");
+        let root = mount.join("cold-walk");
+        let dirs: Vec<PathBuf> = (0..DIRS).map(|n| root.join(format!("d{n:04}"))).collect();
+        for dir in &dirs {
+            fs::create_dir_all(dir).unwrap();
+            for file in 0..FILES {
+                fs::write(dir.join(format!("f{file:03}")), b"x").unwrap();
+            }
+        }
+        // A new mount starts with no cached inode.
+        let cold_cpu_micros = |work: &dyn Fn()| {
+            let run = |command: &mut std::process::Command| {
+                assert!(command.status().unwrap().success(), "{command:?}");
+            };
+            run(std::process::Command::new("umount").arg(&mount));
+            run(std::process::Command::new("mount")
+                .args(["-o", "loop"])
+                .args([&image, &mount]));
+            let before = current_process_cpu_micros().unwrap();
+            work();
+            current_process_cpu_micros().unwrap() - before
+        };
+        let walk = |threads| {
+            let mut config = test_config(&root);
+            config.parallelism = threads;
+            let entries = DirectoryWalker::new(config, ProtectionRegistry::marker_only())
+                .walk()
+                .unwrap();
+            assert!(entries.len() >= DIRS, "{}", entries.len());
+        };
+        let unlimited = || {
+            std::thread::scope(|scope| {
+                for part in dirs.chunks(DIRS.div_ceil(32)) {
+                    scope.spawn(move || {
+                        for entry in part.iter().flat_map(|dir| fs::read_dir(dir).unwrap()) {
+                            entry.unwrap().metadata().unwrap();
+                        }
+                    });
+                }
+            });
+        };
+        let least = |work: &dyn Fn()| cold_cpu_micros(work).min(cold_cpu_micros(work));
+        let costs = [1, 8, 32].map(|threads| least(&|| walk(threads)));
+        println!(
+            "cold btrfs walk of {} files, CPU ms at 1/8/32 threads: {:?}; \
+             32 threads without the limit, stat only: {}",
+            DIRS * FILES,
+            costs.map(|micros| micros / 1000),
+            least(&unlimited) / 1000,
+        );
+        assert!(
+            costs[1].max(costs[2]) <= costs[0] * 3 / 2,
+            "CPU per file grows with walker threads: {costs:?}"
+        );
     }
 
     #[test]

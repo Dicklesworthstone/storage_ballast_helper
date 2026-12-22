@@ -36,9 +36,11 @@ use storage_ballast_helper::core::config::{
     update_sacred_config,
 };
 use storage_ballast_helper::daemon::loop_main::{
-    DaemonArgs as RuntimeDaemonArgs, MonitoringDaemon, quarantine_path_hold,
+    DaemonArgs as RuntimeDaemonArgs, MonitoringDaemon, ProbedCatalogRoot, mildest_deletion_level,
+    probe_catalog_root, quarantine_path_hold,
 };
 use storage_ballast_helper::daemon::mount_controller::{MountStateRecord, ReclaimCapability};
+use storage_ballast_helper::daemon::policy::{BehaviorDispatchTable, disk_label};
 use storage_ballast_helper::daemon::process_io_history::ProcessIoHistory;
 use storage_ballast_helper::daemon::self_monitor::{
     BallastPoolState, DAEMON_STATE_STALE_THRESHOLD_SECS, PressureObservationGap,
@@ -61,6 +63,7 @@ use storage_ballast_helper::monitor::inode_pressure::{
     InodePressureEvidence, classify_inode_pressure,
 };
 use storage_ballast_helper::monitor::pid::{PressureLevel, classify_level};
+use storage_ballast_helper::platform::cleanup_catalog::ExpandedCatalogRoot;
 use storage_ballast_helper::platform::pal::{
     BlockDeviceInfo, FsStats, InodeStats, MemoryInfo, Platform, ServiceManager, detect_platform,
 };
@@ -619,7 +622,8 @@ struct ScanArgs {
     /// Preview the catalog roots the daemon would scan on MOUNT (default /)
     /// when that device is under pressure and has no configured root_path:
     /// known-safe caches (~/.cache/pip, cargo registry caches, npm _cacache,
-    /// Trash, /var/tmp/*, ...) with their size and idle time. No scoring.
+    /// Trash, /var/tmp/*, ...) with their size, idle time and the mildest
+    /// pressure level at which each can be deleted. Deletes nothing.
     #[arg(long, value_name = "MOUNT", num_args = 0..=1, default_missing_value = "/")]
     catalog: Option<PathBuf>,
     /// Run the configured roots twice (v1, then v2) in one process and emit
@@ -10529,6 +10533,11 @@ fn system_doctor_checks(
         ballast_reserve_doctor_check(platform, config),
         quarantine_stuck_doctor_check(config),
     ];
+    checks.extend(btrfs_reclaim_doctor_check(
+        &storage_ballast_helper::tuning::btrfs::volumes(Path::new(
+            storage_ballast_helper::tuning::btrfs::SYSFS_ROOT,
+        )),
+    ));
     checks.extend(reserve_coverage_doctor_checks(config, bursts, pools));
     checks.push(logging_placement_doctor_check(platform, config, pools));
     checks.extend(reclaim_capability_doctor_checks(config));
@@ -11140,6 +11149,53 @@ fn writeback_doctor_check(platform: &dyn Platform, config: &Config) -> DoctorChe
             None,
         )
     }
+}
+
+/// Every mounted btrfs volume, `None` when there is none.
+fn btrfs_reclaim_doctor_check(
+    volumes: &[storage_ballast_helper::tuning::btrfs::BtrfsVolume],
+) -> Option<DoctorCheck> {
+    const ID: &str = "system.btrfs_reclaim";
+    const TITLE: &str = "Btrfs chunk reclaim";
+    let summary = volumes
+        .iter()
+        .map(|volume| {
+            format!(
+                "{}: {} unallocated, commits average {} ms, longest {} ms",
+                volume.uuid,
+                format_bytes(volume.unallocated_bytes),
+                volume.average_commit_ms(),
+                volume.max_commit_ms,
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    let stalling: Vec<_> = volumes.iter().filter(|v| v.reclaim_can_stall()).collect();
+    if summary.is_empty() {
+        return None;
+    }
+    if stalling.is_empty() {
+        return Some(doctor_check(ID, TITLE, "PASS", summary, None));
+    }
+    let settings = stalling
+        .iter()
+        .map(|volume| format!("/sys/fs/btrfs/{}/allocation/data", volume.uuid))
+        .collect::<Vec<_>>()
+        .join(" and ");
+    Some(doctor_check(
+        ID,
+        TITLE,
+        "WARN",
+        format!(
+            "automatic reclaim is moving nearly full chunks to find space, and every save \
+             waits for them ({summary})"
+        ),
+        Some(format!(
+            "As root, in {settings}: write 0 to dynamic_reclaim, then 25 to \
+             bg_reclaim_threshold and 1 to periodic_reclaim, which moves only chunks that are \
+             mostly empty. The settings last until unmount; a tmpfiles.d entry keeps them."
+        )),
+    ))
 }
 
 fn doctor_checks_have_failures(checks: &[DoctorCheck]) -> bool {
@@ -16515,14 +16571,53 @@ fn current_process_cpu_micros() -> Option<u64> {
     )
 }
 
+/// The mildest pressure level at which a catalog pass deletes this root, or
+/// why no level does.
+///
+/// It scores at full urgency, so the answer is the earliest the root can go;
+/// at lower urgency scoring may still hold it.
+fn catalog_root_verdict(
+    root: &ExpandedCatalogRoot,
+    probed: &ProbedCatalogRoot,
+    config: &Config,
+    table: &BehaviorDispatchTable,
+    now: SystemTime,
+) -> Result<&'static str, String> {
+    use storage_ballast_helper::scanner::scoring::DecisionAction;
+
+    if probed.idle < root.min_age {
+        return Err("min idle not reached".to_string());
+    }
+    let engine = ScoringEngine::from_config(&config.scoring, config.scanner.min_file_age_minutes);
+    let (_, score, _) = nominate_cli_entry(
+        &probed.entry,
+        &ArtifactPatternRegistry::default(),
+        &engine,
+        now,
+        1.0,
+        config.scoring.min_score,
+    )
+    .ok_or("not a cleanup candidate")?;
+    if score.vetoed {
+        return Err(score
+            .veto_reason
+            .map_or_else(|| "vetoed".to_string(), std::borrow::Cow::into_owned));
+    }
+    if score.decision.action != DecisionAction::Delete {
+        return Err("scoring keeps it".to_string());
+    }
+    mildest_deletion_level(table, score.decision.certainty)
+        .map(disk_label)
+        .ok_or_else(|| "the behavior matrix never deletes it".to_string())
+}
+
 #[allow(clippy::too_many_lines)]
-/// `sbh scan --catalog [MOUNT]`: the same derivation the daemon runs for a
-/// pressured device with no configured root, so an operator can see which
-/// known-safe caches would be considered, how large they are and how long
-/// they have been idle. Nothing is scored or deleted.
+/// `sbh scan --catalog [MOUNT]`: the same derivation, probe and scoring the
+/// daemon runs for a pressured device with no configured root, so an operator
+/// can see which caches it would delete there, and from which pressure level.
+/// Nothing is deleted.
 fn render_catalog_preview(cli: &Cli, config: &Config, mount: &Path) -> Result<(), CliError> {
     use storage_ballast_helper::platform::cleanup_catalog;
-    use storage_ballast_helper::scanner::walker::tree_newest_mtime;
 
     struct Row {
         path: PathBuf,
@@ -16533,6 +16628,7 @@ fn render_catalog_preview(cli: &Cli, config: &Config, mount: &Path) -> Result<()
         size_complete: bool,
         idle_secs: u64,
         eligible: bool,
+        verdict: Result<&'static str, String>,
     }
 
     let platform = detect_platform().map_err(|e| CliError::Runtime(e.to_string()))?;
@@ -16548,31 +16644,25 @@ fn render_catalog_preview(cli: &Cli, config: &Config, mount: &Path) -> Result<()
     let homes = cleanup_catalog::user_homes(&platform.user_home());
     let roots =
         cleanup_catalog::catalog_roots_for_mount(cleanup_catalog::CATALOG_ROOTS, &homes, device);
-    let now = std::time::SystemTime::now();
+    let table = BehaviorDispatchTable::from_config(&config.behavior)
+        .map_err(|e| CliError::Runtime(format!("behavior config: {e}")))?;
+    let now = SystemTime::now();
 
     let rows: Vec<Row> = roots
         .iter()
-        .map(|root| {
-            let probe = tree_newest_mtime(&root.path, 200_000, 6);
-            let newest = probe
-                .newest_mtime
-                .or_else(|| {
-                    std::fs::metadata(&root.path)
-                        .and_then(|m| m.modified())
-                        .ok()
-                })
-                .unwrap_or(std::time::UNIX_EPOCH);
-            let idle = now.duration_since(newest).unwrap_or_default();
-            Row {
+        .filter_map(|root| {
+            let probed = probe_catalog_root(root, now)?;
+            Some(Row {
                 path: root.path.clone(),
                 rule: root.rule,
                 confidence: root.confidence.label(),
                 min_age_hours: root.min_age.as_secs() / 3600,
-                allocated_bytes: probe.allocated_bytes,
-                size_complete: probe.complete,
-                idle_secs: idle.as_secs(),
-                eligible: idle >= root.min_age,
-            }
+                allocated_bytes: probed.entry.metadata.content_size_bytes,
+                size_complete: probed.complete,
+                idle_secs: probed.idle.as_secs(),
+                eligible: probed.idle >= root.min_age,
+                verdict: catalog_root_verdict(root, &probed, config, &table, now),
+            })
         })
         .collect();
 
@@ -16594,7 +16684,7 @@ fn render_catalog_preview(cli: &Cli, config: &Config, mount: &Path) -> Result<()
                 let (h_path, h_rule, h_conf, h_size, h_idle) =
                     ("Path", "Rule", "Conf", "Size", "Idle");
                 println!(
-                    "  {h_path:<44}  {h_rule:<32}  {h_conf:<8}  {h_size:>10}  {h_idle:>9}  Eligible"
+                    "  {h_path:<44}  {h_rule:<32}  {h_conf:<8}  {h_size:>10}  {h_idle:>9}  Deleted from"
                 );
                 for row in &rows {
                     println!(
@@ -16605,16 +16695,18 @@ fn render_catalog_preview(cli: &Cli, config: &Config, mount: &Path) -> Result<()
                         format_bytes(row.allocated_bytes),
                         if row.size_complete { " " } else { "+" },
                         row.idle_secs / 3600,
-                        if row.eligible {
-                            "yes"
-                        } else {
-                            "no (min idle not reached)"
+                        match &row.verdict {
+                            Ok(level) => (*level).to_string(),
+                            Err(reason) => format!("kept ({reason})"),
                         },
                     );
                 }
                 println!(
                     "  A '+' after a size means the probe hit its budget and the tree is larger. \
-                     Eligible roots still pass scoring and every pre-flight veto before deletion."
+                     'Deleted from' is the mildest pressure level at which the daemon can delete \
+                     the directory while {} has no scan root. Protection markers, open files and \
+                     sacred paths are checked again before each deletion.",
+                    mount.display()
                 );
             }
         }
@@ -16636,6 +16728,8 @@ fn render_catalog_preview(cli: &Cli, config: &Config, mount: &Path) -> Result<()
                     "size_complete": row.size_complete,
                     "idle_secs": row.idle_secs,
                     "eligible": row.eligible,
+                    "deleted_from_level": row.verdict.as_ref().ok(),
+                    "kept_because": row.verdict.as_ref().err(),
                 })).collect::<Vec<_>>(),
             });
             println!(
@@ -24893,6 +24987,75 @@ mod tests {
         assert!(recovery_explanation(&db, "missing").is_none());
     }
 
+    /// What catalog cleanup really does to each kind of directory: temporary
+    /// output goes from Orange, a cache waits for Red even with a verified
+    /// cache tag, and a source tree stays.
+    #[cfg(unix)]
+    #[test]
+    fn the_catalog_preview_names_the_mildest_level_that_deletes_each_root() {
+        use storage_ballast_helper::platform::cleanup_catalog::CATALOG_ROOTS;
+
+        // The clock moves, not the files: a new file's birth time cannot be set
+        // back on Linux, and it counts as activity.
+        let today = SystemTime::now();
+        let next_month = today + Duration::from_hours(30 * 24);
+        let config = Config::default();
+        let table = BehaviorDispatchTable::from_config(&config.behavior).unwrap();
+        // The tree's one child, whose name decides the structural evidence.
+        let verdict = |rule: &str, path: &str, child: &str, now: SystemTime| {
+            let rule = CATALOG_ROOTS
+                .iter()
+                .find(|root| root.name == rule)
+                .expect("a catalog rule");
+            let tree = tempfile::tempdir().unwrap();
+            let child = tree.path().join(child);
+            if child.ends_with(".git") {
+                std::fs::create_dir(&child).unwrap();
+            } else {
+                std::fs::write(&child, b"Signature: 8a477f597d28d172789f06886806bc55\n").unwrap();
+            }
+            let root = ExpandedCatalogRoot {
+                path: tree.path().to_path_buf(),
+                rule: rule.name,
+                confidence: rule.confidence,
+                min_age: rule.min_age.minimum_age,
+            };
+            let mut probed = probe_catalog_root(&root, now).unwrap();
+            // Scoring reads the location from the path, and the size here.
+            probed.entry.path = PathBuf::from(path);
+            probed.entry.metadata.content_size_bytes = 2 << 30;
+            catalog_root_verdict(&root, &probed, &config, &table, now)
+        };
+        let (any, pip, var_tmp) = (
+            "catalog-user-cache-entry",
+            "catalog-pip-cache",
+            "catalog-var-tmp-entry",
+        );
+        for (rule, path, child, expected) in [
+            (any, "/home/dev/.cache/notes", "notes.txt", "red"),
+            (pip, "/home/dev/.cache/pip", "wheels", "red"),
+            (var_tmp, "/var/tmp/old-job", "output", "orange"),
+            (any, "/home/dev/.cache/tool", "CACHEDIR.TAG", "red"),
+        ] {
+            assert_eq!(
+                verdict(rule, path, child, next_month),
+                Ok(expected),
+                "{path}"
+            );
+        }
+        assert_eq!(
+            verdict(any, "/home/dev/.cache/tool", "CACHEDIR.TAG", today),
+            Err("min idle not reached".to_string())
+        );
+        for marker in [".git", "Cargo.toml", "Package.swift"] {
+            let source = verdict(any, "/home/dev/.cache/checkout", marker, next_month);
+            assert!(
+                source.as_ref().is_err_and(|reason| reason.contains(marker)),
+                "{marker}: {source:?}"
+            );
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn manual_scoring_reuses_cache_receipts_and_regret_without_runtime_suspensions() {
@@ -26037,6 +26200,35 @@ daemon_rss_hard_limit_bytes = 524288000 # raised once already
         assert_eq!(check.id, "system.writeback_tuning");
         assert_eq!(check.status, "PASS");
         assert!(check.message.contains("not applicable"));
+    }
+
+    #[test]
+    fn btrfs_doctor_check_warns_about_the_stalling_volume_and_names_its_settings() {
+        use storage_ballast_helper::tuning::btrfs::BtrfsVolume;
+
+        let healthy = BtrfsVolume {
+            uuid: "roomy".into(),
+            unallocated_bytes: 100 << 30,
+            dynamic_reclaim: true,
+            commits: 10,
+            total_commit_ms: 900,
+            max_commit_ms: 200,
+        };
+        let stalling = BtrfsVolume {
+            uuid: "full".into(),
+            unallocated_bytes: 0,
+            max_commit_ms: 279_742,
+            ..healthy
+        };
+        assert!(btrfs_reclaim_doctor_check(&[]).is_none());
+        let pass = btrfs_reclaim_doctor_check(std::slice::from_ref(&healthy)).unwrap();
+        assert_eq!((pass.status, pass.remediation), ("PASS", None));
+        let warn = btrfs_reclaim_doctor_check(&[healthy, stalling]).unwrap();
+        assert_eq!(warn.status, "WARN");
+        assert!(warn.message.contains("longest 279742 ms"), "{warn:?}");
+        let fix = warn.remediation.unwrap();
+        assert!(fix.contains("/sys/fs/btrfs/full/allocation/data"), "{fix}");
+        assert!(!fix.contains("roomy"), "{fix}");
     }
 
     #[test]

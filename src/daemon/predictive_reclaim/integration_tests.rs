@@ -54,7 +54,6 @@ impl Fixture {
                     std::slice::from_ref(root),
                     &[collector.collect_admission_sample(root).unwrap()],
                     &scanner,
-                    false,
                 )
                 .unwrap(),
             )

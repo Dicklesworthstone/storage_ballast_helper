@@ -669,14 +669,14 @@ pub trait Platform: Send + Sync {
     /// Running executables under any of `roots`; see
     /// [`Platform::open_files_under_roots`].
     fn executables_under_roots(&self, roots: &[PathBuf]) -> Result<ExecutablesResult> {
-        let mut merged = ExecutablesResult {
-            processes: Vec::new(),
-            complete: true,
-        };
+        let mut merged = ExecutablesResult::complete(Vec::new());
         for root in roots {
             match self.executables_under(root) {
                 Ok(result) => {
                     merged.complete &= result.complete;
+                    if merged.incomplete_reason.is_none() {
+                        merged.incomplete_reason = result.incomplete_reason;
+                    }
                     merged.processes.extend(result.processes);
                 }
                 Err(_) => merged.complete = false,
@@ -1235,6 +1235,7 @@ impl Platform for MockPlatform {
                 .cloned()
                 .collect(),
             complete: self.executables_complete,
+            incomplete_reason: None,
         })
     }
 

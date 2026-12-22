@@ -429,6 +429,21 @@ pub const ENV_VARS: &[EnvVarDoc] = &[
         EnvArea::Test,
         "Parent mount namespace checked by isolated Linux relocation and quarantine tests",
     ),
+    var(
+        "SBH_TEST_STRICT_NAMESPACE_GRANT",
+        EnvArea::Test,
+        "Writable fixture directory of the root-only test that cleans a cache under a strict systemd namespace",
+    ),
+    var(
+        "SBH_BTRFS_TEST_ROOT",
+        EnvArea::Test,
+        "Disposable Btrfs mount the root-only native tests write to",
+    ),
+    var(
+        "SBH_BTRFS_TEST_IMAGE",
+        EnvArea::Test,
+        "Image file behind `SBH_BTRFS_TEST_ROOT`, which the cold-walk test mounts again to drop cached inodes",
+    ),
 ];
 
 /// `SBH_*` string literals in the source that are not environment

@@ -811,15 +811,23 @@ pub fn parse_unit_directives(text: &str) -> std::collections::BTreeMap<String, V
     directives
 }
 
-/// What a unit's filesystem sandbox lets the service write. Under
-/// `ProtectSystem=strict` that is only the `ReadWritePaths=` entries and
-/// everything below them; otherwise the sandbox restricts nothing here.
+/// What `ProtectSystem=strict` leaves to `ProtectHome=`, off by default. A
+/// strict service writes there without a grant (systemd 257 and 259).
+const HOME_TREES: [&str; 3] = ["/home", "/root", "/run/user"];
+
+/// What a unit's filesystem sandbox lets the service write.
+///
+/// Under `ProtectSystem=strict` that is the `ReadWritePaths=` entries,
+/// everything below them and usually the home trees; otherwise the sandbox
+/// restricts nothing here.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ServiceSandbox {
     /// The effective `ProtectSystem=` is `strict` (the last assignment wins).
     pub strict: bool,
     /// Every `ReadWritePaths=` grant, without its `-`/`+` modifier.
     pub writable: Vec<PathBuf>,
+    /// The strict sandbox leaves `/home`, `/root` and `/run/user` writable.
+    pub homes_writable: bool,
 }
 
 impl ServiceSandbox {
@@ -846,12 +854,34 @@ impl ServiceSandbox {
             .flat_map(|value| SystemdConfig::parse_read_write_paths(value))
             .filter_map(|word| namespace::grant_path(&word).ok().map(|(path, _)| path))
             .collect();
-        Self { strict, writable }
+        let homes_protected = directives
+            .get("Service/ProtectHome")
+            .and_then(|values| values.last())
+            .is_some_and(|value| {
+                !matches!(
+                    value.to_ascii_lowercase().as_str(),
+                    "no" | "n" | "false" | "f" | "off" | "0"
+                )
+            });
+        // These can close a home tree again; which part is not worked out here.
+        let narrowed = ["ReadOnlyPaths", "InaccessiblePaths", "TemporaryFileSystem"]
+            .iter()
+            .any(|key| {
+                directives
+                    .get(&format!("Service/{key}"))
+                    .is_some_and(|values| !values.is_empty())
+            });
+        Self {
+            strict,
+            writable,
+            homes_writable: strict && !homes_protected && !narrowed,
+        }
     }
 
-    /// Whether the service cannot write `path`: the unit is strict and no
-    /// `ReadWritePaths=` entry covers it. A root CLI run outside the sandbox
-    /// can write such a path while the service cannot.
+    /// Whether the service cannot write `path`: the unit is strict, no
+    /// `ReadWritePaths=` entry covers it, and it is not in a home tree that
+    /// stays writable. A root CLI run outside the sandbox can write such a
+    /// path while the service cannot.
     #[must_use]
     pub fn denies_write(&self, path: &Path) -> bool {
         self.strict
@@ -859,6 +889,7 @@ impl ServiceSandbox {
                 .writable
                 .iter()
                 .any(|granted| path.starts_with(granted))
+            && !(self.homes_writable && HOME_TREES.iter().any(|tree| path.starts_with(tree)))
     }
 }
 
@@ -1861,6 +1892,38 @@ mod read_write_paths_tests {
             ServiceSandbox::from_unit_texts(&["[Service]\nNoNewPrivileges=true\n"]),
             ServiceSandbox::default()
         );
+    }
+
+    /// Measured with `systemd-run` on systemd 257 and 259 (2026-12-22):
+    /// `/home`, `/root` and `/run/user` stay writable under
+    /// `ProtectSystem=strict` until `ProtectHome=` closes them.
+    #[test]
+    fn a_strict_sandbox_leaves_home_trees_to_protect_home() {
+        let cache = Path::new("/home/builder/.cache/pip");
+        for (extra, writable) in [
+            ("", true),
+            ("ProtectHome=false\n", true),
+            ("ProtectHome=no\n", true),
+            ("ProtectHome=yes\nProtectHome=\n", true),
+            ("ProtectHome=yes\n", false),
+            ("ProtectHome=read-only\n", false),
+            ("ProtectHome=tmpfs\n", false),
+            ("ReadOnlyPaths=/home/builder\n", false),
+            ("ProtectHome=yes\nReadWritePaths=/home/builder\n", true),
+        ] {
+            let unit = format!("[Service]\nProtectSystem=strict\n{extra}");
+            let sandbox = ServiceSandbox::from_unit_texts(&[&unit]);
+            assert_eq!(!sandbox.denies_write(cache), writable, "{unit}");
+            for outside in ["/", "/homes/x", "/var/tmp/x", "/run/lock"] {
+                assert!(
+                    sandbox.denies_write(Path::new(outside)),
+                    "{outside}: {unit}"
+                );
+            }
+        }
+        let strict = ServiceSandbox::from_unit_texts(&["[Service]\nProtectSystem=strict\n"]);
+        assert!(!strict.denies_write(Path::new("/root/.local/share/sbh")));
+        assert!(!strict.denies_write(Path::new("/run/user/1000/x")));
     }
 
     #[test]

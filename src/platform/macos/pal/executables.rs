@@ -127,10 +127,7 @@ impl Probe {
 
 pub(super) fn collect(roots: &[PathBuf]) -> io::Result<ExecutablesResult> {
     if roots.is_empty() {
-        return Ok(ExecutablesResult {
-            processes: Vec::new(),
-            complete: true,
-        });
+        return Ok(ExecutablesResult::complete(Vec::new()));
     }
     let busy = PROBE_BUSY.get_or_init(|| Arc::new(AtomicBool::new(false)));
     // Acquire before copying root data or starting any native work.
@@ -162,10 +159,7 @@ fn collect_with(
     roots: &[PathBuf],
     limits: Limits,
 ) -> io::Result<ExecutablesResult> {
-    let mut result = ExecutablesResult {
-        processes: Vec::new(),
-        complete: true,
-    };
+    let mut result = ExecutablesResult::complete(Vec::new());
     if roots.is_empty() {
         return Ok(result);
     }
@@ -632,10 +626,10 @@ mod tests {
         let probe = Probe::start(Admission::acquire(Arc::clone(&busy)).unwrap(), move || {
             started.send(()).unwrap();
             released.recv().unwrap();
-            Ok(ExecutablesResult {
-                processes: vec![executable_reference(41, "/first/program".into())],
-                complete: true,
-            })
+            Ok(ExecutablesResult::complete(vec![executable_reference(
+                41,
+                "/first/program".into(),
+            )]))
         })
         .unwrap();
         start.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -651,10 +645,10 @@ mod tests {
         probe.worker.join().unwrap();
         assert!(!busy.load(Ordering::Acquire));
         let fresh = Probe::start(Admission::acquire(busy).unwrap(), || {
-            Ok(ExecutablesResult {
-                processes: vec![executable_reference(42, "/second/program".into())],
-                complete: true,
-            })
+            Ok(ExecutablesResult::complete(vec![executable_reference(
+                42,
+                "/second/program".into(),
+            )]))
         })
         .unwrap();
         let current = fresh.wait(Duration::from_secs(5)).unwrap();
@@ -676,10 +670,7 @@ mod tests {
         let (release, released) = mpsc::sync_channel(1);
         let probe = Probe::start(Admission::acquire(Arc::clone(&busy)).unwrap(), move || {
             released.recv().unwrap();
-            Ok(ExecutablesResult {
-                processes: Vec::new(),
-                complete: true,
-            })
+            Ok(ExecutablesResult::complete(Vec::new()))
         })
         .unwrap();
         drop(probe.receiver);

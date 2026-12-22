@@ -96,10 +96,7 @@ impl Platform for SnapshotPlatform {
         Ok(OpenFilesResult::complete(Vec::new()))
     }
     fn executables_under(&self, _: &Path) -> Result<ExecutablesResult> {
-        Ok(ExecutablesResult {
-            processes: Vec::new(),
-            complete: true,
-        })
+        Ok(ExecutablesResult::complete(Vec::new()))
     }
     fn mmap_regions_under(&self, _: &Path) -> Result<Vec<MappedRegion>> {
         Ok(Vec::new())

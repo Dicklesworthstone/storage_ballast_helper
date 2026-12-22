@@ -23,6 +23,60 @@ fn incomplete_process_evidence_never_admits_compression() {
     );
 }
 
+/// Answers each query of one check in turn; `Clear` once the list runs out.
+fn inspect(answers: Vec<Inspection>) -> (io::Result<()>, u32, u32) {
+    let mut answers = answers.into_iter();
+    let mut queries = 0;
+    let mut retries = INSPECTION_RETRIES;
+    let result = inspect_until_complete(&mut retries, || {
+        queries += 1;
+        answers.next().unwrap_or(Inspection::Clear)
+    });
+    (result, queries, INSPECTION_RETRIES - retries)
+}
+
+#[test]
+fn a_process_missed_in_passing_is_looked_for_again() {
+    let missed = |pid: i32| Inspection::Unproven(format!("pid {pid} could not be inspected"));
+
+    let (result, queries, spent) = inspect(vec![missed(7), missed(9)]);
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!((queries, spent), (3, 2));
+
+    // The retry finds the file in use: that refuses it, whatever else was seen.
+    let (result, queries, _) = inspect(vec![missed(7), Inspection::InUse("in use".into())]);
+    assert_eq!(result.unwrap_err().to_string(), "in use");
+    assert_eq!(queries, 2);
+}
+
+#[test]
+fn a_process_that_stays_unreadable_refuses_the_file() {
+    let missed = |pid: i32| Inspection::Unproven(format!("pid {pid} could not be inspected"));
+
+    let (result, queries, _) = inspect(vec![missed(1), missed(1)]);
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        "pid 1 could not be inspected"
+    );
+    assert_eq!(queries, 2);
+
+    // Neither endless churn nor an unexplained gap is ever taken for absence.
+    let limit = i32::try_from(INSPECTION_RETRIES).unwrap() + 1;
+    for answers in [
+        (0..limit).map(missed).collect::<Vec<_>>(),
+        (0..limit)
+            .map(|_| Inspection::Incomplete("unexplained".into()))
+            .collect(),
+    ] {
+        let (result, queries, spent) = inspect(answers);
+        assert!(result.is_err());
+        assert_eq!(
+            (queries, spent),
+            (INSPECTION_RETRIES + 1, INSPECTION_RETRIES)
+        );
+    }
+}
+
 #[test]
 fn newly_mapped_files_are_refused_even_when_cached_evidence_is_empty() {
     use crate::core::errors::Result;
@@ -59,10 +113,7 @@ fn newly_mapped_files_are_refused_even_when_cached_evidence_is_empty() {
             Ok(OpenFilesResult::complete(Vec::new()))
         }
         fn executables_under(&self, _: &Path) -> Result<ExecutablesResult> {
-            Ok(ExecutablesResult {
-                processes: Vec::new(),
-                complete: true,
-            })
+            Ok(ExecutablesResult::complete(Vec::new()))
         }
         fn build_directories_in_use_checked(&self) -> (Vec<(i32, PathBuf)>, bool) {
             (Vec::new(), true)
