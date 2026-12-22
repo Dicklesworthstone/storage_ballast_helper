@@ -17712,16 +17712,6 @@ fn scanner_thread_main(
         {
             continue;
         }
-        if let Some(scope) = &request.filesystem_reclaim
-            && scope.authorize_mount(platform.as_ref()).is_err()
-        {
-            // A cached request cannot reacquire a replaced or read-only
-            // mount. Fresh monitor evidence is needed before another pass.
-            if request_from_events {
-                event_request_templates.discard_request(&request);
-            }
-            continue;
-        }
         if executor_config
             .dispatch_certainty_for(
                 request.pressure_level,
@@ -17858,6 +17848,16 @@ fn scanner_thread_main(
                 }
                 waiting_maintenance = Some(request);
             }
+            continue;
+        }
+        if let Some(scope) = &request.filesystem_reclaim
+            && scope.authorize_mount(platform.as_ref()).is_err()
+        {
+            // A cached request cannot reacquire a replaced or read-only
+            // mount. Fresh monitor evidence is needed before another pass.
+            // Checked only once the pass may start: under pressure the monitor
+            // repeats a paced request on every tick (bd-du48).
+            event_request_templates.discard_request(&request);
             continue;
         }
         if is_routine_maintenance(&request, request_from_events) {
@@ -49837,6 +49837,114 @@ mod tests {
 
         logger.shutdown();
         logger_join.join().unwrap();
+    }
+
+    /// bd-du48: under pressure the monitor repeats its request on every tick,
+    /// and an idle ts2 daemon re-proved the mount for each one it then
+    /// dropped. Pacing goes first; a pass still never starts on a mount that
+    /// was replaced after the request was made.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn a_paced_request_costs_no_mount_check_and_a_replaced_mount_starts_no_pass() {
+        for (budget_spent, replaced) in [(true, false), (false, true), (false, false)] {
+            let case = format!("budget_spent={budget_spent} replaced={replaced}");
+            let temp = temp_root_scratch_dir();
+            let root = temp.path().join("scan-root");
+            std::fs::create_dir_all(root.join("project/src")).unwrap();
+            let mut config = Config::default();
+            config.scanner.root_paths = vec![root.clone()];
+            config.scanner.log_truncation.enabled = false;
+            let counting = Arc::new(SlowPathPlatform {
+                inner: disk_pressure_platform(vec![disk_pressure_sample(
+                    &root.to_string_lossy(),
+                    100_000,
+                    9_000,
+                )]),
+                slow: temp.path().to_path_buf(),
+                delay: Duration::ZERO,
+                probed: AtomicUsize::new(0),
+            });
+            let platform = Arc::clone(&counting) as Arc<dyn Platform>;
+            let collector = FsStatsCollector::new(Arc::clone(&platform), Duration::ZERO);
+            let mut request = event_test_request_for_config(vec![root.clone()], &config.scanner);
+            request.pressure_level = PressureLevel::Orange;
+            request.urgency = 0.9;
+            request.free_pct = Some(9.0);
+            request.filesystem_reclaim =
+                Some(event_test_native_scope(&root, &config.scanner, &collector));
+            if replaced {
+                std::fs::rename(&root, temp.path().join("retired")).unwrap();
+                std::fs::create_dir(&root).unwrap();
+            }
+            counting.probed.store(0, Ordering::SeqCst);
+
+            let started = Instant::now();
+            let mut budget = CpuBudget::new(25, started, 0.0);
+            if budget_spent {
+                budget.observe(started, 100.0);
+            }
+            let (logger, logger_join) = spawn_logger(DualLoggerConfig {
+                sqlite_path: None,
+                jsonl_config: crate::logger::jsonl::JsonlConfig {
+                    path: temp.path().join("activity.jsonl"),
+                    fallback_path: None,
+                    max_size_bytes: 1_048_576,
+                    max_rotated_files: 0,
+                    fsync_interval_secs: 0,
+                },
+                channel_capacity: 64,
+                run_id: None,
+            })
+            .unwrap();
+            let (index_path, cursor_path) = scanner_state_paths(temp.path());
+            let (scan_tx, scan_rx) = bounded::<ScanRequest>(4);
+            let (del_tx, _del_rx) = bounded::<DeletionBatch>(16);
+            let (report_tx, report_rx) = bounded::<WorkerReport>(8);
+            let (_feedback_tx, feedback_rx) = bounded::<ScannerIndexFeedback>(1);
+            for _ in 0..if budget_spent { 4 } else { 1 } {
+                scan_tx.send(request.clone()).unwrap();
+            }
+            drop(scan_tx);
+            scanner_thread_main(
+                &scan_rx,
+                &del_tx,
+                &logger,
+                &Arc::new(RwLock::new(config.scoring.clone())),
+                &Arc::new(RwLock::new(config.scanner.clone())),
+                &platform,
+                &ThreadHeartbeat::new("paced-mount-check"),
+                &report_tx,
+                &Arc::new(AtomicBool::new(false)),
+                &index_path,
+                &cursor_path,
+                &feedback_rx,
+                &Arc::new(Mutex::new(budget)),
+                &Arc::new(SharedExecutorConfig::new(
+                    false,
+                    10,
+                    &config.scoring,
+                    60,
+                    3600,
+                    false,
+                    0,
+                )),
+                &Arc::new(SharedRegret::new(&config)),
+                None,
+                &Mutex::new(PolicyEngine::new(PolicyConfig::default())),
+            );
+            logger.shutdown();
+            logger_join.join().unwrap();
+            let passes = report_rx
+                .try_iter()
+                .filter(|report| matches!(report, WorkerReport::ScanCompleted { .. }))
+                .count();
+            let runs = !budget_spent && !replaced;
+            assert_eq!(passes, usize::from(runs), "{case}");
+            if budget_spent {
+                assert_eq!(counting.probed.load(Ordering::SeqCst), 0, "{case}");
+            }
+        }
     }
 
     #[test]

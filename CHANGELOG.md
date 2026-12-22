@@ -54,6 +54,11 @@ days. `sbh scan --catalog /` lists each one with its level, and
   lookup each, exclusions are resolved once per pass, and the first name in a
   folder rules out a compiler cache. Plain files are no longer listed at all.
   Checks before deletion are unchanged.
+- **A daemon that is waiting no longer checks the mount for scans it skips**
+  (bd-du48). Under pressure the monitor asks for a scan on every tick, and a
+  cooldown or the CPU budget holds most of them back. The scanner proved the
+  mount first and decided afterwards. It now decides first, and the check runs
+  right before a pass starts.
 - **Catalog cleanup sees source trees when it scores.** Its probe never reported
   a `.git`, `Cargo.toml` or `Package.swift`, so a checkout in `~/.cache` was
   nominated on every pass and refused only by the last check before deletion.
