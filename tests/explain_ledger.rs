@@ -2252,6 +2252,60 @@ fn why_not(config: &Path, path: &Path, counterfactual: bool) -> Value {
     stdout_json(&output)
 }
 
+/// hz4 2026-12-22: `sbh scan /data/tmp` called 75 GiB in directories holding
+/// a `.sbh-protect` reclaimable and pointed at `sbh clean`, which refused
+/// every one of them. Only `scan --explain` looked for the marker.
+#[test]
+fn scan_does_not_offer_what_clean_will_refuse() {
+    let dir = scratch();
+    let config = explain_config(dir.path(), "");
+    let root = dir.path().join("root");
+    let targets = ["free-proj", "marked-proj", "nested-proj"]
+        .map(|project| definite_target(&root.join(project), Duration::from_hours(48), 256 * 1024));
+    // Linux keeps a directory's birth time, so these count as new there, and
+    // so does a freshly marked one anywhere. New targets still score 0.6.
+    let offered = || {
+        let root = root.to_str().unwrap();
+        let output = sbh(&config, &["--json", "scan", root, "--min-score", "0.5"]);
+        let report = stdout_json(&output);
+        let mut paths: Vec<PathBuf> = report["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|candidate| candidate["path"].as_str().unwrap().into())
+            .collect();
+        paths.sort();
+        paths
+    };
+    assert_eq!(offered(), targets);
+
+    fs::write(targets[1].join(".sbh-protect"), "").unwrap();
+    fs::write(targets[2].join("debug/deps/.sbh-protect"), "").unwrap();
+    assert_eq!(offered(), targets[..1]);
+}
+
+/// rch puts `<job>.rch-alias` links beside the build directories in
+/// `/data/tmp` and leaves them there when the directory goes. One such link
+/// made `explain --why-not` fail for everything in the same parent.
+#[test]
+fn why_not_scores_a_directory_with_links_beside_it() {
+    let dir = scratch();
+    let config = explain_config(dir.path(), "");
+    let project = dir.path().join("root").join("linked-proj");
+    let target = definite_target(&project, Duration::from_hours(48), 256 * 1024);
+    let link = |to: &Path, name: &str| {
+        std::os::unix::fs::symlink(to, project.join(name)).unwrap();
+    };
+    link(&project.join("gone"), "gone.rch-alias");
+    link(&project.join("loop"), "loop");
+    link(&target, "target.rch-alias");
+
+    let report = why_not(&config, &target, false);
+    assert!(report["scanner_note"].is_null(), "{report}");
+    assert_eq!(report["excluded"], false, "{report}");
+    assert_eq!(report["trace"]["category"], "RustTarget", "{report}");
+}
+
 #[test]
 #[allow(clippy::too_many_lines)]
 fn why_not_names_the_first_rail_for_each_fixture_class() {

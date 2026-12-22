@@ -2720,9 +2720,14 @@ fn walk_single_entry(
     };
     let selected_scanner_engine = SelectedScannerEngine::for_mode(config.scanner.engine);
     // The walker scores entries below its roots, so it is rooted at the
-    // parent; every sibling is excluded so that only the target is walked.
-    // Explaining one directory in mac-studio's `$TMPDIR` walked all of it and
-    // did not finish in 170 s (bd-g3g3).
+    // parent; every sibling directory is excluded so that only the target is
+    // walked. Explaining one directory in mac-studio's `$TMPDIR` walked all
+    // of it and did not finish in 170 s (bd-g3g3).
+    //
+    // Links stay out of the list: an exclusion covers what a link points at.
+    // One dangling link made the walker refuse the whole walk (rch leaves
+    // `<job>.rch-alias` links behind in `/data/tmp`), and a link to the
+    // target excluded the target itself.
     let mut excluded_paths = config
         .scanner
         .excluded_paths
@@ -2733,6 +2738,7 @@ fn walk_single_entry(
         excluded_paths.extend(
             siblings
                 .flatten()
+                .filter(|sibling| sibling.file_type().is_ok_and(|kind| kind.is_dir()))
                 .map(|sibling| sibling.path())
                 .filter(|sibling| sibling != path),
         );
@@ -16883,7 +16889,11 @@ fn run_scan(cli: &Cli, args: &ScanArgs) -> Result<(), CliError> {
                 &candidate,
                 0.0,
                 &sacred_paths,
-                |_| args.explain,
+                // As `sbh clean`: the walk does not open a pruned build
+                // directory, so its own `.sbh-protect` shows up only here.
+                |base_score| {
+                    args.explain || (!base_score.vetoed && base_score.total_score >= args.min_score)
+                },
             );
             let trace = (args.explain && args.top != 0).then(|| {
                 Box::new(ScanTraceEvidence::capture(

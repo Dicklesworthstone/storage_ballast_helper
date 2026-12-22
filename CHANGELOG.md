@@ -54,6 +54,14 @@ days. `sbh scan --catalog /` lists each one with its level, and
   lookup each, exclusions are resolved once per pass, and the first name in a
   folder rules out a compiler cache. Plain files are no longer listed at all.
   Checks before deletion are unchanged.
+- **Build directories directly under a scan root are deleted even when the
+  pre-scan never reaches them** (bd-u87g). The walk does not open such a
+  directory, so it may go only after the pre-scan has looked inside it in the
+  same pass. The walk dropped the others without a word. On hz4 most pre-scans
+  got through one folder, so 10 GB of idle build output in `/data/tmp` stayed for
+  hours at Red. The next pass now starts with the folders the walk had to hold,
+  largest first, and the log says how many are waiting. What is checked before a
+  deletion has not changed.
 - **A daemon that is waiting no longer checks the mount for scans it skips**
   (bd-du48). Under pressure the monitor asks for a scan on every tick, and a
   cooldown or the CPU budget holds most of them back. The scanner proved the
@@ -93,6 +101,13 @@ days. `sbh scan --catalog /` lists each one with its level, and
   needs every process to be readable. A process caught in transition made the
   check incomplete and the file was refused. The check is now repeated briefly.
   A process that stays unreadable is still a refusal, and the reason names it.
+- **`sbh scan` no longer offers folders that `sbh clean` refuses** (bd-65u1). A
+  build directory with its own `.sbh-protect` was listed for deletion and counted
+  as reclaimable: about 75 GiB of hz4's `/data/tmp`. Only `scan --explain` and
+  `clean` looked for the marker. Nothing marked was ever deleted.
+- **`sbh explain --why-not` works beside a dangling symlink** (bd-st2c). One such
+  link in the same parent made it fail with SBH-3002, and rch leaves them in
+  `/data/tmp` whenever a build directory goes.
 - **`sbh ballast verify` no longer calls new files on ZFS corrupted** (bd-m3ic).
   ZFS counts a file's blocks up to 5 s after it is written, so `verify` right
   after `provision` failed every file, and `replenish` then rewrote good files
