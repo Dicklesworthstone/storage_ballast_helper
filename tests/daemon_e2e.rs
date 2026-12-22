@@ -2894,9 +2894,11 @@ fn recreating_a_deleted_target_under_a_live_process_is_labelled_regret() {
     };
     let mut run = DaemonRun::spawn(dir.path(), &scenario, Some(&table));
     let stale_path = fixtures.stale_target.clone();
+    // The first attempt comes after about 77 s. If its open-file check is
+    // incomplete it is refused, and by then the next one is 80 s away.
     run.wait_until(
         "removal of the stale target at Orange",
-        Duration::from_secs(150),
+        Duration::from_secs(300),
         |run| {
             fixtures.touch_fresh();
             run.events_of("artifact_delete").iter().any(|e| {

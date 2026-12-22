@@ -32751,14 +32751,25 @@ mod tests {
         let (scan_tx, scan_rx) = bounded(8);
         let (del_tx, _del_rx) = bounded(4);
         daemon.pending_recovery.insert(blocked.clone());
-        loop {
+        // The first reading of `healthy` comes from a worker of its own and can
+        // arrive after the probe has started, so wait for both.
+        let mut probing = false;
+        let mut requests: Vec<ScanRequest> = Vec::new();
+        while !probing
+            || !requests
+                .iter()
+                .any(|request| request.paths.contains(&healthy))
+        {
+            assert!(
+                Instant::now() < deadline,
+                "recovery probe started: {probing}; scans sent: {}",
+                requests.len()
+            );
             if let Ok(response) = daemon.check_pressure() {
                 daemon.handle_pressure(&response, &scan_tx, &scan_rx, &del_tx);
-                if waiting.try_recv().is_ok() {
-                    break;
-                }
             }
-            assert!(Instant::now() < deadline, "recovery probe was not started");
+            probing |= waiting.try_recv().is_ok();
+            requests.extend(scan_rx.try_iter());
             thread::sleep(Duration::from_millis(1));
         }
         assert_eq!(
@@ -32768,12 +32779,7 @@ mod tests {
         let response = daemon.check_pressure().unwrap();
         daemon.handle_pressure(&response, &scan_tx, &scan_rx, &del_tx);
         daemon.maybe_write_self_monitor_state(&response);
-        let requests: Vec<_> = scan_rx.try_iter().collect();
-        assert!(
-            requests
-                .iter()
-                .any(|request| request.paths.contains(&healthy))
-        );
+        requests.extend(scan_rx.try_iter());
         assert!(
             requests
                 .iter()

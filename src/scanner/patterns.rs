@@ -2943,7 +2943,12 @@ mod tests {
     #[test]
     fn ambiguous_target_without_markers_stays_lower_confidence() {
         let registry = ArtifactPatternRegistry::default();
-        let classification = registry.classify(Path::new("target"), StructuralSignals::default());
+        // Not a bare "target": the classifier reads the directory, and plain
+        // `cargo test` runs beside a real one.
+        let classification = registry.classify(
+            Path::new("/nonexistent/target"),
+            StructuralSignals::default(),
+        );
         assert_eq!(classification.category, ArtifactCategory::RustTarget);
         assert!(classification.combined_confidence < 0.80);
     }

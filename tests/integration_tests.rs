@@ -4535,15 +4535,19 @@ enabled = false
     .expect("write config");
     let config_arg = config_path.to_string_lossy().to_string();
     let root_arg = scan_root.to_string_lossy().to_string();
+    // `explain` also lists emergency receipts from the user's home.
+    let home = dir.path().join("home").to_string_lossy().to_string();
+    let env = [("HOME", home.as_str()), ("XDG_STATE_HOME", home.as_str())];
+    let run = |name: &str, args: &[&str]| common::run_cli_case_with_env(name, args, &env);
 
     // Nothing recorded yet: explain fails with the empty-ledger hint.
-    let empty = common::run_cli_case(
+    let empty = run(
         "explain_before_any_decision",
         &["--config", &config_arg, "explain", "--last", "1", "--json"],
     );
     assert!(!empty.status.success(), "no ledger yet must fail");
 
-    let clean = common::run_cli_case(
+    let clean = run(
         "clean_dry_run_records_decisions",
         &[
             "--config",
@@ -4563,7 +4567,7 @@ enabled = false
         clean.stdout
     );
 
-    let last = common::run_cli_case(
+    let last = run(
         "explain_last_json",
         &["--config", &config_arg, "explain", "--last", "50", "--json"],
     );
@@ -4595,7 +4599,7 @@ enabled = false
 
     // Every level renders for that id, human and JSON.
     for level in ["0", "1", "2", "3"] {
-        let by_id = common::run_cli_case(
+        let by_id = run(
             "explain_by_id_json",
             &[
                 "--config",
@@ -4617,7 +4621,7 @@ enabled = false
                 .as_u64()
                 .is_some_and(|n| n >= 1)
         );
-        let human = common::run_cli_case(
+        let human = run(
             "explain_by_id_human",
             &[
                 "--config",
@@ -4638,7 +4642,7 @@ enabled = false
         assert!(human.stdout.contains(&target.to_string_lossy().to_string()));
     }
 
-    let by_path = common::run_cli_case(
+    let by_path = run(
         "explain_by_path_json",
         &[
             "--config",
@@ -4656,7 +4660,7 @@ enabled = false
     );
 
     // Unknown id: exit 1 with a hint that lists recent ids.
-    let unknown = common::run_cli_case(
+    let unknown = run(
         "explain_unknown_id",
         &[
             "--config",

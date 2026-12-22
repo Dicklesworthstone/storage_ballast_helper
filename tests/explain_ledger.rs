@@ -83,10 +83,13 @@ fn scratch() -> tempfile::TempDir {
 
 /// `sbh --config <config> <args>`, captured. Stdout is a pipe here, which
 /// the CLI treats as JSON unless told otherwise, so runs without `--json`
-/// are pinned to human output.
+/// are pinned to human output. Its home is beside the config.
 fn sbh(config: &Path, args: &[&str]) -> std::process::Output {
     let mut command = Command::new(common::sbh_bin_path());
-    command.arg("--config").arg(config).args(args);
+    common::home_in(&mut command, config.parent().unwrap())
+        .arg("--config")
+        .arg(config)
+        .args(args);
     if !args.contains(&"--json") {
         command.env("SBH_OUTPUT_FORMAT", "human");
     }
