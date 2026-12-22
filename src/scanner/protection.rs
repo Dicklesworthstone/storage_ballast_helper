@@ -575,10 +575,10 @@ pub const WITNESSED_VERDICT_CACHE_TTL: Duration = Duration::from_hours(6);
 /// nothing and must never serve as a witness.
 pub const TRUNCATED_OVERLAP_PATTERN: &str = "<containment-scan-truncated>";
 
-/// B7: cap on memoized protected verdicts. `/data/tmp` on a busy agent host
-/// holds a few hundred protected candidates; 4096 covers that with headroom
-/// while bounding the daemon's steady-state memory.
-pub const SACRED_VERDICT_CACHE_CAPACITY: usize = 4096;
+/// B7: cap on memoized protected verdicts, at a few hundred bytes each. A
+/// busy build host has thousands of protected candidates: trj had 5,702 in
+/// one day (bd-5d7d).
+pub const SACRED_VERDICT_CACHE_CAPACITY: usize = 16_384;
 
 /// B7: a memoized "this candidate is protected" verdict.
 ///
@@ -596,6 +596,17 @@ struct CachedSacredVerdict {
     /// still exists the verdict holds whatever else changed in the tree, so
     /// a busy protected directory is not re-walked on every pass.
     witness: Option<PathBuf>,
+}
+
+impl CachedSacredVerdict {
+    fn expired(&self, now: Instant) -> bool {
+        let ttl = if self.witness.is_some() {
+            WITNESSED_VERDICT_CACHE_TTL
+        } else {
+            SACRED_VERDICT_CACHE_TTL
+        };
+        now.saturating_duration_since(self.cached_at) >= ttl
+    }
 }
 
 /// Protected verdicts carried from one registry to the next
@@ -694,26 +705,27 @@ impl ProtectionRegistry {
     #[must_use]
     pub fn cached_protected_verdict(&mut self, path: &Path) -> Option<String> {
         let entry = self.sacred_verdict_cache.get(path)?;
-        if let Some(witness) = &entry.witness {
-            // Witnessed: valid exactly while the sacred path is still there.
-            if entry.cached_at.elapsed() < WITNESSED_VERDICT_CACHE_TTL
-                && fs::symlink_metadata(witness).is_ok()
-            {
-                return Some(entry.reason.clone());
-            }
-            self.sacred_verdict_cache.remove(path);
-            return None;
+        let holds = !entry.expired(Instant::now())
+            && entry.witness.as_ref().map_or_else(
+                // A touched directory may have a changed subtree. Re-prove.
+                || entry.root_mtime == root_mtime(path),
+                // Witnessed: valid exactly while the sacred path is still there.
+                |witness| fs::symlink_metadata(witness).is_ok(),
+            );
+        if holds {
+            return Some(entry.reason.clone());
         }
-        if entry.cached_at.elapsed() >= SACRED_VERDICT_CACHE_TTL {
-            self.sacred_verdict_cache.remove(path);
-            return None;
-        }
-        if entry.root_mtime != root_mtime(path) {
-            // Directory was touched: the subtree may have changed. Re-prove.
-            self.sacred_verdict_cache.remove(path);
-            return None;
-        }
-        Some(entry.reason.clone())
+        self.sacred_verdict_cache.remove(path);
+        None
+    }
+
+    /// Why `path` was protected when last proved, even if that verdict no
+    /// longer holds. For telling a repeated finding from a new one, never for
+    /// a decision.
+    #[must_use]
+    pub fn last_protected_reason(&self, path: &Path) -> Option<&str> {
+        let entry = self.sacred_verdict_cache.get(path)?;
+        Some(&entry.reason)
     }
 
     /// B7: memoize a *protected* verdict for `path`.
@@ -746,7 +758,7 @@ impl ProtectionRegistry {
         if self.sacred_verdict_cache.len() >= SACRED_VERDICT_CACHE_CAPACITY
             && !self.sacred_verdict_cache.contains_key(path)
         {
-            self.evict_oldest_verdict();
+            self.evict_verdict();
         }
         self.sacred_verdict_cache.insert(
             path.to_path_buf(),
@@ -759,15 +771,19 @@ impl ProtectionRegistry {
         );
     }
 
-    /// B7: drop the least-recently-proved verdict to stay within capacity.
-    fn evict_oldest_verdict(&mut self) {
-        if let Some(oldest) = self
-            .sacred_verdict_cache
-            .iter()
-            .min_by_key(|(_, entry)| entry.cached_at)
-            .map(|(path, _)| path.clone())
-        {
-            self.sacred_verdict_cache.remove(&oldest);
+    /// B7: drop one verdict to stay within capacity: an expired one, or else
+    /// the newest. Scans visit candidates in a loop, so the oldest verdict is
+    /// the next one needed. Dropping that one would leave a full cache
+    /// without a single hit.
+    fn evict_verdict(&mut self) {
+        let now = Instant::now();
+        let entries = || self.sacred_verdict_cache.iter();
+        let evicted = entries()
+            .find(|(_, entry)| entry.expired(now))
+            .or_else(|| entries().max_by_key(|(_, entry)| entry.cached_at))
+            .map(|(path, _)| path.clone());
+        if let Some(evicted) = evicted {
+            self.sacred_verdict_cache.remove(&evicted);
         }
     }
 
@@ -3455,5 +3471,61 @@ protected_at = "2026-05-07T03:50:00Z"
             "cache grew past capacity: {}",
             reg.cached_verdict_count()
         );
+    }
+
+    /// bd-5d7d: trj had more protected candidates than the cache held. Each
+    /// sweep evicted every verdict just before the next sweep asked for it,
+    /// so all of them were walked again.
+    #[test]
+    fn a_sweep_of_more_candidates_than_fit_keeps_its_hits() {
+        let tmp = TempDir::new().unwrap();
+        let witness = tmp.path().join("state.db");
+        fs::write(&witness, b"db").unwrap();
+        let mut reg = ProtectionRegistry::marker_only();
+        let mut sweep = || {
+            let mut proofs = 0;
+            for idx in 0..(SACRED_VERDICT_CACHE_CAPACITY + 64) {
+                let candidate = tmp.path().join(format!("tree-{idx}"));
+                if reg.cached_protected_verdict(&candidate).is_none() {
+                    proofs += 1;
+                    reg.cache_witnessed_verdict(&candidate, "*.db".to_string(), witness.clone());
+                }
+            }
+            assert_eq!(reg.cached_verdict_count(), SACRED_VERDICT_CACHE_CAPACITY);
+            proofs
+        };
+        assert_eq!(sweep(), SACRED_VERDICT_CACHE_CAPACITY + 64);
+        for _ in 0..3 {
+            let proofs = sweep();
+            assert!(proofs <= 65, "{proofs} verdicts were proved again");
+        }
+    }
+
+    #[test]
+    fn a_full_cache_drops_an_expired_verdict_before_a_live_one() {
+        let tmp = TempDir::new().unwrap();
+        let witness = tmp.path().join("state.db");
+        fs::write(&witness, b"db").unwrap();
+        let tree = |idx: usize| tmp.path().join(format!("tree-{idx}"));
+        let mut reg = ProtectionRegistry::marker_only();
+        for idx in 0..SACRED_VERDICT_CACHE_CAPACITY {
+            reg.cache_witnessed_verdict(&tree(idx), "*.db".to_string(), witness.clone());
+        }
+        // Without its witness this one is held to the ten-minute limit.
+        let Some(stale) = Instant::now().checked_sub(SACRED_VERDICT_CACHE_TTL) else {
+            eprintln!("SKIP: the host booted less than ten minutes ago");
+            return;
+        };
+        let entry = reg.sacred_verdict_cache.get_mut(&tree(7)).unwrap();
+        entry.witness = None;
+        entry.cached_at = stale;
+
+        let newcomer = tmp.path().join("newcomer");
+        reg.cache_witnessed_verdict(&newcomer, "*.db".to_string(), witness);
+        assert_eq!(reg.cached_verdict_count(), SACRED_VERDICT_CACHE_CAPACITY);
+        assert_eq!(reg.last_protected_reason(&tree(7)), None);
+        assert_eq!(reg.last_protected_reason(&newcomer), Some("*.db"));
+        let newest = tree(SACRED_VERDICT_CACHE_CAPACITY - 1);
+        assert_eq!(reg.last_protected_reason(&newest), Some("*.db"));
     }
 }

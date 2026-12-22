@@ -16953,6 +16953,35 @@ fn replay_indexed_record(
     Ok(score)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum CandidateProtection {
+    Clear,
+    /// Protected for a reason that was already reported.
+    Known,
+    /// Protected, for a new or changed reason.
+    Found(String),
+}
+
+fn observe_candidate_protection(
+    protection: &mut ProtectionRegistry,
+    path: &Path,
+    sacred_paths: &[crate::platform::types::SacredPath],
+) -> Result<CandidateProtection> {
+    let reported = protection.last_protected_reason(path).map(str::to_owned);
+    // Proved protected on an earlier pass and still fresh. Only protected
+    // verdicts are cached, so this is fail-safe.
+    if protection.cached_protected_verdict(path).is_some() {
+        return Ok(CandidateProtection::Known);
+    }
+    Ok(
+        match daemon_protection_reason(protection, path, sacred_paths)? {
+            None => CandidateProtection::Clear,
+            Some(reason) if reported.as_ref() == Some(&reason) => CandidateProtection::Known,
+            Some(reason) => CandidateProtection::Found(reason),
+        },
+    )
+}
+
 fn should_skip_protected_daemon_candidate(
     protection: &mut ProtectionRegistry,
     path: &Path,
@@ -16960,20 +16989,16 @@ fn should_skip_protected_daemon_candidate(
     logger: &ActivityLoggerHandle,
     context: &str,
 ) -> bool {
-    // Proved protected (and logged) on an earlier pass and still fresh:
-    // skip quietly. Only protected verdicts are cached, so this is fail-safe.
-    if protection.cached_protected_verdict(path).is_some() {
-        return true;
-    }
-    match daemon_protection_reason(protection, path, sacred_paths) {
-        Ok(Some(reason)) => {
+    match observe_candidate_protection(protection, path, sacred_paths) {
+        Ok(CandidateProtection::Known) => true,
+        Ok(CandidateProtection::Found(reason)) => {
             eprintln!(
                 "[SBH-SAFETY] {context}: protected candidate skipped: {} ({reason})",
                 path.display()
             );
             true
         }
-        Ok(None) => false,
+        Ok(CandidateProtection::Clear) => false,
         Err(err) => {
             // A path whose protection cannot be proved is treated as
             // protected until the verdict TTL lapses or the directory
@@ -45489,6 +45514,55 @@ mod tests {
             None,
             "with the .db gone the tree is re-proved and is no longer protected"
         );
+    }
+
+    /// bd-5d7d: 80% of trj's journal was one skip line, printed again each
+    /// time an unchanged verdict was renewed.
+    #[test]
+    fn a_renewed_protection_verdict_is_reported_only_when_its_reason_changes() {
+        let temp = tempfile::tempdir().unwrap();
+        let candidate = temp.path().join("busy-tree");
+        std::fs::create_dir(&candidate).unwrap();
+        let first = candidate.join("a.db");
+        std::fs::write(&first, b"db").unwrap();
+        let sacred = vec![crate::platform::types::SacredPath {
+            pattern: "*.db".to_string(),
+            kind: crate::platform::types::SacredPathKind::StowawayMarker,
+            reason: "Database files commonly hold application or project state.".to_string(),
+            source: crate::platform::types::SacredPathSource::Builtin,
+        }];
+        let mut registry = ProtectionRegistry::marker_only();
+        let observe = |registry: &mut ProtectionRegistry| {
+            observe_candidate_protection(registry, &candidate, &sacred).unwrap()
+        };
+
+        let CandidateProtection::Found(reason) = observe(&mut registry) else {
+            panic!("the first find is news");
+        };
+        assert!(reason.contains("a.db"), "{reason}");
+        assert_eq!(observe(&mut registry), CandidateProtection::Known);
+
+        // The same reason, held to the rule for a verdict without a witness:
+        // touching the tree makes it stale, so it is proved again.
+        registry.cache_protected_verdict(&candidate, reason);
+        let later =
+            std::fs::metadata(&candidate).unwrap().modified().unwrap() + Duration::from_secs(1);
+        let directory = std::fs::File::open(&candidate).unwrap();
+        directory.set_modified(later).unwrap();
+        let mut stale = ProtectionRegistry::marker_only();
+        stale.adopt_verdict_cache(registry.verdict_cache_snapshot());
+        assert!(stale.cached_protected_verdict(&candidate).is_none());
+        assert_eq!(observe(&mut registry), CandidateProtection::Known);
+
+        std::fs::remove_file(&first).unwrap();
+        std::fs::write(candidate.join("b.db"), b"db").unwrap();
+        let CandidateProtection::Found(reason) = observe(&mut registry) else {
+            panic!("another file now protects the tree");
+        };
+        assert!(reason.contains("b.db"), "{reason}");
+
+        std::fs::remove_file(candidate.join("b.db")).unwrap();
+        assert_eq!(observe(&mut registry), CandidateProtection::Clear);
     }
 
     /// A candidate whose protection cannot be proved is skipped, and stays

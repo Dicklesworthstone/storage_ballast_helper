@@ -59,6 +59,13 @@ days. `sbh scan --catalog /` lists each one with its level, and
   cooldown or the CPU budget holds most of them back. The scanner proved the
   mount first and decided afterwards. It now decides first, and the check runs
   right before a pass starts.
+- **Hosts with thousands of protected folders no longer re-check all of them on
+  every sweep** (bd-5d7d). The daemon remembers why a folder is protected, up to
+  4,096 folders, and dropped the oldest entry when full. trj has about 5,700, so
+  each entry was dropped just before it was needed: some 32,000 folder trees a
+  day were walked again. The limit is now 16,384, and a full cache keeps what it
+  has. A folder is also logged again only when the reason changes. That one
+  message was 80% of trj's journal.
 - **One early crossing into Red no longer blanks the time-to-red forecast for
   the rest of the day** (bd-ac3b). The daemon calibrated on one forecast per
   poll, and a crossing resolves every pending one. A single crossing on ts2
