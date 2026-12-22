@@ -184,11 +184,14 @@ mod unix {
         file.set_len(size).map_err(io)?;
         file.sync_all().map_err(io)?;
         current(manager, &path, &pool_meta, &file, &before).map_err(io)?;
-        manager
-            .verify_single_file(&path, index)
-            .map_err(|details| SbhError::Runtime {
-                details: format!("repaired ballast failed verification: {details}"),
-            })?;
+        let verified = manager.verify_settled_file(&path, index, control);
+        if let Some(control) = control {
+            // A withdrawn refill ends the wait early; that is no failed repair.
+            control.check(&path)?;
+        }
+        verified.map_err(|details| SbhError::Runtime {
+            details: format!("repaired ballast failed verification: {details}"),
+        })?;
         current(manager, &path, &pool_meta, &file, &before).map_err(io)?;
         if let Some(guard) = &guard {
             guard.renew(manager, &file, &path, 0)?;

@@ -11,6 +11,8 @@ use std::ffi::OsStr;
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+#[cfg(any(target_os = "linux", test))]
+use std::time::Duration;
 
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -378,6 +380,53 @@ pub(super) fn inventory(manager: &BallastManager) -> Vec<BallastFile> {
     inventory
 }
 
+/// ZFS charges a file's blocks when its transaction group syncs, which is up to
+/// `zfs_txg_timeout` (5 s by default) after fsync returns.
+#[cfg(any(target_os = "linux", test))]
+const ZFS_CHARGE_WINDOW: Duration = Duration::from_secs(10);
+
+/// Give a slot just written on ZFS time to reach its real block count.
+///
+/// [`verify`] calls a slot short of blocks damaged, and every new slot on ZFS
+/// is short at first. A slot unchanged for longer than the window is judged as
+/// it stands, so one pass over a pool waits at most once.
+pub(super) fn await_block_charge(path: &Path, keep_waiting: impl Fn() -> bool) {
+    #[cfg(target_os = "linux")]
+    {
+        const ZFS_SUPER_MAGIC: rustix::fs::FsWord = 0x2fc1_2fc1;
+
+        let short_for = || {
+            let meta = fs::symlink_metadata(path).ok()?;
+            if !meta.is_file() || allocated_bytes(&meta) >= meta.len() {
+                return None;
+            }
+            // A time in the future says nothing about the last write.
+            meta.modified().ok()?.elapsed().ok()
+        };
+        if short_for().is_some_and(|age| age < ZFS_CHARGE_WINDOW)
+            && rustix::fs::statfs(path).is_ok_and(|stats| stats.f_type == ZFS_SUPER_MAGIC)
+        {
+            wait_while_uncharged(short_for, keep_waiting, || {
+                std::thread::sleep(Duration::from_millis(100));
+            });
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (path, keep_waiting);
+}
+
+/// `short_for` is how long ago a slot still short of blocks was written.
+#[cfg(any(target_os = "linux", test))]
+fn wait_while_uncharged(
+    mut short_for: impl FnMut() -> Option<Duration>,
+    keep_waiting: impl Fn() -> bool,
+    mut pause: impl FnMut(),
+) {
+    while short_for().is_some_and(|age| age < ZFS_CHARGE_WINDOW) && keep_waiting() {
+        pause();
+    }
+}
+
 pub(super) fn verify(
     manager: &BallastManager,
     path: &Path,
@@ -484,6 +533,36 @@ mod tests {
             auto_provision: true,
             overrides: std::collections::BTreeMap::new(),
         }
+    }
+
+    /// What ZFS does to a new slot: short of blocks until its transaction group
+    /// syncs. The wait ends there, at the window for a slot that stays short,
+    /// or at once when the caller withdraws.
+    #[test]
+    fn a_new_slot_is_waited_for_until_its_blocks_are_charged() {
+        use std::cell::Cell;
+
+        // How long one wait lasts for a slot charged `charged` after its write
+        // and first seen `seen` after it, in 100 ms pauses.
+        let pauses = |seen: u64, charged: u64, allowed: u64| {
+            let now = Cell::new(seen);
+            let waited = Cell::new(0);
+            wait_while_uncharged(
+                || (now.get() < charged).then(|| Duration::from_millis(now.get())),
+                || waited.get() < allowed,
+                || {
+                    now.set(now.get() + 100);
+                    waited.set(waited.get() + 1);
+                },
+            );
+            waited.get()
+        };
+        let never = u64::MAX;
+        assert_eq!(pauses(0, 0, never), 0, "charged already");
+        assert_eq!(pauses(0, 1_450, never), 15, "charged with its group");
+        assert_eq!(pauses(0, never, never), 100, "really short, just written");
+        assert_eq!(pauses(10_000, never, never), 0, "really short, long ago");
+        assert_eq!(pauses(0, never, 3), 3, "refill withdrawn");
     }
 
     #[test]

@@ -889,7 +889,7 @@ impl BallastManager {
 
             // A damaged reserve is still emergency space. Repair it in place
             // only after the full replacement allocation passes headroom.
-            if path.exists() && self.verify_single_file(&path, index).is_ok() {
+            if path.exists() && self.verify_settled_file(&path, index, None).is_ok() {
                 report.files_skipped += 1;
                 continue;
             }
@@ -1102,7 +1102,7 @@ impl BallastManager {
                 continue;
             }
 
-            match self.verify_single_file(&path, index) {
+            match self.verify_settled_file(&path, index, None) {
                 Ok(()) => report.files_ok += 1,
                 Err(msg) => {
                     report.files_corrupted += 1;
@@ -1196,7 +1196,7 @@ impl BallastManager {
             }
 
             // Keep the existing reserve linked throughout an admitted repair.
-            if path.exists() && self.verify_single_file(&path, index).is_ok() {
+            if path.exists() && self.verify_settled_file(&path, index, control).is_ok() {
                 report.files_skipped += 1;
                 continue;
             }
@@ -1280,6 +1280,20 @@ impl BallastManager {
         expected_index: u32,
     ) -> std::result::Result<(), String> {
         observation::verify(self, path, expected_index)
+    }
+
+    /// [`Self::verify_single_file`] for a caller that acts on the answer: a
+    /// slot written moments ago may first need its blocks charged (ZFS).
+    fn verify_settled_file(
+        &self,
+        path: &Path,
+        expected_index: u32,
+        control: Option<ProvisionControl<'_>>,
+    ) -> std::result::Result<(), String> {
+        observation::await_block_charge(path, || {
+            control.is_none_or(|control| (control.still_allowed)())
+        });
+        self.verify_single_file(path, expected_index)
     }
 
     fn create_ballast_file(

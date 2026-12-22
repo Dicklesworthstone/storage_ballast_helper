@@ -5311,7 +5311,8 @@ mod tests {
         let mounts = platform.mount_points().unwrap();
         let legacy = vec![granted.clone(), denied_empty.clone()];
         let unit = format!(
-            "[Service]\nProtectSystem=strict\nReadWritePaths=-{}\n",
+            // The fixture may lie in a home, which strict mode alone leaves open.
+            "[Service]\nProtectSystem=strict\nProtectHome=yes\nReadWritePaths=-{}\n",
             granted_root.display()
         );
         let sandbox = ServiceSandbox::from_unit_texts(&[unit]);
