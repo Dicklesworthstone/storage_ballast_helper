@@ -439,6 +439,26 @@ pub fn mount_id(fd: BorrowedFd<'_>) -> io::Result<u64> {
     resolve_mount_id(primary, || proc_mount_id(fd))
 }
 
+/// The device and native mount ID of an entry, in one call. `None` for a
+/// symlink, or when this call does not report the mount ID.
+pub fn unlinked_entry_mount(path: &Path) -> io::Result<Option<(u64, u64)>> {
+    use rustix::fs::{AtFlags, FileType, StatxFlags, makedev, statx};
+    let entry = statx(
+        CWD,
+        path,
+        AtFlags::SYMLINK_NOFOLLOW,
+        StatxFlags::TYPE | StatxFlags::MNT_ID,
+    )?;
+    let reported = entry.stx_mask & StatxFlags::MNT_ID.bits() != 0
+        && FileType::from_raw_mode(entry.stx_mode.into()) != FileType::Symlink;
+    Ok(reported.then(|| {
+        (
+            makedev(entry.stx_dev_major, entry.stx_dev_minor),
+            entry.stx_mnt_id,
+        )
+    }))
+}
+
 /// An absent statx field and syscall/feature denial are the only failures
 /// for which another kernel interface may establish the mount identity.
 fn resolve_mount_id(

@@ -107,6 +107,14 @@ impl ShallowPosition {
         Ok(())
     }
 
+    /// The last handled child of each open directory. A directory whose
+    /// listing is still being read contributes nothing.
+    fn handled_children(&self) -> impl Iterator<Item = &Path> {
+        self.frames
+            .iter()
+            .filter_map(|frame| frame.after.as_deref())
+    }
+
     fn handled(&mut self, descend: bool) {
         let Some(path) = self.pending.take() else {
             return;
@@ -121,6 +129,10 @@ impl ShallowPosition {
         }
     }
 }
+
+/// How far one depth-1 entry had been examined when its turn began.
+#[derive(Debug)]
+pub struct ShallowMark(Vec<PathBuf>);
 
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
@@ -149,10 +161,66 @@ impl PrescanCursor {
     /// Whether polling this entry would resume below a previously inspected
     /// part of the branch. A suffix alone cannot certify a whole opaque unit.
     pub(crate) fn resumes_shallow_entry(&self, root: &Path, entry: &Path) -> bool {
-        self.shallow.get(root).is_some_and(|position| {
+        self.set_aside.contains_key(entry)
+            || self.shallow.get(root).is_some_and(|position| {
+                position.entry == entry
+                    && (!position.frames.is_empty() || position.pending.as_deref() != Some(entry))
+            })
+    }
+
+    /// Where `entry` stands as its turn begins, for [`Self::set_aside_shallow`].
+    pub(crate) fn shallow_mark(&self, root: &Path, entry: &Path) -> ShallowMark {
+        let position = self
+            .shallow
+            .get(root)
+            .filter(|position| position.entry == entry)
+            .or_else(|| self.set_aside.get(entry));
+        ShallowMark(
+            position
+                .into_iter()
+                .flat_map(ShallowPosition::handled_children)
+                .map(Path::to_path_buf)
+                .collect(),
+        )
+    }
+
+    /// End `entry`'s turn: the root continues with the entry after it, and the
+    /// root's next sweep resumes inside it. Without this one wide directory
+    /// held back everything sorted after it for hours (bd-vnv2).
+    ///
+    /// Refused (`false`) when no child was handled since `mark`. A listing
+    /// still being read is lost when the cursor moves on, so a directory that
+    /// takes more than a turn to list would never be examined.
+    pub(crate) fn set_aside_shallow(
+        &mut self,
+        root: &Path,
+        entry: &Path,
+        mark: &ShallowMark,
+    ) -> bool {
+        let Some(position) = self.shallow.get(root).filter(|position| {
             position.entry == entry
-                && (!position.frames.is_empty() || position.pending.as_deref() != Some(entry))
-        })
+                && !position
+                    .handled_children()
+                    .eq(mark.0.iter().map(PathBuf::as_path))
+                && position.handled_children().next().is_some()
+        }) else {
+            return false;
+        };
+        let position = position.clone();
+        self.advance(root, entry);
+        self.set_aside.insert(entry.to_path_buf(), position);
+        self.bound_shallow(root);
+        true
+    }
+
+    /// Forget set-aside entries the sweep passed without meeting: names are
+    /// visited in order, so one between two visited names no longer exists.
+    pub(super) fn forget_missed(&mut self, root: &Path, from: Option<&Path>, to: Option<&Path>) {
+        self.set_aside.retain(|entry, _| {
+            entry.parent() != Some(root)
+                || from.is_some_and(|from| entry.as_path() <= from)
+                || to.is_some_and(|to| entry.as_path() >= to)
+        });
     }
 
     /// Continue a depth-1 entry through depth 3, checking the live budget
@@ -164,12 +232,25 @@ impl PrescanCursor {
         root: &Path,
         entry: &Path,
         follow_symlinks: bool,
-        mut keep_reading: impl FnMut() -> bool,
-        mut inspect: impl FnMut(&Path, usize) -> ShallowDisposition,
+        keep_reading: impl FnMut() -> bool,
+        inspect: impl FnMut(&Path, usize) -> ShallowDisposition,
     ) -> io::Result<ShallowPoll> {
         if !direct_child(root, entry) {
             return Err(invalid("shallow entry is not a direct child of its root"));
         }
+        let polled = self.poll_active(root, entry, follow_symlinks, keep_reading, inspect);
+        self.bound_shallow(root);
+        polled
+    }
+
+    fn poll_active(
+        &mut self,
+        root: &Path,
+        entry: &Path,
+        follow_symlinks: bool,
+        mut keep_reading: impl FnMut() -> bool,
+        mut inspect: impl FnMut(&Path, usize) -> ShallowDisposition,
+    ) -> io::Result<ShallowPoll> {
         if self
             .shallow
             .get(root)
@@ -177,14 +258,14 @@ impl PrescanCursor {
         {
             self.forget_shallow(root);
         }
-        self.shallow
-            .entry(root.to_path_buf())
-            .or_insert_with(|| ShallowPosition {
+        let set_aside = self.set_aside.remove(entry);
+        self.shallow.entry(root.to_path_buf()).or_insert_with(|| {
+            set_aside.unwrap_or_else(|| ShallowPosition {
                 entry: entry.to_path_buf(),
                 pending: Some(entry.to_path_buf()),
                 frames: Vec::new(),
-            });
-        self.bound_shallow(root);
+            })
+        });
 
         // A persisted child may no longer have the same traversable ancestors.
         // Reinspect from the top and discard only the refused branch's hints.
@@ -231,7 +312,6 @@ impl PrescanCursor {
                     .get_mut(root)
                     .expect("active shallow root")
                     .handled(disposition.descend());
-                self.bound_shallow(root);
                 continue;
             }
             let Some(frame) = position.frames.last() else {
@@ -274,7 +354,6 @@ impl PrescanCursor {
                 }
                 self.discard_shallow_enumeration(root, entry, Some(&directory));
             }
-            self.bound_shallow(root);
         }
     }
 
@@ -295,21 +374,28 @@ impl PrescanCursor {
         }
     }
 
+    /// Every stored path of the live and set-aside positions, which share one
+    /// allowance.
+    pub(super) fn shallow_paths(&self) -> impl Iterator<Item = &Path> {
+        self.shallow
+            .iter()
+            .flat_map(|(root, position)| std::iter::once(root.as_path()).chain(position.paths()))
+            .chain(self.set_aside.values().flat_map(ShallowPosition::paths))
+    }
+
     fn bound_shallow(&mut self, active: &Path) {
         loop {
             let bytes: usize = self
-                .shallow
-                .iter()
-                .map(|(root, position)| {
-                    root.as_os_str().len()
-                        + position
-                            .paths()
-                            .map(|path| path.as_os_str().len())
-                            .sum::<usize>()
-                })
+                .shallow_paths()
+                .map(|path| path.as_os_str().len())
                 .sum();
-            if self.shallow.len() <= MAX_SHALLOW_ROOTS && bytes <= MAX_SHALLOW_BYTES {
+            if self.shallow.len() + self.set_aside.len() <= MAX_SHALLOW_ROOTS
+                && bytes <= MAX_SHALLOW_BYTES
+            {
                 break;
+            }
+            if self.set_aside.pop_first().is_some() {
+                continue;
             }
             let Some(old) = self
                 .shallow
@@ -342,6 +428,7 @@ impl PrescanCursor {
         scoped.walk_dispatch = std::sync::Arc::default();
         let in_scope = |path: &Path| roots.iter().any(|root| path.starts_with(root));
         scoped.continuations.retain(|root, _| in_scope(root));
+        scoped.set_aside.retain(|entry, _| in_scope(entry));
         let withdrawn: Vec<_> = scoped
             .shallow
             .keys()
@@ -462,6 +549,182 @@ mod tests {
             }
         }
         panic!("finite slices did not finish the shallow tree");
+    }
+
+    /// One daemon-like pass over a root whose entries each get `checks` budget
+    /// checks: the nominees in order, and the entries left waiting.
+    fn sweep(
+        cursor: &mut PrescanCursor,
+        root: &Path,
+        checks: usize,
+    ) -> (Vec<PathBuf>, Vec<PathBuf>) {
+        let mut nominated = Vec::new();
+        let mut waiting = Vec::new();
+        let entries = cursor.poll_entries_to_visit(root, || true);
+        for entry in entries.unwrap().unwrap() {
+            let mark = cursor.shallow_mark(root, &entry);
+            let mut left = checks;
+            loop {
+                let permitted = || {
+                    let permitted = left > 0;
+                    left = left.saturating_sub(1);
+                    permitted
+                };
+                match cursor
+                    .poll_shallow(root, &entry, false, permitted, inspect)
+                    .unwrap()
+                {
+                    ShallowPoll::Candidate(candidate) => {
+                        nominated.push(candidate.path.clone());
+                        cursor.acknowledge_shallow(root, &candidate);
+                    }
+                    ShallowPoll::Complete => {
+                        cursor.advance(root, &entry);
+                        break;
+                    }
+                    ShallowPoll::Pending => {
+                        if cursor.set_aside_shallow(root, &entry, &mark) {
+                            waiting.push(entry);
+                            break;
+                        }
+                        left = checks;
+                    }
+                }
+            }
+        }
+        cursor.complete_root(&[root.to_path_buf()], root);
+        (nominated, waiting)
+    }
+
+    /// bd-vnv2: /data/tmp's sweep stayed inside one folder of 56,130
+    /// directories for hours and never reached the entries sorted after it.
+    #[test]
+    fn a_wide_entry_yields_to_later_entries_and_is_still_examined_in_full() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        let wide = root.join("a-wide");
+        let expected: Vec<_> = (0..60)
+            .map(|index| wide.join(format!("run-{index:03}/target")))
+            .collect();
+        let later = root.join("b-project/target");
+        for target in expected.iter().chain([&later]) {
+            fs::create_dir_all(target).unwrap();
+        }
+        let checkpoint = temp.path().join("cursor.json");
+        let mut cursor = PrescanCursor::new();
+        let mut from_wide = Vec::new();
+        for pass in 0..expected.len() {
+            let (nominated, waiting) = sweep(&mut cursor, &root, 40);
+            assert_eq!(
+                nominated.iter().filter(|path| **path == later).count(),
+                1,
+                "pass {pass} must reach the entry after the wide one"
+            );
+            let before = from_wide.len();
+            from_wide.extend(nominated.into_iter().filter(|path| *path != later));
+            if waiting.is_empty() {
+                // The last turn may only find that the listing has ended.
+                assert!(pass > 1, "the fixture must need several turns");
+                assert_eq!(from_wide, expected, "each nominee once, in order");
+                assert!(cursor.set_aside.is_empty());
+                return;
+            }
+            assert!(from_wide.len() > before, "pass {pass} made no progress");
+            assert_eq!(waiting, std::slice::from_ref(&wide));
+            assert!(cursor.resumes_shallow_entry(&root, &wide));
+            // The daemon may restart between any two passes.
+            cursor.save(&checkpoint).unwrap();
+            let restored = PrescanCursor::load(&checkpoint);
+            assert_eq!(restored, cursor);
+            cursor = restored;
+        }
+        panic!("the wide entry was never finished");
+    }
+
+    #[test]
+    fn an_entry_whose_listing_is_still_being_read_keeps_its_turn() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        let entry = root.join("wide");
+        fs::create_dir_all(entry.join("child/target")).unwrap();
+        let mut cursor = PrescanCursor::new();
+        let mark = cursor.shallow_mark(&root, &entry);
+        // Enough to inspect the entry itself, not to list it.
+        let mut left = 3usize;
+        assert!(matches!(
+            cursor
+                .poll_shallow(
+                    &root,
+                    &entry,
+                    false,
+                    || {
+                        let permitted = left > 0;
+                        left = left.saturating_sub(1);
+                        permitted
+                    },
+                    inspect,
+                )
+                .unwrap(),
+            ShallowPoll::Pending
+        ));
+        assert_eq!(cursor.shallow[&root].frames.len(), 1);
+        let before = cursor.clone();
+        assert!(!cursor.set_aside_shallow(&root, &entry, &mark));
+        assert_eq!(cursor, before, "a refusal must not move the cursor");
+        assert!(!cursor.set_aside_shallow(&root, &root.join("other"), &mark));
+        assert_eq!(cursor, before);
+    }
+
+    #[test]
+    fn a_set_aside_entry_that_disappears_is_forgotten_by_the_next_sweep() {
+        for name in ["a-wide", "m-wide", "z-wide"] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().join("root");
+            for index in 0..40 {
+                fs::create_dir_all(root.join(name).join(format!("run-{index:02}/x"))).unwrap();
+            }
+            for other in ["b", "y"] {
+                fs::create_dir_all(root.join(other)).unwrap();
+            }
+            let mut cursor = PrescanCursor::new();
+            let (_, waiting) = sweep(&mut cursor, &root, 40);
+            assert_eq!(waiting, [root.join(name)]);
+            assert_eq!(cursor.set_aside.len(), 1);
+            fs::rename(root.join(name), temp.path().join("gone")).unwrap();
+            let (_, waiting) = sweep(&mut cursor, &root, 40);
+            assert!(waiting.is_empty(), "{name}");
+            assert!(cursor.set_aside.is_empty(), "{name}");
+        }
+    }
+
+    #[test]
+    fn set_aside_entries_share_the_shallow_history_bound() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        for entry in 0..MAX_SHALLOW_ROOTS + 10 {
+            for child in 0..6 {
+                fs::create_dir_all(root.join(format!("entry-{entry:03}/{child}/x"))).unwrap();
+            }
+        }
+        let mut cursor = PrescanCursor::new();
+        let (_, waiting) = sweep(&mut cursor, &root, 20);
+        assert_eq!(waiting.len(), MAX_SHALLOW_ROOTS + 10);
+        assert_eq!(cursor.set_aside.len(), MAX_SHALLOW_ROOTS);
+        let checkpoint = temp.path().join("cursor.json");
+        cursor.save(&checkpoint).unwrap();
+        assert_eq!(PrescanCursor::load(&checkpoint), cursor);
+        // A live position displaces a waiting one, never the reverse.
+        let other = temp.path().join("other");
+        let entry = other.join("repo");
+        fs::create_dir_all(&entry).unwrap();
+        assert!(matches!(
+            cursor
+                .poll_shallow(&other, &entry, false, || false, inspect)
+                .unwrap(),
+            ShallowPoll::Pending
+        ));
+        assert_eq!(cursor.shallow.len(), 1);
+        assert_eq!(cursor.set_aside.len(), MAX_SHALLOW_ROOTS - 1);
     }
 
     #[test]

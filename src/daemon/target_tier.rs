@@ -253,16 +253,34 @@ fn idle_window(scanner: &ScannerConfig) -> Duration {
     )
 }
 
-/// Excluding a parent also excludes a configured root nested beneath it.
-/// The filesystem root excludes only itself: the default list names `/` so
-/// the walker never walks the whole filesystem, and as a parent it would
-/// exclude everything.
+/// Configured exclusions, resolved once for a pass over many directories.
+/// Deletion resolves them again for each candidate.
+pub(super) struct ResolvedExclusions(Vec<PathBuf>);
+
+impl ResolvedExclusions {
+    pub(super) fn new(excluded: &[PathBuf]) -> Self {
+        Self(
+            excluded
+                .iter()
+                .map(|path| resolve_absolute_path(path))
+                .collect(),
+        )
+    }
+
+    /// Excluding a parent also excludes a configured root nested beneath it.
+    /// The filesystem root excludes only itself: the default list names `/` so
+    /// the walker never walks the whole filesystem, and as a parent it would
+    /// exclude everything.
+    pub(super) fn excludes(&self, dir: &Path) -> bool {
+        let resolved = resolve_absolute_path(dir);
+        self.0.iter().any(|path| {
+            resolved == *path || (path.parent().is_some() && resolved.starts_with(path))
+        })
+    }
+}
+
 pub(super) fn is_excluded(dir: &Path, excluded: &[PathBuf]) -> bool {
-    let resolved = resolve_absolute_path(dir);
-    excluded.iter().any(|path| {
-        let path = resolve_absolute_path(path);
-        resolved == path || (path.parent().is_some() && resolved.starts_with(&path))
-    })
+    ResolvedExclusions::new(excluded).excludes(dir)
 }
 
 /// `excluded_paths` as the tier applies them under `root`: every entry except

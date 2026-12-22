@@ -24,6 +24,10 @@
 //!   selection memory as well as the returned page.
 //! * **Forgiving resume.** A deleted resume point costs nothing: selection
 //!   uses `>` rather than looking up the remembered entry.
+//! * **Turns.** One wide depth-1 entry can hold more names than many passes
+//!   can examine. An entry that used up its share of a pass is set aside with
+//!   its position, and the entries after it get theirs; the root's next sweep
+//!   resumes inside it.
 //! * **Observed completion.** Only a fully consumed, successfully enumerated
 //!   final page clears that root's continuation. An unreadable root can yield
 //!   to the next root without losing its previous progress.
@@ -88,6 +92,10 @@ pub struct PrescanCursor {
     /// The checkpoint codec validates and byte-encodes every path separately.
     #[serde(skip)]
     shallow: BTreeMap<PathBuf, shallow::ShallowPosition>,
+    /// Depth-1 entries, by path, that used up their turn before they were
+    /// finished. The next sweep of their root resumes inside them.
+    #[serde(skip)]
+    set_aside: BTreeMap<PathBuf, shallow::ShallowPosition>,
     /// Event scopes own independent completion positions. Moving one must not
     /// change which configured root leads the next full sweep.
     #[serde(skip)]
@@ -119,6 +127,7 @@ impl Default for PrescanCursor {
             after: None,
             continuations: BTreeMap::new(),
             shallow: BTreeMap::new(),
+            set_aside: BTreeMap::new(),
             scoped: None,
             walk_order: PressureOrder::default(),
             walk_dispatch: Arc::default(),
@@ -135,6 +144,7 @@ impl Clone for PrescanCursor {
             after: self.after.clone(),
             continuations: self.continuations.clone(),
             shallow: self.shallow.clone(),
+            set_aside: self.set_aside.clone(),
             scoped: self.scoped.clone(),
             walk_order: self.walk_order.clone(),
             walk_dispatch: Arc::clone(&self.walk_dispatch),
@@ -152,6 +162,7 @@ impl PartialEq for PrescanCursor {
             && self.after == other.after
             && self.continuations == other.continuations
             && self.shallow == other.shallow
+            && self.set_aside == other.set_aside
             && self.scoped == other.scoped
             && self.walk_order == other.walk_order
             && self.walk_dispatch == other.walk_dispatch
@@ -307,6 +318,8 @@ impl PrescanCursor {
 
     /// Record that `entry` (a depth-1 child of `root`) was fully examined.
     pub fn advance(&mut self, root: &Path, entry: &Path) {
+        let previous = self.resume_after(root).map(Path::to_path_buf);
+        self.forget_missed(root, previous.as_deref(), Some(entry));
         self.forget_shallow(root);
         self.remember_current();
         self.root = Some(root.to_path_buf());
@@ -333,6 +346,9 @@ impl PrescanCursor {
         });
         self.remember_current();
         if !retain {
+            // An empty root has no last name; everything set aside is gone.
+            let last = self.continuations.get(root).cloned();
+            self.forget_missed(root, last.as_deref(), None);
             self.continuations.remove(root);
             self.forget_shallow(root);
             self.discard_enumeration(root);

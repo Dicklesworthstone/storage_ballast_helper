@@ -400,25 +400,37 @@ impl FilesystemReclaimScope {
     /// ancestor leading to it. Candidate admission below is always narrower.
     #[must_use]
     pub fn contains_path(&self, path: &Path) -> bool {
-        let Ok(resolved) = std::fs::canonicalize(path) else {
-            return false;
-        };
-        self.roots.iter().any(|root| {
+        self.containment(path).is_some()
+    }
+
+    fn containment(&self, path: &Path) -> Option<Containment<'_>> {
+        let resolved = std::fs::canonicalize(path).ok()?;
+        self.roots.iter().find_map(|root| {
             if !within_selection(root, path, &resolved)
                 || !root_binding_current(root, self.follow_symlinks)
                 || !traversal_allowed(&root.selected.original, path, self.follow_symlinks)
             {
-                return false;
+                return None;
             }
-            let Some(lookup) = candidate_lookup(root, &resolved) else {
-                return false;
-            };
+            let lookup = candidate_lookup(root, &resolved)?;
             let mount = self.cleanup_mount(root);
-            (lookup.starts_with(&mount.lookup) && mount.holds(&resolved))
-                || (self.cross_devices
-                    && lookup != mount.lookup
-                    && mount.lookup.starts_with(lookup))
+            if lookup.starts_with(&mount.lookup) && mount.holds(&resolved) {
+                return Some(Containment::OnMount(mount));
+            }
+            (self.cross_devices && lookup != mount.lookup && mount.lookup.starts_with(lookup))
+                .then_some(Containment::LeadsToMount)
         })
+    }
+
+    /// [`Self::contains_path`] for one pass that asks about many siblings.
+    pub(crate) fn discovery(&self) -> DiscoveryScope<'_> {
+        DiscoveryScope {
+            scope: self,
+            #[cfg(target_os = "linux")]
+            proof: None,
+            #[cfg(test)]
+            full_checks: std::cell::Cell::new(0),
+        }
     }
 
     /// Queue filter for index replay, pre-scan, recursive scan and dispatch.
@@ -563,6 +575,108 @@ impl FilesystemReclaimScope {
                     scanner.follow_symlinks,
                 )
         })
+    }
+}
+
+/// Why a path is inside a scope.
+enum Containment<'a> {
+    /// It is on the mount this scope cleans.
+    OnMount(#[cfg_attr(not(target_os = "linux"), allow(dead_code))] &'a ObservedMount),
+    /// It is an ancestor through which traversal reaches that mount.
+    LeadsToMount,
+}
+
+/// Scope checks for the pre-scan, which asks about every directory it meets.
+///
+/// The full check resolves the path, observes the root and its configured
+/// parent and looks up the mount each time. A child of a directory that has
+/// just passed it can differ in only three ways: it is a symlink, it is on
+/// another device, or something is mounted on it. On Linux one call answers
+/// all three. Every other answer comes from the full check, so a path is
+/// refused only by that, and dispatch and deletion still check it afresh.
+/// Elsewhere there is no mount ID to rule out a mount (or a macOS firmlink),
+/// and every path gets the full check.
+pub(crate) struct DiscoveryScope<'a> {
+    scope: &'a FilesystemReclaimScope,
+    #[cfg(target_os = "linux")]
+    proof: Option<DiscoveryProof<'a>>,
+    #[cfg(test)]
+    full_checks: std::cell::Cell<usize>,
+}
+
+/// A full check that vouches for a directory's children for a moment.
+#[cfg(target_os = "linux")]
+struct DiscoveryProof<'a> {
+    mount: &'a ObservedMount,
+    at: Instant,
+    /// The directory that passed, then the admitted directories on the way
+    /// down to the last path asked about.
+    directories: Vec<PathBuf>,
+}
+
+#[cfg(target_os = "linux")]
+impl DiscoveryProof<'_> {
+    const FRESH: Duration = Duration::from_secs(1);
+
+    fn admits_child(&mut self, parent: &Path, name: &std::ffi::OsStr) -> bool {
+        // Rebuilt from the name: a trailing slash would follow a symlink.
+        let child = parent.join(name);
+        let directory = &self.mount.directory;
+        let same_mount = crate::platform::linux::no_symlinks::unlinked_entry_mount(&child)
+            .is_ok_and(|entry| {
+                entry.is_some_and(|(device, mount)| {
+                    device == directory.identity.device_id
+                        && Some(mount) == directory.kernel_mount_id
+                })
+            });
+        if same_mount {
+            self.directories.push(child);
+        }
+        same_mount
+    }
+}
+
+impl<'a> DiscoveryScope<'a> {
+    pub(crate) fn contains_path(&mut self, path: &Path) -> bool {
+        #[cfg(target_os = "linux")]
+        if self.is_child_of_proven(path) {
+            return true;
+        }
+        self.full_check(path).is_some()
+    }
+
+    fn full_check(&self, path: &Path) -> Option<Containment<'a>> {
+        #[cfg(test)]
+        self.full_checks.set(self.full_checks.get() + 1);
+        self.scope.containment(path)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn is_child_of_proven(&mut self, path: &Path) -> bool {
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+            return false;
+        };
+        if let Some(proof) = &mut self.proof {
+            while proof.directories.last().is_some_and(|last| last != parent) {
+                proof.directories.pop();
+            }
+            if proof.directories.is_empty() || proof.at.elapsed() >= DiscoveryProof::FRESH {
+                self.proof = None;
+            }
+        }
+        if self.proof.is_none() {
+            let at = Instant::now();
+            if let Some(Containment::OnMount(mount)) = self.full_check(parent) {
+                self.proof = Some(DiscoveryProof {
+                    mount,
+                    at,
+                    directories: vec![parent.to_path_buf()],
+                });
+            }
+        }
+        self.proof
+            .as_mut()
+            .is_some_and(|proof| proof.admits_child(parent, name))
     }
 }
 
@@ -920,6 +1034,161 @@ mod tests {
                     .is_ok(),
                 follow_symlinks,
             );
+        }
+    }
+
+    /// The pre-scan's scope check must answer what the full check answers.
+    #[test]
+    fn discovery_agrees_with_the_full_check_for_every_kind_of_entry() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        let outside = temp.path().join("outside");
+        fs::create_dir_all(root.join("wide/leaf/deep")).unwrap();
+        fs::create_dir_all(outside.join("leaf")).unwrap();
+        fs::write(root.join("wide/file"), b"x").unwrap();
+        symlink(root.join("wide/leaf"), root.join("wide/inside-alias")).unwrap();
+        symlink(&outside, root.join("wide/outside-alias")).unwrap();
+        symlink(root.join("gone"), root.join("wide/broken")).unwrap();
+        let mut asked = vec![root.clone(), root.join("wide")];
+        for name in [
+            "leaf",
+            "leaf/deep",
+            "file",
+            "inside-alias",
+            "inside-alias/deep",
+            "inside-alias/",
+            "outside-alias",
+            "outside-alias/leaf",
+            "outside-alias/",
+            "broken",
+            "missing",
+            "missing/child",
+            "..",
+            "../../outside",
+            "leaf/.",
+        ] {
+            asked.push(root.join("wide").join(name));
+        }
+        asked.extend([outside.clone(), outside.join("leaf"), temp.path().into()]);
+        asked.push(PathBuf::from("/"));
+        let platform = platform(temp.path(), "original", false);
+        for follow_symlinks in [false, true] {
+            let scanner = ScannerConfig {
+                follow_symlinks,
+                ..scanner(std::slice::from_ref(&root))
+            };
+            let scope = capture(
+                Arc::clone(&platform),
+                temp.path(),
+                std::slice::from_ref(&root),
+                &scanner,
+                false,
+            );
+            assert!(scope.contains_path(&root.join("wide/leaf")));
+            // Forwards is the pre-scan's order; backwards resumes mid-tree.
+            for order in [asked.clone(), asked.iter().rev().cloned().collect()] {
+                let mut discovery = scope.discovery();
+                for path in order {
+                    assert_eq!(
+                        discovery.contains_path(&path),
+                        scope.contains_path(&path),
+                        "{} (follow_symlinks={follow_symlinks})",
+                        path.display()
+                    );
+                }
+            }
+        }
+    }
+
+    /// bd-vnv2: a pressure pass asked the full check about each of the
+    /// 200,000 directories below one wide folder.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn discovery_does_not_repeat_the_full_check_for_each_sibling() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        let siblings: Vec<_> = (0..400)
+            .map(|index| root.join(format!("wide/run-{index:03}")))
+            .collect();
+        for sibling in &siblings {
+            fs::create_dir_all(sibling.join("workspace")).unwrap();
+        }
+        let scanner = scanner(std::slice::from_ref(&root));
+        let platform = platform(temp.path(), "original", false);
+        let scope = capture(
+            platform,
+            temp.path(),
+            std::slice::from_ref(&root),
+            &scanner,
+            false,
+        );
+        let mut discovery = scope.discovery();
+        let started = Instant::now();
+        assert!(discovery.contains_path(&root.join("wide")));
+        for sibling in &siblings {
+            assert!(discovery.contains_path(sibling));
+            assert!(discovery.contains_path(&sibling.join("workspace")));
+        }
+        // One for the root, and one renewal per second on a slow host.
+        let renewals = usize::try_from(started.elapsed().as_secs()).unwrap();
+        let full_checks = discovery.full_checks.get();
+        assert!(
+            full_checks <= 1 + renewals,
+            "{full_checks} full checks for {} directories",
+            siblings.len() * 2 + 1
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_replaced_root_is_refused_once_its_discovery_proof_is_stale() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        let child = root.join("project");
+        fs::create_dir_all(&child).unwrap();
+        let scanner = scanner(std::slice::from_ref(&root));
+        let platform = platform(temp.path(), "original", false);
+        let scope = capture(
+            platform,
+            temp.path(),
+            std::slice::from_ref(&root),
+            &scanner,
+            false,
+        );
+        let mut discovery = scope.discovery();
+        assert!(discovery.contains_path(&child));
+        fs::rename(&root, temp.path().join("previous")).unwrap();
+        fs::create_dir_all(&child).unwrap();
+        let proof = discovery.proof.as_mut().unwrap();
+        proof.at = proof.at.checked_sub(DiscoveryProof::FRESH).unwrap();
+        assert!(!discovery.contains_path(&child));
+        assert!(!scope.contains_path(&child));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn discovery_refuses_a_filesystem_mounted_below_a_proven_directory() {
+        let platform: Arc<dyn Platform> = Arc::new(crate::platform::current());
+        let paths = [PathBuf::from("/")];
+        let scanner = scanner(&paths);
+        let collector = FsStatsCollector::new(platform, Duration::ZERO);
+        let root = collector.collect_admission_sample(&paths[0]).unwrap();
+        let Some(scope) = FilesystemReclaimScope::from_observed_roots(
+            &root,
+            &paths,
+            std::slice::from_ref(&root),
+            &scanner,
+        ) else {
+            eprintln!("SKIP: this host's root filesystem is read-only");
+            return;
+        };
+        let mut discovery = scope.discovery();
+        assert!(discovery.contains_path(Path::new("/etc")));
+        for mounted in ["/proc", "/proc/self"] {
+            assert!(!scope.contains_path(Path::new(mounted)));
+            assert!(!discovery.contains_path(Path::new(mounted)), "{mounted}");
         }
     }
 

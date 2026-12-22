@@ -19,7 +19,7 @@ use super::shallow::{MAX_SHALLOW_BYTES, MAX_SHALLOW_ROOTS, ShallowFrame, Shallow
 use super::{PrescanCursor, PressureOrder, WalkDispatchCursor, WalkDispatchPosition};
 use crate::scanner::walker::{MAX_DISPATCH_CURSOR_BYTES, MAX_DISPATCH_CURSOR_ROWS};
 
-const VERSION: u32 = 5;
+const VERSION: u32 = 6;
 const MAX_ROOTS: usize = 8192;
 const MAX_PATH_BYTES: usize = 16 * 1024;
 const MAX_RAW_PATH_BYTES: usize = 512 * 1024;
@@ -55,6 +55,9 @@ struct Progress {
     walk_dispatch: Vec<StoredDispatch>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     shallow: Vec<(StoredPath, StoredShallow)>,
+    // Each entry names its own root. Omitted when empty for v5 checksums.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    set_aside: Vec<StoredShallow>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     scoped: Option<Box<Self>>,
 }
@@ -65,6 +68,59 @@ struct StoredShallow {
     entry: StoredPath,
     pending: Option<StoredPath>,
     frames: Vec<(StoredPath, Option<StoredPath>)>,
+}
+
+impl TryFrom<&ShallowPosition> for StoredShallow {
+    type Error = io::Error;
+
+    fn try_from(position: &ShallowPosition) -> io::Result<Self> {
+        Ok(Self {
+            entry: StoredPath::try_from(position.entry.as_path())?,
+            pending: position
+                .pending
+                .as_deref()
+                .map(StoredPath::try_from)
+                .transpose()?,
+            frames: position
+                .frames
+                .iter()
+                .map(|frame| {
+                    Ok((
+                        StoredPath::try_from(frame.directory.as_path())?,
+                        frame
+                            .after
+                            .as_deref()
+                            .map(StoredPath::try_from)
+                            .transpose()?,
+                    ))
+                })
+                .collect::<io::Result<_>>()?,
+        })
+    }
+}
+
+impl TryFrom<StoredShallow> for ShallowPosition {
+    type Error = io::Error;
+
+    fn try_from(position: StoredShallow) -> io::Result<Self> {
+        if position.frames.len() > 2 {
+            return Err(invalid("shallow pre-scan depth exceeds the limit"));
+        }
+        Ok(Self {
+            entry: PathBuf::try_from(position.entry)?,
+            pending: position.pending.map(PathBuf::try_from).transpose()?,
+            frames: position
+                .frames
+                .into_iter()
+                .map(|(directory, after)| {
+                    Ok(ShallowFrame {
+                        directory: PathBuf::try_from(directory)?,
+                        after: after.map(PathBuf::try_from).transpose()?,
+                    })
+                })
+                .collect::<io::Result<_>>()?,
+        })
+    }
 }
 
 /// Preserve a v3 row's exact encoding until its checksum has been verified.
@@ -150,18 +206,25 @@ fn validate(cursor: &PrescanCursor) -> io::Result<()> {
         }
         validate(scoped)?;
     }
-    if cursor.shallow.len() > MAX_SHALLOW_ROOTS {
-        return Err(invalid("shallow pre-scan root count exceeds the limit"));
+    if cursor.shallow.len() + cursor.set_aside.len() > MAX_SHALLOW_ROOTS {
+        return Err(invalid("shallow pre-scan entry count exceeds the limit"));
     }
-    let mut shallow_bytes = 0usize;
     for (root, position) in &cursor.shallow {
         position.validate(root)?;
-        for path in std::iter::once(root.as_path()).chain(position.paths()) {
-            shallow_bytes = shallow_bytes
-                .checked_add(path.as_os_str().len())
-                .filter(|total| *total <= MAX_SHALLOW_BYTES)
-                .ok_or_else(|| invalid("shallow pre-scan path storage exceeds the limit"))?;
-        }
+    }
+    for (entry, position) in &cursor.set_aside {
+        let root = entry
+            .parent()
+            .filter(|_| *entry == position.entry)
+            .ok_or_else(|| invalid("set-aside pre-scan entry has no root"))?;
+        position.validate(root)?;
+    }
+    let mut shallow_bytes = 0usize;
+    for path in cursor.shallow_paths() {
+        shallow_bytes = shallow_bytes
+            .checked_add(path.as_os_str().len())
+            .filter(|total| *total <= MAX_SHALLOW_BYTES)
+            .ok_or_else(|| invalid("shallow pre-scan path storage exceeds the limit"))?;
     }
     if cursor.continuations.len() > MAX_ROOTS {
         return Err(invalid("pre-scan continuation count exceeds the limit"));
@@ -270,30 +333,14 @@ impl Progress {
                 .map(|(root, position)| {
                     Ok((
                         StoredPath::try_from(root.as_path())?,
-                        StoredShallow {
-                            entry: StoredPath::try_from(position.entry.as_path())?,
-                            pending: position
-                                .pending
-                                .as_deref()
-                                .map(StoredPath::try_from)
-                                .transpose()?,
-                            frames: position
-                                .frames
-                                .iter()
-                                .map(|frame| {
-                                    Ok((
-                                        StoredPath::try_from(frame.directory.as_path())?,
-                                        frame
-                                            .after
-                                            .as_deref()
-                                            .map(StoredPath::try_from)
-                                            .transpose()?,
-                                    ))
-                                })
-                                .collect::<io::Result<_>>()?,
-                        },
+                        StoredShallow::try_from(position)?,
                     ))
                 })
+                .collect::<io::Result<_>>()?,
+            set_aside: cursor
+                .set_aside
+                .values()
+                .map(StoredShallow::try_from)
                 .collect::<io::Result<_>>()?,
             scoped: cursor
                 .scoped
@@ -305,7 +352,7 @@ impl Progress {
     }
 
     fn into_cursor(self) -> io::Result<PrescanCursor> {
-        if self.shallow.len() > MAX_SHALLOW_ROOTS
+        if self.shallow.len() + self.set_aside.len() > MAX_SHALLOW_ROOTS
             || self.scoped.as_deref().is_some_and(|scoped| {
                 scoped.scoped.is_some()
                     || !scoped.walk_order.is_empty()
@@ -316,25 +363,16 @@ impl Progress {
         }
         let mut shallow = BTreeMap::new();
         for (root, position) in self.shallow {
-            if position.frames.len() > 2 {
-                return Err(invalid("shallow pre-scan depth exceeds the limit"));
-            }
-            let position = ShallowPosition {
-                entry: PathBuf::try_from(position.entry)?,
-                pending: position.pending.map(PathBuf::try_from).transpose()?,
-                frames: position
-                    .frames
-                    .into_iter()
-                    .map(|(directory, after)| {
-                        Ok(ShallowFrame {
-                            directory: PathBuf::try_from(directory)?,
-                            after: after.map(PathBuf::try_from).transpose()?,
-                        })
-                    })
-                    .collect::<io::Result<_>>()?,
-            };
+            let position = ShallowPosition::try_from(position)?;
             if shallow.insert(PathBuf::try_from(root)?, position).is_some() {
                 return Err(invalid("duplicate shallow pre-scan root"));
+            }
+        }
+        let mut set_aside = BTreeMap::new();
+        for position in self.set_aside {
+            let position = ShallowPosition::try_from(position)?;
+            if set_aside.insert(position.entry.clone(), position).is_some() {
+                return Err(invalid("duplicate set-aside pre-scan entry"));
             }
         }
         let scoped = self
@@ -395,6 +433,7 @@ impl Progress {
             after: self.after.map(PathBuf::try_from).transpose()?,
             continuations,
             shallow,
+            set_aside,
             scoped,
             walk_order: PressureOrder::from_opportunities(opportunities),
             walk_dispatch: Arc::new(walk_dispatch),
@@ -453,6 +492,10 @@ fn decode(bytes: &[u8]) -> io::Result<PrescanCursor> {
             || (checkpoint.version < 5
                 && (!checkpoint.progress.shallow.is_empty()
                     || checkpoint.progress.scoped.is_some()))
+            || (checkpoint.version < 6
+                && std::iter::once(&checkpoint.progress)
+                    .chain(checkpoint.progress.scoped.as_deref())
+                    .any(|progress| !progress.set_aside.is_empty()))
             || (checkpoint.version < 3 && !checkpoint.progress.walk_dispatch.is_empty())
             || (checkpoint.version < 4
                 && checkpoint
@@ -1297,6 +1340,7 @@ mod tests {
             walk_order: Vec::new(),
             walk_dispatch: Vec::new(),
             shallow: Vec::new(),
+            set_aside: Vec::new(),
             scoped: None,
             continuations: vec![
                 (
@@ -1356,6 +1400,58 @@ mod tests {
             decode(&encode_progress(nested, VERSION)).is_err(),
             "scoped progress cannot recurse"
         );
+    }
+
+    #[test]
+    fn set_aside_entries_need_version_six_and_the_same_path_rules() {
+        let position = |entry: &str, after: &str| {
+            serde_json::json!({
+                "entry": entry, "pending": null, "frames": [[entry, after]],
+            })
+        };
+        let original = serde_json::json!({
+            "root": "/root", "after": "/root/z", "continuations": [],
+            "shallow": [["/root", position("/root/live", "/root/live/a")]],
+        });
+        let encode_progress = |value: &serde_json::Value, version: u32| {
+            let progress: Progress = serde_json::from_value(value.clone()).unwrap();
+            encode(&Checkpoint {
+                version,
+                checksum: checksum(version, &progress).unwrap(),
+                progress,
+            })
+            .unwrap()
+        };
+        let five = decode(&encode_progress(&original, 5)).unwrap();
+        assert_eq!(five.shallow.len(), 1, "version five keeps its progress");
+        assert!(five.set_aside.is_empty());
+
+        let mut waiting = original.clone();
+        waiting["set_aside"] = serde_json::json!([position("/root/wide", "/root/wide/b")]);
+        let six = decode(&encode_progress(&waiting, VERSION)).unwrap();
+        assert!(six.resumes_shallow_entry(Path::new("/root"), Path::new("/root/wide")));
+        let mut scoped = original.clone();
+        scoped["scoped"] = waiting.clone();
+        assert!(decode(&encode_progress(&scoped, VERSION)).is_ok());
+        for old in [&waiting, &scoped] {
+            assert!(
+                decode(&encode_progress(old, 5)).is_err(),
+                "new traversal state requires the new version"
+            );
+        }
+        for bad in [
+            serde_json::json!([position("/root/wide", "/root/other/b")]),
+            serde_json::json!([position("/root/../wide", "/root/../wide/b")]),
+            serde_json::json!([position("/", "/b")]),
+            serde_json::json!([
+                position("/root/wide", "/root/wide/b"),
+                position("/root/wide", "/root/wide/c"),
+            ]),
+        ] {
+            let mut value = original.clone();
+            value["set_aside"] = bad.clone();
+            assert!(decode(&encode_progress(&value, VERSION)).is_err(), "{bad}");
+        }
     }
 
     #[cfg(unix)]

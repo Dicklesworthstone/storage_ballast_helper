@@ -40,6 +40,20 @@ days. `sbh scan --catalog /` lists each one with its level, and
   deletion. Two smaller faults hid behind this one: the daemon dropped the scan
   when its lookups of those directories were older than 10 s, and scan pacing
   could drop an accepted scan and still use up its 15-minute turn.
+- **One wide folder no longer keeps the pre-scan from everything after it**
+  (bd-vnv2). The priority pre-scan works through a root's folders by name and
+  finished each before the next. On ts2 a folder of 56,130 run directories took
+  every pass for five hours, and the rest of `/data/tmp` waited. A folder now
+  gets a quarter of the phase, then waits while the others are looked at. The
+  next sweep, or the next daemon, resumes inside it. The checkpoint has a new
+  version for this; older ones still load.
+- **A pressure pass spends less CPU on each folder** (bd-vnv2). It repeated the
+  whole mount and root check, resolved every excluded path, and opened the parent
+  and the folder to rule out a compiler cache, for every folder it met. The mount
+  check is now renewed once a second and covers a folder's children with one
+  lookup each, exclusions are resolved once per pass, and the first name in a
+  folder rules out a compiler cache. Plain files are no longer listed at all.
+  Checks before deletion are unchanged.
 - **Catalog cleanup sees source trees when it scores.** Its probe never reported
   a `.git`, `Cargo.toml` or `Package.swift`, so a checkout in `~/.cache` was
   nominated on every pass and refused only by the last check before deletion.

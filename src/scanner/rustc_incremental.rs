@@ -97,7 +97,7 @@ mod native {
     use std::path::Component;
     use std::time::{Duration, Instant, UNIX_EPOCH};
 
-    use rustix::fs::{AtFlags, Dir, FileType, OFlags, Stat, fstat, statat};
+    use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, Stat, fstat, statat};
 
     use super::{IncrementalCache, IncrementalEntry, Path};
     use crate::scanner::quarantine::open_beneath;
@@ -209,11 +209,28 @@ mod native {
         Some(false)
     }
 
+    /// Whether the first child is a crate directory. The full inspection
+    /// refuses a root for any other child, or for having none, so this rules
+    /// out nearly every directory of a scan before resolving or pinning one.
+    fn starts_like_a_cache(path: &Path) -> bool {
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let Ok(entries) = rustix::fs::open(path, flags, Mode::empty()).and_then(Dir::new) else {
+            return false;
+        };
+        entries
+            .flatten()
+            .find(|entry| !matches!(entry.file_name().to_bytes(), b"." | b".."))
+            .is_some_and(|entry| {
+                matches!(entry.file_type(), FileType::Directory | FileType::Unknown)
+                    && entry.file_name().to_str().is_ok_and(crate_name)
+            })
+    }
+
     pub(super) fn inspect_with_limit(path: &Path, limit: usize) -> Option<IncrementalCache> {
         // Resolve intentional ancestor aliases (notably macOS /tmp), then pin
         // the parent and open only the final basename with NOFOLLOW. Splitting
         // the basename also prevents a trailing slash from following a link.
-        if path.components().any(|c| c == Component::ParentDir) {
+        if path.components().any(|c| c == Component::ParentDir) || !starts_like_a_cache(path) {
             return None;
         }
         let name = path.file_name()?;

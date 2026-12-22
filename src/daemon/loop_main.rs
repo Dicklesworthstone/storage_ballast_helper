@@ -52,7 +52,7 @@ use crate::daemon::control::{
 use crate::daemon::coverage::{UncoveredMountTracker, UncoveredObservation};
 use crate::daemon::cpu_budget::{CpuBudget, MAX_TICK_YIELD, PassCpuGuard, paced_pct};
 use crate::daemon::discovery::{BootstrapDiscoverySnapshot, DiscoverySnapshot, RetainedDiscovery};
-use crate::daemon::filesystem_reclaim::{CatalogPass, FilesystemReclaimScope};
+use crate::daemon::filesystem_reclaim::{CatalogPass, DiscoveryScope, FilesystemReclaimScope};
 use crate::daemon::inode_reclaim::InodeReclaimRequest;
 use crate::daemon::mount_controller::{
     IdleReason, MountController, MountControllerConfig, MountState, MountStateRecord, MountSurface,
@@ -79,7 +79,7 @@ use crate::daemon::self_monitor::{
     ThreadStatus, ThreadsState,
 };
 use crate::daemon::signals::{SignalHandler, WatchdogHeartbeat, resolve_watchdog_sec};
-use crate::daemon::target_tier::TargetTier;
+use crate::daemon::target_tier::{ResolvedExclusions, TargetTier};
 use crate::logger::dual::{
     ActivityEvent, ActivityLoggerHandle, DualLoggerConfig, LoggerShutdownStatus,
     ScanCompletionTelemetry, spawn_logger,
@@ -1556,10 +1556,14 @@ impl ScanRequest {
         self.filesystem_reclaim
             .as_ref()
             .is_none_or(|scope| scope.contains_path(path))
-            && self
-                .ram_reclaim
-                .as_ref()
-                .is_none_or(|relief| relief.contains_path(path))
+            && self.permits_resource_path(path)
+    }
+
+    /// The scopes other than the pressured filesystem's.
+    fn permits_resource_path(&self, path: &Path) -> bool {
+        self.ram_reclaim
+            .as_ref()
+            .is_none_or(|relief| relief.contains_path(path))
             && self
                 .inode_reclaim
                 .as_ref()
@@ -4190,6 +4194,38 @@ fn prescan_is_dir(path: &Path, follow_symlinks: bool) -> bool {
     }
 }
 
+/// What one pre-scan resolves once instead of for every directory it meets.
+/// Discovery only: dispatch and deletion check scope and exclusions afresh.
+struct PrescanAdmission<'a> {
+    request: &'a ScanRequest,
+    filesystem: Option<DiscoveryScope<'a>>,
+    exclusions: ResolvedExclusions,
+    follow_symlinks: bool,
+}
+
+impl<'a> PrescanAdmission<'a> {
+    fn new(request: &'a ScanRequest, config: &ScannerConfig) -> Self {
+        Self {
+            request,
+            filesystem: request
+                .filesystem_reclaim
+                .as_deref()
+                .map(FilesystemReclaimScope::discovery),
+            exclusions: ResolvedExclusions::new(&config.excluded_paths),
+            follow_symlinks: config.follow_symlinks,
+        }
+    }
+
+    fn admits(&mut self, path: &Path) -> bool {
+        self.filesystem
+            .as_mut()
+            .is_none_or(|scope| scope.contains_path(path))
+            && self.request.permits_resource_path(path)
+            && prescan_is_dir(path, self.follow_symlinks)
+            && !self.exclusions.excludes(path)
+    }
+}
+
 /// Fresh admission for both new entries and the ancestors of resumed work.
 /// Only depth-1 project roots may be traversed despite a `.git` directory;
 /// their contents can contain disposable targets, but the project is never
@@ -4197,16 +4233,12 @@ fn prescan_is_dir(path: &Path, follow_symlinks: bool) -> bool {
 fn prescan_disposition(
     path: &Path,
     depth: usize,
-    request: &ScanRequest,
-    config: &ScannerConfig,
+    admission: &mut PrescanAdmission<'_>,
     protection: &mut ProtectionRegistry,
     known_git_dirs: &mut HashSet<PathBuf>,
     patterns: &ArtifactPatternRegistry,
 ) -> ShallowDisposition {
-    if !request.permits_reclaim_path(path)
-        || !prescan_is_dir(path, config.follow_symlinks)
-        || crate::daemon::target_tier::is_excluded(path, &config.excluded_paths)
-    {
+    if !admission.admits(path) {
         return ShallowDisposition::Skip;
     }
     let _ = protection.discover_ancestor_markers(path);
@@ -6188,6 +6220,12 @@ impl Drop for PauseGuard {
     }
 }
 
+/// When one depth-1 entry's turn in the pre-scan began.
+struct PrescanTurn {
+    started: Instant,
+    cpu_secs: f64,
+}
+
 struct PassLimits {
     scan_start: Instant,
     /// Wall ceiling for the whole pass.
@@ -6385,6 +6423,27 @@ impl PassLimits {
             .then_some(PassStop::PrescanCpuShare)
     }
 
+    fn prescan_turn(&self) -> PrescanTurn {
+        PrescanTurn {
+            started: Instant::now(),
+            cpu_secs: self.cpu.spent_secs(),
+        }
+    }
+
+    /// Whether one depth-1 entry has had its share of the pre-scan phase, by
+    /// wall time or by the CPU allowance that would end the phase.
+    fn prescan_turn_spent(&self, turn: &PrescanTurn) -> bool {
+        let phase = self
+            .prescan_deadline
+            .saturating_duration_since(self.scan_start);
+        turn.started.elapsed() >= phase / PRESCAN_TURNS_PER_PHASE
+            || (!self.cpu.is_paced()
+                && self.cpu.allowance_secs().is_some_and(|allowance| {
+                    (self.cpu.spent_secs() - turn.cpu_secs) * f64::from(PRESCAN_TURNS_PER_PHASE)
+                        >= allowance * PRESCAN_CPU_SHARE
+                }))
+    }
+
     /// Prepare names under the same limits as the rest of the pre-scan.
     /// Enumeration retains its directory handle and bounded selection when
     /// this yields; delivery is lazy so a resumed pass never clones a whole
@@ -6483,6 +6542,12 @@ fn confirm_scanner_dispatch(
 /// (2026-10-21) every pass after the restart's sixth stopped inside it after
 /// 38-1,041 of /data/tmp's 23,301 top-level entries, and the walk never ran.
 const PRESCAN_CPU_SHARE: f64 = 0.5;
+
+/// How many depth-1 entries can use a full turn in one pre-scan phase.
+///
+/// On ts2 (2026-12-21) one folder of 56,130 run directories took every pass
+/// for five hours while the rest of /data/tmp waited behind it (bd-vnv2).
+const PRESCAN_TURNS_PER_PHASE: u32 = 4;
 
 /// Shortest gap between two operator-facing `SBH-2007` budget warnings.
 const BUDGET_WARNING_INTERVAL: Duration = Duration::from_mins(5);
@@ -18480,6 +18545,7 @@ fn scanner_thread_main(
         let mut shallow_completed = HashSet::new();
         let mut prescan_stop: Option<PassStop> = None;
         let mut prescan_entries: usize = 0;
+        let mut prescan_set_aside: Vec<PathBuf> = Vec::new();
         if request.force_full_scan && request.scan_now.is_none() && !request.has_resource_reclaim()
         {
             // An operator asked for the whole tree; do not resume mid-way.
@@ -18512,6 +18578,7 @@ fn scanner_thread_main(
             prescan_engine.set_regret(regret_view.0.clone(), regret_view.1.clone());
             prescan_engine.set_cache_redeletions(cache_redeletions.clone());
             prescan_engine.set_maintenance_pass(maintenance_pass);
+            let mut admission = PrescanAdmission::new(&request, &current_scanner_config);
             let prescan_root_order: Vec<PathBuf> = cursor
                 .root_order(&active_scan_paths)
                 .into_iter()
@@ -18560,6 +18627,8 @@ fn scanner_thread_main(
                     }
                     prescan_entries += 1;
                     let resumed = cursor.resumes_shallow_entry(root, &path);
+                    let mark = cursor.shallow_mark(root, &path);
+                    let mut turn = limits.prescan_turn();
                     // Score nominees as they arrive, before acknowledging
                     // their names. A finite slice retains the exact shallow
                     // branch instead of dropping `to_score` or skipping the
@@ -18571,14 +18640,15 @@ fn scanner_thread_main(
                             current_scanner_config.follow_symlinks,
                             || {
                                 heartbeat.beat();
-                                !shutdown.load(Ordering::Relaxed) && limits.prescan_stop().is_none()
+                                !shutdown.load(Ordering::Relaxed)
+                                    && limits.prescan_stop().is_none()
+                                    && !limits.prescan_turn_spent(&turn)
                             },
                             |candidate, depth| {
                                 prescan_disposition(
                                     candidate,
                                     depth,
-                                    &request,
-                                    &current_scanner_config,
+                                    &mut admission,
                                     &mut protection,
                                     &mut known_git_dirs,
                                     &pattern_registry,
@@ -18597,6 +18667,17 @@ fn scanner_thread_main(
                             Ok(ShallowPoll::Pending) => {
                                 scanner_should_exit = shutdown.load(Ordering::Relaxed);
                                 prescan_stop = limits.prescan_stop();
+                                if !scanner_should_exit && prescan_stop.is_none() {
+                                    // Only this entry's turn is over.
+                                    if cursor.set_aside_shallow(root, &path, &mark) {
+                                        prescan_set_aside.push(path.clone());
+                                        break;
+                                    }
+                                    // Its listing is still being read; moving
+                                    // on would lose what was read so far.
+                                    turn = limits.prescan_turn();
+                                    continue;
+                                }
                                 cursor.complete_root(&active_scan_paths, root);
                                 break 'priority_roots;
                             }
@@ -18871,6 +18952,14 @@ fn scanner_thread_main(
         }
         if limits.policy_changed_at(Instant::now()) {
             prescan_stop = Some(PassStop::PolicyChanged);
+        }
+        if let Some(first) = prescan_set_aside.first() {
+            eprintln!(
+                "[SBH-SCANNER] priority pre-scan set aside {} wide folder(s) after their turn, \
+                 first {}; the next sweep resumes inside them",
+                prescan_set_aside.len(),
+                first.display(),
+            );
         }
         if let Some(stop) = prescan_stop {
             if stop.ends_pass() {
@@ -50324,8 +50413,7 @@ mod tests {
             prescan_disposition(
                 &target,
                 2,
-                &request,
-                &config,
+                &mut PrescanAdmission::new(&request, &config),
                 &mut protection,
                 &mut known_git_dirs,
                 &patterns,
@@ -50340,8 +50428,7 @@ mod tests {
             prescan_disposition(
                 &target,
                 2,
-                &request,
-                &config,
+                &mut PrescanAdmission::new(&request, &config),
                 &mut protection,
                 &mut known_git_dirs,
                 &patterns,
@@ -50553,6 +50640,7 @@ mod tests {
         let mut known_git_dirs = HashSet::new();
         let patterns = ArtifactPatternRegistry::default();
         let mut completed = HashSet::new();
+        let mut admission = PrescanAdmission::new(&request, &config.scanner);
         loop {
             match cursor
                 .poll_shallow(
@@ -50564,8 +50652,7 @@ mod tests {
                         prescan_disposition(
                             path,
                             depth,
-                            &request,
-                            &config.scanner,
+                            &mut admission,
                             &mut protection,
                             &mut known_git_dirs,
                             &patterns,
@@ -50659,6 +50746,149 @@ mod tests {
             )),
             "holding the broad walk must not claim recursive coverage"
         );
+    }
+
+    /// bd-vnv2: one folder of 56,130 directories used every pre-scan for five
+    /// hours, and nothing sorted after it in /data/tmp was examined. The
+    /// recursive walk is held here, so only the pre-scan can find the target.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn a_wide_folder_does_not_keep_the_prescan_from_the_entries_after_it() {
+        let temp = temp_root_scratch_dir();
+        let root = temp.path().join("scan-root");
+        let wide = root.join("a-runs");
+        for index in 0..4000 {
+            std::fs::create_dir_all(wide.join(format!("run-{index:04}/workspace"))).unwrap();
+        }
+        let project = root.join("b-project");
+        let target = project.join("target");
+        std::fs::create_dir_all(target.join("debug/deps")).unwrap();
+        std::fs::write(
+            project.join("Cargo.toml"),
+            "[package]\nname = \"fixture\"\n",
+        )
+        .unwrap();
+        std::fs::write(target.join("debug/artifact.o"), [0xA5_u8; 8192]).unwrap();
+        write_cargo_cachedir_tag(&target);
+        let mut config = Config::default();
+        config.scanner.engine = ScannerEngineMode::V2;
+        config.scanner.root_paths = vec![root.clone()];
+        config.scanner.parallelism = 1;
+        config.scanner.min_file_age_minutes = 0;
+        config.scanner.active_reference_min_size_bytes = u64::MAX;
+        config.scanner.prescan_time_budget_secs = 1;
+        config.scanner.log_truncation.enabled = false;
+        config.scoring.min_score = 0.0;
+        let mut request = event_test_request_for_config(vec![root.clone()], &config.scanner);
+        request.pressure_level = PressureLevel::Orange;
+        request.urgency = 0.9;
+        request.free_pct = Some(9.0);
+        let executor_config = Arc::new(SharedExecutorConfig::new(
+            false,
+            10,
+            &config.scoring,
+            60,
+            3600,
+            false,
+            0,
+        ));
+        executor_config.set_min_certainty(ArtifactCertainty::Definite);
+        executor_config.set_scan_posture(ScanAggressiveness::DefiniteOnly);
+        assert!(executor_config.holds_recursive_scan(&request));
+        let (logger, logger_join) = spawn_logger(DualLoggerConfig {
+            sqlite_path: None,
+            jsonl_config: crate::logger::jsonl::JsonlConfig {
+                path: temp.path().join("activity.jsonl"),
+                fallback_path: None,
+                max_size_bytes: 1_048_576,
+                max_rotated_files: 0,
+                fsync_interval_secs: 0,
+            },
+            channel_capacity: 64,
+            run_id: None,
+        })
+        .unwrap();
+        let (index_path, cursor_path) = scanner_state_paths(temp.path());
+        let (scan_tx, scan_rx) = bounded::<ScanRequest>(1);
+        let (del_tx, del_rx) = bounded::<DeletionBatch>(16);
+        let (report_tx, _report_rx) = bounded::<WorkerReport>(4);
+        let (_feedback_tx, feedback_rx) = bounded::<ScannerIndexFeedback>(1);
+        scan_tx.send(request).unwrap();
+        drop(scan_tx);
+        scanner_thread_main(
+            &scan_rx,
+            &del_tx,
+            &logger,
+            &Arc::new(RwLock::new(config.scoring.clone())),
+            &Arc::new(RwLock::new(config.scanner.clone())),
+            &(Arc::new(MockPlatform::healthy_native_root()) as Arc<dyn Platform>),
+            &ThreadHeartbeat::new("prescan-turns"),
+            &report_tx,
+            &Arc::new(AtomicBool::new(false)),
+            &index_path,
+            &cursor_path,
+            &feedback_rx,
+            &Arc::new(Mutex::new(CpuBudget::new(0, Instant::now(), 0.0))),
+            &executor_config,
+            &Arc::new(SharedRegret::new(&config)),
+            None,
+            &Mutex::new(PolicyEngine::new(PolicyConfig::default())),
+        );
+        logger.shutdown();
+        logger_join.join().unwrap();
+        let dispatched: Vec<_> = del_rx
+            .try_iter()
+            .flat_map(|batch| batch.candidates.into_iter().map(|candidate| candidate.path))
+            .collect();
+        let cursor = PrescanCursor::load(&cursor_path);
+        // A fast host may finish the wide folder within its turn.
+        eprintln!(
+            "wide folder left waiting: {}",
+            cursor.resumes_shallow_entry(&root, &wide)
+        );
+        assert_eq!(dispatched, [target]);
+    }
+
+    #[test]
+    fn a_prescan_turn_is_a_quarter_of_the_phase_by_wall_time_or_cpu() {
+        let start = Instant::now();
+        let cpu = Arc::new(Mutex::new(0.0_f64));
+        let limits = |allowance: Option<f64>| {
+            let handle = Arc::clone(&cpu);
+            PassLimits::new(
+                start,
+                start + Duration::from_mins(15),
+                Duration::from_mins(1),
+                PassCpuGuard::new(allowance, start, move || Some(*handle.lock()))
+                    .with_sample_interval(Duration::ZERO),
+            )
+        };
+        let mut limited = limits(Some(8.0));
+        let turn = limited.prescan_turn();
+        // The phase may use 4 of the 8 CPU-seconds, so a turn is one of them.
+        for (spent, over) in [(0.9, false), (1.0, true)] {
+            *cpu.lock() = spent;
+            assert_eq!(limited.prescan_stop(), None);
+            assert_eq!(limited.prescan_turn_spent(&turn), over, "{spent} CPU-s");
+        }
+        let next = limited.prescan_turn();
+        assert!(
+            !limited.prescan_turn_spent(&next),
+            "each turn starts afresh"
+        );
+
+        let mut unlimited = limits(None);
+        *cpu.lock() = 1000.0;
+        assert_eq!(unlimited.prescan_stop(), None);
+        for (elapsed, over) in [(10, false), (15, true)] {
+            let turn = PrescanTurn {
+                started: Instant::now()
+                    .checked_sub(Duration::from_secs(elapsed))
+                    .unwrap(),
+                cpu_secs: 0.0,
+            };
+            assert_eq!(unlimited.prescan_turn_spent(&turn), over, "{elapsed} s");
+        }
     }
 
     #[test]

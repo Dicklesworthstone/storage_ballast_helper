@@ -114,14 +114,27 @@ impl RootPage {
     }
 }
 
+/// Entries the pre-scan may examine. It only ever nominates or descends into
+/// directories, so an entry the listing itself types as anything else yields
+/// `None`: read, and never handed out. Every path handed out costs the full
+/// scope and protection checks, and a folder of run records can hold as many
+/// files as directories. A symlink may lead to a directory, and an unknown
+/// type may be one.
 #[derive(Debug)]
 struct DirectoryPaths(ReadDir);
 
 impl Iterator for DirectoryPaths {
-    type Item = io::Result<PathBuf>;
+    type Item = io::Result<Option<PathBuf>>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        self.0.next().map(|entry| entry.map(|entry| entry.path()))
+        self.0.next().map(|entry| {
+            entry.map(|entry| {
+                entry
+                    .file_type()
+                    .map_or(true, |kind| kind.is_dir() || kind.is_symlink())
+                    .then(|| entry.path())
+            })
+        })
     }
 }
 
@@ -134,7 +147,7 @@ struct Selection<I> {
     has_more: bool,
 }
 
-impl<I: Iterator<Item = io::Result<PathBuf>>> Selection<I> {
+impl<I: Iterator<Item = io::Result<Option<PathBuf>>>> Selection<I> {
     fn new(entries: I, after: Option<&Path>, capacity: usize) -> Self {
         Self {
             entries,
@@ -164,7 +177,11 @@ impl<I: Iterator<Item = io::Result<PathBuf>>> Selection<I> {
                     let paths = std::mem::take(&mut self.selected).into_sorted_vec();
                     return Ok(Some((paths, self.has_more)));
                 };
-                let path = entry?;
+                // A skipped entry still counts toward the chunk: a directory
+                // of files must not outrun the budget check above.
+                let Some(path) = entry? else {
+                    continue;
+                };
                 if self
                     .after
                     .as_deref()
@@ -659,7 +676,7 @@ mod tests {
                 let read_count = Cell::new(0);
                 let entries = input.into_iter().map(|path| {
                     read_count.set(read_count.get() + 1);
-                    Ok(path)
+                    Ok(Some(path))
                 });
                 let mut selection = Selection::new(entries, Some(after), capacity);
                 let mut actual = None;
@@ -681,7 +698,7 @@ mod tests {
 
     #[test]
     fn exhausted_budget_does_not_touch_the_directory_iterator() {
-        let entries = std::iter::from_fn(|| -> Option<io::Result<PathBuf>> {
+        let entries = std::iter::from_fn(|| -> Option<io::Result<Option<PathBuf>>> {
             panic!("no read is allowed after a budget stop");
         });
         let mut selection = Selection::new(entries, None, 8);
@@ -691,9 +708,9 @@ mod tests {
     #[test]
     fn enumeration_failure_never_returns_a_partial_page_as_complete() {
         let entries = [
-            Ok(PathBuf::from("/root/a")),
+            Ok(Some(PathBuf::from("/root/a"))),
             Err(io::Error::new(io::ErrorKind::PermissionDenied, "denied")),
-            Ok(PathBuf::from("/root/b")),
+            Ok(Some(PathBuf::from("/root/b"))),
         ];
         let mut selection = Selection::new(entries.into_iter(), None, 8);
         assert_eq!(
@@ -983,10 +1000,55 @@ mod tests {
         use std::os::unix::ffi::OsStringExt;
         let path = |bytes: &[u8]| PathBuf::from(OsString::from_vec(bytes.to_vec()));
         let input = [path(b"/root/\xff"), path(b"/root/a"), path(b"/root/\xfe")];
-        let mut selection = Selection::new(input.into_iter().map(Ok), None, 2);
+        let input = input.into_iter().map(|path| Ok(Some(path)));
+        let mut selection = Selection::new(input, None, 2);
         let (names, more) = selection.poll(&mut || true).unwrap().unwrap();
         assert_eq!(names, vec![path(b"/root/a"), path(b"/root/\xfe")]);
         assert!(more);
+    }
+
+    #[test]
+    fn skipped_entries_spend_the_read_budget_and_never_fill_a_page() {
+        let read_count = Cell::new(0);
+        let entries = (0..=READ_CHUNK_ENTRIES * 2).map(|n| {
+            read_count.set(read_count.get() + 1);
+            Ok((n == READ_CHUNK_ENTRIES * 2).then(|| PathBuf::from("/root/directory")))
+        });
+        let mut selection = Selection::new(entries, None, 1);
+        for chunk in 1..=2 {
+            let mut permit = true;
+            let page = selection.poll(&mut || std::mem::take(&mut permit)).unwrap();
+            assert!(page.is_none(), "the listing has not ended");
+            assert_eq!(read_count.get(), chunk * READ_CHUNK_ENTRIES);
+        }
+        assert_eq!(
+            selection.poll(&mut || true).unwrap().unwrap(),
+            (vec![PathBuf::from("/root/directory")], false),
+            "files must not make a page look full"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_page_lists_directories_and_symlinks_but_no_other_entry() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        fs::create_dir_all(root.join("directory")).unwrap();
+        fs::write(root.join("record.json"), b"{}").unwrap();
+        std::os::unix::fs::symlink(root.join("directory"), root.join("alias")).unwrap();
+        std::os::unix::fs::symlink(root.join("gone"), root.join("broken")).unwrap();
+        let page = PrescanCursor::new()
+            .poll_entries_to_visit(&root, || true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            page.into_iter().collect::<Vec<_>>(),
+            [
+                root.join("alias"),
+                root.join("broken"),
+                root.join("directory"),
+            ]
+        );
     }
 
     #[test]
@@ -1200,7 +1262,7 @@ mod tests {
                     let directory = root.join("repo").join(branch);
                     fs::create_dir_all(directory.join("target")).unwrap();
                     for entry in 0..300 {
-                        fs::write(directory.join(format!("noise-{entry:04}")), []).unwrap();
+                        fs::create_dir(directory.join(format!("noise-{entry:04}"))).unwrap();
                     }
                 }
                 root
