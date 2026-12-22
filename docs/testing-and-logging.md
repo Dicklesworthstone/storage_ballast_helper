@@ -309,8 +309,9 @@ clippy) have no tests.
 | 32 | `native-btrfs` | HARD | native | Native Linux (--native, dsr) | btrfs-compression | `./scripts/quality-gate.sh --stage native-btrfs` |
 | 33 | `native-systemd` | HARD | native | Native Linux (--native, dsr) | systemd-namespace | `./scripts/quality-gate.sh --stage native-systemd` |
 | 34 | `native-ram-scratch` | HARD | native | Native Linux (--native, dsr) | ram-scratch-mount-identity | `./scripts/quality-gate.sh --stage native-ram-scratch` |
+| 35 | `native-macos` | HARD | native | Native macOS (by name, dsr) | macos-behavior | `./scripts/quality-gate.sh --stage native-macos` |
 
-34 stages: 25 HARD, 9 SOFT.
+35 stages: 26 HARD, 9 SOFT.
 <!-- sbh-qg:stages:end -->
 
 **Output artifacts:**
@@ -329,8 +330,10 @@ whoever changes the code, through rch, before pushing. Releases go through
 
 **Native stages:** `native-btrfs` checks the C UAPI and compression tests,
 then real zstd compression and reflink refusal on a loop-mounted 1 GiB Btrfs
-image. `native-systemd` checks the systemd service contracts and root-only
-strict-namespace startup through `systemd-run`. `native-ram-scratch` checks
+image, and that a cold walk of 200,000 files there uses no more CPU with 8 or 32
+walker threads than with one. `native-systemd` checks the systemd service contracts and, as root
+through `systemd-run`, strict-namespace startup and catalog cleanup of a
+read-only `/` through a writable mount of it. `native-ram-scratch` checks
 visible tmpfs, a file bind alias, a covered child, stacked and replaced mounts,
 and EACCES; covered mounts must retain `complete=false` and CLI exit 4.
 Each RAM-scratch case first creates a disposable private mount namespace,
@@ -338,14 +341,23 @@ uses only fresh tiny fixture mounts, and verifies that no fixture mount
 appeared in its parent's namespace. Namespace creation denied by the host is
 a failed qualification, never a successful skip.
 
-These stages need Linux with root or passwordless sudo and their native
+Those three need Linux with root or passwordless sudo and their native
 dependencies. They run only with `--native` or by name (for example,
-`--stage native-ram-scratch`), build with rustup's cargo in a scratch directory
-under `target/`, and never go through rch. The RAM-scratch stage retains its
-scratch directory for diagnostics; the older stages keep their existing
-cleanup. `scripts/dsr_native_checks.sh [HOST]` runs all three for
-`git archive HEAD` on a dsr build host (default `trj`) and removes its remote
-copy; dsr runs it as a required check before every sbh build.
+`--stage native-ram-scratch`).
+
+`native-macos` runs `sbh_mach`, the library and the CLI tests on a Mac. rch's
+workers are Linux, so no other stage compiles that code. It runs only by name,
+and fails on any other host. It resolves `$TMPDIR` first: macOS puts it under
+`/var`, a link to `/private/var`, and about 40 fixtures fail when their
+temporary paths go through that link.
+
+Every native stage builds with rustup's cargo in a scratch directory under
+`target/` and never goes through rch. The RAM-scratch stage retains its scratch
+directory for diagnostics after a failure; the others remove theirs.
+`scripts/dsr_native_checks.sh [HOST] [MAC_HOST]` runs the Linux stages on a dsr
+build host (default `trj`) and `native-macos` on a Mac (default `mac-mini-max`)
+at the same time, both for `git archive HEAD`, and removes its remote copies;
+dsr runs it as a required check before every sbh build.
 
 **Docs update lint:** `scripts/ci_docs_update_check.sh` compares a head
 revision against a base and fails when user-facing source, installer,

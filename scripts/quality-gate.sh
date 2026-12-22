@@ -15,10 +15,11 @@
 #   --ci             CI mode: no rch, capture all artifacts, exit 1 on first HARD failure
 #   --stage STAGE    Run only the named stage (e.g., "lint", "unit", "tui")
 #   --skip STAGE     Skip the named stage (repeatable)
-#   --native         Also run the native-* stages (Linux, passwordless sudo:
+#   --native         Also run the Linux native-* stages (passwordless sudo:
 #                    Btrfs, systemd, and private RAM-scratch namespaces). Off by
-#                    default; --stage native-X runs that one stage either way.
-#                    scripts/dsr_native_checks.sh runs them on a dsr host.
+#                    default; --stage native-X runs that one stage either way,
+#                    and is the only way to run native-macos (on a Mac).
+#                    scripts/dsr_native_checks.sh runs all of them on dsr hosts.
 #   --print-stages   Print the stage table (what would run) and exit
 #   --markdown       With --print-stages: emit a Markdown table (docs embed it)
 #   --write-stages   Rewrite the stage table embedded in the docs (between
@@ -141,6 +142,7 @@ STAGES=(
   "native-btrfs|HARD|native|Native Linux (--native, dsr)|btrfs-compression|./scripts/quality-gate.sh --stage native-btrfs|The C UAPI check, the sbh_btrfs or compression tests, or the root-only compression and reflink-refusal proof on a loop-mounted Btrfs image failed — check the stage log (needs passwordless sudo, btrfs-progs and a C compiler)"
   "native-systemd|HARD|native|Native Linux (--native, dsr)|systemd-namespace|./scripts/quality-gate.sh --stage native-systemd|The systemd service tests or the root-only strict-namespace startup proof (systemd-run) failed — check the stage log (needs passwordless sudo and systemd)"
   "native-ram-scratch|HARD|native|Native Linux (--native, dsr)|ram-scratch-mount-identity|./scripts/quality-gate.sh --stage native-ram-scratch|The visible, covered, stacked, replaced or permission-denied tmpfs proof failed — check the stage log (needs Linux private mount namespaces, CAP_SYS_ADMIN and root or passwordless sudo); denied namespaces are a failure, not a passing skip"
+  "native-macos|HARD|native|Native macOS (by name, dsr)|macos-behavior|./scripts/quality-gate.sh --stage native-macos|A Mach or libproc wrapper, library or CLI test failed on a Mac — check the stage log; rch workers are Linux, so no other stage runs the macOS code. On any other host the stage fails"
 )
 
 stage_field() {
@@ -269,7 +271,9 @@ should_skip() {
     return 0
   fi
   # Native stages need root on a Linux host: only with --native or by name.
-  if [[ "${stage}" == native-* && "${NATIVE}" -eq 0 && "${ONLY_STAGE}" != "${stage}" ]]; then
+  # native-macos needs a Mac, where the others cannot run: only by name.
+  if [[ "${stage}" == native-* && "${ONLY_STAGE}" != "${stage}" ]] \
+      && [[ "${NATIVE}" -eq 0 || "${stage}" == native-macos ]]; then
     return 0
   fi
   for s in "${SKIP_STAGES[@]+"${SKIP_STAGES[@]}"}"; do
@@ -403,6 +407,12 @@ stage_native_btrfs() {
     sudo -n mount -o loop "${work}/sbh-btrfs.img" "${mnt}"
     bin="$(native_test_executable btrfs_native --locked --manifest-path crates/sbh_btrfs/Cargo.toml --test btrfs_native)"
     sudo -n env SBH_BTRFS_TEST_ROOT="${mnt}" "${bin}" --ignored --nocapture
+    echo "== cold walk CPU against walker threads (root)"
+    bin="$(native_test_executable storage_ballast_helper --locked --no-default-features --features cli,daemon,sqlite --lib)"
+    name='scanner::walker::tests::native_cold_btrfs_walk_costs_no_more_cpu_with_more_threads'
+    "${bin}" --list | grep -F "${name}: test"
+    sudo -n env SBH_BTRFS_TEST_ROOT="${mnt}" SBH_BTRFS_TEST_IMAGE="${work}/sbh-btrfs.img" \
+      "${bin}" --exact "${name}" --ignored --nocapture
   ) > "${logfile}" 2>&1
 }
 
@@ -417,9 +427,13 @@ stage_native_systemd() {
     systemctl --version
     echo "== service contracts"
     native_cargo test --locked --no-default-features --features cli,daemon,sqlite --lib daemon::service::systemd
-    echo "== missing grant fails, prepared strict namespace can write (root)"
     bin="$(native_test_executable storage_ballast_helper --locked --no-default-features --features cli,daemon,sqlite --lib)"
+    echo "== missing grant fails, prepared strict namespace can write (root)"
     name='daemon::service::systemd::namespace::tests::native_missing_grant_fails_then_prepared_namespace_can_write'
+    "${bin}" --list | grep -F "${name}: test"
+    sudo -n "${bin}" --exact "${name}" --ignored --nocapture
+    echo "== catalog cleanup through a writable mount of the read-only root filesystem (root)"
+    name='daemon::filesystem_reclaim::tests::native_strict_namespace_cleans_a_cache_of_the_read_only_root_filesystem'
     "${bin}" --list | grep -F "${name}: test"
     sudo -n "${bin}" --exact "${name}" --ignored --nocapture
   ) > "${logfile}" 2>&1
@@ -456,6 +470,32 @@ stage_native_ram_scratch() {
     # and its parent verifies that no fixture mount escaped. Inherited host
     # visibility failures remain incomplete; the fixture is checked separately.
     as_root "${bin}" --ignored --nocapture --test-threads=1
+  ) > "${logfile}" 2>&1
+}
+
+stage_native_macos() {
+  local logfile="$1"
+  (
+    set -euo pipefail
+    cd "${ROOT_DIR}"
+    if [[ "$(uname -s)" != Darwin ]]; then
+      echo "native-macos: this host is not a Mac; qualification FAILED (not skipped)." >&2
+      exit 1
+    fi
+    work="$(native_scratch)"
+    trap 'rm -r "${work}"' EXIT
+    export CARGO_TARGET_DIR="${work}/target" RCH_CARGO_WRAPPER_BYPASS=1 RCH_REQUIRE_REMOTE=0
+    # $TMPDIR is /var/folders/..., and /var is a link to /private/var. About 40
+    # fixtures compare canonical paths with the spelling tempfile gave them, so
+    # hand them the canonical one.
+    TMPDIR="$(cd "${TMPDIR:-/tmp}" && pwd -P)/"
+    export TMPDIR
+    echo "== Mach, libproc and dispatch wrappers"
+    native_cargo test --locked -p sbh_mach
+    echo "== library"
+    native_cargo test --locked --lib
+    echo "== CLI"
+    native_cargo test --locked --bin sbh
   ) > "${logfile}" 2>&1
 }
 
@@ -499,7 +539,7 @@ run_stage() {
     # included, so `stage || rc=$?` reported only the stage's LAST command:
     # 2 failed service-contract tests left native-systemd green on 2026-11-14.
     # Call them as plain commands with errexit off out here instead.
-    native-btrfs|native-systemd|native-ram-scratch)
+    native-btrfs|native-systemd|native-ram-scratch|native-macos)
       set +e
       "stage_${stage//-/_}" "${logfile}"
       rc=$?

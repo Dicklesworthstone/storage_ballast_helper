@@ -68,8 +68,9 @@ and in docs/testing-and-logging.md after a change to the script, and
 | 32 | `native-btrfs` | HARD | native | Native Linux (--native, dsr) | btrfs-compression | `./scripts/quality-gate.sh --stage native-btrfs` |
 | 33 | `native-systemd` | HARD | native | Native Linux (--native, dsr) | systemd-namespace | `./scripts/quality-gate.sh --stage native-systemd` |
 | 34 | `native-ram-scratch` | HARD | native | Native Linux (--native, dsr) | ram-scratch-mount-identity | `./scripts/quality-gate.sh --stage native-ram-scratch` |
+| 35 | `native-macos` | HARD | native | Native macOS (by name, dsr) | macos-behavior | `./scripts/quality-gate.sh --stage native-macos` |
 
-34 stages: 25 HARD, 9 SOFT.
+35 stages: 26 HARD, 9 SOFT.
 <!-- sbh-qg:stages:end -->
 
 `tui` is a default feature since

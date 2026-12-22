@@ -137,6 +137,10 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
 
+    /// What production gives a staged binary. macOS assesses a new script on
+    /// its first launch, which took over 2 s right after a build.
+    const LAUNCH_LIMIT: Duration = Duration::from_secs(30);
+
     fn script(body: &str) -> (tempfile::TempDir, std::path::PathBuf) {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("sbh");
@@ -149,7 +153,7 @@ mod tests {
     fn installed_probe_requires_one_bounded_sbh_version_line() {
         let (dir, _) = script("test \"$1\" = --version && echo 'sbh 1.2.3-rc.1+build'");
         assert_eq!(
-            installed_version(dir.path(), Duration::from_secs(2)).unwrap(),
+            installed_version(dir.path(), LAUNCH_LIMIT).unwrap(),
             "sbh 1.2.3-rc.1+build"
         );
         for body in [
@@ -160,7 +164,7 @@ mod tests {
             "printf 'sbh 1.2.3+%01024d' 0",
         ] {
             let (dir, _) = script(body);
-            let error = installed_version(dir.path(), Duration::from_secs(2)).unwrap_err();
+            let error = installed_version(dir.path(), LAUNCH_LIMIT).unwrap_err();
             assert!(error.contains("version line"), "{body}: {error}");
         }
     }
@@ -178,17 +182,13 @@ mod tests {
     #[test]
     fn accepts_successful_version_probe() {
         let (_temp, path) = script("test \"$1\" = --version");
-        verify(&path, Duration::from_secs(2)).unwrap();
+        verify(&path, LAUNCH_LIMIT).unwrap();
     }
 
     #[test]
     fn reports_nonzero_exit() {
         let (_temp, path) = script("exit 7");
-        assert!(
-            verify(&path, Duration::from_secs(2))
-                .unwrap_err()
-                .contains("status")
-        );
+        assert!(verify(&path, LAUNCH_LIMIT).unwrap_err().contains("status"));
     }
 
     #[test]
@@ -200,7 +200,7 @@ mod tests {
     #[test]
     fn does_not_wait_for_interactive_input() {
         let (_temp, path) = script("if read -r line; then exit 1; else exit 0; fi");
-        verify(&path, Duration::from_secs(2)).unwrap();
+        verify(&path, LAUNCH_LIMIT).unwrap();
     }
 
     #[test]
