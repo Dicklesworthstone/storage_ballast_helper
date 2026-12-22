@@ -31382,6 +31382,28 @@ mod tests {
         );
     }
 
+    /// Whether some process is hidden from this user, as other users' are on
+    /// an ordinary host. Root reads them all, and so does anyone in a private
+    /// process list. The executor deletes nothing while one is hidden.
+    #[cfg(unix)]
+    fn some_process_is_hidden() -> bool {
+        if crate::platform::running_as_root() {
+            return false;
+        }
+        if !cfg!(target_os = "linux") {
+            return true;
+        }
+        std::fs::read_dir("/proc").unwrap().flatten().any(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .bytes()
+                .all(|byte| byte.is_ascii_digit())
+                && std::fs::read_link(entry.path().join("cwd"))
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied)
+        })
+    }
+
     /// bd-0zty: a batch that meets a quarantine purge's first chance on its
     /// mount waits the hold out and deletes, instead of being refused whole
     /// with `policy_changed`.
@@ -31439,10 +31461,10 @@ mod tests {
             &daemon.regret,
             daemon.platform.as_ref(),
         );
-        // Without root the executor's open-file scan cannot read other users'
-        // processes and aborts every batch (SBH-3005); there the candidate
-        // must survive, and the wait-out is shown where every process is seen.
-        let blind = !nix::unistd::Uid::effective().is_root();
+        // An executor that cannot read other users' processes aborts every
+        // batch (SBH-3005); there the candidate must survive, and the wait-out
+        // is shown where every process is seen.
+        let blind = some_process_is_hidden();
         match report_rx.recv_timeout(Duration::from_secs(10)).unwrap() {
             WorkerReport::DeletionCompleted {
                 deleted, failed, ..
@@ -31551,9 +31573,8 @@ mod tests {
             &platform,
         );
         assert!(used.exists(), "a cache in use was deleted");
-        // Without root the executor cannot see every process and keeps both.
-        let blind = !nix::unistd::Uid::effective().is_root();
-        assert_eq!(idle.exists(), blind);
+        // An executor that cannot see every process keeps both.
+        assert_eq!(idle.exists(), some_process_is_hidden());
     }
 
     #[cfg(unix)]
@@ -43099,7 +43120,7 @@ mod tests {
 
         // Native open-file preflight fails closed when other users' processes
         // cannot be surveyed; the existing real-executor tests use this branch.
-        let blind = !nix::unistd::Uid::effective().is_root();
+        let blind = some_process_is_hidden();
         match report_rx.recv_timeout(Duration::from_secs(10)).unwrap() {
             WorkerReport::DeletionCompleted {
                 deleted, failed, ..

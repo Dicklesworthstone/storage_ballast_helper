@@ -33,6 +33,8 @@ use storage_ballast_helper::scanner::scoring::{
 use storage_ballast_helper::scanner::source_roots::SourceRootPolicy;
 use storage_ballast_helper::scanner::walker::identity_for_path;
 
+mod common;
+
 const PAYLOAD: &[u8] = b"artifact data";
 
 fn scratch() -> tempfile::TempDir {
@@ -1923,6 +1925,11 @@ fn required_open_file_evidence_is_not_optional_for_direct_mutations() {
         );
         assert_eq!(fs::read(&item.path).unwrap(), PAYLOAD);
         assert!(!QuarantineStore::under(dir.path()).root().exists());
+        // The executor looks again itself before it deletes, whatever the
+        // caller's scan said, and that look has to see every process.
+        if !common::sees_every_process() {
+            continue;
+        }
         let empty_complete_scan = HashSet::new();
         let outcome = executor
             .delete_candidate_checked(&item, Some(&empty_complete_scan))
