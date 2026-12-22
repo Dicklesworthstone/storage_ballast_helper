@@ -3709,10 +3709,17 @@ fn log_forecast(
 }
 
 /// Conformal calibration tunables derived from config.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 fn conformal_config(config: &Config) -> ConformalConfig {
+    let coverage_target = config.pressure.prediction.coverage_target;
+    let defaults = ConformalConfig::default();
+    // A stricter target needs more samples before its quantile has a rank.
+    // Until then the bound would be zero, not merely uncalibrated.
+    let ranked = (coverage_target / (1.0 - coverage_target)).ceil() as usize;
     ConformalConfig {
-        coverage_target: config.pressure.prediction.coverage_target,
-        ..ConformalConfig::default()
+        coverage_target,
+        warmup: ranked.max(defaults.warmup).min(defaults.window),
+        ..defaults
     }
 }
 
@@ -4874,7 +4881,7 @@ impl MountMonitor {
         // Only a mount filling at a material rate contributes calibration
         // samples (idle neutrality); the bound is published either way.
         if predicted_rate > self.guard.material_rate() {
-            self.conformal.enroll(now, predicted_tte);
+            self.conformal.enroll_spaced(now, predicted_tte);
         }
         let interval = self.conformal.lower_bound(predicted_tte);
         self.guard
@@ -34988,7 +34995,7 @@ mod tests {
             .rate
             .seconds_to_threshold;
         assert!(point > 1_000.0);
-        for _ in 0..monitor.conformal.config().warmup {
+        for _ in 0..30 {
             assert_eq!(monitor.conformal.record(point, 1.0, point), Some(false));
         }
         assert!(monitor.conformal.alpha() < 0.0);
@@ -35380,6 +35387,47 @@ mod tests {
             assert_eq!(card.early_crossings_total, 1);
             assert_eq!(monitor.conformal.coverage_empirical(), Some(0.0));
         }
+    }
+
+    /// bd-ac3b: one crossing on ts2 resolved 430 forecasts, one per poll, and
+    /// held the bound at zero for the rest of the day.
+    #[test]
+    fn one_early_red_crossing_leaves_a_usable_bound_at_any_poll_rate() {
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+        let config = ballast_forecast_config();
+        let red = MountMonitor::red_threshold(&config, 1024 * GIB);
+        let alphas = [1_u64, 5].map(|poll| {
+            let mut monitor = MountMonitor::new(&config);
+            for _ in 0..40 {
+                let covered = monitor.conformal.record(1800.0, 1800.0, 1800.0);
+                assert_eq!(covered, Some(true));
+            }
+            let start = Instant::now();
+            let mut sample =
+                native_pressure_sample(Path::new("/filling"), "disk-a", 1024 * GIB, 0, start);
+            // Half an hour from Red at a steady rate, for ten minutes.
+            for second in (0..600).step_by(usize::try_from(poll).unwrap()) {
+                sample.collected_at = start + Duration::from_secs(second);
+                sample.stats.available_bytes = red + (1800 - second) * 32 * MIB;
+                sample.stats.free_bytes = sample.stats.available_bytes;
+                monitor.observe_filesystem(sample.clone(), &config);
+            }
+            assert!(monitor.conformal.pending() > 1, "poll {poll} s");
+            // Then a burst takes the rest at once.
+            sample.collected_at = start + Duration::from_secs(600);
+            sample.stats.available_bytes = red;
+            sample.stats.free_bytes = red;
+            let crossing = monitor.observe_filesystem(sample, &config).red_crossing;
+            let crossing = crossing.expect("the burst reaches Red");
+            assert!(crossing.missed > 1, "poll {poll} s: {crossing:?}");
+            let interval = monitor.forecast_interval(1800.0);
+            assert!(interval.lo_secs < 1800.0, "poll {poll} s: {interval:?}");
+            assert!(!interval.runway_unknown(), "poll {poll} s: {interval:?}");
+            monitor.conformal.alpha()
+        });
+        assert!(alphas.iter().all(|alpha| *alpha > 0.0), "{alphas:?}");
+        assert!((alphas[0] - alphas[1]).abs() <= 0.01, "{alphas:?}");
     }
 
     #[test]

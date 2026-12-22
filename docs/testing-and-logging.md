@@ -485,6 +485,7 @@ Stable event IDs follow `<component>.<action>` pattern:
 | Clippy lint | New lint in toolchain update | Add targeted `#[allow]` with justification, or fix |
 | Feature gate error | Missing `--features tui` | TUI tests require explicit feature flag |
 | A `chmod`-based test fails only as root | Root bypasses permission bits, so the provoked `EACCES` never happens | Guard the test with `crate::platform::running_as_root()` and print `SKIP: running as root (<test>)` so a root run shows what it skipped |
+| Quarantine, executor and fallback-log library tests fail on a host that runs sbh | Fixtures in `/tmp` share its mount with the host's own `/tmp/.sbh/quarantine`; a RAM-backed `/tmp` is refused for ballast and fallback logs; other users' processes cannot be read, so the open-file check is incomplete | Give the tests an empty `/tmp`, fixtures on disk and their own process list: `TMPDIR=$(mktemp -d /var/tmp/sbh-tests.XXXXXX) CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER='bwrap --dev-bind / / --tmpfs /tmp --unshare-pid --proc /proc' cargo test --lib` |
 | `from_source` cargo/rustc probes fail under `sudo` | `sudo` reset `PATH`/`HOME`, so rustup cannot find a toolchain | Run as `sudo -E env "PATH=$PATH" cargo test --lib`; this is an environment problem, not a permission one |
 
 ### Isolating TUI Failures

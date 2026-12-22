@@ -29,12 +29,24 @@
 //! prediction is discarded when an intervention (ballast release, a
 //! reclaim) changes the trajectory it was made on.
 //!
+//! Overlapping predictions share one outcome: a crossing resolves all of
+//! them. A polled series therefore enrolls through `enroll_spaced`, which
+//! keeps few enough pending that one early crossing cannot use up the whole
+//! miss allowance, and spreads them over their own horizon. With one per
+//! poll, a single crossing on ts2 counted as 429 misses and held `alpha` at
+//! its floor, and the bound at zero, for the rest of the day (bd-ac3b).
+//!
 //! A requested quantile beyond the observed ranks uses the score support's
 //! upper endpoint, 1, giving a zero lower bound. Clamping to the largest
 //! historical score would claim unsupported headroom after severe misses or
 //! with too few observations. See the finite-sample construction in
 //! Angelopoulos/Bates (arXiv:2107.07511) and ACI in Gibbs/Candes
 //! (arXiv:2106.00170); no independent-sample guarantee is asserted here.
+//!
+//! A zero bound makes the controllers act as if Red were due now. Shortly
+//! after a start that would rest on a handful of samples, so during the
+//! warm-up an unsupported rank means "no bound yet": the point estimate
+//! stands in, and forecasts issued then cannot count as misses.
 
 #![allow(clippy::cast_precision_loss)]
 
@@ -48,8 +60,9 @@ use serde::{Deserialize, Serialize};
 pub struct ConformalConfig {
     /// Resolved scores kept for the quantile (matches the guardrail window).
     pub window: usize,
-    /// Resolved samples before the bound is trusted; below it `tte_lo` is
-    /// the point estimate and the state is `Warming`.
+    /// Resolved samples after which there is always a bound, zero if they
+    /// support no other. From `MIN_SAMPLES` on, a bound they do support ends
+    /// the warm-up early.
     pub warmup: usize,
     /// ACI step size.
     pub gamma: f64,
@@ -72,13 +85,18 @@ impl Default for ConformalConfig {
     }
 }
 
-/// Whether the configured calibration warmup has completed.
+/// Fewest resolved samples a bound may rest on. Nine are the fewest that give
+/// a 90% bound a rank.
+const MIN_SAMPLES: usize = 10;
+
+/// Whether the resolved samples give a lower bound.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CoverageState {
-    /// Fewer than `warmup` resolved samples: `tte_lo` is the point estimate.
+    /// Fewer than `warmup` resolved samples, and they support no bound yet:
+    /// `tte_lo` is the point estimate.
     Warming,
-    /// The warmup count is met; this is not a per-forecast coverage guarantee.
+    /// `tte_lo` is a bound; this is not a per-forecast coverage guarantee.
     Calibrated,
 }
 
@@ -91,7 +109,7 @@ pub struct TteInterval {
     pub lo_secs: f64,
     /// The miscoverage level in force when the bound was computed.
     pub alpha: f64,
-    /// Whether the configured calibration warmup has completed.
+    /// Whether `lo_secs` is a bound or still the point estimate.
     pub coverage_state: CoverageState,
     /// Resolved samples in the window.
     pub samples: usize,
@@ -225,14 +243,29 @@ impl ConformalCalibrator {
         self.early_crossings_total
     }
 
-    /// `Warming` below `warmup` resolved samples, else `Calibrated`.
+    /// `Calibrated` from `warmup` resolved samples on, or as soon as at least
+    /// `MIN_SAMPLES` of them support a bound; `Warming` before.
     #[must_use]
     pub fn coverage_state(&self) -> CoverageState {
-        if self.scores.is_empty() || self.scores.len() < self.config.warmup {
-            CoverageState::Warming
-        } else {
+        let n = self.scores.len();
+        let supported = n >= MIN_SAMPLES && self.rank().is_some();
+        if n > 0 && (n >= self.config.warmup || supported) {
             CoverageState::Calibrated
+        } else {
+            CoverageState::Warming
         }
+    }
+
+    /// The order statistic the bound asks for, or `None` when the window does
+    /// not hold it.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    fn rank(&self) -> Option<usize> {
+        let n = self.scores.len();
+        if n == 0 || !self.alpha.is_finite() || self.alpha <= 0.0 {
+            return None;
+        }
+        let rank = ((n as f64 + 1.0) * (1.0 - self.alpha)).ceil().max(1.0);
+        (rank <= n as f64).then_some(rank as usize)
     }
 
     /// Fraction of resolved predictions whose bound held, over the window.
@@ -251,25 +284,18 @@ impl ConformalCalibrator {
     /// invalid/non-positive, or the requested rank exceeds the sample count.
     /// At alpha >= 1 the correction is zero (the point estimate).
     #[must_use]
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     pub fn quantile(&self) -> f64 {
-        let n = self.scores.len();
-        if n == 0 || !self.alpha.is_finite() || self.alpha <= 0.0 {
-            return 1.0;
-        }
-        if self.alpha >= 1.0 {
-            return 0.0;
-        }
-        let rank = ((n as f64 + 1.0) * (1.0 - self.alpha)).ceil();
-        if rank > n as f64 {
+        let Some(rank) = self.rank() else {
             // This is the added worst-case rank, not the largest observed
             // residual. All valid scores lie in [0, 1], so q=1 suffices.
             return 1.0;
+        };
+        if self.alpha >= 1.0 {
+            return 0.0;
         }
         let mut sorted: Vec<f64> = self.scores.iter().copied().collect();
         sorted.sort_by(f64::total_cmp);
-        let k = rank.max(1.0) as usize;
-        sorted[k - 1]
+        sorted[rank - 1]
     }
 
     /// The bound for a point estimate: the point itself while warming,
@@ -310,7 +336,14 @@ impl ConformalCalibrator {
         {
             return false;
         }
-        let lo_at_issue = self.lower_bound(tte_pred).lo_secs;
+        let interval = self.lower_bound(tte_pred);
+        // Enough samples to ask for a bound, and none they support: nothing
+        // is claimed, so no outcome can miss it. Counted as misses of the
+        // point estimate, one crossing would keep pushing the bound out of
+        // reach and leave it at zero once the warm-up ends.
+        let unclaimed =
+            interval.coverage_state == CoverageState::Warming && self.scores.len() >= MIN_SAMPLES;
+        let lo_at_issue = if unclaimed { 0.0 } else { interval.lo_secs };
         self.pending.push_back(Pending {
             issued_at: now,
             tte_pred,
@@ -318,6 +351,30 @@ impl ConformalCalibrator {
         });
         self.last_enrolled_at = Some(now);
         true
+    }
+
+    /// The most overlapping predictions one crossing can miss without taking
+    /// `alpha` from its starting value to zero, where no bound is left.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    fn max_overlap(&self) -> usize {
+        let miss_rate = 1.0 - self.config.coverage_target;
+        let to_zero = miss_rate / (self.config.gamma * self.config.coverage_target);
+        (to_zero.ceil() as usize)
+            .saturating_sub(1)
+            .min(self.config.window)
+            .max(1)
+    }
+
+    /// Enroll the current poll's prediction unless enough are pending or the
+    /// newest pending one is recent for this horizon. The samples then depend
+    /// on how long the mount fills, not on how often it is polled.
+    pub fn enroll_spaced(&mut self, now: Instant, tte_pred: f64) -> bool {
+        let overlap = self.max_overlap();
+        let recent = self.pending.back().is_some_and(|newest| {
+            let age = now.saturating_duration_since(newest.issued_at);
+            age.as_secs_f64() * (overlap as f64) < tte_pred
+        });
+        self.pending.len() < overlap && !recent && self.enroll(now, tte_pred)
     }
 
     /// Resolve pending predictions against what happened by `now`:

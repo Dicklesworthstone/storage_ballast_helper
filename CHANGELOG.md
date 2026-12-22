@@ -59,6 +59,16 @@ days. `sbh scan --catalog /` lists each one with its level, and
   cooldown or the CPU budget holds most of them back. The scanner proved the
   mount first and decided afterwards. It now decides first, and the check runs
   right before a pass starts.
+- **One early crossing into Red no longer blanks the time-to-red forecast for
+  the rest of the day** (bd-ac3b). The daemon calibrated on one forecast per
+  poll, and a crossing resolves every pending one. A single crossing on ts2
+  counted as 429 misses, so the bound stayed at zero for more than eleven hours:
+  `sbh status` reported the runway as unknown and the controllers treated any
+  filling as imminent. At most 11 forecasts now overlap, spread over the time
+  they predict. In a replay of synthetic fill patterns the time without a usable
+  bound fell from 34-58% to 2-40%, and a stated bound came true more often in
+  every pattern. After an early crossing the guard can report low coverage for
+  longer than before.
 - **Catalog cleanup sees source trees when it scores.** Its probe never reported
   a `.git`, `Cargo.toml` or `Package.swift`, so a checkout in `~/.cache` was
   nominated on every pass and refused only by the last check before deletion.
