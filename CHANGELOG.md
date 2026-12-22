@@ -136,6 +136,10 @@ says whether reads are recorded, `sbh protect` keeps one, and
   `emergency` can release a ballast pool that lies beside the subvolume. The
   daemon still does not clean a scan root that is itself inside a nested
   subvolume.
+- **`sbh emergency` no longer advises a rerun that cannot help** (bd-nk6r). When
+  it could not read an entry in a quarantine, for example because root's daemon
+  put it there, it ended with "rerun to continue". It now names the path and the
+  reason. The exit code is still 4.
 - **`sbh explain --why-not` works beside a dangling symlink** (bd-st2c). One such
   link in the same parent made it fail with SBH-3002, and rch leaves them in
   `/data/tmp` whenever a build directory goes.

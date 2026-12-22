@@ -20996,6 +20996,39 @@ impl EmergencyBallastReport {
 }
 
 impl EmergencyQuarantineReport {
+    /// Another run helps with work this one put off, not with entries it could
+    /// not read: those may belong to root's daemon (bd-nk6r).
+    fn rerun_helps(&self) -> bool {
+        self.unfinished
+            && (self.inventory_issues.is_empty()
+                || self.budget_exhausted
+                || self.deferred_entries > 0)
+    }
+
+    /// What is left to do, for the exit message.
+    fn remaining_work(&self) -> Option<String> {
+        if !self.unfinished {
+            return None;
+        }
+        let unread = self.inventory_issues.first().map(|(path, error)| {
+            format!(
+                "{} quarantine path(s) could not be read and were left alone, first {}: {error}",
+                self.inventory_issues.len(),
+                path.display(),
+            )
+        });
+        let rerun = self
+            .rerun_helps()
+            .then(|| "quarantine recovery is incomplete; rerun to continue".to_string());
+        Some(
+            unread
+                .into_iter()
+                .chain(rerun)
+                .collect::<Vec<_>>()
+                .join("; "),
+        )
+    }
+
     fn merge_into(&self, report: &mut DeletionReport) {
         report.items_deleted = report.items_deleted.saturating_add(self.removals.len());
         report.bytes_freed = report.bytes_freed.saturating_add(self.bytes_freed);
@@ -22149,7 +22182,7 @@ fn finish_emergency_report(
                     path.display()
                 );
             }
-            if quarantine.unfinished {
+            if quarantine.rerun_helps() {
                 println!(
                     "  Quarantine work remains; rerun emergency recovery to continue the bounded drain."
                 );
@@ -22291,10 +22324,8 @@ fn emergency_completion_result(
             report.items_deleted,
         )));
     }
-    if quarantine.unfinished {
-        return Err(CliError::Partial(
-            "quarantine recovery is incomplete; rerun to continue".to_string(),
-        ));
+    if let Some(remaining) = quarantine.remaining_work() {
+        return Err(CliError::Partial(remaining));
     }
     if report.items_deleted == 0 && report.skipped_by_reason.contains_key("user_declined") {
         return Err(CliError::User(
@@ -30929,11 +30960,19 @@ daemon_rss_hard_limit_bytes = 524288000 # raised once already
             let mut total = empty_emergency_report();
             report.merge_into(&mut total);
             assert_eq!(total.items_failed, 0);
+            let error = emergency_completion_result(&total, &report, &[]).unwrap_err();
+            assert_eq!(error.exit_code(), 4);
+            // A rerun is advised only where an entry was put off.
+            let message = error.to_string();
+            let entry = store.root().join("damaged");
+            assert!(
+                message.contains(&format!("first {}: ", entry.display())),
+                "names the damaged entry: {message}"
+            );
             assert_eq!(
-                emergency_completion_result(&total, &report, &[])
-                    .unwrap_err()
-                    .exit_code(),
-                4
+                message.contains("rerun to continue"),
+                during_confirmation,
+                "{message}"
             );
         }
     }
