@@ -7722,14 +7722,129 @@ mod tests {
         );
         assert_eq!(page.next_child.load(Ordering::Relaxed), 1);
         assert!(page.observed.load(Ordering::Relaxed));
-        let unfinished = stream.unfinished_after_cancel(Duration::ZERO).unwrap();
-        assert_eq!(unfinished, [PathBuf::from("/parent/second")]);
+        // Its verdict never arrived, so nothing in it may be judged (bd-brq6).
+        let gaps = stream.gaps_after_cancel(Duration::ZERO).unwrap();
+        assert_eq!(
+            gaps.iter().collect::<Vec<_>>(),
+            [(Path::new("/parent/second"), Below::Unknown)]
+        );
         assert_eq!(
             page.next_child.load(Ordering::Relaxed),
             1,
             "draining is not discovery"
         );
         assert!(page.dispatch_interrupted.load(Ordering::Relaxed));
+    }
+
+    /// bd-brq6: a stopped walk may leave a child in the queue. The folder that
+    /// waits for it is written down when the queue is emptied, and hides what
+    /// lies in it for as long as its own verdict is not on the way.
+    #[test]
+    fn a_folder_waiting_for_a_queued_child_says_whether_its_verdict_is_out() {
+        for (emitted, below) in [(true, Below::Separate), (false, Below::Unknown)] {
+            let gaps: Arc<parking_lot::Mutex<WalkGaps>> = Arc::default();
+            let work = Arc::new(WorkQueue::new());
+            let filesystem = work.filesystem(Path::new("/"), 1);
+            let item = |path: &str, completion: TaskCompletion| WorkItem {
+                path: PathBuf::from(path),
+                depth: 2,
+                whole: false,
+                root_device_id: 1,
+                opaque_tree: None,
+                filesystem,
+                expected_metadata: None,
+                dispatch: None,
+                completion,
+            };
+            let waiting = DispatchFrame {
+                path: PathBuf::from("/r/parent"),
+                parent: Some(item("/r/parent", TaskCompletion::default())),
+                read: None,
+                remaining: 1,
+                next_child: 0,
+                emitted,
+                finished: false,
+                permit: DispatchPermit::reserve(&Arc::default(), 1).unwrap(),
+                gaps: Arc::clone(&gaps),
+            };
+            work.enqueue(item(
+                "/r/parent/child",
+                TaskCompletion {
+                    parent: Some(Box::new(waiting)),
+                    ..TaskCompletion::default()
+                },
+            ));
+            let (tx, rx) = channel::unbounded();
+            drop(tx);
+            let stream = WalkStream::new(rx, Some(work), gaps, Arc::default());
+            let gaps = stream.gaps_after_cancel(Duration::ZERO).unwrap();
+            assert_eq!(
+                gaps.iter().collect::<Vec<_>>(),
+                [(Path::new("/r/parent"), below)],
+                "emitted {emitted}"
+            );
+        }
+    }
+
+    /// bd-brq6: wherever a stop falls, also in a walk that takes up the pages
+    /// an earlier one left, a folder counts as heard only if its entry came
+    /// out of *this* walk. A scan root has no entry, and hides nothing once
+    /// anything in it came out.
+    #[test]
+    fn a_folder_counts_as_heard_only_if_its_entry_came_out_of_this_walk() {
+        let tmp = TempDir::new().unwrap();
+        for a in 0..3 {
+            for b in 0..3 {
+                fs::create_dir_all(tmp.path().join(format!("a{a}/b{b}/c"))).unwrap();
+            }
+        }
+        let inner = tmp.path().join("a1");
+        let cursor = Arc::default();
+        // Ends the walk at its `last`-th sign of life.
+        let walk = |root: &Path, durable: bool, last: usize| {
+            let mut config = test_config(root);
+            config.parallelism = 1;
+            let mut walker = DirectoryWalker::new(config, ProtectionRegistry::marker_only())
+                .without_file_sizes();
+            if durable {
+                walker = walker.with_dispatch_cursor(Arc::clone(&cursor));
+            }
+            let cancel = walker.cancel_token();
+            let beats = AtomicUsize::new(0);
+            let mut stream = walker
+                .with_heartbeat(move || {
+                    if beats.fetch_add(1, Ordering::Relaxed) + 1 == last {
+                        cancel.store(true, Ordering::Relaxed);
+                    }
+                })
+                .stream()
+                .unwrap();
+            let heard: HashSet<PathBuf> = stream.by_ref().map(|entry| entry.path).collect();
+            let gaps = stream.gaps_after_cancel(Duration::from_secs(10)).unwrap();
+            for (gap, below) in gaps.iter() {
+                let place = format!("{} at {last}, durable {durable}", gap.display());
+                if gap == root {
+                    assert!(below == Below::Separate || heard.is_empty(), "{place}");
+                } else if below == Below::Separate {
+                    assert!(heard.contains(gap), "{place}: nothing was heard about it");
+                }
+            }
+            gaps.is_finished()
+        };
+        for durable in [false, true] {
+            // Each stop leaves its pages to the walks after it. The inner
+            // root's page was read, and its entry heard, from the root above.
+            let mut stops = 0;
+            for last in 1..200 {
+                let above = walk(tmp.path(), durable, last);
+                let within = walk(&inner, durable, last);
+                if above && within {
+                    break;
+                }
+                stops += 1;
+            }
+            assert!((10..199).contains(&stops), "durable {durable}: {stops}");
+        }
     }
 
     #[test]

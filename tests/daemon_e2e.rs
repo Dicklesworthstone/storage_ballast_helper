@@ -1920,6 +1920,17 @@ fn wait_for_pool_history(run: &mut DaemonRun, mount: &Path, available: u64, cred
     .unwrap_or_else(|error| panic!("{error}"));
 }
 
+/// Expect exactly `count` releases in the log. The logger thread writes it, so
+/// `state.json` can show a release a moment earlier: a busy host once had it
+/// 15 ms before the log did.
+fn expect_logged_releases(run: &mut DaemonRun, count: usize) {
+    run.wait_until("the logged releases", Duration::from_secs(10), |run| {
+        run.events_of("ballast_release").len() >= count
+    })
+    .unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(run.events_of("ballast_release").len(), count);
+}
+
 /// When the release-credit fixtures' injected reading rises by the released
 /// files' worth, standing in for the release itself. Red starts at t=12, and
 /// a release reads its "free before" baseline when it runs, so the step must
@@ -1962,7 +1973,7 @@ fn daemon_restart_retains_observed_credit_and_absent_history_releases_partial_re
     };
     let mut original = DaemonRun::spawn(dir.path(), &scenario, Some(&first_pressure));
     wait_for_pool_history(&mut original, mount, 2, 3);
-    assert_eq!(original.events_of("ballast_release").len(), 3);
+    expect_logged_releases(&mut original, 3);
     assert!(original.stop().success());
     fs::copy(
         dir.path().join("daemon.stderr"),
@@ -2000,7 +2011,7 @@ fn daemon_restart_retains_observed_credit_and_absent_history_releases_partial_re
     fs::rename(dir.path().join("data/state.json"), &saved_state).unwrap();
     let mut unobserved = DaemonRun::spawn(dir.path(), &scenario, Some(&sustained_pressure));
     wait_for_pool_history(&mut unobserved, mount, 0, 2);
-    assert_eq!(unobserved.events_of("ballast_release").len(), 5);
+    expect_logged_releases(&mut unobserved, 5);
     assert_eq!(ballast_files_in(&unobserved.data_dir.join("ballast")), 0);
     assert!(saved_state.exists());
     assert!(unobserved.stop().success());
