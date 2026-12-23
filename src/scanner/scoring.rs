@@ -863,6 +863,13 @@ impl ScoringEngine {
         } else {
             action
         };
+        // A veto like the others, but it may read the whole folder, so it is
+        // asked only about one that would go now.
+        if action == DecisionAction::Delete
+            && let Some(reason) = named_scratch_activity_veto_reason(input)
+        {
+            return self.vetoed(input, reason);
+        }
 
         let ledger = if self.emit_evidence_ledger {
             let mut ledger = build_ledger(
@@ -1066,7 +1073,7 @@ impl ScoringEngine {
         {
             return Some(Cow::Borrowed("contains source-code marker files"));
         }
-        None
+        named_scratch_veto_reason(input)
     }
 
     fn vetoed(&self, input: &CandidateInput, reason: Cow<'static, str>) -> CandidacyScore {
@@ -1703,6 +1710,49 @@ fn is_macos_application_support_cache_path(text: &str) -> bool {
             || contains_ci(text, "/IndexedDB")
             || contains_ci(text, "/vm_bundles")
             || (contains_ci(text, "/Service Worker/") && contains_ci(text, "/CacheStorage")))
+}
+
+/// Idle hours before a `mktemp -d` folder goes for its name alone. The name says
+/// that a program made the folder, not that anybody is done with it: on one host
+/// open tasks pointed to 17 of them, idle for up to five days. A week is also
+/// what `check --agent-scratch` calls idle (bd-jja6).
+pub(crate) const MKTEMP_SCRATCH_IDLE_HOURS: u64 = 168;
+
+/// Refuses a folder that only its `mktemp -d` name marks as scratch while it may
+/// still be in use, and for good when it holds a report or a patch: agents keep
+/// whole reviews in such folders (bd-jja6).
+fn named_scratch_veto_reason(input: &CandidateInput) -> Option<Cow<'static, str>> {
+    if !is_known_only_by_mktemp_name(input) {
+        return None;
+    }
+    if input.age < Duration::from_hours(MKTEMP_SCRATCH_IDLE_HOURS) {
+        return Some(Cow::Owned(format!(
+            "temp folder known only by its name: idle {}s, needs {MKTEMP_SCRATCH_IDLE_HOURS} h",
+            input.age.as_secs()
+        )));
+    }
+    crate::scanner::protection::holds_document(&input.path).then_some(Cow::Borrowed(
+        "temp folder with a document or a patch in it",
+    ))
+}
+
+fn is_known_only_by_mktemp_name(input: &CandidateInput) -> bool {
+    input.classification.pattern_name == "mktemp-scratch" && !input.signals.has_strong_signal()
+}
+
+/// The age of a candidate comes from a sample of three levels, and people work
+/// further down. No limit on the entries: a folder too large to read would stay
+/// for good, and the largest one seen (2.5 million, 56 GB) took 17 seconds.
+fn named_scratch_activity_veto_reason(input: &CandidateInput) -> Option<Cow<'static, str>> {
+    if !is_known_only_by_mktemp_name(input) {
+        return None;
+    }
+    let idle = Duration::from_hours(MKTEMP_SCRATCH_IDLE_HOURS);
+    (rch_tree_activity(&input.path, idle, usize::MAX) != TreeActivity::IdleThroughout).then(|| {
+        Cow::Owned(format!(
+            "temp folder known only by its name: written to within {MKTEMP_SCRATCH_IDLE_HOURS} h, or not readable throughout"
+        ))
+    })
 }
 
 fn is_ambiguous_target_name_without_cargo_markers(input: &CandidateInput) -> bool {

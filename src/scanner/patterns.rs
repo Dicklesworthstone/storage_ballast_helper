@@ -3921,6 +3921,26 @@ mod tests {
         assert_eq!(class.pattern_name, "mktemp-scratch");
     }
 
+    /// Dates `dir` and everything in it ten days back.
+    fn leave_alone_for_ten_days(dir: &Path) {
+        let then = std::time::SystemTime::now() - std::time::Duration::from_hours(240);
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                leave_alone_for_ten_days(&path);
+            } else {
+                std::fs::File::open(path)
+                    .unwrap()
+                    .set_modified(then)
+                    .unwrap();
+            }
+        }
+        std::fs::File::open(dir)
+            .unwrap()
+            .set_modified(then)
+            .unwrap();
+    }
+
     #[test]
     fn stale_mktemp_scratch_is_reclaimed_but_fresh_scratch_is_kept() {
         use crate::core::config::ScoringConfig;
@@ -3929,8 +3949,14 @@ mod tests {
         };
         use std::time::Duration;
         let registry = ArtifactPatternRegistry::default();
-        let engine = ScoringEngine::from_config(&ScoringConfig::default(), 30);
-        let path = Path::new("/data/tmp/bl/fsfs-quickstart.ZH7Q3npF");
+        let mut engine = ScoringEngine::from_config(&ScoringConfig::default(), 30);
+        let base = tempfile::tempdir_in("/tmp").expect("tempdir under /tmp");
+        let path = base.path().join("bl/fsfs-quickstart.ZH7Q3npF");
+        let deep = path.join("copy/crates/core/data/output.bin");
+        std::fs::create_dir_all(deep.parent().unwrap()).unwrap();
+        std::fs::write(&deep, "x").unwrap();
+        leave_alone_for_ten_days(&path);
+        let path = path.as_path();
         let candidate = |age| CandidateInput {
             path: path.to_path_buf(),
             size_bytes: 3_900_000_000,
@@ -3941,10 +3967,98 @@ mod tests {
             is_open: false,
             excluded: false,
         };
-        let stale = engine.score_candidate(&candidate(Duration::from_hours(48)), 0.95);
+        let week = Duration::from_hours(168);
+        let stale = engine.score_candidate(&candidate(week), 0.95);
         assert_eq!(stale.decision.action, DecisionAction::Delete, "{stale:?}");
         let fresh = engine.score_candidate(&candidate(Duration::from_mins(10)), 0.95);
         assert_eq!(fresh.decision.action, DecisionAction::Keep, "{fresh:?}");
+        let unreadable = CandidateInput {
+            path: path.with_file_name("not-there.ZH7Q3npF"),
+            ..candidate(week)
+        };
+        let unreadable = engine.score_candidate(&unreadable, 1.0);
+        assert!(unreadable.vetoed, "{unreadable:?}");
+        // bd-jja6: the name alone is not enough for one idle for days, not even
+        // at Critical. Build output in it is.
+        let waiting = candidate(week.saturating_sub(Duration::from_mins(1)));
+        let kept = engine.score_candidate(&waiting, 1.0);
+        assert!(kept.vetoed, "{kept:?}");
+        let done = engine.score_candidate(&candidate(week), 1.0);
+        assert_eq!(done.decision.action, DecisionAction::Delete, "{done:?}");
+        let build = CandidateInput {
+            signals: StructuralSignals {
+                has_cachedir_tag: true,
+                ..StructuralSignals::default()
+            },
+            ..waiting
+        };
+        let build = engine.score_candidate(&build, 1.0);
+        assert_eq!(build.decision.action, DecisionAction::Delete, "{build:?}");
+        // The age is that of a sample three levels deep. Work below it counts.
+        std::fs::write(&deep, "y").unwrap();
+        let used = engine.score_candidate(&candidate(week), 1.0);
+        assert!(used.vetoed, "{used:?}");
+        // A folder that stays anyway is not read: 765,000 entries on one host.
+        engine.set_regret(
+            std::collections::HashMap::new(),
+            std::collections::HashSet::from(["TempDir".to_string()]),
+        );
+        let unread = engine.score_candidate(&candidate(week), 1.0);
+        assert_eq!(unread.decision.action, DecisionAction::Review, "{unread:?}");
+        assert!(!unread.vetoed, "{unread:?}");
+    }
+
+    /// bd-jja6: on csd an agent kept a finished review in
+    /// `/tmp/fgdb-bolt-1218.tFyUUySf`: `RESULTS.md`, `TODO.md` and
+    /// `integration.patch`.
+    #[test]
+    fn mktemp_scratch_with_a_report_or_a_patch_in_it_is_kept() {
+        use crate::core::config::ScoringConfig;
+        use crate::scanner::scoring::{
+            ActiveReferenceSummary, CandidateInput, DecisionAction, ScoringEngine,
+        };
+        use std::time::Duration;
+        let registry = ArtifactPatternRegistry::default();
+        let engine = ScoringEngine::from_config(&ScoringConfig::default(), 30);
+        let base = tempfile::tempdir_in("/tmp").expect("tempdir under /tmp");
+        for (entry, kept) in [
+            ("RESULTS.md", true),
+            ("integration.PATCH", true),
+            ("run.log", false),
+            // A copied repository or a test's output has these further down.
+            ("unpacked/README.md", false),
+            // Only a file is a document.
+            ("site.md/index.html", false),
+        ] {
+            let path = base
+                .path()
+                .join(format!("review-{}.tFyUUy5f", entry.replace('/', "-")));
+            let file = path.join(entry);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "x").unwrap();
+            leave_alone_for_ten_days(&path);
+            let classification = registry.classify(&path, StructuralSignals::default());
+            assert_eq!(classification.pattern_name, "mktemp-scratch", "{entry}");
+            let score = engine.score_candidate(
+                &CandidateInput {
+                    path,
+                    size_bytes: 3_900_000_000,
+                    age: Duration::from_hours(720),
+                    classification,
+                    signals: StructuralSignals::default(),
+                    active_references: ActiveReferenceSummary::default(),
+                    is_open: false,
+                    excluded: false,
+                },
+                1.0,
+            );
+            assert_eq!(score.vetoed, kept, "{entry}: {score:?}");
+            assert_eq!(
+                score.decision.action == DecisionAction::Delete,
+                !kept,
+                "{entry}: {score:?}"
+            );
+        }
     }
 
     #[test]

@@ -1885,6 +1885,13 @@ pub fn constants() -> Vec<ConstantDoc> {
             "Entries the idle probe may walk under pressure",
             RCH_SOURCE,
         ),
+        constant(
+            "scoring",
+            "MKTEMP_SCRATCH_IDLE_HOURS",
+            crate::scanner::scoring::MKTEMP_SCRATCH_IDLE_HOURS,
+            "Idle hours before a folder with nothing but a `mktemp -d` name goes, at every pressure",
+            "src/scanner/scoring.rs",
+        ),
     ];
     rows.extend(daemon_constants());
     rows.extend(deleted_open_constants());

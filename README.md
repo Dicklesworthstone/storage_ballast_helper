@@ -1582,11 +1582,15 @@ On macOS, `sbh` recognizes stale staging directories that match `~/release-work/
 
 The detector treats the exact `release-work/*[-_]buildroot` shape as a staging artifact even when the directory contains a copied `Cargo.toml`, but it still passes through active-reference, parent, bundle-extension, and sacred-overlap checks before deletion. Newer buildroots are kept until they cross the seven-day age threshold.
 
+#### Temp Folders Known Only by Their Name
+
+`mktemp -d` makes folders such as `/tmp/tmp.AbC123xyzQ` or `/data/tmp/review.Xy9kLmNo`. The name says that a program made the folder, not that it is finished: agents build in such folders, come back to them after days, and write reports into them. Without build output in it, such a folder goes only after <!-- claim:constants.scoring.MKTEMP_SCRATCH_IDLE_HOURS -->168<!-- /claim --> hours (a week) without a write anywhere in it, at every pressure level. One with a document or a patch directly in it (`.md`, `.rst`, `.org`, `.tex`, `.ipynb`, `.docx`, `.pdf`, `.patch`, `.diff`) never goes. Neither does one with source code directly in it. Delete those yourself when you no longer need them; `sbh explain --why-not <dir>` says what keeps one.
+
 #### macOS User-Named Trash Directories
 
 In volatile temporary roots such as `/tmp` and `/private/tmp`, `sbh` recognizes immediate children named `trash`, `trashed`, or `*-trash-*` as `user-named-trash` candidates. These names are ambiguous by design, so they are never auto-promoted straight to deletion; high-pressure scoring can only place them in **Review** unless another hard veto applies.
 
-Before any review recommendation is surfaced, `sbh` scans three levels inside the candidate for stowaway state markers such as `.git/`, `.beads/`, `beads.db`, `*.db`, `*.sqlite`, and `*.sqlite3`. If one is found, the candidate is kept with an explicit sacred-overlap explanation instead of being treated as disposable trash.
+Before any review recommendation is surfaced, `sbh` scans three levels inside the candidate for stowaway state markers such as `.git/`, `.beads/`, `beads.db`, `*.db`, `*.sqlite`, `*.sqlite3`, and `*.fsqlite`. If one is found, the candidate is kept with an explicit sacred-overlap explanation instead of being treated as disposable trash.
 
 ### Progressive Delivery: The Policy Engine
 
@@ -1748,7 +1752,7 @@ Before any deletion is executed, an eight-point pre-flight check must pass:
 3. **Parent is writable**: Checks effective write permission via `access(W_OK)` to catch read-only mounts and permission changes since scan time.
 4. **No Git metadata or tracked source**: Candidates containing a Git repository or tracked files are retained, including deep subtrees of linked worktrees. Ordinary untracked build artifacts remain eligible. If a repository marker exists but Git cannot verify its index, the candidate is retained. Lean source files also veto deletion when no repository metadata is available.
 5. **Not a Cargo source root**: A direct `Cargo.toml` without Cargo build-output markers vetoes deletion, even when a directory name matches `target`, `target_*`, `*_target`, or `*-target`. Broad target-like names outside temporary storage also require Cargo build-output markers before they can become deletion candidates; `/private/tmp` target caches still require open-file checks.
-6. **No stowaway sacred state**: Depth-limited scans reject cleanup candidates that contain protected marker directories or database state such as `.git/`, `.beads/`, `*.db`, `*.sqlite`, or `*.sqlite3`.
+6. **No stowaway sacred state**: Depth-limited scans reject cleanup candidates that contain protected marker directories or database state such as `.git/`, `.beads/`, `*.db`, `*.sqlite`, `*.sqlite3`, or `*.fsqlite`.
 7. **Not open by any process**: The deletion executor checks platform open-file evidence before reclaiming a target tree. Linux scans `/proc/*/fd` symlinks; macOS uses the PAL/libproc open-file collector. If that pre-flight evidence is incomplete, the batch fails conservative instead of deleting an in-use directory.
 8. **No active-target lease**: The executor probes the stable kernel lock derived from the candidate and its ancestors, both during pre-flight and immediately before mutation. A locked target is skipped even when its metadata is expired, over quota, unreadable, or tampered; the watchdog cancels the owner and deletion waits for the kernel to release the lock. This closes the gap where open-file evidence can miss build outputs between compiler phases.
 

@@ -72,6 +72,28 @@ pub(crate) fn is_source_entry(name: &str, is_regular_file: bool) -> bool {
                 }))
 }
 
+/// Whether `dir` itself, not a folder in it, holds a document or a patch: a
+/// report, notes, a diff. Not part of [`is_source_entry`], because build output
+/// has such files too (pytest writes a `README.md` into its cache).
+pub(crate) fn holds_document(dir: &Path) -> bool {
+    const DOCUMENT_EXTS: &[&str] = &[
+        "md", "rst", "org", "tex", "ipynb", "docx", "pdf", "patch", "diff",
+    ];
+    fs::read_dir(dir).is_ok_and(|entries| {
+        entries.flatten().any(|entry| {
+            Path::new(&entry.file_name())
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .is_some_and(|extension| {
+                    DOCUMENT_EXTS
+                        .iter()
+                        .any(|document| extension.eq_ignore_ascii_case(document))
+                })
+                && entry.file_type().is_ok_and(|kind| kind.is_file())
+        })
+    })
+}
+
 pub(crate) fn is_emergency_receipt_name(name: &std::ffi::OsStr) -> bool {
     let bytes = name.as_encoded_bytes();
     if bytes.ends_with(EMERGENCY_RECEIPT_SUFFIX.as_bytes()) {
