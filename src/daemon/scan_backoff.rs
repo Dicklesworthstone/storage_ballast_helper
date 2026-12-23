@@ -1149,6 +1149,18 @@ mod tests {
         assert!(!state.cooldown_active(&yellow, true, false, 90, at(370)));
         assert!(state.cooldown_active(&yellow, false, false, 90, at(459)));
         assert!(!state.cooldown_active(&yellow, false, false, 90, at(460)));
+
+        // A pass that freed something leaves no wait behind.
+        state.begin_pass(true);
+        state.record_empty(false, PressureLevel::Yellow, false, at(460));
+        assert!(state.cooldown_active(&yellow, true, false, 90, at(461)));
+        let progress = Arc::new(ScanDispatchProgress::default());
+        let receipt = progress.receipt();
+        state.record_dispatch(progress, None, false);
+        receipt.note_reclaim();
+        drop(receipt);
+        state.confirm_dispatch(&shared, at(461));
+        assert!(!state.cooldown_active(&yellow, true, false, 90, at(461)));
     }
 
     /// After a reload an event pass walks a root whole. Rising pressure still
