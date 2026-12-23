@@ -673,7 +673,7 @@ create_artifact_tree() {
   mkdir -p "${root}/project_a/target/debug"
   mkdir -p "${root}/project_a/target/release"
   mkdir -p "${root}/project_a/src"
-  mkdir -p "${root}/project_b/node_modules/.cache"
+  mkdir -p "${root}/project_b/node_modules/.cache" "${root}/project_b/node_modules/.bin"
   mkdir -p "${root}/project_c/build/intermediates"
 
   # Rust target artifacts (old timestamps).
@@ -690,9 +690,10 @@ create_artifact_tree() {
   echo '[package]' > "${root}/project_a/Cargo.toml"
 
   # node_modules (old timestamp).
-  dd if=/dev/zero of="${root}/project_b/node_modules/.cache/data" bs=1024 count=128 2>/dev/null
+  dd if=/dev/zero of="${root}/project_b/node_modules/.cache/data" bs=1024 count=2048 2>/dev/null
   touch -t 202501010000 "${root}/project_b/node_modules/.cache/data"
   touch -t 202501010000 "${root}/project_b/node_modules/.cache"
+  touch -t 202501010000 "${root}/project_b/node_modules/.bin"
   touch -t 202501010000 "${root}/project_b/node_modules"
 
   # Generic build dir.

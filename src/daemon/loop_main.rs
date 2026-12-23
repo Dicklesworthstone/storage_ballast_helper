@@ -54271,8 +54271,9 @@ mod tests {
         let project = root.join("proj");
         let module = project.join("node_modules").join("left-pad");
         std::fs::create_dir_all(&module).unwrap();
+        std::fs::create_dir(project.join("node_modules/.bin")).unwrap();
         std::fs::write(project.join("package.json"), "{\"name\":\"proj\"}\n").unwrap();
-        std::fs::write(module.join("index.js"), vec![b'/'; 8192]).unwrap();
+        std::fs::write(module.join("index.js"), vec![b'/'; 2 * 1024 * 1024]).unwrap();
 
         // Gate open (Red/Critical cells accept `unclear`): the fixture is a
         // dispatchable candidate, which is the precondition for the rest. The

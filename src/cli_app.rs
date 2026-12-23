@@ -31776,8 +31776,9 @@ daemon_rss_hard_limit_bytes = 524288000 # raised once already
         let cache = fixture.path().join("node_modules");
         let deep = cache.join("pkg/dist/objects/deep");
         std::fs::create_dir_all(&deep).unwrap();
+        std::fs::create_dir(cache.join(".bin")).unwrap();
         let payload = deep.join("bundle");
-        std::fs::write(&payload, vec![42u8; 256 * 1024]).unwrap();
+        std::fs::write(&payload, vec![42u8; 2 * 1024 * 1024]).unwrap();
         let config = Config::default();
         let entry = DirectoryWalker::new(
             WalkerConfig {
@@ -31805,7 +31806,7 @@ daemon_rss_hard_limit_bytes = 524288000 # raised once already
         for urgency in [0.0, 0.8] {
             let (input, score, reference_size) =
                 nominate_cli_entry(&entry, &registry, &engine, now, urgency, 0.0).unwrap();
-            assert!(!score.vetoed && input.size_bytes >= 256 * 1024);
+            assert!(!score.vetoed && input.size_bytes >= 2 * 1024 * 1024);
             assert!(reference_size >= input.size_bytes);
             assert!(input.age >= Duration::from_hours(70));
         }

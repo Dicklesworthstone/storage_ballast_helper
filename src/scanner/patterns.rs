@@ -1736,9 +1736,10 @@ fn beside_producing_manifest(path: &Path, name: &str) -> bool {
 
 /// Inside `node_modules` or a package manager's cache, a `dist/` or `build/`
 /// beside `package.json` is the published package's code, not output of a
-/// build on this host. Bun's install cache names entries
-/// `<name>@<version>@@@<n>`; Deno's npm cache sits under `registry.npmjs.org`.
-fn installed_package_content(path: &Path) -> bool {
+/// build on this host, and a `node_modules` holds what it was published with.
+/// Bun's install cache names entries `<name>@<version>@@@<n>`; Deno's npm cache
+/// sits under `registry.npmjs.org`.
+pub(crate) fn installed_package_content(path: &Path) -> bool {
     path.parent().is_some_and(|parent| {
         parent.components().any(|component| {
             component.as_os_str().to_str().is_some_and(|part| {

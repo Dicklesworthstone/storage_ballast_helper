@@ -3976,8 +3976,9 @@ fn orange_pressure_with_only_unclear_candidates_backs_off_instead_of_replaying()
     let project = root.join("proj");
     let module = project.join("node_modules").join("left-pad");
     fs::create_dir_all(&module).unwrap();
+    fs::create_dir(project.join("node_modules/.bin")).unwrap();
     fs::write(project.join("package.json"), "{\"name\":\"proj\"}\n").unwrap();
-    fs::write(module.join("index.js"), vec![b'/'; 64 * 1024]).unwrap();
+    fs::write(module.join("index.js"), vec![b'/'; 2 * 1024 * 1024]).unwrap();
     let fixture_mount = dir.path().to_path_buf();
     let table = injected_table(&[
         (&fixture_mount, 1_000_000_000_000, 110_000_000_000, false),

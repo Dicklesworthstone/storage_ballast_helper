@@ -1892,6 +1892,13 @@ pub fn constants() -> Vec<ConstantDoc> {
             "Idle hours before a folder with nothing but a `mktemp -d` name goes, at every pressure",
             "src/scanner/scoring.rs",
         ),
+        constant(
+            "scoring",
+            "SMALLEST_NODE_MODULES_BYTES",
+            fmt_bytes(crate::scanner::scoring::SMALLEST_NODE_MODULES_BYTES),
+            "A smaller `node_modules` stays",
+            "src/scanner/scoring.rs",
+        ),
     ];
     rows.extend(daemon_constants());
     rows.extend(deleted_open_constants());

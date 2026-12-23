@@ -1073,7 +1073,7 @@ impl ScoringEngine {
         {
             return Some(Cow::Borrowed("contains source-code marker files"));
         }
-        named_scratch_veto_reason(input)
+        named_scratch_veto_reason(input).or_else(|| node_modules_veto_reason(input))
     }
 
     fn vetoed(&self, input: &CandidateInput, reason: Cow<'static, str>) -> CandidacyScore {
@@ -1755,6 +1755,68 @@ fn named_scratch_activity_veto_reason(input: &CandidateInput) -> Option<Cow<'sta
     })
 }
 
+/// What npm, yarn, pnpm, bun and deno leave at the top of a `node_modules` they
+/// filled. bun writes nothing there when no package has an executable; such an
+/// install stays.
+const PACKAGE_MANAGER_MARKS: [&str; 8] = [
+    ".bin",
+    ".package-lock.json",
+    ".yarn-integrity",
+    ".yarn-state.yml",
+    ".modules.yaml",
+    ".pnpm",
+    ".bun",
+    ".deno",
+];
+
+/// Deleting a smaller `node_modules` breaks a checkout and frees nothing. Most
+/// hold only a workspace package's links into the shared install: 17,600 of
+/// them gave 19 hosts 0.5 GB (bd-gb55).
+pub const SMALLEST_NODE_MODULES_BYTES: u64 = 1024 * 1024;
+
+fn is_tiny_tree(input: &CandidateInput) -> bool {
+    // A nomination not measured yet may show its top folder's files only.
+    input.size_bytes < SMALLEST_NODE_MODULES_BYTES
+        && input.path.symlink_metadata().is_ok_and(|meta| {
+            let tree = crate::scanner::walker::replay_opaque_tree_probe(&input.path, &meta, false);
+            tree.complete && tree.allocated_bytes < SMALLEST_NODE_MODULES_BYTES
+        })
+}
+
+/// Refuses a `node_modules` that is not the install of one project, or too
+/// small to matter (bd-gb55).
+///
+/// Tests and comparisons bring their own, a few small files that no install
+/// gives back: one host had 2,003 of them on the list at once, most in folders
+/// that open tasks pointed to. And in a `global` folder bun, pnpm and yarn keep
+/// the programs a user installed: root lost `codex`, `vercel` and `wrangler` on
+/// eight servers.
+fn node_modules_veto_reason(input: &CandidateInput) -> Option<Cow<'static, str>> {
+    if input.classification.category != ArtifactCategory::NodeModules {
+        return None;
+    }
+    let path = input.path.to_string_lossy();
+    let reason = if !is_volatile_temp_path(&input.path)
+        && ["/install/global/", "/pnpm/global/", "/yarn/global/"]
+            .iter()
+            .any(|programs| path.contains(programs))
+    {
+        "node_modules of programs that a user installed"
+    } else if crate::scanner::patterns::installed_package_content(&input.path) {
+        "node_modules inside an installed or cached package is part of it"
+    } else if !PACKAGE_MANAGER_MARKS
+        .iter()
+        .any(|mark| input.path.join(mark).symlink_metadata().is_ok())
+    {
+        "node_modules without a package manager's files, perhaps made by hand"
+    } else if is_tiny_tree(input) {
+        "node_modules too small to be worth a broken checkout"
+    } else {
+        return None;
+    };
+    Some(Cow::Borrowed(reason))
+}
+
 fn is_ambiguous_target_name_without_cargo_markers(input: &CandidateInput) -> bool {
     input.classification.category == ArtifactCategory::RustTarget
         && is_generic_target_pattern(input.classification.pattern_name.as_ref())
@@ -2217,7 +2279,8 @@ fn is_system_path(path: &Path) -> bool {
 mod tests {
     use super::{
         ActiveReferenceSummary, ArtifactCertainty, CandidateInput, DecisionAction,
-        HARD_REFUSE_BUNDLE_EXTENSIONS, ScoringEngine, classify_certainty, is_system_path,
+        HARD_REFUSE_BUNDLE_EXTENSIONS, PACKAGE_MANAGER_MARKS, SMALLEST_NODE_MODULES_BYTES,
+        ScoringEngine, classify_certainty, is_system_path,
     };
     use crate::core::config::ScoringConfig;
     use crate::platform::types::SacredPathSource;
@@ -3087,6 +3150,115 @@ mod tests {
             target.veto_reason.as_deref(),
             Some("symlink: removing it frees nothing")
         );
+    }
+
+    /// bd-gb55: only an install can be repeated.
+    #[test]
+    fn only_a_node_modules_that_a_package_manager_made_goes() {
+        let tmp = tempfile::tempdir_in("/tmp").unwrap();
+        let score = |mark: &str| {
+            let modules = tmp.path().join(format!("app{mark}/node_modules"));
+            std::fs::create_dir_all(modules.join("fixture")).unwrap();
+            std::fs::write(modules.join("fixture/index.txt"), "by hand").unwrap();
+            if !mark.is_empty() {
+                std::fs::create_dir(modules.join(mark)).unwrap();
+            }
+            default_engine().score_candidate(
+                &CandidateInput {
+                    path: modules,
+                    size_bytes: 2 * 1024 * 1024 * 1024,
+                    age: Duration::from_hours(24 * 30),
+                    classification: classification(0.94, ArtifactCategory::NodeModules),
+                    signals: StructuralSignals::default(),
+                    active_references: ActiveReferenceSummary::default(),
+                    is_open: false,
+                    excluded: false,
+                },
+                1.0,
+            )
+        };
+        // A tool's cache in it says nothing about the rest.
+        for mark in ["", ".cache"] {
+            let kept = score(mark);
+            assert_eq!(
+                kept.veto_reason.as_deref(),
+                Some("node_modules without a package manager's files, perhaps made by hand"),
+                "{mark}: {kept:?}"
+            );
+        }
+        for mark in PACKAGE_MANAGER_MARKS {
+            let gone = score(mark);
+            assert_eq!(
+                gone.decision.action,
+                DecisionAction::Delete,
+                "{mark}: {gone:?}"
+            );
+        }
+    }
+
+    /// bd-gb55: a workspace package's folder of links frees nothing.
+    #[test]
+    fn a_tiny_node_modules_stays_and_a_large_one_seen_from_its_top_goes() {
+        let tmp = tempfile::tempdir_in("/tmp").unwrap();
+        for (name, bytes) in [("links", 16 * 1024), ("install", 2 * 1024 * 1024)] {
+            let modules = tmp.path().join(name).join("node_modules");
+            std::fs::create_dir_all(modules.join(".bin")).unwrap();
+            std::fs::create_dir_all(modules.join("package/dist")).unwrap();
+            std::fs::write(modules.join("package/dist/index.js"), vec![b'/'; bytes]).unwrap();
+            for size_bytes in [0, SMALLEST_NODE_MODULES_BYTES - 1] {
+                let input = CandidateInput {
+                    path: modules.clone(),
+                    size_bytes,
+                    age: Duration::from_hours(24 * 30),
+                    classification: classification(0.94, ArtifactCategory::NodeModules),
+                    signals: StructuralSignals::default(),
+                    active_references: ActiveReferenceSummary::default(),
+                    is_open: false,
+                    excluded: false,
+                };
+                assert_eq!(
+                    super::node_modules_veto_reason(&input).as_deref(),
+                    (name == "links")
+                        .then_some("node_modules too small to be worth a broken checkout"),
+                    "{name} {size_bytes}"
+                );
+            }
+        }
+    }
+
+    /// bd-gb55: neither belongs to a project, whatever lies in it.
+    #[test]
+    fn installed_programs_and_parts_of_packages_keep_their_node_modules() {
+        let programs = "node_modules of programs that a user installed";
+        let part = "node_modules inside an installed or cached package is part of it";
+        let by_hand = "node_modules without a package manager's files, perhaps made by hand";
+        for (dir, reason) in [
+            ("/root/.bun/install/global", programs),
+            ("/home/u/.local/share/pnpm/global/5", programs),
+            ("/home/u/.config/yarn/global", programs),
+            // A home that a test made in a temp tree is no user's.
+            ("/tmp/test-home/.bun/install/global", by_hand),
+            ("/home/u/app/global", by_hand),
+            ("/home/u/app/node_modules/npm", part),
+            ("/tmp/node-v26/lib/node_modules/npm", part),
+            ("/root/.bun/install/cache/@a/b@4.3.5@@@1", part),
+        ] {
+            let input = CandidateInput {
+                path: Path::new(dir).join("node_modules"),
+                size_bytes: 1024 * 1024,
+                age: Duration::from_hours(24 * 30),
+                classification: classification(0.94, ArtifactCategory::NodeModules),
+                signals: StructuralSignals::default(),
+                active_references: ActiveReferenceSummary::default(),
+                is_open: false,
+                excluded: false,
+            };
+            assert_eq!(
+                super::node_modules_veto_reason(&input).as_deref(),
+                Some(reason),
+                "{dir}"
+            );
+        }
     }
 
     #[test]
