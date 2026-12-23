@@ -4,7 +4,14 @@ All notable changes to `storage_ballast_helper` (`sbh`) are documented here.
 
 Versions with published GitHub Release assets are marked **[release]**. Versions without that marker were tagged or referenced in commit messages but not published as GitHub Releases. `scripts/changelog_check.sh --all` audits the markers against GitHub, and `scripts/dsr_release.sh publish` refuses to publish a tag that has no section here. Commit links point to the canonical repository at `https://github.com/Dicklesworthstone/storage_ballast_helper`.
 
-## Unreleased
+## v0.9.8 **[release]**
+
+Compare: [`v0.9.7...v0.9.8`](https://github.com/Dicklesworthstone/storage_ballast_helper/compare/v0.9.7...v0.9.8)
+
+Mostly scanner fixes since v0.9.7. The pre-scan takes turns between folders and
+repeats fewer checks, so one wide folder no longer keeps it from the rest of a
+root. Catalog cleanup of `/` works under sbh's systemd unit, and reads a whole
+cache before it deletes it.
 
 **Before upgrading:** catalog cleanup of `/` works again on hosts that run
 sbh's systemd unit. The option is on by default. If `/` is under pressure and no
