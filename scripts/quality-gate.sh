@@ -16,8 +16,9 @@
 #   --stage STAGE    Run only the named stage (e.g., "lint", "unit", "tui")
 #   --skip STAGE     Skip the named stage (repeatable)
 #   --native         Also run the Linux native-* stages (passwordless sudo:
-#                    Btrfs, systemd, and private RAM-scratch namespaces). Off by
-#                    default; --stage native-X runs that one stage either way,
+#                    Btrfs, systemd, deletions as root, and private RAM-scratch
+#                    namespaces). Off by default; --stage native-X runs that one
+#                    stage either way,
 #                    and is the only way to run native-macos (on a Mac).
 #                    scripts/dsr_native_checks.sh runs all of them on dsr hosts.
 #   --print-stages   Print the stage table (what would run) and exit
@@ -141,6 +142,7 @@ STAGES=(
   "e2e|HARD|e2e|E2E & Installer|user-experience|./scripts/e2e_test.sh|E2E failure — check the e2e/ artifact dir for per-case logs and summary.json"
   "native-btrfs|HARD|native|Native Linux (--native, dsr)|btrfs-compression|./scripts/quality-gate.sh --stage native-btrfs|The C UAPI check, the sbh_btrfs or compression tests, or the root-only compression and reflink-refusal proof on a loop-mounted Btrfs image failed — check the stage log (needs passwordless sudo, btrfs-progs and a C compiler)"
   "native-systemd|HARD|native|Native Linux (--native, dsr)|systemd-namespace|./scripts/quality-gate.sh --stage native-systemd|The systemd service tests or the root-only strict-namespace startup proof (systemd-run) failed — check the stage log (needs passwordless sudo and systemd)"
+  "native-deletion|HARD|native|Native Linux (--native, dsr)|root-deletion|./scripts/quality-gate.sh --stage native-deletion|A test in which sbh really deletes, purges or relocates something failed as root, or skipped because it could not see every process — check the stage log (needs passwordless sudo and mkfs.ext4)"
   "native-ram-scratch|HARD|native|Native Linux (--native, dsr)|ram-scratch-mount-identity|./scripts/quality-gate.sh --stage native-ram-scratch|The visible, covered, stacked, replaced or permission-denied tmpfs proof failed — check the stage log (needs Linux private mount namespaces, CAP_SYS_ADMIN and root or passwordless sudo); denied namespaces are a failure, not a passing skip"
   "native-macos|HARD|native|Native macOS (by name, dsr)|macos-behavior|./scripts/quality-gate.sh --stage native-macos|A Mach or libproc wrapper, library or CLI test failed on a Mac — check the stage log; rch workers are Linux, so no other stage runs the macOS code. On any other host the stage fails"
 )
@@ -439,6 +441,63 @@ stage_native_systemd() {
   ) > "${logfile}" 2>&1
 }
 
+# The tests in which sbh really deletes something. sbh keeps every candidate
+# while a process is hidden from it, so run by an ordinary user they skip and
+# still count as passed. Here they run as root, and one that skips fails the
+# stage. As root, `emergency` also drains the quarantines of the directories
+# above it, the host's own included: the tests get a filesystem of their own,
+# and none of its parents may hold a quarantine.
+stage_native_deletion() {
+  local logfile="$1"
+  (
+    set -euo pipefail
+    cd "${ROOT_DIR}"
+    work="$(native_scratch)"
+    mnt="${work}/mnt"
+    cleanup() {
+      if mountpoint -q "${mnt}" 2>/dev/null; then sudo -n umount "${mnt}"; fi
+      rm -r "${work}"
+    }
+    trap cleanup EXIT
+    dir="${mnt}"
+    while [[ "${dir}" != / ]]; do
+      dir="$(dirname "${dir}")"
+      if sudo -n test -e "${dir}/.sbh/quarantine"; then
+        echo "native-deletion: ${dir}/.sbh/quarantine belongs to this host; run from a checkout with no quarantine above it" >&2
+        exit 1
+      fi
+    done
+    export CARGO_TARGET_DIR="${work}/target" RCH_CARGO_WRAPPER_BYPASS=1 RCH_REQUIRE_REMOTE=0
+    truncate -s 16G "${work}/scratch.img"
+    mkfs.ext4 -q "${work}/scratch.img"
+    mkdir "${mnt}"
+    sudo -n mount -o loop "${work}/scratch.img" "${mnt}"
+    sudo -n mkdir "${mnt}/home" "${mnt}/tmp"
+    features=(--locked --no-default-features --features "cli,daemon,sqlite")
+    failed=()
+    run_as_root() {
+      local name="$1"
+      shift
+      echo "== ${name} (root)"
+      sudo -n env HOME="${mnt}/home" TMPDIR="${mnt}/tmp" SBH_E2E_SCRATCH="${mnt}/tmp" \
+        CARGO_BIN_EXE_sbh="${CARGO_TARGET_DIR}/debug/sbh" "$@" --nocapture || failed+=("${name}")
+    }
+    bin="$(native_test_executable storage_ballast_helper "${features[@]}" --lib)"
+    run_as_root relocate "${bin}" relocate:: --test-threads=4
+    # Every test program that asks whether it can see every process.
+    for file in $(grep -l 'common::sees_every_process()' tests/*.rs); do
+      name="$(basename "${file}" .rs)"
+      threads=4
+      if [[ "${name}" == daemon_e2e ]]; then threads=1; fi
+      bin="$(native_test_executable "${name}" "${features[@]}" --test "${name}")"
+      run_as_root "${name}" "${bin}" --test-threads="${threads}"
+    done
+    skipped="$(grep -c 'skipped: this user cannot see every process' "${logfile}" || true)"
+    echo "native-deletion: ${skipped} skipped; failed: ${failed[*]:-none}"
+    [[ "${skipped}" -eq 0 && ${#failed[@]} -eq 0 ]]
+  ) > "${logfile}" 2>&1
+}
+
 stage_native_ram_scratch() {
   local logfile="$1"
   (
@@ -539,7 +598,7 @@ run_stage() {
     # included, so `stage || rc=$?` reported only the stage's LAST command:
     # 2 failed service-contract tests left native-systemd green on 2026-11-14.
     # Call them as plain commands with errexit off out here instead.
-    native-btrfs|native-systemd|native-ram-scratch|native-macos)
+    native-*)
       set +e
       "stage_${stage//-/_}" "${logfile}"
       rc=$?

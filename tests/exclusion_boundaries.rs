@@ -537,7 +537,7 @@ fn bounded_streamed_preview_charges_scoring_time_and_keeps_completed_independent
 
 #[test]
 fn bounded_cleanup_walk_holds_unseen_subtrees_without_losing_completed_coverage() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
     let root = fs::canonicalize(temp.path()).unwrap();
     let large = root.join("large");
     cache(&large);
@@ -603,7 +603,7 @@ fn bounded_cleanup_walk_holds_unseen_subtrees_without_losing_completed_coverage(
 
 #[test]
 fn expired_cleanup_walk_budget_cannot_authorize_an_unseen_root() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
     let root = fs::canonicalize(temp.path()).unwrap();
     cache(&root.join("cache"));
     let walk = CleanupWalk::collect_bounded(
@@ -633,7 +633,7 @@ fn expired_cleanup_walk_budget_cannot_authorize_an_unseen_root() {
 
 #[test]
 fn excluded_ancestors_cover_explicit_roots_and_their_aliases() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
     let base = fs::canonicalize(temp.path()).unwrap();
     let real = base.join("real");
     let excluded = real.join("keep");
@@ -671,7 +671,7 @@ fn excluded_ancestors_cover_explicit_roots_and_their_aliases() {
 
 #[test]
 fn excluded_descendant_keeps_opaque_parent_while_safe_sibling_is_reclaimed() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
     let root = fs::canonicalize(temp.path()).unwrap();
     let parent = root.join("cache");
     let kept = parent.join("keep");
@@ -723,7 +723,7 @@ fn excluded_descendant_keeps_opaque_parent_while_safe_sibling_is_reclaimed() {
 #[test]
 fn retargeted_exclusion_revokes_a_plan_without_changing_candidate_identity() {
     for mode in [DeletionMode::Unlink, DeletionMode::Quarantine] {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
         let root = fs::canonicalize(temp.path()).unwrap();
         let path = root.join("cache");
         cache(&path);
@@ -761,7 +761,7 @@ fn retargeted_exclusion_revokes_a_plan_without_changing_candidate_identity() {
 
 #[test]
 fn maintenance_reload_preserves_evidence_and_spends_budget_on_eligible_roots() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
     let root = fs::canonicalize(temp.path()).unwrap();
     let removed = root.join("a-removed");
     let recovering = root.join("b-recovering");

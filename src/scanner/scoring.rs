@@ -2816,7 +2816,7 @@ mod tests {
         /// returned after a "clean" outcome and were deleted every 30m pass.
         #[test]
         fn shared_go_cache_history_holds_only_the_recreated_path() {
-            let tmp = tempfile::tempdir().unwrap();
+            let tmp = crate::tempdir_outside_git();
             for module in [false, true] {
                 let input = shared_go_cache(
                     tmp.path(),
@@ -2912,7 +2912,7 @@ mod tests {
 
         #[test]
         fn shared_go_cache_backoff_rechecks_descendants_and_missing_trees() {
-            let tmp = tempfile::tempdir().unwrap();
+            let tmp = crate::tempdir_outside_git();
             let input = shared_go_cache(tmp.path(), "go-build", Duration::from_hours(3), false);
             let mut engine = default_engine();
             engine

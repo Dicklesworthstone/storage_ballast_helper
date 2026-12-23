@@ -760,7 +760,7 @@ mod tests {
     #[test]
     fn fallback_discovery_keeps_unknown_aliases_incomplete_without_creating_stores() {
         use std::os::unix::fs::symlink;
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::tempdir_outside_git();
         let base = temp.path().canonicalize().unwrap();
         let mount = base.join("mount");
         let ordinary = mount.join("root");

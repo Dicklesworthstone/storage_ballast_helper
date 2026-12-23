@@ -753,7 +753,7 @@ mod tests {
 
     #[test]
     fn zero_byte_unlinks_spend_one_shared_pass_allowance_without_inode_estimates() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::tempdir_outside_git();
         let mut first = candidate(temp.path().join("first-target"));
         let mut second = candidate(temp.path().join("second-target"));
         first.size_bytes = 0;
@@ -836,7 +836,7 @@ mod tests {
 
     #[test]
     fn real_unlink_stops_next_candidate_when_fresh_inode_goal_recovers() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::tempdir_outside_git();
         let first = candidate(temp.path().join("first-target"));
         let second = candidate(temp.path().join("second-target"));
         let request = request(temp.path(), &first, 10);

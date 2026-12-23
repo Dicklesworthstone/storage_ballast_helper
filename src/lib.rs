@@ -61,16 +61,24 @@ pub(crate) fn socket_test_dir() -> tempfile::TempDir {
 }
 
 /// A scratch directory for a test whose fixture must not sit inside a Git
-/// checkout. Under rch, `TMPDIR` is `<mirror>/.rch-tmp`, and most workers'
-/// mirrors are Git checkouts, so a fixture there is repository content to
-/// every git-aware rule (30 lib tests failed that way on 8 of 10 workers,
-/// 2026-10-29).
+/// checkout or a projects folder. Under rch, `TMPDIR` is `<mirror>/.rch-tmp`,
+/// and most workers' mirrors are Git checkouts, so a fixture there is
+/// repository content to every git-aware rule (30 lib tests failed that way
+/// on 8 of 10 workers, 2026-10-29). A mirror also keeps its path, and below
+/// `/data/projects` only names that are plainly build output are ever deleted
+/// (12 more failed that way, 2026-12-22).
+///
+/// Nor may it sit below a quarantine store of the host's own daemon: stores of
+/// parent directories count, and root's entries are unreadable to an ordinary
+/// user (25 lib and CLI tests failed that way on trj, 2026-12-23).
 #[cfg(test)]
 pub(crate) fn tempdir_outside_git() -> tempfile::TempDir {
-    let base = std::env::temp_dir();
-    if base.ancestors().any(|dir| dir.join(".git").exists()) {
-        tempfile::tempdir_in("/tmp").expect("scratch directory outside any checkout")
-    } else {
-        tempfile::tempdir().expect("scratch directory")
-    }
+    let candidates = [std::env::temp_dir(), "/tmp".into(), "/var/tmp".into()];
+    let base = candidates.iter().find(|base| {
+        !scanner::deletion::is_hardcoded_source_tree(&base.join("fixture"))
+            && !base
+                .ancestors()
+                .any(|dir| dir.join(".git").exists() || dir.join(".sbh/quarantine").exists())
+    });
+    tempfile::tempdir_in(base.unwrap_or(&candidates[1])).expect("scratch directory")
 }

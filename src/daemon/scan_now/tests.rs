@@ -478,7 +478,7 @@ fn completing_a_selected_root_preserves_its_sibling_but_replacement_revokes_the_
     use crate::scanner::deletion::{DeletionConfig, DeletionExecutor, SkipReason};
 
     for replace_second in [false, true] {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::tempdir_outside_git();
         let mut first = candidate(temp.path().join("first-target"));
         first.total_score = 1.0;
         let second = candidate(temp.path().join("second-target"));

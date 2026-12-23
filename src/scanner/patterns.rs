@@ -2663,7 +2663,7 @@ mod tests {
             ScoringEngine,
         };
 
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::tempdir_outside_git();
         let root = temp.path().join("release");
         for marker in [".fingerprint", "deps", "incremental", "build"] {
             std::fs::create_dir_all(root.join(marker)).unwrap();

@@ -5,9 +5,9 @@
 # sbh does not use GitHub Actions. This replaces the btrfs-compression,
 # systemd-namespace and source-root-safety workflows: it ships
 # `git archive HEAD` (the commit, never the working tree) to each host over
-# ssh, runs `scripts/quality-gate.sh --stage native-btrfs`, `native-systemd`
-# and `native-ram-scratch` on HOST and `native-macos` on MAC_HOST (source-root
-# runs with the ordinary stages), prints every stage log, and removes its
+# ssh, runs `scripts/quality-gate.sh --stage native-btrfs`, `native-systemd`,
+# `native-deletion` and `native-ram-scratch` on HOST and `native-macos` on
+# MAC_HOST (source-root runs with the ordinary stages), prints every stage log, and removes its
 # remote directories. dsr runs it as a
 # required check of storage_ballast_helper (`required_checks` in
 # ~/.config/dsr/repos.yaml on the dsr host), so `dsr quality` and
@@ -21,7 +21,8 @@
 # cargo target dirs and a 1 GiB Btrfs image (ts1's root sat at 100% on
 # 2026-10-19). mac-mini-max is the host dsr builds the darwin binaries on.
 #
-# HOST needs: Linux, passwordless sudo, systemd, btrfs-progs, a C compiler,
+# HOST needs: Linux, passwordless sudo, systemd, btrfs-progs, mkfs.ext4, no sbh
+# quarantine above the remote home directory, a C compiler,
 # util-linux unshare with permission to create private mount namespaces, and
 # rustup (the toolchain in rust-toolchain.toml is installed on demand).
 # MAC_HOST needs: macOS, a C compiler and rustup.
@@ -76,7 +77,7 @@ check_host "${MAC_HOST}" native-macos > "${mac_log}" 2>&1 &
 mac_pid=$!
 
 rc=0
-check_host "${HOST}" native-btrfs native-systemd native-ram-scratch || rc=$?
+check_host "${HOST}" native-btrfs native-systemd native-deletion native-ram-scratch || rc=$?
 mac_rc=0
 wait "${mac_pid}" || mac_rc=$?
 cat "${mac_log}"

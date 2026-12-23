@@ -51,6 +51,20 @@ fn disk_tempdir() -> tempfile::TempDir {
     tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap()
 }
 
+/// A directory with no quarantine store above it. `emergency` and `undo` also
+/// read the stores of parent directories, and the host's own daemon keeps some:
+/// on trj root's lie in `/tmp` and above the rch mirror that holds `TMPDIR`, and
+/// an ordinary user cannot read their entries (bd-a1fo).
+fn tempdir_below_no_store() -> tempfile::TempDir {
+    let bases = [std::env::temp_dir(), "/tmp".into(), "/var/tmp".into()];
+    let base = bases.iter().find(|base| {
+        !base
+            .ancestors()
+            .any(|dir| dir.join(".sbh/quarantine").exists())
+    });
+    tempfile::tempdir_in(base.unwrap_or(&bases[0])).unwrap()
+}
+
 fn stdout(output: &Output) -> String {
     String::from_utf8_lossy(&output.stdout).into_owned()
 }
@@ -1373,7 +1387,7 @@ fn check_on_a_missing_path_is_exit_two() {
 /// Nothing to reclaim is success for both `clean` and `emergency`.
 #[test]
 fn clean_and_emergency_with_nothing_to_reclaim_are_exit_zero() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempdir_below_no_store();
     let config = config_in(dir.path());
     let root = dir.path().join("root").display().to_string();
 
@@ -1400,7 +1414,7 @@ fn clean_and_emergency_with_nothing_to_reclaim_are_exit_zero() {
 fn emergency_preserves_an_opaque_target_with_a_separately_observed_veto() {
     use std::collections::BTreeSet;
 
-    let directory = tempfile::tempdir().unwrap();
+    let directory = tempdir_below_no_store();
     let config = config_in(directory.path());
     let root = directory.path().join("root").canonicalize().unwrap();
     let enclosing = root.join("enclosing-target");
@@ -1576,11 +1590,11 @@ fn a_btrfs_subvolume_shares_the_free_space_of_the_mount_it_lies_in() {
 #[cfg(unix)]
 #[test]
 fn verified_cleanup_recovers_live_roots_and_reports_missing_peers() {
+    // Neither command deletes anything while a process is hidden from it.
+    if !common::sees_every_process() {
+        return;
+    }
     for command in ["clean", "emergency"] {
-        // `clean` deletes nothing while a process is hidden from it.
-        if command == "clean" && !common::sees_every_process() {
-            continue;
-        }
         for inode_goal in [false, true] {
             let directory = tempfile::tempdir_in("/tmp").unwrap();
             let config = config_in(directory.path());
@@ -1839,6 +1853,10 @@ fn verified_emergency_skips_quarantine_and_walk_on_an_already_recovered_filesyst
 fn verified_emergency_skips_healthy_peers_before_reclaiming_bytes_or_inodes() {
     use storage_ballast_helper::scanner::quarantine::QuarantineStore;
 
+    if !common::sees_every_process() {
+        return;
+    }
+
     for (inode_goal, require_target, explicit_reserve) in [
         (false, true, false),
         (true, false, false),
@@ -1967,6 +1985,9 @@ fn verified_emergency_skips_healthy_peers_before_reclaiming_bytes_or_inodes() {
 #[cfg(unix)]
 #[test]
 fn verified_emergency_retains_pressured_nested_roots_below_a_healthy_alias() {
+    if !common::sees_every_process() {
+        return;
+    }
     let directory = tempfile::tempdir_in("/tmp").unwrap();
     let healthy = directory.path().canonicalize().unwrap().join("healthy");
     let nested = healthy.join("nested");
@@ -2036,6 +2057,9 @@ fn verified_emergency_retains_pressured_nested_roots_below_a_healthy_alias() {
 #[cfg(target_os = "linux")]
 #[test]
 fn verified_emergency_preserves_recovered_nested_scope_inside_an_opaque_candidate() {
+    if !common::sees_every_process() {
+        return;
+    }
     let directory = tempfile::tempdir_in("/tmp").unwrap();
     let root = directory.path().canonicalize().unwrap().join("root");
     let enclosing = root.join("enclosing-target");
@@ -2180,7 +2204,7 @@ fn undo_partial_inventory_lists_healthy_entries_and_blocks_bulk_restore_before_m
     use storage_ballast_helper::scanner::quarantine::QuarantineStore;
 
     for (separate_store, missing_manifest) in [(false, false), (true, false), (true, true)] {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = tempdir_below_no_store();
         let (root, healthy) = quarantined_emergency_fixture(directory.path(), 3);
         let damaged_root = if separate_store {
             directory.path().join("damaged-root")
@@ -2593,7 +2617,7 @@ fn undo_bulk_preserves_version_order_without_guessing_a_childs_parent_generation
 #[test]
 fn undo_explicit_scope_restores_with_unavailable_configuration() {
     for config_kind in ["missing", "malformed", "directory"] {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = tempdir_below_no_store();
         let (root, record) = quarantined_emergency_fixture(directory.path(), 3);
         let config = directory.path().join("unavailable.toml");
         match config_kind {
@@ -2656,7 +2680,7 @@ fn undo_path_without_configuration_keeps_exact_scope_and_explicit_root_boundarie
     use std::os::unix::fs::symlink;
     use storage_ballast_helper::scanner::quarantine::QuarantineStore;
 
-    let directory = tempfile::tempdir().unwrap();
+    let directory = tempdir_below_no_store();
     let (root, record) = quarantined_emergency_fixture(directory.path(), 3);
     let store = QuarantineStore::under(&root);
     let sibling = root.join("other-artifact");
@@ -2744,7 +2768,7 @@ fn undo_unavailable_configuration_requires_a_scope_before_searching() {
 fn undo_preserves_legacy_id_case_and_prefers_exact_hex_matches() {
     use storage_ballast_helper::scanner::quarantine::QuarantineStore;
 
-    let directory = tempfile::tempdir().unwrap();
+    let directory = tempdir_below_no_store();
     let config = config_in(directory.path());
     let root = directory.path().join("root");
     // Distinct stores let both case spellings exist on case-insensitive
@@ -2899,7 +2923,7 @@ fn emergency_quarantine_without_yes_is_untouched_and_writes_no_ledger() {
 #[test]
 fn emergency_quarantine_only_recovery_reports_completed_items_and_estimates() {
     for (size, blocked_store) in [(0, false), (3, false), (3, true)] {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = tempdir_below_no_store();
         let receipts = directory.path().join("receipts");
         if blocked_store {
             fs::write(&receipts, b"not a directory").unwrap();

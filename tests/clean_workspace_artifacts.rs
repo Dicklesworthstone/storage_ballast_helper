@@ -1,6 +1,8 @@
 //! Reclaim untracked Cargo output under a workspace without removing source or protected output.
 #![cfg(unix)]
 
+mod common;
+
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
@@ -48,6 +50,9 @@ fn make_project(workspace: &Path, name: &str) -> PathBuf {
 
 #[test]
 fn broad_workspace_clean_reclaims_untracked_target_and_preserves_protected_peers() {
+    if !common::sees_every_process() {
+        return;
+    }
     let dir = tempfile::tempdir_in("/tmp").unwrap();
     let base = dir.path().canonicalize().unwrap();
     let workspace = base.join("workspace");

@@ -816,7 +816,7 @@ mod tests {
 
     #[test]
     fn executor_keeps_protected_artifacts_and_stops_later_batches_at_the_target() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::tempdir_outside_git();
         let protected = candidate(temp.path().join("protected"));
         fs::write(protected.path.join(".sbh-protect"), b"operator work").unwrap();
         let eligible = candidate(temp.path().join("eligible"));
@@ -911,7 +911,7 @@ mod tests {
         use std::sync::Arc;
 
         for (swap_free_bytes, relief_due) in [(1_u64, true), (1000, false)] {
-            let temp = tempfile::tempdir().unwrap();
+            let temp = crate::tempdir_outside_git();
             let idle = candidate(temp.path().join("idle"));
             let held = candidate(temp.path().join("held"));
             let protected = candidate(temp.path().join("protected"));

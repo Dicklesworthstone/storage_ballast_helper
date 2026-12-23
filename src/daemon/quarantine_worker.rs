@@ -1703,7 +1703,7 @@ mod tests {
         }
 
         fn with_available(available: u64) -> Self {
-            let directory = tempfile::tempdir().unwrap();
+            let directory = crate::tempdir_outside_git();
             let base = directory.path();
             let root = base.join("scan");
             fs::create_dir(&root).unwrap();

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # test-census.sh — the test counts the docs quote, generated (bd-rc-master-ajg1.1.5)
 #
-# Enumerates every cargo test target with `cargo test <target> -- --list` and
+# Enumerates every cargo test target with `cargo test --tests -- --list` and
 # counts the tests each one defines on this host (Linux, default features:
 # the shipped set with the TUI, plus the lean set for the library), adds the
 # e2e shell cases `scripts/e2e_test.sh` defines, and prints a Markdown table.
@@ -50,23 +50,41 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-# Lines of a `cargo test -- --list` run that name a test.
+# Reads the output of a `cargo test -- --list` run and prints one line per
+# target, "<source file> <tests>". Cargo names the targets on stderr and libtest
+# closes each list on stdout; the two streams can mix, but each keeps its order.
 count_listed_tests() {
-  grep -c ': test$' || true
+  sed 's/\x1b\[[0-9;]*m//g' | awk '
+    $1 == "Running" { file[++targets] = ($2 == "unittests") ? $3 : $2 }
+    /^[0-9]+ tests?, [0-9]+ benchmarks?$/ { tests[++lists] = $1 }
+    END {
+      if (targets == 0 || targets != lists) exit 1
+      for (i = 1; i <= targets; i++) print file[i], tests[i]
+    }'
 }
 
-run_cargo_list() {
-  # $@ = cargo test target flags; prints the --list output.
-  local cmd="cargo test $* -- --list"
+list_targets() {
+  # $@ = cargo test target flags. One cargo run for all of them: through rch
+  # every run waits for its own place in the queue.
+  local output status=0
   if [[ "${USE_RCH}" -eq 1 ]]; then
-    rch exec "${cmd}" 2>/dev/null
+    output="$(rch exec "cargo test $* -- --list" 2>&1)" || status=$?
   else
-    (cd "${ROOT_DIR}" && ${SBH_CENSUS_CARGO:-cargo} test "$@" -- --list 2>/dev/null)
+    output="$(cd "${ROOT_DIR}" && ${SBH_CENSUS_CARGO:-cargo} test "$@" -- --list 2>&1)" || status=$?
+  fi
+  if [[ "${status}" -ne 0 ]] || ! count_listed_tests <<<"${output}"; then
+    echo "test-census: \`cargo test $* -- --list\` gave no complete list (exit ${status}):" >&2
+    tail -n 5 <<<"${output}" >&2
+    return 1
   fi
 }
 
-count_target() {
-  run_cargo_list "$@" | count_listed_tests
+# The count of one source file in the output of list_targets.
+tests_in() {
+  awk -v file="$1" '$1 == file { print $2; found = 1 } END { exit !found }' <<<"$2" || {
+    echo "test-census: cargo listed no target for $1" >&2
+    return 1
+  }
 }
 
 e2e_case_count() {
@@ -75,10 +93,14 @@ e2e_case_count() {
 }
 
 census_table() {
-  local lib_default lib_lean bin total=0
-  lib_default="$(count_target --lib)"
-  lib_lean="$(count_target --lib --no-default-features --features "${LEAN_FEATURES}")"
-  bin="$(count_target --bin sbh)"
+  # `|| return` throughout: `set -e` is off inside `$(census_table)`, and a
+  # failed run must not become a table of zeros.
+  local listed lean lib_default lib_lean bin total=0
+  listed="$(list_targets --tests)" || return 1
+  lean="$(list_targets --lib --no-default-features --features "${LEAN_FEATURES}")" || return 1
+  lib_default="$(tests_in src/lib.rs "${listed}")" || return 1
+  lib_lean="$(tests_in src/lib.rs "${lean}")" || return 1
+  bin="$(tests_in src/main.rs "${listed}")" || return 1
   total=$((lib_default + bin))
 
   echo "| Target | Tests |"
@@ -91,7 +113,7 @@ census_table() {
     local name
     name="$(basename "${file}" .rs)"
     local n
-    n="$(count_target --test "${name}")"
+    n="$(tests_in "tests/${name}.rs" "${listed}")" || return 1
     echo "| \`cargo test --test ${name}\` | ${n} |"
     integration_total=$((integration_total + n))
   done
@@ -108,18 +130,22 @@ extract_region() {
 }
 
 self_test() {
-  local fixture
-  fixture="$(printf 'a::b: test\nc: test\nignored_one: test\nsome_bench: benchmark\n\n3 tests, 1 benchmark\n')"
-  local n
-  n="$(printf '%s\n' "${fixture}" | count_listed_tests)"
-  if [[ "${n}" != "3" ]]; then
-    echo "self-test FAIL: expected 3 listed tests, got ${n}" >&2
+  # Both headers first: that is how the streams arrive through rch.
+  local fixture counted
+  fixture="$(printf '     \033[1mRunning\033[0m unittests src/lib.rs (target/a)\n     Running tests/one.rs (target/b)\na::b: test\nc: test\nignored_one: test\nsome_bench: benchmark\n\n3 tests, 1 benchmark\nonly: test\n\n1 test, 0 benchmarks\n')"
+  counted="$(count_listed_tests <<<"${fixture}")" || true
+  if [[ "$(tests_in src/lib.rs "${counted}")/$(tests_in tests/one.rs "${counted}")" != "3/1" ]]; then
+    echo "self-test FAIL: expected 3 and 1 listed tests, got: ${counted}" >&2
     exit 3
   fi
-  local empty
-  empty="$(printf '\n0 tests\n' | count_listed_tests)"
-  if [[ "${empty}" != "0" ]]; then
-    echo "self-test FAIL: expected 0 for an empty list, got ${empty}" >&2
+  # A build that failed or a job rch refused lists nothing, or stops halfway.
+  if count_listed_tests <<<"[RCH] remote required; refusing local fallback" ||
+    count_listed_tests < <(head -n 7 <<<"${fixture}"); then
+    echo "self-test FAIL: an incomplete list was counted" >&2
+    exit 3
+  fi
+  if (SBH_CENSUS_CARGO=false USE_RCH=0 && census_table) >/dev/null 2>&1; then
+    echo "self-test FAIL: a failed cargo run still produced a table" >&2
     exit 3
   fi
   local e2e
@@ -132,7 +158,7 @@ self_test() {
     echo "self-test FAIL: ${DOC} lacks the census markers" >&2
     exit 3
   fi
-  echo "self-test: counting ok (3 listed, 0 empty), ${e2e} e2e cases, markers present in ${DOC}"
+  echo "self-test: counting ok, incomplete lists refused, ${e2e} e2e cases, markers present in ${DOC}"
 }
 
 case "${MODE}" in

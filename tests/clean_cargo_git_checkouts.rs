@@ -1,6 +1,8 @@
 //! Exercise Cargo cache admission, process protection and physical cleanup together.
 #![cfg(unix)]
 
+mod common;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -174,6 +176,9 @@ fn cargo_git_checkouts_clean_preserves_local_work_and_active_clients() {
         }
     }
 
+    if !common::sees_every_process() {
+        return;
+    }
     let temp = tempfile::tempdir_in("/tmp").unwrap();
     let base = temp.path().canonicalize().unwrap();
     let workspace = base.join("workspace");
