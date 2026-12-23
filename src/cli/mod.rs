@@ -2592,6 +2592,23 @@ mod tests {
         }
     }
 
+    /// The packager knows a build without the cockpit by what it prints.
+    #[test]
+    fn release_packager_looks_for_the_text_a_lean_build_prints() {
+        let packager = include_str!("../../scripts/release_gate_and_package.sh");
+        let text = workflow_block(packager, "\nLEAN_BUILD_TEXT=\"", "\"\n")
+            .trim_start_matches("\nLEAN_BUILD_TEXT=\"");
+        assert!(!text.is_empty());
+        let cli = include_str!("../cli_app.rs");
+        let lean = workflow_block(
+            cli,
+            "#[cfg(not(feature = \"tui\"))]\nfn run_new_dashboard_runtime(",
+            "\n}\n",
+        );
+        assert!(lean.contains(text), "a lean build must print: {text}");
+        assert_eq!(cli.matches(text).count(), 1, "a full build must not");
+    }
+
     #[test]
     fn ci_release_targets_resolve_to_valid_contracts() {
         // Every CI target triple must produce a valid ReleaseArtifactContract

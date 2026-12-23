@@ -145,6 +145,28 @@ run_doctor_assets() {
   fi
 }
 
+# Only a build without the `tui` feature contains this text, and no release may
+# be one: `sbh dashboard` has no cockpit in it. The features come from dsr's
+# config on the build host, which has been stale twice (v0.7.9, v0.9.8).
+LEAN_BUILD_TEXT="this binary was built without the tui feature"
+
+refuse_lean_builds() {
+  local dir="$1" target file lean=0
+  for target in "${TARGETS[@]}"; do
+    file="${dir}/$(raw_binary_name "$target")"
+    if [[ -f "$file" ]] && grep -a -c -F "$LEAN_BUILD_TEXT" "$file" >/dev/null; then
+      echo "error: ${file} was built without the tui feature" >&2
+      lean=1
+    fi
+    file="${dir}/${PROGRAM}-${target}.tar.xz"
+    if [[ -f "$file" ]] && tar -xJOf "$file" "$PROGRAM" | grep -a -c -F "$LEAN_BUILD_TEXT" >/dev/null; then
+      echo "error: ${file} holds a build without the tui feature" >&2
+      lean=1
+    fi
+  done
+  return "$lean"
+}
+
 # ── SELF TEST MODE ────────────────────────────────────────────────────────────
 if [[ "$mode" == "self-test" ]]; then
   echo "=== Running release_gate_and_package self-tests ==="
@@ -340,6 +362,7 @@ fi
 
 # ── AUDIT MODE ───────────────────────────────────────────────────────────────
 echo "=== Running pre-publication audit with sbh doctor ==="
+refuse_lean_builds "$artifact_dir"
 run_doctor_assets "$artifact_dir"
 echo "✓ Audit PASSED for ${tag} in ${artifact_dir}"
 

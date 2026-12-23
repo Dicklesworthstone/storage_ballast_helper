@@ -39,7 +39,17 @@ fn git_sha() -> Option<String> {
         return Some(sha);
     }
     let sha = git(&["rev-parse", "--short=12", "HEAD"])?;
-    let dirty = git(&["status", "--porcelain", "--untracked-files=no"]).is_some();
+    // dsr builds from a copy without the issue tracker's files. Their absence
+    // is not a source change: v0.9.7 was built clean and says `-dirty`.
+    let dirty = git(&[
+        "status",
+        "--porcelain",
+        "--untracked-files=no",
+        "--",
+        ".",
+        ":(exclude).beads",
+    ])
+    .is_some();
     Some(if dirty { format!("{sha}-dirty") } else { sha })
 }
 
