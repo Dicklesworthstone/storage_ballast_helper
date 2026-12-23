@@ -626,7 +626,7 @@ mod tests {
         for mode in [DeletionMode::Unlink, DeletionMode::Quarantine] {
             let dir = scratch();
             let executor = DeletionExecutor::new(config(dir.path(), mode), None);
-            for name in ["state.db", "state.sqlite", "state.sqlite3"] {
+            for name in ["state.db", "state.sqlite", "state.sqlite3", "state.fsqlite"] {
                 let path = dir.path().join(name);
                 fs::write(&path, PAYLOAD).unwrap();
                 let item = candidate(&path);

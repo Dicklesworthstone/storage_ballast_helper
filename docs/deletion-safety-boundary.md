@@ -8,9 +8,9 @@ and final mutation recheck share admission in
 ## Files are protected too
 
 Individual files pass the sacred catalog's direct path and filename rules.
-This covers database files such as `*.db`, `*.sqlite`, and `*.sqlite3`, as well
-as operator-configured exact paths, globs, and descendants of protected paths.
-Previously the executor's sacred-containment call was guarded by `is_dir()`,
+This covers database files such as `*.db`, `*.sqlite`, `*.sqlite3`, and
+`*.fsqlite`, as well as operator-configured exact paths, globs, and descendants
+of protected paths. Previously the executor's sacred-containment call was guarded by `is_dir()`,
 so a prebuilt file candidate could bypass those rules even though a directory
 containing the same file was refused.
 

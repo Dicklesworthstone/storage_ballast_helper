@@ -89,6 +89,12 @@ reason = "SQLite shared-memory sidecars are part of database state."
 source = "Builtin"
 
 [[paths]]
+pattern = "*.fsqlite"
+kind = "StowawayMarker"
+reason = "FrankenSQLite files commonly hold application or project state."
+source = "Builtin"
+
+[[paths]]
 pattern = "~/.ssh"
 kind = "ExactMatch"
 reason = "SSH credentials and configuration are security-sensitive user data."

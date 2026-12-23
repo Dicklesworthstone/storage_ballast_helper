@@ -53,6 +53,7 @@ These rules are embedded in `src/platform/sacred.toml`.
 | `*.sqlite3` | `StowawayMarker` | SQLite3 files are often durable state and should not be inferred disposable by location alone. |
 | `*.sqlite3-wal` | `StowawayMarker` | SQLite3 WAL sidecars can contain recent durable writes. |
 | `*.sqlite3-shm` | `StowawayMarker` | SQLite3 shared-memory sidecars belong to the active database set. |
+| `*.fsqlite` | `StowawayMarker` | FrankenSQLite files are often durable project or application state. |
 | `~/.ssh` | `ExactMatch` | SSH private keys, host trust, and connection config are security-sensitive user credentials. |
 | `~/.ssh/*` | `GlobMatch` | Every file inside the SSH directory inherits that credential risk. |
 | `.ssh/` | `ContainsAny` | A nested SSH directory inside an otherwise disposable tree is a high-risk stowaway. |

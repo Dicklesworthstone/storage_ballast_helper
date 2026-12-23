@@ -104,6 +104,7 @@ mod tests {
             "*.db",
             "*.sqlite",
             "*.sqlite3",
+            "*.fsqlite",
             "~/.ssh",
             "~/.ssh/*",
             "~/.gnupg",
@@ -126,7 +127,7 @@ mod tests {
             assert_eq!(entry.kind, SacredPathKind::ContainsAny);
         }
 
-        for pattern in ["beads.db", "*.db", "*.sqlite", "*.sqlite3"] {
+        for pattern in ["beads.db", "*.db", "*.sqlite", "*.sqlite3", "*.fsqlite"] {
             let entry =
                 find_cross_platform_sacred_path(pattern).expect("pattern should be present");
             assert_eq!(entry.kind, SacredPathKind::StowawayMarker);
