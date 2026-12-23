@@ -3754,14 +3754,60 @@ fn control_request_for_config(
     };
     let socket = endpoint.socket;
     if !socket.exists() {
-        return Err(CliError::User(format!(
-            "the daemon holds its lock but its control socket {} is absent: [core] control_socket_enabled = false, or the socket failed to bind (see the daemon log)",
-            socket.display()
-        )));
+        return Err(CliError::User(absent_control_socket(config, &socket)));
     }
     let response = request(&socket, &endpoint.token, cmd, args)
         .map_err(|e| CliError::Runtime(format!("control socket {}: {e}", socket.display())))?;
     Ok((socket, response))
+}
+
+/// Why a running daemon does not serve its control socket.
+fn absent_control_socket(config: &Config, socket: &Path) -> String {
+    use std::os::unix::fs::MetadataExt as _;
+    use storage_ballast_helper::daemon::control::refused_lease;
+    use storage_ballast_helper::daemon::self_monitor::{DaemonLockProbe, probe_daemon_lock};
+
+    let why = if config.core.control_socket_enabled {
+        // Only /proc says which user another process runs as.
+        let daemon_uid = match probe_daemon_lock(&config.paths.state_file) {
+            DaemonLockProbe::Held(daemon) => std::fs::metadata(format!("/proc/{}", daemon.pid))
+                .ok()
+                .map(|process| process.uid()),
+            _ => None,
+        };
+        daemon_uid
+            .and_then(|uid| refused_lease(socket, uid))
+            .unwrap_or_else(|| "the socket failed to bind (see the daemon log)".to_string())
+    } else {
+        "[core] control_socket_enabled = false".to_string()
+    };
+    format!(
+        "the daemon runs but its control socket {} is absent: {why}",
+        socket.display()
+    )
+}
+
+/// `doctor --service`: whether `sbh daemon ping` and its siblings can reach a
+/// running daemon.
+fn control_socket_check(config: &Config) -> Option<DoctorCheck> {
+    use storage_ballast_helper::daemon::control::read_endpoint;
+
+    let socket = read_endpoint(&config.paths.state_file)?.socket;
+    if !config.core.control_socket_enabled {
+        return None;
+    }
+    let (status, message) = if socket.exists() {
+        ("PASS", format!("the daemon serves {}", socket.display()))
+    } else {
+        ("WARN", absent_control_socket(config, &socket))
+    };
+    Some(doctor_check(
+        "service-control-socket",
+        "Control socket",
+        status,
+        message,
+        None,
+    ))
 }
 
 /// Print a control response the way the rest of the CLI does and turn a
@@ -6106,12 +6152,11 @@ fn service_doctor_checks(
         &manager.config().binary_path,
         &reinstall,
     );
-    append_service_scope_diagnostic(
-        &mut checks,
-        &unit_path,
-        Config::load(cli.config.as_deref()).map_err(|error| error.to_string()),
-        |config| installed_service_scope_check(platform.as_ref(), config, Some(user_scope)),
-    );
+    let config = Config::load(cli.config.as_deref()).map_err(|error| error.to_string());
+    checks.extend(config.as_ref().ok().and_then(control_socket_check));
+    append_service_scope_diagnostic(&mut checks, &unit_path, config, |config| {
+        installed_service_scope_check(platform.as_ref(), config, Some(user_scope))
+    });
     Ok(checks)
 }
 
@@ -37382,6 +37427,45 @@ daemon_rss_hard_limit_bytes = 524288000 # raised once already
         let _restarted = DaemonLock::acquire(&state_path).unwrap();
         write(&state, now);
         assert!(read_live_daemon_state(&state_path, now, None).is_ok());
+    }
+
+    /// The daemon runs, but it refused its socket's lock file: the client and
+    /// `doctor --service` say which file and what to do about it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_refused_control_socket_names_the_lock_file_and_the_fix() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        // A socket path must be short, and TMPDIR on a build worker is not.
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let mut config = Config::default();
+        config.paths.state_file = temp.path().join("state.json");
+        assert!(control_socket_check(&config).is_none(), "no daemon runs");
+
+        let _daemon = storage_ballast_helper::daemon::self_monitor::DaemonLock::acquire(
+            &config.paths.state_file,
+        )
+        .unwrap();
+        let lease = temp.path().join("control.sock.lock");
+        std::fs::write(&lease, b"").unwrap();
+        let told = |mode: u32| {
+            std::fs::set_permissions(&lease, std::fs::Permissions::from_mode(mode)).unwrap();
+            let check = control_socket_check(&config).unwrap();
+            assert_eq!(check.status, "WARN");
+            let ping = control_request_for_config(&config, "ping", &json!({})).unwrap_err();
+            assert!(ping.to_string().contains(&check.message), "{ping}");
+            check.message
+        };
+        let refused = told(0o644);
+        let fix = format!("run `chmod 600 {}`", lease.display());
+        assert!(refused.contains(&fix), "{refused}");
+        // With a good lock file the reason is another one, and the log has it.
+        assert!(told(0o600).contains("see the daemon log"));
+
+        std::fs::write(temp.path().join("control.sock"), b"").unwrap();
+        assert_eq!(control_socket_check(&config).unwrap().status, "PASS");
+        config.core.control_socket_enabled = false;
+        assert!(control_socket_check(&config).is_none());
     }
 
     #[test]

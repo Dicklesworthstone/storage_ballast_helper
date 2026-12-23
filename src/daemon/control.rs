@@ -40,6 +40,8 @@ use crate::daemon::self_monitor::{DaemonLockProbe, probe_daemon_lock};
 mod endpoint;
 mod transport;
 
+pub use endpoint::refused_lease;
+
 #[cfg(test)]
 mod connection_tests;
 

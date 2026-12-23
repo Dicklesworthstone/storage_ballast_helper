@@ -69,6 +69,49 @@ fn lease_name(name: &OsStr) -> OsString {
     lease
 }
 
+/// Why a daemon of user `uid` must not use this lease, and what lets it.
+///
+/// Anyone who can open or replace the lease could keep the socket shut or
+/// split its lock in two, so it must be private to the daemon.
+fn lease_refusal(lease: &Path, stat: &Stat, uid: u32) -> Option<String> {
+    let lease = lease.display();
+    let mode = stat.st_mode & 0o777;
+    let (problem, fix) = if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+        ("is not a regular file".to_string(), "move it away".into())
+    } else if stat.st_nlink != 1 {
+        (
+            "is a hard link to another file".to_string(),
+            "move it away".into(),
+        )
+    } else if stat.st_uid != uid {
+        (
+            format!(
+                "belongs to uid {}, but the daemon runs as uid {uid}",
+                stat.st_uid
+            ),
+            format!("run `chown {uid} {lease}`"),
+        )
+    } else if mode & 0o077 != 0 {
+        (
+            format!("is open to other users (mode {mode:o})"),
+            format!("run `chmod 600 {lease}`"),
+        )
+    } else {
+        return None;
+    };
+    Some(format!(
+        "its lock file {lease} {problem}; {fix} and restart the daemon"
+    ))
+}
+
+/// Why the daemon of user `uid` cannot serve `socket`, when the lock file
+/// beside it is the reason.
+#[must_use]
+pub fn refused_lease(socket: &Path, uid: u32) -> Option<String> {
+    let lease = socket.with_file_name(lease_name(socket.file_name()?));
+    lease_refusal(&lease, &rustix::fs::lstat(&lease).ok()?, uid)
+}
+
 /// Holds the lease until after the listener has closed and cleanup finishes.
 pub(super) struct EndpointGuard {
     parent: File,
@@ -196,15 +239,15 @@ pub(super) fn bind(path: &Path) -> io::Result<(UnixListener, EndpointGuard)> {
         Mode::RUSR | Mode::WUSR,
     )?);
     let metadata = fstat(&lease)?;
-    if FileType::from_raw_mode(metadata.st_mode) != FileType::RegularFile
-        || metadata.st_nlink != 1
-        || metadata.st_uid != nix::unistd::geteuid().as_raw()
-        || metadata.st_mode & 0o077 != 0
-        || metadata.st_dev != fstat(&parent)?.st_dev
-    {
-        return Err(occupied(
-            "control socket lease is not a private owned regular file",
-        ));
+    let lease_path = parent_path.join(&lease_name);
+    if let Some(refusal) = lease_refusal(&lease_path, &metadata, nix::unistd::geteuid().as_raw()) {
+        return Err(occupied(&refusal));
+    }
+    if metadata.st_dev != fstat(&parent)?.st_dev {
+        return Err(occupied(&format!(
+            "its lock file {} is a mount of its own; unmount it and restart the daemon",
+            lease_path.display()
+        )));
     }
     lock_lease(&lease)?;
     let mut guard = EndpointGuard {
@@ -553,7 +596,14 @@ mod tests {
 
     #[test]
     fn lease_links_and_nonprivate_leases_are_rejected_without_modification() {
-        for kind in ["symlink", "hardlink", "public"] {
+        for (kind, told) in [
+            ("symlink", None),
+            ("hardlink", Some("is a hard link to another file")),
+            (
+                "public",
+                Some("is open to other users (mode 644); run `chmod 600 "),
+            ),
+        ] {
             let temp = crate::socket_test_dir();
             let path = temp.path().join("control.sock");
             let target = temp.path().join("important");
@@ -568,7 +618,11 @@ mod tests {
                     fs::set_permissions(&lease, fs::Permissions::from_mode(0o644)).unwrap();
                 }
             }
-            assert!(bind(&path).is_err(), "{kind}");
+            let error = bind(&path).err().expect(kind).to_string();
+            // The kernel refuses to open a symlink, so sbh has no say there.
+            if let Some(told) = told {
+                assert!(error.contains(told), "{kind}: {error}");
+            }
             assert!(!path.exists());
             assert_eq!(fs::read(&target).unwrap(), b"not lock contents");
             assert_eq!(
@@ -576,6 +630,29 @@ mod tests {
                 0o600
             );
         }
+    }
+
+    /// The service's user changed, and the lease is still the old user's.
+    #[test]
+    fn a_lease_of_another_user_names_both_users_and_the_fix() {
+        let temp = crate::socket_test_dir();
+        let path = temp.path().join("control.sock");
+        drop(bind(&path).unwrap());
+        let owner = nix::unistd::geteuid().as_raw();
+        assert_eq!(refused_lease(&path, owner), None);
+
+        let lease = temp.path().join("control.sock.lock");
+        let daemon = owner + 1;
+        assert_eq!(
+            refused_lease(&path, daemon).unwrap(),
+            format!(
+                "its lock file {0} belongs to uid {owner}, but the daemon runs as uid {daemon}; \
+                 run `chown {daemon} {0}` and restart the daemon",
+                lease.display()
+            )
+        );
+        // Without a lease there is nothing to blame.
+        assert_eq!(refused_lease(&temp.path().join("other.sock"), daemon), None);
     }
 
     #[test]

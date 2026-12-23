@@ -3015,7 +3015,9 @@ an explicit `force: false` requests paced reconciliation.
 The socket serves eight connections at a time, ten requests per second,
 and drops request lines over <!-- claim:constants.control.MAX_LINE_BYTES -->64 KiB<!-- /claim -->. `[core] control_socket_enabled = false`
 turns it off, in which case the daemon answers signals and the state file
-only and `sbh daemon ping` explains that no socket exists.
+only. When a running daemon has no socket, `sbh daemon ping` and `sbh doctor
+--service` say why, for example that `control.sock.lock` still belongs to the
+user the service ran as before.
 
 #### Systemd Watchdog
 
