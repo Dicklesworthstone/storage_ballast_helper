@@ -18468,7 +18468,7 @@ fn scanner_thread_main(
         // pass — the signal for whether the pass made reclaim progress (drives
         // the B6 empty-pass cooldown). A pass can surface many candidates yet
         // dispatch zero when they are all protected/dampened.
-        backoff.begin_pass();
+        backoff.begin_pass(request_from_events);
         let mut dispatched_this_pass = PassDispatch::new(&configured_scoring);
         let mut scan_safety = ScanSafety::new(
             &active_scan_paths,

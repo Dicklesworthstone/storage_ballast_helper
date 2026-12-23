@@ -238,13 +238,21 @@ pub(super) struct ScanBackoff {
     full_walk_last_empty_at: Option<Instant>,
     full_walk_consecutive_empty: u32,
     full_walk_inconclusive_empty: u32,
+    /// Whether file changes started the current or last pass, and not pressure.
+    from_events: bool,
+    /// The last empty pass that file changes started. It delays only the next one
+    /// of its kind. Such a pass cannot park a mount in Reclaim, so it must not hold
+    /// back the pressure-driven pass that can: with a change every 90 s that one
+    /// never ran, and a Yellow mount never went idle to rebuild its reserve (bd-0ggy).
+    last_empty_event_pass_at: Option<Instant>,
 }
 
 impl ScanBackoff {
     /// A forced replacement may supersede outstanding work. Forget its
     /// receipt only after the new pass actually starts, never while a CPU or
     /// duty-cycle gate merely defers a dequeued request.
-    pub(super) fn begin_pass(&mut self) {
+    pub(super) fn begin_pass(&mut self, from_events: bool) {
+        self.from_events = from_events;
         // A smaller request may reuse a broader pass's pacing, but its own
         // result cannot renew evidence for the former larger objective.
         // Deferred requests leave the original receipt and scope together.
@@ -262,26 +270,30 @@ impl ScanBackoff {
         now: Instant,
     ) {
         self.pending_dispatch = None;
-        record_empty_pass(
-            &mut self.consecutive_empty,
-            &mut self.inconclusive_empty,
-            timed_out,
-        );
-        self.last_empty_at = Some(now);
+        self.count_empty(timed_out, walked_every_root, now);
         self.last_result_at = Some(now);
         note_empty_pass_level(&mut self.empty_level_peak, level, now);
-        if walked_every_root {
-            self.record_full_walk_empty(timed_out, now);
-        }
     }
 
-    fn record_full_walk_empty(&mut self, timed_out: bool, now: Instant) {
-        record_empty_pass(
-            &mut self.full_walk_consecutive_empty,
-            &mut self.full_walk_inconclusive_empty,
-            timed_out,
-        );
-        self.full_walk_last_empty_at = Some(now);
+    fn count_empty(&mut self, timed_out: bool, walked_every_root: bool, now: Instant) {
+        if self.from_events {
+            self.last_empty_event_pass_at = Some(now);
+        } else {
+            record_empty_pass(
+                &mut self.consecutive_empty,
+                &mut self.inconclusive_empty,
+                timed_out,
+            );
+            self.last_empty_at = Some(now);
+        }
+        if walked_every_root {
+            record_empty_pass(
+                &mut self.full_walk_consecutive_empty,
+                &mut self.full_walk_inconclusive_empty,
+                timed_out,
+            );
+            self.full_walk_last_empty_at = Some(now);
+        }
     }
 
     pub(super) fn record_dispatch(
@@ -321,16 +333,9 @@ impl ScanBackoff {
                 &mut self.full_walk_inconclusive_empty,
                 &mut self.full_walk_last_empty_at,
             );
+            self.last_empty_event_pass_at = None;
         } else if outcome == Some(false) {
-            record_empty_pass(
-                &mut self.consecutive_empty,
-                &mut self.inconclusive_empty,
-                false,
-            );
-            self.last_empty_at = Some(now);
-            if self.pending_walked_every_root {
-                self.record_full_walk_empty(false, now);
-            }
+            self.count_empty(false, self.pending_walked_every_root, now);
             if let Some(level) = self.last_pass_level {
                 note_empty_pass_level(&mut self.empty_level_peak, level, now);
             }
@@ -343,8 +348,13 @@ impl ScanBackoff {
     }
 
     pub(super) fn reset_on_escalation(&mut self, request: &ScanRequest, now: Instant) {
-        if pressure_escalated(self.last_pass_level, request)
-            && self.last_empty_at.is_some()
+        // Either one can hold this request back; an event pass may set only the second.
+        let waits = self
+            .last_empty_at
+            .or(self.full_walk_last_empty_at)
+            .is_some();
+        if waits
+            && pressure_escalated(self.last_pass_level, request)
             && !rise_already_scanned_empty(self.empty_level_peak, request.pressure_level, now)
         {
             eprintln!(
@@ -357,6 +367,7 @@ impl ScanBackoff {
             self.full_walk_last_empty_at = None;
             self.full_walk_consecutive_empty = 0;
             self.full_walk_inconclusive_empty = 0;
+            self.last_empty_event_pass_at = None;
         }
     }
 
@@ -382,10 +393,8 @@ impl ScanBackoff {
         }
         if from_events {
             let base = Duration::from_secs(interval_secs.max(1));
-            if self
-                .last_empty_at
-                .is_some_and(|last| now.saturating_duration_since(last) < base)
-            {
+            let last_empty = self.last_empty_at.max(self.last_empty_event_pass_at);
+            if last_empty.is_some_and(|last| now.saturating_duration_since(last) < base) {
                 return true;
             }
             // A dirty-root event pass waits only the base interval. An event
@@ -706,7 +715,7 @@ mod tests {
             let progress = Arc::new(ScanDispatchProgress::default());
             let receipt = progress.receipt();
             let state = backoffs.for_request(&larger, now);
-            state.begin_pass();
+            state.begin_pass(false);
             state.last_pass_level = Some(larger.pressure_level);
             state.record_dispatch(Arc::clone(&progress), None, true);
 
@@ -760,7 +769,7 @@ mod tests {
         let later = now + Duration::from_hours(24);
         let state = backoffs.for_request(&smaller, later);
         assert!(!state.cooldown_active(&smaller, false, true, 90, later));
-        state.begin_pass();
+        state.begin_pass(false);
         state.record_empty(false, smaller.pressure_level, true, later);
         assert!(
             backoffs
@@ -874,7 +883,7 @@ mod tests {
             let progress = Arc::new(ScanDispatchProgress::default());
             let receipt = progress.receipt();
             let state = backoffs.for_request(&original, now);
-            state.begin_pass();
+            state.begin_pass(false);
             state.last_pass_level = Some(original.pressure_level);
             state.record_dispatch(progress, None, true);
             drop(receipt);
@@ -984,7 +993,7 @@ mod tests {
         let mut forced = original.clone();
         forced.force_full_scan = true;
         assert!(!state.cooldown_active(&forced, false, true, 90, now));
-        state.begin_pass();
+        state.begin_pass(false);
         state.record_empty(false, forced.pressure_level, true, now);
         delayed.note_reclaim();
         drop(delayed);
@@ -1100,6 +1109,65 @@ mod tests {
         assert_eq!(state.full_walk_consecutive_empty(), 4);
         assert!(state.cooldown_active(&orange, false, true, 5, at(120)));
         assert!(!state.cooldown_active(&orange, false, true, 5, at(131)));
+    }
+
+    /// bd-0ggy: each empty event pass restarted the pressure-driven pass's wait
+    /// and made it longer. That pass alone may send a Yellow mount to idle.
+    #[test]
+    fn event_passes_do_not_hold_back_the_pass_that_can_park_the_mount() {
+        let start = Instant::now();
+        let at = |secs: u64| start + Duration::from_secs(secs);
+        let shared = test_executor_config();
+        let mut backoffs = ScanBackoffs::default();
+        let yellow = request("/fixture", PressureLevel::Yellow);
+        let state = backoffs.for_request(&yellow, start);
+        state.begin_pass(false);
+        state.record_empty(false, PressureLevel::Yellow, false, start);
+
+        // Files keep changing. The third pass dispatches, and nothing is freed.
+        for secs in [90, 180, 270] {
+            assert!(state.cooldown_active(&yellow, true, false, 90, at(secs - 1)));
+            assert!(!state.cooldown_active(&yellow, true, false, 90, at(secs)));
+            state.begin_pass(true);
+            if secs == 270 {
+                state.record_dispatch(Arc::new(ScanDispatchProgress::default()), None, false);
+                state.confirm_dispatch(&shared, at(secs));
+            } else {
+                state.record_empty(false, PressureLevel::Yellow, false, at(secs));
+            }
+            assert_eq!(state.consecutive_empty(), 1, "{secs}");
+            assert!(
+                !state.cooldown_active(&yellow, false, false, 90, at(secs)),
+                "{secs}: 90 s have passed since the last pressure-driven pass"
+            );
+        }
+
+        // Its own empty passes still back off, and they pace event passes too.
+        state.begin_pass(false);
+        state.record_empty(false, PressureLevel::Yellow, false, at(280));
+        assert!(state.cooldown_active(&yellow, true, false, 90, at(369)));
+        assert!(!state.cooldown_active(&yellow, true, false, 90, at(370)));
+        assert!(state.cooldown_active(&yellow, false, false, 90, at(459)));
+        assert!(!state.cooldown_active(&yellow, false, false, 90, at(460)));
+    }
+
+    /// After a reload an event pass walks a root whole. Rising pressure still
+    /// cancels the wait that leaves, without an empty pressure-driven pass before.
+    #[test]
+    fn rising_pressure_cancels_the_wait_after_an_event_pass_that_walked_everything() {
+        let now = Instant::now();
+        let mut backoffs = ScanBackoffs::default();
+        let yellow = request("/fixture", PressureLevel::Yellow);
+        let state = backoffs.for_request(&yellow, now);
+        state.begin_pass(true);
+        state.last_pass_level = Some(PressureLevel::Yellow);
+        state.record_empty(false, PressureLevel::Yellow, true, now);
+        let orange = request("/fixture", PressureLevel::Orange);
+        let state = backoffs.for_request(&orange, now);
+        assert!(state.cooldown_active(&orange, false, true, 90, now));
+        state.reset_on_escalation(&orange, now);
+        assert!(!state.cooldown_active(&orange, false, true, 90, now));
+        assert!(!state.cooldown_active(&yellow, true, false, 90, now));
     }
 
     /// An event pass at Orange and above walks every root, so the full-walk
