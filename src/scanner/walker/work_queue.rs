@@ -14,7 +14,7 @@ use std::time::Duration;
 use crossbeam_channel as channel;
 use parking_lot::Mutex;
 
-use super::WorkItem;
+use super::{Below, WorkItem};
 
 /// Directory tasks admitted concurrently on one detected btrfs device.
 pub const MAX_ACTIVE_BTRFS_DIRECTORIES: usize = 1;
@@ -167,13 +167,22 @@ impl WorkQueue {
         debug_assert!(previous > 0, "only admitted work can complete");
     }
 
-    /// Called only after every worker has stopped. As with the original
-    /// work channel, a queued directory makes its parent incomplete.
-    pub(super) fn unfinished_paths(&self) -> Vec<PathBuf> {
-        let mut unfinished = Vec::new();
+    /// Called only after every worker has stopped. A wide queue holds many
+    /// siblings: their parent stands for them. It was read before they were
+    /// queued, and if its own verdict is missing the worker recorded that.
+    /// A queued scan root has nobody above it to stand for it. One waiting for
+    /// its next child records itself as its dispatch frame is dropped here.
+    pub(super) fn take_unfinished(&self) -> Vec<(PathBuf, Below)> {
+        let mut unfinished: Vec<(PathBuf, Below)> = Vec::new();
         let mut record = |item: WorkItem| {
-            if let Some(parent) = item.path.parent() {
-                unfinished.push(parent.to_path_buf());
+            if item.depth == 0 {
+                if item.dispatch.is_none() {
+                    unfinished.push((item.path, Below::Unknown));
+                }
+            } else if let Some(parent) = item.path.parent()
+                && unfinished.last().is_none_or(|(last, _)| last != parent)
+            {
+                unfinished.push((parent.to_path_buf(), Below::Separate));
             }
         };
         for item in self.rx.try_iter() {
@@ -220,6 +229,7 @@ mod tests {
         WorkItem {
             path: PathBuf::from(path),
             depth: 1,
+            whole: false,
             root_device_id: device_id,
             opaque_tree: None,
             filesystem: WalkFilesystem { device_id, kind },
@@ -268,7 +278,7 @@ mod tests {
         }
         assert!(work.is_finished());
         assert!(work.ready_is_empty());
-        assert!(work.unfinished_paths().is_empty());
+        assert!(work.take_unfinished().is_empty());
     }
 
     #[test]
@@ -312,15 +322,20 @@ mod tests {
         work.enqueue(item("/btrfs/pending/one", 41, FilesystemKind::Btrfs));
         work.enqueue(item("/btrfs/pending/two", 41, FilesystemKind::Btrfs));
         work.enqueue(item("/ext4/queued/three", 42, FilesystemKind::Other));
+        // A scan root nobody got to: nothing is known about it, and the
+        // folder it happens to lie in is not part of the walk.
+        let mut root = item("/ext4/root", 42, FilesystemKind::Other);
+        root.depth = 0;
+        work.enqueue(root);
         work.complete(running.filesystem);
-        let mut unfinished = work.unfinished_paths();
+        let mut unfinished = work.take_unfinished();
         unfinished.sort();
         assert_eq!(
             unfinished,
             [
-                PathBuf::from("/btrfs/pending"),
-                PathBuf::from("/btrfs/pending"),
-                PathBuf::from("/ext4/queued"),
+                (PathBuf::from("/btrfs/pending"), Below::Separate),
+                (PathBuf::from("/ext4/queued"), Below::Separate),
+                (PathBuf::from("/ext4/root"), Below::Unknown),
             ]
         );
     }

@@ -3370,13 +3370,31 @@ fn is_resolved_absolute(path: &Path) -> bool {
 struct MountWriteRecord {
     parent: u64,
     mount_point: PathBuf,
-    state: MountWriteState,
+    view: MountView,
 }
+
+/// What a visible mount point leads to.
+#[derive(Clone)]
+struct MountView {
+    state: MountWriteState,
+    /// `major:minor` of the superblock.
+    filesystem: String,
+    /// The directory of that filesystem found at the mount point, if the
+    /// filesystem is one that says so.
+    directory: Option<PathBuf>,
+}
+
+/// Filesystems whose mounts name the directory they show in mountinfo. The
+/// kernel lets a filesystem write that field itself, and NFS always writes
+/// `/`, so two NFS mounts that show the same folder look unrelated.
+const NAMES_ITS_DIRECTORY: [&str; 10] = [
+    "bcachefs", "btrfs", "ext2", "ext3", "ext4", "f2fs", "overlay", "tmpfs", "xfs", "zfs",
+];
 
 /// Parsed once per admission group. Ancestor lookups avoid re-parsing and
 /// unescaping a potentially large container namespace for every candidate.
 struct MountTable {
-    mounts: BTreeMap<PathBuf, MountWriteState>,
+    mounts: BTreeMap<PathBuf, MountView>,
 }
 
 impl MountTable {
@@ -3395,9 +3413,13 @@ impl MountTable {
             let mut fields = mount_fields.split_whitespace();
             let id = fields.next()?.parse::<u64>().ok()?;
             let parent = fields.next()?.parse::<u64>().ok()?;
-            let mount_point = fields.nth(2)?;
+            let filesystem = fields.next()?.to_owned();
+            let directory = fields.next()?;
+            let mount_point = fields.next()?;
             let mount_options = fields.next()?;
-            let super_options = super_fields.split_whitespace().nth(2)?;
+            let mut super_fields = super_fields.split_whitespace();
+            let fs_type = super_fields.next()?;
+            let super_options = super_fields.nth(1)?;
             let mount_point =
                 PathBuf::from(crate::relocate::survey::unescape_mountinfo(mount_point));
             if !is_resolved_absolute(&mount_point) {
@@ -3415,7 +3437,13 @@ impl MountTable {
             let record = MountWriteRecord {
                 parent,
                 mount_point,
-                state,
+                view: MountView {
+                    state,
+                    filesystem,
+                    directory: NAMES_ITS_DIRECTORY
+                        .contains(&fs_type)
+                        .then(|| crate::relocate::survey::unescape_mountinfo(directory).into()),
+                },
             };
             if records.insert(id, record).is_some() {
                 return None;
@@ -3479,7 +3507,7 @@ impl MountTable {
                 pending.push(*cover);
                 continue;
             }
-            mounts.insert(record.mount_point.clone(), record.state);
+            mounts.insert(record.mount_point.clone(), record.view.clone());
             if let Some(attached) = attached {
                 for (&point, &child) in attached {
                     // A sibling mounted at a strict ancestor covers this
@@ -3503,8 +3531,34 @@ impl MountTable {
             return None;
         }
         path.ancestors()
-            .find_map(|ancestor| self.mounts.get(ancestor).copied())
+            .find_map(|ancestor| self.mounts.get(ancestor).map(|view| view.state))
     }
+}
+
+/// Every mount a path can reach in this process's namespace, with the
+/// directory it shows. `None` when the kernel's table is not a complete,
+/// consistent snapshot.
+#[cfg(target_os = "linux")]
+pub(crate) fn mounted_directories() -> Option<Vec<crate::platform::pal::MountedDirectory>> {
+    mounted_directories_in(&planning_mountinfo()?)
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn mounted_directories_in(
+    mountinfo: &str,
+) -> Option<Vec<crate::platform::pal::MountedDirectory>> {
+    let table = MountTable::parse(mountinfo)?;
+    Some(
+        table
+            .mounts
+            .into_iter()
+            .map(|(path, view)| crate::platform::pal::MountedDirectory {
+                path,
+                filesystem: view.filesystem,
+                directory: view.directory,
+            })
+            .collect(),
+    )
 }
 
 /// Classify an absolute, resolved path using a complete mountinfo snapshot.
@@ -3577,7 +3631,7 @@ pub(crate) fn retain_planning_write_access(
     retain_planning_write_access_in(candidates, mountinfo.as_deref())
 }
 
-#[cfg(any(feature = "daemon", test))]
+#[cfg(any(feature = "daemon", target_os = "linux", test))]
 fn planning_mountinfo() -> Option<String> {
     #[cfg(target_os = "linux")]
     {

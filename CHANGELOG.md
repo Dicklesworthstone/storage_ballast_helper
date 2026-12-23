@@ -31,6 +31,24 @@ directory with its level. `sbh protect` keeps one, and
   directories there within minutes. sbh now compares disks. It also no longer
   reports such a `/` as unprotected; `idle_reason` says
   `scanned_through_another_mount`.
+- **A scan now deletes what it has found** (bd-brq6). sbh deletes a folder only
+  if the scan saw everything in it. One unseen place anywhere could hold back
+  every folder the scan had found, and nothing in the log said so. It took one of
+  these: a file came or went in the scan root meanwhile, the scan ran out of
+  time, a folder had more than 65,536 entries, more than 16,384 folders lay below
+  `scanner.max_depth`, another disk was mounted below a scan root, or another
+  user had a FUSE mount in `/tmp`. The first one also ended the scan of that root
+  on the spot, and on four busy hosts it happens in `/tmp` or `/data/tmp` about
+  once a second. sbh's own systemd unit was enough too. An empty subfolder
+  remembered from an earlier scan kept its parent for up to six hours. Now only
+  the folders around the unseen place wait, and one log line per scan
+  (`held back N deletable folder(s)`) says why and names one. A folder that goes
+  on below `scanner.max_depth` was never deleted at all: on one host 1,659
+  finished test folders, 18 GiB, lay exactly at that limit. The scan after the
+  one that found such a folder now reads it to the end; what it meets down there
+  can keep the folder, and is not deleted by itself. **Expect more cleanup than
+  before**: over one day on 18 hosts, 62 to 98 % of the scans that had found
+  something deleted nothing. What counts as deletable has not changed.
 - **An empty `.git` folder no longer stops cleanup below it** (bd-o79d). sbh asks
   git about every `.git` above a candidate and keeps the candidate when git
   cannot answer. An empty one makes git fail, so a single empty `.git` in a temp

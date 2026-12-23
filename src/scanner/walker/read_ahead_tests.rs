@@ -1,5 +1,7 @@
 //! Regression tests for real walks that span more than one finite slice.
 
+use std::collections::BTreeSet;
+
 use super::*;
 
 fn config(root: &Path) -> WalkerConfig {
@@ -110,6 +112,95 @@ fn a_marker_added_after_partial_enumeration_stops_all_descendants() {
         .unwrap();
     assert!(entries.iter().all(|entry| !entry.path.starts_with(&deep)));
     assert!(deep.join("reachable/payload").exists());
+}
+
+/// Walk `root` in turns, calling `change` before each of them, and return what
+/// the walk saw and what it left out.
+fn walk_in_turns(
+    root: &Path,
+    change: impl Fn(u64) + Send + Sync + 'static,
+) -> (BTreeSet<PathBuf>, HashMap<PathBuf, Below>) {
+    let turns = std::sync::atomic::AtomicU64::new(0);
+    let mut stream = DirectoryWalker::new(config(root), ProtectionRegistry::marker_only())
+        .without_file_sizes()
+        .with_dispatch_cursor(Arc::default())
+        .with_heartbeat(move || change(turns.fetch_add(1, Ordering::Relaxed)))
+        .stream()
+        .unwrap();
+    let seen = stream.by_ref().map(|entry| entry.path).collect();
+    let gaps = stream.gaps_after_cancel(Duration::ZERO).unwrap();
+    let gaps = gaps
+        .iter()
+        .map(|(path, below)| (path.to_path_buf(), below))
+        .collect();
+    (seen, gaps)
+}
+
+/// bd-brq6: on a busy host `/data/tmp` gains or loses a name about once a
+/// second. Its walk ended at the next turn, and everything found in it until
+/// then was held. The change says that this folder has unseen ground in it,
+/// and nothing about the others.
+#[test]
+fn a_folder_that_changes_during_its_walk_is_walked_to_the_end() {
+    for root_changes in [true, false] {
+        let temp = tempfile::tempdir().unwrap();
+        let busy = temp.path().join("busy");
+        let mut expected = BTreeSet::from([busy.clone()]);
+        for index in 0..6 {
+            let child = busy.join(format!("child-{index}"));
+            fs::create_dir_all(child.join("leaf")).unwrap();
+            expected.extend([child.join("leaf"), child]);
+        }
+        let changing = if root_changes {
+            temp.path().to_path_buf()
+        } else {
+            busy
+        };
+        let folder = changing.clone();
+        let (seen, gaps) = walk_in_turns(temp.path(), move |turn| {
+            fs::File::open(&folder)
+                .unwrap()
+                .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(turn))
+                .unwrap();
+        });
+        assert_eq!(seen, expected);
+        assert_eq!(gaps, HashMap::from([(changing, Below::Separate)]));
+    }
+}
+
+/// The same folder, and what may not be read on: a marker that appears, or
+/// another folder under the old name.
+#[test]
+fn a_marker_or_another_folder_between_two_turns_ends_the_walk_there() {
+    for replaced in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let busy = temp.path().join("root/busy");
+        for index in 0..6 {
+            fs::create_dir_all(busy.join(format!("child-{index}"))).unwrap();
+        }
+        let root = temp.path().join("root");
+        let mut expected = HashMap::from([(busy.clone(), Below::Unknown)]);
+        if replaced {
+            // The new name is a change of the root, which is walked on.
+            expected.insert(root.clone(), Below::Separate);
+        }
+        let aside = temp.path().join("aside");
+        let (seen, gaps) = walk_in_turns(&root, move |turn| {
+            // Three beats each for the root and this folder, two for its first
+            // child: the next one starts the folder's second turn.
+            if turn != 8 {
+                return;
+            }
+            if replaced {
+                fs::rename(&busy, &aside).unwrap();
+                fs::create_dir_all(busy.join("child-1")).unwrap();
+            } else {
+                fs::write(busy.join(".sbh-protect"), "").unwrap();
+            }
+        });
+        assert!(seen.len() < 7, "{seen:?}");
+        assert_eq!(gaps, expected);
+    }
 }
 
 #[test]

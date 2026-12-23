@@ -134,6 +134,10 @@ impl Platform for LinuxPal {
         self.get_cached_mounts()
     }
 
+    fn mounted_directories(&self) -> Option<Vec<crate::platform::pal::MountedDirectory>> {
+        crate::scanner::deletion::mounted_directories()
+    }
+
     fn mount_identity(&self, path: &Path) -> Result<MountPoint> {
         let resolved = resolve_mount_path(path)?;
         // /proc mount inventory is lexical. Do not canonicalize other mount

@@ -42,6 +42,8 @@ pub use dispatch_cursor::{
     WalkDispatchCursor, WalkDispatchPosition,
 };
 use exclusions::{ExclusionRelation, WalkExclusions};
+mod gaps;
+pub(crate) use gaps::{Below, WalkGaps};
 mod read_ahead;
 
 /// Release this thread's retained directory read-ahead outside `roots`.
@@ -287,6 +289,8 @@ impl Drop for WalkResult {
 struct WorkItem {
     path: PathBuf,
     depth: usize,
+    /// In or below a folder of [`DirectoryWalker::with_whole_folders`].
+    whole: bool,
     root_device_id: u64,
     // A wide listing can enqueue a whole window of ordinary directories.
     // Keep the classification payload only for children with a verdict,
@@ -313,7 +317,7 @@ struct DispatchFrame {
     emitted: bool,
     finished: bool,
     permit: DispatchPermit,
-    unfinished: Arc<parking_lot::Mutex<Vec<PathBuf>>>,
+    gaps: Arc<parking_lot::Mutex<WalkGaps>>,
 }
 
 impl DispatchFrame {
@@ -336,7 +340,14 @@ impl DispatchFrame {
 impl Drop for DispatchFrame {
     fn drop(&mut self) {
         if !self.finished {
-            self.unfinished.lock().push(self.path.clone());
+            // The page was read to its end before this frame existed. A
+            // resumed walk may still owe the collector the folder's verdict.
+            let below = if self.emitted {
+                Below::Separate
+            } else {
+                Below::Unknown
+            };
+            self.gaps.lock().leave_unfinished(&self.path, below);
         }
         if let Some(read) = self.read.take() {
             read.dispatch_interrupted.store(true, Ordering::Relaxed);
@@ -452,10 +463,8 @@ pub struct WalkStream {
     pending: std::vec::IntoIter<WalkResult>,
     /// The walk's work queue: what is still in it was never listed.
     work: Option<Arc<WorkQueue>>,
-    /// Paths the workers recorded as unfinished (see [`ResultBatch`]).
-    unfinished: Arc<parking_lot::Mutex<Vec<PathBuf>>>,
-    /// Policy and depth boundaries that a completed traversal deliberately skipped.
-    omitted: Arc<parking_lot::Mutex<Option<HashSet<PathBuf>>>>,
+    /// What the workers left unseen or skipped (see [`ResultBatch`]).
+    gaps: Arc<parking_lot::Mutex<WalkGaps>>,
     /// The walk's cancel flag (the walker's [`DirectoryWalker::cancel_token`]).
     cancel: Arc<AtomicBool>,
 }
@@ -464,24 +473,16 @@ impl WalkStream {
     fn new(
         rx: channel::Receiver<Vec<WalkResult>>,
         work: Option<Arc<WorkQueue>>,
-        unfinished: Arc<parking_lot::Mutex<Vec<PathBuf>>>,
+        gaps: Arc<parking_lot::Mutex<WalkGaps>>,
         cancel: Arc<AtomicBool>,
     ) -> Self {
         Self {
             rx,
             pending: Vec::new().into_iter(),
             work,
-            unfinished,
-            omitted: Arc::new(parking_lot::Mutex::new(Some(HashSet::new()))),
+            gaps,
             cancel,
         }
-    }
-
-    /// Read only after receiving the final worker receipt. None means too many
-    /// omissions to retain a precise set. Scheduling still treats an intentional
-    /// skip as complete; cleanup cannot infer coverage across that boundary.
-    pub(crate) fn omitted_scopes(&self) -> Arc<parking_lot::Mutex<Option<HashSet<PathBuf>>>> {
-        Arc::clone(&self.omitted)
     }
 
     /// A stream of entries already in hand, such as a catalog scan's units.
@@ -502,27 +503,41 @@ impl WalkStream {
     /// stopped, entries it had not sent, and directories longer than one
     /// processing window. Waits up to `wait` for the workers to stop, and is
     /// `None` if they have not: until then the answer is not final.
-    pub fn unfinished_after_cancel(mut self, wait: Duration) -> Option<Vec<PathBuf>> {
+    pub fn unfinished_after_cancel(self, wait: Duration) -> Option<Vec<PathBuf>> {
+        self.gaps_after_cancel(wait)
+            .map(|gaps| gaps.unfinished_paths())
+    }
+
+    /// [`Self::unfinished_after_cancel`] with what each place leaves open
+    /// about the folders below it, and the places the walk skipped on
+    /// purpose. Cleanup must not infer coverage across either.
+    pub(crate) fn gaps_after_cancel(mut self, wait: Duration) -> Option<WalkGaps> {
         let deadline = Instant::now() + wait;
-        let mut unfinished: HashSet<PathBuf> =
-            self.pending.by_ref().map(WalkResult::unfinished).collect();
+        // The verdict of an entry nobody received may be a veto that reaches
+        // into its folder.
+        let mut unread: Vec<PathBuf> = self.pending.by_ref().map(WalkResult::unfinished).collect();
         loop {
             match self
                 .rx
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
             {
-                Ok(batch) => unfinished.extend(batch.into_iter().map(WalkResult::unfinished)),
+                Ok(batch) => unread.extend(batch.into_iter().map(WalkResult::unfinished)),
                 Err(channel::RecvTimeoutError::Disconnected) => break,
                 Err(channel::RecvTimeoutError::Timeout) => return None,
             }
         }
         // Every worker has exited, so the queue and the record are final.
-        // A wide queue holds many siblings: their parent stands for them.
-        if let Some(work) = &self.work {
-            unfinished.extend(work.unfinished_paths());
+        // Emptying the queue drops the frames in it, and those write to the
+        // record too: take the record afterwards.
+        let queued = self.work.as_ref().map(|work| work.take_unfinished());
+        let mut gaps = std::mem::take(&mut *self.gaps.lock());
+        for (path, below) in queued.into_iter().flatten() {
+            gaps.leave_unfinished(&path, below);
         }
-        unfinished.extend(self.unfinished.lock().drain(..));
-        Some(unfinished.into_iter().collect())
+        for path in unread {
+            gaps.leave_unfinished(&path, Below::Unknown);
+        }
+        Some(gaps)
     }
 
     /// The next entry, waiting up to `timeout` for the workers to send more.
@@ -570,33 +585,52 @@ struct ResultBatch<'a> {
     tx: &'a channel::Sender<Vec<WalkResult>>,
     pending: Vec<WalkResult>,
     capacity: usize,
-    unfinished: &'a parking_lot::Mutex<Vec<PathBuf>>,
+    gaps: &'a parking_lot::Mutex<WalkGaps>,
 }
 
 impl<'a> ResultBatch<'a> {
     fn new(
         tx: &'a channel::Sender<Vec<WalkResult>>,
         capacity: usize,
-        unfinished: &'a parking_lot::Mutex<Vec<PathBuf>>,
+        gaps: &'a parking_lot::Mutex<WalkGaps>,
     ) -> Self {
         let capacity = capacity.max(1);
         Self {
             tx,
             pending: Vec::with_capacity(capacity),
             capacity,
-            unfinished,
+            gaps,
         }
     }
 
-    /// Record that the collector will not see all of `dir`'s subtree.
+    /// Record that the collector will not see all of `dir`'s subtree, nor
+    /// know enough about `dir` to judge anything in it: its names were not
+    /// all read, or its own verdict will not arrive.
     fn mark_unfinished(&self, dir: &Path) {
-        self.unfinished.lock().push(dir.to_path_buf());
+        self.gaps.lock().leave_unfinished(dir, Below::Unknown);
+    }
+
+    /// Record that the walk left some folders below `dir` unvisited, after
+    /// reading every name in it without a protection marker and with its
+    /// verdict on the way. What it did go through stands on its own.
+    fn mark_partly_walked(&self, dir: &Path) {
+        self.gaps.lock().leave_unfinished(dir, Below::Separate);
+    }
+
+    /// A page that was read, but whose children were not all queued. A scan
+    /// root has no verdict of its own that could still be missing.
+    fn mark_undispatched(&self, dir: &Path, depth: usize) {
+        if depth == 0 {
+            self.mark_partly_walked(dir);
+        } else {
+            self.mark_unfinished(dir);
+        }
     }
 
     fn lose(&self, batch: Vec<WalkResult>) {
-        self.unfinished
-            .lock()
-            .extend(batch.into_iter().map(WalkResult::unfinished));
+        for result in batch {
+            self.mark_unfinished(&result.unfinished());
+        }
     }
 
     /// Queue `entry`, sending the batch once it is full. False when the walk
@@ -1432,11 +1466,16 @@ impl ReclaimableAllocation {
 /// - Honors `follow_symlinks` config during traversal
 /// - Never crosses filesystem boundaries unless configured
 /// - Skips excluded and protected paths
-/// - Bounded by `max_depth` to prevent runaway traversal
+/// - Bounded by `max_depth` to prevent runaway traversal, except in the
+///   folders of [`Self::with_whole_folders`]
 pub struct DirectoryWalker {
-    // A resumed scan can include 50,000 barren-directory exclusions. Workers
-    // outlive the walker, but all read the same immutable configuration.
+    // Workers outlive the walker, but all read the same immutable
+    // configuration.
     config: Arc<WalkerConfig>,
+    /// Folders a recent walk saw in full without finding anything, up to
+    /// 50,000 of them in a resumed scan.
+    known_empty: Arc<HashSet<PathBuf>>,
+    whole_folders: Arc<HashSet<PathBuf>>,
     protection: Arc<parking_lot::RwLock<ProtectionRegistry>>,
     heartbeat: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Shared cancellation flag. When set to `true`, walker threads exit promptly
@@ -1462,6 +1501,8 @@ impl DirectoryWalker {
     pub fn new(config: WalkerConfig, protection: ProtectionRegistry) -> Self {
         Self {
             config: Arc::new(config),
+            known_empty: Arc::default(),
+            whole_folders: Arc::default(),
             protection: Arc::new(parking_lot::RwLock::new(protection)),
             heartbeat: None,
             cancel: Arc::new(AtomicBool::new(false)),
@@ -1485,6 +1526,38 @@ impl DirectoryWalker {
     #[must_use]
     pub fn without_file_sizes(mut self) -> Self {
         self.measure_files = false;
+        self
+    }
+
+    /// Do not enter these folders, which a recent walk of the same roots saw in
+    /// full without finding anything. They are a gap like any other ground
+    /// this walk does not see.
+    ///
+    /// That is progress, not policy, so the folders around them are judged as
+    /// usual. As excluded paths they made every such folder one that is only
+    /// passed through: it was never deleted, and what spoke against deleting
+    /// it no longer spoke for the folders inside it (bd-brq6).
+    #[must_use]
+    pub fn with_known_empty(mut self, folders: HashSet<PathBuf>) -> Self {
+        self.known_empty = Arc::new(folders);
+        self
+    }
+
+    /// Read these folders to the end, also below `max_depth`. A folder that
+    /// goes on past the limit is never seen in full, and so it was never
+    /// deleted: on hz4 that kept 1,659 finished test folders, 18 GiB, all of
+    /// them exactly at the limit (bd-brq6).
+    ///
+    /// Everything else that ends a walk still does, and what lies below the
+    /// limit is emitted with its true depth. Without effect while links are
+    /// followed: there the limit is what ends a cycle.
+    #[must_use]
+    pub fn with_whole_folders(mut self, folders: HashSet<PathBuf>) -> Self {
+        self.whole_folders = Arc::new(if self.config.follow_symlinks {
+            HashSet::new()
+        } else {
+            folders
+        });
         self
     }
 
@@ -1578,46 +1651,36 @@ impl DirectoryWalker {
         }
         let (result_tx, result_rx) =
             channel::bounded::<Vec<WalkResult>>(RESULT_CHANNEL_CAP / WALK_BATCH_ENTRIES);
-        let unfinished = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let gaps = Arc::new(parking_lot::Mutex::new(WalkGaps::of_walk(
+            &self.config.root_paths,
+        )));
+        let unseen_root = |root: &Path| gaps.lock().leave_unfinished(root, Below::Unknown);
 
         // Seed work queue with root paths.
         for root in &self.config.root_paths {
             if exclusions.root_is_unresolved(root) {
-                unfinished.lock().push(root.clone());
+                unseen_root(root);
                 continue;
             }
-            // A configured root is followed even when it is a symlink: on
-            // macOS the default `/tmp` is a link to `/private/tmp`, and the
-            // no-follow stat skipped it silently, so the daemon never walked
-            // it (a Mac at 95% with 160 GB of stale target dirs there). Paths
-            // keep the configured spelling; links inside the tree still obey
-            // `follow_symlinks`.
-            let meta = match fs::metadata(root) {
-                Ok(m) => m,
-                Err(err)
-                    if matches!(
-                        err.kind(),
-                        ErrorKind::NotFound | ErrorKind::PermissionDenied
-                    ) =>
-                {
-                    unfinished.lock().push(root.clone());
-                    continue;
-                }
-                Err(err) => {
-                    return Err(SbhError::Io {
-                        path: root.clone(),
-                        source: err,
-                    });
-                }
+            // The walk of a root around this one saw it in full. An empty
+            // folder in between says nothing: this root may be another disk,
+            // where that walk did not go.
+            if self.known_empty.contains(root) {
+                gaps.lock().skip(root, Below::Unknown);
+                continue;
+            }
+            let Some(meta) = root_metadata(root)? else {
+                unseen_root(root);
+                continue;
             };
-            if !meta.is_dir() {
-                unfinished.lock().push(root.clone());
-                continue;
-            }
             let dev = device_id(&meta);
             work.enqueue(WorkItem {
                 path: root.clone(),
                 depth: 0,
+                // A root can lie in such a folder of the root around it.
+                whole: root
+                    .ancestors()
+                    .any(|folder| self.whole_folders.contains(folder)),
                 root_device_id: dev,
                 opaque_tree: None,
                 filesystem: work.filesystem(root, dev),
@@ -1627,15 +1690,15 @@ impl DirectoryWalker {
             });
         }
 
-        let omitted = Arc::new(parking_lot::Mutex::new(Some(HashSet::new())));
         let windows = Arc::new(DirWindows {
-            omitted: Arc::clone(&omitted),
             size: self.dir_window,
             starts: oversized_window_starts().lock().clone(),
             reads: read_ahead::shared(),
-            unfinished: Arc::clone(&unfinished),
+            gaps: Arc::clone(&gaps),
             dispatch_cursor,
             exclusions,
+            known_empty: Arc::clone(&self.known_empty),
+            whole_folders: Arc::clone(&self.whole_folders),
         });
         // Clone sender for workers; drop original so channel closes when workers finish.
         for _ in 0..work.worker_count(self.config.parallelism, self.config.cross_devices) {
@@ -1647,7 +1710,6 @@ impl DirectoryWalker {
             let cancel = Arc::clone(&self.cancel);
             let pause = Arc::clone(&self.pause);
             let windows = Arc::clone(&windows);
-            let unfinished = Arc::clone(&unfinished);
             let measure_files = self.measure_files;
 
             thread::spawn(move || {
@@ -1660,7 +1722,6 @@ impl DirectoryWalker {
                     heartbeat.as_ref(),
                     &cancel,
                     &pause,
-                    &unfinished,
                     measure_files,
                 );
             });
@@ -1668,15 +1729,42 @@ impl DirectoryWalker {
 
         // Retain ready and deferred work so cancellation can report every
         // directory the workers never listed.
-        let mut stream =
-            WalkStream::new(result_rx, Some(work), unfinished, Arc::clone(&self.cancel));
-        stream.omitted = omitted;
-        Ok(stream)
+        Ok(WalkStream::new(
+            result_rx,
+            Some(work),
+            gaps,
+            Arc::clone(&self.cancel),
+        ))
     }
 
     /// Access the protection registry (e.g. to list discovered markers).
     pub fn protection(&self) -> &parking_lot::RwLock<ProtectionRegistry> {
         &self.protection
+    }
+}
+
+/// The directory a configured root names, or `None` where a walk sees none.
+///
+/// A root is followed even when it is a symlink: on macOS the default `/tmp` is
+/// a link to `/private/tmp`, and the no-follow stat skipped it silently, so the
+/// daemon never walked it (a Mac at 95% with 160 GB of stale target dirs
+/// there). Paths keep the configured spelling; links inside the tree still obey
+/// `follow_symlinks`.
+fn root_metadata(root: &Path) -> Result<Option<fs::Metadata>> {
+    match fs::metadata(root) {
+        Ok(meta) => Ok(meta.is_dir().then_some(meta)),
+        Err(err)
+            if matches!(
+                err.kind(),
+                ErrorKind::NotFound | ErrorKind::PermissionDenied
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(source) => Err(SbhError::Io {
+            path: root.to_path_buf(),
+            source,
+        }),
     }
 }
 
@@ -1714,10 +1802,9 @@ fn walker_thread(
     heartbeat: Option<&Arc<dyn Fn() + Send + Sync>>,
     cancel: &AtomicBool,
     pause: &AtomicBool,
-    unfinished: &parking_lot::Mutex<Vec<PathBuf>>,
     measure_files: bool,
 ) {
-    let mut results = ResultBatch::new(result_tx, WALK_BATCH_ENTRIES, unfinished);
+    let mut results = ResultBatch::new(result_tx, WALK_BATCH_ENTRIES, &windows.gaps);
     loop {
         // Check cancellation flag (and cooperative CPU-budget pause) before doing any work.
         if wait_while_paused(pause, cancel, heartbeat) {
@@ -1814,6 +1901,7 @@ fn process_directory(
     let WorkItem {
         path,
         depth,
+        whole,
         root_device_id: root_dev,
         mut opaque_tree,
         filesystem,
@@ -1822,6 +1910,7 @@ fn process_directory(
         completion: _,
     } = item;
     let dir_path = path.as_path();
+    let enters_children = whole || depth < config.max_depth;
     match windows
         .exclusions
         .relation(dir_path, config.follow_symlinks)
@@ -1898,7 +1987,7 @@ fn process_directory(
         && let Some(ref meta) = dir_meta
         && device_id(meta) != root_dev
     {
-        windows.omit(dir_path);
+        windows.omit_beyond(dir_path);
         return;
     }
 
@@ -1913,6 +2002,7 @@ fn process_directory(
         let mut handoff = WorkItem {
             path,
             depth,
+            whole,
             root_device_id: root_dev,
             opaque_tree,
             filesystem: actual,
@@ -2199,9 +2289,19 @@ fn process_directory(
             metadata_for_path(dir_path, config.follow_symlinks)
         };
         if !current.as_ref().is_ok_and(|meta| read.same_stamp(meta)) {
-            results.mark_unfinished(dir_path);
-            windows.reads.lock().discard(dir_path, &read);
-            return;
+            // A name came or went since this walk's last turn here. All names
+            // were read by then and the verdict was on the way, so the page is
+            // finished: each child is looked up afresh, a marker is looked for
+            // below, and only the folder itself has ground nobody saw. The
+            // walk of it used to end here with everything in it held, and
+            // `/data/tmp` on a busy host changes about once a second (bd-brq6).
+            let in_turns = dispatch.as_ref().is_some_and(|frame| frame.emitted);
+            if !in_turns || !current.as_ref().is_ok_and(|meta| read.lists(meta)) {
+                results.mark_unfinished(dir_path);
+                windows.reads.lock().discard(dir_path, &read);
+                return;
+            }
+            results.mark_partly_walked(dir_path);
         }
         match fs::symlink_metadata(dir_path.join(".sbh-protect")) {
             Ok(_) => {
@@ -2229,12 +2329,15 @@ fn process_directory(
     // window beyond fresh EOF also leaves the earlier names unvisited, even
     // when the shrunken directory now fits one window.
     let next_start = next_window_start(window_start, read.total_count, windows.size);
-    if depth >= config.max_depth && !read.children.is_empty() {
-        windows.omit(dir_path);
+    if !enters_children && !read.children.is_empty() {
+        windows.omit_beyond(dir_path);
     }
     if next_start.is_some() || read.entries_incomplete {
-        // A window or failed child observation left part of this ground unseen.
-        results.mark_unfinished(dir_path);
+        // A window or failed child observation left part of this ground
+        // unseen. Its names are all read, so what the window does cover is
+        // judged on its own; the folder's own verdict follows below, and
+        // every way of losing it records that.
+        results.mark_partly_walked(dir_path);
     }
 
     if read.total_count > 0 && read.object_count > 0 {
@@ -2249,7 +2352,7 @@ fn process_directory(
         // its indices; a first dispatch uses stable raw basename order.
         read.priority = None;
         if retain_reads
-            && depth < config.max_depth
+            && enters_children
             && (!read.children.is_empty() || next_start.is_some())
             && let Some(cursor) = &windows.dispatch_cursor
         {
@@ -2289,7 +2392,7 @@ fn process_directory(
     let serial_dispatch = read.priority.is_some();
     if dispatch.is_none()
         && retain_reads
-        && depth < config.max_depth
+        && enters_children
         && !read.children.is_empty()
         && (serial_dispatch
             || read.dispatch_interrupted.load(Ordering::Relaxed)
@@ -2314,13 +2417,13 @@ fn process_directory(
                 emitted: false,
                 finished: false,
                 permit,
-                unfinished: Arc::clone(&windows.unfinished),
+                gaps: Arc::clone(&windows.gaps),
             }));
         } else if serial_dispatch {
             // Parallel fallback would reintroduce the unbounded sibling
             // queue and could receive a window boundary before its earlier
             // siblings. Keep this page for another finite opportunity.
-            results.mark_unfinished(dir_path);
+            results.mark_undispatched(dir_path, depth);
             completion.interrupted = true;
             read.dispatch_interrupted.store(true, Ordering::Relaxed);
             windows.reads.lock().retain(dir_path, read);
@@ -2333,6 +2436,7 @@ fn process_directory(
             WorkItem {
                 path,
                 depth,
+                whole,
                 root_device_id: root_dev,
                 opaque_tree,
                 filesystem,
@@ -2359,7 +2463,7 @@ fn process_directory(
     // Enqueue is unbounded and does not wait for a device's admission. A
     // parent and its children therefore cannot deadlock on the same slot.
     for (child_index, child_name) in read.children.iter().enumerate() {
-        if depth >= config.max_depth {
+        if !enters_children {
             break;
         }
         if child_index.is_multiple_of(256)
@@ -2368,7 +2472,7 @@ fn process_directory(
             hb();
         }
         if cancel.load(Ordering::Relaxed) {
-            results.mark_unfinished(dir_path);
+            results.mark_undispatched(dir_path, depth);
             completion.interrupted = true;
             read.dispatch_interrupted.store(true, Ordering::Relaxed);
             if retain_reads {
@@ -2380,6 +2484,7 @@ fn process_directory(
         if let Some(mut child) = child_work_item(
             child_path,
             depth + 1,
+            whole,
             root_dev,
             filesystem,
             OpaqueTreeContext {
@@ -2432,7 +2537,8 @@ fn process_directory(
         }
     }
     if cancel.load(Ordering::Relaxed) {
-        results.mark_unfinished(dir_path);
+        // Its entry is on the way; its children may still be queued.
+        results.mark_partly_walked(dir_path);
         read.dispatch_interrupted.store(true, Ordering::Relaxed);
     } else if windows.dispatch_cursor.is_none() && (next_start.is_some() || window_start > 0) {
         let mut starts = oversized_window_starts().lock();
@@ -2469,7 +2575,9 @@ fn dispatch_turn(
     // A completed listing is useful discovery even when its child cycle
     // needs several slices. It is not a completed subtree: frame and queue
     // receipts keep every unfinished descendant visible to the collector.
-    if !frame.emitted && !read.observed.load(Ordering::Relaxed) {
+    // A scan root owes no verdict, also when an earlier walk came to the same
+    // folder from a root above it and observed it there.
+    if !frame.emitted && (parent.depth == 0 || !read.observed.load(Ordering::Relaxed)) {
         frame.emitted = true;
         if !emit_dispatch_parent(&parent, &read, results, completion, cancel) {
             frame.read = Some(read);
@@ -2478,7 +2586,7 @@ fn dispatch_turn(
     }
 
     let mut skipped = 0usize;
-    while frame.remaining > 0 && parent.depth < config.max_depth {
+    while frame.remaining > 0 && (parent.whole || parent.depth < config.max_depth) {
         if skipped.is_multiple_of(256)
             && let Some(beat) = heartbeat
         {
@@ -2493,6 +2601,7 @@ fn dispatch_turn(
         if let Some(mut child) = child_work_item(
             child_path,
             parent.depth + 1,
+            parent.whole,
             parent.root_device_id,
             parent.filesystem,
             OpaqueTreeContext {
@@ -2584,6 +2693,7 @@ fn emit_dispatch_parent(
 fn child_work_item(
     path: PathBuf,
     depth: usize,
+    parent_whole: bool,
     root_device_id: u64,
     filesystem: WalkFilesystem,
     context: OpaqueTreeContext,
@@ -2592,7 +2702,7 @@ fn child_work_item(
     results: &ResultBatch<'_>,
 ) -> Option<WorkItem> {
     let exclusion = windows.exclusions.relation(&path, config.follow_symlinks);
-    if exclusion == ExclusionRelation::Excluded {
+    if exclusion == ExclusionRelation::Excluded || windows.known_empty.contains(&path) {
         windows.omit(&path);
         return None;
     }
@@ -2624,7 +2734,7 @@ fn child_work_item(
             return None;
         };
         if !config.cross_devices && device_id(&meta) != root_device_id {
-            windows.omit(&path);
+            windows.omit_beyond(&path);
             return None;
         }
         Some(Box::new(meta))
@@ -2632,6 +2742,7 @@ fn child_work_item(
         None
     };
     Some(WorkItem {
+        whole: parent_whole || windows.whole_folders.contains(&path),
         path,
         depth,
         root_device_id,
@@ -3132,7 +3243,6 @@ fn oversized_window_starts() -> &'static parking_lot::Mutex<HashMap<PathBuf, u32
 
 /// Which entries of each directory listing a walk processes.
 struct DirWindows {
-    omitted: Arc<parking_lot::Mutex<Option<HashSet<PathBuf>>>>,
     /// Entries processed per directory per pass.
     size: u32,
     /// Window starts as of the walk's start, read without locking.
@@ -3140,25 +3250,28 @@ struct DirWindows {
     /// Speculative name enumeration, never subtree-completion evidence.
     reads: Arc<parking_lot::Mutex<ReadAhead>>,
     /// Shared receipt also used by queued dispatch frames on cancellation.
-    unfinished: Arc<parking_lot::Mutex<Vec<PathBuf>>>,
+    gaps: Arc<parking_lot::Mutex<WalkGaps>>,
     /// Per-walk registration epoch for durable branch-priority cells.
     dispatch_cursor: Option<DispatchContext>,
     /// Root-mapped exclusions, renewed before this walk begins.
     exclusions: WalkExclusions,
+    /// See [`DirectoryWalker::with_known_empty`].
+    known_empty: Arc<HashSet<PathBuf>>,
+    /// See [`DirectoryWalker::with_whole_folders`].
+    whole_folders: Arc<HashSet<PathBuf>>,
 }
 
 impl DirWindows {
+    /// Policy keeps the walk out of `path` and everything in it.
     fn omit(&self, path: &Path) {
-        const MAX_OMISSIONS: usize = 16_384;
-        let mut state = self.omitted.lock();
-        if let Some(scopes) = state.as_mut() {
-            if scopes.len() >= MAX_OMISSIONS {
-                *state = None;
-            } else {
-                scopes.insert(path.to_owned());
-            }
-        }
-        drop(state);
+        self.gaps.lock().skip(path, Below::Unknown);
+    }
+
+    /// The walk ends at `path`: a mount boundary, or the depth limit. Another
+    /// scan root may lie beyond it and be walked in its own right, as ts2's
+    /// `/data/tmp/cargo-target` on its own disk below `/data/tmp`.
+    fn omit_beyond(&self, path: &Path) {
+        self.gaps.lock().skip(path, Below::Separate);
     }
 }
 
@@ -5561,6 +5674,158 @@ mod tests {
         }
     }
 
+    /// bd-brq6: passed as exclusions, the folders an earlier pass saw empty
+    /// made every folder around them one that is only passed through.
+    #[test]
+    fn a_known_empty_folder_is_a_gap_and_no_exclusion() {
+        let tmp = TempDir::new().unwrap();
+        let cache = tmp.path().join("cache");
+        let empty = cache.join("empty");
+        let other = cache.join("other");
+        fs::create_dir_all(empty.join("leaf")).unwrap();
+        fs::create_dir(&other).unwrap();
+        fs::write(cache.join("CACHEDIR.TAG"), VALID_CACHEDIR_TAG).unwrap();
+        let mut stream =
+            DirectoryWalker::new(test_config(tmp.path()), ProtectionRegistry::marker_only())
+                .with_known_empty(HashSet::from([empty.clone()]))
+                .stream()
+                .unwrap();
+        let entries: Vec<_> = stream.by_ref().collect();
+        assert!(!entries.iter().any(|entry| entry.path.starts_with(&empty)));
+        assert!(entries.iter().any(|entry| entry.path == other));
+        let around = entries.iter().find(|entry| entry.path == cache).unwrap();
+        assert!(around.opaque_tree.is_none());
+        let gaps = stream.gaps_after_cancel(Duration::ZERO).unwrap();
+        assert!(gaps.is_finished());
+        assert_eq!(
+            gaps.iter().collect::<Vec<_>>(),
+            [(empty.as_path(), Below::Unknown)],
+        );
+    }
+
+    /// The pass that saw a folder empty did not enter another disk below it,
+    /// so a scan root there is still walked.
+    #[test]
+    fn a_known_empty_folder_stops_the_root_it_names_and_none_below_it() {
+        let tmp = TempDir::new().unwrap();
+        let outer = tmp.path().join("outer");
+        let empty = outer.join("disks");
+        let inner = empty.join("a");
+        let empty_root = tmp.path().join("empty-root");
+        fs::create_dir_all(inner.join("found")).unwrap();
+        fs::create_dir_all(empty_root.join("leaf")).unwrap();
+        let mut config = test_config(&outer);
+        config.root_paths.push(inner.clone());
+        config.root_paths.push(empty_root.clone());
+        let mut stream = DirectoryWalker::new(config, ProtectionRegistry::marker_only())
+            .with_known_empty(HashSet::from([empty.clone(), empty_root.clone()]))
+            .stream()
+            .unwrap();
+        let seen: HashSet<_> = stream.by_ref().map(|entry| entry.path).collect();
+        assert!(seen.contains(&inner.join("found")));
+        assert!(!seen.iter().any(|path| path.starts_with(&empty_root)));
+        let gaps = stream.gaps_after_cancel(Duration::ZERO).unwrap();
+        assert_eq!(gaps.skipped(&empty), Some(Below::Unknown));
+        assert_eq!(gaps.skipped(&empty_root), Some(Below::Unknown));
+        assert_eq!(gaps.iter().count(), 2);
+    }
+
+    /// bd-brq6: a folder that goes on past the depth limit is never seen in
+    /// full, so it was kept for good.
+    #[test]
+    fn a_whole_folder_is_read_past_the_depth_limit() {
+        let tmp = TempDir::new().unwrap();
+        let held = tmp.path().join("a/held");
+        let deepest = held.join("b/c/d/e/f");
+        let excluded = held.join("b/excluded");
+        let protected = held.join("b/protected");
+        let other = tmp.path().join("a/other");
+        for folder in [
+            deepest.clone(),
+            excluded.join("leaf"),
+            protected.join("leaf"),
+            other.join("b"),
+        ] {
+            fs::create_dir_all(folder).unwrap();
+        }
+        protection::create_marker(&protected, None).unwrap();
+        let walk = |whole: &[&PathBuf], resumable: bool| {
+            let mut config = test_config(tmp.path());
+            config.max_depth = 2;
+            config.excluded_paths.insert(excluded.clone());
+            // A second root can lie in such a folder and has a limit of its own.
+            config.root_paths.push(held.join("b/c"));
+            let mut walker = DirectoryWalker::new(config, ProtectionRegistry::marker_only())
+                .without_file_sizes()
+                .with_whole_folders(whole.iter().copied().cloned().collect());
+            if resumable {
+                walker = walker.with_dispatch_cursor(Arc::default());
+            }
+            let mut stream = walker.stream().unwrap();
+            let depths: HashMap<_, _> = stream
+                .by_ref()
+                .filter(|entry| entry.path.starts_with(tmp.path().join("a")))
+                .map(|entry| (entry.path, entry.depth))
+                .collect();
+            let gaps = stream.gaps_after_cancel(Duration::ZERO).unwrap();
+            assert!(gaps.is_finished());
+            let gaps: HashMap<_, _> = gaps
+                .iter()
+                .map(|(path, below)| (path.to_owned(), below))
+                .collect();
+            (depths, gaps)
+        };
+        for resumable in [false, true] {
+            let (depths, gaps) = walk(&[], resumable);
+            assert!(!depths.contains_key(&deepest));
+            assert_eq!(
+                gaps,
+                HashMap::from([
+                    (held.clone(), Below::Separate),
+                    (held.join("b/c/d/e"), Below::Separate),
+                    (other.clone(), Below::Separate),
+                ]),
+            );
+
+            let (depths, gaps) = walk(&[&held], resumable);
+            assert!(depths.contains_key(&deepest));
+            assert_eq!(depths[&held.join("b")], 3, "the true depth");
+            assert!(!depths.contains_key(&protected.join("leaf")));
+            assert!(!depths.contains_key(&excluded.join("leaf")));
+            assert_eq!(
+                gaps,
+                HashMap::from([
+                    (excluded.clone(), Below::Unknown),
+                    (protected.clone(), Below::Unknown),
+                    (other.clone(), Below::Separate),
+                ]),
+            );
+        }
+    }
+
+    /// The depth limit is what ends a cycle of links.
+    #[cfg(unix)]
+    #[test]
+    fn a_walk_that_follows_links_reads_no_folder_past_the_depth_limit() {
+        let tmp = TempDir::new().unwrap();
+        let held = tmp.path().join("held");
+        fs::create_dir(&held).unwrap();
+        std::os::unix::fs::symlink(&held, held.join("again")).unwrap();
+        let mut config = test_config(tmp.path());
+        config.max_depth = 3;
+        config.follow_symlinks = true;
+        let mut stream = DirectoryWalker::new(config, ProtectionRegistry::marker_only())
+            .with_whole_folders(HashSet::from([held.clone()]))
+            .stream()
+            .unwrap();
+        assert_eq!(stream.by_ref().map(|entry| entry.depth).max(), Some(3));
+        let gaps = stream.gaps_after_cancel(Duration::ZERO).unwrap();
+        assert_eq!(
+            gaps.skipped(&held.join("again/again")),
+            Some(Below::Separate)
+        );
+    }
+
     #[test]
     fn skips_protected_directories() {
         let tmp = TempDir::new().unwrap();
@@ -7018,11 +7283,11 @@ mod tests {
             config.opaque_pruning = opaque_pruning;
             let walker = DirectoryWalker::new(config, ProtectionRegistry::marker_only());
             let mut stream = walker.stream().unwrap();
-            let omissions = stream.omitted_scopes();
             let entries: Vec<_> = stream.by_ref().collect();
+            let gaps = stream.gaps_after_cancel(Duration::ZERO).unwrap();
             for store in &stores {
                 assert!(!entries.iter().any(|entry| entry.path.starts_with(store)));
-                assert!(omissions.lock().as_ref().unwrap().contains(store));
+                assert_eq!(gaps.skipped(store), Some(Below::Unknown));
             }
             assert!(entries.iter().any(|entry| entry.path == lookalike));
             let product = entries.iter().find(|entry| entry.path == products).unwrap();
@@ -7060,9 +7325,9 @@ mod tests {
                 config.opaque_pruning = opaque_pruning;
                 let walker = DirectoryWalker::new(config, ProtectionRegistry::marker_only());
                 let mut stream = walker.stream().unwrap();
-                let omissions = stream.omitted_scopes();
                 assert!(stream.next().is_none());
-                assert!(omissions.lock().as_ref().unwrap().contains(root));
+                let gaps = stream.gaps_after_cancel(Duration::ZERO).unwrap();
+                assert_eq!(gaps.skipped(root), Some(Below::Unknown));
             }
 
             let mut config = test_config(&links);
@@ -7070,10 +7335,10 @@ mod tests {
             config.follow_symlinks = true;
             let walker = DirectoryWalker::new(config, ProtectionRegistry::marker_only());
             let mut stream = walker.stream().unwrap();
-            let omissions = stream.omitted_scopes();
             assert!(stream.next().is_none());
+            let gaps = stream.gaps_after_cancel(Duration::ZERO).unwrap();
             for alias in &aliases {
-                assert!(omissions.lock().as_ref().unwrap().contains(alias));
+                assert_eq!(gaps.skipped(alias), Some(Below::Unknown));
             }
         }
     }
@@ -7291,8 +7556,8 @@ mod tests {
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = Arc::clone(&cancel);
 
-        let unfinished = Arc::new(parking_lot::Mutex::new(Vec::new()));
-        let worker_unfinished = Arc::clone(&unfinished);
+        let gaps = Arc::new(parking_lot::Mutex::new(WalkGaps::default()));
+        let worker_gaps = Arc::clone(&gaps);
 
         // The directory's own device: with any other, the cross-device guard
         // returns before the listing and nothing below is exercised.
@@ -7301,21 +7566,23 @@ mod tests {
         let start = Instant::now();
         let join = thread::spawn(move || {
             // A one-entry batch sends on every push, so the emitter blocks.
-            let mut results = ResultBatch::new(&result_tx, 1, &worker_unfinished);
+            let mut results = ResultBatch::new(&result_tx, 1, &worker_gaps);
             let windows = DirWindows {
-                omitted: Arc::default(),
                 size: MAX_ENTRIES_PER_DIR,
                 starts: HashMap::new(),
                 reads: Arc::default(),
-                unfinished: Arc::clone(&worker_unfinished),
+                gaps: Arc::clone(&worker_gaps),
                 dispatch_cursor: None,
                 exclusions: WalkExclusions::new(&config).unwrap(),
+                known_empty: Arc::default(),
+                whole_folders: Arc::default(),
             };
             process_directory(
                 WorkItem {
                     filesystem: work.filesystem(&dir_clone, root_dev),
                     path: dir_clone,
                     depth: 1,
+                    whole: false,
                     root_device_id: root_dev,
                     opaque_tree: None,
                     expected_metadata: None,
@@ -7345,8 +7612,8 @@ mod tests {
         );
         assert_eq!(result_rx.len(), 1, "no extra entries should be emitted");
         assert_eq!(
-            *unfinished.lock(),
-            [dir],
+            gaps.lock().iter().collect::<Vec<_>>(),
+            [(dir.as_path(), Below::Unknown)],
             "the entry the cancel kept from the collector is recorded as unfinished"
         );
     }
@@ -7381,8 +7648,8 @@ mod tests {
 
         let (tx, rx) = channel::unbounded::<Vec<WalkResult>>();
         let cancel = AtomicBool::new(false);
-        let unfinished = parking_lot::Mutex::new(Vec::new());
-        let mut results = ResultBatch::new(&tx, 4, &unfinished);
+        let gaps = parking_lot::Mutex::new(WalkGaps::default());
+        let mut results = ResultBatch::new(&tx, 4, &gaps);
         for i in 0..10 {
             assert!(results.push(bare_entry(&format!("/d{i}")), &cancel));
         }
@@ -7536,8 +7803,8 @@ mod tests {
         tx.send(vec![WalkResult::plain(bare_entry("/occupied"))])
             .unwrap();
         let cancel = AtomicBool::new(true);
-        let unfinished = parking_lot::Mutex::new(Vec::new());
-        let mut results = ResultBatch::new(&tx, 1, &unfinished);
+        let gaps = parking_lot::Mutex::new(WalkGaps::default());
+        let mut results = ResultBatch::new(&tx, 1, &gaps);
         let mut completion = TaskCompletion {
             receipt: Some(DispatchReceipt::new(&page, 0)),
             ..TaskCompletion::default()
@@ -7555,7 +7822,10 @@ mod tests {
         );
         assert_eq!(page.next_child.load(Ordering::Relaxed), 0);
         assert!(page.dispatch_interrupted.load(Ordering::Relaxed));
-        assert_eq!(*unfinished.lock(), [PathBuf::from("/parent/first")]);
+        assert_eq!(
+            gaps.lock().iter().collect::<Vec<_>>(),
+            [(Path::new("/parent/first"), Below::Unknown)]
+        );
     }
 
     /// bd-vf9z: batching loses nothing and duplicates nothing, including the
@@ -7741,16 +8011,17 @@ mod tests {
         config: &WalkerConfig,
     ) -> (Vec<WalkEntry>, Vec<PathBuf>) {
         let (tx, rx) = channel::unbounded();
-        let unfinished = Arc::new(parking_lot::Mutex::new(Vec::new()));
-        let mut results = ResultBatch::new(&tx, 1, &unfinished);
+        let gaps = Arc::new(parking_lot::Mutex::new(WalkGaps::default()));
+        let mut results = ResultBatch::new(&tx, 1, &gaps);
         let windows = DirWindows {
-            omitted: Arc::default(),
             size: MAX_ENTRIES_PER_DIR,
             starts: HashMap::new(),
             reads: Arc::default(),
-            unfinished: Arc::clone(&unfinished),
+            gaps: Arc::clone(&gaps),
             dispatch_cursor: None,
             exclusions: WalkExclusions::new(config).unwrap(),
+            known_empty: Arc::default(),
+            whole_folders: Arc::default(),
         };
         let protection = parking_lot::RwLock::new(ProtectionRegistry::marker_only());
         let cancel = AtomicBool::new(false);
@@ -7773,7 +8044,7 @@ mod tests {
         completion.handled(work, &cancel);
         work.complete(filesystem);
         drop(results);
-        let pending = unfinished.lock().clone();
+        let pending = gaps.lock().unfinished_paths();
         (
             rx.try_iter().flatten().map(WalkResult::receive).collect(),
             pending,
@@ -7796,6 +8067,7 @@ mod tests {
         work.enqueue(WorkItem {
             path: root.clone(),
             depth: 0,
+            whole: false,
             root_device_id: dev,
             opaque_tree: None,
             filesystem,
@@ -7809,6 +8081,7 @@ mod tests {
         work.enqueue(WorkItem {
             path: root.join("occupies-device"),
             depth: 1,
+            whole: false,
             root_device_id: dev,
             opaque_tree: None,
             filesystem,
@@ -7865,6 +8138,7 @@ mod tests {
         work.enqueue(WorkItem {
             path: tmp.path().join("occupies-device"),
             depth: 1,
+            whole: false,
             root_device_id: actual_dev,
             opaque_tree: None,
             filesystem: actual_filesystem,
@@ -7882,6 +8156,7 @@ mod tests {
         work.enqueue(WorkItem {
             path: target.clone(),
             depth: 1,
+            whole: true,
             root_device_id: parent_dev,
             opaque_tree: opaque.map(Box::new),
             filesystem: parent_filesystem,
@@ -7905,6 +8180,7 @@ mod tests {
         work.complete(running.filesystem);
         let admitted = work.recv_timeout(Duration::from_secs(1)).unwrap();
         assert_eq!(admitted.filesystem, actual_filesystem);
+        assert!(admitted.whole);
         assert!(
             admitted.expected_metadata.is_some(),
             "the handoff retains the identity that admission must revalidate"
@@ -7983,6 +8259,7 @@ mod tests {
             work.enqueue(WorkItem {
                 path: tmp.path().join("occupies-device"),
                 depth: 1,
+                whole: false,
                 root_device_id: dev,
                 opaque_tree: None,
                 filesystem,
@@ -7994,6 +8271,7 @@ mod tests {
             work.enqueue(WorkItem {
                 path: alias.clone(),
                 depth: 0,
+                whole: false,
                 root_device_id: dev,
                 opaque_tree: None,
                 filesystem,
@@ -8052,11 +8330,23 @@ mod tests {
         }
         assert_eq!(tree.len(), 780);
 
-        for (parallelism, btrfs) in [(1, false), (4, false), (8, true)] {
+        // The last two walk child by child, as the daemon does.
+        for (parallelism, btrfs, durable) in [
+            (1, false, false),
+            (4, false, false),
+            (8, true, false),
+            (1, false, true),
+            (4, false, true),
+        ] {
             for take in [1, 7, 60, 400, 779, 780] {
                 let mut config = test_config(tmp.path());
                 config.parallelism = parallelism;
                 let mut walker = DirectoryWalker::new(config, ProtectionRegistry::marker_only());
+                if durable {
+                    walker = walker
+                        .without_file_sizes()
+                        .with_dispatch_cursor(Arc::default());
+                }
                 if btrfs {
                     walker =
                         walker.with_btrfs_device(device_id(&fs::metadata(tmp.path()).unwrap()));
@@ -8073,9 +8363,39 @@ mod tests {
                     assert_eq!(stream.by_ref().count(), 0, "no entries past the tree");
                 }
                 cancel.store(true, Ordering::Relaxed);
-                let unfinished = stream
-                    .unfinished_after_cancel(Duration::from_secs(10))
+                let gaps = stream
+                    .gaps_after_cancel(Duration::from_secs(10))
                     .expect("cancelled workers stop well inside the wait");
+                let unfinished = gaps.unfinished_paths();
+
+                // bd-brq6: the root was read before anything in it came out,
+                // so it never hides what the walk did finish. A folder whose
+                // own verdict is missing does hide everything in it.
+                let unknown: HashSet<&Path> = gaps
+                    .iter()
+                    .filter(|(_, below)| *below == Below::Unknown)
+                    .map(|(gap, _)| gap)
+                    .collect();
+                assert!(
+                    !unknown.contains(tmp.path()),
+                    "parallelism {parallelism}, durable {durable}, took {take}"
+                );
+                for dir in &seen {
+                    if let Some(silent) = dir
+                        .ancestors()
+                        .skip(1)
+                        .take_while(|above| *above != tmp.path())
+                        .find(|above| !seen.contains(*above))
+                    {
+                        assert!(
+                            dir.ancestors().any(|above| unknown.contains(above)),
+                            "parallelism {parallelism}, durable {durable}, took {take}: {} \
+                             stands although nothing was heard about {}",
+                            dir.display(),
+                            silent.display()
+                        );
+                    }
+                }
 
                 let marked: HashSet<&Path> = unfinished
                     .iter()
@@ -8182,7 +8502,7 @@ mod tests {
                 });
         let stream = walker.stream().unwrap();
         // Every worker holds this until it exits.
-        let workers = Arc::clone(&stream.unfinished);
+        let workers = Arc::clone(&stream.gaps);
         drop(stream);
         let at_drop = beats.load(Ordering::Relaxed);
 
@@ -8253,19 +8573,18 @@ mod tests {
             let seen: HashSet<_> = stream.by_ref().map(|entry| entry.path).collect();
             assert!(seen.contains(&healthy));
             assert_eq!(seen.contains(&uncertain), !excluded);
-            // Assert the pre-deduplication footprint as well as the public
-            // receipt: 64 failed child probes must retain only one path.
-            let recorded = stream.unfinished.lock().clone();
+            // 64 failed child probes retain one path, and the folder's names
+            // were all read.
+            let gaps = stream.gaps_after_cancel(Duration::ZERO).unwrap();
             let expected = if incomplete {
-                vec![uncertain.clone()]
+                vec![(uncertain.as_path(), Below::Separate)]
+            } else if excluded {
+                vec![(uncertain.as_path(), Below::Unknown)]
             } else {
                 Vec::new()
             };
-            assert_eq!(recorded, expected);
-            assert_eq!(
-                stream.unfinished_after_cancel(Duration::ZERO).unwrap(),
-                expected
-            );
+            assert_eq!(gaps.iter().collect::<Vec<_>>(), expected);
+            assert_eq!(gaps.is_finished(), !incomplete);
         }
     }
 

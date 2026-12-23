@@ -98,6 +98,18 @@ pub struct MountPoint {
     pub is_ram_backed: bool,
 }
 
+/// What a mount point leads to: `directory` of the filesystem `filesystem`.
+/// Two mounts can show the same directory, or one inside the other.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MountedDirectory {
+    pub path: PathBuf,
+    /// The platform's identity for the mounted filesystem (Linux: the
+    /// superblock's `major:minor`, shared by all subvolumes of a btrfs).
+    pub filesystem: String,
+    /// `None` when the filesystem does not say which directory it is.
+    pub directory: Option<PathBuf>,
+}
+
 /// Backing block-device characteristics for a path, used to size writeback limits.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BlockDeviceInfo {
@@ -453,6 +465,13 @@ pub trait Platform: Send + Sync {
         Ok(None)
     }
     fn mount_points(&self) -> Result<Vec<MountPoint>>;
+    /// The directory each reachable mount shows, read fresh and without
+    /// touching the mounted filesystems. `None` where the platform does not
+    /// say, or its answer is incomplete: then nothing may be concluded about
+    /// two paths being different ground.
+    fn mounted_directories(&self) -> Option<Vec<MountedDirectory>> {
+        None
+    }
     /// Identify only the filesystem owning this path. Native implementations
     /// must not probe or resolve unrelated mounts: one unavailable volume must
     /// not delay observations of every healthy filesystem.

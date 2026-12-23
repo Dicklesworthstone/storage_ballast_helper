@@ -115,6 +115,7 @@ use crate::platform::types::{
     FullDiskAccessState, FullDiskAccessStatus, MemoryPressure, MemoryPressureCallback,
     MemoryPressureLevel,
 };
+use crate::scanner::coverage::Hold;
 use crate::scanner::deletion::{
     DeletionConfig, DeletionExecutor, DeletionMode, DeletionPlan, DeletionReport, FreedBasis,
     SkipReason, retain_planning_write_access,
@@ -149,9 +150,9 @@ use crate::scanner::scoring::{
     ScoringEngine, cache_redeletion_counts, is_warm_cache,
 };
 use crate::scanner::walker::{
-    ActiveReferenceIndex, ActiveReferenceScanConfig, DirectoryWalker, FsIdentity, TreeAge,
-    WalkDispatchCursor, WalkEntry, WalkStream, WalkerConfig, collect_active_reference_index_cached,
-    collect_open_path_ancestors_shared,
+    ActiveReferenceIndex, ActiveReferenceScanConfig, Below, DirectoryWalker, FsIdentity, TreeAge,
+    WalkDispatchCursor, WalkEntry, WalkGaps, WalkStream, WalkerConfig,
+    collect_active_reference_index_cached, collect_open_path_ancestors_shared,
 };
 
 #[path = "quarantine_worker.rs"]
@@ -16252,61 +16253,53 @@ impl ScanSafety {
     /// The recursive walker does not score roots, Git projects or unclassified
     /// directories. Prove that ancestry before sending a pruned unit early.
     fn isolated_opaque(&mut self, path: &Path, patterns: &ArtifactPatternRegistry) -> bool {
-        let Some(root) = self
-            .coverage
-            .isolated_roots
-            .iter()
-            .find(|root| path.starts_with(root))
-        else {
+        // Roots can nest: the folders between them need the same proof.
+        let Some(root) = self.coverage.isolated_scope(path) else {
             return false;
         };
-        path != root
-            && path
-                .ancestors()
-                .skip(1)
-                .take_while(|parent| *parent != root)
-                .all(|parent| {
-                    *self
-                        .unclassified_parents
-                        .entry(parent.to_owned())
-                        .or_insert_with(|| {
-                            // Reuse the walk's structural evidence only from a completely
-                            // enumerated parent. Wide or unreadable parents wait for EOF.
-                            const MAX_PARENT_NAMES: usize = 256;
-                            if parent.join(".git").exists() {
-                                return true;
+        path.ancestors()
+            .skip(1)
+            .take_while(|parent| *parent != root)
+            .all(|parent| {
+                *self
+                    .unclassified_parents
+                    .entry(parent.to_owned())
+                    .or_insert_with(|| {
+                        // Reuse the walk's structural evidence only from a completely
+                        // enumerated parent. Wide or unreadable parents wait for EOF.
+                        const MAX_PARENT_NAMES: usize = 256;
+                        if parent.join(".git").exists() {
+                            return true;
+                        }
+                        let Ok(listing) = std::fs::read_dir(parent) else {
+                            return false;
+                        };
+                        let Ok(names) = listing
+                            .take(MAX_PARENT_NAMES + 1)
+                            .map(|entry| entry.map(|entry| entry.file_name()))
+                            .collect::<std::io::Result<Vec<_>>>()
+                        else {
+                            return false;
+                        };
+                        if names.len() > MAX_PARENT_NAMES {
+                            return false;
+                        }
+                        match crate::scanner::patterns::classify_opaque_tree_at(parent) {
+                            Some(opaque) => opaque.disposition == OpaqueTreeDisposition::SignalOnly,
+                            None => {
+                                patterns
+                                    .classify(
+                                        parent,
+                                        crate::scanner::walker::signals_from_children(
+                                            names, parent,
+                                        ),
+                                    )
+                                    .category
+                                    == crate::scanner::patterns::ArtifactCategory::Unknown
                             }
-                            let Ok(listing) = std::fs::read_dir(parent) else {
-                                return false;
-                            };
-                            let Ok(names) = listing
-                                .take(MAX_PARENT_NAMES + 1)
-                                .map(|entry| entry.map(|entry| entry.file_name()))
-                                .collect::<std::io::Result<Vec<_>>>()
-                            else {
-                                return false;
-                            };
-                            if names.len() > MAX_PARENT_NAMES {
-                                return false;
-                            }
-                            match crate::scanner::patterns::classify_opaque_tree_at(parent) {
-                                Some(opaque) => {
-                                    opaque.disposition == OpaqueTreeDisposition::SignalOnly
-                                }
-                                None => {
-                                    patterns
-                                        .classify(
-                                            parent,
-                                            crate::scanner::walker::signals_from_children(
-                                                names, parent,
-                                            ),
-                                        )
-                                        .category
-                                        == crate::scanner::patterns::ArtifactCategory::Unknown
-                                }
-                            }
-                        })
-                })
+                        }
+                    })
+            })
     }
 
     fn admit(&self, rows: &mut Vec<CandidacyScore>, index: Option<&ScannerCandidateIndex>) {
@@ -16349,24 +16342,81 @@ impl ScanSafety {
         }
     }
 
+    /// Move the folders this pass knows enough about from `pending` to
+    /// `ready`. `gaps` is what the walk left unseen, `None` while a worker may
+    /// still be at work.
     fn release_covered(
         &self,
         ready: &mut Vec<CandidacyScore>,
         pending: Vec<CandidacyScore>,
-        unfinished: Option<&[PathBuf]>,
-        popped: Option<&Path>,
-    ) {
-        let Some(unfinished) = unfinished else { return };
-        if unfinished.is_empty() && popped.is_none() {
-            ready.extend(pending);
-            return;
+        gaps: Option<&WalkGaps>,
+    ) -> HeldBack {
+        let mut held = HeldBack::default();
+        let check = gaps.map(|gaps| self.coverage.check(gaps));
+        for row in pending {
+            let reason = check.as_ref().map_or(Some(None), |check| {
+                check.hold(&row.path, row.identity).map(Some)
+            });
+            match reason {
+                None => ready.push(row),
+                Some(reason) => held.note(&row, reason),
+            }
         }
+        held
+    }
+}
 
-        ready.extend(
-            pending
-                .into_iter()
-                .filter(self.coverage.covered(unfinished, popped)),
-        );
+/// Deletable folders a pass kept because it had not seen enough around them.
+/// Until v0.9.8 it dropped them without a word. On 18 hosts, 62 to 98 % of
+/// the passes that had found something to delete sent nothing (bd-brq6).
+#[derive(Debug, Default, PartialEq, Eq)]
+struct HeldBack {
+    /// Folders kept for unseen ground inside them.
+    incomplete: Vec<PathBuf>,
+    bytes: u64,
+    /// Per reason, how many folders and what an operator can look at.
+    reasons: BTreeMap<&'static str, (usize, String)>,
+}
+
+impl HeldBack {
+    fn note(&mut self, row: &CandidacyScore, reason: Option<Hold<'_>>) {
+        self.bytes = self.bytes.saturating_add(row.size_bytes);
+        let (reason, place) = match reason {
+            None => ("wait because the walk had not stopped", None),
+            Some(Hold::Contains(gap)) => {
+                self.incomplete.push(row.path.clone());
+                ("contain ground this pass did not see", Some(gap))
+            }
+            Some(Hold::Inside(gap)) => (
+                "lie in a folder this pass knows too little about",
+                Some(gap),
+            ),
+            Some(Hold::Alias) => ("may also be reachable under another path", None),
+        };
+        let (count, _) = self.reasons.entry(reason).or_insert_with(|| {
+            let folder = row.path.display();
+            let example = place.map_or_else(
+                || folder.to_string(),
+                |place| format!("{folder}: {}", place.display()),
+            );
+            (0, example)
+        });
+        *count += 1;
+    }
+
+    fn summary(&self) -> Option<String> {
+        let folders: usize = self.reasons.values().map(|(count, _)| count).sum();
+        (folders > 0).then(|| {
+            format!(
+                "held back {folders} deletable folder(s), {} MiB: {}",
+                self.bytes >> 20,
+                self.reasons
+                    .iter()
+                    .map(|(reason, (count, example))| format!("{count} {reason} ({example})"))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            )
+        })
     }
 }
 
@@ -17344,8 +17394,8 @@ impl VisitedDirectories for HashSet<PathBuf> {
 /// cleanup candidates on the previous pass.
 ///
 /// After a scan that timed out, directories that were visited but yielded no
-/// classified artifacts are cached as "barren". On the next scan, these are
-/// injected into the walker's excluded_paths so it skips them, effectively
+/// classified artifacts are cached as "barren". The next scan's walker does
+/// not enter them ([`DirectoryWalker::with_known_empty`]), effectively
 /// resuming from where the previous scan left off.
 ///
 /// Entries expire after `ttl` to allow re-discovery when new artifacts appear.
@@ -17356,8 +17406,18 @@ struct ScanCursor {
     ttl: Duration,
     /// Maximum entries to cache (prevents unbounded growth on huge trees).
     max_entries: usize,
+    /// Folders [`Self::reopen`] has asked a fresh look for.
+    looks: HashMap<PathBuf, FreshLook>,
     /// Traversal settings under which the cached ground was examined.
     discovery_config: Option<ScannerConfig>,
+}
+
+struct FreshLook {
+    since: Instant,
+    /// How many looks the folder has been given.
+    count: u32,
+    /// No pass has come to the folder since the last of them was given.
+    waiting: bool,
 }
 
 impl ScanCursor {
@@ -17366,6 +17426,7 @@ impl ScanCursor {
             barren_dirs: HashMap::new(),
             ttl: BARREN_HINT_TTL,
             max_entries: 50_000,
+            looks: HashMap::new(),
             discovery_config: None,
         }
     }
@@ -17387,6 +17448,7 @@ impl ScanCursor {
         });
         if !same_coverage {
             self.barren_dirs.clear();
+            self.looks.clear();
             self.discovery_config = Some(current.clone());
         }
     }
@@ -17514,6 +17576,69 @@ impl ScanCursor {
         }
     }
 
+    /// Let the next pass that comes to one of these folders see all of it.
+    /// They would be deleted if the walk had, and two of its own limits keep
+    /// it from doing so. On ts2 a folder whose empty subfolders were cached
+    /// stayed for the hints' six hours. On hz4 every folder that goes on past
+    /// the depth limit stayed for good (bd-brq6).
+    ///
+    /// The hints are what spreads a sweep over several passes, so this has two
+    /// limits. A folder with more hints than one pass should spend on it keeps
+    /// them, and so does one that stayed behind after `MAX_LOOKS` fresh looks:
+    /// something else holds it, such as another disk mounted inside.
+    fn reopen(&mut self, folders: &[PathBuf], visited: &impl VisitedDirectories) {
+        const MAX_REVISITED: usize = 4_096;
+        const MAX_LOOKS: u32 = 3;
+        let now = Instant::now();
+        self.looks
+            .retain(|_, look| now.duration_since(look.since) < self.ttl);
+        for (folder, look) in &mut self.looks {
+            look.waiting &= !visited.visited_dir(folder);
+        }
+        if folders.is_empty() {
+            return;
+        }
+        if self.looks.len() > self.max_entries {
+            self.looks.clear();
+        }
+        let mut hints: HashMap<&Path, usize> =
+            folders.iter().map(|folder| (folder.as_path(), 0)).collect();
+        for hint in self.barren_dirs.keys() {
+            for folder in hint.ancestors() {
+                if let Some(count) = hints.get_mut(folder) {
+                    *count += 1;
+                }
+            }
+        }
+        hints.retain(|folder, count| {
+            if *count > MAX_REVISITED {
+                return false;
+            }
+            let look = self.looks.entry(folder.to_path_buf()).or_insert(FreshLook {
+                since: now,
+                count: 0,
+                waiting: false,
+            });
+            if !look.waiting {
+                look.count += 1;
+                look.waiting = look.count <= MAX_LOOKS;
+            }
+            look.waiting
+        });
+        self.barren_dirs
+            .retain(|hint, _| !hint.ancestors().any(|folder| hints.contains_key(folder)));
+    }
+
+    /// The folders that wait for their fresh look, for
+    /// [`DirectoryWalker::with_whole_folders`].
+    fn whole_folders(&self) -> HashSet<PathBuf> {
+        self.looks
+            .iter()
+            .filter(|(_, look)| look.waiting)
+            .map(|(folder, _)| folder.clone())
+            .collect()
+    }
+
     /// Retire progress only where a recursive walk proved coverage. A small
     /// completed root must not restart a larger root's budgeted sweep. Hints
     /// overlapping a completed dirty subtree are removed too, so an ancestor
@@ -17611,6 +17736,8 @@ impl MaintenanceKeepLog {
 #[allow(clippy::too_many_arguments)]
 fn start_recursive_walk(
     mut config: WalkerConfig,
+    known_empty: HashSet<PathBuf>,
+    whole_folders: HashSet<PathBuf>,
     protection: ProtectionRegistry,
     heartbeat: &Arc<ThreadHeartbeat>,
     request: &ScanRequest,
@@ -17649,6 +17776,8 @@ fn start_recursive_walk(
     // read it later (bd-gh0x).
     let walker = DirectoryWalker::new(config, protection)
         .without_file_sizes()
+        .with_known_empty(known_empty)
+        .with_whole_folders(whole_folders)
         .with_heartbeat({
             let heartbeat = Arc::clone(heartbeat);
             move || heartbeat.beat()
@@ -19508,27 +19637,22 @@ fn scanner_thread_main(
                 current_scanner_config.parallelism
             },
             opaque_pruning: scanner_opaque_pruning,
-            excluded_paths: {
-                let mut excluded: HashSet<PathBuf> = current_scanner_config
-                    .excluded_paths
-                    .iter()
-                    .cloned()
-                    .collect();
-                // Merge barren directories from the incremental scan cursor.
-                // These are subtrees that yielded zero candidates on a prior
-                // timed-out pass — skipping them lets the walker explore new
-                // territory instead of re-walking known-empty subtrees.
-                let barren = scan_cursor.exclusions_for_request(&request);
-                if !barren.is_empty() {
-                    eprintln!(
-                        "[SBH-SCANNER] incremental cursor: skipping {} barren dirs from prior pass",
-                        barren.len()
-                    );
-                }
-                excluded.extend(barren);
-                excluded
-            },
+            excluded_paths: current_scanner_config
+                .excluded_paths
+                .iter()
+                .cloned()
+                .collect(),
         };
+        // Barren directories from the incremental scan cursor yielded zero
+        // candidates on a prior timed-out pass — skipping them lets the walker
+        // explore new territory instead of re-walking known-empty subtrees.
+        let barren = scan_cursor.exclusions_for_request(&request);
+        if !barren.is_empty() {
+            eprintln!(
+                "[SBH-SCANNER] incremental cursor: skipping {} barren dirs from prior pass",
+                barren.len()
+            );
+        }
 
         carried_verdicts = protection.verdict_cache_snapshot();
 
@@ -19564,6 +19688,8 @@ fn scanner_thread_main(
         } else if request.catalog_roots.is_empty() {
             match start_recursive_walk(
                 walker_config,
+                barren,
+                scan_cursor.whole_folders(),
                 protection,
                 heartbeat,
                 &request,
@@ -19890,6 +20016,13 @@ fn scanner_thread_main(
             mark_visibility_gap(&mut input, visibility_gap);
 
             let mut score = engine.score_candidate(&input, request.urgency);
+            // The walk goes past its depth limit only to finish a folder the
+            // last pass held. What it finds there counts for or against that
+            // folder and is no candidate of its own.
+            if entry.depth > current_scanner_config.max_depth {
+                scan_safety.observe_walk_verdict(&entry.path, identity, score.vetoed);
+                continue;
+            }
             if score.decision.action == crate::scanner::scoring::DecisionAction::Delete
                 && !score.vetoed
                 && entry.metadata.is_dir
@@ -20163,7 +20296,6 @@ fn scanner_thread_main(
             scan_timed_out = true;
             walk_stop = Some(PassStop::PolicyChanged);
         }
-        let omissions = rx.omitted_scopes();
         let mut walk_stopped = false;
         let mut completed_walk = None;
         let mut partial_walk = None;
@@ -20177,27 +20309,31 @@ fn scanner_thread_main(
             // EOF means every sender has exited, so collecting its final
             // coverage receipt cannot wait. A directory-window stop or other
             // recorded unfinished subtree still keeps the event work pending.
-            let unfinished = rx.unfinished_after_cancel(Duration::ZERO);
-            walk_stopped = unfinished.is_some();
-            completed_walk = unfinished;
+            completed_walk = rx.gaps_after_cancel(Duration::ZERO);
+            walk_stopped = completed_walk.is_some();
         } else if scan_timed_out || uses_dispatch_cursor {
             // Byte-target and shutdown stops also owe final consumer
             // receipts before their dispatch priority can be checkpointed.
             // Draining loses unconsumed results; it never acknowledges them.
             cancel_token.store(true, Ordering::Relaxed);
-            let unfinished = rx.unfinished_after_cancel(WALK_STOP_WAIT);
-            walk_stopped = unfinished.is_some();
-            for path in unfinished.iter().flatten() {
-                mark_non_barren(&mut non_barren_dirs, path);
-            }
-            if unfinished.is_none() {
+            partial_walk = rx.gaps_after_cancel(WALK_STOP_WAIT);
+            walk_stopped = partial_walk.is_some();
+            if let Some(gaps) = &mut partial_walk {
+                for path in gaps.unfinished_paths() {
+                    mark_non_barren(&mut non_barren_dirs, &path);
+                }
+                // An entry taken from the stream but not scored to the end is
+                // unseen as well; its own verdict may be a veto.
+                if let Some(entry) = &unprocessed_entry {
+                    gaps.leave_unfinished(entry, Below::Unknown);
+                }
+            } else {
                 eprintln!(
                     "[SBH-SCANNER] walker threads still running {}s after the stop; \
                      the scan cursor caches nothing from this pass",
                     WALK_STOP_WAIT.as_secs()
                 );
             }
-            partial_walk = unfinished;
         }
 
         // Only the final consumer receipt includes unread batches, worker-owned
@@ -20236,20 +20372,19 @@ fn scanner_thread_main(
                 awaiting_coverage.push(hint);
             }
         }
+        let mut incomplete_candidates = Vec::new();
         if catalog_complete {
             scored.append(&mut awaiting_coverage);
-        } else if prewalk_stop.is_none()
-            && let Some(unfinished) = completed_walk.as_ref().or(partial_walk.as_ref())
-            && let Some(omitted) = omissions.lock().as_ref()
-        {
-            let mut gaps = unfinished.clone();
-            gaps.extend(omitted.iter().cloned());
-            scan_safety.release_covered(
+        } else if prewalk_stop.is_none() {
+            let held = scan_safety.release_covered(
                 &mut scored,
                 awaiting_coverage,
-                Some(&gaps),
-                unprocessed_entry.as_deref(),
+                completed_walk.as_ref().or(partial_walk.as_ref()),
             );
+            if let Some(summary) = held.summary() {
+                eprintln!("[SBH-SCANNER] {summary}");
+            }
+            incomplete_candidates = held.incomplete;
         }
         scan_safety.admit(&mut scored, scanner_index.as_ref());
 
@@ -20273,7 +20408,10 @@ fn scanner_thread_main(
             &mut pending_event_invalidation,
             &active_scan_paths,
             &mut root_stats_map,
-            completed_walk.as_deref(),
+            completed_walk
+                .as_ref()
+                .map(WalkGaps::unfinished_paths)
+                .as_deref(),
             Instant::now(),
         ) == Some(PassStop::PolicyChanged);
         if permission_withdrawn {
@@ -20353,6 +20491,7 @@ fn scanner_thread_main(
             scan_timed_out && walk_stopped && !permission_withdrawn,
         );
         drop(non_barren_dirs);
+        scan_cursor.reopen(&incomplete_candidates, &scan_safety);
         scan_cursor.complete_scopes(
             root_stats_map
                 .values()
@@ -46284,6 +46423,7 @@ mod tests {
                 .collect(),
             ttl: Duration::from_mins(30),
             max_entries,
+            looks: HashMap::new(),
             discovery_config: None,
         }
     }
@@ -46380,12 +46520,10 @@ mod tests {
             ..ScannerConfig::default()
         };
         let walk = |config: &ScannerConfig, cursor: &ScanCursor| -> HashSet<PathBuf> {
-            let mut excluded_paths = cursor.barren_exclusions();
-            excluded_paths.extend(config.excluded_paths.iter().cloned());
             DirectoryWalker::new(
                 WalkerConfig {
                     root_paths: config.root_paths.clone(),
-                    excluded_paths,
+                    excluded_paths: config.excluded_paths.iter().cloned().collect(),
                     max_depth: config.max_depth,
                     follow_symlinks: config.follow_symlinks,
                     cross_devices: config.cross_devices,
@@ -46394,6 +46532,7 @@ mod tests {
                 },
                 ProtectionRegistry::marker_only(),
             )
+            .with_known_empty(cursor.barren_exclusions())
             .walk()
             .unwrap()
             .into_iter()
@@ -46488,7 +46627,7 @@ mod tests {
         }
         std::fs::create_dir_all(target.join("debug")).unwrap();
         std::fs::create_dir_all(small.join("empty")).unwrap();
-        let walker = |root: &Path, excluded_paths| {
+        let walker = |root: &Path, known_empty| {
             DirectoryWalker::new(
                 WalkerConfig {
                     root_paths: vec![root.to_path_buf()],
@@ -46496,11 +46635,12 @@ mod tests {
                     follow_symlinks: false,
                     cross_devices: false,
                     parallelism: 1,
-                    excluded_paths,
+                    excluded_paths: HashSet::new(),
                     opaque_pruning: false,
                 },
                 ProtectionRegistry::marker_only(),
             )
+            .with_known_empty(known_empty)
         };
 
         // Model the first slice's covered ground with a real parent-rooted
@@ -46601,11 +46741,12 @@ mod tests {
                     follow_symlinks: false,
                     cross_devices: false,
                     parallelism: 1,
-                    excluded_paths: cursor.barren_exclusions(),
+                    excluded_paths: HashSet::new(),
                     opaque_pruning: false,
                 },
                 ProtectionRegistry::marker_only(),
             )
+            .with_known_empty(cursor.barren_exclusions())
             .walk()
             .unwrap()
             .into_iter()
@@ -46696,19 +46837,18 @@ mod tests {
         }
         let deep = root.join("t5/m1/target");
         std::fs::create_dir_all(&deep).unwrap();
-        let config = |excluded: HashSet<PathBuf>| WalkerConfig {
+        let config = WalkerConfig {
             root_paths: vec![root.to_path_buf()],
             max_depth: 10,
             follow_symlinks: false,
             cross_devices: false,
             parallelism: 1,
-            excluded_paths: excluded,
+            excluded_paths: HashSet::new(),
             opaque_pruning: false,
         };
 
         // Pass 1 stops after the eight top-level directories.
-        let walker =
-            DirectoryWalker::new(config(HashSet::new()), ProtectionRegistry::marker_only());
+        let walker = DirectoryWalker::new(config.clone(), ProtectionRegistry::marker_only());
         let cancel = walker.cancel_token();
         let mut stream = walker.stream().unwrap();
         let visited: HashSet<PathBuf> = stream.by_ref().take(8).map(|entry| entry.path).collect();
@@ -46724,15 +46864,13 @@ mod tests {
         old_rule.update(&visited, &HashSet::new(), true);
 
         let second_pass = |cursor: &ScanCursor| -> Vec<PathBuf> {
-            DirectoryWalker::new(
-                config(cursor.barren_exclusions()),
-                ProtectionRegistry::marker_only(),
-            )
-            .walk()
-            .unwrap()
-            .into_iter()
-            .map(|entry| entry.path)
-            .collect()
+            DirectoryWalker::new(config.clone(), ProtectionRegistry::marker_only())
+                .with_known_empty(cursor.barren_exclusions())
+                .walk()
+                .unwrap()
+                .into_iter()
+                .map(|entry| entry.path)
+                .collect()
         };
         assert!(second_pass(&cursor).contains(&deep));
         assert!(!second_pass(&old_rule).contains(&deep));
@@ -46750,18 +46888,17 @@ mod tests {
         let empty = root.join("empty");
         std::fs::create_dir_all(&target).unwrap();
         std::fs::create_dir_all(&empty).unwrap();
-        let config = |excluded: HashSet<PathBuf>| WalkerConfig {
-            root_paths: vec![root.clone()],
+        let config = WalkerConfig {
+            root_paths: vec![root],
             max_depth: 10,
             follow_symlinks: false,
             cross_devices: false,
             parallelism: 1,
-            excluded_paths: excluded,
+            excluded_paths: HashSet::new(),
             opaque_pruning: false,
         };
 
-        let walker =
-            DirectoryWalker::new(config(HashSet::new()), ProtectionRegistry::marker_only());
+        let walker = DirectoryWalker::new(config.clone(), ProtectionRegistry::marker_only());
         let cancel = walker.cancel_token();
         let mut stream = walker.stream().unwrap();
         // One worker emits both root children before the nested target. The
@@ -46795,15 +46932,13 @@ mod tests {
         assert!(old_cursor.barren_exclusions().contains(&project));
 
         let second_pass = |cursor: &ScanCursor| -> Vec<PathBuf> {
-            DirectoryWalker::new(
-                config(cursor.barren_exclusions()),
-                ProtectionRegistry::marker_only(),
-            )
-            .walk()
-            .unwrap()
-            .into_iter()
-            .map(|entry| entry.path)
-            .collect()
+            DirectoryWalker::new(config.clone(), ProtectionRegistry::marker_only())
+                .with_known_empty(cursor.barren_exclusions())
+                .walk()
+                .unwrap()
+                .into_iter()
+                .map(|entry| entry.path)
+                .collect()
         };
         assert!(!second_pass(&old_cursor).contains(&target));
         assert!(second_pass(&cursor).contains(&target));
@@ -46831,6 +46966,89 @@ mod tests {
                 "a dir with candidates is never barren"
             );
         }
+    }
+
+    /// bd-brq6: a barren hint keeps the walk out of an empty subfolder, and
+    /// that kept the deletable folder around it for as long as the hint
+    /// lasted.
+    #[test]
+    fn scan_cursor_reopens_a_deletable_folder_with_barren_hints_in_it() {
+        let mut cursor = scan_cursor(
+            50_000,
+            &[
+                ("/r/old/empty", 1),
+                ("/r/old/sub/empty", 2),
+                ("/r/older/empty", 3),
+                ("/r/huge/inner/empty", 1),
+                ("/r/elsewhere", 1),
+            ],
+        );
+        // More hints than one pass should walk again for one folder.
+        for index in 0..4_096 {
+            cursor
+                .barren_dirs
+                .insert(PathBuf::from(format!("/r/huge/{index}")), Instant::now());
+        }
+        cursor.reopen(&[], &path_set(&[]));
+        assert_eq!(cursor.barren_dirs.len(), 5 + 4_096);
+        assert_eq!(cursor.whole_folders(), path_set(&[]));
+
+        cursor.reopen(
+            &[
+                "/r/old".into(),
+                "/r/huge".into(),
+                "/r/huge/inner".into(),
+                "/r/no-hints".into(),
+            ],
+            &path_set(&["/r/old", "/r/huge", "/r/huge/inner", "/r/no-hints"]),
+        );
+        // Without a hint in it, the depth limit may be what holds a folder.
+        assert_eq!(
+            cursor.whole_folders(),
+            path_set(&["/r/old", "/r/huge/inner", "/r/no-hints"])
+        );
+        let left = cursor.barren_exclusions();
+        assert!(!left.iter().any(|dir| dir.starts_with("/r/old")));
+        assert!(!left.contains(Path::new("/r/huge/inner/empty")));
+        assert!(left.contains(Path::new("/r/older/empty")));
+        assert!(left.contains(Path::new("/r/elsewhere")));
+        assert_eq!(left.len(), 2 + 4_096);
+
+        // A pass that did not come to a folder has not used up its look.
+        for _ in 0..5 {
+            cursor.reopen(&["/r/old".into()], &path_set(&["/r/elsewhere"]));
+            cursor.reopen(&[], &path_set(&[]));
+            assert_eq!(cursor.whole_folders().len(), 3);
+        }
+
+        // Something else holds the folder: another disk mounted inside, say.
+        // It must not be walked afresh in every second pass for that.
+        let hint = PathBuf::from("/r/old/empty");
+        for look in 2..=6 {
+            cursor.barren_dirs.insert(hint.clone(), Instant::now());
+            cursor.reopen(&["/r/old".into()], &path_set(&["/r/old"]));
+            assert_eq!(cursor.barren_dirs.contains_key(&hint), look > 3, "{look}");
+            assert_eq!(
+                cursor.whole_folders().contains(Path::new("/r/old")),
+                look <= 3,
+                "{look}"
+            );
+        }
+        // A folder held for the first time still gets its look.
+        cursor.reopen(&["/r/older".into()], &path_set(&["/r/old"]));
+        assert!(!cursor.barren_dirs.contains_key(Path::new("/r/older/empty")));
+        // One that a pass has seen and no longer holds needs no other.
+        cursor.reopen(&[], &path_set(&["/r/no-hints"]));
+        assert_eq!(
+            cursor.whole_folders(),
+            path_set(&["/r/older", "/r/huge/inner"])
+        );
+        // Once the hints' lifetime is over, each folder starts again.
+        cursor.ttl = Duration::ZERO;
+        cursor.reopen(&["/r/old".into()], &path_set(&[]));
+        assert_eq!(cursor.whole_folders(), path_set(&["/r/old"]));
+        cursor.reconfigure(&ScannerConfig::default());
+        assert_eq!(cursor.whole_folders(), path_set(&[]));
     }
 
     #[test]
@@ -50220,73 +50438,81 @@ mod tests {
         assert!(log.contains("catalog scan: 1 root(s) probed, 1 skipped as recently used"));
     }
 
+    /// Stops the recursive walk at a chosen place. A candidate deeper than the
+    /// priority pre-scan can reach is met only once the broad walk is running;
+    /// while `armed`, its active-reference probe publishes a restrictive
+    /// posture.
+    struct RestrictDuringReferences {
+        base: MockPlatform,
+        executor_config: Arc<SharedExecutorConfig>,
+        armed: Arc<AtomicBool>,
+    }
+
+    impl Platform for RestrictDuringReferences {
+        fn name(&self) -> &'static str {
+            self.base.name()
+        }
+
+        fn fs_stats(&self, path: &Path) -> Result<crate::platform::pal::FsStats> {
+            self.base.fs_stats(path)
+        }
+
+        fn mount_points(&self) -> Result<Vec<crate::platform::pal::MountPoint>> {
+            self.base.mount_points()
+        }
+
+        fn is_ram_backed(&self, path: &Path) -> Result<bool> {
+            self.base.is_ram_backed(path)
+        }
+
+        fn default_paths(&self) -> crate::platform::pal::PlatformPaths {
+            self.base.default_paths()
+        }
+
+        fn memory_info(&self) -> Result<MemoryInfo> {
+            self.base.memory_info()
+        }
+
+        fn service_manager(&self) -> Box<dyn crate::platform::pal::ServiceManager> {
+            self.base.service_manager()
+        }
+
+        fn process_list_without_command_lines(
+            &self,
+        ) -> Result<Vec<crate::platform::types::ProcessInfo>> {
+            if self.armed.swap(false, Ordering::Relaxed) {
+                self.executor_config
+                    .set_scan_posture(ScanAggressiveness::DefiniteOnly);
+            }
+            self.base.process_list_without_command_lines()
+        }
+
+        fn open_files_under_roots(
+            &self,
+            roots: &[PathBuf],
+        ) -> Result<crate::platform::types::OpenFilesResult> {
+            self.base.open_files_under_roots(roots)
+        }
+
+        fn executables_under_roots(
+            &self,
+            roots: &[PathBuf],
+        ) -> Result<crate::platform::types::ExecutablesResult> {
+            self.base.executables_under_roots(roots)
+        }
+
+        fn mmap_regions_under_roots(
+            &self,
+            roots: &[PathBuf],
+        ) -> Result<Vec<crate::platform::types::MappedRegion>> {
+            self.base.mmap_regions_under_roots(roots)
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     #[allow(clippy::too_many_lines)]
     fn scanner_cancels_recursive_discovery_when_memory_posture_changes_mid_pass() {
-        use crate::platform::pal::{FsStats, MountPoint, PlatformPaths, ServiceManager};
-        use crate::platform::types::{
-            ExecutablesResult, MappedRegion, OpenFilesResult, ProcessInfo,
-        };
-
-        struct RestrictDuringReferences {
-            base: MockPlatform,
-            executor_config: Arc<SharedExecutorConfig>,
-            triggered: Arc<AtomicBool>,
-        }
-
-        impl Platform for RestrictDuringReferences {
-            fn name(&self) -> &'static str {
-                self.base.name()
-            }
-
-            fn fs_stats(&self, path: &Path) -> Result<FsStats> {
-                self.base.fs_stats(path)
-            }
-
-            fn mount_points(&self) -> Result<Vec<MountPoint>> {
-                self.base.mount_points()
-            }
-
-            fn is_ram_backed(&self, path: &Path) -> Result<bool> {
-                self.base.is_ram_backed(path)
-            }
-
-            fn default_paths(&self) -> PlatformPaths {
-                self.base.default_paths()
-            }
-
-            fn memory_info(&self) -> Result<MemoryInfo> {
-                self.base.memory_info()
-            }
-
-            fn service_manager(&self) -> Box<dyn ServiceManager> {
-                self.base.service_manager()
-            }
-
-            fn process_list_without_command_lines(&self) -> Result<Vec<ProcessInfo>> {
-                // This candidate is deeper than the priority pre-scan can
-                // reach. The broad walker is already running when its first
-                // active-reference probe publishes a restrictive posture.
-                self.executor_config
-                    .set_scan_posture(ScanAggressiveness::DefiniteOnly);
-                self.triggered.store(true, Ordering::Relaxed);
-                self.base.process_list_without_command_lines()
-            }
-
-            fn open_files_under_roots(&self, roots: &[PathBuf]) -> Result<OpenFilesResult> {
-                self.base.open_files_under_roots(roots)
-            }
-
-            fn executables_under_roots(&self, roots: &[PathBuf]) -> Result<ExecutablesResult> {
-                self.base.executables_under_roots(roots)
-            }
-
-            fn mmap_regions_under_roots(&self, roots: &[PathBuf]) -> Result<Vec<MappedRegion>> {
-                self.base.mmap_regions_under_roots(roots)
-            }
-        }
-
         let temp = temp_root_scratch_dir();
         let root = temp.path().join("scan-root");
         let project = root.join("deep/one/two/three");
@@ -50327,11 +50553,11 @@ mod tests {
         ));
         executor_config.set_min_certainty(ArtifactCertainty::Definite);
         executor_config.set_scan_posture(ScanAggressiveness::Normal);
-        let triggered = Arc::new(AtomicBool::new(false));
+        let armed = Arc::new(AtomicBool::new(true));
         let platform: Arc<dyn Platform> = Arc::new(RestrictDuringReferences {
             base: MockPlatform::healthy(),
             executor_config: Arc::clone(&executor_config),
-            triggered: Arc::clone(&triggered),
+            armed: Arc::clone(&armed),
         });
         let log_path = temp.path().join("activity.jsonl");
         let (logger, logger_join) = spawn_logger(DualLoggerConfig {
@@ -50382,7 +50608,7 @@ mod tests {
         logger_join.join().unwrap();
 
         assert!(
-            triggered.load(Ordering::Relaxed),
+            !armed.load(Ordering::Relaxed),
             "the deep candidate must reach the real walker's reference probe",
         );
         let report = report_rx
@@ -52001,6 +52227,8 @@ mod tests {
                     excluded_paths: HashSet::new(),
                     opaque_pruning: false,
                 },
+                HashSet::new(),
+                HashSet::new(),
                 ProtectionRegistry::marker_only(),
                 &heartbeat,
                 &request,
@@ -52089,6 +52317,8 @@ mod tests {
             }
             let (mut stream, _, stop) = start_recursive_walk(
                 config(),
+                HashSet::new(),
+                HashSet::new(),
                 ProtectionRegistry::marker_only(),
                 &heartbeat,
                 &request,
@@ -52121,6 +52351,8 @@ mod tests {
         assert!(
             start_recursive_walk(
                 invalid,
+                HashSet::new(),
+                HashSet::new(),
                 ProtectionRegistry::marker_only(),
                 &heartbeat,
                 &request,
@@ -52133,6 +52365,8 @@ mod tests {
         );
         let (stream, _, stop) = start_recursive_walk(
             config(),
+            HashSet::new(),
+            HashSet::new(),
             ProtectionRegistry::marker_only(),
             &heartbeat,
             &request,
@@ -52185,6 +52419,8 @@ mod tests {
                     excluded_paths: HashSet::new(),
                     opaque_pruning: false,
                 },
+                HashSet::new(),
+                HashSet::new(),
                 ProtectionRegistry::marker_only(),
                 &heartbeat,
                 request,
@@ -52248,6 +52484,8 @@ mod tests {
                 excluded_paths: HashSet::new(),
                 opaque_pruning: false,
             },
+            HashSet::new(),
+            HashSet::new(),
             ProtectionRegistry::marker_only(),
             &heartbeat,
             &request,
@@ -61108,7 +61346,443 @@ cat plan.json
         );
     }
 
+    /// bd-brq6: a pass that runs out of time has seen many folders in full.
+    /// It used to keep them all, because the scan root is still being worked
+    /// on then and counted as unseen (hz4: 366 of 576 empty passes).
     #[test]
+    fn a_stopped_pass_lets_go_of_the_folders_it_has_seen_in_full() {
+        const FOLDERS: usize = 12;
+        const DIRS_EACH: usize = 7;
+        let scratch = temp_root_scratch_dir();
+        let root = scratch.path().join("scan");
+        let folder = |index: usize| root.join(format!("f{index:02}"));
+        for index in 0..FOLDERS {
+            for sub in 0..3 {
+                std::fs::create_dir_all(folder(index).join(format!("s{sub}/leaf"))).unwrap();
+            }
+        }
+        let safety = ScanSafety {
+            coverage: crate::scanner::coverage::RootCoverage {
+                isolated_roots: vec![root.clone()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut let_go_early = 0;
+        for stop_after in 0..=FOLDERS * DIRS_EACH {
+            let walker = DirectoryWalker::new(
+                WalkerConfig {
+                    root_paths: vec![root.clone()],
+                    max_depth: 10,
+                    follow_symlinks: false,
+                    cross_devices: false,
+                    parallelism: 1,
+                    excluded_paths: HashSet::new(),
+                    opaque_pruning: false,
+                },
+                ProtectionRegistry::marker_only(),
+            );
+            let cancel = walker.cancel_token();
+            let mut stream = walker.stream().unwrap();
+            let seen: HashSet<PathBuf> = stream
+                .by_ref()
+                .take(stop_after)
+                .map(|entry| entry.path)
+                .collect();
+            cancel.store(true, Ordering::Relaxed);
+            let gaps = stream.gaps_after_cancel(WALK_STOP_WAIT).unwrap();
+            let seen_in = |folder: &Path| seen.iter().filter(|dir| dir.starts_with(folder)).count();
+            let rows = (0..FOLDERS)
+                .map(folder)
+                .filter(|folder| seen.contains(folder))
+                .map(|folder| test_candidate(folder.to_str().unwrap(), 1.0))
+                .collect();
+            let mut ready = Vec::new();
+            safety.release_covered(&mut ready, rows, Some(&gaps));
+            for row in &ready {
+                assert_eq!(
+                    seen_in(&row.path),
+                    DIRS_EACH,
+                    "{} went half seen after {stop_after} entries: {gaps:?}",
+                    row.path.display()
+                );
+            }
+            // The worker may still be busy with the last directory it sent.
+            let seen_in_full = (0..FOLDERS)
+                .filter(|index| seen_in(&folder(*index)) == DIRS_EACH)
+                .count();
+            assert!(
+                ready.len() + 1 >= seen_in_full,
+                "{} of {seen_in_full} folders seen in full went after {stop_after} entries: {gaps:?}",
+                ready.len()
+            );
+            if stop_after < FOLDERS * DIRS_EACH {
+                let_go_early += ready.len();
+            }
+        }
+        assert!(let_go_early > 0, "no stopped pass had a finished folder");
+    }
+
+    /// bd-brq6, through the scanner thread. The first pass sees no reason to
+    /// delete the folder, runs out elsewhere and caches the empty folder in it
+    /// as barren. By the second pass the folder is known to be a cache, but that
+    /// hint keeps the walk from seeing it in full. The third has to look again,
+    /// although no pass finished; it used to wait six hours for that.
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn a_folder_held_for_a_barren_hint_goes_on_the_next_pass() {
+        const REPORT_WAIT: Duration = Duration::from_mins(1);
+        let temp = temp_root_scratch_dir();
+        let root = temp.path().join("scan-root");
+        let project = root.join("deep/one/two/three");
+        let folder = project.join(".tmpAb12Cd");
+        std::fs::create_dir_all(folder.join("empty/leaf")).unwrap();
+        std::fs::write(folder.join("payload"), [0xA5_u8; 8192]).unwrap();
+        // One worker takes the names in turn, so it comes to this one last.
+        let below = project.join("four/five/six");
+        let last = below.join(".tmpEf34Gh");
+        std::fs::create_dir_all(&last).unwrap();
+        std::fs::write(last.join("payload"), [0xA5_u8; 8192]).unwrap();
+        write_cargo_cachedir_tag(&last);
+
+        let mut config = Config::default();
+        config.scanner.engine = ScannerEngineMode::V1;
+        config.scanner.root_paths = vec![root.clone()];
+        config.scanner.parallelism = 1;
+        config.scanner.min_file_age_minutes = 0;
+        config.scanner.active_reference_min_size_bytes = 0;
+        config.scanner.active_reference_cache_ttl_secs = 0;
+        config.scanner.min_rescan_interval_secs = 0;
+        config.scanner.max_scan_duty_cycle_pct = 100;
+        config.scanner.log_truncation.enabled = false;
+        config.scoring.min_score = 0.0;
+        let executor_config = Arc::new(SharedExecutorConfig::new(
+            false,
+            10,
+            &config.scoring,
+            60,
+            3600,
+            false,
+            0,
+        ));
+        let armed = Arc::new(AtomicBool::new(false));
+        let platform: Arc<dyn Platform> = Arc::new(RestrictDuringReferences {
+            base: MockPlatform::healthy_native_root(),
+            executor_config: Arc::clone(&executor_config),
+            armed: Arc::clone(&armed),
+        });
+        let (logger, logger_join) = spawn_logger(DualLoggerConfig {
+            sqlite_path: None,
+            jsonl_config: crate::logger::jsonl::JsonlConfig {
+                path: temp.path().join("activity.jsonl"),
+                fallback_path: None,
+                max_size_bytes: 1_048_576,
+                max_rotated_files: 0,
+                fsync_interval_secs: 0,
+            },
+            channel_capacity: 64,
+            run_id: None,
+        })
+        .unwrap();
+        let shared_scanner = Arc::new(RwLock::new(config.scanner.clone()));
+        let (scan_tx, scan_rx) = bounded::<ScanRequest>(1);
+        let (del_tx, del_rx) = bounded::<DeletionBatch>(16);
+        let (report_tx, report_rx) = bounded::<WorkerReport>(2);
+        let (_feedback_tx, feedback_rx) = bounded::<ScannerIndexFeedback>(1);
+        let (index_path, cursor_path) = scanner_state_paths(temp.path());
+
+        // Whether the pass was cut short, and whether it sent the folder.
+        let passes: Vec<(bool, bool)> = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                scanner_thread_main(
+                    &scan_rx,
+                    &del_tx,
+                    &logger,
+                    &Arc::new(RwLock::new(config.scoring.clone())),
+                    &shared_scanner,
+                    &platform,
+                    &ThreadHeartbeat::new("barren-hint-test"),
+                    &report_tx,
+                    &Arc::new(AtomicBool::new(false)),
+                    &index_path,
+                    &cursor_path,
+                    &feedback_rx,
+                    &Arc::new(Mutex::new(CpuBudget::new(0, Instant::now(), 0.0))),
+                    &executor_config,
+                    &Arc::new(SharedRegret::new(&config)),
+                    None,
+                    &Mutex::new(PolicyEngine::new(PolicyConfig::default())),
+                );
+            });
+            // Owned here, so that a failed expectation ends the scanner too.
+            let scan_tx = scan_tx;
+            (1..=3)
+                .map(|pass| {
+                    if pass == 2 {
+                        std::fs::remove_dir_all(&below).unwrap();
+                        write_cargo_cachedir_tag(&folder);
+                    }
+                    executor_config.set_scan_posture(ScanAggressiveness::Normal);
+                    armed.store(pass < 3, Ordering::Relaxed);
+                    let mut request = event_test_request(vec![root.clone()]);
+                    request.admitted_scanner = Arc::new(shared_scanner.read().clone());
+                    request.pressure_level = PressureLevel::Critical;
+                    request.free_pct = Some(1.0);
+                    request.urgency = 1.0;
+                    scan_tx.send(request).unwrap();
+                    let report = report_rx.recv_timeout(REPORT_WAIT).unwrap();
+                    let WorkerReport::ScanCompleted { timed_out, .. } = report else {
+                        panic!("pass {pass}: {report:?}");
+                    };
+                    let sent = del_rx
+                        .try_iter()
+                        .flat_map(|batch| batch.candidates)
+                        .any(|row| row.path == folder);
+                    (timed_out, sent)
+                })
+                .collect()
+        });
+        logger.shutdown();
+        logger_join.join().unwrap();
+        assert_eq!(passes, [(true, false), (true, false), (false, true)]);
+    }
+
+    /// bd-brq6, through the scanner thread: on hz4 1,659 finished test folders
+    /// lay exactly at the depth limit and went on below it, so no pass ever
+    /// saw all of one. What the second look finds down there can keep the
+    /// folder, and is never deleted by itself.
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn a_folder_that_goes_on_past_the_depth_limit_goes_on_the_next_pass() {
+        const REPORT_WAIT: Duration = Duration::from_mins(1);
+        let temp = temp_root_scratch_dir();
+        let root = temp.path().join("scan-root");
+        let finished = root.join(".tmpAb12Cd");
+        let protected = root.join(".tmpEf34Gh");
+        let project = root.join(".tmpIj56Kl");
+        let sources = root.join(".tmpQr90St");
+        for folder in [
+            finished.join("a/b/c"),
+            protected.join("a/b/c"),
+            project.join("a/b/.tmpMn78Op"),
+            sources.join("a/b/.tmpUv12Wx"),
+        ] {
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("payload"), [0xA5_u8; 8192]).unwrap();
+        }
+        std::fs::write(protected.join("a/b/c/.sbh-protect"), "").unwrap();
+        std::fs::write(sources.join("a/b/.tmpUv12Wx/Cargo.toml"), "[package]\n").unwrap();
+        let repository = project.join("a/b/repository/.git");
+        std::fs::create_dir_all(repository.join("refs")).unwrap();
+        std::fs::create_dir(repository.join("objects")).unwrap();
+        std::fs::write(repository.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+
+        let mut config = Config::default();
+        config.scanner.root_paths = vec![root.clone()];
+        config.scanner.max_depth = 2;
+        config.scanner.parallelism = 1;
+        config.scanner.min_file_age_minutes = 0;
+        config.scanner.active_reference_min_size_bytes = u64::MAX;
+        config.scanner.min_rescan_interval_secs = 0;
+        config.scanner.max_scan_duty_cycle_pct = 100;
+        config.scanner.log_truncation.enabled = false;
+        config.scoring.min_score = 0.0;
+        // The folders are seconds old, which alone would keep them.
+        config.scoring.false_positive_loss = 1.0;
+        let executor_config = Arc::new(SharedExecutorConfig::new(
+            false,
+            10,
+            &config.scoring,
+            60,
+            3600,
+            false,
+            0,
+        ));
+        let platform: Arc<dyn Platform> = Arc::new(MockPlatform::healthy_native_root());
+        let (logger, logger_join) = spawn_logger(DualLoggerConfig {
+            sqlite_path: None,
+            jsonl_config: crate::logger::jsonl::JsonlConfig {
+                path: temp.path().join("activity.jsonl"),
+                fallback_path: None,
+                max_size_bytes: 1_048_576,
+                max_rotated_files: 0,
+                fsync_interval_secs: 0,
+            },
+            channel_capacity: 64,
+            run_id: None,
+        })
+        .unwrap();
+        let (scan_tx, scan_rx) = bounded::<ScanRequest>(1);
+        let (del_tx, del_rx) = bounded::<DeletionBatch>(16);
+        let (report_tx, report_rx) = bounded::<WorkerReport>(2);
+        let (_feedback_tx, feedback_rx) = bounded::<ScannerIndexFeedback>(1);
+        let (index_path, cursor_path) = scanner_state_paths(temp.path());
+
+        let passes: Vec<BTreeSet<PathBuf>> = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                scanner_thread_main(
+                    &scan_rx,
+                    &del_tx,
+                    &logger,
+                    &Arc::new(RwLock::new(config.scoring.clone())),
+                    &Arc::new(RwLock::new(config.scanner.clone())),
+                    &platform,
+                    &ThreadHeartbeat::new("depth-limit-test"),
+                    &report_tx,
+                    &Arc::new(AtomicBool::new(false)),
+                    &index_path,
+                    &cursor_path,
+                    &feedback_rx,
+                    &Arc::new(Mutex::new(CpuBudget::new(0, Instant::now(), 0.0))),
+                    &executor_config,
+                    &Arc::new(SharedRegret::new(&config)),
+                    None,
+                    &Mutex::new(PolicyEngine::new(PolicyConfig::default())),
+                );
+            });
+            // Owned here, so that a failed expectation ends the scanner too.
+            let scan_tx = scan_tx;
+            (1..=3)
+                .map(|pass| {
+                    let mut request = event_test_request(vec![root.clone()]);
+                    request.admitted_scanner = Arc::new(config.scanner.clone());
+                    request.pressure_level = PressureLevel::Critical;
+                    request.free_pct = Some(1.0);
+                    request.urgency = 1.0;
+                    scan_tx.send(request).unwrap();
+                    let report = report_rx.recv_timeout(REPORT_WAIT).unwrap();
+                    let WorkerReport::ScanCompleted { timed_out, .. } = report else {
+                        panic!("pass {pass}: {report:?}");
+                    };
+                    assert!(!timed_out, "pass {pass}");
+                    del_rx
+                        .try_iter()
+                        .flat_map(|batch| batch.candidates.into_iter().map(|row| row.path))
+                        .collect()
+                })
+                .collect()
+        });
+        logger.shutdown();
+        logger_join.join().unwrap();
+        let finished = BTreeSet::from([finished]);
+        assert_eq!(passes[..2], [BTreeSet::new(), finished.clone()]);
+        assert!(passes[2].is_subset(&finished), "{passes:?}");
+    }
+
+    /// bd-brq6, through the scanner thread: `/data/tmp` on ts2 has 73,929
+    /// entries. A pass reads one window of so long a listing, called the scan
+    /// root unseen for the rest, and so kept everything in it, in every pass.
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn a_scan_root_with_more_entries_than_one_window_is_still_cleaned() {
+        let temp = temp_root_scratch_dir();
+        let root = temp.path().join("scan-root");
+        let finished = root.join(".tmpAb12Cd");
+        let too_deep = root.join(".tmpEf34Gh");
+        let protected = root.join(".tmpIj56Kl");
+        std::fs::create_dir_all(&root).unwrap();
+        // Btrfs lists the oldest names first and tmpfs the newest, so the
+        // folders are made in the middle: the first window has to reach them.
+        for index in 0..=crate::scanner::walker::MAX_ENTRIES_PER_DIR {
+            if index == crate::scanner::walker::MAX_ENTRIES_PER_DIR / 2 {
+                for folder in [
+                    finished.join("a/b"),
+                    too_deep.join("a/b/below-max-depth"),
+                    protected.join("a/b"),
+                ] {
+                    std::fs::create_dir_all(&folder).unwrap();
+                    std::fs::write(folder.join("payload"), [0xA5_u8; 8192]).unwrap();
+                }
+                std::fs::write(protected.join("a/.sbh-protect"), "").unwrap();
+            }
+            std::fs::File::create(root.join(format!("log-{index}"))).unwrap();
+        }
+
+        let mut config = Config::default();
+        config.scanner.root_paths = vec![root.clone()];
+        config.scanner.max_depth = 3;
+        config.scanner.parallelism = 1;
+        config.scanner.min_file_age_minutes = 0;
+        config.scanner.active_reference_min_size_bytes = u64::MAX;
+        config.scanner.min_rescan_interval_secs = 0;
+        config.scanner.max_scan_duty_cycle_pct = 100;
+        config.scanner.log_truncation.enabled = false;
+        config.scoring.min_score = 0.0;
+        // The folders are seconds old, which alone would keep them.
+        config.scoring.false_positive_loss = 1.0;
+        let executor_config = Arc::new(SharedExecutorConfig::new(
+            false,
+            10,
+            &config.scoring,
+            60,
+            3600,
+            false,
+            0,
+        ));
+        let platform: Arc<dyn Platform> = Arc::new(MockPlatform::healthy_native_root());
+        let (logger, logger_join) = spawn_logger(DualLoggerConfig {
+            sqlite_path: None,
+            jsonl_config: crate::logger::jsonl::JsonlConfig {
+                path: temp.path().join("activity.jsonl"),
+                fallback_path: None,
+                max_size_bytes: 1_048_576,
+                max_rotated_files: 0,
+                fsync_interval_secs: 0,
+            },
+            channel_capacity: 64,
+            run_id: None,
+        })
+        .unwrap();
+        let (scan_tx, scan_rx) = bounded::<ScanRequest>(1);
+        let (del_tx, del_rx) = bounded::<DeletionBatch>(16);
+        let (report_tx, _report_rx) = bounded::<WorkerReport>(2);
+        let (_feedback_tx, feedback_rx) = bounded::<ScannerIndexFeedback>(1);
+        let (index_path, cursor_path) = scanner_state_paths(temp.path());
+        let mut request = event_test_request(vec![root]);
+        request.admitted_scanner = Arc::new(config.scanner.clone());
+        request.pressure_level = PressureLevel::Critical;
+        request.free_pct = Some(1.0);
+        request.urgency = 1.0;
+        request.force_full_scan = true;
+        scan_tx.send(request).unwrap();
+        drop(scan_tx);
+        scanner_thread_main(
+            &scan_rx,
+            &del_tx,
+            &logger,
+            &Arc::new(RwLock::new(config.scoring.clone())),
+            &Arc::new(RwLock::new(config.scanner.clone())),
+            &platform,
+            &ThreadHeartbeat::new("wide-root-test"),
+            &report_tx,
+            &Arc::new(AtomicBool::new(false)),
+            &index_path,
+            &cursor_path,
+            &feedback_rx,
+            &Arc::new(Mutex::new(CpuBudget::new(0, Instant::now(), 0.0))),
+            &executor_config,
+            &Arc::new(SharedRegret::new(&config)),
+            None,
+            &Mutex::new(PolicyEngine::new(PolicyConfig::default())),
+        );
+        logger.shutdown();
+        logger_join.join().unwrap();
+        let sent: Vec<PathBuf> = del_rx
+            .try_iter()
+            .flat_map(|batch| batch.candidates.into_iter().map(|row| row.path))
+            .collect();
+        assert_eq!(
+            sent,
+            [finished],
+            "only the folder seen in full and free of markers may go"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
     fn scanner_receipts_hold_unseen_or_vetoed_scopes_and_keep_independent_siblings() {
         let path = |p: &str| PathBuf::from(p);
         let mut evidence = ScanSafety {
@@ -61121,25 +61795,61 @@ cat plan.json
         let parent = test_candidate("/scratch/cache", 1.0);
         let sibling = test_candidate("/scratch/peer", 0.9);
         let rows = || vec![parent.clone(), sibling.clone()];
+        let missing = |place: &str, below: Below| {
+            let mut gaps = WalkGaps::default();
+            gaps.leave_unfinished(Path::new(place), below);
+            gaps
+        };
         let mut ready = Vec::new();
-        evidence.release_covered(&mut ready, rows(), None, None);
+        let held = evidence.release_covered(&mut ready, rows(), None);
         assert!(ready.is_empty(), "a live worker can still produce a veto");
-        for popped in [false, true] {
-            let unread = path("/scratch/cache/child");
-            let receipt = if popped {
-                Vec::new()
-            } else {
-                vec![unread.clone()]
-            };
-            evidence.release_covered(
+        assert_eq!(
+            held.summary().unwrap(),
+            format!(
+                "held back 2 deletable folder(s), {} MiB: 2 wait because the walk had not \
+                 stopped (/scratch/cache)",
+                (parent.size_bytes + sibling.size_bytes) >> 20
+            )
+        );
+        for below in [Below::Separate, Below::Unknown] {
+            let held = evidence.release_covered(
                 &mut ready,
                 rows(),
-                Some(&receipt),
-                popped.then_some(unread.as_path()),
+                Some(&missing("/scratch/cache/child", below)),
             );
             assert_eq!(ready.len(), 1);
             assert_eq!(ready.pop().unwrap().path, sibling.path);
+            assert_eq!(held.incomplete, std::slice::from_ref(&parent.path));
+            assert!(
+                held.summary()
+                    .unwrap()
+                    .ends_with("(/scratch/cache: /scratch/cache/child)"),
+                "{held:?}"
+            );
         }
+        // A scan root still being worked on when the time ran out: every name
+        // in it was read, so the folders below it are judged one by one. An
+        // unread one can still hold a marker that protects them all.
+        let held = evidence.release_covered(
+            &mut ready,
+            rows(),
+            Some(&missing("/scratch", Below::Separate)),
+        );
+        assert_eq!(std::mem::take(&mut ready).len(), 2);
+        assert_eq!((held.summary(), held.incomplete), (None, Vec::new()));
+        let held = evidence.release_covered(
+            &mut ready,
+            rows(),
+            Some(&missing("/scratch", Below::Unknown)),
+        );
+        assert!(ready.is_empty());
+        assert!(
+            held.summary().unwrap().ends_with(
+                "2 lie in a folder this pass knows too little about (/scratch/cache: /scratch)"
+            ),
+            "{held:?}"
+        );
+        assert!(held.incomplete.is_empty(), "rescanning them proves nothing");
         let id = FsIdentity {
             device_id: 1,
             inode: 42,
@@ -61148,13 +61858,23 @@ cat plan.json
         evidence.observe(&parent.path, Some(id), false);
         evidence.observe(Path::new("/mirror/cache"), Some(id), false);
         evidence.observe(Path::new("/mirror/cache/held"), None, true);
-        evidence.release_covered(&mut ready, rows(), Some(&[]), None);
+        evidence.release_covered(&mut ready, rows(), Some(&WalkGaps::default()));
         evidence.admit(&mut ready, None);
         assert_eq!(ready.len(), 1);
         assert_eq!(ready.pop().unwrap().path, sibling.path);
         evidence.coverage.isolated_roots.clear();
-        evidence.release_covered(&mut ready, rows(), Some(&[path("/unseen/alias")]), None);
+        let held = evidence.release_covered(
+            &mut ready,
+            rows(),
+            Some(&missing("/unseen/alias", Below::Separate)),
+        );
         assert!(ready.is_empty(), "an unseen alias can contain the veto");
+        assert!(
+            held.summary()
+                .unwrap()
+                .ends_with("2 may also be reachable under another path (/scratch/cache)"),
+            "{held:?}"
+        );
         let mut other_device = sibling;
         other_device.identity = Some(id);
         evidence.coverage.isolated_roots.push(path("/other-device"));
@@ -61165,8 +61885,7 @@ cat plan.json
         evidence.release_covered(
             &mut ready,
             vec![other_device.clone()],
-            Some(&[path("/other-device/omitted")]),
-            None,
+            Some(&missing("/other-device/omitted", Below::Unknown)),
         );
         assert_eq!(
             ready[0].path, other_device.path,
@@ -61350,6 +62069,7 @@ cat plan.json
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn indexed_scan_gaps_match_pairwise_receipts_across_mixed_volumes() {
         let path = PathBuf::from;
         let mut safety = ScanSafety::default();
@@ -61366,6 +62086,21 @@ cat plan.json
                 safety.coverage.root_devices.insert(path(root), device);
             }
         }
+        // Two roots the walk can also reach another way, one of them on
+        // another volume below an isolated root.
+        for (root, device) in [("/shared", 1), ("/b/shared", 4)] {
+            safety.coverage.root_devices.insert(path(root), device);
+        }
+        let innermost = |place: &Path| {
+            safety
+                .coverage
+                .root_devices
+                .keys()
+                .chain(&safety.coverage.isolated_roots)
+                .filter(|root| place.starts_with(root))
+                .max_by_key(|root| root.components().count())
+                .filter(|root| safety.coverage.isolated_roots.contains(root))
+        };
         let mut candidates = Vec::new();
         for name in [
             "/",
@@ -61374,7 +62109,9 @@ cat plan.json
             "/a/beside",
             "/a2",
             "/b/child",
+            "/b/shared/row",
             "/other/sibling",
+            "/shared/row",
             "/uncertain/row",
         ] {
             for device in [None, Some(1), Some(2), Some(3), Some(4)] {
@@ -61394,50 +62131,60 @@ cat plan.json
             "/other/child",
             "/unknown",
             "/a/nested",
+            "/b/shared",
         ];
         for mask in 0..(1 << gaps.len()) {
-            let unfinished: Vec<_> = gaps
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| mask & (1 << i) != 0)
-                .map(|(_, gap)| path(gap))
-                .collect();
-            for popped in [
-                None,
-                Some(Path::new("/uncertain")),
-                Some(Path::new("/b/later")),
+            for (first, popped) in [
+                (Below::Separate, None),
+                (Below::Unknown, None),
+                (Below::Separate, Some(Path::new("/uncertain"))),
+                (Below::Unknown, Some(Path::new("/b/later"))),
             ] {
+                // The place given twice comes once with each reason.
+                let unseen: Vec<_> = gaps
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| mask & (1 << i) != 0)
+                    .map(|(i, gap)| {
+                        let separate = (i % 2 == 0) == (first == Below::Separate);
+                        let below = if separate {
+                            Below::Separate
+                        } else {
+                            Below::Unknown
+                        };
+                        (Path::new(*gap), below)
+                    })
+                    .chain(popped.map(|gap| (gap, Below::Unknown)))
+                    .collect();
+                let mut walk = WalkGaps::default();
+                for (index, (gap, below)) in unseen.iter().enumerate() {
+                    if index % 3 == 0 {
+                        walk.leave_unfinished(gap, *below);
+                    } else {
+                        walk.skip(gap, *below);
+                    }
+                }
                 let expected: Vec<_> = candidates
                     .iter()
                     .filter(|row| {
-                        let isolated = safety
-                            .coverage
-                            .isolated_roots
-                            .iter()
-                            .any(|root| row.path.starts_with(root));
-                        unfinished
-                            .iter()
-                            .map(PathBuf::as_path)
-                            .chain(popped)
-                            .all(|gap| {
-                                !row.path.starts_with(gap)
-                                    && !gap.starts_with(&row.path)
-                                    && (isolated
-                                        || safety.coverage.isolated_roots.iter().any(|root| {
-                                            gap.starts_with(root)
-                                                && safety
-                                                    .coverage
-                                                    .root_devices
-                                                    .get(root)
-                                                    .zip(row.identity)
-                                                    .is_some_and(|(dev, id)| *dev != id.device_id)
-                                        }))
-                            })
+                        unseen.iter().all(|(gap, below)| {
+                            !gap.starts_with(&row.path)
+                                && (*below == Below::Separate || !row.path.starts_with(gap))
+                                && (innermost(&row.path).is_some()
+                                    || innermost(gap)
+                                        .and_then(|root| safety.coverage.root_devices.get(root))
+                                        .zip(row.identity)
+                                        .is_some_and(|(dev, id)| *dev != id.device_id))
+                        })
                     })
                     .map(|row| (&row.path, row.identity))
                     .collect();
                 let mut actual = Vec::new();
-                safety.release_covered(&mut actual, candidates.clone(), Some(&unfinished), popped);
+                let held = safety.release_covered(&mut actual, candidates.clone(), Some(&walk));
+                assert_eq!(
+                    held.reasons.values().map(|(count, _)| count).sum::<usize>(),
+                    candidates.len() - expected.len()
+                );
                 assert_eq!(
                     actual
                         .iter()

@@ -1,27 +1,192 @@
 //! Final traversal receipts used to admit recursive cleanup scopes.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use crate::core::errors::Result;
-use crate::platform::pal::{Platform, detect_platform};
+use crate::platform::pal::{MountedDirectory, Platform, detect_platform};
 use crate::scanner::planner::{SafetyObservation, hard_veto, rejected_with_evidence};
 use crate::scanner::protection::ProtectionRegistry;
 use crate::scanner::scoring::{CandidacyScore, WalkScore};
 use crate::scanner::walker::{
-    DirectoryWalker, FsIdentity, WalkEntry, WalkStream, WalkerConfig, identity_for_path,
+    Below, DirectoryWalker, FsIdentity, WalkEntry, WalkGaps, WalkStream, WalkerConfig,
+    identity_for_path,
 };
 
-/// A no-follow walk through disjoint canonical roots on one mount per device
-/// has unique directory spellings. Elsewhere unfinished branches might hide
-/// aliases of candidates on the same filesystem.
+/// A scan root, its resolved path and its directory's identity.
+type RootBinding<'a> = (&'a PathBuf, PathBuf, FsIdentity);
+
+/// Which scan roots show ground that no other spelling in the same walk can
+/// reach. Elsewhere an unfinished branch might hide an alias of a candidate:
+/// the same folder under a path that policy treats differently.
 #[derive(Default)]
 pub(crate) struct RootCoverage {
     pub(crate) isolated_roots: Vec<PathBuf>,
     pub(crate) root_devices: HashMap<PathBuf, u64>,
+}
+
+/// Why a folder the pass would delete has to stay for now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Hold<'a> {
+    /// The folder contains this place, which the walk did not see.
+    Contains(&'a Path),
+    /// The folder lies in this one, about which the walk knows too little.
+    Inside(&'a Path),
+    /// The folder may also be reachable under another path, and some ground
+    /// was left unseen.
+    Alias,
+}
+
+/// [`RootCoverage`] applied to the gaps of one walk.
+pub(crate) struct CoverageCheck<'a> {
+    gaps: BTreeMap<&'a Path, Below>,
+    /// Each scan root, and whether its ground is isolated.
+    roots: HashMap<&'a Path, bool>,
+    /// Devices the gaps can lie on; `None` when one of them is unknown.
+    gap_devices: Option<HashSet<u64>>,
+}
+
+impl CoverageCheck<'_> {
+    /// Why the folder at `path` may not go, if anything speaks against it.
+    pub(crate) fn hold<'r>(
+        &'r self,
+        path: &'r Path,
+        identity: Option<FsIdentity>,
+    ) -> Option<Hold<'r>> {
+        if self.gaps.is_empty() {
+            return None;
+        }
+        if let Some((gap, _)) = self.gaps.range(path..).next()
+            && gap.starts_with(path)
+        {
+            return Some(Hold::Contains(gap));
+        }
+        if let Some(folder) = path
+            .ancestors()
+            .skip(1)
+            .find(|folder| self.gaps.get(folder) == Some(&Below::Unknown))
+        {
+            return Some(Hold::Inside(folder));
+        }
+        // Where roots nest, the innermost one describes the ground.
+        let distinct = path
+            .ancestors()
+            .find_map(|folder| self.roots.get(folder).copied())
+            .unwrap_or(false)
+            || self
+                .gap_devices
+                .as_ref()
+                .zip(identity)
+                .is_some_and(|(devices, id)| !devices.contains(&id.device_id));
+        (!distinct).then_some(Hold::Alias)
+    }
+}
+
+/// Roots through which one walk can meet the same directory under two paths,
+/// worked out from the directories the mounts show. `None` if a root lies on
+/// no listed mount.
+///
+/// A mount of the same filesystem below a root is harmless when it shows what
+/// lay there anyway: systemd's `ProtectSystem=strict` binds every writable
+/// path onto itself, which made each root of such a host look aliased, and
+/// with a single gap anywhere the daemon released nothing (vmi1227854,
+/// bd-brq6). Two mounts of a filesystem that does not say which directory each
+/// one shows may show the same.
+///
+/// No mounted filesystem is touched: a FUSE mount of another user below `/tmp`
+/// answers root with EACCES, and its own number in the table already tells it
+/// apart (hz2, yto).
+fn aliased_by_mounts<'a>(
+    bindings: &[RootBinding<'a>],
+    mounts: &[MountedDirectory],
+    cross_devices: bool,
+) -> Option<HashSet<&'a PathBuf>> {
+    /// Paths below `seen` lead to the same names below `shown`, which lies in
+    /// the mount's directory, or in the mount itself where that is unknown.
+    struct Route<'r, 'a> {
+        root: &'a PathBuf,
+        seen: PathBuf,
+        mount: &'r MountedDirectory,
+        shown: PathBuf,
+    }
+    impl Route<'_, '_> {
+        fn aliases(&self, other: &Self) -> bool {
+            if self.mount.filesystem != other.mount.filesystem {
+                return false;
+            }
+            let comparable = self.mount.path == other.mount.path
+                || (self.mount.directory.is_some() && other.mount.directory.is_some());
+            let (outer, inner) = if other.shown.starts_with(&self.shown) {
+                (self, other)
+            } else {
+                (other, self)
+            };
+            !comparable
+                || inner
+                    .shown
+                    .strip_prefix(&outer.shown)
+                    .is_ok_and(|rest| inner.seen != outer.seen.join(rest))
+        }
+    }
+
+    let shown_by = |mount: &MountedDirectory| {
+        mount
+            .directory
+            .clone()
+            .unwrap_or_else(|| mount.path.clone())
+    };
+    let mut aliased = HashSet::new();
+    let mut routes: Vec<Route<'_, 'a>> = Vec::new();
+    for (root, real, _) in bindings {
+        let home = mounts
+            .iter()
+            .filter(|mount| real.starts_with(&mount.path))
+            .max_by_key(|mount| mount.path.components().count())?;
+        routes.push(Route {
+            root,
+            seen: (*root).clone(),
+            mount: home,
+            shown: shown_by(home).join(real.strip_prefix(&home.path).ok()?),
+        });
+        // The walk enters a nested mount of its own filesystem, and any other
+        // one only when it may cross devices.
+        for nested in mounts.iter().filter(|mount| {
+            mount.path != *real
+                && mount.path.starts_with(real)
+                && (cross_devices || mount.filesystem == home.filesystem)
+        }) {
+            routes.push(Route {
+                root,
+                seen: root.join(nested.path.strip_prefix(real).ok()?),
+                mount: nested,
+                shown: shown_by(nested),
+            });
+        }
+        // Case-insensitive directories give one folder several spellings
+        // without any mount. Compare identities where the paths differ.
+        for folder in real.ancestors() {
+            let Ok(here) = identity_for_path(folder, true) else {
+                aliased.insert(*root);
+                break;
+            };
+            for (other, other_real, id) in bindings {
+                if *id == here && other_real != folder {
+                    aliased.extend([*root, *other]);
+                }
+            }
+        }
+    }
+    for (index, route) in routes.iter().enumerate() {
+        for other in &routes[index + 1..] {
+            if route.aliases(other) {
+                aliased.extend([route.root, other.root]);
+            }
+        }
+    }
+    Some(aliased)
 }
 
 impl RootCoverage {
@@ -35,10 +200,7 @@ impl RootCoverage {
         if follow_links {
             return result;
         }
-        let Ok(mounts) = platform.mount_points() else {
-            return result;
-        };
-        let mut bindings = Vec::new();
+        let mut bindings: Vec<RootBinding<'_>> = Vec::new();
         for root in roots {
             let (Ok(real), Ok(id)) = (std::fs::canonicalize(root), identity_for_path(root, true))
             else {
@@ -48,9 +210,25 @@ impl RootCoverage {
             result.root_devices.insert(root.clone(), id.device_id);
             bindings.push((root, real, id));
         }
-        // Bind mounts can expose the same directory through an unrelated root.
-        // Mark both the mounted and enclosing devices ambiguous; independent
-        // volumes retain their early dispatch and partial coverage receipts.
+        if let Some(aliased) = platform
+            .mounted_directories()
+            .and_then(|mounts| aliased_by_mounts(&bindings, &mounts, cross_devices))
+        {
+            result.isolated_roots = roots
+                .iter()
+                .filter(|root| !aliased.contains(root))
+                .cloned()
+                .collect();
+            return result;
+        }
+        let Ok(mounts) = platform.mount_points() else {
+            return result;
+        };
+        // Which directory a mount shows is not known here (macOS, or an
+        // incomplete mount table). Any two mounts of one device may then
+        // expose the same directory: mark both the mounted and enclosing
+        // devices ambiguous; independent volumes retain their early dispatch
+        // and partial coverage receipts.
         let mut ambiguous = HashSet::new();
         let mut owners = HashMap::new();
         for (_, real, id) in &bindings {
@@ -120,53 +298,59 @@ impl RootCoverage {
         result
     }
 
-    pub(crate) fn covered<'a>(
-        &'a self,
-        unfinished: &'a [PathBuf],
-        popped: Option<&'a Path>,
-    ) -> impl Fn(&CandidacyScore) -> bool + 'a {
-        // Index once: a full scan may rank hundreds of thousands of rows
-        // alongside thousands of independent depth or protection boundaries.
-        let gaps: BTreeSet<&Path> = unfinished
+    /// Every known scan root, and whether its ground is isolated.
+    fn roots(&self) -> HashMap<&Path, bool> {
+        let known = self.root_devices.keys().map(|root| (root.as_path(), false));
+        let isolated = self
+            .isolated_roots
             .iter()
-            .map(PathBuf::as_path)
-            .chain(popped)
-            .collect();
-        let isolated: HashSet<&Path> = self.isolated_roots.iter().map(PathBuf::as_path).collect();
-        let mut every_gap_mapped = true;
-        let mut gap_devices = HashSet::new();
-        for gap in &gaps {
-            let mut devices = gap
-                .ancestors()
-                .filter(|root| isolated.contains(root))
-                .filter_map(|root| self.root_devices.get(root));
-            let Some(&device) = devices.next() else {
-                every_gap_mapped = false;
-                break;
-            };
-            // Cross-device proof needs a different isolated device for each
-            // gap. A gap mapped to multiple devices can satisfy any known ID.
-            if devices.all(|&other| other == device) {
-                gap_devices.insert(device);
-            }
-        }
+            .map(|root| (root.as_path(), true));
+        known.chain(isolated).collect()
+    }
 
-        move |row| {
-            if gaps.is_empty() {
-                return true;
-            }
-            let path = row.path.as_path();
-            let overlaps = path.ancestors().any(|ancestor| gaps.contains(ancestor))
-                || gaps
-                    .range(path..)
-                    .next()
-                    .is_some_and(|gap| gap.starts_with(path));
-            !overlaps
-                && (path.ancestors().any(|parent| isolated.contains(parent))
-                    || (every_gap_mapped
-                        && row
-                            .identity
-                            .is_some_and(|id| !gap_devices.contains(&id.device_id))))
+    /// The outermost scan root around `path`, if the ground of every scan
+    /// root around it is isolated and there is none in it: that one has a walk
+    /// of its own to wait for.
+    pub(crate) fn isolated_scope(&self, path: &Path) -> Option<&Path> {
+        let around = || {
+            self.isolated_roots
+                .iter()
+                .filter(|root| path.starts_with(root))
+        };
+        let shared = self.root_devices.keys().any(|root| {
+            root.starts_with(path)
+                || (path.starts_with(root) && !around().any(|isolated| isolated == root))
+        });
+        around()
+            .filter(|_| !shared)
+            .min_by_key(|root| root.components().count())
+            .map(PathBuf::as_path)
+    }
+
+    /// Index the gaps once: a full scan may rank hundreds of thousands of rows
+    /// alongside thousands of independent depth or protection boundaries.
+    pub(crate) fn check<'a>(&'a self, walk: &'a WalkGaps) -> CoverageCheck<'a> {
+        let mut gaps = BTreeMap::new();
+        for (gap, below) in walk.iter() {
+            let known = gaps.entry(gap).or_insert(below);
+            *known = below.max(*known);
+        }
+        let roots = self.roots();
+        // A gap lies on the device of the innermost root around it. Only an
+        // isolated root says which ground that is.
+        let gap_devices = gaps
+            .keys()
+            .map(|gap| {
+                gap.ancestors()
+                    .find(|folder| roots.contains_key(folder))
+                    .filter(|root| roots[root])
+                    .and_then(|root| self.root_devices.get(root).copied())
+            })
+            .collect();
+        CoverageCheck {
+            gaps,
+            roots,
+            gap_devices,
         }
     }
 }
@@ -215,7 +399,7 @@ pub struct CleanupWalk {
     /// A bounded walk reports its stop even when independent completed
     /// subtrees retain enough coverage to remain reclaimable.
     pub budget_stop: Option<CleanupWalkStop>,
-    gaps: Option<Vec<PathBuf>>,
+    gaps: Option<WalkGaps>,
     roots: Vec<(PathBuf, Option<FsIdentity>)>,
     // When links are followed, traversal can observe data outside the request.
     // Retain its veto evidence, but never nominate it for cleanup.
@@ -473,31 +657,28 @@ impl CleanupWalk {
         &mut self,
         stream: WalkStream,
         budget_stop: Option<CleanupWalkStop>,
-        unscored: Option<PathBuf>,
+        unscored: Option<&Path>,
     ) {
-        let omissions = stream.omitted_scopes();
         let stop_wait = if budget_stop.is_some() {
             self.walker.cancel_token().store(true, Ordering::Relaxed);
             Duration::from_secs(2)
         } else {
             Duration::ZERO
         };
-        let unfinished = stream.unfinished_after_cancel(stop_wait).map(|mut paths| {
+        self.gaps = stream.gaps_after_cancel(stop_wait).map(|mut gaps| {
             // Receiving acknowledges a walk receipt. If its scoring deadline
             // elapsed while receiving it, its scope still lacks evidence even
             // when every worker has already reached EOF.
-            paths.extend(unscored);
-            paths
+            if let Some(path) = unscored {
+                gaps.leave_unfinished(path, Below::Unknown);
+            }
+            gaps
         });
         // Reaching the entry limit exactly at EOF is still a complete walk.
         // Only the final worker receipt establishes this; an empty channel
         // while workers are active cannot authorize cleanup.
         self.budget_stop =
-            budget_stop.filter(|_| unfinished.as_ref().is_none_or(|paths| !paths.is_empty()));
-        self.gaps = unfinished.and_then(|mut gaps| {
-            gaps.extend(omissions.lock().take()?);
-            Some(gaps)
-        });
+            budget_stop.filter(|_| self.gaps.as_ref().is_none_or(|gaps| !gaps.is_finished()));
     }
 
     /// Score discovery receipts without retaining their full metadata payloads.
@@ -593,7 +774,7 @@ impl CleanupWalk {
                 break Some(CleanupWalkStop::TimeBudget);
             }
         };
-        self.finish_discovery(stream, budget_stop, unscored);
+        self.finish_discovery(stream, budget_stop, unscored.as_deref());
         let reasons = self.rejections_with_evidence(
             scores.observations(),
             witnesses.iter().map(PreviewWitness::observation),
@@ -743,16 +924,15 @@ impl CleanupWalk {
         } else {
             vec![false; scores.clone().count()]
         };
-        let covered = self
-            .gaps
-            .as_deref()
-            .map(|gaps| self.coverage.covered(gaps, None));
+        let coverage = self.gaps.as_ref().map(|gaps| self.coverage.check(gaps));
         scores
             .zip(vetoes)
             .map(|((score, _), vetoed)| {
                 if vetoed {
                     WalkRejection::Veto
-                } else if covered.as_ref().is_some_and(|check| check(score))
+                } else if coverage
+                    .as_ref()
+                    .is_some_and(|check| check.hold(&score.path, score.identity).is_none())
                     && self.link_destinations.as_ref().is_none_or(|roots| {
                         score.path.canonicalize().is_ok_and(|resolved| {
                             roots.iter().any(|root| resolved.starts_with(root))
@@ -791,6 +971,7 @@ impl CleanupWalk {
 mod tests {
     use super::*;
     use crate::platform::pal::{MockPlatform, MountPoint, PlatformPaths};
+    use std::collections::BTreeSet;
 
     fn ranked_preview_walk(root: &Path) -> CleanupWalk {
         // The parent will inherit a veto and tie in size with both big
@@ -1061,7 +1242,7 @@ mod tests {
         walk.finish_discovery(
             WalkStream::from_entries(Vec::new()),
             Some(CleanupWalkStop::TimeBudget),
-            Some(score.path.clone()),
+            Some(&score.path),
         );
         assert_eq!(walk.budget_stop, Some(CleanupWalkStop::TimeBudget));
         assert_eq!(walk.rejections([&score]), [WalkRejection::Uncovered]);
@@ -1358,5 +1539,240 @@ mod tests {
         let clean_coverage =
             RootCoverage::new(std::slice::from_ref(&root_b), false, false, &clean_platform);
         assert_eq!(clean_coverage.isolated_roots, vec![root_b]);
+    }
+
+    /// bd-brq6: "some mount below a scan root shares its device, or cannot be
+    /// read" made whole hosts look aliased. The mount table names the
+    /// directory each mount shows, so only roots that really show the same
+    /// ground twice are.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn only_mounts_that_show_the_same_ground_twice_alias_scan_roots() {
+        // (what it is, mounts besides the root, scan roots, whether the walk
+        // may cross volumes, roots that show the same ground twice)
+        type Case = (
+            &'static str,
+            &'static str,
+            &'static [&'static str],
+            bool,
+            &'static [&'static str],
+        );
+        let temp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(temp.path()).unwrap();
+        for dir in ["data/tmp", "data2", "home", "tmp"] {
+            std::fs::create_dir_all(base.join(dir)).unwrap();
+        }
+        std::os::unix::fs::symlink(base.join("data"), base.join("link")).unwrap();
+        let cases: [Case; 16] = [
+            (
+                "roots below roots on one volume",
+                "",
+                &["data", "data/tmp", "data2", "home", "tmp"],
+                false,
+                &[],
+            ),
+            (
+                "a scan root and a link to it",
+                "",
+                &["data", "home", "link"],
+                false,
+                &["data", "link"],
+            ),
+            (
+                "systemd's strict unit: writable paths bound onto themselves (vmi1227854)",
+                "21 20 8:1 BASE/data BASE/data rw - ext4 /dev/sda1 rw\n\
+                 22 20 8:1 BASE/home BASE/home rw - ext4 /dev/sda1 rw\n\
+                 23 22 8:1 BASE/home/cache BASE/home/cache rw - ext4 /dev/sda1 rw\n\
+                 24 20 0:37 / BASE/tmp rw - tmpfs tmpfs rw",
+                &["data", "data/tmp", "home", "tmp"],
+                false,
+                &[],
+            ),
+            (
+                "another user's FUSE mount, which answers root with EACCES (hz2, yto)",
+                "21 20 0:99 / BASE/tmp/ffs/mnt rw - fuse none rw",
+                &["data", "tmp"],
+                true,
+                &[],
+            ),
+            (
+                "a scan root shown at a second one",
+                "21 20 8:1 BASE/data/tmp BASE/home rw - ext4 /dev/sda1 rw",
+                &["data", "data2", "home", "tmp"],
+                false,
+                &["data", "home"],
+            ),
+            (
+                "a folder shown twice inside one root",
+                "21 20 8:1 BASE/data/tmp BASE/data/again rw - ext4 /dev/sda1 rw",
+                &["data", "data2"],
+                false,
+                &["data"],
+            ),
+            (
+                "the folder around every root shown inside one of them",
+                "21 20 8:1 BASE BASE/data/all rw - ext4 /dev/sda1 rw",
+                &["data", "data2", "home"],
+                false,
+                &["data", "data2", "home"],
+            ),
+            (
+                "a folder of a scan root shown outside all of them",
+                "21 20 8:1 BASE/data/tmp BASE/elsewhere rw - ext4 /dev/sda1 rw",
+                &["data", "home"],
+                false,
+                &[],
+            ),
+            (
+                "a second volume below two roots, which the walk stays out of",
+                "21 20 8:2 / BASE/data/disk rw - ext4 /dev/sdb1 rw\n\
+                 22 20 8:2 /x BASE/home/x rw - ext4 /dev/sdb1 rw",
+                &["data", "data2", "home"],
+                false,
+                &[],
+            ),
+            (
+                "the same volume when the walk enters it",
+                "21 20 8:2 / BASE/data/disk rw - ext4 /dev/sdb1 rw\n\
+                 22 20 8:2 /x BASE/home/x rw - ext4 /dev/sdb1 rw",
+                &["data", "data2", "home"],
+                true,
+                &["data", "home"],
+            ),
+            (
+                "two subvolumes of one btrfs",
+                "21 20 0:30 /@data BASE/data rw - btrfs /dev/sdb1 rw\n\
+                 22 20 0:30 /@home BASE/home rw - btrfs /dev/sdb1 rw",
+                &["data", "home"],
+                false,
+                &[],
+            ),
+            (
+                "one subvolume shown twice",
+                "21 20 0:30 /@data BASE/data rw - btrfs /dev/sdb1 rw\n\
+                 22 20 0:30 /@data/tmp BASE/home rw - btrfs /dev/sdb1 rw",
+                &["data", "data2", "home"],
+                false,
+                &["data", "home"],
+            ),
+            (
+                "one NFS folder at two paths: every NFS mount claims to show `/`",
+                "21 20 0:50 / BASE/data rw - nfs4 host:/export rw\n\
+                 22 20 0:50 / BASE/home rw - nfs4 host:/export rw",
+                &["data/tmp", "data2", "home"],
+                false,
+                &["data/tmp", "home"],
+            ),
+            (
+                "an NFS folder shown again inside its own root",
+                "21 20 0:50 / BASE/data rw - nfs4 host:/export rw\n\
+                 22 21 0:50 / BASE/data/tmp rw - nfs4 host:/export rw",
+                &["data", "home"],
+                false,
+                &["data"],
+            ),
+            (
+                "two folders of one NFS mount",
+                "21 20 0:50 / BASE rw - nfs4 host:/export rw",
+                &["data", "data/tmp", "home"],
+                false,
+                &[],
+            ),
+            (
+                "a mount hidden below a later one",
+                "21 20 8:1 BASE/data BASE/home/copy rw - ext4 /dev/sda1 rw\n\
+                 22 20 0:40 / BASE/home rw - tmpfs tmpfs rw",
+                &["data", "home"],
+                false,
+                &[],
+            ),
+        ];
+        for (name, mounts, roots, cross_devices, aliased) in cases {
+            let table = format!("20 1 8:1 / / rw - ext4 /dev/sda1 rw\n{mounts}")
+                .replace("BASE", base.to_str().unwrap());
+            let mounts = crate::scanner::deletion::mounted_directories_in(&table)
+                .unwrap_or_else(|| panic!("{name}: {table}"));
+            let roots: Vec<PathBuf> = roots.iter().map(|root| base.join(root)).collect();
+            let bindings: Vec<RootBinding<'_>> = roots
+                .iter()
+                .map(|root| {
+                    (
+                        root,
+                        root.canonicalize().unwrap(),
+                        identity_for_path(root, true).unwrap(),
+                    )
+                })
+                .collect();
+            let found = aliased_by_mounts(&bindings, &mounts, cross_devices).unwrap();
+            assert_eq!(
+                found.into_iter().cloned().collect::<BTreeSet<_>>(),
+                aliased.iter().map(|root| base.join(root)).collect(),
+                "{name}"
+            );
+        }
+        // A table that contradicts itself proves nothing about any root.
+        assert_eq!(
+            crate::scanner::deletion::mounted_directories_in(
+                "20 1 8:1 / / rw - ext4 /dev/sda1 rw\n22 21 8:1 /a /a rw - ext4 /dev/sda1 rw"
+            ),
+            None
+        );
+    }
+
+    /// ts2 scans `/data/tmp` and, on a volume of its own, the
+    /// `/data/tmp/cargo-target` below it. The outer walk stops at that
+    /// boundary, and this used to hold everything the inner walk found, in
+    /// every pass (bd-brq6). `/dev` and `/dev/shm` are such a pair on any
+    /// Linux host.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_volume_below_a_scan_root_is_judged_by_its_own_root() {
+        let roots = [PathBuf::from("/dev"), PathBuf::from("/dev/shm")];
+        let platform = detect_platform().unwrap();
+        let coverage = RootCoverage::new(&roots, false, false, platform.as_ref());
+        assert_eq!(coverage.isolated_roots, roots);
+        assert_ne!(
+            coverage.root_devices[&roots[0]], coverage.root_devices[&roots[1]],
+            "the test needs /dev/shm on a volume of its own"
+        );
+
+        let walker = DirectoryWalker::new(
+            WalkerConfig {
+                root_paths: vec![roots[0].clone()],
+                max_depth: 2,
+                follow_symlinks: false,
+                cross_devices: false,
+                parallelism: 1,
+                excluded_paths: HashSet::new(),
+                opaque_pruning: false,
+            },
+            ProtectionRegistry::marker_only(),
+        );
+        let mut stream = walker.stream().unwrap();
+        stream.by_ref().for_each(drop);
+        let gaps = stream.gaps_after_cancel(Duration::ZERO).unwrap();
+        assert_eq!(gaps.skipped(&roots[1]), Some(Below::Separate));
+
+        let check = coverage.check(&gaps);
+        let inner = Path::new("/dev/shm/left-behind");
+        assert_eq!(check.hold(inner, None), None);
+        assert_eq!(
+            check.hold(&roots[1], None),
+            Some(Hold::Contains(&roots[1])),
+            "the walk did not look into it"
+        );
+        assert!(matches!(
+            check.hold(&roots[0], None),
+            Some(Hold::Contains(_))
+        ));
+        assert_eq!(
+            coverage.isolated_scope(inner),
+            Some(roots[0].as_path()),
+            "the folders between nested roots need their own proof"
+        );
+        // Neither a root nor a folder around one may go ahead of its walk.
+        for root in &roots {
+            assert_eq!(coverage.isolated_scope(root), None);
+        }
     }
 }

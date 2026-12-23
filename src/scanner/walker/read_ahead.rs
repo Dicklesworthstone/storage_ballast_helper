@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 
 use super::dispatch_cursor::{PagePriority, PriorityReceipt};
-use super::{MAX_ENTRIES_PER_DIR, StructuralSignals};
+use super::{MAX_ENTRIES_PER_DIR, StructuralSignals, entry_metadata};
 
 const MAX_PENDING_READERS: usize = 4;
 const MAX_READY_PAGES: usize = 16;
@@ -127,6 +127,12 @@ impl DirectoryRead {
 
     pub(super) fn same_stamp(&self, stamp: &Metadata) -> bool {
         same_stamp(&self.stamp, stamp)
+    }
+
+    /// Whether this is a listing of the directory `stamp` belongs to, at
+    /// whatever time.
+    pub(super) fn lists(&self, stamp: &Metadata) -> bool {
+        entry_metadata(&self.stamp).identity() == entry_metadata(stamp).identity()
     }
 }
 
