@@ -6,15 +6,17 @@
 //! Sizes describe observed allocated blocks, never deletion authority or a
 //! promise of reclaimable space. These are not atomic filesystem snapshots.
 
+use std::cmp::Reverse;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
-use std::ffi::CStr;
+use std::ffi::{CStr, CString};
 use std::fmt::Write as _;
 use std::fs::{File, Metadata};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, mpsc};
 use std::time::{Duration, Instant};
@@ -40,7 +42,9 @@ pub const PROBE_TIME_BUDGET: Duration = Duration::from_secs(10);
 pub const PROBE_WAIT_BUDGET: Duration = Duration::from_secs(12);
 /// Entries named in one daemon report.
 pub const REPORT_TOP: usize = 8;
-const MAX_DISCOVERY_READS: usize = 4096;
+/// Names are listed at [`LISTED_PER_UNIT`] a read, so about a million of them.
+const MAX_DISCOVERY_READS: usize = 16_384;
+/// Directories measured at most. With more of them, [`shortlist`] picks which.
 const MAX_CONSUMERS: usize = 128;
 const MAX_DEPTH: usize = 32;
 const DIRECTORY_FLAGS: OFlags = OFlags::RDONLY
@@ -133,10 +137,65 @@ impl WorkBudget {
     }
 }
 
+/// The mount's root or an expanded container, whose directories are listed.
+struct Parent {
+    path: PathBuf,
+    directory: File,
+}
+
+/// A directory discovery listed. Only its name is known: there can be hundreds
+/// of thousands, too many to `stat` in time or to keep open.
+struct Found {
+    parent: Rc<Parent>,
+    name: CString,
+}
+
+impl Found {
+    fn path(&self) -> PathBuf {
+        self.parent
+            .path
+            .join(std::ffi::OsStr::from_bytes(self.name.to_bytes()))
+    }
+
+    /// `None` when it is no directory of this filesystem. The `stat` comes
+    /// first: opening a mount point could start an automount.
+    fn open(&self, device: u64) -> io::Result<Option<File>> {
+        let parent = &self.parent.directory;
+        let stat = statat(parent, &self.name, AtFlags::SYMLINK_NOFOLLOW)?;
+        if stat_device(&stat) != Some(device) || !FileType::from_raw_mode(stat.st_mode).is_dir() {
+            return Ok(None);
+        }
+        open_directory(parent, &self.name, &stat).map(Some)
+    }
+
+    /// The name up to its last separator, which directories that programs
+    /// make by the thousand share: `job-` for `job-x81Kq`.
+    fn family(&self) -> &[u8] {
+        let name = self.name.to_bytes();
+        name.iter()
+            .rposition(|byte| b"-._".contains(byte))
+            .filter(|&at| at > 0)
+            .map_or(name, |at| &name[..=at])
+    }
+}
+
 struct Candidate {
     path: PathBuf,
     directory: File,
     stamp: Metadata,
+}
+
+impl Candidate {
+    fn open(found: &Found, device: u64) -> io::Result<Option<Self>> {
+        let Some(directory) = found.open(device)? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            path: found.path(),
+            stamp: directory.metadata()?,
+            directory,
+        }))
+    }
 }
 
 /// Largest observed directories on `mount`.
@@ -252,17 +311,40 @@ fn consumers_below(
         return unknown(path);
     };
     let device = stamp.dev();
-    let mut candidates = Vec::new();
+    let Ok(directory) = root.try_clone() else {
+        return unknown(path);
+    };
+    let anchor = Rc::new(Parent {
+        path: path.to_path_buf(),
+        directory,
+    });
+    let mut choose =
+        |len: usize| usize::try_from(rand::random::<u64>() % (len as u64)).unwrap_or(0);
+    let mut found = Vec::new();
     let mut discovery = work.remaining.min(MAX_DISCOVERY_READS);
-    let discovery_complete = discover(
-        root,
-        path,
+    let until = share_of(work, 4);
+    let listed_all = discover(
+        &anchor,
         device,
         expand,
-        &mut candidates,
+        &mut found,
         work,
         &mut discovery,
+        until,
     );
+    let too_many = found.len() > MAX_CONSUMERS;
+    if too_many {
+        // A few for each one reported: the more there are, the less time each
+        // gets and the further its estimate falls short.
+        let keep = top.saturating_mul(4).min(MAX_CONSUMERS);
+        found = shortlist(found, keep, device, work, &mut choose);
+    }
+    let opened: Vec<_> = found
+        .iter()
+        .map(|entry| Candidate::open(entry, device))
+        .collect();
+    let discovery_complete = listed_all && !too_many && opened.iter().all(Result::is_ok);
+    let mut candidates: Vec<Candidate> = opened.into_iter().flatten().flatten().collect();
     if candidates.is_empty() {
         return if discovery_complete {
             Vec::new()
@@ -311,9 +393,7 @@ fn consumers_below(
         measured.push((consumer, candidate.directory));
     }
     work.remaining += estimate_entries;
-    estimate_unfinished(&mut measured, device, work, &mut |len| {
-        usize::try_from(rand::random::<u64>() % (len as u64)).unwrap_or(0)
-    });
+    estimate_unfinished(&mut measured, device, work, &mut choose);
     let mut consumers: Vec<Consumer> = measured.into_iter().map(|(consumer, _)| consumer).collect();
     if !root
         .metadata()
@@ -330,6 +410,125 @@ fn consumers_below(
     });
     consumers.truncate(top.min(MAX_CONSUMERS));
     consumers
+}
+
+/// When a phase that may use one of `parts` of the time left has to stop.
+fn share_of(work: &WorkBudget, parts: u32) -> Instant {
+    let now = Instant::now();
+    now + work.deadline.saturating_duration_since(now) / parts
+}
+
+/// The order to look at directories in when time may end before the last.
+///
+/// Programs leave them by the thousand, alike but for a random ending, so only
+/// a few of each family come early. Of those, every other one is the shortest
+/// name left: names people choose are short and generated ones long. The rest
+/// is random, so what one report misses the next may see.
+///
+/// ts2's `/build/tmp` on 2026-12-22 held 339,220 directories in 16,543
+/// families. The ten that filled it came within the first 3,400.
+fn looking_order(found: &[Found], choose: &mut impl FnMut(usize) -> usize) -> Vec<usize> {
+    const FEW: usize = 16;
+    let mut random: Vec<usize> = (0..found.len()).collect();
+    for last in (1..random.len()).rev() {
+        random.swap(last, choose(last + 1));
+    }
+    let mut families: HashMap<&[u8], usize> = HashMap::new();
+    let (first, rest): (Vec<usize>, Vec<usize>) = random.into_iter().partition(|&index| {
+        let members = families.entry(found[index].family()).or_default();
+        *members += 1;
+        *members <= FEW
+    });
+    let mut shortest = first.clone();
+    shortest.sort_by_key(|&index| found[index].name.to_bytes().len());
+    let mut placed = vec![false; found.len()];
+    shortest
+        .into_iter()
+        .zip(first)
+        .flat_map(<[usize; 2]>::from)
+        .chain(rest)
+        .filter(|&index| !std::mem::replace(&mut placed[index], true))
+        .collect()
+}
+
+/// The `keep` directories that look largest, from quick samples that may use
+/// half of the budget.
+///
+/// Discovery used to stop at that many, in listing order. ts2's `/tmp` held
+/// 4,354 directories on 2026-12-22: the report named one of 0.1 GiB as the
+/// largest and never saw the one of 13.9 GiB.
+fn shortlist(
+    found: Vec<Found>,
+    keep: usize,
+    device: u64,
+    work: &mut WorkBudget,
+    choose: &mut impl FnMut(usize) -> usize,
+) -> Vec<Found> {
+    /// Reads for the first look at a directory. Most need fewer.
+    const FIRST_LOOK: usize = 64;
+    let until = share_of(work, 2);
+    let held = work.remaining / 2;
+    work.remaining -= held;
+    let order = looking_order(&found, choose);
+    let mut sizes: HashMap<usize, u64> = HashMap::new();
+    let mut unsized_yet: HashSet<usize> = HashSet::new();
+    let mut pending = order.clone();
+    let mut reads = FIRST_LOOK;
+    // A directory that uses up its reads is larger than most. It gets another
+    // look with more of them, once the others have had theirs.
+    while !pending.is_empty() && work.remaining > 0 && Instant::now() < until {
+        let now = Instant::now();
+        let round_until = now + (until - now) / 2;
+        let mut again = Vec::new();
+        for index in pending {
+            if work.remaining == 0 || Instant::now() >= round_until {
+                break;
+            }
+            let Ok(Some(directory)) = found[index].open(device) else {
+                continue;
+            };
+            let mut allowance = reads;
+            let size = estimate_tree(
+                &directory,
+                device,
+                work,
+                &mut allowance,
+                round_until,
+                choose,
+            );
+            let cut_short = allowance == 0 || Instant::now() >= round_until;
+            if cut_short {
+                again.push(index);
+            }
+            if let Some(bytes) = size {
+                unsized_yet.remove(&index);
+                sizes.insert(index, bytes);
+            } else if cut_short && !sizes.contains_key(&index) {
+                unsized_yet.insert(index);
+            }
+        }
+        pending = again;
+        reads = reads.saturating_mul(16);
+    }
+    work.remaining += held;
+    // One too large to size in time comes first, but those get only half of
+    // the places. One never looked at comes last.
+    let mut largest: Vec<(usize, u64)> =
+        sizes.iter().map(|(&index, &size)| (index, size)).collect();
+    largest.sort_by_key(|&(_, size)| Reverse(size));
+    let unseen = order
+        .into_iter()
+        .filter(|index| !sizes.contains_key(index) && !unsized_yet.contains(index));
+    let mut found: Vec<Option<Found>> = found.into_iter().map(Some).collect();
+    unsized_yet
+        .iter()
+        .copied()
+        .take(keep / 2)
+        .chain(largest.into_iter().map(|(index, _)| index))
+        .chain(unseen)
+        .filter_map(|index| found[index].take())
+        .take(keep)
+        .collect()
 }
 
 /// Sample every consumer the walk left unfinished, sharing what is left of
@@ -371,7 +570,7 @@ const LISTED_PER_UNIT: usize = 64;
 /// subdirectories on the same device.
 struct Level {
     own: u64,
-    children: Vec<(std::ffi::CString, Stat)>,
+    children: Vec<(CString, Stat)>,
 }
 
 /// Knuth's estimate of a tree's allocated bytes. A probe walks one random
@@ -599,25 +798,27 @@ fn read_level(
 
 #[allow(clippy::too_many_arguments)]
 fn discover(
-    directory: &File,
-    path: &Path,
+    parent: &Rc<Parent>,
     device: u64,
     expand: bool,
-    candidates: &mut Vec<Candidate>,
+    found: &mut Vec<Found>,
     work: &mut WorkBudget,
     allowance: &mut usize,
+    deadline: Instant,
 ) -> bool {
-    let Ok(stamp) = directory.metadata() else {
+    let Ok(stamp) = parent.directory.metadata() else {
         return false;
     };
-    let Ok(mut entries) = Dir::read_from(directory) else {
+    let Ok(mut entries) = Dir::read_from(&parent.directory) else {
         return false;
     };
     let mut complete = true;
+    let mut listed = 0_usize;
     loop {
-        if !work.take(allowance, work.deadline) {
+        if listed.is_multiple_of(LISTED_PER_UNIT) && !work.take(allowance, deadline) {
             return false;
         }
+        listed += 1;
         let Some(entry) = entries.read() else {
             break;
         };
@@ -629,47 +830,33 @@ fn discover(
         if matches!(name.to_bytes(), b"." | b"..") {
             continue;
         }
-        let Ok(stat) = statat(directory, name, AtFlags::SYMLINK_NOFOLLOW) else {
-            complete = false;
-            continue;
-        };
-        let Some(entry_device) = stat_device(&stat) else {
-            complete = false;
-            continue;
-        };
-        if entry_device != device || !FileType::from_raw_mode(stat.st_mode).is_dir() {
+        if !matches!(entry.file_type(), FileType::Directory | FileType::Unknown) {
             continue;
         }
-        if candidates.len() >= MAX_CONSUMERS {
-            return false;
-        }
-        let Ok(child) = open_directory(directory, name, &stat) else {
-            complete = false;
-            continue;
+        let entry = Found {
+            parent: Rc::clone(parent),
+            name: name.to_owned(),
         };
-        let child_path = path.join(std::ffi::OsStr::from_bytes(name.to_bytes()));
-        if expand && name.to_str().is_ok_and(|name| CONTAINERS.contains(&name)) {
-            complete &= discover(
-                &child,
-                &child_path,
-                device,
-                false,
-                candidates,
-                work,
-                allowance,
-            );
-        } else if let Ok(stamp) = child.metadata() {
-            candidates.push(Candidate {
-                path: child_path,
-                directory: child,
-                stamp,
-            });
-        } else {
-            complete = false;
+        if !(expand && name.to_str().is_ok_and(|name| CONTAINERS.contains(&name))) {
+            found.push(entry);
+            continue;
         }
+        let container = match entry.open(device) {
+            Ok(Some(directory)) => Rc::new(Parent {
+                path: entry.path(),
+                directory,
+            }),
+            Ok(None) => continue,
+            Err(_) => {
+                complete = false;
+                continue;
+            }
+        };
+        complete &= discover(&container, device, false, found, work, allowance, deadline);
     }
     complete
-        && directory
+        && parent
+            .directory
             .metadata()
             .is_ok_and(|after| same_stamp(&stamp, &after))
 }
@@ -1201,6 +1388,77 @@ mod tests {
         let consumers = top_consumers(mount.path(), 10_000, usize::MAX);
         assert_eq!(consumers.len(), MAX_CONSUMERS);
         assert!(consumers.iter().all(|consumer| !consumer.complete));
+    }
+
+    /// With more directories than are measured, listing order used to decide
+    /// which ones the report could name at all.
+    #[test]
+    fn the_largest_directories_are_found_among_thousands_of_small_ones() {
+        let mount = tempfile::tempdir().unwrap();
+        let mut large = Vec::new();
+        for index in 0..2_000 {
+            let directory = mount.path().join(format!("job-{index:04}"));
+            if index % 400 == 199 {
+                // As copies of a repository are: too wide and too deep for a
+                // first look, and nothing large near the top.
+                for leaf in 0..400 {
+                    let leaf = directory.join(format!("{}/{}", leaf / 4, leaf % 4));
+                    fs::create_dir_all(&leaf).unwrap();
+                    fs::write(leaf.join("data"), vec![7u8; 16 * 1024]).unwrap();
+                }
+                large.push(directory);
+            } else if index % 20 == 0 {
+                // Also too wide for a first look, and small.
+                for child in 0..80 {
+                    fs::create_dir_all(directory.join(child.to_string())).unwrap();
+                }
+            } else {
+                fs::create_dir(&directory).unwrap();
+                fs::write(directory.join("log"), b"small").unwrap();
+            }
+        }
+        let consumers = top_consumers(mount.path(), PROBE_BUDGET_ENTRIES, large.len());
+        let mut named: Vec<_> = consumers.iter().map(|row| row.path.clone()).collect();
+        named.sort();
+        assert_eq!(named, large);
+        assert!(consumers.iter().all(|row| row.bytes >= 400 * 16 * 1024));
+    }
+
+    /// Of a hundred thousand names there is time for a few thousand: one that
+    /// a person chose has to be among the first of them.
+    #[test]
+    fn a_chosen_name_is_looked_at_before_generated_ones() {
+        let directory = tempfile::tempdir().unwrap();
+        let parent = Rc::new(Parent {
+            path: directory.path().to_path_buf(),
+            directory: File::open(directory.path()).unwrap(),
+        });
+        let ids = (0..3_000).map(|id| format!("{id:021x}"));
+        // Shorter than one of the chosen names, so being short is not enough.
+        let runs = (0..100_000).map(|run| format!("t-{run:06}"));
+        let chosen = ["icyknoll", "claude-1000"].map(str::to_owned);
+        let found: Vec<Found> = ids
+            .chain(runs)
+            .chain(chosen)
+            .map(|name| Found {
+                parent: Rc::clone(&parent),
+                name: CString::new(name).unwrap(),
+            })
+            .collect();
+        let mut state = 1_usize;
+        let order = looking_order(&found, &mut |len| {
+            state = state
+                .wrapping_mul(6_364_136_223)
+                .wrapping_add(1_442_695_041);
+            (state >> 16) % len
+        });
+        let at = |index: usize| order.iter().position(|&other| other == index).unwrap();
+        // Every other place, behind at most 16 of the runs.
+        assert!(at(found.len() - 1) < 36, "claude-1000");
+        assert!(at(found.len() - 2) < 36, "icyknoll");
+        let mut all = order;
+        all.sort_unstable();
+        assert!(all.into_iter().eq(0..found.len()), "each exactly once");
     }
 
     #[test]
