@@ -4,7 +4,9 @@ All notable changes to `storage_ballast_helper` (`sbh`) are documented here.
 
 Versions with published GitHub Release assets are marked **[release]**. Versions without that marker were tagged or referenced in commit messages but not published as GitHub Releases. `scripts/changelog_check.sh --all` audits the markers against GitHub, and `scripts/dsr_release.sh publish` refuses to publish a tag that has no section here. Commit links point to the canonical repository at `https://github.com/Dicklesworthstone/storage_ballast_helper`.
 
-## Unreleased
+## v0.9.9 **[release]**
+
+Compare: [`v0.9.7...v0.9.9`](https://github.com/Dicklesworthstone/storage_ballast_helper/compare/v0.9.7...v0.9.9)
 
 This is the first published version since v0.9.7, so it also brings everything
 listed under v0.9.8, which was held back for the first fix below.
@@ -48,7 +50,39 @@ directory with its level. `sbh protect` keeps one, and
   one that found such a folder now reads it to the end; what it meets down there
   can keep the folder, and is not deleted by itself. **Expect more cleanup than
   before**: over one day on 18 hosts, 62 to 98 % of the scans that had found
-  something deleted nothing. What counts as deletable has not changed.
+  something deleted nothing.
+- **Temp folders in use, and reports in them, are no longer deleted for their
+  name** (bd-jja6). Since v0.6.19 sbh treats a folder that `mktemp -d` named,
+  such as `/tmp/review.Xy9kLmNo`, as scratch. From Orange on it could delete one
+  after 30 idle minutes, with a report or a patch in it too. Agents work in such
+  folders: the task lists on four hosts cite 42 deleted ones, and of the 36
+  checked, 18 had been idle for less than an hour. Such a folder now goes only
+  after a week without a write anywhere in it, at every pressure level, and
+  never with a document or a patch directly in it. Build output still goes as
+  before. **Such folders take up more space than before**: in the logs of 12
+  hosts, up to 63 GB of them were deleted within a week on one host.
+- **Only a project's own install of `node_modules` is deleted** (bd-gb55). sbh took
+  every `node_modules` in a temp tree, or beside a `package.json`, for one.
+  - Tests and comparisons bring their own, a few small files that no install
+    gives back: on one host sbh deleted 5,545 `node_modules` within a month,
+    0.8 GB in all, most of them in agents' working folders and test folders.
+    Now one goes only when npm, yarn, pnpm, bun or deno left its files in it
+    (`.bin`, `.package-lock.json`, `.modules.yaml` and so on).
+  - bun, pnpm and yarn keep the programs you install in a `global` folder with a
+    `package.json`. With a home directory in `scanner.root_paths` sbh deleted
+    them: check that the commands in `~/.bun/bin` still work, and install them
+    again if not.
+  - One inside an installed or cached package is part of that package.
+  - One under 1 MiB stays. It usually holds a workspace package's links into the
+    shared install, and without it the checkout no longer builds. On 19 hosts
+    sbh deleted 17,600 of them, which freed 0.5 GB in all; the 750 larger ones
+    freed 675 GB.
+- **A `.fsqlite` file counts as a database** (bd-s07w), like `*.sqlite` and
+  `*.db`: a folder with one near its top is never deleted.
+- **One bad look at the open files no longer cancels a batch** (bd-pfh7). A
+  process that started or ended during the look made it incomplete, and then sbh
+  deleted nothing from that batch: 10 of 1,365 batches on the fleet. It now looks
+  up to three times before it gives up.
 - **An empty `.git` folder no longer stops cleanup below it** (bd-o79d). sbh asks
   git about every `.git` above a candidate and keeps the candidate when git
   cannot answer. An empty one makes git fail, so a single empty `.git` in a temp
@@ -69,6 +103,16 @@ directory with its level. `sbh protect` keeps one, and
   family of generated names and short names first, looks longer at those too
   large for that, and measures the ones that look largest. On both it now names
   the largest one first. The sizes stay rough there, mostly too low.
+- **A Yellow disk with constant file changes rebuilds its ballast** (bd-0ggy).
+  Each scan that a file change started, and that found nothing, postponed the
+  pressure-driven scan and lengthened its wait. Only that scan can declare a disk
+  done, and the ballast is rebuilt after that. With a change every 90 seconds it
+  never came. It now waits only for its own last empty scan. Disks with a single
+  scan root were affected.
+- **sbh says why its control socket is off** (bd-di6w). When the service moves to
+  another user, the socket's lock file still belongs to the old one, and the
+  daemon refuses it. The log, `sbh daemon ping` and `sbh doctor --service` now
+  name the file, both users and the command that fixes it.
 - **The log says when a dispatched candidate is kept after all** (bd-pqw8). A
   directory inside or around a path the host must keep was logged as
   `verdict=dispatch` and then dropped without a word, 334 times in eight hours on
