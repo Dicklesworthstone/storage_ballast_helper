@@ -103,6 +103,20 @@ impl FsStatsSample {
         self.mount_directory_identity().map(|(device, _)| device)
     }
 
+    /// Whether both samples read one disk, possibly through two mounts.
+    ///
+    /// `ProtectSystem=strict` gives every writable path a mount of its own, so
+    /// `/` and `/var/tmp` differ by mount there and by nothing else. Btrfs
+    /// numbers each subvolume as a device; what they share is the block device
+    /// they name. Other names (`tmpfs`, `overlay`) say nothing about a disk.
+    pub(crate) fn same_disk_as(&self, other: &Self) -> bool {
+        let device = self.mount_device_id();
+        self.binding.fs_type == other.binding.fs_type
+            && ((device.is_some() && device == other.mount_device_id())
+                || (self.binding.device.starts_with("/dev/")
+                    && self.binding.device == other.binding.device))
+    }
+
     pub(crate) fn has_virtual_capacity(&self) -> bool {
         self.auxiliary.as_ref().is_some_and(|a| a.virtual_capacity)
     }
@@ -247,6 +261,9 @@ enum ProbeRequest {
 #[derive(Clone)]
 enum ProbeValue {
     Filesystem(Box<FsStatsSample>),
+    /// The requested path does not exist, which is an answer, unlike a probe
+    /// that failed or has not finished.
+    MissingPath,
     MountInventory(Vec<MountPoint>),
     CapacityMetadata,
 }
@@ -331,8 +348,11 @@ impl FsStatsCollector {
         let probe = Arc::new(move |request: &ProbeRequest| {
             match request {
                 ProbeRequest::Filesystem(path) => {
-                    collect_background_sample(worker_platform.as_ref(), path)
-                        .map(|sample| ProbeValue::Filesystem(Box::new(sample)))
+                    match collect_background_sample(worker_platform.as_ref(), path) {
+                        Ok(sample) => Ok(ProbeValue::Filesystem(Box::new(sample))),
+                        Err(_) if path_is_missing(path) => Ok(ProbeValue::MissingPath),
+                        Err(error) => Err(error),
+                    }
                 }
                 ProbeRequest::MountInventory => worker_platform
                     .mount_points()
@@ -382,7 +402,7 @@ impl FsStatsCollector {
             })?;
         match observation.value {
             ProbeValue::MountInventory(mounts) => Ok(mounts),
-            ProbeValue::Filesystem(_) | ProbeValue::CapacityMetadata => {
+            ProbeValue::Filesystem(_) | ProbeValue::MissingPath | ProbeValue::CapacityMetadata => {
                 unreachable!("inventory request has inventory result")
             }
         }
@@ -456,6 +476,10 @@ impl FsStatsCollector {
                 sample.collected_at = observation.collected_at;
                 Ok(*sample)
             }
+            ProbeValue::MissingPath => Err(SbhError::FsStats {
+                path: path.to_path_buf(),
+                details: "path does not exist".to_string(),
+            }),
             ProbeValue::MountInventory(_) | ProbeValue::CapacityMetadata => {
                 unreachable!("filesystem request has filesystem result")
             }
@@ -485,6 +509,29 @@ impl FsStatsCollector {
                 details: "path does not belong to known mount".to_string(),
             })?;
         self.collect_for_mount(mount, mounts.generation)
+    }
+
+    /// Whether the latest look at `path` found nothing there. A look that
+    /// failed or is still running says nothing, so it is not "missing".
+    pub(crate) fn is_missing(&self, path: &Path) -> bool {
+        self.background.as_ref().map_or_else(
+            || path_is_missing(path),
+            |background| {
+                background
+                    .observe(
+                        &ProbeRequest::Filesystem(path.to_path_buf()),
+                        is_system_root(path),
+                    )
+                    .is_ok_and(|seen| matches!(seen.value, ProbeValue::MissingPath))
+            },
+        )
+    }
+
+    /// Whether both paths are on one disk, possibly through two mounts: the
+    /// rule by which the daemon decides that a disk has a scan root.
+    pub fn on_one_disk(&self, left: &Path, right: &Path) -> Result<bool> {
+        let left = self.collect_admission_sample(left)?;
+        Ok(left.same_disk_as(&self.collect_admission_sample(right)?))
     }
 
     /// Admission needs coherent root and mount identities as well as counters.
@@ -747,6 +794,11 @@ fn is_system_root(path: &Path) -> bool {
         return true;
     }
     path == Path::new("/")
+}
+
+/// Follows symlinks: a dangling one leads nowhere either.
+fn path_is_missing(path: &Path) -> bool {
+    std::fs::metadata(path).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
 }
 
 /// Collect one complete sample on the calling thread. It can block on a stuck
@@ -1302,5 +1354,97 @@ mod tests {
         let mut resized = original.clone();
         resized.stats.total_bytes = 2_000;
         assert!(!original.same_filesystem_as(&resized));
+    }
+
+    #[test]
+    fn one_disk_is_recognized_through_two_mounts() {
+        let (_temp, sample) = sample_on("ext4");
+        let on = |number: Option<u64>, device: &str, fs_type: &str| {
+            let mut sample = sample.clone();
+            sample.binding.device = device.to_string();
+            sample.binding.fs_type = fs_type.to_string();
+            sample.auxiliary.as_mut().unwrap().directory_identity =
+                number.map(|device| (device, 2));
+            sample
+        };
+        let cases = [
+            // `/` and `/var/tmp` to a daemon under `ProtectSystem=strict`.
+            (
+                (Some(1), "/dev/sda2", "ext4"),
+                (Some(1), "/dev/sda2", "ext4"),
+                true,
+            ),
+            // Two spellings of one device, and two Btrfs subvolumes.
+            (
+                (Some(1), "/dev/root", "ext4"),
+                (Some(1), "/dev/sda2", "ext4"),
+                true,
+            ),
+            (
+                (Some(1), "/dev/sda2", "btrfs"),
+                (Some(2), "/dev/sda2", "btrfs"),
+                true,
+            ),
+            (
+                (None, "/dev/sda2", "ext4"),
+                (None, "/dev/sda2", "ext4"),
+                true,
+            ),
+            // Two disks, two tmpfs mounts, and two unknown devices.
+            (
+                (Some(1), "/dev/sda2", "ext4"),
+                (Some(2), "/dev/sdb1", "ext4"),
+                false,
+            ),
+            (
+                (Some(1), "tmpfs", "tmpfs"),
+                (Some(2), "tmpfs", "tmpfs"),
+                false,
+            ),
+            (
+                (None, "overlay", "overlay"),
+                (None, "overlay", "overlay"),
+                false,
+            ),
+            (
+                (Some(1), "/dev/sda2", "ext4"),
+                (Some(1), "/dev/sda2", "xfs"),
+                false,
+            ),
+        ];
+        for (left, right, same) in cases {
+            let (a, b) = (on(left.0, left.1, left.2), on(right.0, right.1, right.2));
+            assert_eq!(a.same_disk_as(&b), same, "{left:?} {right:?}");
+            assert_eq!(b.same_disk_as(&a), same, "{right:?} {left:?}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_path_is_missing_only_once_a_probe_found_nothing_there() {
+        let temp = tempfile::tempdir().unwrap();
+        let gone = temp.path().join("gone");
+        let dangling = temp.path().join("dangling");
+        std::os::unix::fs::symlink(&gone, &dangling).unwrap();
+        let collector = FsStatsCollector::new_background(
+            Arc::new(crate::platform::linux::LinuxPal::new()),
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+        );
+        let settled = |check: &dyn Fn() -> bool| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !check() {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        for path in [&gone, &dangling] {
+            assert!(!collector.is_missing(path), "its probe has just started");
+            settled(&|| collector.is_missing(path));
+            let error = collector.collect_sample(path).unwrap_err().to_string();
+            assert!(error.contains("does not exist"), "{error}");
+        }
+        settled(&|| collector.collect_sample(temp.path()).is_ok());
+        assert!(!collector.is_missing(temp.path()));
     }
 }

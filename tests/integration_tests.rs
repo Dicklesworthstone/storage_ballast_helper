@@ -583,6 +583,9 @@ fn deleted_open_blame_finds_an_unlinked_executable() {
     let fixture = tempfile::tempdir().unwrap();
     let executable = fixture.path().join("retained-executable");
     fs::copy(std::env::current_exe().unwrap(), &executable).unwrap();
+    // ext4 can add a block for the file's extents when it writes the data out,
+    // and the sizes below are compared exactly.
+    fs::File::open(&executable).unwrap().sync_all().unwrap();
     let ready = fixture.path().join("ready");
     let mut child = ChildGuard::new(spawn_copied_executable(
         Command::new(&executable)
@@ -2453,6 +2456,51 @@ fn parse_json_stdout(result: &common::CmdResult) -> Value {
             result.log_path.display()
         )
     })
+}
+
+/// The daemon leaves the caches of a disk alone once a scan root is on it, and
+/// the preview has to say so. `/dev/shm` is a disk without caches of its own.
+#[test]
+#[cfg(target_os = "linux")]
+fn the_catalog_preview_names_the_scan_roots_on_that_disk() {
+    let elsewhere = tempfile::tempdir().expect("create a root on another disk");
+    let here = tempfile::tempdir_in("/dev/shm").expect("create a root in /dev/shm");
+    let here = here.path().to_string_lossy();
+    let elsewhere = elsewhere.path().to_string_lossy();
+    let config = tempfile::NamedTempFile::new().expect("create a config");
+    let config_path = config.path().to_string_lossy();
+
+    for (roots, expected, scans) in [
+        (
+            format!("\"{elsewhere}\", \"{here}\""),
+            serde_json::json!([here]),
+            format!("not run here, since scanner.root_paths has {here} on this disk"),
+        ),
+        (
+            format!("\"{elsewhere}\", \"{here}/absent\""),
+            serde_json::json!([]),
+            "catalog scans enabled:".to_string(),
+        ),
+    ] {
+        fs::write(
+            config.path(),
+            format!("[scanner]\nroot_paths = [{roots}]\n"),
+        )
+        .expect("write the config");
+        let preview = |json: &[&str]| {
+            let mut args = vec!["--config", &*config_path];
+            args.extend_from_slice(json);
+            args.extend_from_slice(&["scan", "--catalog", "/dev/shm"]);
+            let result = common::run_cli_case("the_catalog_preview_names_the_scan_roots", &args);
+            assert!(result.status.success(), "{roots}: {}", result.stderr);
+            result.stdout
+        };
+        let payload: Value = serde_json::from_str(preview(&["--json"]).trim()).expect("JSON");
+        assert_eq!(payload["scan_roots_on_disk"], expected, "{roots}");
+        assert_eq!(payload["enabled"], true, "{roots}");
+        let text = preview(&[]);
+        assert!(text.contains(&scans), "{roots}: {text}");
+    }
 }
 
 #[test]

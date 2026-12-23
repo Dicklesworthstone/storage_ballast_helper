@@ -1693,6 +1693,10 @@ mod tests {
         let platform = crate::platform::pal::detect_platform().unwrap();
         let root = collect_background_sample(platform.as_ref(), Path::new("/")).unwrap();
         assert!(root.stats.is_readonly, "ProtectSystem=strict is missing");
+        // A scan root in the grant is on the disk of `/`, on another mount.
+        let grant = collect_background_sample(platform.as_ref(), granted).unwrap();
+        assert_ne!(grant.stats.mount_point, root.stats.mount_point);
+        assert!(grant.same_disk_as(&root), "{grant:?} {root:?}");
         let cache = granted.join("cache");
         fs::create_dir(&cache).unwrap();
         let item = candidate(&cache.join("target"));

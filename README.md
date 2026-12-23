@@ -1280,10 +1280,12 @@ not obtain a queue slot runs ahead of repeatedly admitted peers. A catalog
 request that the queue rejects, or that scan pacing drops before it starts,
 remains due for retry instead of consuming its scan epoch.
 
-A catalog directory is cleaned only through its own writable mount, which must
-show the pressured filesystem. This is what lets catalog cleanup relieve `/`
-under the generated systemd unit, where `/` itself is read-only and `/home`,
-`/root` and `/var/tmp` are separate mounts of it.
+Catalog cleanup runs only on a pressured disk that has no `scanner.root_paths`
+entry anywhere on it. The disk counts, not the mount: the generated systemd unit
+makes `/` read-only and `/home`, `/root` and `/var/tmp` separate mounts of it, so
+a scan root in `/var/tmp` keeps the cleanup off `/`. A root sbh has not managed
+to read yet keeps it off too. Without such a root, a catalog directory is cleaned
+only through its own writable mount, which must show the pressured filesystem.
 
 It is also one unit, so the pre-scan nominates nothing inside it. The scanner
 ranks it from a sample, and the executor reads all of it right before the

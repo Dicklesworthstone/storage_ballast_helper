@@ -4,24 +4,74 @@ All notable changes to `storage_ballast_helper` (`sbh`) are documented here.
 
 Versions with published GitHub Release assets are marked **[release]**. Versions without that marker were tagged or referenced in commit messages but not published as GitHub Releases. `scripts/changelog_check.sh --all` audits the markers against GitHub, and `scripts/dsr_release.sh publish` refuses to publish a tag that has no section here. Commit links point to the canonical repository at `https://github.com/Dicklesworthstone/storage_ballast_helper`.
 
-## v0.9.8 **[release]**
+## Unreleased
+
+This is the first published version since v0.9.7, so it also brings everything
+listed under v0.9.8, which was held back for the first fix below.
+
+**Before upgrading:** if `/` is under pressure and `scanner.root_paths` has
+nothing on its disk, sbh now cleans old caches there also under its own systemd
+unit, where v0.9.7 tried and could not: from Orange `/var/tmp/*` idle for 7 days,
+and from Red also any `~/.cache/*` idle for 14 days. The default roots `/tmp` and
+`/var/tmp` are normally on that disk, and then nothing changes. Idle means not
+written, and not read where the mount records that. A `noatime` mount does not,
+and macOS hardly does, so a cache that is only read counts as idle there. `sbh
+scan --catalog /` says whether the cleanup would run on your host and lists each
+directory with its level. `sbh protect` keeps one, and
+`scanner.catalog_roots_on_pressured_device = false` turns the cleanup off.
+
+### Fixed
+
+- **Catalog cleanup stays off a disk that has a scan root, also under sbh's own
+  systemd unit** (bd-ngu8). It is meant for a full disk on which
+  `scanner.root_paths` has nothing. sbh compared mounts to decide that, and
+  `ProtectSystem=strict` gives every writable path a mount of its own, so no root
+  was ever "on" `/`. v0.9.7 could not act on the mistake. v0.9.8 could: on
+  vmi1227854, where `/var/tmp` is a scan root, it deleted 175 idle test
+  directories there within minutes. sbh now compares disks. It also no longer
+  reports such a `/` as unprotected; `idle_reason` says
+  `scanned_through_another_mount`.
+- **An empty `.git` folder no longer stops cleanup below it** (bd-o79d). sbh asks
+  git about every `.git` above a candidate and keeps the candidate when git
+  cannot answer. An empty one makes git fail, so a single empty `.git` in a temp
+  root kept everything in it. On ts2 that stopped all cleanup of `/build/tmp` for
+  seven days, on csd of `/tmp` and `/data/ssd/tmp`. The log showed it only as
+  `refused at execution (contains_git=N)`. Until you have this version, `rmdir`
+  the folder; it only succeeds on an empty one.
+- **A config reload takes effect on a throttled daemon** (bd-a92q). A slow host
+  can throttle the daemon to one tick a minute. A finished reload counted only
+  within 60 seconds of its start, so each one expired and began again. On trj a
+  reload waited 58 minutes. Looking for new volumes had the same fault. Until
+  you have this version, `systemctl restart sbh` applies a change at once.
+- **The space report finds the largest directory among thousands** (bd-e7pw). It
+  looked at the first 128 directories the filesystem listed and no others. On ts2
+  `/tmp` held 4,354 of them; the report named one of 0.1 GiB as the largest while
+  another held 13.9 GiB. `/build/tmp` there held 339,220. It now lists every
+  name, looks briefly at as many directories as time allows, a few of each
+  family of generated names and short names first, looks longer at those too
+  large for that, and measures the ones that look largest. On both it now names
+  the largest one first. The sizes stay rough there, mostly too low.
+- **The log says when a dispatched candidate is kept after all** (bd-pqw8). A
+  directory inside or around a path the host must keep was logged as
+  `verdict=dispatch` and then dropped without a word, 334 times in eight hours on
+  one host.
+- **Release binaries no longer call themselves `-dirty`** (bd-pqw8). dsr builds
+  from a copy without `.beads`, and the build counted that as a local change.
+- **A release without the dashboard cockpit is refused.** Packaging now stops at
+  a binary built without the `tui` feature. dsr's config on one build host lacked
+  it, as in v0.7.9, and would have shipped v0.9.8 that way.
+
+## v0.9.8
 
 Compare: [`v0.9.7...v0.9.8`](https://github.com/Dicklesworthstone/storage_ballast_helper/compare/v0.9.7...v0.9.8)
+
+Tagged, never published. Its catalog cleanup also ran on `/` where a scan root
+was already on that disk (bd-ngu8, fixed in the next version).
 
 Mostly scanner fixes since v0.9.7. The pre-scan takes turns between folders and
 repeats fewer checks, so one wide folder no longer keeps it from the rest of a
 root. Catalog cleanup of `/` works under sbh's systemd unit, and reads a whole
 cache before it deletes it.
-
-**Before upgrading:** catalog cleanup of `/` works again on hosts that run
-sbh's systemd unit. The option is on by default. If `/` is under pressure and no
-scan root is on it, sbh now deletes old cache directories there: from Orange
-`/var/tmp/*` idle for 7 days, and from Red also any `~/.cache/*` idle for 14
-days. Idle means not written, and not read where the mount records that. A
-`noatime` mount does not, and macOS hardly does, so a cache that is only read
-counts as idle there. `sbh scan --catalog /` lists each one with its level and
-says whether reads are recorded, `sbh protect` keeps one, and
-`scanner.catalog_roots_on_pressured_device = false` turns the cleanup off.
 
 ### Added
 

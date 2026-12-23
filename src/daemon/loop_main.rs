@@ -2922,8 +2922,16 @@ enum SourceFreshness {
 #[derive(Debug, Clone)]
 struct PressureObservationSource {
     key: PressureObservationKey,
-    mount: PathBuf,
-    observed_at: Instant,
+    sample: FsStatsSample,
+}
+
+/// Where a configured root is, for deciding whether a disk has one.
+enum RootDisk {
+    Of(Box<FsStatsSample>),
+    /// The root does not exist, so it is on no disk.
+    Nowhere,
+    /// Never observed: it may be on any disk.
+    Unknown,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2933,7 +2941,7 @@ struct RememberedPressure {
 }
 
 /// Missing observations can hold recovery, never authorize work. Requested
-/// paths retain only their last owner and native observation time. A removed
+/// paths retain only their last owner and native observation. A removed
 /// watch path or a successful rebinding retires that ownership; a failed probe
 /// does not mean that the filesystem recovered or disappeared.
 #[derive(Default)]
@@ -2971,12 +2979,13 @@ impl PressureObservationRecovery {
     fn classify_source(&mut self, path: &Path, sample: &FsStatsSample) -> SourceFreshness {
         let key = PressureObservationKey::of(sample);
         let previous = self.sources.get(path);
-        let owner_changed = previous
-            .is_some_and(|source| source.key != key || source.mount != sample.stats.mount_point);
+        let owner_changed = previous.is_some_and(|source| {
+            source.key != key || source.sample.stats.mount_point != sample.stats.mount_point
+        });
         // A delayed result must not restore a superseded owner.
         if previous.is_some_and(|source| {
-            source.observed_at > sample.collected_at
-                || (owner_changed && source.observed_at == sample.collected_at)
+            source.sample.collected_at > sample.collected_at
+                || (owner_changed && source.sample.collected_at == sample.collected_at)
         }) {
             return SourceFreshness::Delayed;
         }
@@ -2993,8 +3002,7 @@ impl PressureObservationRecovery {
             path.to_path_buf(),
             PressureObservationSource {
                 key,
-                mount: sample.stats.mount_point.clone(),
-                observed_at: sample.collected_at,
+                sample: sample.clone(),
             },
         );
         if current {
@@ -3076,7 +3084,7 @@ impl PressureObservationRecovery {
                     self.sources
                         .get(path)
                         .filter(|source| source.key == key)
-                        .map(|source| (source.mount.clone(), reason.clone()))
+                        .map(|source| (source.sample.stats.mount_point.clone(), reason.clone()))
                 })
                 .collect();
             sources.sort();
@@ -11434,7 +11442,7 @@ impl MonitoringDaemon {
             .pressure_observation_recovery
             .sources
             .values()
-            .map(|source| source.mount.as_path())
+            .map(|source| source.sample.stats.mount_point.as_path())
             .chain(
                 self.mount_responses
                     .iter()
@@ -11733,15 +11741,35 @@ impl MonitoringDaemon {
 
         // Which configured roots live on which mount, resolved once per tick.
         let root_paths = self.config.scanner.root_paths.clone();
+        let root_samples: Vec<Option<FsStatsSample>> = root_paths
+            .iter()
+            .map(|root| self.fs_collector.collect_sample(root).ok())
+            .collect();
         let root_mounts: Vec<(PathBuf, Option<PathBuf>)> = root_paths
             .iter()
-            .map(|root| {
-                let mount = self
-                    .fs_collector
-                    .collect(root)
-                    .ok()
-                    .map(|stats| stats.mount_point);
+            .zip(&root_samples)
+            .map(|(root, sample)| {
+                let mount = sample
+                    .as_ref()
+                    .map(|sample| sample.stats.mount_point.clone());
                 (root.clone(), mount)
+            })
+            .collect();
+        // Which disk each root is on. A reading that is late for this tick
+        // does not move its root, so the last one still answers.
+        let root_disks: Vec<RootDisk> = root_paths
+            .iter()
+            .zip(root_samples)
+            .map(|(root, sample)| match sample {
+                Some(sample) => RootDisk::Of(Box::new(sample)),
+                None if self.fs_collector.is_missing(root) => RootDisk::Nowhere,
+                None => self
+                    .pressure_observation_recovery
+                    .sources
+                    .get(root)
+                    .map_or(RootDisk::Unknown, |last| {
+                        RootDisk::Of(Box::new(last.sample.clone()))
+                    }),
             })
             .collect();
         // Unknown roots cannot grant scan authority. In particular, predictive
@@ -11862,9 +11890,30 @@ impl MonitoringDaemon {
                         Some(pool.ballast_dir.clone()),
                     )
                 });
-            // A mount with no configured root and no cross-device fallback
+            // A root can be on this disk and not on this mount: sbh's own unit
+            // (`ProtectSystem=strict`) gives each writable path a mount of its
+            // own, so none is ever on `/` there (bd-ngu8).
+            let own_sample = roots_here
+                .is_empty()
+                .then(|| self.fs_collector.collect_sample(&mount).ok())
+                .flatten();
+            let peer_roots = own_sample.as_ref().map_or(0, |own| {
+                let scans_this_capacity = |root: &&RootDisk| {
+                    matches!(root, RootDisk::Of(root)
+                        if root.same_disk_as(own) && root.same_capacity_as(own))
+                };
+                root_disks.iter().filter(scans_this_capacity).count()
+            });
+            // A disk with no configured root and no cross-device fallback
             // still has a bounded surface: the known-safe caches on it.
-            let catalog = if roots_here.is_empty()
+            let disk_has_no_root = own_sample.as_ref().is_some_and(|own| {
+                root_disks.iter().all(|root| match root {
+                    RootDisk::Of(root) => !root.same_disk_as(own),
+                    RootDisk::Nowhere => true,
+                    RootDisk::Unknown => false,
+                })
+            });
+            let catalog = if disk_has_no_root
                 && !cross_device_fallback
                 && tick.ram_reclaim.is_none()
                 && tick.inode_reclaim.is_none()
@@ -11884,6 +11933,7 @@ impl MonitoringDaemon {
                 )) || tick.imminent_danger;
             let surface = MountSurface {
                 configured_roots: roots_here.len(),
+                peer_roots,
                 catalog_roots: catalog.len(),
                 ballast_pool: has_pool && (tick.inode_reclaim.is_none() || physical_release_here),
                 cross_device_fallback,
@@ -12164,7 +12214,7 @@ impl MonitoringDaemon {
                     replenish_mounts.insert(refill_mount);
                 }
                 MountState::ObserveOnly => {
-                    if tick.response.level != PressureLevel::Green {
+                    if tick.response.level != PressureLevel::Green && surface.peer_roots == 0 {
                         unprotected_mounts.insert(mount.clone(), tick.response.level);
                         if pressured_without_surface
                             .as_ref()
@@ -12922,7 +12972,7 @@ impl MonitoringDaemon {
             .pressure_observation_recovery
             .sources
             .values()
-            .map(|source| source.mount.clone())
+            .map(|source| source.sample.stats.mount_point.clone())
             .chain(
                 self.mount_responses
                     .iter()
@@ -16280,7 +16330,23 @@ impl ScanSafety {
         let candidates = rows.iter().map(SafetyObservation::from);
         let rejected = rejected_with_evidence(candidates, latest.chain(persisted));
         let mut mask = rejected.into_iter();
-        rows.retain(|_| !mask.next().expect("one scope decision per candidate"));
+        let mut kept = 0_usize;
+        let mut example = None;
+        rows.retain(|row| {
+            let refused = mask.next().expect("one scope decision per candidate");
+            if refused {
+                kept += 1;
+                example.get_or_insert_with(|| row.path.clone());
+            }
+            !refused
+        });
+        // The index replay has already reported `verdict=dispatch` for these.
+        if let Some(example) = example {
+            eprintln!(
+                "[SBH-SCANNER] not dispatched: {kept} candidate(s) inside or around a path this host must keep, such as {}",
+                example.display()
+            );
+        }
     }
 
     fn release_covered(
@@ -23039,7 +23105,7 @@ mod tests {
             use crate::core::config::PathsConfig;
             use crate::platform::types::{OpenFile, OpenFileKind, OpenFileMode};
 
-            let directory = tempfile::tempdir().unwrap();
+            let directory = crate::tempdir_outside_git();
             let root = directory.path();
             let paths = PathsConfig {
                 config_file: root.join("config.toml"),
@@ -24628,7 +24694,7 @@ mod tests {
                     .pressure_observation_recovery
                     .sources
                     .get(&root)
-                    .is_some_and(|source| source.mount == owner)
+                    .is_some_and(|source| source.sample.stats.mount_point == owner)
                 {
                     break;
                 }
@@ -24884,7 +24950,8 @@ mod tests {
         equal_time_parent.collected_at = mounted.collected_at;
         assert!(!observations.observe_source(&root, &equal_time_parent));
         assert!(!observations.topology_changed);
-        assert_eq!(observations.sources[&root].mount, mounted.stats.mount_point);
+        let owner = &observations.sources[&root].sample.stats.mount_point;
+        assert_eq!(owner, &mounted.stats.mount_point);
 
         observations.begin_tick(&paths);
         assert!(observations.observe_source(&root, &mounted));
@@ -24899,7 +24966,8 @@ mod tests {
         observations.begin_tick(&paths);
         assert!(observations.observe_source(&root, &returned));
         assert!(observations.topology_changed);
-        assert_eq!(observations.sources[&root].mount, Path::new("/"));
+        let owner = &observations.sources[&root].sample.stats.mount_point;
+        assert_eq!(owner, Path::new("/"));
 
         // Every counter can remain unavailable after ownership changed. That
         // outage must not erase the pending topology refresh on the next tick.
@@ -27300,6 +27368,159 @@ mod tests {
         }
     }
 
+    /// The background reading of `path`. A real tick has waited for those of
+    /// its roots and mounts before it handles their pressure.
+    #[cfg(target_os = "linux")]
+    fn awaited_sample(daemon: &MonitoringDaemon, path: &Path) -> FsStatsSample {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(sample) = daemon.fs_collector.collect_admission_sample(path) {
+                return sample;
+            }
+            assert!(Instant::now() < deadline, "{path:?} was never observed");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// vmi1227854, 2026-12-23: sbh's own unit (`ProtectSystem=strict`) gives
+    /// each writable path a mount of its own, so no scan root is ever on `/`.
+    /// Under pressure `/` counted as a disk without one and its caches were
+    /// cleaned, 175 directories below the configured `/var/tmp` among them;
+    /// with that off, sbh reported it could reclaim nothing there (bd-ngu8).
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn catalog_cleanup_is_only_for_a_disk_without_a_scan_root() {
+        // The configured root, the mount its last reading named when it is
+        // late this tick, and why the system mount is only observed. `None`
+        // means its catalog pass is sent.
+        let cases = [
+            (
+                "watched",
+                None,
+                Some(IdleReason::ScannedThroughAnotherMount),
+            ),
+            // A project quota: its free space is not the system mount's.
+            ("quota", None, Some(IdleReason::NoSurface)),
+            ("other-disk", None, None),
+            ("absent", None, None),
+            ("stalled/root", None, Some(IdleReason::NoSurface)),
+            (
+                "stalled/root",
+                Some("watched"),
+                Some(IdleReason::ScannedThroughAnotherMount),
+            ),
+            ("stalled/root", Some("other-disk"), None),
+        ];
+        for (root, last_seen, expected) in cases {
+            let context = format!("root={root} last_seen={last_seen:?}");
+            let mut fixture = RegretDaemonFixture::new();
+            let system = fixture.directory.path().join("system");
+            let cache = system.join("cache");
+            for directory in ["cache", "watched", "quota", "other-disk", "stalled/root"] {
+                std::fs::create_dir_all(system.join(directory)).unwrap();
+            }
+            let volume = |name: &str, total| {
+                let mount = system.join(name);
+                separate_disk_pressure_sample(&mount.to_string_lossy(), total, total / 10)
+            };
+            let other_disk = system.join("other-disk");
+            let daemon = &mut fixture.daemon;
+            daemon.platform = Arc::new(SlowPathPlatform {
+                inner: disk_pressure_platform(vec![
+                    disk_pressure_sample("/", 1_000_000, 900_000),
+                    crate::platform::pal::FsStats {
+                        is_readonly: true,
+                        ..separate_disk_pressure_sample(
+                            &system.to_string_lossy(),
+                            1_000_000,
+                            100_000,
+                        )
+                    },
+                    volume("watched", 1_000_000),
+                    volume("quota", 500_000),
+                    volume("absent", 1_000_000),
+                    volume("stalled/root", 1_000_000),
+                    disk_pressure_sample(&other_disk.to_string_lossy(), 1_000_000, 900_000),
+                ]),
+                slow: system.join("stalled"),
+                delay: Duration::from_secs(60),
+                probed: AtomicUsize::new(0),
+            });
+            let root = system.join(root);
+            daemon.config.scanner.root_paths = vec![root.clone()];
+            daemon.config.scanner.excluded_paths.clear();
+            daemon.config.scanner.protected_paths.clear();
+            daemon.config.scanner.catalog_roots_on_pressured_device = true;
+            daemon.config.scanner.quarantine_enabled = false;
+            daemon.enable_background_filesystem_observations();
+            daemon.catalog_observer = None;
+            daemon.catalog_root_cache.insert(
+                system.clone(),
+                (
+                    Instant::now(),
+                    vec![ExpandedCatalogRoot {
+                        path: cache.clone(),
+                        rule: "fixture-cache",
+                        confidence: cleanup_catalog::CleanupConfidence::Definite,
+                        min_age: Duration::from_hours(1),
+                    }],
+                ),
+            );
+            let own = awaited_sample(daemon, &system);
+            daemon
+                .mount_monitors
+                .entry(system.clone())
+                .or_insert_with(|| MountMonitor::new(&daemon.config))
+                .observe_filesystem(own, &daemon.config);
+            if let Some(mount) = last_seen {
+                let last = awaited_sample(daemon, &system.join(mount));
+                daemon
+                    .pressure_observation_recovery
+                    .observe_source(&root, &last);
+            }
+            if root.ends_with("absent") {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !daemon.fs_collector.is_missing(&root) {
+                    assert!(Instant::now() < deadline, "{context}");
+                    thread::sleep(Duration::from_millis(5));
+                }
+            } else if !root.ends_with("stalled/root") {
+                awaited_sample(daemon, &root);
+            }
+            daemon.behavior_state.mode = mock_behavior_mode(
+                ScanAggressiveness::Aggressive,
+                CleanupAction::AnyDefiniteCandidate,
+                BallastAction::None,
+                NotificationPriority::Low,
+            );
+            let tick = quarantine_tick(PressureLevel::Critical, &system);
+            let (scan_tx, scan_rx) = bounded(SCANNER_CHANNEL_CAP);
+            let (del_tx, _del_rx) = bounded(4);
+            daemon.mount_responses = vec![tick.clone()];
+            daemon.handle_pressure(&tick.response, &scan_tx, &scan_rx, &del_tx);
+
+            let sent: Vec<_> = scan_rx.try_iter().map(|request| request.paths).collect();
+            let wanted = expected.map_or_else(|| vec![vec![cache]], |_| Vec::new());
+            assert_eq!(sent, wanted, "{context}");
+            let record = daemon.mount_controllers[&system].record(Instant::now());
+            assert_eq!(record.idle_reason, expected, "{context}");
+            // A second alert of the same severity is held for an hour, so
+            // one that may still go out means none has.
+            let alerted = !daemon.reclaim_alerts.should_emit(
+                &system,
+                SpecialAlert::Critical,
+                Instant::now(),
+                Duration::from_hours(1),
+            );
+            assert_eq!(
+                alerted,
+                expected == Some(IdleReason::NoSurface),
+                "{context}"
+            );
+        }
+    }
+
     /// trj, 2026-12-22: `/` was in Reclaim with 245 catalog roots and never
     /// scanned one. Its daemon sees `/` read-only and `/home` as a separate
     /// writable mount, and each tick queued all 245 lookups in front of the
@@ -27354,18 +27575,12 @@ mod tests {
         // The fixture supplies the catalog; the pressure observations stay
         // on the background workers, as in production.
         daemon.catalog_observer = None;
+        awaited_sample(daemon, &daemon.config.scanner.root_paths[0]);
         for mount in [&system, &state] {
             daemon
                 .catalog_root_cache
                 .insert(mount.clone(), (Instant::now(), catalog.clone()));
-            let deadline = Instant::now() + Duration::from_secs(5);
-            let sample = loop {
-                if let Ok(sample) = daemon.fs_collector.collect_admission_sample(mount) {
-                    break sample;
-                }
-                assert!(Instant::now() < deadline, "the mount was never observed");
-                thread::sleep(Duration::from_millis(5));
-            };
+            let sample = awaited_sample(daemon, mount);
             daemon
                 .mount_monitors
                 .entry(mount.clone())
@@ -28998,7 +29213,7 @@ mod tests {
         // rebind. That is rejected, not silently treated as current success.
         assert!(!observations.observe_source(&alias, &critical));
         assert_eq!(
-            observations.sources[&alias].observed_at,
+            observations.sources[&alias].sample.collected_at,
             recovered.collected_at
         );
     }
@@ -29520,7 +29735,8 @@ mod tests {
                 daemon.maybe_replenish_pool(&mount, PressureLevel::Green, Instant::now()),
                 "{failure}: rejected reload blocked automatic refill"
             );
-            let deadline = Instant::now() + Duration::from_secs(10);
+            // Catches a hang; a worker short of disk IO needed more than 10 s.
+            let deadline = Instant::now() + Duration::from_mins(1);
             while daemon.ballast_replenisher.busy() {
                 daemon.poll_ballast_replenishment();
                 assert!(Instant::now() < deadline, "automatic refill did not finish");
@@ -31581,8 +31797,9 @@ mod tests {
     #[test]
     // The executor's open-file preflight always sweeps the real host, and a
     // sweep that cannot read other users' processes refuses the batch
-    // (open_scan_incomplete). That holds for a non-root run on Linux too; the
-    // Linux gate runs as root. Run these on macOS with sudo and --ignored.
+    // (open_scan_incomplete). A non-root run on Linux can only check that
+    // refusal; root is needed for the rest. Run these on macOS with sudo and
+    // --ignored.
     #[cfg_attr(
         target_os = "macos",
         ignore = "needs root: the executor sweeps the real host's processes"
@@ -31598,6 +31815,7 @@ mod tests {
             }
         }
 
+        let blind = some_process_is_hidden();
         for mode in [DeletionMode::Unlink, DeletionMode::Quarantine] {
             for errno in [libc::EROFS, libc::ENOSPC] {
                 let mut fixture = RegretDaemonFixture::new();
@@ -31667,7 +31885,7 @@ mod tests {
                         });
                     });
                     let deadline = Instant::now() + Duration::from_secs(10);
-                    while !shared.recovery_holds.device_is_held(device) {
+                    while !blind && !shared.recovery_holds.device_is_held(device) {
                         assert!(!worker.is_finished(), "executor omitted native incident");
                         assert!(
                             Instant::now() < deadline,
@@ -31675,8 +31893,10 @@ mod tests {
                         );
                         thread::sleep(Duration::from_millis(5));
                     }
-                    let generation = shared.recovery_holds.generation(device);
-                    assert!(shared.recovery_holds.release(generation));
+                    if !blind {
+                        let generation = shared.recovery_holds.generation(device);
+                        assert!(shared.recovery_holds.release(generation));
+                    }
                     let report = report_rx.recv_timeout(Duration::from_secs(10)).unwrap();
                     worker.join().unwrap();
                     report
@@ -31688,9 +31908,18 @@ mod tests {
                         recovery_incidents,
                         ..
                     } => {
-                        assert_eq!((*deleted, *failed), (0, 1), "{mode:?} errno={errno}");
-                        assert_eq!(recovery_incidents.len(), 1);
-                        assert_eq!(recovery_incidents[0].device_id, Some(device));
+                        // A blind executor never reaches the refused call.
+                        assert_eq!(
+                            (*deleted, *failed),
+                            (0, u64::from(!blind)),
+                            "{mode:?} errno={errno}"
+                        );
+                        assert_eq!(recovery_incidents.len(), usize::from(!blind));
+                        assert!(
+                            recovery_incidents
+                                .iter()
+                                .all(|incident| incident.device_id == Some(device))
+                        );
                     }
                     WorkerReport::ScanCompleted { .. } => panic!("expected deletion receipt"),
                 }
@@ -40150,8 +40379,9 @@ mod tests {
     #[test]
     // The executor's open-file preflight always sweeps the real host, and a
     // sweep that cannot read other users' processes refuses the batch
-    // (open_scan_incomplete). That holds for a non-root run on Linux too; the
-    // Linux gate runs as root. Run these on macOS with sudo and --ignored.
+    // (open_scan_incomplete). A non-root run on Linux can only check that
+    // refusal; root is needed for the rest. Run these on macOS with sudo and
+    // --ignored.
     #[cfg_attr(
         target_os = "macos",
         ignore = "needs root: the executor sweeps the real host's processes"
@@ -40208,6 +40438,15 @@ mod tests {
                     feedback,
                 )
                 .unwrap();
+            if some_process_is_hidden() {
+                drop(receipt);
+                worker.join().unwrap();
+                assert!(
+                    paths.iter().all(|path| path.exists()),
+                    "a blind daemon removed a candidate"
+                );
+                continue;
+            }
             let deadline = Instant::now() + Duration::from_secs(10);
             while paths.iter().all(|path| path.exists()) {
                 assert!(!worker.is_finished(), "batch ended without an unlink");
@@ -42262,7 +42501,8 @@ mod tests {
                 .expected_count(),
             5
         );
-        let deadline = Instant::now() + Duration::from_secs(10);
+        // Catches a hang; a worker short of disk IO needed more than 10 s.
+        let deadline = Instant::now() + Duration::from_mins(1);
         while daemon.ballast_replenisher.busy() {
             daemon.poll_ballast_replenishment();
             assert!(
@@ -44987,7 +45227,7 @@ mod tests {
             tree_newest_mtime,
         };
 
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::tempdir_outside_git();
         let root = temp.path().join("compiler-data");
         let crate_dir = root.join("example-0123456789abc");
         let session = crate_dir.join("s-0123456789-0123456-0123456789abcdefghijklmno");
@@ -52960,9 +53200,7 @@ mod tests {
                 prediction_confident: false,
                 surface: MountSurface {
                     configured_roots: 1,
-                    catalog_roots: 0,
-                    ballast_pool: false,
-                    cross_device_fallback: false,
+                    ..MountSurface::default()
                 },
                 releasable_ballast: false,
                 recovery_needed: false,
@@ -56455,7 +56693,7 @@ mod tests {
         for (initially_recovered, recover_after_first, expected_deleted) in
             [(false, false, 2), (true, false, 0), (false, true, 1)]
         {
-            let directory = tempfile::tempdir().unwrap();
+            let directory = crate::tempdir_outside_git();
             let paths = [
                 directory.path().join("first.o"),
                 directory.path().join("second.o"),

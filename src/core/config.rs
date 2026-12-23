@@ -668,10 +668,11 @@ pub struct ScannerConfig {
     /// Minimum candidate size before running expensive active-reference probes.
     /// 0 checks every candidate.
     pub active_reference_min_size_bytes: u64,
-    /// When a pressured device has no configured `root_paths` (and
-    /// `cross_devices` is off), scan the known-safe cache locations on that
-    /// device (`~/.cache/pip`, cargo registry caches, npm `_cacache`, Trash,
-    /// `/var/tmp/*`, ...) as opaque candidates instead of doing nothing.
+    /// When a pressured device has no configured `root_paths` on any of its
+    /// mounts (and `cross_devices` is off), scan the known-safe cache
+    /// locations on that device (`~/.cache/pip`, cargo registry caches, npm
+    /// `_cacache`, Trash, `/var/tmp/*`, ...) as opaque candidates instead of
+    /// doing nothing.
     /// Every veto and the executor pre-flight still apply. Turn off on shared
     /// multi-user hosts where other users' caches must stay untouched.
     pub catalog_roots_on_pressured_device: bool,

@@ -16726,6 +16726,15 @@ fn render_catalog_preview(cli: &Cli, config: &Config, mount: &Path) -> Result<()
     let table = BehaviorDispatchTable::from_config(&config.behavior)
         .map_err(|e| CliError::Runtime(format!("behavior config: {e}")))?;
     let records_reads = cleanup_catalog::mount_records_reads(&mount);
+    // The daemon cleans these caches only on a disk that has no scan root.
+    let disks = FsStatsCollector::new(std::sync::Arc::clone(&platform), Duration::ZERO);
+    let scan_roots: Vec<String> = config
+        .scanner
+        .root_paths
+        .iter()
+        .filter(|root| disks.on_one_disk(&mount, root).unwrap_or(false))
+        .map(|root| root.to_string_lossy().into_owned())
+        .collect();
     let now = SystemTime::now();
 
     let rows: Vec<Row> = roots
@@ -16754,10 +16763,15 @@ fn render_catalog_preview(cli: &Cli, config: &Config, mount: &Path) -> Result<()
                 "Catalog roots on {} (device {device}), {} user home(s), catalog scans {}:",
                 mount.display(),
                 homes.len(),
-                if config.scanner.catalog_roots_on_pressured_device {
-                    "enabled"
+                if !config.scanner.catalog_roots_on_pressured_device {
+                    "disabled by scanner.catalog_roots_on_pressured_device".to_string()
+                } else if scan_roots.is_empty() {
+                    "enabled".to_string()
                 } else {
-                    "disabled by scanner.catalog_roots_on_pressured_device"
+                    format!(
+                        "not run here, since scanner.root_paths has {} on this disk",
+                        scan_roots.join(", ")
+                    )
                 }
             );
             if rows.is_empty() {
@@ -16786,8 +16800,8 @@ fn render_catalog_preview(cli: &Cli, config: &Config, mount: &Path) -> Result<()
                 println!(
                     "  A '+' after a size means the probe hit its budget and the tree is larger. \
                      'Deleted from' is the mildest pressure level at which the daemon can delete \
-                     the directory while {} has no scan root. Protection markers, open files and \
-                     sacred paths are checked again before each deletion.",
+                     the directory while the disk of {} has no scan root. Protection markers, open \
+                     files and sacred paths are checked again before each deletion.",
                     mount.display()
                 );
                 if !records_reads {
@@ -16806,6 +16820,7 @@ fn render_catalog_preview(cli: &Cli, config: &Config, mount: &Path) -> Result<()
                 "mount": mount.to_string_lossy(),
                 "device": device,
                 "enabled": config.scanner.catalog_roots_on_pressured_device,
+                "scan_roots_on_disk": scan_roots,
                 "rescan_interval_secs": config.scanner.catalog_rescan_interval_secs,
                 "records_reads": records_reads,
                 "homes": homes.iter().map(|h| h.to_string_lossy().into_owned()).collect::<Vec<_>>(),
@@ -29245,9 +29260,22 @@ daemon_rss_hard_limit_bytes = 524288000 # raised once already
         assert!(help.contains("both recovery targets"), "{help}");
     }
 
+    /// A scratch directory below no quarantine store of the host's own daemon.
+    /// `sbh emergency` also looks into the stores of parent directories, and
+    /// root's entries there are unreadable to an ordinary user.
+    fn tempdir_below_no_store() -> TempDir {
+        let candidates = [std::env::temp_dir(), "/tmp".into(), "/var/tmp".into()];
+        let base = candidates.iter().find(|base| {
+            !base
+                .ancestors()
+                .any(|dir| dir.join(".sbh/quarantine").exists())
+        });
+        tempfile::tempdir_in(base.unwrap_or(&candidates[0])).unwrap()
+    }
+
     #[test]
     fn emergency_inode_goal_rejects_an_unobservable_requested_root_before_work() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = tempdir_below_no_store();
         let missing = directory.path().join("missing");
         let cli = Cli::try_parse_from([
             "sbh",
@@ -30359,7 +30387,7 @@ daemon_rss_hard_limit_bytes = 524288000 # raised once already
     #[cfg(unix)]
     #[test]
     fn emergency_recovers_ancestor_quarantine_without_touching_sibling_origins() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = tempdir_below_no_store();
         let base = directory.path().canonicalize().unwrap();
         let requested = base.join("project");
         let sibling = base.join("sibling");
@@ -30448,7 +30476,7 @@ daemon_rss_hard_limit_bytes = 524288000 # raised once already
     #[cfg(unix)]
     #[test]
     fn emergency_ancestor_store_is_drained_once_for_overlapping_requested_roots() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = tempdir_below_no_store();
         let base = directory.path().canonicalize().unwrap();
         let requested = base.join("project");
         let (store, selected) = ancestor_quarantine_fixture(&base, &requested);
@@ -30610,7 +30638,7 @@ daemon_rss_hard_limit_bytes = 524288000 # raised once already
     #[cfg(unix)]
     #[test]
     fn emergency_ancestor_quarantine_supports_alias_and_canonical_manifests() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = tempdir_below_no_store();
         let base = directory.path().canonicalize().unwrap();
         let real = base.join("real");
         let alias = base.join("alias");
@@ -30953,7 +30981,7 @@ daemon_rss_hard_limit_bytes = 524288000 # raised once already
     #[test]
     fn emergency_quarantine_damaged_manifest_does_not_hide_incomplete_recovery() {
         for during_confirmation in [false, true] {
-            let directory = tempfile::tempdir().unwrap();
+            let directory = tempdir_below_no_store();
             let root = directory.path().canonicalize().unwrap();
             let (store, _) = undo_fixture(&root, "damaged", RecoveryState::Intact);
             let held = store.record("damaged").unwrap().unwrap();
@@ -31026,7 +31054,7 @@ daemon_rss_hard_limit_bytes = 524288000 # raised once already
     #[cfg(unix)]
     #[test]
     fn emergency_quarantine_missing_reviewed_entry_never_counts_as_a_release() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = tempdir_below_no_store();
         let root = directory.path().canonicalize().unwrap();
         let (store, _) = undo_fixture(&root, "moved", RecoveryState::Intact);
         let held = store.record("moved").unwrap().unwrap();

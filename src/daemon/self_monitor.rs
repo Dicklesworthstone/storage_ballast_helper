@@ -833,7 +833,8 @@ pub struct DaemonState {
     pub cpu_budget: CpuBudgetState,
     /// Why the whole daemon is idle, when every mount is observe-only or
     /// idle: the dominant per-mount idle reason (`no_root_path_on_device`,
-    /// `nothing_to_reclaim`, `write_failure`). Absent while any mount works.
+    /// `scanned_through_another_mount`, `nothing_to_reclaim`,
+    /// `write_failure`). Absent while any mount works.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_reason: Option<String>,
     /// The policy engine: mode, how long it has held it, the last fallback

@@ -49,6 +49,9 @@ pub const DEFAULT_RECOVERY_CLEAN_WINDOWS: u32 = 3;
 pub struct MountSurface {
     /// Configured `scanner.root_paths` that live on this mount.
     pub configured_roots: usize,
+    /// Configured roots on this mount's disk that another mount of it shows.
+    /// That mount sees the same pressure and scans them, so this one does not.
+    pub peer_roots: usize,
     /// Catalog-derived roots (known-safe caches) on this mount.
     pub catalog_roots: usize,
     /// The mount has a ballast pool sbh can release.
@@ -62,7 +65,7 @@ pub struct MountSurface {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SurfaceKind {
-    /// At least one configured root on the mount.
+    /// At least one configured root on the mount's disk.
     Configured,
     /// Only catalog-derived roots: scans are catalog-only.
     Catalog,
@@ -78,7 +81,7 @@ impl MountSurface {
     /// The most capable kind of surface this mount offers.
     #[must_use]
     pub const fn kind(self) -> SurfaceKind {
-        if self.configured_roots > 0 {
+        if self.configured_roots > 0 || self.peer_roots > 0 {
             SurfaceKind::Configured
         } else if self.catalog_roots > 0 {
             SurfaceKind::Catalog
@@ -101,6 +104,15 @@ impl MountSurface {
     #[must_use]
     pub const fn actionable(self) -> bool {
         self.scannable() || self.ballast_pool
+    }
+
+    /// Why a mount that cannot be acted on is only observed.
+    const fn observe_reason(self) -> IdleReason {
+        if self.peer_roots > 0 {
+            IdleReason::ScannedThroughAnotherMount
+        } else {
+            IdleReason::NoSurface
+        }
     }
 }
 
@@ -166,6 +178,8 @@ pub enum IdleReason {
     /// this device: sbh has nothing it could act on.
     #[serde(rename = "no_root_path_on_device")]
     NoSurface,
+    /// The configured roots of this disk are on another mount of it.
+    ScannedThroughAnotherMount,
     /// The last full pass produced zero dispatchable candidates and the pool
     /// had nothing left to release.
     NothingToReclaim,
@@ -179,6 +193,7 @@ impl IdleReason {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::NoSurface => "no_root_path_on_device",
+            Self::ScannedThroughAnotherMount => "scanned_through_another_mount",
             Self::NothingToReclaim => "nothing_to_reclaim",
             Self::WriteFailure => "write_failure",
         }
@@ -477,13 +492,15 @@ impl MountController {
                         MountState::Maintain
                     };
                     self.enter(next, None, input.now);
+                } else {
+                    self.idle_reason = Some(input.surface.observe_reason());
                 }
             }
             MountState::Maintain => {
                 if !input.surface.actionable() {
                     self.enter(
                         MountState::ObserveOnly,
-                        Some(IdleReason::NoSurface),
+                        Some(input.surface.observe_reason()),
                         input.now,
                     );
                 } else if wants_reclaim {
@@ -494,7 +511,7 @@ impl MountController {
                 if !input.surface.actionable() {
                     self.enter(
                         MountState::ObserveOnly,
-                        Some(IdleReason::NoSurface),
+                        Some(input.surface.observe_reason()),
                         input.now,
                     );
                 } else if wants_reclaim {
@@ -524,7 +541,8 @@ impl MountController {
                     } else {
                         MountState::Maintain
                     };
-                    let reason = (next == MountState::ObserveOnly).then_some(IdleReason::NoSurface);
+                    let reason =
+                        (next == MountState::ObserveOnly).then_some(input.surface.observe_reason());
                     self.enter(next, reason, input.now);
                 }
             }
@@ -533,7 +551,7 @@ impl MountController {
                 if !input.surface.actionable() {
                     self.enter(
                         MountState::ObserveOnly,
-                        Some(IdleReason::NoSurface),
+                        Some(input.surface.observe_reason()),
                         input.now,
                     );
                 } else if input.wake.any()
@@ -1118,6 +1136,14 @@ mod tests {
                 },
                 SurfaceKind::Configured,
             ),
+            (
+                MountSurface {
+                    peer_roots: 1,
+                    ballast_pool: true,
+                    ..MountSurface::default()
+                },
+                SurfaceKind::Configured,
+            ),
         ];
         for (surface, kind) in cases {
             assert_eq!(surface.kind(), kind, "{surface:?}");
@@ -1136,6 +1162,52 @@ mod tests {
                 ..MountSurface::default()
             }
             .scannable()
+        );
+    }
+
+    /// Roots that another mount of the disk shows are scanned there: this
+    /// mount is never scanned for them, and its reason follows the roots.
+    #[test]
+    fn roots_on_another_mount_of_the_disk_leave_this_one_observed() {
+        let now = Instant::now();
+        let elsewhere = MountSurface {
+            peer_roots: 1,
+            ..MountSurface::default()
+        };
+        let mut controller = fresh();
+        for (surface, state, reason) in [
+            (
+                elsewhere,
+                MountState::ObserveOnly,
+                Some(IdleReason::ScannedThroughAnotherMount),
+            ),
+            (
+                MountSurface::default(),
+                MountState::ObserveOnly,
+                Some(IdleReason::NoSurface),
+            ),
+            (configured(), MountState::Reclaim, None),
+            (
+                elsewhere,
+                MountState::ObserveOnly,
+                Some(IdleReason::ScannedThroughAnotherMount),
+            ),
+        ] {
+            controller.observe(input(PressureLevel::Critical, surface, now));
+            assert_eq!(
+                (controller.state(), controller.idle_reason()),
+                (state, reason),
+                "{surface:?}"
+            );
+        }
+        assert!(!elsewhere.scannable() && !elsewhere.actionable());
+        let record = controller.record(now);
+        assert_eq!(record.reclaim_capability, ReclaimCapability::Configured);
+        let json = serde_json::to_value(&record).unwrap();
+        assert_eq!(json["idle_reason"], "scanned_through_another_mount");
+        assert_eq!(
+            serde_json::from_value::<MountStateRecord>(json).unwrap(),
+            record
         );
     }
 

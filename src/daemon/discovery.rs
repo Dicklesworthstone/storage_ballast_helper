@@ -30,6 +30,8 @@ const DISCOVERY_RETRY: Duration = Duration::from_secs(30);
 struct Worker<T> {
     generation: u64,
     started_at: Instant,
+    /// A poll found it still running after `DISCOVERY_MAX_AGE`.
+    overdue: bool,
     handle: JoinHandle<std::result::Result<T, String>>,
 }
 
@@ -90,31 +92,30 @@ impl<T: Send + 'static> RetainedDiscovery<T> {
         self.worker.is_some()
     }
 
-    /// Poll without native I/O or waiting. The timestamp predates the entire
-    /// native operation; late delivery never makes an old plan fresh again.
+    /// Poll without native I/O or waiting. A result whose read outlived
+    /// `DISCOVERY_MAX_AGE` is dropped: it may predate a blocked mount. Only a
+    /// poll can tell, so the age of a result nobody could collect sooner does
+    /// not count. The slowest tick throttle polls once a minute, and a retry
+    /// would come back just as old, forever (bd-a92q).
     pub(super) fn poll(
         &mut self,
         now: Instant,
         work: impl FnOnce() -> std::result::Result<T, String> + Send + 'static,
     ) -> Option<T> {
-        if self
-            .worker
-            .as_ref()
-            .is_some_and(|worker| worker.handle.is_finished())
+        if let Some(worker) = &mut self.worker
+            && !worker.handle.is_finished()
         {
-            let worker = self.worker.take().expect("finished worker was present");
+            worker.overdue |= now.saturating_duration_since(worker.started_at) > DISCOVERY_MAX_AGE;
+        } else if let Some(worker) = self.worker.take() {
             let result = worker
                 .handle
                 .join()
                 .unwrap_or_else(|_| Err("discovery worker panicked".into()));
             if worker.generation == self.generation {
-                let result = if now
-                    .checked_duration_since(worker.started_at)
-                    .is_some_and(|age| age <= DISCOVERY_MAX_AGE)
-                {
-                    result
-                } else {
+                let result = if worker.overdue {
                     Err("discovery result expired before it could be accepted".into())
+                } else {
+                    result
                 };
                 match result {
                     Ok(result) => {
@@ -142,6 +143,7 @@ impl<T: Send + 'static> RetainedDiscovery<T> {
                     self.worker = Some(Worker {
                         generation: self.generation,
                         started_at: now,
+                        overdue: false,
                         handle,
                     });
                 }
@@ -497,14 +499,48 @@ mod tests {
         assert!(!discovery.pending());
     }
 
+    /// The slowest tick throttle sleeps a minute, plus the tick itself. A
+    /// reload is polled twice in the tick that requests it (bd-a92q).
+    #[test]
+    fn a_result_nobody_could_collect_sooner_is_accepted_at_the_next_slow_tick() {
+        let mut discovery = RetainedDiscovery::default();
+        let (release_tx, release_rx) = mpsc::sync_channel(1);
+        discovery.request();
+        let now = Instant::now();
+        assert!(
+            discovery
+                .poll(now, move || {
+                    release_rx.recv().unwrap();
+                    Ok(1)
+                })
+                .is_none()
+        );
+        assert!(discovery.poll(now, || unreachable!()).is_none());
+        release_tx.send(()).unwrap();
+        finish(&discovery);
+        let next_tick = now + 2 * DISCOVERY_MAX_AGE;
+        assert_eq!(discovery.poll(next_tick, || unreachable!()), Some(1));
+        assert!(!discovery.pending());
+    }
+
     #[test]
     fn expired_results_and_panics_retry_without_granting_authority() {
         let mut discovery = RetainedDiscovery::default();
+        let (release_tx, release_rx) = mpsc::sync_channel(1);
         discovery.request();
         let now = Instant::now();
-        assert!(discovery.poll(now, || Ok(1)).is_none());
-        finish(&discovery);
+        assert!(
+            discovery
+                .poll(now, move || {
+                    release_rx.recv().unwrap();
+                    Ok(1)
+                })
+                .is_none()
+        );
         let late = now + DISCOVERY_MAX_AGE + Duration::from_secs(1);
+        assert!(discovery.poll(late, || unreachable!()).is_none());
+        release_tx.send(()).unwrap();
+        finish(&discovery);
         assert!(discovery.poll(late, || unreachable!()).is_none());
         assert!(discovery.pending());
         assert!(discovery.error().unwrap().contains("expired"));
