@@ -475,22 +475,36 @@ stage_native_deletion() {
     sudo -n mkdir "${mnt}/home" "${mnt}/tmp"
     features=(--locked --no-default-features --features "cli,daemon,sqlite")
     failed=()
+    # root's emergency receipts are in /var/lib/sbh. Each program sees an empty
+    # one of its own there: it neither reads this host's receipts nor adds any.
     run_as_root() {
       local name="$1"
       shift
       echo "== ${name} (root)"
+      sudo -n mkdir "${mnt}/state-${name}"
       sudo -n env HOME="${mnt}/home" TMPDIR="${mnt}/tmp" SBH_E2E_SCRATCH="${mnt}/tmp" \
-        CARGO_BIN_EXE_sbh="${CARGO_TARGET_DIR}/debug/sbh" "$@" --nocapture || failed+=("${name}")
+        CARGO_BIN_EXE_sbh="${CARGO_TARGET_DIR}/debug/sbh" \
+        unshare --mount bash -c '
+          set -e
+          if [[ -d /var/lib/sbh ]]; then mount --bind "$1" /var/lib/sbh; fi
+          shift
+          exec "$@"
+        ' bash "${mnt}/state-${name}" "$@" --nocapture || failed+=("${name}")
     }
     bin="$(native_test_executable storage_ballast_helper "${features[@]}" --lib)"
     run_as_root relocate "${bin}" relocate:: --test-threads=4
     # Every test program that asks whether it can see every process.
     for file in $(grep -l 'common::sees_every_process()' tests/*.rs); do
       name="$(basename "${file}" .rs)"
-      threads=4
-      if [[ "${name}" == daemon_e2e ]]; then threads=1; fi
+      options=(--test-threads=4)
+      if [[ "${name}" == daemon_e2e ]]; then
+        # The skipped test deletes nothing. It limits an idle daemon's CPU,
+        # which a debug build exceeds on a busy host (bd-du48); the ordinary
+        # end-to-end run keeps it.
+        options=(--test-threads=1 --skip special_locations_stay_quiet_at_fourteen_percent_of_a_large_volume)
+      fi
       bin="$(native_test_executable "${name}" "${features[@]}" --test "${name}")"
-      run_as_root "${name}" "${bin}" --test-threads="${threads}"
+      run_as_root "${name}" "${bin}" "${options[@]}"
     done
     skipped="$(grep -c 'skipped: this user cannot see every process' "${logfile}" || true)"
     echo "native-deletion: ${skipped} skipped; failed: ${failed[*]:-none}"

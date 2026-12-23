@@ -1565,6 +1565,8 @@ fn a_btrfs_subvolume_shares_the_free_space_of_the_mount_it_lies_in() {
 
     let reserve = verified_ballast_fixture(dir.path(), 1);
     assert_ne!(device(&reserve), device(&subvolume));
+    // As root the default place for the receipt is the host's own state.
+    let receipts = dir.path().join("receipts");
     // Partial success: the reserve goes, and the disk is still not 100% free.
     let args = [
         "--json",
@@ -1576,6 +1578,8 @@ fn a_btrfs_subvolume_shares_the_free_space_of_the_mount_it_lies_in() {
         "--force",
         "--ballast-dir",
         reserve.to_str().unwrap(),
+        "--receipt-dir",
+        receipts.to_str().unwrap(),
     ];
     let report = run(4, &args);
     assert_eq!(

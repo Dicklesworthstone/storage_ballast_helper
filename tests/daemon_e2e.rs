@@ -64,15 +64,8 @@ impl Fixtures {
             String::from_utf8_lossy(&git.stderr)
         );
         let project_target = definite_target(&project, stale_age, 1024);
-        // A real project's manifest sits beside its `target`. Without it only
-        // a temp root such as /data/tmp makes the whole target one unit, and
-        // on /dev/shm the daemon took `target/debug` instead (bd-bzky).
         for target in [&stale_target, &fresh_target, &project_target] {
-            fs::write(
-                target.with_file_name("Cargo.toml"),
-                "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-            )
-            .unwrap();
+            write_manifest_beside(target);
         }
         Self {
             root,
@@ -124,6 +117,17 @@ fn definite_target(project: &Path, age: Duration, rlib_bytes: usize) -> PathBuf 
         set_mtime_recursive(&target, mtime);
     }
     target
+}
+
+/// A real project's manifest sits beside its `target`. Without it only a temp
+/// root such as /data/tmp makes the whole target one unit; elsewhere the
+/// daemon takes `target/debug` (bd-bzky).
+fn write_manifest_beside(target: &Path) {
+    fs::write(
+        target.with_file_name("Cargo.toml"),
+        "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
 }
 
 fn set_mtime_recursive(path: &Path, mtime: filetime::FileTime) {
@@ -3067,6 +3071,7 @@ fn sighup_reload_scans_the_new_root_and_relogs_the_matrix() {
     // A second root with a stale Definite target exists only in the new config.
     let root_b = dir.path().join("root-b");
     let late_target = definite_target(&root_b.join("late-proj"), Duration::from_hours(5), 4096);
+    write_manifest_beside(&late_target);
     scenario.root_paths.push(root_b);
     // A `[behavior]` change is what makes the daemon re-log its matrix.
     scenario.extra_toml = "[behavior]\nmemory_never_reduces_cleanup = false\n".to_string();
