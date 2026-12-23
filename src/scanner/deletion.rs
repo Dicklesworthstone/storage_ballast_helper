@@ -4024,6 +4024,10 @@ pub(crate) fn standalone_git_database_blocks(
 /// Untracked build outputs inside a valid repository remain reclaimable. If a
 /// repository marker exists but its index cannot be queried, keep the candidate:
 /// unavailable evidence is never permission to delete possible source.
+///
+/// An empty `.git` directory is no such marker. It has no index, so nothing
+/// below it is tracked, and Git itself calls it "not a git repository". One in
+/// `/build/tmp` on ts2 kept everything there for seven days (bd-o79d).
 fn contains_tracked_git_content(path: &Path) -> bool {
     let Ok(path) = fs::canonicalize(path) else {
         return true;
@@ -4042,6 +4046,12 @@ fn contains_tracked_git_content(path: &Path) -> bool {
             Ok(marker) if marker.file_type().is_symlink() => return true,
             Ok(marker) => marker,
         };
+        // One that cannot be listed goes on to Git, which then fails.
+        if marker.is_dir()
+            && fs::read_dir(&dot_git).is_ok_and(|mut entries| entries.next().is_none())
+        {
+            continue;
+        }
         let Ok(relative) = path.strip_prefix(root) else {
             return true;
         };
@@ -9214,6 +9224,92 @@ mod tests {
         let executor = DeletionExecutor::new(DeletionConfig::default(), None);
         assert_eq!(
             executor.explain_preflight(&make_candidate(&artifact, 1, 1.0), None),
+            Err(SkipReason::ContainsGit)
+        );
+    }
+
+    /// bd-o79d: an empty `.git` in a temp root kept everything below it.
+    #[cfg(unix)]
+    #[test]
+    fn an_empty_git_directory_above_a_build_tree_does_not_keep_it() {
+        type MakeMarker = fn(&Path);
+
+        let executor = DeletionExecutor::new(
+            DeletionConfig {
+                check_open_files: false,
+                ..Default::default()
+            },
+            None,
+        );
+        let build_tree = |root: &Path| {
+            let artifact = root.join("job/target/debug/build");
+            fs::create_dir_all(&artifact).unwrap();
+            fs::write(artifact.join("generated.o"), "object bytes").unwrap();
+            artifact
+        };
+
+        let dir = scratch_dir();
+        fs::create_dir(dir.path().join(".git")).unwrap();
+        let artifact = build_tree(dir.path());
+        let plan = executor.plan(vec![make_candidate(&artifact, 13, 0.95)]);
+        let report = executor.execute(&plan, None);
+        assert_eq!(report.items_deleted, 1, "{report:?}");
+        assert!(!artifact.exists());
+        assert!(dir.path().join(".git").is_dir());
+
+        // Anything else Git cannot read still keeps the tree.
+        let unreadable: [(&str, MakeMarker); 6] = [
+            ("an objects directory alone", |git| {
+                fs::create_dir_all(git.join("objects")).unwrap();
+            }),
+            ("one hidden file", |git| {
+                fs::create_dir(git).unwrap();
+                fs::write(git.join(".keep"), "").unwrap();
+            }),
+            ("an index without HEAD", |git| {
+                fs::create_dir(git).unwrap();
+                fs::write(git.join("index"), "DIRC").unwrap();
+            }),
+            ("a dangling entry", |git| {
+                fs::create_dir(git).unwrap();
+                std::os::unix::fs::symlink("/missing/sbh-head", git.join("HEAD")).unwrap();
+            }),
+            ("an empty file", |git| fs::write(git, "").unwrap()),
+            ("a link to an empty directory", |git| {
+                let empty = git.with_file_name("empty");
+                fs::create_dir(&empty).unwrap();
+                std::os::unix::fs::symlink(&empty, git).unwrap();
+            }),
+        ];
+        for (what, make) in unreadable {
+            let dir = scratch_dir();
+            make(&dir.path().join(".git"));
+            let artifact = build_tree(dir.path());
+            assert_eq!(
+                executor.explain_preflight(&make_candidate(&artifact, 13, 0.95), None),
+                Err(SkipReason::ContainsGit),
+                "{what}"
+            );
+        }
+
+        // A repository further up still answers for what it tracks.
+        let dir = scratch_dir();
+        let artifact = build_tree(dir.path());
+        for arguments in [
+            &["init", "--quiet"][..],
+            &["add", "--force", "job/target/debug/build"][..],
+        ] {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir.path())
+                .args(arguments)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {arguments:?}");
+        }
+        fs::create_dir(dir.path().join("job/.git")).unwrap();
+        assert_eq!(
+            executor.explain_preflight(&make_candidate(&artifact, 13, 0.95), None),
             Err(SkipReason::ContainsGit)
         );
     }
