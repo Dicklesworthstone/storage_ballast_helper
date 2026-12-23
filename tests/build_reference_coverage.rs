@@ -236,7 +236,8 @@ fn incomplete_empty_build_evidence_holds_unlink_and_quarantine_without_backoff()
         for candidate in &plan.candidates {
             assert_eq!(fs::read(&candidate.path).unwrap(), PAYLOAD);
         }
-        assert_eq!(platform.build_reads.load(Ordering::SeqCst), 1);
+        // Three looks for the whole batch, none per candidate.
+        assert_eq!(platform.build_reads.load(Ordering::SeqCst), 3);
     }
 }
 
@@ -313,7 +314,7 @@ fn recovered_coverage_is_observed_on_the_next_batch_not_latched_as_a_path_failur
     assert_eq!(held.items_deleted, 0);
     assert_eq!(held.skipped_by_reason.get("open_scan_incomplete"), Some(&1));
     assert!(held.backoff_candidates.is_empty());
-    assert_eq!(platform.build_reads.load(Ordering::SeqCst), 1);
+    assert_eq!(platform.build_reads.load(Ordering::SeqCst), 3);
     assert_eq!(platform.fresh_map_reads.load(Ordering::SeqCst), 0);
     platform.complete.store(true, Ordering::SeqCst);
     let released = executor.execute(&plan, None);
@@ -321,8 +322,9 @@ fn recovered_coverage_is_observed_on_the_next_batch_not_latched_as_a_path_failur
     assert_eq!(released.items_failed, 0);
     assert_eq!(released.items_skipped, 0);
     assert!(!item.path.exists());
-    // One incomplete batch, then fresh evidence at admission and at unlink.
-    assert_eq!(platform.build_reads.load(Ordering::SeqCst), 3);
+    // Three looks of the held batch, then fresh evidence at admission and at
+    // unlink.
+    assert_eq!(platform.build_reads.load(Ordering::SeqCst), 5);
     assert_eq!(platform.fresh_map_reads.load(Ordering::SeqCst), 2);
 }
 

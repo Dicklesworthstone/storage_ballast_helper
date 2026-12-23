@@ -1130,6 +1130,12 @@ type ReferenceStop<'a> = &'a dyn Fn() -> Option<SkipReason>;
 /// private result channel cannot deliver an old observation to another request.
 const REFERENCE_WAIT_POLL: Duration = Duration::from_millis(100);
 
+/// Looks at every process's references before a batch is refused for want of a
+/// complete one. A single process that starts or exits meanwhile spoils a
+/// look: 10 of 1,365 batches in one day on ten hosts (bd-pfh7). The daemon
+/// comes back to such a batch; `sbh emergency` does not.
+const REFERENCE_LOOKS: usize = 3;
+
 struct ReferenceBudget {
     remaining: Cell<Duration>,
     now: Box<dyn Fn() -> Instant>,
@@ -2448,18 +2454,31 @@ impl DeletionExecutor {
         budget: &ReferenceBudget,
         stop: Option<ReferenceStop<'_>>,
     ) -> std::result::Result<HashSet<PathBuf>, SkipReason> {
-        let roots = roots.to_vec();
-        let platform = self.platform.clone();
-        let (paths, complete) = budget.observe(|deadline| {
-            self.reference_gate.collect(deadline, stop, move |survey| {
-                Self::collect_fresh_references(platform.as_deref(), &roots, survey)
-            })
-        })?;
-        if complete {
-            Ok(paths)
+        // Without root some processes stay hidden however often one looks.
+        let looks = if self.platform.is_none() && scans_without_root() {
+            1
         } else {
-            Err(SkipReason::OpenScanIncomplete)
+            REFERENCE_LOOKS
+        };
+        for _ in 0..looks {
+            let started = Instant::now();
+            let roots = roots.to_vec();
+            let platform = self.platform.clone();
+            let (paths, complete) = budget.observe(|deadline| {
+                self.reference_gate.collect(deadline, stop, move |survey| {
+                    Self::collect_fresh_references(platform.as_deref(), &roots, survey)
+                })
+            })?;
+            if complete {
+                return Ok(paths);
+            }
+            // One that ran into its time limit would do so again.
+            if started.elapsed() >= crate::platform::types::OPEN_FILES_SCAN_BUDGET / 2 {
+                break;
+            }
+            std::thread::sleep(REFERENCE_WAIT_POLL);
         }
+        Err(SkipReason::OpenScanIncomplete)
     }
 
     fn collect_fresh_references(
@@ -10264,6 +10283,43 @@ mod tests {
         }
     }
 
+    /// bd-pfh7: `sbh emergency` freed nothing because one process ended while
+    /// it looked, and a one-off command has no later pass.
+    #[test]
+    fn a_batch_looks_again_after_an_incomplete_look_at_open_files() {
+        for (spoiled, reopens, deleted, reason) in [
+            (REFERENCE_LOOKS - 1, false, 1, None),
+            (REFERENCE_LOOKS, false, 0, Some("open_scan_incomplete")),
+            // What a later look finds counts like what the first one finds.
+            (1, true, 0, Some("file_open")),
+        ] {
+            let (_dir, candidate, platform) = late_reference_fixture();
+            let state = Arc::clone(&platform.state);
+            let process = Arc::clone(&state);
+            let platform = platform.on_probe(move |probe| {
+                process.incomplete.store(probe <= spoiled, Ordering::SeqCst);
+                if reopens && probe > spoiled {
+                    process.reopen();
+                }
+            });
+            let executor = DeletionExecutor::new(
+                DeletionConfig {
+                    check_open_files: true,
+                    ..offline_config()
+                },
+                None,
+            )
+            .with_platform(Arc::new(platform));
+            let report = executor.execute(&executor.plan(vec![candidate.clone()]), None);
+            assert_eq!(report.items_deleted, deleted, "{report:?}");
+            assert_eq!(candidate.path.exists(), deleted == 0);
+            if let Some(reason) = reason {
+                assert_eq!(report.skipped_by_reason.get(reason), Some(&1), "{report:?}");
+            }
+            assert_eq!(state.incomplete_probes.load(Ordering::SeqCst), spoiled);
+        }
+    }
+
     #[test]
     fn mutation_reference_renewal_rechecks_the_checked_entry() {
         for mode in [DeletionMode::Unlink, DeletionMode::Quarantine] {
@@ -10566,7 +10622,11 @@ mod tests {
             );
             assert_eq!(
                 state.probes.load(Ordering::SeqCst),
-                usize::from(include_live_candidate)
+                if include_live_candidate {
+                    REFERENCE_LOOKS
+                } else {
+                    0
+                },
             );
             assert_eq!(report.items_deleted, 0);
             assert_eq!(report.items_failed, 0);
@@ -11004,7 +11064,7 @@ mod tests {
         assert_eq!(report.backoff_candidates[0].path, plan.candidates[3].path);
         assert_eq!(
             state.incomplete_probes.load(Ordering::SeqCst),
-            1,
+            REFERENCE_LOOKS,
             "the batch must not repeat a native survey after coverage is lost",
         );
         assert!(!plan.candidates[0].path.exists());
