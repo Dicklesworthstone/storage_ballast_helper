@@ -446,31 +446,31 @@ stage_native_systemd() {
 # still count as passed. Here they run as root, and one that skips fails the
 # stage. As root, `emergency` also drains the quarantines of the directories
 # above it, the host's own included: the tests get a filesystem of their own,
-# and none of its parents may hold a quarantine.
+# and none of its parents may hold a quarantine. It is mounted below /mnt and
+# not in the checkout, because a daemon data directory with a long path has to
+# put its control socket somewhere else.
 stage_native_deletion() {
   local logfile="$1"
   (
     set -euo pipefail
     cd "${ROOT_DIR}"
-    work="$(native_scratch)"
-    mnt="${work}/mnt"
-    cleanup() {
-      if mountpoint -q "${mnt}" 2>/dev/null; then sudo -n umount "${mnt}"; fi
-      rm -r "${work}"
-    }
-    trap cleanup EXIT
-    dir="${mnt}"
-    while [[ "${dir}" != / ]]; do
-      dir="$(dirname "${dir}")"
-      if sudo -n test -e "${dir}/.sbh/quarantine"; then
-        echo "native-deletion: ${dir}/.sbh/quarantine belongs to this host; run from a checkout with no quarantine above it" >&2
+    for dir in / /mnt; do
+      if sudo -n test -e "${dir%/}/.sbh/quarantine"; then
+        echo "native-deletion: ${dir%/}/.sbh/quarantine belongs to this host and the tests would drain it" >&2
         exit 1
       fi
     done
+    work="$(native_scratch)"
+    mnt="$(sudo -n mktemp -d /mnt/sbh-qg.XXXXXX)"
+    cleanup() {
+      if mountpoint -q "${mnt}" 2>/dev/null; then sudo -n umount "${mnt}"; fi
+      sudo -n rmdir "${mnt}"
+      rm -r "${work}"
+    }
+    trap cleanup EXIT
     export CARGO_TARGET_DIR="${work}/target" RCH_CARGO_WRAPPER_BYPASS=1 RCH_REQUIRE_REMOTE=0
     truncate -s 16G "${work}/scratch.img"
     mkfs.ext4 -q "${work}/scratch.img"
-    mkdir "${mnt}"
     sudo -n mount -o loop "${work}/scratch.img" "${mnt}"
     sudo -n mkdir "${mnt}/home" "${mnt}/tmp"
     features=(--locked --no-default-features --features "cli,daemon,sqlite")
