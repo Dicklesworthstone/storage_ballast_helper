@@ -22,7 +22,7 @@
 # 2026-10-19). mac-mini-max is the host dsr builds the darwin binaries on.
 #
 # HOST needs: Linux, passwordless sudo, systemd, btrfs-progs, mkfs.ext4, no sbh
-# quarantine in / or /mnt, a C compiler,
+# quarantine in /, /mnt, /home or the home directory, a C compiler,
 # util-linux unshare with permission to create private mount namespaces, and
 # rustup (the toolchain in rust-toolchain.toml is installed on demand).
 # MAC_HOST needs: macOS, a C compiler and rustup.

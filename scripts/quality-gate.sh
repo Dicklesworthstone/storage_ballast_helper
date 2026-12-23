@@ -444,19 +444,27 @@ stage_native_systemd() {
 # The tests in which sbh really deletes something. sbh keeps every candidate
 # while a process is hidden from it, so run by an ordinary user they skip and
 # still count as passed. Here they run as root, and one that skips fails the
-# stage. As root, `emergency` also drains the quarantines of the directories
-# above it, the host's own included: the tests get a filesystem of their own,
-# and none of its parents may hold a quarantine. It is mounted below /mnt and
-# not in the checkout, because a daemon data directory with a long path has to
-# put its control socket somewhere else.
+# stage. As root, `emergency` also reads the quarantines of the directories
+# above it, the host's own included, and exits 4 over an entry it cannot
+# account for: the tests get a filesystem of their own, and neither its parents
+# nor those of the checkout, where cargo keeps their scratch directory, may
+# hold a quarantine. The filesystem is mounted below /mnt and not in the
+# checkout, because a daemon data directory with a long path has to put its
+# control socket somewhere else.
 stage_native_deletion() {
   local logfile="$1"
   (
     set -euo pipefail
     cd "${ROOT_DIR}"
-    for dir in / /mnt; do
+    above=(/ /mnt)
+    dir="${ROOT_DIR}"
+    while [[ "${dir}" != / ]]; do
+      above+=("${dir}")
+      dir="$(dirname "${dir}")"
+    done
+    for dir in "${above[@]}"; do
       if sudo -n test -e "${dir%/}/.sbh/quarantine"; then
-        echo "native-deletion: ${dir%/}/.sbh/quarantine belongs to this host and the tests would drain it" >&2
+        echo "native-deletion: ${dir%/}/.sbh/quarantine belongs to this host and the tests would read it" >&2
         exit 1
       fi
     done
