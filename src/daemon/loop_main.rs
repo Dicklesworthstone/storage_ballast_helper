@@ -206,7 +206,7 @@ const SWAP_THRASH_WARNING_COOLDOWN: Duration = Duration::from_mins(15);
 /// B5: minimum interval between "pressured device has no root_path" warnings.
 const DEVICE_AFFINITY_WARN_INTERVAL: Duration = Duration::from_mins(15);
 /// Minimum interval between growth-attribution reports (SBH-2007) per mount:
-/// the probe walks up to `attribution::PROBE_BUDGET_ENTRIES` per directory.
+/// each may read the disk for `attribution::PROBE_TIME_BUDGET` three times.
 const ATTRIBUTION_REPORT_INTERVAL: Duration = Duration::from_hours(1);
 /// How long a mount must stay at Red or worse before it is attributed.
 const ATTRIBUTION_SUSTAINED_PRESSURE: Duration = Duration::from_mins(10);
@@ -5160,6 +5160,8 @@ pub struct MonitoringDaemon {
     last_device_affinity_warn: Option<Instant>,
     /// When each mount last got a growth-attribution report (SBH-2007).
     attribution_reported: HashMap<PathBuf, Instant>,
+    /// The latest of those reports, and when it was started.
+    attribution_report: Option<(Instant, std::thread::JoinHandle<()>)>,
     /// Since when each mount has been continuously at Red or worse.
     attribution_pressured_since: HashMap<PathBuf, Instant>,
     /// Opt-in lossless compression passes on btrfs (`[compress]`, bd-rxq5).
@@ -5215,6 +5217,35 @@ pub struct MonitoringDaemon {
     shared_guard_diagnostics: Arc<RwLock<Option<GuardDiagnostics>>>,
     scanner_heartbeat: Arc<ThreadHeartbeat>,
     executor_heartbeat: Arc<ThreadHeartbeat>,
+}
+
+/// A mount at Red or worse, for [`next_attribution`].
+struct PressuredMount {
+    mount: PathBuf,
+    level: String,
+    device: Option<u64>,
+    /// Long enough at Red, and not reported on lately.
+    due: bool,
+    reported: Option<Instant>,
+}
+
+/// The mount to report on next: of those due, the one that has waited longest.
+///
+/// `ProtectSystem=strict` shows the daemon every writable folder as a mount of
+/// its own. The report on `/` covers those on the same disk, so they get none.
+fn next_attribution(mut pressured: Vec<PressuredMount>) -> Option<PressuredMount> {
+    let covered = |inner: &PressuredMount| {
+        inner.device.is_some()
+            && pressured.iter().any(|outer| {
+                outer.device == inner.device
+                    && outer.mount != inner.mount
+                    && inner.mount.starts_with(&outer.mount)
+            })
+    };
+    let next = (0..pressured.len())
+        .filter(|&index| pressured[index].due && !covered(&pressured[index]))
+        .min_by_key(|&index| (pressured[index].reported, &pressured[index].mount))?;
+    Some(pressured.swap_remove(next))
 }
 
 fn bytes_to_pct(value: u64, total: u64) -> f64 {
@@ -7724,6 +7755,7 @@ impl MonitoringDaemon {
             scan_channel_warn_suppressed: 0,
             last_device_affinity_warn: None,
             attribution_reported: HashMap::new(),
+            attribution_report: None,
             attribution_pressured_since: HashMap::new(),
             compress_tier,
             target_tier,
@@ -12861,7 +12893,7 @@ impl MonitoringDaemon {
             .iter()
             .map(|(mount, controller)| (mount.clone(), controller.record(now).level))
             .collect();
-        let mut due = Vec::new();
+        let mut pressured = Vec::new();
         for (mount, level) in levels {
             if !matches!(level.as_str(), "red" | "critical") {
                 self.attribution_pressured_since.remove(&mount);
@@ -12872,15 +12904,35 @@ impl MonitoringDaemon {
                 .entry(mount.clone())
                 .or_insert(now);
             let sustained = now.duration_since(since) >= ATTRIBUTION_SUSTAINED_PRESSURE;
-            let not_recent = self
-                .attribution_reported
+            let reported = self.attribution_reported.get(&mount).copied();
+            let recent =
+                reported.is_some_and(|last| now.duration_since(last) < ATTRIBUTION_REPORT_INTERVAL);
+            let device = self
+                .mount_monitors
                 .get(&mount)
-                .is_none_or(|last| now.duration_since(*last) >= ATTRIBUTION_REPORT_INTERVAL);
-            if sustained && not_recent {
-                due.push((mount, level));
-            }
+                .and_then(|monitor| monitor.last_observation.as_ref())
+                .and_then(|observation| observation.sample.mount_device_id());
+            pressured.push(PressuredMount {
+                mount,
+                level,
+                device,
+                due: sustained && !recent,
+                reported,
+            });
         }
-        for (mount, level) in due {
+        // All reports share one probe, and one that finds it taken names
+        // nothing. On a host with eight mounts at Red that happened to three
+        // reports in four (bd-h2mh). The others stay due for a later tick.
+        if self
+            .attribution_report
+            .as_ref()
+            .is_some_and(|(started, report)| {
+                !report.is_finished() && now.duration_since(*started) < ATTRIBUTION_REPORT_INTERVAL
+            })
+        {
+            return;
+        }
+        if let Some(PressuredMount { mount, level, .. }) = next_attribution(pressured) {
             self.attribution_reported.insert(mount.clone(), now);
             let logger = self.logger_handle.clone();
             let spawned = std::thread::Builder::new()
@@ -12914,8 +12966,11 @@ impl MonitoringDaemon {
                         message,
                     });
                 });
-            if let Err(err) = spawned {
-                eprintln!("[SBH-DAEMON] growth attribution thread failed to start: {err}");
+            match spawned {
+                Ok(report) => self.attribution_report = Some((now, report)),
+                Err(err) => {
+                    eprintln!("[SBH-DAEMON] growth attribution thread failed to start: {err}");
+                }
             }
         }
     }
@@ -22370,6 +22425,62 @@ mod tests {
     use crate::scanner::scoring::{DecisionAction, DecisionOutcome, EvidenceLedger, ScoreFactors};
     use std::path::Path;
     use std::time::Duration;
+
+    /// One report at a time, the longest wait first, and none for a folder the
+    /// report on its own disk covers (bd-h2mh).
+    #[test]
+    fn the_next_space_report_goes_to_the_disk_that_waited_longest() {
+        let start = Instant::now();
+        let at = |minutes| Some(start + Duration::from_mins(minutes));
+        let mount = |path: &str, device, due, reported| PressuredMount {
+            mount: PathBuf::from(path),
+            level: "red".to_string(),
+            device,
+            due,
+            reported,
+        };
+        let next = |mounts| next_attribution(mounts).map(|chosen| chosen.mount);
+
+        // Never reported on comes before reported on.
+        let waiting = vec![
+            mount("/bulk", Some(2), true, at(210)),
+            mount("/scratch", Some(3), true, None),
+            mount("/data", Some(4), true, at(0)),
+        ];
+        assert_eq!(next(waiting), Some(PathBuf::from("/scratch")));
+        let waiting = vec![
+            mount("/bulk", Some(2), true, at(210)),
+            mount("/data", Some(4), true, at(0)),
+        ];
+        assert_eq!(next(waiting), Some(PathBuf::from("/data")));
+
+        // The same disk through a sandbox's own mounts: only `/`, whether its
+        // report is due or has just been made.
+        let sandboxed = |root_due| {
+            vec![
+                mount("/root", Some(1), true, None),
+                mount("/", Some(1), root_due, at(210)),
+                mount("/var/tmp", Some(1), true, None),
+            ]
+        };
+        assert_eq!(next(sandboxed(true)), Some(PathBuf::from("/")));
+        assert_eq!(next(sandboxed(false)), None);
+
+        // Another disk below `/`, one beside it, and one nobody could name.
+        for (path, device) in [("/data", Some(9)), ("/data", None)] {
+            let mounts = vec![
+                mount("/", Some(1), false, at(295)),
+                mount(path, device, true, None),
+            ];
+            assert_eq!(next(mounts), Some(PathBuf::from(path)), "{device:?}");
+        }
+        let siblings = vec![
+            mount("/data", Some(1), false, at(295)),
+            mount("/database", Some(1), true, None),
+        ];
+        assert_eq!(next(siblings), Some(PathBuf::from("/database")));
+        assert_eq!(next(Vec::new()), None);
+    }
 
     fn failure_scope_candidate(path: &str, device: Option<u64>) -> CandidacyScore {
         let mut candidate = test_candidate(path, 1.0);

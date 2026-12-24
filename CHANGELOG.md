@@ -4,6 +4,28 @@ All notable changes to `storage_ballast_helper` (`sbh`) are documented here.
 
 Versions with published GitHub Release assets are marked **[release]**. Versions without that marker were tagged or referenced in commit messages but not published as GitHub Releases. `scripts/changelog_check.sh --all` audits the markers against GitHub, and `scripts/dsr_release.sh publish` refuses to publish a tag that has no section here. Commit links point to the canonical repository at `https://github.com/Dicklesworthstone/storage_ballast_helper`.
 
+## Unreleased
+
+### Fixed
+
+- **The space report gives large folders about their real size** (bd-h2mh). On
+  full disks it put its largest folders at a tenth to a half of what they hold,
+  and so could name the wrong one first. It now reads for up to a minute instead
+  of ten seconds and hands what the small folders leave over to the large ones.
+  One it still cannot finish is sized from a random part of each of its levels
+  instead of single random paths down, which missed what lies in a few deep
+  folders or counted it many times over.
+- **A host with several full disks gets a report for each** (bd-h2mh). Two
+  reports due at once took the same turn, and the second came out empty: on a
+  build server with eight mounts, about three in four. They now wait for each
+  other. A folder that is a mount only inside sbh's own sandbox gets no report
+  of its own, because the one on `/` covers it.
+- **Cargo's download stores stay for a week after cargo last used them**
+  (bd-3vib). A build only reads a filled store, so its age said nothing about its
+  use: from Orange on, one in daily use went 30 minutes after its last download
+  and came straight back, on one build server 17 times. sbh now goes by the note
+  cargo keeps of its last use, and leaves a store under 1 MiB alone.
+
 ## v0.9.10 **[release]**
 
 Compare: [`v0.9.7...v0.9.10`](https://github.com/Dicklesworthstone/storage_ballast_helper/compare/v0.9.7...v0.9.10)

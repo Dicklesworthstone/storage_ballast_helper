@@ -9,7 +9,7 @@
 use std::cmp::Reverse;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
-use std::ffi::{CStr, CString};
+use std::ffi::{CStr, CString, OsStr};
 use std::fmt::Write as _;
 use std::fs::{File, Metadata};
 use std::io;
@@ -27,19 +27,21 @@ use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, Stat, open, openat, stata
 const CONTAINERS: &[&str] = &["home", "data", "var", "srv", "opt", "Users", "root"];
 /// Directory-read attempts shared by discovery and all recursive probes.
 ///
-/// The budget is split evenly over the top-level consumers. At 400k entries
-/// and 1.5 s, a multi-terabyte mount gave each one ~50 ms: the trees holding
-/// hundreds of GiB measured ~0 and the advice named whatever fit, such as a
-/// 5 GiB placeholder on ts2 or "/Applications >=0.1 GiB" on mac-studio with
-/// 590 GiB of agent scratch in /private (bd-q4nx). A report runs on its own
-/// thread at most hourly per mount under sustained Red, and only hard-linked
-/// files are remembered, so the larger budget costs seconds, not memory.
-pub const PROBE_BUDGET_ENTRIES: usize = 2_000_000;
-/// Cooperative allowance, leaving time to publish a partial observation.
-pub const PROBE_TIME_BUDGET: Duration = Duration::from_secs(10);
+/// At 400k entries and 1.5 s, a multi-terabyte mount gave each top-level
+/// consumer ~50 ms: the trees holding hundreds of GiB measured ~0 and the
+/// advice named whatever fit, such as a 5 GiB placeholder on ts2 or
+/// "/Applications >=0.1 GiB" on mac-studio with 590 GiB of agent scratch in
+/// /private (bd-q4nx). With 2 million and 10 s, full disks still showed their
+/// largest trees at a tenth to a half of their size (bd-h2mh). A report runs
+/// on its own thread, at most hourly per disk under sustained Red, and only
+/// directories and hard-linked files are remembered.
+pub const PROBE_BUDGET_ENTRIES: usize = 16_000_000;
+/// Cooperative allowance, leaving time to publish a partial observation. A
+/// full walk took 18, 132 and 305 s on the three hosts measured.
+pub const PROBE_TIME_BUDGET: Duration = Duration::from_mins(1);
 /// Receive timeout of the reporting thread; no join follows a timeout. Not a
 /// real-time guarantee. The monitor never waits on it.
-pub const PROBE_WAIT_BUDGET: Duration = Duration::from_secs(12);
+pub const PROBE_WAIT_BUDGET: Duration = Duration::from_secs(65);
 /// Entries named in one daemon report.
 pub const REPORT_TOP: usize = 8;
 /// Names are listed at [`LISTED_PER_UNIT`] a read, so about a million of them.
@@ -154,7 +156,7 @@ impl Found {
     fn path(&self) -> PathBuf {
         self.parent
             .path
-            .join(std::ffi::OsStr::from_bytes(self.name.to_bytes()))
+            .join(OsStr::from_bytes(self.name.to_bytes()))
     }
 
     /// `None` when it is no directory of this filesystem. The `stat` comes
@@ -353,52 +355,11 @@ fn consumers_below(
         };
     }
     candidates.sort_by(|a, b| a.path.cmp(&b.path));
-    // Half the entries and time samples the consumers the walk cannot finish,
-    // so their size is estimated rather than read off whatever part of them
-    // fit (bd-q4nx).
-    let estimate_entries = work.remaining / 2;
-    work.remaining -= estimate_entries;
-    let started = Instant::now();
-    let walk_until = started + work.deadline.saturating_duration_since(started) / 2;
-    let count = candidates.len();
-    let mut measured = Vec::with_capacity(count);
-    let mut seen = HashSet::new();
-    for (index, candidate) in candidates.into_iter().enumerate() {
-        // Reserve a share for every observed consumer instead of allowing the
-        // first large tree to monopolize either remaining budget.
-        let left = count - index;
-        let mut allowance = work.remaining / left;
-        let now = Instant::now();
-        let divisor = u32::try_from(left).unwrap_or(u32::MAX);
-        let deadline = now + walk_until.saturating_duration_since(now) / divisor;
-        let (bytes, complete) = measure_directory(
-            &candidate.directory,
-            device,
-            0,
-            work,
-            &mut allowance,
-            deadline,
-            &mut seen,
-        );
-        let unchanged = candidate
-            .directory
-            .metadata()
-            .is_ok_and(|after| same_stamp(&candidate.stamp, &after));
-        let consumer = Consumer {
-            path: candidate.path,
-            bytes,
-            complete: complete && unchanged && discovery_complete,
-            estimated: None,
-        };
-        measured.push((consumer, candidate.directory));
-    }
-    work.remaining += estimate_entries;
-    estimate_unfinished(&mut measured, device, work, &mut choose);
-    let mut consumers: Vec<Consumer> = measured.into_iter().map(|(consumer, _)| consumer).collect();
-    if !root
+    let mut consumers = measure(&candidates, device, work, &mut choose);
+    let unchanged = root
         .metadata()
-        .is_ok_and(|after| same_stamp(&stamp, &after))
-    {
+        .is_ok_and(|after| same_stamp(&stamp, &after));
+    if !(discovery_complete && unchanged) {
         for consumer in &mut consumers {
             consumer.complete = false;
         }
@@ -409,6 +370,88 @@ fn consumers_below(
             .then_with(|| a.path.cmp(&b.path))
     });
     consumers.truncate(top.min(MAX_CONSUMERS));
+    consumers
+}
+
+/// Walk every candidate as far as the budget goes and estimate those it could
+/// not finish. In the order given.
+fn measure(
+    candidates: &[Candidate],
+    device: u64,
+    work: &mut WorkBudget,
+    choose: &mut impl FnMut(usize) -> usize,
+) -> Vec<Consumer> {
+    // Most of the entries and time sample the consumers the walk cannot finish,
+    // so their size is estimated rather than read off whatever part of them
+    // fit (bd-q4nx). The large ones are what the report is about.
+    let estimate_entries = work.remaining / 4 * 3;
+    work.remaining -= estimate_entries;
+    let walk_until = share_of(work, 4);
+    let mut consumers: Vec<Consumer> = candidates
+        .iter()
+        .map(|candidate| Consumer {
+            path: candidate.path.clone(),
+            bytes: 0,
+            complete: false,
+            estimated: None,
+        })
+        .collect();
+    // Small trees finish in the first rounds and leave the budget to the large
+    // ones. With one round of even shares, 70 finished trees kept a tenth of
+    // the time each while the three that mattered were cut off (bd-h2mh).
+    let mut unfinished: Vec<usize> = (0..candidates.len()).collect();
+    let mut most = FIRST_WALK_ENTRIES;
+    let mut counted = Counted::default();
+    while !unfinished.is_empty() && work.remaining > 0 && Instant::now() < walk_until {
+        counted.walk += 1;
+        let round = std::mem::take(&mut unfinished);
+        for (place, &index) in round.iter().enumerate() {
+            // Reserve a share for every one left instead of allowing the
+            // first large tree to monopolize either remaining budget.
+            let left = round.len() - place;
+            let mut allowance = most.min(work.remaining / left);
+            let now = Instant::now();
+            let divisor = u32::try_from(left).unwrap_or(u32::MAX);
+            let deadline = now + walk_until.saturating_duration_since(now) / divisor;
+            counted.consumer = index;
+            let candidate = &candidates[index];
+            let (bytes, complete) = measure_directory(
+                &candidate.directory,
+                device,
+                0,
+                work,
+                &mut allowance,
+                deadline,
+                &mut counted,
+            );
+            if !complete && (allowance == 0 || Instant::now() >= deadline) {
+                unfinished.push(index);
+            }
+            let unchanged = candidate
+                .directory
+                .metadata()
+                .is_ok_and(|after| same_stamp(&candidate.stamp, &after));
+            let consumer = &mut consumers[index];
+            consumer.bytes = consumer.bytes.max(bytes);
+            consumer.complete = complete && unchanged;
+        }
+        most = most.saturating_mul(4);
+    }
+    work.remaining += estimate_entries;
+    for (place, &index) in unfinished.iter().enumerate() {
+        let left = unfinished.len() - place;
+        let mut allowance = work.remaining / left;
+        let until = share_of(work, u32::try_from(left).unwrap_or(u32::MAX));
+        consumers[index].estimated = estimate_tree(
+            &candidates[index].directory,
+            device,
+            work,
+            &mut allowance,
+            until,
+            choose,
+        )
+        .map(|estimate| estimate.bytes);
+    }
     consumers
 }
 
@@ -474,7 +517,7 @@ fn shortlist(
     let mut unsized_yet: HashSet<usize> = HashSet::new();
     let mut pending = order.clone();
     let mut reads = FIRST_LOOK;
-    // A directory that uses up its reads is larger than most. It gets another
+    // A directory too large for its reads is larger than most. It gets another
     // look with more of them, once the others have had theirs.
     while !pending.is_empty() && work.remaining > 0 && Instant::now() < until {
         let now = Instant::now();
@@ -496,13 +539,16 @@ fn shortlist(
                 round_until,
                 choose,
             );
-            let cut_short = allowance == 0 || Instant::now() >= round_until;
+            let cut_short = size.as_ref().map_or_else(
+                || allowance == 0 || Instant::now() >= round_until,
+                |estimate| estimate.cut_short,
+            );
             if cut_short {
                 again.push(index);
             }
-            if let Some(bytes) = size {
+            if let Some(estimate) = size {
                 unsized_yet.remove(&index);
-                sizes.insert(index, bytes);
+                sizes.insert(index, estimate.bytes);
             } else if cut_short && !sizes.contains_key(&index) {
                 unsized_yet.insert(index);
             }
@@ -531,35 +577,48 @@ fn shortlist(
         .collect()
 }
 
-/// Sample every consumer the walk left unfinished, sharing what is left of
-/// the budget evenly among them.
-fn estimate_unfinished(
-    measured: &mut [(Consumer, File)],
-    device: u64,
-    work: &mut WorkBudget,
-    choose: &mut impl FnMut(usize) -> usize,
-) {
-    let unfinished = measured
-        .iter()
-        .filter(|(consumer, _)| !consumer.complete)
-        .count();
-    for (index, (consumer, directory)) in measured
-        .iter_mut()
-        .filter(|(consumer, _)| !consumer.complete)
-        .enumerate()
-    {
-        let left = unfinished - index;
-        let mut allowance = work.remaining / left;
-        let now = Instant::now();
-        let divisor = u32::try_from(left).unwrap_or(u32::MAX);
-        let deadline = now + work.deadline.saturating_duration_since(now) / divisor;
-        consumer.estimated =
-            estimate_tree(directory, device, work, &mut allowance, deadline, choose);
+/// What a consumer's first walk may read. One that needs more is walked again
+/// in the next round, with four times as much.
+const FIRST_WALK_ENTRIES: usize = 16_384;
+
+/// The directories and hard-linked files met so far on one filesystem, each
+/// with the consumer and the walk that counted it.
+///
+/// A second walk of a consumer starts from its top again, so what its first
+/// one counted has to count again. What another consumer counted does not.
+#[derive(Default)]
+struct Counted {
+    inodes: HashMap<u64, (usize, u32)>,
+    consumer: usize,
+    walk: u32,
+}
+
+impl Counted {
+    /// Whether this walk may count the inode.
+    fn first(&mut self, inode: u64) -> bool {
+        let now = (self.consumer, self.walk);
+        match self.inodes.entry(inode) {
+            Entry::Vacant(unseen) => {
+                unseen.insert(now);
+                true
+            }
+            Entry::Occupied(mut seen) => {
+                let earlier = seen.get().0 == now.0 && seen.get().1 < now.1;
+                if earlier {
+                    seen.insert(now);
+                }
+                earlier
+            }
+        }
     }
 }
 
-/// Random paths sampled per estimate, spread over the consumer's children.
-const ESTIMATE_PROBES: u32 = 512;
+/// Each level of a tree may use one part in this many of what its estimate has
+/// left. With fewer parts the upper levels leave too little for the lower ones.
+const LEVEL_PARTS: u32 = 3;
+/// Directories of one level an estimate remembers, for the sake of memory:
+/// about 200 bytes each. Past this many it reads no more of their parents.
+const MAX_LEVEL: usize = 250_000;
 /// Files whose size is read per directory; the others are scaled from them.
 const FILE_SAMPLE: usize = 32;
 /// Directory entries listed per unit of work: a listing costs far less than
@@ -568,23 +627,37 @@ const LISTED_PER_UNIT: usize = 64;
 
 /// One directory's own allocated bytes (itself and its files) and its
 /// subdirectories on the same device.
-struct Level {
+struct Listing {
     own: u64,
     children: Vec<(CString, Stat)>,
 }
 
-/// Knuth's estimate of a tree's allocated bytes. A probe walks one random
-/// path down the tree and weights each directory's own bytes by the product
-/// of the fan-outs above it. The mean of complete random probes is unbiased.
-/// A budget cut can leave some root children unsampled. Their listing order
-/// is not random, so only credit their own observed directory blocks. Levels
-/// are read once and reused. Return `None` when no child was sampled.
+/// A directory [`estimate_tree`] met and may read with the rest of its level.
+struct Unread {
+    /// Where its parent lies, from the top of the tree.
+    parent: Rc<Path>,
+    name: CString,
+    stat: Stat,
+}
+
+/// What [`estimate_tree`] made of a tree.
+struct Estimate {
+    bytes: u64,
+    /// Directories were left out for want of budget.
+    cut_short: bool,
+}
+
+/// A tree's allocated bytes, from a random part of each of its levels.
 ///
-/// The children are probed round-robin, one probe each per pass. Probing
-/// them one after another let an expensive first child spend the whole
-/// budget, and its siblings then counted as its mean: a project whose
-/// `derived/` held 29 of its 36 GiB was reported as ~275.7 GiB
-/// (bd-space-report-estimate-skew-1x0m).
+/// The directories of a level are read in random order until the level has used
+/// its part of the budget. Each of the others counts as the mean of those read,
+/// and so does what lies below it. A tree within the budget is read in full.
+/// `None` when nothing below the top was read.
+///
+/// Single random paths down, each directory weighted by the number of those
+/// passed over (Knuth's estimate), miss what lies in a few deep corners or
+/// count it hundreds of times: they put `/data/tmp` of hz1 at 5.5 GiB of 31.8
+/// and `/data/projects` of yto at 797 GiB of 102.6 (bd-h2mh).
 fn estimate_tree(
     root: &File,
     device: u64,
@@ -592,151 +665,92 @@ fn estimate_tree(
     allowance: &mut usize,
     deadline: Instant,
     choose: &mut impl FnMut(usize) -> usize,
-) -> Option<u64> {
-    let top = read_level(root, device, work, allowance, deadline, choose, FILE_SAMPLE)?;
-    if top.children.is_empty() {
-        return Some(top.own);
-    }
-    let per_child =
-        (ESTIMATE_PROBES / u32::try_from(top.children.len()).unwrap_or(u32::MAX)).max(1);
-    let mut levels: HashMap<u64, Level> = HashMap::new();
-    // (sum of samples, probes finished) per child of the root.
-    let mut probed = vec![(0.0_f64, 0_u32); top.children.len()];
-    'passes: for pass in 0..per_child {
-        for (index, ((name, stat), (total, done))) in
-            top.children.iter().zip(probed.iter_mut()).enumerate()
-        {
-            if work.remaining == 0
+) -> Option<Estimate> {
+    let unread = |parent: Rc<Path>, children: Vec<(CString, Stat)>| {
+        children.into_iter().map(move |(name, stat)| Unread {
+            parent: Rc::clone(&parent),
+            name,
+            stat,
+        })
+    };
+    let top = read_directory(root, device, work, allowance, deadline, choose)?;
+    #[allow(clippy::cast_precision_loss)]
+    let mut bytes = top.own as f64;
+    let mut weight = 1.0_f64;
+    let mut cut_short = false;
+    let mut next: Vec<Unread> = unread(Path::new("").into(), top.children).collect();
+    for depth in 0..MAX_DEPTH {
+        let mut level = std::mem::take(&mut next);
+        if level.is_empty() {
+            break;
+        }
+        let reserved = *allowance - *allowance / LEVEL_PARTS as usize;
+        let now = Instant::now();
+        let until = now + deadline.saturating_duration_since(now) / LEVEL_PARTS;
+        let (mut own, mut read) = (0_u64, 0_usize);
+        while read < level.len() {
+            let had_its_part = *allowance <= reserved || Instant::now() >= until;
+            if read > 0 && (had_its_part || next.len() >= MAX_LEVEL) {
+                break;
+            }
+            let pick = read + choose(level.len() - read);
+            level.swap(read, pick);
+            let Unread { parent, name, stat } = &level[read];
+            let path = parent.join(OsStr::from_bytes(name.to_bytes()));
+            let listing = CString::new(path.as_os_str().as_bytes())
+                .ok()
+                .and_then(|path| open_directory(root, &path, stat).ok())
+                .and_then(|directory| {
+                    read_directory(&directory, device, work, allowance, deadline, choose)
+                });
+            if let Some(listing) = listing {
+                own = own.saturating_add(listing.own);
+                next.extend(unread(path.into(), listing.children));
+            } else if work.remaining == 0
                 || *allowance == 0
                 || Instant::now() >= deadline.min(work.deadline)
             {
-                break 'passes;
-            }
-            let Ok(child) = open_directory(root, name, stat) else {
-                continue;
-            };
-            // Share the first pass across flat siblings even when 32 file
-            // stats per child would exhaust the budget. Keep the reservoir
-            // uniform by choosing its capacity before reading any names.
-            let file_sample = if pass == 0 {
-                let share = *allowance / (top.children.len() - index);
-                share.saturating_sub(1).clamp(1, FILE_SAMPLE)
+                break;
             } else {
-                FILE_SAMPLE
-            };
-            let mut sampler = Sampler {
-                levels: &mut levels,
-                file_sample,
-                device,
-                work: &mut *work,
-                allowance: &mut *allowance,
-                deadline,
-                choose: &mut *choose,
-            };
-            // A probe fails when the budget runs out, which the check above
-            // ends every pass on, or at a directory it cannot follow: one
-            // unreadable or replaced since it was listed. That loses only
-            // this probe; the siblings after it are still sampled.
-            let Some(sample) = sampler.probe_mean(&child, 1) else {
-                continue;
-            };
-            *total += sample;
-            *done += 1;
-        }
-    }
-    let mut bytes = top.own;
-    let mut reached = false;
-    for ((_, stat), (total, done)) in top.children.iter().zip(probed) {
-        let contribution = if done == 0 {
-            stat_blocks(stat).unwrap_or(0)
-        } else {
-            reached = true;
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let mean = (total / f64::from(done)) as u64;
-            mean
-        };
-        bytes = bytes.saturating_add(contribution);
-    }
-    reached.then_some(bytes)
-}
-
-/// The state [`estimate_tree`]'s probes share.
-struct Sampler<'a, C: FnMut(usize) -> usize> {
-    levels: &'a mut HashMap<u64, Level>,
-    file_sample: usize,
-    device: u64,
-    work: &'a mut WorkBudget,
-    allowance: &'a mut usize,
-    deadline: Instant,
-    choose: &'a mut C,
-}
-
-impl<C: FnMut(usize) -> usize> Sampler<'_, C> {
-    /// The mean of up to `probes` random paths below `start`; a probe the
-    /// budget cuts short is dropped. `None` when none finished.
-    fn probe_mean(&mut self, start: &File, probes: u32) -> Option<f64> {
-        let (mut total, mut done) = (0.0_f64, 0_u32);
-        'probes: while done < probes {
-            let mut directory = start.try_clone().ok()?;
-            let (mut weight, mut sample) = (1.0_f64, 0.0_f64);
-            for _ in 0..MAX_DEPTH {
-                let Ok(inode) = directory.metadata().map(|meta| meta.ino()) else {
-                    break 'probes;
-                };
-                let level = match self.levels.entry(inode) {
-                    Entry::Occupied(known) => known.into_mut(),
-                    Entry::Vacant(unread) => {
-                        let Some(level) = read_level(
-                            &directory,
-                            self.device,
-                            self.work,
-                            self.allowance,
-                            self.deadline,
-                            self.choose,
-                            self.file_sample,
-                        ) else {
-                            break 'probes;
-                        };
-                        unread.insert(level)
-                    }
-                };
-                #[allow(clippy::cast_precision_loss)]
-                {
-                    sample = weight.mul_add(level.own as f64, sample);
-                    weight *= level.children.len() as f64;
-                }
-                if level.children.is_empty() {
-                    break;
-                }
-                let (name, expected) = &level.children[(self.choose)(level.children.len())];
-                let Ok(child) = open_directory(&directory, name, expected) else {
-                    break 'probes;
-                };
-                directory = child;
+                // Unreadable, or replaced since it was listed: only its own
+                // blocks are known. The others are still read.
+                own = own.saturating_add(stat_blocks(stat).unwrap_or(0));
             }
-            total += sample;
-            done += 1;
+            read += 1;
         }
-        (done > 0).then(|| total / f64::from(done))
+        cut_short |= read < level.len();
+        if read == 0 {
+            if depth == 0 {
+                return None;
+            }
+            break;
+        }
+        #[allow(clippy::cast_precision_loss)]
+        {
+            weight *= level.len() as f64 / read as f64;
+            bytes = weight.mul_add(own as f64, bytes);
+        }
     }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let bytes = bytes as u64;
+    Some(Estimate { bytes, cut_short })
 }
 
 /// List one directory for [`estimate_tree`]. Entry types come from the
 /// listing; directories are `stat`ed, and a reservoir of up to [`FILE_SAMPLE`]
 /// files sizes the rest. `None` when the budget runs out or it cannot be read.
-fn read_level(
+fn read_directory(
     directory: &File,
     device: u64,
     work: &mut WorkBudget,
     allowance: &mut usize,
     deadline: Instant,
     choose: &mut impl FnMut(usize) -> usize,
-    file_sample: usize,
-) -> Option<Level> {
+) -> Option<Listing> {
     let mut own = directory.metadata().ok()?.blocks().checked_mul(512)?;
     let mut entries = Dir::read_from(directory).ok()?;
     let mut children = Vec::new();
-    let (mut files, mut sample) = (0_usize, Vec::with_capacity(file_sample));
+    let (mut files, mut sample) = (0_usize, Vec::with_capacity(FILE_SAMPLE));
     let mut listed = 0_usize;
     while let Some(entry) = entries.read() {
         if listed.is_multiple_of(LISTED_PER_UNIT) && !work.take(allowance, deadline) {
@@ -753,7 +767,7 @@ fn read_level(
         let kind = entry.file_type();
         if kind == FileType::RegularFile {
             // Reservoir sampling keeps a uniform sample of any number of files.
-            if sample.len() < file_sample {
+            if sample.len() < FILE_SAMPLE {
                 sample.push(name.to_owned());
             } else if let Some(slot) = sample.get_mut(choose(files + 1)) {
                 name.clone_into(slot);
@@ -793,7 +807,7 @@ fn read_level(
         let scaled = u128::from(sampled_bytes) * files as u128 / u128::from(sampled);
         own = own.saturating_add(u64::try_from(scaled).unwrap_or(u64::MAX));
     }
-    Some(Level { own, children })
+    Some(Listing { own, children })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -869,7 +883,7 @@ fn measure_directory(
     work: &mut WorkBudget,
     allowance: &mut usize,
     deadline: Instant,
-    seen: &mut HashSet<(u64, u64)>,
+    counted: &mut Counted,
 ) -> (u64, bool) {
     if Instant::now() >= deadline.min(work.deadline) {
         return (0, false);
@@ -877,7 +891,7 @@ fn measure_directory(
     let Ok(stamp) = directory.metadata() else {
         return (0, false);
     };
-    if stamp.dev() != device || !seen.insert((stamp.dev(), stamp.ino())) {
+    if stamp.dev() != device || !counted.first(stamp.ino()) {
         return (0, false);
     }
     let Some(mut bytes) = stamp.blocks().checked_mul(512) else {
@@ -922,8 +936,15 @@ fn measure_directory(
                 complete = false;
                 continue;
             };
-            let (child_bytes, child_complete) =
-                measure_directory(&child, device, depth + 1, work, allowance, deadline, seen);
+            let (child_bytes, child_complete) = measure_directory(
+                &child,
+                device,
+                depth + 1,
+                work,
+                allowance,
+                deadline,
+                counted,
+            );
             complete &= child_complete;
             child_bytes
         } else {
@@ -931,7 +952,7 @@ fn measure_directory(
                 complete = false;
                 continue;
             };
-            if stat_hard_linked(&stat) && !seen.insert((device, inode)) {
+            if stat_hard_linked(&stat) && !counted.first(inode) {
                 complete = false;
                 continue;
             }
@@ -1496,15 +1517,12 @@ mod tests {
         total
     }
 
-    fn estimate(path: &Path, choose: &mut impl FnMut(usize) -> usize) -> Option<u64> {
-        estimate_within(path, 100_000, choose)
-    }
-
+    /// The size and whether the budget cut it short.
     fn estimate_within(
         path: &Path,
         units: usize,
         choose: &mut impl FnMut(usize) -> usize,
-    ) -> Option<u64> {
+    ) -> Option<(u64, bool)> {
         let root = File::open(path).unwrap();
         let device = root.metadata().unwrap().dev();
         let mut work = WorkBudget {
@@ -1521,11 +1539,12 @@ mod tests {
             Instant::now() + Duration::from_secs(30),
             choose,
         )
+        .map(|estimate| (estimate.bytes, estimate.cut_short))
     }
 
-    /// The sampled estimate is exact on a symmetric tree whichever path a
-    /// probe takes, and its mean is exact when probes cover every branch
-    /// equally: unbiased, unlike the share of a tree a budget reaches.
+    /// The sampled estimate is exact on a symmetric tree whichever directories
+    /// it reads, and its mean over the choices is exact on any: unbiased,
+    /// unlike the share of a tree a budget reaches.
     #[test]
     fn sampled_estimate_is_unbiased() {
         let tree = tempfile::tempdir().unwrap();
@@ -1534,44 +1553,57 @@ mod tests {
             fs::create_dir_all(&deep).unwrap();
             fs::write(deep.join("data"), vec![1u8; 64 * 1024]).unwrap();
         }
-        let exact = allocated_tree(tree.path());
-        assert_eq!(estimate(tree.path(), &mut |_| 0), Some(exact));
-        assert_eq!(estimate(tree.path(), &mut |len| len - 1), Some(exact));
+        // Four reads for the top and two for each directory below it. Ten are
+        // enough for one of the three branches, down to its file.
+        let exact = Some((allocated_tree(tree.path()), true));
+        assert_eq!(estimate_within(tree.path(), 10, &mut |_| 0), exact);
+        assert_eq!(estimate_within(tree.path(), 10, &mut |len| len - 1), exact);
 
-        // Every child of the root is visited; below that, paths are sampled.
         let skewed = tempfile::tempdir().unwrap();
         let below = skewed.path().join("below");
         fs::create_dir_all(below.join("big")).unwrap();
         fs::write(below.join("big/data"), vec![2u8; 256 * 1024]).unwrap();
         fs::create_dir(below.join("empty")).unwrap();
         let exact = allocated_tree(skewed.path());
-        let mut turn = 0_usize;
-        let alternate = &mut |len: usize| {
-            turn += 1;
-            turn % len
-        };
-        assert_eq!(estimate(skewed.path(), alternate), Some(exact));
-        // Each path alone is wrong in its own direction.
-        let first = estimate(skewed.path(), &mut |_| 0).unwrap();
-        let last = estimate(skewed.path(), &mut |len| len - 1).unwrap();
+        // Seven reads leave two for `big` or `empty`. Each is wrong in its own
+        // direction, by as much as the other.
+        let (first, _) = estimate_within(skewed.path(), 7, &mut |_| 0).unwrap();
+        let (last, _) = estimate_within(skewed.path(), 7, &mut |len| len - 1).unwrap();
         assert!(first.min(last) < exact && exact < first.max(last));
+        assert_eq!(u64::midpoint(first, last), exact);
     }
 
-    /// A budget that cannot afford every child's full share of probes still
-    /// reaches every child, so one expensive child is not extrapolated over
-    /// its siblings (bd-space-report-estimate-skew-1x0m).
+    /// Of forty-one directories, one lies four deep and holds the file. A
+    /// random path down passes it 9,999 times in 10,000 and counts it as often
+    /// the other time (bd-h2mh).
+    #[test]
+    fn a_deep_corner_is_neither_missed_nor_multiplied() {
+        let tree = tempfile::tempdir().unwrap();
+        let mut at = tree.path().to_path_buf();
+        for _ in 0..4 {
+            for index in 0..9 {
+                fs::create_dir(at.join(format!("empty-{index}"))).unwrap();
+            }
+            at.push("deep");
+            fs::create_dir(&at).unwrap();
+        }
+        fs::write(at.join("data"), vec![8u8; 1 << 20]).unwrap();
+        let exact = Some((allocated_tree(tree.path()), false));
+        for pick in [0, 1, 5] {
+            let choose = &mut |len: usize| pick.min(len - 1);
+            assert_eq!(estimate_within(tree.path(), 400, choose), exact);
+        }
+    }
+
+    /// What lies below one expensive child does not use up the budget before
+    /// its siblings are read: it was then extrapolated over them, and a project
+    /// whose `derived/` held 29 of its 36 GiB was reported as ~275.7 GiB
+    /// (bd-space-report-estimate-skew-1x0m).
     ///
-    /// The fixture fails the old one-child-after-another loop in every listing
-    /// order, which is why it has two wide children. Work units: the root 6,
-    /// a wide child's listing 61, one wide subdirectory 33, a small child 2.
-    /// One probe of every child costs 200, inside the budget of 300. Probed
-    /// one after another, the first wide child spends the rest on new
-    /// subdirectories (its 102 probes would need 2041), the probe that runs
-    /// out leaves nothing, and the second wide child is never read. With `j`
-    /// small children listed before it the old estimate was 5 / (2 (j + 1))
-    /// of the tree: 2.5, 1.25, 0.83 or 0.63, never within 10%. With one wide
-    /// child the old loop was exact whenever that child was listed last, and
-    /// tmpfs lists the newest entry first.
+    /// Work units: the root 6, a wide child's listing 61, one wide subdirectory
+    /// 33, a small child 2. The level of the children costs 128, inside its
+    /// third of what the root leaves of 450. Reading one wide child to the end
+    /// would cost 2041.
     #[test]
     fn a_budget_cut_does_not_extrapolate_one_child_over_its_siblings() {
         let tree = tempfile::tempdir().unwrap();
@@ -1591,26 +1623,19 @@ mod tests {
             fs::create_dir(&dir).unwrap();
             fs::write(dir.join("data"), vec![6u8; 4096]).unwrap();
         }
-        let exact = allocated_tree(tree.path());
-        let mut turn = 0_usize;
-        let alternate = &mut |len: usize| {
-            turn += 1;
-            turn % len
-        };
-        let estimated = estimate_within(tree.path(), 300, alternate).unwrap();
-        let (low, high) = (exact - exact / 10, exact + exact / 10);
-        assert!(
-            (low..=high).contains(&estimated),
-            "estimate {estimated} is not within 10% of the tree's {exact} bytes"
-        );
+        let exact = Some((allocated_tree(tree.path()), true));
+        for pick in [0, 1, 30] {
+            let choose = &mut |len: usize| pick.min(len - 1);
+            assert_eq!(estimate_within(tree.path(), 450, choose), exact);
+        }
     }
 
-    /// A probe that meets a directory it cannot follow loses only itself.
-    /// Ending every pass there left each later sibling unreached, so one
-    /// unreadable path in a consumer (a folder macOS privacy controls hide
-    /// from the daemon) could drop it below `/Applications` in a space report.
+    /// A directory that cannot be followed loses only what it holds. Ending
+    /// there left each later sibling unread, so one unreadable path in a
+    /// consumer (a folder macOS privacy controls hide from the daemon) could
+    /// drop it below `/Applications` in a space report.
     #[test]
-    fn a_probe_that_cannot_follow_a_directory_does_not_end_the_estimate() {
+    fn a_directory_that_cannot_be_followed_does_not_end_the_estimate() {
         const CHILDREN: usize = 4;
         let tree = tempfile::tempdir().unwrap();
         for child in 0..CHILDREN {
@@ -1620,21 +1645,14 @@ mod tests {
                 fs::write(dir.join("data"), vec![7u8; 4096]).unwrap();
             }
         }
-        let exact = allocated_tree(tree.path());
         let root = tree.path();
-        let (mut turn, mut replaced) = (0_usize, false);
-        // The first choice is made in the first child probed, after it was
-        // listed. Every `s0` is then replaced by a new directory holding the
-        // same file: the size is unchanged, but that child's listing names the
-        // old `s0`, so following it fails.
-        let replace_then_alternate = &mut |len: usize| {
-            if replaced {
-                turn += 1;
-                // Each pass visits all four children. Alternating on every
-                // call would pin each child to one index forever, potentially
-                // the stale s0 in the first child's cached listing.
-                (turn / CHILDREN) % len
-            } else {
+        let exact = allocated_tree(root);
+        let lost = fs::metadata(root.join("c0/s0/data")).unwrap().blocks() * 512;
+        let mut replaced = false;
+        // Once all eight are listed, every `s0` is replaced by a new directory
+        // holding the same file: following the one that was listed fails.
+        let replace_then_first = &mut |len: usize| {
+            if len == 2 * CHILDREN {
                 replaced = true;
                 for child in 0..CHILDREN {
                     let parent = root.join(format!("c{child}"));
@@ -1644,61 +1662,40 @@ mod tests {
                     fs::remove_dir(parent.join("s0")).unwrap();
                     fs::rename(&fresh, parent.join("s0")).unwrap();
                 }
-                0
             }
+            0
         };
-        let estimated = estimate(root, replace_then_alternate)
-            .expect("the siblings after the failed probe are still sampled");
+        let estimated = estimate_within(root, 100_000, replace_then_first);
         assert!(replaced);
-        assert!(turn >= CHILDREN, "the first child was never revisited");
-        let (low, high) = (exact - exact / 10, exact + exact / 10);
-        assert!(
-            (low..=high).contains(&estimated),
-            "estimate {estimated} is not within 10% of the tree's {exact} bytes"
-        );
+        let rest = exact - lost * CHILDREN as u64;
+        // More budget would not bring them back.
+        assert_eq!(estimated, Some((rest, false)));
     }
 
     #[test]
-    fn a_partial_first_pass_only_credits_probed_files_and_observed_directory_blocks() {
+    fn a_level_read_in_part_stands_for_the_rest() {
+        const BRANCHES: usize = 15;
         let tree = tempfile::tempdir().unwrap();
-        let mut file_bytes = Vec::new();
-        for index in 0..15 {
+        for index in 0..BRANCHES {
             let dir = tree.path().join(format!("branch-{index}"));
             fs::create_dir(&dir).unwrap();
-            let data = dir.join("data");
             let size = if index == 0 { 1 << 20 } else { 8192 };
-            fs::write(&data, vec![1u8; size]).unwrap();
-            file_bytes.push(fs::metadata(data).unwrap().blocks() * 512);
+            fs::write(dir.join("data"), vec![1u8; size]).unwrap();
         }
         let exact = allocated_tree(tree.path());
-        let directories = exact - file_bytes.iter().sum::<u64>();
         // The root listing and 15 stats cost 16. Two more units buy one
         // listing and one file. This works in any filesystem listing order.
         assert_eq!(estimate_within(tree.path(), 16, &mut |_| 0), None);
-        let partial = estimate_within(tree.path(), 18, &mut |_| 0).unwrap();
-        assert!(file_bytes.contains(&(partial - directories)));
-        assert!(partial <= exact);
-        assert_eq!(estimate_within(tree.path(), 46, &mut |_| 0), Some(exact));
-    }
-
-    #[test]
-    fn tight_first_pass_shares_file_samples_across_skewed_flat_children() {
-        let tree = tempfile::tempdir().unwrap();
-        for (name, size) in [("large", 65536), ("small", 4096), ("middle", 16384)] {
-            let dir = tree.path().join(name);
-            fs::create_dir(&dir).unwrap();
-            for index in 0..32 {
-                fs::write(dir.join(format!("file-{index}")), vec![3u8; size]).unwrap();
-            }
+        let mut sum = 0;
+        for pick in 0..BRANCHES {
+            let (bytes, cut_short) = estimate_within(tree.path(), 18, &mut |_| pick).unwrap();
+            assert!(cut_short, "one of {BRANCHES} read");
+            assert_ne!(bytes, exact, "one branch differs from the others");
+            sum += bytes;
         }
-        // Four units for the root and three per child (one listing and
-        // two uniform file samples). No child can afford all 32 stats.
-        let exact = allocated_tree(tree.path());
-        assert_eq!(estimate_within(tree.path(), 13, &mut |_| 0), Some(exact));
-        assert_eq!(
-            estimate_within(tree.path(), 13, &mut |n| n - 1),
-            Some(exact)
-        );
+        assert_eq!(sum, exact * BRANCHES as u64);
+        let whole = estimate_within(tree.path(), 110, &mut |_| 0);
+        assert_eq!(whole, Some((exact, false)));
     }
 
     /// A consumer the walk cannot finish is ranked by its estimated size,
@@ -1732,6 +1729,50 @@ mod tests {
         assert!(text.contains(" ~") && text.contains("GiB est."), "{text}");
     }
 
+    /// What forty small folders leave of the budget goes to the large one
+    /// before them. Its second walk counts again what its first one counted,
+    /// but still no hard link twice, and a size that was read to the end is
+    /// not estimated on top (bd-h2mh).
+    #[test]
+    fn a_large_consumer_gets_what_the_small_ones_leave() {
+        let mount = tempfile::tempdir().unwrap();
+        let large = mount.path().join("a-large");
+        for branch in ["one", "two"] {
+            let dir = large.join(branch);
+            fs::create_dir_all(&dir).unwrap();
+            for index in 0..400 {
+                fs::write(dir.join(format!("f{index}")), vec![5u8; 4096]).unwrap();
+            }
+        }
+        for index in 0..40 {
+            let dir = mount.path().join(format!("small-{index}"));
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join("data"), vec![6u8; 4096]).unwrap();
+        }
+        let read = || {
+            let mut work = WorkBudget {
+                remaining: 8_000,
+                examined: 0,
+                deadline: Instant::now() + Duration::from_secs(30),
+            };
+            collect_consumers(mount.path(), 8, &mut work).swap_remove(0)
+        };
+
+        let first = read();
+        assert!(first.path.ends_with("a-large"), "{first:?}");
+        assert!(first.complete, "{first:?}");
+        assert_eq!(first.estimated, None, "{first:?}");
+        let exact = allocated_tree(&large);
+        assert_eq!(first.bytes, exact, "{first:?}");
+
+        fs::hard_link(large.join("one/f0"), large.join("two/again")).unwrap();
+        let linked = fs::metadata(large.join("one/f0")).unwrap().blocks() * 512;
+        let first = read();
+        assert_eq!(first.bytes, allocated_tree(&large) - linked, "{first:?}");
+        assert!(!first.complete, "{first:?}");
+        assert_eq!(first.estimated, None, "{first:?}");
+    }
+
     /// Only directories and hard-linked files are remembered, so a large
     /// budget does not grow the set with every file walked (bd-q4nx).
     #[test]
@@ -1750,7 +1791,7 @@ mod tests {
             deadline: Instant::now() + Duration::from_secs(10),
         };
         let mut allowance = 1_000;
-        let mut seen = HashSet::new();
+        let mut seen = Counted::default();
         let (bytes, _) = measure_directory(
             &directory,
             device,
@@ -1762,7 +1803,7 @@ mod tests {
         );
         assert!(bytes > 0);
         // The directory itself and the one hard-linked inode.
-        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert_eq!(seen.inodes.len(), 2, "{:?}", seen.inodes);
     }
 
     #[test]
