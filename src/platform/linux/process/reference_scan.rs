@@ -314,13 +314,14 @@ impl<'a, P: ProcAccess> Sweep<'a, P> {
     /// Shared coverage and budget enforcement for annotated PAL results and
     /// the executor's path-only sweep. The latter does not stat each target,
     /// read fdinfo, or resolve every process path before root filtering.
-    /// A file that sbh has under another path is visited under both.
+    /// A file that sbh has under another path is visited under both. Returns
+    /// the view that took, if any path came up.
     fn fd_targets(
         &mut self,
         proc_root: &Path,
         pid: i32,
         mut visit: impl FnMut(&Path, i32, &Path, PathBuf),
-    ) {
+    ) -> Option<Rc<View>> {
         let process = proc_root.join(pid.to_string());
         let fd_dir = process.join("fd");
         let entries = match self.proc.entries(&fd_dir) {
@@ -332,10 +333,12 @@ impl<'a, P: ProcAccess> Sweep<'a, P> {
                 if !disappeared(&error) || !self.proc.process_gone(&process) {
                     self.mark_unproven(pid);
                 }
-                return;
+                return None;
             }
         };
-        let view = self.view(&process, pid);
+        // Looked up at the first path. Most processes of a large host are kernel
+        // threads, which have none.
+        let mut view = None;
         for (seen, entry) in entries.enumerate() {
             let cap = if seen >= self.limits.per_pid {
                 Some(self.limits.per_pid)
@@ -382,6 +385,7 @@ impl<'a, P: ProcAccess> Sweep<'a, P> {
                 if let Some(bound) =
                     socket_inode(&target).and_then(|inode| self.unix_socket_path(proc_root, inode))
                 {
+                    let view = view.get_or_insert_with(|| self.view(&process, pid));
                     for here in view.here(&bound) {
                         visit(&process, fd, &fd_path, here);
                     }
@@ -400,6 +404,7 @@ impl<'a, P: ProcAccess> Sweep<'a, P> {
                 }
                 continue;
             }
+            let view = view.get_or_insert_with(|| self.view(&process, pid));
             for here in view.here(&target) {
                 visit(&process, fd, &fd_path, here);
             }
@@ -408,6 +413,7 @@ impl<'a, P: ProcAccess> Sweep<'a, P> {
                 break;
             }
         }
+        view
     }
 
     fn executable(
@@ -697,7 +703,7 @@ fn open_targets_with(
             break;
         }
         let own = Some(pid) == current;
-        sweep.fd_targets(proc_root, pid, |_, _, _, target| {
+        let view = sweep.fd_targets(proc_root, pid, |_, _, _, target| {
             // sbh's own directory handles are its scanner walking a tree (or
             // the executor and quarantine at work), not a user of what is
             // below them. Counting them skipped as FileOpen whatever candidate
@@ -717,7 +723,8 @@ fn open_targets_with(
             // Not through `proc.link`: the sweep's descriptor bounds count links.
             match fs::read_link(process.join("cwd")) {
                 Ok(cwd) => {
-                    for here in sweep.view(&process, pid).here(&cwd) {
+                    let view = view.unwrap_or_else(|| sweep.view(&process, pid));
+                    for here in view.here(&cwd) {
                         add_target_spellings(&mut targets, here);
                     }
                     add_target_spellings(&mut targets, cwd);

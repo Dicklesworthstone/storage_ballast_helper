@@ -20,7 +20,7 @@
 //! must never drive a production unit.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use serde::Deserialize;
@@ -261,8 +261,15 @@ pub fn wrap_if_requested(inner: Arc<dyn Platform>) -> Result<Arc<dyn Platform>> 
             .collect::<Vec<_>>()
             .join(", ")
     );
-    Ok(Arc::new(TestOverlayPlatform::new(inner, table)))
+    // The daemon's threads each detect their own platform, some of them only at
+    // the first deletion. All of them have to read the same point of a series.
+    let mut overlay = TestOverlayPlatform::new(inner, table);
+    overlay.started = *PROCESS_START.get_or_init(Instant::now);
+    Ok(Arc::new(overlay))
 }
+
+/// When this process first asked for the overlay, which it does as it starts.
+static PROCESS_START: OnceLock<Instant> = OnceLock::new();
 
 /// A platform whose mount queries answer from an injected table first.
 pub struct TestOverlayPlatform {

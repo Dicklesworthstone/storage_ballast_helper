@@ -433,11 +433,8 @@ impl<'a, A: Access> Sweep<'a, A> {
                 return;
             }
         };
-        let view = self.views.of(&process).unwrap_or_else(|error| {
-            self.snapshot
-                .fail(format!("PID {pid} mounts unavailable: {error}"));
-            Rc::default()
-        });
+        // Looked up at the first file. A kernel thread maps none.
+        let mut view = None;
         let cap = self
             .limits
             .bytes_per_pid
@@ -493,6 +490,13 @@ impl<'a, A: Access> Sweep<'a, A> {
             self.lines += 1;
             match parse_row(pid, &line) {
                 Ok(Some(region)) => {
+                    let view = view.get_or_insert_with(|| {
+                        self.views.of(&process).unwrap_or_else(|error| {
+                            self.snapshot
+                                .fail(format!("PID {pid} mounts unavailable: {error}"));
+                            Rc::default()
+                        })
+                    });
                     let mut paths = path_spellings(&region.path);
                     let here: Vec<_> = paths.iter().flat_map(|path| view.here(path)).collect();
                     paths.extend(here);
