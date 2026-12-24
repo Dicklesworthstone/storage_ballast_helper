@@ -2296,7 +2296,9 @@ fn yellow_exhausted_reserve_reports_floor_and_dry_run_through_status_and_restart
     let floor_limited = restarted
         .wait_for_state(
             "an idle Yellow refill attempt stopped by the safety floor",
-            Duration::from_secs(90),
+            // A first scan cut short, as when memory runs low, leaves the
+            // mount busy until the next one, 90 s later by default.
+            Duration::from_secs(180),
             |state| {
                 state["mount_controllers"]
                     .as_array()
