@@ -41927,6 +41927,9 @@ mod tests {
             .with_home(&mount),
         );
         daemon.fs_collector = FsStatsCollector::new(Arc::clone(&daemon.platform), Duration::ZERO);
+        // The prior also expires after three polls of real time, and a busy
+        // host can take that long between the steps below.
+        daemon.config.pressure.poll_interval_ms = 60_000;
         daemon.config.ballast.file_count = 0;
         daemon
             .ballast_coordinator

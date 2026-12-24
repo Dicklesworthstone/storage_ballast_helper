@@ -1368,6 +1368,8 @@ mod tests {
         let now = Instant::now();
         let mut source = ScannerEventSource::start_at(config, now);
         super::super::watch_rebuild::finish_rebuild(&mut source, now);
+        // The next rebuild needs the slot this one's worker is about to free.
+        super::super::watch_rebuild::wait_for_watch_handoff();
         assert_eq!(
             source.capability().selected_backend,
             EventBackendKind::RecursiveInotify
