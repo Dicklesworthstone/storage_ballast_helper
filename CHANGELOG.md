@@ -4,6 +4,37 @@ All notable changes to `storage_ballast_helper` (`sbh`) are documented here.
 
 Versions with published GitHub Release assets are marked **[release]**. Versions without that marker were tagged or referenced in commit messages but not published as GitHub Releases. `scripts/changelog_check.sh --all` audits the markers against GitHub, and `scripts/dsr_release.sh publish` refuses to publish a tag that has no section here. Commit links point to the canonical repository at `https://github.com/Dicklesworthstone/storage_ballast_helper`.
 
+## v0.9.10
+
+Compare: [`v0.9.9...v0.9.10`](https://github.com/Dicklesworthstone/storage_ballast_helper/compare/v0.9.9...v0.9.10)
+
+### Fixed
+
+- **Finished Next.js builds are deleted at last** (bd-huis). `next build` writes a
+  `package.json` and a `required-server-files.js` into every `.next`, and sbh took
+  both for source code. So it deleted only builds that had failed half-way, and
+  kept every finished one forever: 78 GB on six hosts. A `.next` now goes after 12
+  hours without a write, at every pressure level, unless it holds other source
+  files. While a process works in the project folder, as `next start` does, its
+  build stays. **Run `next build` again before you start a site that has been down
+  for longer than that.**
+- **`dist` and `build` stay when nothing could build them again** (bd-cqku). In an
+  unpacked npm package `dist` is the code itself. sbh took it for build output,
+  because the package has a `package.json` with a build script. It now needs
+  something beside `dist` that is not just manifest, licence, readme or lockfile.
+  One under 1 MiB stays too.
+- **A compiler that was only asked for its version no longer stops all deletions**
+  (bd-3jsw). With `build.build-dir = "{workspace-root}/..."` in Cargo's config, sbh
+  has to find out where each running compiler writes, and deletes nothing while it
+  cannot. It failed for every `rustc` started by its full path, which is how Cargo
+  and rustup start it, and for `rustc -vV`, which writes nowhere.
+- **macOS: a process that works in a folder keeps it, up to the moment of
+  deletion.** The last check looked at open files only. The scan before it did look
+  at working folders, but not for build output under 100 MiB.
+- **The log names what keeps a candidate.** `not dispatched: N candidate(s) inside
+  or around a path this host must keep` sounded like a protected path. Mostly it is
+  a folder with source code in it, which the line now names.
+
 ## v0.9.9 **[release]**
 
 Compare: [`v0.9.7...v0.9.9`](https://github.com/Dicklesworthstone/storage_ballast_helper/compare/v0.9.7...v0.9.9)
