@@ -1588,9 +1588,11 @@ The detector treats the exact `release-work/*[-_]buildroot` shape as a staging a
 
 A `node_modules` goes only when a package manager made it, which sbh knows by what npm, yarn, pnpm, bun and deno leave in it (`.bin`, `.package-lock.json`, `.yarn-integrity`, `.modules.yaml` and so on). One without such files may be somebody's test data and stays. So do installed programs (`~/.bun/install/global`, `pnpm/global`, `yarn/global`) and a `node_modules` inside an installed or cached package. One under <!-- claim:constants.scoring.SMALLEST_REBUILDABLE_BYTES -->1 MiB<!-- /claim --> stays as well: it usually holds a workspace package's links, and deleting it breaks the checkout without freeing anything.
 
-A `dist` or `build` beside a project's manifest goes only when something is there to build it from. In an unpacked npm package, with nothing but `package.json`, licence, readme and lockfiles around it, `dist` is all the code there is, and it stays. So does one under the same 1 MiB.
+A `dist` or `build` beside a project's manifest goes only when something is there to build it from. In an unpacked npm package, with nothing but `package.json`, licence, readme and lockfiles around it, `dist` is all the code there is, and it stays. A tiny one stays too, by the same limit.
 
-A Next.js build (`.next`) goes after <!-- claim:constants.scoring.NEXT_BUILD_IDLE_HOURS -->12<!-- /claim --> hours without a write, at every pressure level, and never while a process works in its project folder. `next start` does, so a running site keeps its build. Rebuild with `next build` before you start a site whose build has gone.
+A Next.js build (`.next`) goes after <!-- claim:constants.scoring.NEXT_BUILD_IDLE_HOURS -->12<!-- /claim --> hours, at every pressure level, if in that time nothing in it was written and nothing came or went in its project folder. An `app` or `pages` folder must be there (or one in `src`): a site copied to where it runs often has only the build. The build stays while a process works in the project folder, and while a Next.js server works in a folder with no site in it (`next start DIR`), because that one may run on any build. Run `next build` again before you start a site whose build has gone.
+
+sbh cannot see a web server that hands out the files of a `.next` by itself, since it opens each only for a moment. On macOS it cannot see `next start DIR` from another folder either. `sbh protect` keeps such a build.
 
 #### macOS User-Named Trash Directories
 
@@ -2916,7 +2918,7 @@ Directories with tens of thousands of entries (e.g., `/data/tmp` with 60K+ child
 
 #### Open-File Detection
 
-Before any candidate is scored for deletion, the walker collects active-reference evidence across visible processes. On Linux, this scans `/proc/*/fd` symlinks to build a set of `(device_id, inode)` pairs representing currently open files. On macOS, it uses PAL/libproc process, fd, executable, and mmap probes to produce the same safety signal. Two budget limits prevent this scan from hanging the daemon on busy machines:
+Before any candidate is scored for deletion, the walker collects active-reference evidence across visible processes. On Linux, this reads every process's open files, working folder, program and mapped files under `/proc`. A program in a sandbox or container has mounts of its own and shows its files under those paths, so sbh also reads its mount table and works out where the files are on the host. On macOS, it uses PAL/libproc process, fd, executable, and mmap probes to produce the same safety signal. Two budget limits prevent this scan from hanging the daemon on busy machines:
 
 | Budget | Limit | Purpose |
 | --- | --- | --- |

@@ -4,20 +4,31 @@ All notable changes to `storage_ballast_helper` (`sbh`) are documented here.
 
 Versions with published GitHub Release assets are marked **[release]**. Versions without that marker were tagged or referenced in commit messages but not published as GitHub Releases. `scripts/changelog_check.sh --all` audits the markers against GitHub, and `scripts/dsr_release.sh publish` refuses to publish a tag that has no section here. Commit links point to the canonical repository at `https://github.com/Dicklesworthstone/storage_ballast_helper`.
 
-## v0.9.10
+## v0.9.10 **[release]**
 
-Compare: [`v0.9.9...v0.9.10`](https://github.com/Dicklesworthstone/storage_ballast_helper/compare/v0.9.9...v0.9.10)
+Compare: [`v0.9.7...v0.9.10`](https://github.com/Dicklesworthstone/storage_ballast_helper/compare/v0.9.7...v0.9.10)
+
+This is the first published version since v0.9.7, so it also brings everything
+listed under v0.9.9 and v0.9.8. **Read "Before upgrading" under v0.9.9 first.**
 
 ### Fixed
 
+- **What a sandbox or container uses is no longer deleted under it** (bd-huh7). A
+  program with mounts of its own sees a folder under another path, and `/proc`
+  shows only that one. So sbh thought nobody used the folder: in every version
+  until now it could delete a build, a working folder or an open file while a
+  sandboxed program was using it. sbh now reads each program's mount table and
+  finds out what the folder is called on the host.
 - **Finished Next.js builds are deleted at last** (bd-huis). `next build` writes a
   `package.json` and a `required-server-files.js` into every `.next`, and sbh took
   both for source code. So it deleted only builds that had failed half-way, and
-  kept every finished one forever: 78 GB on six hosts. A `.next` now goes after 12
-  hours without a write, at every pressure level, unless it holds other source
-  files. While a process works in the project folder, as `next start` does, its
-  build stays. **Run `next build` again before you start a site that has been down
-  for longer than that.**
+  kept every finished one forever: 78 GB on six hosts. A `.next` now goes, at every
+  pressure level, if nothing in it was written for 12 hours, nothing came or went
+  in the project folder either, and an `app` or `pages` folder is there to build it
+  from. It stays while a process works in the project folder, or while a Next.js
+  server runs whose site sbh cannot tell. **Run `next build` again before you start
+  a site that has been down for longer than that, and before you point a web
+  server at the files in `.next`: sbh cannot see that they are served.**
 - **`dist` and `build` stay when nothing could build them again** (bd-cqku). In an
   unpacked npm package `dist` is the code itself. sbh took it for build output,
   because the package has a `package.json` with a build script. It now needs
@@ -35,12 +46,12 @@ Compare: [`v0.9.9...v0.9.10`](https://github.com/Dicklesworthstone/storage_balla
   or around a path this host must keep` sounded like a protected path. Mostly it is
   a folder with source code in it, which the line now names.
 
-## v0.9.9 **[release]**
+## v0.9.9
 
-Compare: [`v0.9.7...v0.9.9`](https://github.com/Dicklesworthstone/storage_ballast_helper/compare/v0.9.7...v0.9.9)
+Compare: [`v0.9.8...v0.9.9`](https://github.com/Dicklesworthstone/storage_ballast_helper/compare/v0.9.8...v0.9.9)
 
-This is the first published version since v0.9.7, so it also brings everything
-listed under v0.9.8, which was held back for the first fix below.
+Tagged, not published. v0.9.8 was held back for the first fix below, and this one
+for the first fix of v0.9.10.
 
 **Before upgrading:** if `/` is under pressure and `scanner.root_paths` has
 nothing on its disk, sbh now cleans old caches there also under its own systemd
