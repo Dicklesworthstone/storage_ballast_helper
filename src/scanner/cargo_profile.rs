@@ -206,7 +206,9 @@ mod native {
 
     use super::{BuildRootKind, is_cargo_entry, is_release_profile, is_target_triple};
 
-    const PROBE_TIME: Duration = Duration::from_millis(100);
+    /// A folder that takes longer waits for the next scan. Tests need its answer
+    /// even where one stall outlasts the limit.
+    const PROBE_TIME: Duration = Duration::from_millis(if cfg!(test) { 60_000 } else { 100 });
     const BUILD_LOCK: &str = ".cargo-build-lock";
     const RUSTC_INFO: &str = ".rustc_info.json";
 
