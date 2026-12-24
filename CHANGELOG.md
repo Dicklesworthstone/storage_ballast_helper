@@ -4,7 +4,13 @@ All notable changes to `storage_ballast_helper` (`sbh`) are documented here.
 
 Versions with published GitHub Release assets are marked **[release]**. Versions without that marker were tagged or referenced in commit messages but not published as GitHub Releases. `scripts/changelog_check.sh --all` audits the markers against GitHub, and `scripts/dsr_release.sh publish` refuses to publish a tag that has no section here. Commit links point to the canonical repository at `https://github.com/Dicklesworthstone/storage_ballast_helper`.
 
-## Unreleased
+## v0.9.11 **[release]**
+
+Compare: [`v0.9.7...v0.9.11`](https://github.com/Dicklesworthstone/storage_ballast_helper/compare/v0.9.7...v0.9.11)
+
+This is the first published version since v0.9.7, so it also brings everything
+listed under v0.9.10, v0.9.9 and v0.9.8. **Read "Before upgrading" under v0.9.9
+first, and what v0.9.10 says about finished Next.js builds.**
 
 ### Fixed
 
@@ -36,12 +42,11 @@ Versions with published GitHub Release assets are marked **[release]**. Versions
   entries. One of 93,882 and 1.3 GB by `du` took a minute to delete and freed
   45 KB.
 
-## v0.9.10 **[release]**
+## v0.9.10
 
-Compare: [`v0.9.7...v0.9.10`](https://github.com/Dicklesworthstone/storage_ballast_helper/compare/v0.9.7...v0.9.10)
+Compare: [`v0.9.9...v0.9.10`](https://github.com/Dicklesworthstone/storage_ballast_helper/compare/v0.9.9...v0.9.10)
 
-This is the first published version since v0.9.7, so it also brings everything
-listed under v0.9.9 and v0.9.8. **Read "Before upgrading" under v0.9.9 first.**
+Tagged, not published. Its fixes are published with v0.9.11.
 
 ### Fixed
 
