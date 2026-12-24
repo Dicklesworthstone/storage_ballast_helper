@@ -50003,13 +50003,15 @@ mod tests {
             let mut fixture = RegretDaemonFixture::new();
             let project = fixture.directory.path().join("project");
             let first = project.join("target");
-            let later = project.join("node_modules");
+            // The fixture holds a file of `project` open, which keeps the
+            // `node_modules` right in it (bd-7ou5).
+            let later = project.join("web/node_modules");
             let mut candidates = Vec::new();
             for (path, category, score) in [
                 (&first, ArtifactCategory::RustTarget, 2.0),
                 (&later, ArtifactCategory::NodeModules, 1.0),
             ] {
-                std::fs::create_dir(path).unwrap();
+                std::fs::create_dir_all(path).unwrap();
                 std::fs::write(path.join("artifact.o"), [0u8; 16]).unwrap();
                 let mut candidate = test_candidate(&path.to_string_lossy(), score);
                 candidate.classification.category = category;
