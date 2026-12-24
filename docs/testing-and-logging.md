@@ -126,9 +126,9 @@ macOS-only tests are compiled out here, `#[ignore]` tests are listed.
 <!-- sbh-census:begin -->
 | Target | Tests |
 | --- | --- |
-| `cargo test --lib` (default features, with the TUI) | 6322 |
-| `cargo test --lib --no-default-features --features cli,daemon,sqlite` (lean) | 5313 |
-| `cargo test --bin sbh` | 404 |
+| `cargo test --lib` (default features, with the TUI) | 6370 |
+| `cargo test --lib --no-default-features --features cli,daemon,sqlite` (lean) | 5361 |
+| `cargo test --bin sbh` | 405 |
 | `cargo test --test agent_scratch_cli` | 2 |
 | `cargo test --test build_reference_coverage` | 6 |
 | `cargo test --test cargo_profile_reclaim` | 6 |
@@ -143,11 +143,11 @@ macOS-only tests are compiled out here, `#[ignore]` tests are listed.
 | `cargo test --test decision_plane_e2e` | 7 |
 | `cargo test --test deletion_boundary` | 60 |
 | `cargo test --test exclusion_boundaries` | 14 |
-| `cargo test --test explain_ledger` | 24 |
+| `cargo test --test explain_ledger` | 25 |
 | `cargo test --test fallback_verification` | 42 |
 | `cargo test --test fuzz_smoke` | 2 |
 | `cargo test --test installer_e2e` | 61 |
-| `cargo test --test integration_tests` | 98 |
+| `cargo test --test integration_tests` | 99 |
 | `cargo test --test macos_fsevents` | 0 |
 | `cargo test --test macos_pid_inventory` | 13 |
 | `cargo test --test mount_pressure_wake` | 16 |
@@ -183,9 +183,9 @@ macOS-only tests are compiled out here, `#[ignore]` tests are listed.
 | `cargo test --test tmpfs_quota_status` | 5 |
 | `cargo test --test update_transaction_lock` | 9 |
 | `cargo test --test walker_result_batch` | 10 |
-| Integration test files (sum of the `--test` rows) | 705 |
+| Integration test files (sum of the `--test` rows) | 707 |
 | E2E shell cases defined in `scripts/e2e_test.sh` | 130 |
-| **Cargo tests on Linux, default features (lib + bin + integration)** | **7431** |
+| **Cargo tests on Linux, default features (lib + bin + integration)** | **7482** |
 <!-- sbh-census:end -->
 
 ### Binary Tests (CLI)
