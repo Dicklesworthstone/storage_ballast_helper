@@ -17976,6 +17976,15 @@ fn accessible_undo_store(path: &Path) -> io::Result<bool> {
     Ok(true)
 }
 
+/// The folders whose store may hold an entry from `path`, up to `/`.
+///
+/// A test stops below the temp folder. What its host really keeps in
+/// `/.sbh/quarantine`, readable or not, says nothing about the code (bd-lbcw).
+fn store_folders(path: &Path) -> impl Iterator<Item = &Path> {
+    path.ancestors()
+        .take_while(|folder| !cfg!(test) || !std::env::temp_dir().starts_with(folder))
+}
+
 /// Inspect known store locations only, never recurse through user data.
 /// Stores may be beneath a former scan root or its same-filesystem fallback
 /// mount. Ancestor stores can hold other roots' entries, so every returned
@@ -18009,7 +18018,7 @@ fn discover_undo_entries(roots: &[PathBuf], exact_hint: Option<&Path>) -> UndoIn
         for spelling in [lexical.clone(), resolved.clone()] {
             // A payload cannot hold its own quarantine store. In particular,
             // do not probe through a rebuilt symlink at an exact destination.
-            for ancestor in spelling.ancestors().skip(usize::from(exact)) {
+            for ancestor in store_folders(&spelling).skip(usize::from(exact)) {
                 stores.insert(QuarantineStore::under(ancestor).root().to_path_buf());
             }
         }
@@ -21827,7 +21836,7 @@ fn emergency_quarantine_stores(roots: &[CleanupRoot]) -> BTreeSet<PathBuf> {
         // symlinked scan root can therefore require its original store path.
         let lexical = std::path::absolute(&root.requested).unwrap_or_else(|_| path.clone());
         for spelling in [&lexical, path] {
-            for ancestor in spelling.ancestors() {
+            for ancestor in store_folders(spelling) {
                 if !identity_for_path(ancestor, true).is_ok_and(|observed| {
                     observed.kind == FsEntryKind::Directory
                         && observed.device_id == identity.device_id
