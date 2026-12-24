@@ -1039,6 +1039,25 @@ pub(crate) fn replay_opaque_tree_probe(
     )
 }
 
+/// Whether a look through `root` finds less than `bytes` that deleting it frees
+/// (bd-psam).
+///
+/// An ordinary folder shows that much among its first entries. The long look is
+/// for one of hard links into a package manager's cache, which free nothing. It
+/// ends after ten seconds, and what it has not found by then does not count.
+pub(crate) fn frees_less_than(root: &Path, root_meta: &fs::Metadata, bytes: u64) -> bool {
+    let first = replay_opaque_tree_probe(root, root_meta, false);
+    if first.complete || first.allocated_bytes >= bytes {
+        return first.allocated_bytes < bytes;
+    }
+    let started = Instant::now();
+    let device = device_id(root_meta);
+    let long = opaque_tree_probe_while(root, false, device, OPAQUE_SIZE_PROBE_BUDGET, || {
+        started.elapsed() < Duration::from_secs(10)
+    });
+    long.allocated_bytes < bytes
+}
+
 /// [`tree_newest_mtime`] that also reports the markers the sample passed.
 pub(crate) fn marked_tree_probe(
     root: &Path,
@@ -3752,15 +3771,17 @@ fn normalized_root_cache_key(root_paths: &[PathBuf]) -> Vec<PathBuf> {
     roots
 }
 
-/// The folder whose use keeps `candidate`: the project for a Next.js build, for
-/// anything else the candidate itself (bd-huis).
+/// The folder whose use keeps `candidate`: the project for what its programs
+/// load while they run, for anything else the candidate itself (bd-huis,
+/// bd-7ou5).
 ///
 /// `next start` works in the project folder and opens a file of `.next` only for
-/// as long as it reads it, so a running site shows no use of `.next` itself.
+/// as long as it reads it, so a running site shows no use of `.next` itself. Any
+/// other server reads its `node_modules` and its own bundle that way, too.
 pub(crate) fn use_scope(candidate: &Path) -> &Path {
     candidate
         .parent()
-        .filter(|_| super::protection::is_next_build(candidate))
+        .filter(|_| super::protection::is_loaded_by_its_project(candidate))
         .unwrap_or(candidate)
 }
 
@@ -3919,7 +3940,7 @@ impl ActiveReferenceIndex {
                 |scope| self.summary_for_identity(scope),
             )
         };
-        if scope != path
+        if super::protection::is_next_build(path)
             && let Some(server) = &self.evidence.next_server_elsewhere
         {
             summary.mark_incomplete(server.clone());
@@ -5171,19 +5192,23 @@ mod tests {
         assert!(index.summary_for(&resolve(&idle)).is_empty());
     }
 
-    /// bd-huis: `next start` runs in the project folder and holds nothing open
-    /// in `.next` between two requests.
+    /// bd-huis, bd-7ou5: a server runs in the project folder and holds nothing
+    /// open in `.next` between two requests, nor in `node_modules`.
     #[test]
-    fn a_process_in_the_project_folder_uses_its_next_build() {
+    fn a_process_in_the_project_folder_uses_what_the_project_loads() {
         let tmp = TempDir::new().unwrap();
         let root = crate::core::paths::resolve_absolute_path(tmp.path());
-        for folder in ["site/.next", "site/dist", "idle/.next"] {
-            fs::create_dir_all(root.join(folder)).unwrap();
+        let loaded = [".next", "node_modules", "dist", "build"];
+        for name in loaded.into_iter().chain(["target"]) {
+            fs::create_dir_all(root.join("site").join(name)).unwrap();
+            fs::create_dir_all(root.join("idle").join(name)).unwrap();
         }
+        // One package of a workspace is at work, so the whole workspace is.
+        fs::create_dir_all(root.join("site/apps/web")).unwrap();
         let platform = TestActiveRefPlatform {
             processes: vec![crate::platform::types::ProcessInfo {
-                cwd: Some(root.join("site")),
-                ..process(42, "next-server", None)
+                cwd: Some(root.join("site/apps/web")),
+                ..process(42, "node", None)
             }],
             ..Default::default()
         };
@@ -5195,13 +5220,15 @@ mod tests {
                 .summary_for_candidate(&path, identity)
                 .safe_reclaim_reason()
         };
-        let reason = used("site/.next").unwrap();
-        assert!(
-            reason.contains("pid 42 (next-server) has its working directory here"),
-            "{reason}"
-        );
-        assert_eq!(used("site/dist"), None);
-        assert_eq!(used("idle/.next"), None);
+        for name in loaded {
+            let reason = used(&format!("site/{name}")).unwrap();
+            assert!(
+                reason.contains("pid 42 (node) has its working directory here"),
+                "{name}: {reason}"
+            );
+            assert_eq!(used(&format!("idle/{name}")), None);
+        }
+        assert_eq!(used("site/target"), None);
 
         // A project folder that cannot be looked at may be in use.
         let identity = identity_for_path(&root, false).unwrap();

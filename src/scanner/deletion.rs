@@ -8974,22 +8974,33 @@ mod tests {
             ready.unwrap();
             result
         };
+        // While another suite on this machine runs the server below, every build
+        // is in use here, too. So a look that finds more use is repeated.
+        let settles = |look: &dyn Fn() -> [std::result::Result<(), SkipReason>; 2], wanted| {
+            (0..30).any(|_| look() == wanted)
+        };
+        let free = [Ok(()); 2];
         let in_use = [Err(SkipReason::FileOpen); 2];
-        assert_eq!(while_running("", &project), in_use);
-        assert_eq!(while_running("", dir.path()), [Ok(()); 2]);
+        assert!(settles(&|| while_running("", dir.path()), free));
         // `next start DIR`. macOS does not show the name that Next.js takes.
         #[cfg(target_os = "linux")]
         assert_eq!(while_running("next-server (v1", dir.path()), in_use);
-        assert_eq!(preflight(), [Ok(()); 2]);
+        assert!(settles(&preflight, free));
 
         // Since the scan somebody built the site again, or moved it here, or
         // took away what it is built from.
         let needed = [Err(SkipReason::BuildOutputNeeded); 2];
         scoring::HOURS_AHEAD.set(11);
-        assert_eq!(preflight(), needed);
+        assert!(settles(&preflight, needed));
         scoring::HOURS_AHEAD.set(13);
         fs::rename(project.join("app"), dir.path().join("app")).unwrap();
-        assert_eq!(preflight(), needed);
+        assert!(settles(&preflight, needed));
+
+        // Last, because a sweep that saw every process keeps what it saw in
+        // use for `OPEN_SWEEP_REUSE_WINDOW`.
+        fs::rename(dir.path().join("app"), project.join("app")).unwrap();
+        assert!(settles(&preflight, free));
+        assert_eq!(while_running("", &project), in_use);
     }
 
     #[test]

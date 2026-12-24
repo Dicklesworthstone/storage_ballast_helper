@@ -77,6 +77,13 @@ pub(crate) fn is_next_build(path: &Path) -> bool {
     path.file_name().is_some_and(|name| name == ".next")
 }
 
+/// Whether `path` has the name of a folder from which the programs of its
+/// project load files while they run (bd-7ou5).
+pub(crate) fn is_loaded_by_its_project(path: &Path) -> bool {
+    let name = path.file_name().and_then(std::ffi::OsStr::to_str);
+    is_next_build(path) || matches!(name, Some("node_modules" | "dist" | "build"))
+}
+
 /// Whether the entry `name` of `folder` is one that `next build` writes itself,
 /// so no sign of source, though [`is_source_entry`] says so (bd-huis).
 ///

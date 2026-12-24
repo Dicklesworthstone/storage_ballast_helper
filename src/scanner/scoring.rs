@@ -1778,16 +1778,22 @@ const PACKAGE_MANAGER_MARKS: [&str; 8] = [
 ///
 /// Most such `node_modules` hold only a workspace package's links into the
 /// shared install: 17,600 of them gave 19 hosts 0.5 GB (bd-gb55), and 337 small
-/// build outputs 0.04 GB (bd-cqku).
+/// build outputs 0.04 GB (bd-cqku). A large one can be all links as well: bun and
+/// pnpm fill it with hard links into their own cache (bd-psam).
 pub const SMALLEST_REBUILDABLE_BYTES: u64 = 1024 * 1024;
 
 fn is_tiny_tree(input: &CandidateInput) -> bool {
-    // A nomination not measured yet may show its top folder's files only.
-    input.size_bytes < SMALLEST_REBUILDABLE_BYTES
-        && input.path.symlink_metadata().is_ok_and(|meta| {
-            let tree = crate::scanner::walker::replay_opaque_tree_probe(&input.path, &meta, false);
-            tree.complete && tree.allocated_bytes < SMALLEST_REBUILDABLE_BYTES
-        })
+    use crate::scanner::walker::{OPAQUE_CANDIDATE_SIZE_FLOOR, frees_less_than};
+
+    // A nomination not measured yet may show its top folder's files only, and
+    // one that nobody measured to its end shows the floor.
+    let measured = input.size_bytes >= SMALLEST_REBUILDABLE_BYTES
+        && input.size_bytes != OPAQUE_CANDIDATE_SIZE_FLOOR;
+    !measured
+        && input
+            .path
+            .symlink_metadata()
+            .is_ok_and(|meta| frees_less_than(&input.path, &meta, SMALLEST_REBUILDABLE_BYTES))
 }
 
 /// Idle days before a cargo download store goes, at every pressure. Cargo's own
@@ -3416,6 +3422,45 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// bd-psam: bun links an install into its cache. One of 93,882 files gave
+    /// back 45 KB, and its checkout was broken.
+    #[test]
+    fn a_large_node_modules_of_links_stays_and_one_with_files_of_its_own_goes() {
+        use crate::scanner::walker::{OPAQUE_CANDIDATE_SIZE_FLOOR, TREE_IDLE_PROBE_MAX_ENTRIES};
+
+        let tmp = tempfile::tempdir_in("/tmp").unwrap();
+        let cache = tmp.path().join("cache");
+        std::fs::write(&cache, vec![b'/'; 4096]).unwrap();
+        let modules = tmp.path().join("app/node_modules");
+        std::fs::create_dir_all(modules.join(".bin")).unwrap();
+        let package = modules.join("package/dist");
+        std::fs::create_dir_all(&package).unwrap();
+        for file in 0..=TREE_IDLE_PROBE_MAX_ENTRIES {
+            std::fs::hard_link(&cache, package.join(file.to_string())).unwrap();
+        }
+        let kept = |size_bytes| {
+            let input = CandidateInput {
+                path: modules.clone(),
+                size_bytes,
+                age: Duration::from_hours(24 * 30),
+                classification: classification(0.94, ArtifactCategory::NodeModules),
+                signals: StructuralSignals::default(),
+                active_references: ActiveReferenceSummary::default(),
+                is_open: false,
+                excluded: false,
+            };
+            super::node_modules_veto_reason(&input).is_some()
+        };
+        // Measured in part, and not measured to its end.
+        let sizes = [0, OPAQUE_CANDIDATE_SIZE_FLOOR];
+        assert_eq!(sizes.map(kept), [true; 2]);
+        // It comes after all the links in the first, short look.
+        let own = package.join("own");
+        std::fs::create_dir(&own).unwrap();
+        std::fs::write(own.join("index.js"), vec![b'/'; 2 << 20]).unwrap();
+        assert_eq!(sizes.map(kept), [false; 2]);
     }
 
     /// bd-gb55: neither belongs to a project, whatever lies in it.

@@ -25,6 +25,16 @@ Versions with published GitHub Release assets are marked **[release]**. Versions
   use: from Orange on, one in daily use went 30 minutes after its last download
   and came straight back, on one build server 17 times. sbh now goes by the note
   cargo keeps of its last use, and leaves a store under 1 MiB alone.
+- **`node_modules`, `dist` and `build` stay while something works in their
+  project** (bd-7ou5). A running server loads files from there when it first needs
+  them and shows no use of them in between, so from Orange on sbh deleted them
+  under it. In two weeks 58 such folders on five hosts were put back within half an
+  hour while a process used the project. v0.9.10 has this rule for `.next` only.
+- **An install that is only hard links stays, however large it looks** (bd-psam).
+  bun and pnpm link a `node_modules` into their own cache, so deleting it frees
+  nothing and breaks the checkout. sbh kept such a folder only up to 4,096
+  entries. One of 93,882 and 1.3 GB by `du` took a minute to delete and freed
+  45 KB.
 
 ## v0.9.10 **[release]**
 
