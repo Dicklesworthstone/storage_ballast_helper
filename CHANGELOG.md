@@ -21,6 +21,9 @@ Versions with published GitHub Release assets are marked **[release]**. Versions
   quarantine there, an ordinary user's `undo` ended with "quarantine search
   incomplete", even with `--root` on a different disk. Quarantining never
   crosses disks, so the search now stops at the mount point, as in `emergency`.
+- **The log gives the reasons when a cleanup keeps some of its files**
+  (bd-d4tm). It did so only when all of them were kept. If at least one was
+  deleted, the log had a number of skipped files and no reason.
 
 ## v0.9.11 **[release]**
 

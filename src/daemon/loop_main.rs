@@ -22326,20 +22326,29 @@ fn executor_thread_main(
                     ""
                 },
             );
-        } else if report.items_skipped > 0 {
-            // Every candidate was refused at execution (for example while a
-            // quarantine purge had its first chance on the mount). The scanner
-            // paces such a pass as empty; say why nothing was reclaimed.
-            let message = format!(
-                "executor reclaimed nothing: all {} candidate(s) were refused at execution ({})",
-                report.items_skipped,
-                report
-                    .skipped_by_reason
-                    .iter()
-                    .map(|(reason, count)| format!("{reason}={count}"))
-                    .collect::<Vec<_>>()
-                    .join(", "),
-            );
+        }
+        if !report.dry_run && report.items_skipped > 0 {
+            let reasons = report
+                .skipped_by_reason
+                .iter()
+                .map(|(reason, count)| format!("{reason}={count}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let message = if report.items_deleted > 0 || report.items_failed > 0 {
+                format!(
+                    "executor kept {} candidate(s) of a batch ({reasons})",
+                    report.items_skipped,
+                )
+            } else {
+                // Every candidate was refused at execution (for example while
+                // a quarantine purge had its first chance on the mount). The
+                // scanner paces such a pass as empty.
+                format!(
+                    "executor reclaimed nothing: all {} candidate(s) were refused at execution \
+                     ({reasons})",
+                    report.items_skipped,
+                )
+            };
             eprintln!("[SBH-EXECUTOR] {message}");
             logger.send(ActivityEvent::Info { message });
         }
@@ -31868,12 +31877,52 @@ mod tests {
         })
     }
 
+    /// Whether the executor kept a file only because it had no complete look
+    /// at the host's processes. One that starts or exits meanwhile spoils a
+    /// look (bd-pfh7). Keeping the file is right then, but the scenario shows
+    /// nothing. Stops the logger: ask once the executor is done.
+    #[cfg(unix)]
+    fn survey_was_spoiled(daemon: &mut MonitoringDaemon) -> bool {
+        daemon.logger_handle.shutdown();
+        if let Some(logger) = daemon.logger_join.take() {
+            logger.join().unwrap();
+        }
+        !some_process_is_hidden()
+            && std::fs::read_to_string(&daemon.config.paths.jsonl_log)
+                .unwrap_or_default()
+                .contains("open_scan_incomplete=")
+    }
+
+    /// Longer than a batch may look at the host's processes, so that only a
+    /// hang runs into it. On a busy host the looks alone can take over 10 s.
+    #[cfg(unix)]
+    fn executor_patience() -> Duration {
+        DeletionConfig::default().reference_time_budget + Duration::from_secs(30)
+    }
+
+    /// Runs a scenario of the real executor again while its survey of the
+    /// host was spoiled (the scenario returns `false`). Any other unexpected
+    /// outcome fails at once. With 400 new processes a second on a loaded
+    /// host about half of the surveys are spoiled.
+    #[cfg(unix)]
+    fn with_a_complete_survey(scenario: impl Fn() -> bool) {
+        assert!(
+            (0..20).any(|_| scenario()),
+            "20 surveys of this host's processes in a row were spoiled"
+        );
+    }
+
     /// bd-0zty: a batch that meets a quarantine purge's first chance on its
     /// mount waits the hold out and deletes, instead of being refused whole
     /// with `policy_changed`.
     #[cfg(unix)]
     #[test]
     fn executor_waits_out_a_quarantine_first_chance_instead_of_refusing_the_batch() {
+        with_a_complete_survey(first_chance_scenario);
+    }
+
+    #[cfg(unix)]
+    fn first_chance_scenario() -> bool {
         let mut fixture = RegretDaemonFixture::new();
         let daemon = &mut fixture.daemon;
         let scratch = temp_root_scratch_dir();
@@ -31896,39 +31945,53 @@ mod tests {
         batch.admitted_scanner = Arc::new(config.scanner);
 
         let mount = daemon.platform.fs_stats(&path).unwrap().mount_point;
-        // Longer than the executor's own start-up, so the hold is live when
-        // the candidate is admitted (a shorter one passed without the fix).
-        let hold = Duration::from_secs(3);
-        daemon
+        let deadline = Instant::now() + executor_patience();
+        let hold = daemon
             .shared_executor_config
             .quarantine_first
-            .hold_until(vec![mount], Instant::now() + hold);
-        let started = Instant::now();
+            .hold_until(vec![mount], deadline);
         let (send, receive) = bounded(1);
         send.send(batch).unwrap();
         drop(send);
         let (reports, report_rx) = bounded(4);
         let (feedback, _feedback_rx) = bounded(4);
         let shutdown = daemon.signal_handler.shutdown_token();
-        executor_thread_main(
-            &receive,
-            &daemon.logger_handle,
-            &daemon.shared_executor_config,
-            &daemon.shared_scanner_config,
-            &daemon.executor_heartbeat,
-            &reports,
-            &daemon.policy_engine,
-            &daemon.shared_guard_diagnostics,
-            &shutdown,
-            &feedback,
-            &daemon.platform.sacred_paths(),
-            &daemon.regret,
-            daemon.platform.as_ref(),
-        );
+        let waited = thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                executor_thread_main(
+                    &receive,
+                    &daemon.logger_handle,
+                    &daemon.shared_executor_config,
+                    &daemon.shared_scanner_config,
+                    &daemon.executor_heartbeat,
+                    &reports,
+                    &daemon.policy_engine,
+                    &daemon.shared_guard_diagnostics,
+                    &shutdown,
+                    &feedback,
+                    &daemon.platform.sacred_paths(),
+                    &daemon.regret,
+                    daemon.platform.as_ref(),
+                );
+            });
+            // A batch that waits the hold out has the third reference to it.
+            // Ending the hold only then shows the wait on a slow host too.
+            while !worker.is_finished() && Arc::strong_count(&hold) <= 2 {
+                assert!(Instant::now() < deadline, "no batch met the hold");
+                thread::sleep(Duration::from_millis(5));
+            }
+            thread::sleep(Duration::from_millis(100));
+            let waited = !worker.is_finished() && path.exists();
+            hold.store(true, Ordering::Release);
+            waited
+        });
         // An executor that cannot read other users' processes aborts every
         // batch (SBH-3005); there the candidate must survive, and the wait-out
         // is shown where every process is seen.
         let blind = some_process_is_hidden();
+        if path.exists() && survey_was_spoiled(daemon) {
+            return false;
+        }
         match report_rx.recv_timeout(Duration::from_secs(10)).unwrap() {
             WorkerReport::DeletionCompleted {
                 deleted, failed, ..
@@ -31937,13 +32000,11 @@ mod tests {
         }
         if blind {
             assert!(path.exists(), "a blind daemon removed a candidate");
-            return;
+            return true;
         }
         assert!(!path.exists(), "the admitted candidate was removed");
-        assert!(
-            started.elapsed() >= hold.saturating_sub(Duration::from_millis(50)),
-            "the removal waited for the first chance to end",
-        );
+        assert!(waited, "the removal waited for the first chance to end");
+        true
     }
 
     /// The scanner nominates a cache from a sample of it. The executor reads
@@ -31955,6 +32016,11 @@ mod tests {
         ignore = "needs root: the executor sweeps the real host's processes"
     )]
     fn executor_reads_all_of_a_catalog_candidate_before_it_deletes_one() {
+        with_a_complete_survey(catalog_candidate_scenario);
+    }
+
+    #[cfg(unix)]
+    fn catalog_candidate_scenario() -> bool {
         let mut fixture = RegretDaemonFixture::new();
         let daemon = &mut fixture.daemon;
         let scratch = temp_root_scratch_dir();
@@ -32037,8 +32103,15 @@ mod tests {
             &platform,
         );
         assert!(used.exists(), "a cache in use was deleted");
+        if survey_was_spoiled(daemon) {
+            return false;
+        }
         // An executor that cannot see every process keeps both.
         assert_eq!(idle.exists(), some_process_is_hidden());
+        let log = std::fs::read_to_string(&daemon.config.paths.jsonl_log).unwrap();
+        let kept = "executor kept 1 candidate(s) of a batch (";
+        assert_eq!(log.contains(kept), !idle.exists(), "{log}");
+        true
     }
 
     #[cfg(unix)]
@@ -32052,9 +32125,18 @@ mod tests {
         target_os = "macos",
         ignore = "needs root: the executor sweeps the real host's processes"
     )]
-    #[allow(clippy::too_many_lines)]
     fn executor_native_failure_holds_before_delivery_and_cannot_rearm_after_probe() {
-        use crate::scanner::deletion::{DeletionMode, with_native_mutation_error};
+        for mode in [DeletionMode::Unlink, DeletionMode::Quarantine] {
+            for errno in [libc::EROFS, libc::ENOSPC] {
+                with_a_complete_survey(|| native_failure_scenario(mode, errno));
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[allow(clippy::too_many_lines)]
+    fn native_failure_scenario(mode: DeletionMode, errno: i32) -> bool {
+        use crate::scanner::deletion::with_native_mutation_error;
 
         struct CancelOnDrop(Arc<AtomicBool>);
         impl Drop for CancelOnDrop {
@@ -32064,126 +32146,131 @@ mod tests {
         }
 
         let blind = some_process_is_hidden();
-        for mode in [DeletionMode::Unlink, DeletionMode::Quarantine] {
-            for errno in [libc::EROFS, libc::ENOSPC] {
-                let mut fixture = RegretDaemonFixture::new();
-                let daemon = &mut fixture.daemon;
-                let scratch = temp_root_scratch_dir();
-                let root = scratch.path().to_path_buf();
-                let mut config = daemon.config.clone();
-                config.scanner.root_paths = vec![root.clone()];
-                config.scanner.quarantine_enabled = mode == DeletionMode::Quarantine;
-                daemon.apply_config_reload(Ok(config.clone()));
-                let paths = [root.join("first.o"), root.join("second.o")];
-                let candidates: Vec<_> = paths
-                    .iter()
-                    .enumerate()
-                    .map(|(index, path)| {
-                        std::fs::write(path, b"cache").unwrap();
-                        let mut candidate = test_candidate(
-                            &path.to_string_lossy(),
-                            if index == 0 { 2.0 } else { 1.0 },
-                        );
-                        candidate.identity =
-                            Some(crate::scanner::walker::identity_for_path(path, false).unwrap());
-                        candidate.classification.category = ArtifactCategory::GoCache;
-                        candidate.decision.posterior_abandoned = 1.0;
-                        candidate.decision.expected_loss_delete = 0.0;
-                        candidate.size_bytes = 5;
-                        candidate
-                    })
-                    .collect();
-                let device = candidates[0].identity.unwrap().device_id;
-                let mut batch = test_ordinary_scoring_batch(
-                    &config.scoring,
-                    candidates[0].clone(),
-                    PressureLevel::Green,
-                );
-                batch.candidates = candidates;
-                batch.admitted_scanner = Arc::new(config.scanner);
-                let (send, receive) = bounded(1);
-                send.send(batch).unwrap();
-                drop(send);
-                // A rendezvous channel keeps the real executor from delivering
-                // its receipt until the monitor has observed and cleared the hold.
-                let (reports, report_rx) = bounded(0);
-                let (feedback, _feedback_rx) = bounded(4);
-                let shared = Arc::clone(&daemon.shared_executor_config);
-                let shutdown = daemon.signal_handler.shutdown_token();
-                let report = thread::scope(|scope| {
-                    // An assertion must also release a worker waiting to send.
-                    let _cancel = CancelOnDrop(Arc::clone(&shutdown));
-                    let worker = scope.spawn(|| {
-                        with_native_mutation_error(mode, &paths[0], errno, || {
-                            executor_thread_main(
-                                &receive,
-                                &daemon.logger_handle,
-                                &daemon.shared_executor_config,
-                                &daemon.shared_scanner_config,
-                                &daemon.executor_heartbeat,
-                                &reports,
-                                &daemon.policy_engine,
-                                &daemon.shared_guard_diagnostics,
-                                &shutdown,
-                                &feedback,
-                                &daemon.platform.sacred_paths(),
-                                &daemon.regret,
-                                daemon.platform.as_ref(),
-                            );
-                        });
-                    });
-                    let deadline = Instant::now() + Duration::from_secs(10);
-                    while !blind && !shared.recovery_holds.device_is_held(device) {
-                        assert!(!worker.is_finished(), "executor omitted native incident");
-                        assert!(
-                            Instant::now() < deadline,
-                            "native incident was not published"
-                        );
-                        thread::sleep(Duration::from_millis(5));
-                    }
-                    if !blind {
-                        let generation = shared.recovery_holds.generation(device);
-                        assert!(shared.recovery_holds.release(generation));
-                    }
-                    let report = report_rx.recv_timeout(Duration::from_secs(10)).unwrap();
-                    worker.join().unwrap();
-                    report
+        let mut fixture = RegretDaemonFixture::new();
+        let daemon = &mut fixture.daemon;
+        let scratch = temp_root_scratch_dir();
+        let root = scratch.path().to_path_buf();
+        let mut config = daemon.config.clone();
+        config.scanner.root_paths = vec![root.clone()];
+        config.scanner.quarantine_enabled = mode == DeletionMode::Quarantine;
+        daemon.apply_config_reload(Ok(config.clone()));
+        let paths = [root.join("first.o"), root.join("second.o")];
+        let candidates: Vec<_> = paths
+            .iter()
+            .enumerate()
+            .map(|(index, path)| {
+                std::fs::write(path, b"cache").unwrap();
+                let mut candidate =
+                    test_candidate(&path.to_string_lossy(), if index == 0 { 2.0 } else { 1.0 });
+                candidate.identity =
+                    Some(crate::scanner::walker::identity_for_path(path, false).unwrap());
+                candidate.classification.category = ArtifactCategory::GoCache;
+                candidate.decision.posterior_abandoned = 1.0;
+                candidate.decision.expected_loss_delete = 0.0;
+                candidate.size_bytes = 5;
+                candidate
+            })
+            .collect();
+        let device = candidates[0].identity.unwrap().device_id;
+        let mut batch = test_ordinary_scoring_batch(
+            &config.scoring,
+            candidates[0].clone(),
+            PressureLevel::Green,
+        );
+        batch.candidates = candidates;
+        batch.admitted_scanner = Arc::new(config.scanner);
+        let (send, receive) = bounded(1);
+        send.send(batch).unwrap();
+        drop(send);
+        // A rendezvous channel keeps the real executor from delivering
+        // its receipt until the monitor has observed and cleared the hold.
+        let (reports, report_rx) = bounded(0);
+        let (feedback, _feedback_rx) = bounded(4);
+        let shared = Arc::clone(&daemon.shared_executor_config);
+        let shutdown = daemon.signal_handler.shutdown_token();
+        let report = thread::scope(|scope| {
+            // An assertion must also release a worker waiting to send.
+            let _cancel = CancelOnDrop(Arc::clone(&shutdown));
+            let worker = scope.spawn(|| {
+                with_native_mutation_error(mode, &paths[0], errno, || {
+                    executor_thread_main(
+                        &receive,
+                        &daemon.logger_handle,
+                        &daemon.shared_executor_config,
+                        &daemon.shared_scanner_config,
+                        &daemon.executor_heartbeat,
+                        &reports,
+                        &daemon.policy_engine,
+                        &daemon.shared_guard_diagnostics,
+                        &shutdown,
+                        &feedback,
+                        &daemon.platform.sacred_paths(),
+                        &daemon.regret,
+                        daemon.platform.as_ref(),
+                    );
                 });
-                match &report {
-                    WorkerReport::DeletionCompleted {
-                        deleted,
-                        failed,
-                        recovery_incidents,
-                        ..
-                    } => {
-                        // A blind executor never reaches the refused call.
-                        assert_eq!(
-                            (*deleted, *failed),
-                            (0, u64::from(!blind)),
-                            "{mode:?} errno={errno}"
-                        );
-                        assert_eq!(recovery_incidents.len(), usize::from(!blind));
-                        assert!(
-                            recovery_incidents
-                                .iter()
-                                .all(|incident| incident.device_id == Some(device))
-                        );
-                    }
-                    WorkerReport::ScanCompleted { .. } => panic!("expected deletion receipt"),
+            });
+            let deadline = Instant::now() + executor_patience();
+            while !blind && !shared.recovery_holds.device_is_held(device) {
+                // A batch with an incident waits to deliver it.
+                if worker.is_finished() {
+                    return None;
                 }
-                let (delayed_tx, delayed_rx) = bounded(1);
-                delayed_tx.send(report).unwrap();
-                daemon.drain_worker_reports(&delayed_rx);
                 assert!(
-                    !shared.recovery_holds.device_is_held(device),
-                    "a delayed report must retain the native failure generation",
+                    Instant::now() < deadline,
+                    "native incident was not published"
                 );
-                assert!(daemon.pending_recovery.is_empty());
-                for path in &paths {
-                    assert_eq!(std::fs::read(path).unwrap(), b"cache");
-                }
+                thread::sleep(Duration::from_millis(5));
             }
+            if !blind {
+                let generation = shared.recovery_holds.generation(device);
+                assert!(shared.recovery_holds.release(generation));
+            }
+            let report = report_rx.recv_timeout(executor_patience()).unwrap();
+            worker.join().unwrap();
+            Some(report)
+        });
+        let Some(report) = report else {
+            assert!(
+                survey_was_spoiled(daemon),
+                "executor omitted native incident"
+            );
+            return false;
+        };
+        match &report {
+            WorkerReport::DeletionCompleted {
+                deleted,
+                failed,
+                recovery_incidents,
+                ..
+            } => {
+                // A blind executor never reaches the refused call.
+                assert_eq!(
+                    (*deleted, *failed),
+                    (0, u64::from(!blind)),
+                    "{mode:?} errno={errno}"
+                );
+                assert_eq!(recovery_incidents.len(), usize::from(!blind));
+                assert!(
+                    recovery_incidents
+                        .iter()
+                        .all(|incident| incident.device_id == Some(device))
+                );
+            }
+            WorkerReport::ScanCompleted { .. } => panic!("expected deletion receipt"),
         }
+        let (delayed_tx, delayed_rx) = bounded(1);
+        delayed_tx.send(report).unwrap();
+        daemon.drain_worker_reports(&delayed_rx);
+        assert!(
+            !shared.recovery_holds.device_is_held(device),
+            "a delayed report must retain the native failure generation",
+        );
+        assert!(daemon.pending_recovery.is_empty());
+        for path in &paths {
+            assert_eq!(std::fs::read(path).unwrap(), b"cache");
+        }
+        true
     }
 
     #[cfg(unix)]
@@ -40636,84 +40723,98 @@ mod tests {
     )]
     fn green_executor_stops_unlinking_after_quarantine_is_enabled_mid_batch() {
         for enable_quarantine in [false, true] {
-            let mut fixture = RegretDaemonFixture::new();
-            let daemon = &mut fixture.daemon;
-            let scratch = temp_root_scratch_dir();
-            let root = scratch.path().to_path_buf();
-            let mut initial = daemon.config.clone();
-            initial.scanner.root_paths = vec![root.clone()];
-            initial.scanner.quarantine_enabled = false;
-            daemon.apply_config_reload(Ok(initial.clone()));
+            with_a_complete_survey(|| quarantine_enabled_mid_batch_scenario(enable_quarantine));
+        }
+    }
 
-            let paths = [root.join("first.o"), root.join("second.o")];
-            let candidates: Vec<_> = paths
-                .iter()
-                .map(|path| {
-                    std::fs::write(path, b"cache").unwrap();
-                    let mut candidate = test_candidate(&path.to_string_lossy(), 2.0);
-                    candidate.identity =
-                        Some(crate::scanner::walker::identity_for_path(path, false).unwrap());
-                    candidate.classification.category = ArtifactCategory::GoCache;
-                    candidate.decision.posterior_abandoned = 1.0;
-                    candidate.decision.expected_loss_delete = 0.0;
-                    candidate.size_bytes = 5;
-                    candidate
-                })
-                .collect();
-            let mut batch = test_ordinary_scoring_batch(
-                &initial.scoring,
-                candidates[0].clone(),
-                PressureLevel::Green,
-            );
-            batch.candidates = candidates;
-            batch.admitted_scanner = Arc::new(initial.scanner.clone());
-            let (send, receive) = bounded(1);
-            let (reports, _report_rx) = bounded(4);
-            let (feedback, _feedback_rx) = bounded(4);
-            send.send(batch).unwrap();
-            drop(send);
+    #[cfg(unix)]
+    fn quarantine_enabled_mid_batch_scenario(enable_quarantine: bool) -> bool {
+        let mut fixture = RegretDaemonFixture::new();
+        let daemon = &mut fixture.daemon;
+        let scratch = temp_root_scratch_dir();
+        let root = scratch.path().to_path_buf();
+        let mut initial = daemon.config.clone();
+        initial.scanner.root_paths = vec![root.clone()];
+        initial.scanner.quarantine_enabled = false;
+        daemon.apply_config_reload(Ok(initial.clone()));
 
-            // Hold the post-unlink Go cache receipt. This leaves the real worker
-            // inside the same plan, between its first and second mutations.
-            let regret = Arc::clone(&daemon.regret);
-            let receipt = regret.cache_deletions.lock();
-            let worker = daemon
-                .spawn_executor_thread(
-                    receive,
-                    daemon.logger_handle.clone(),
-                    Arc::clone(&daemon.executor_heartbeat),
-                    reports,
-                    feedback,
-                )
-                .unwrap();
-            if some_process_is_hidden() {
-                drop(receipt);
-                worker.join().unwrap();
-                assert!(
-                    paths.iter().all(|path| path.exists()),
-                    "a blind daemon removed a candidate"
-                );
-                continue;
-            }
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while paths.iter().all(|path| path.exists()) {
-                assert!(!worker.is_finished(), "batch ended without an unlink");
-                assert!(Instant::now() < deadline, "first unlink timed out");
-                thread::sleep(Duration::from_millis(5));
-            }
-            // Changing retention alone leaves an unlink plan valid while
-            // quarantine remains disabled.
-            initial.scanner.quarantine_ttl_hours += 1;
-            initial.scanner.quarantine_enabled = enable_quarantine;
-            daemon.apply_config_reload(Ok(initial));
+        let paths = [root.join("first.o"), root.join("second.o")];
+        let candidates: Vec<_> = paths
+            .iter()
+            .map(|path| {
+                std::fs::write(path, b"cache").unwrap();
+                let mut candidate = test_candidate(&path.to_string_lossy(), 2.0);
+                candidate.identity =
+                    Some(crate::scanner::walker::identity_for_path(path, false).unwrap());
+                candidate.classification.category = ArtifactCategory::GoCache;
+                candidate.decision.posterior_abandoned = 1.0;
+                candidate.decision.expected_loss_delete = 0.0;
+                candidate.size_bytes = 5;
+                candidate
+            })
+            .collect();
+        let mut batch = test_ordinary_scoring_batch(
+            &initial.scoring,
+            candidates[0].clone(),
+            PressureLevel::Green,
+        );
+        batch.candidates = candidates;
+        batch.admitted_scanner = Arc::new(initial.scanner.clone());
+        let (send, receive) = bounded(1);
+        let (reports, _report_rx) = bounded(4);
+        let (feedback, _feedback_rx) = bounded(4);
+        send.send(batch).unwrap();
+        drop(send);
+
+        // Hold the post-unlink Go cache receipt. This leaves the real worker
+        // inside the same plan, between its first and second mutations.
+        let regret = Arc::clone(&daemon.regret);
+        let receipt = regret.cache_deletions.lock();
+        let worker = daemon
+            .spawn_executor_thread(
+                receive,
+                daemon.logger_handle.clone(),
+                Arc::clone(&daemon.executor_heartbeat),
+                reports,
+                feedback,
+            )
+            .unwrap();
+        if some_process_is_hidden() {
             drop(receipt);
             worker.join().unwrap();
-            let retained: Vec<_> = paths.iter().filter(|path| path.exists()).collect();
-            assert_eq!(retained.len(), usize::from(enable_quarantine));
-            for path in retained {
-                assert_eq!(std::fs::read(path).unwrap(), b"cache");
-            }
+            assert!(
+                paths.iter().all(|path| path.exists()),
+                "a blind daemon removed a candidate"
+            );
+            return true;
         }
+        let deadline = Instant::now() + executor_patience();
+        // The receipt lock keeps a batch that unlinked something from ending.
+        while !worker.is_finished() && paths.iter().all(|path| path.exists()) {
+            assert!(Instant::now() < deadline, "first unlink timed out");
+            thread::sleep(Duration::from_millis(5));
+        }
+        if worker.is_finished() {
+            drop(receipt);
+            assert!(survey_was_spoiled(daemon), "batch ended without an unlink");
+            return false;
+        }
+        // Changing retention alone leaves an unlink plan valid while
+        // quarantine remains disabled.
+        initial.scanner.quarantine_ttl_hours += 1;
+        initial.scanner.quarantine_enabled = enable_quarantine;
+        daemon.apply_config_reload(Ok(initial));
+        drop(receipt);
+        worker.join().unwrap();
+        if survey_was_spoiled(daemon) {
+            return false;
+        }
+        let retained: Vec<_> = paths.iter().filter(|path| path.exists()).collect();
+        assert_eq!(retained.len(), usize::from(enable_quarantine));
+        for path in retained {
+            assert_eq!(std::fs::read(path).unwrap(), b"cache");
+        }
+        true
     }
 
     #[cfg(unix)]
@@ -43535,8 +43636,13 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn executor_persists_regret_overflow_without_losing_cache_backoff() {
+        with_a_complete_survey(regret_overflow_scenario);
+    }
+
+    #[cfg(unix)]
+    #[allow(clippy::too_many_lines)]
+    fn regret_overflow_scenario() -> bool {
         let mut fixture = RegretDaemonFixture::new();
         let scratch = temp_root_scratch_dir();
         let root = scratch.path().to_path_buf();
@@ -43602,6 +43708,9 @@ mod tests {
         // Native open-file preflight fails closed when other users' processes
         // cannot be surveyed; the existing real-executor tests use this branch.
         let blind = some_process_is_hidden();
+        if path.exists() && survey_was_spoiled(daemon) {
+            return false;
+        }
         match report_rx.recv_timeout(Duration::from_secs(10)).unwrap() {
             WorkerReport::DeletionCompleted {
                 deleted, failed, ..
@@ -43620,7 +43729,7 @@ mod tests {
                     .cache_redeletions(SystemTime::now())
                     .is_empty()
             );
-            return;
+            return true;
         }
         assert!(!path.exists(), "the admitted candidate was removed");
         assert_eq!(
@@ -43659,6 +43768,7 @@ mod tests {
             "the overflow outcome and deletion receipt describe one removal",
         );
         assert!(restarted.calibrator.lock().summary("GoCache").is_none());
+        true
     }
 
     /// bd-tz67: a restart keeps each warm cache's deletion history from the

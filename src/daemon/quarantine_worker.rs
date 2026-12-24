@@ -135,18 +135,21 @@ impl QuarantineFirst {
             .is_some_and(|hold| Arc::ptr_eq(&hold.lease.cancelled, &lease.cancelled))
     }
 
-    /// Holds `mounts` for a fresh lease that lapses at `deadline`.
+    /// Holds `mounts` for a fresh lease that lapses at `deadline`, or once the
+    /// returned flag is set. Whoever waits the hold out shares that flag.
     #[cfg(test)]
-    pub(super) fn hold_until(&self, mounts: Vec<PathBuf>, deadline: Instant) {
+    pub(super) fn hold_until(&self, mounts: Vec<PathBuf>, deadline: Instant) -> Arc<AtomicBool> {
+        let cancelled = Arc::new(AtomicBool::new(false));
         self.install(
             mounts,
             SweepLease {
                 generation: Arc::new(AtomicU64::new(0)),
                 admitted_generation: 0,
-                cancelled: Arc::new(AtomicBool::new(false)),
+                cancelled: Arc::clone(&cancelled),
                 deadline,
             },
         );
+        cancelled
     }
 
     fn install(&self, mounts: Vec<PathBuf>, lease: SweepLease) {

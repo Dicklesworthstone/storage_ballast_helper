@@ -826,6 +826,9 @@ fn emergency_ballast_reports_partial_recovery_and_readable_receipts_without_conf
         assert_eq!(&stdout_json(&explain)["receipt"], record);
     }
 
+    if common::quarantine_above_is_closed(&root) {
+        return;
+    }
     let recorded = tree_fingerprint(&receipts);
     let retry = emergency_ballast_command(&root, &pool, &config, &home, &receipts, 50_000)
         .output()
