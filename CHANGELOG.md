@@ -57,6 +57,10 @@ Versions with published GitHub Release assets are marked **[release]**. Versions
   two build servers only the swap was full.
 - **Small cleanups are given in MB.** "Cleaned 20 items on various (up to 0.0 GB
   freed, estimated)" said neither how much nor where.
+- **The search for idle Cargo targets looks up the excluded paths once per turn**
+  (bd-w4lk). It did so again for each folder it visited and for each of that
+  folder's parents. On a Mac with 13 excluded paths that was 73% of its file
+  system calls, and no search of the agents' scratch folder ended in three hours.
 
 ## v0.9.11 **[release]**
 

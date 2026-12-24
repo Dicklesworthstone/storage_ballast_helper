@@ -257,8 +257,16 @@ fn idle_window(scanner: &ScannerConfig) -> Duration {
 /// Deletion resolves them again for each candidate.
 pub(super) struct ResolvedExclusions(Vec<PathBuf>);
 
+#[cfg(test)]
+thread_local! {
+    /// How often this test's thread resolved a list of exclusions.
+    static EXCLUSION_RESOLUTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl ResolvedExclusions {
     pub(super) fn new(excluded: &[PathBuf]) -> Self {
+        #[cfg(test)]
+        EXCLUSION_RESOLUTIONS.with(|count| count.set(count.get() + 1));
         Self(
             excluded
                 .iter()
@@ -559,9 +567,9 @@ fn discovery_directory(
     dir: &Path,
     root: &Path,
     root_identity: FsIdentity,
-    excluded: &[PathBuf],
+    excluded: &ResolvedExclusions,
 ) -> Option<(FsIdentity, Markers)> {
-    if is_excluded(dir, excluded) {
+    if excluded.excludes(dir) {
         return None;
     }
     let identity = current_identity(dir)?;
@@ -585,12 +593,14 @@ fn discovery_cargo_root(dir: &Path) -> Option<PathBuf> {
 /// A name from a prior slice is usable only under current, same-device,
 /// nonsymlink ancestry. Profiles renew their complete owning-root proof;
 /// ordinary target roots may not have a Cargo ancestor below the root.
+/// Exclusions are resolved anew: discovery's list can be a whole turn old.
 fn discoverable_target(
     dir: &Path,
     root: &Path,
     root_identity: FsIdentity,
     excluded: &[PathBuf],
 ) -> bool {
+    let excluded = &ResolvedExclusions::new(excluded);
     let Some((_, markers)) = discovery_directory(dir, root, root_identity, excluded) else {
         return false;
     };
@@ -621,7 +631,7 @@ fn verify_ancestors(
     dir: &Path,
     root: &Path,
     root_identity: FsIdentity,
-    excluded: &[PathBuf],
+    excluded: &ResolvedExclusions,
     cargo_root: Option<&Path>,
 ) -> Option<Vec<(PathBuf, FsIdentity)>> {
     let relative = dir.strip_prefix(root).ok()?;
@@ -719,7 +729,7 @@ impl DiscoveryProgress {
     /// A replaced, newly protected or newly opaque ancestor invalidates
     /// every retained reader below it. Do not replay its old names through
     /// the replacement path, even if the replacement is also a directory.
-    fn renew(&mut self, root: &Path, identity: FsIdentity, excluded: &[PathBuf]) {
+    fn renew(&mut self, root: &Path, identity: FsIdentity, excluded: &ResolvedExclusions) {
         if discovery_directory(root, root, identity, excluded).is_none() {
             self.stack.clear();
             self.deeper_queue.clear();
@@ -780,6 +790,12 @@ impl DiscoveryProgress {
 
     /// Return whether this discovery cycle reached its end. Budget stops
     /// retain the next position, not an ever-growing queue or cached facts.
+    ///
+    /// Exclusions are resolved once per turn. Resolving them for each folder
+    /// and again for each of its parents took 73% of the file system calls of
+    /// a turn on a Mac with 13 of them, where no cycle over the agent scratch
+    /// root ended in three hours. Every target found here is checked again
+    /// against a newly resolved list, and so is every deletion.
     #[allow(clippy::too_many_lines)]
     fn discover(
         &mut self,
@@ -790,6 +806,7 @@ impl DiscoveryProgress {
         limits: DiscoveryLimits,
     ) -> bool {
         let deadline = Instant::now() + limits.duration;
+        let excluded = &ResolvedExclusions::new(excluded);
         self.page_witnesses.clear();
         if !self.started {
             self.started = true;
@@ -1669,7 +1686,10 @@ impl TargetOnlyConsent {
         {
             return false;
         }
-        let excluded = exclusions_under(discovery_root, &self.scanner.excluded_paths);
+        let excluded = ResolvedExclusions::new(&exclusions_under(
+            discovery_root,
+            &self.scanner.excluded_paths,
+        ));
         if verify_ancestors(
             &admitted.discovery_path,
             discovery_root,
@@ -1703,9 +1723,13 @@ impl TargetOnlyConsent {
                 continue;
             };
             let cargo_root = owned_profile_root(path);
-            let Some(ancestors) =
-                verify_ancestors(path, &self.root, root_identity, &[], cargo_root.as_deref())
-            else {
+            let Some(ancestors) = verify_ancestors(
+                path,
+                &self.root,
+                root_identity,
+                &ResolvedExclusions::new(&[]),
+                cargo_root.as_deref(),
+            ) else {
                 continue;
             };
             let Ok(physical_path) = fs::canonicalize(path) else {
@@ -2883,7 +2907,7 @@ pub(super) mod tests {
             let session = root.join("session");
             fs::write(session.join(marker), b"hold this subtree").unwrap();
             let identity = current_identity(&root).unwrap();
-            progress.renew(&root, identity, &[]);
+            progress.renew(&root, identity, &ResolvedExclusions::new(&[]));
             assert_eq!(progress.stack.len(), 1, "{marker}");
             assert!(progress.next.is_none(), "{marker}");
             assert!(!discoverable_target(
@@ -2920,7 +2944,7 @@ pub(super) mod tests {
                 cargo_target(&session.join("target-0"));
             }
             let root_identity = current_identity(&root).unwrap();
-            progress.renew(&root, root_identity, &[]);
+            progress.renew(&root, root_identity, &ResolvedExclusions::new(&[]));
             assert_eq!(progress.stack.len(), 1);
             assert!(progress.next.is_none());
             assert!(
@@ -3031,7 +3055,63 @@ pub(super) mod tests {
         assert_eq!(nominated, [resolve_absolute_path(&allowed)]);
         let mut other_device = current_identity(&root).unwrap();
         other_device.device_id = other_device.device_id.wrapping_add(1);
-        assert!(discovery_directory(&allowed, &root, other_device, &[]).is_none());
+        assert!(
+            discovery_directory(&allowed, &root, other_device, &ResolvedExclusions::new(&[]))
+                .is_none()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_discovery_turn_resolves_exclusions_once_and_the_next_one_sees_a_moved_alias() {
+        let resolutions = || EXCLUSION_RESOLUTIONS.with(std::cell::Cell::get);
+        let (_temp, root) = scratch_root();
+        let mut targets: Vec<_> = (0..12)
+            .map(|index| root.join(format!("session-{index:02}/scratchpad/target")))
+            .collect();
+        for target in &targets {
+            cargo_target(target);
+        }
+        let identity = current_identity(&root).unwrap();
+        let alias = root.with_file_name("kept-session");
+        let excluded = [PathBuf::from("/boot"), PathBuf::from("/etc"), alias.clone()];
+        let mut progress = DiscoveryProgress::default();
+        for kept in [3, 7] {
+            // The exclusion names another session in the second cycle.
+            if alias.is_symlink() {
+                fs::rename(&alias, root.with_file_name("previous-alias")).unwrap();
+            }
+            std::os::unix::fs::symlink(root.join(format!("session-{kept:02}")), &alias).unwrap();
+            let before = resolutions();
+            let mut found = Vec::new();
+            let mut turns = 1;
+            while !progress.discover(
+                &root,
+                identity,
+                &excluded,
+                &mut found,
+                DiscoveryLimits {
+                    entries: 5,
+                    ..DiscoveryLimits::default()
+                },
+            ) {
+                turns += 1;
+                assert!(turns < 100, "discovery must end");
+            }
+            assert!(turns > 1, "the cycle must take several turns");
+            assert_eq!(resolutions() - before, turns);
+            found.sort();
+            let mut expected = targets.clone();
+            expected.remove(kept);
+            assert_eq!(found, expected);
+        }
+
+        // Admission of a found target does not reuse the list of the turn.
+        let target = targets.swap_remove(3);
+        assert!(discoverable_target(&target, &root, identity, &excluded));
+        fs::rename(&alias, root.with_file_name("last-alias")).unwrap();
+        std::os::unix::fs::symlink(root.join("session-03"), &alias).unwrap();
+        assert!(!discoverable_target(&target, &root, identity, &excluded));
     }
 
     #[test]
@@ -5131,7 +5211,11 @@ pub(super) mod tests {
         );
         // Protect root itself so index 0 is invalidated on renew.
         fs::write(root.join(MARKER_FILENAME), "").unwrap();
-        progress.renew(&root, current_identity(&root).unwrap(), &[]);
+        progress.renew(
+            &root,
+            current_identity(&root).unwrap(),
+            &ResolvedExclusions::new(&[]),
+        );
         assert!(
             progress.deeper_queue.is_empty(),
             "invalidating root must also clear deferred deeper_queue entries"
