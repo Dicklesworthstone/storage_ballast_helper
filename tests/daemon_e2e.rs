@@ -661,8 +661,13 @@ fn injected_table(mounts: &[(&Path, u64, u64, bool)]) -> String {
     table_of(&entries)
 }
 
+/// Memory stays healthy for the daemon whatever the build host is short of: a
+/// real shortage cuts its scans short and slows its pace (bd-xlwu).
 fn table_of(entries: &[String]) -> String {
-    format!(r#"{{"mounts":[{}]}}"#, entries.join(","))
+    format!(
+        r#"{{"memory_level":"Normal","mounts":[{}]}}"#,
+        entries.join(",")
+    )
 }
 
 /// C-EVENT conformance: every line of the run's activity log validates at
@@ -967,9 +972,8 @@ fn injected_orange_mount_reclaims_only_the_stale_target() {
     assert_eq!(fixture_state["surface"], "configured", "{fixture_state}");
     assert_ne!(fixture_state["state"], "observe_only", "{fixture_state}");
 
-    // Orange selects Aggressive scanning with healthy memory (twice the
-    // configured 25%) and Light/DefiniteOnly under memory pressure (half):
-    // either way the daemon no longer paces at the configured value.
+    // Orange selects Aggressive scanning with healthy memory: twice the
+    // configured 25%.
     let paced = run
         .wait_for_state(
             "the behavior mode's CPU pace",
@@ -981,11 +985,7 @@ fn injected_orange_mount_reclaims_only_the_stale_target() {
             },
         )
         .unwrap_or_else(|e| panic!("{e}"));
-    assert!(
-        matches!(paced["cpu_budget"]["pct"].as_u64(), Some(50 | 12)),
-        "{}",
-        paced["cpu_budget"]
-    );
+    assert_eq!(paced["cpu_budget"]["pct"], 50, "{}", paced["cpu_budget"]);
 
     // Loud degradation: the pressured mount with nothing to reclaim is
     // reported as such everywhere an operator or a script would look.
@@ -3810,10 +3810,9 @@ fn cpu_budget_bounds_an_expensive_scanner_at_green() {
         .expect("run sbh status");
     let payload: Value = serde_json::from_str(String::from_utf8_lossy(&status.stdout).trim())
         .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&status.stdout)));
-    // Green paces at the configured 5% with healthy memory and at half
-    // (Light) while the test host's memory is under pressure.
-    assert!(
-        matches!(payload["daemon"]["cpu_budget"]["pct"].as_u64(), Some(5 | 2)),
+    // Green paces at the configured 5% with healthy memory.
+    assert_eq!(
+        payload["daemon"]["cpu_budget"]["pct"], 5,
         "{}",
         payload["daemon"]
     );

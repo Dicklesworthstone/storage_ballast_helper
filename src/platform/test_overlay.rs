@@ -9,7 +9,11 @@
 //! - `SBH_TEST_MODE=1`
 //! - `SBH_TEST_FS_STATS=<json>` with the shape
 //!   `{"mounts":[{"path":"/data","fs_type":"ext4","total":1000000,"free":120000,
-//!   "series":[{"after_secs":30,"free":60000}]}]}`
+//!   "series":[{"after_secs":30,"free":60000}]}],"memory_level":"Normal"}`
+//!
+//! With a `memory_level` the daemon still watches the host's memory, at the
+//! usual cost, but every reading reports that level. Without one a scenario
+//! behaves differently on a build host that is short of memory (bd-xlwu).
 //!
 //! Every PAL mount query goes through [`TestOverlayPlatform`]: `fs_stats`,
 //! `capacity`, `mount_points`, `mounts` and `is_ram_backed` answer from the
@@ -34,8 +38,8 @@ use crate::platform::quota::{TmpfsQuotaMount, TmpfsQuotaReport, UserQuotaUsage};
 use crate::platform::types::{
     Capacity, DeletedOpenFilesLimits, DeletedOpenFilesReport, ExecutablesResult,
     FullDiskAccessStatus, LocalSnapshotInfo, MappedRegion, MemoryPressure, MemoryPressureCallback,
-    MountInfo, OpenFilesResult, ProcessInfo, ProcessIo, ProcessIoSnapshot, SacredPath, SelfStats,
-    ServiceKind, SubscriptionHandle,
+    MemoryPressureLevel, MountInfo, OpenFilesResult, ProcessInfo, ProcessIo, ProcessIoSnapshot,
+    SacredPath, SelfStats, ServiceKind, SubscriptionHandle,
 };
 use crate::tuning::writeback::WritebackState;
 
@@ -101,6 +105,9 @@ pub struct InjectedFsTable {
     /// Injected mounts, longest path wins for a given query path.
     #[serde(default)]
     pub mounts: Vec<InjectedMount>,
+    /// Level every memory-pressure reading reports instead of the host's.
+    #[serde(default)]
+    pub memory_level: Option<MemoryPressureLevel>,
 }
 
 impl InjectedFsTable {
@@ -493,7 +500,9 @@ impl Platform for TestOverlayPlatform {
     }
 
     fn memory_pressure(&self) -> Result<MemoryPressure> {
-        self.inner.memory_pressure()
+        let mut seen = self.inner.memory_pressure()?;
+        seen.level = self.table.memory_level.unwrap_or(seen.level);
+        Ok(seen)
     }
 
     fn full_disk_access_status(&self) -> Result<FullDiskAccessStatus> {
@@ -504,7 +513,12 @@ impl Platform for TestOverlayPlatform {
         &self,
         callback: MemoryPressureCallback,
     ) -> Result<SubscriptionHandle> {
-        self.inner.subscribe_memory_pressure(callback)
+        let injected = self.table.memory_level;
+        self.inner
+            .subscribe_memory_pressure(Box::new(move |mut seen| {
+                seen.level = injected.unwrap_or(seen.level);
+                callback(seen);
+            }))
     }
 
     fn process_list(&self) -> Result<Vec<ProcessInfo>> {
@@ -633,9 +647,11 @@ impl Platform for TestOverlayPlatform {
 mod tests {
     use super::{InjectedFsTable, TestOverlayPlatform, refuse_under_service_manager};
     use crate::platform::pal::{InodeStats, MockPlatform, Platform};
+    use crate::platform::types::MemoryPressureLevel;
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
+    use std::time::Duration;
 
     const TABLE: &str = r#"{"mounts":[
         {"path":"/injected","total":1000000,"free":120000,"fs_type":"btrfs"},
@@ -665,6 +681,38 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    /// bd-xlwu: a scenario sees its own memory level, at the start and from the
+    /// host's running watcher. Without one it sees the host's.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn an_injected_memory_level_replaces_every_reading_of_the_host() {
+        for (name, level) in [
+            ("Normal", MemoryPressureLevel::Normal),
+            ("Critical", MemoryPressureLevel::Critical),
+        ] {
+            let table = InjectedFsTable::parse(&format!(r#"{{"memory_level":"{name}"}}"#)).unwrap();
+            let overlay = TestOverlayPlatform::new(Arc::new(crate::platform::current()), table);
+            assert_eq!(overlay.memory_pressure().unwrap().level, level);
+
+            let (tx, rx) = std::sync::mpsc::channel();
+            let watcher = overlay
+                .subscribe_memory_pressure(Box::new(move |seen| {
+                    let _ = tx.send(seen.level);
+                }))
+                .unwrap();
+            assert_eq!(rx.recv_timeout(Duration::from_secs(60)), Ok(level));
+            drop(watcher);
+        }
+
+        let mut host = MockPlatform::healthy().memory_pressure().unwrap();
+        host.level = MemoryPressureLevel::Warn;
+        let overlay = TestOverlayPlatform::new(
+            Arc::new(MockPlatform::healthy().with_memory_pressure(host.clone())),
+            InjectedFsTable::parse(TABLE).unwrap(),
+        );
+        assert_eq!(overlay.memory_pressure().unwrap(), host);
     }
 
     #[test]
