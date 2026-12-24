@@ -8,10 +8,12 @@ Versions with published GitHub Release assets are marked **[release]**. Versions
 
 ### Fixed
 
-- **An estimated size in the space report counts a file with several names once**
-  (bd-xhhm). It added the whole file for every hard link it met. On one server
-  0.7 GB with 39 names each made a folder of 4.2 GB look like 31, and a build
-  area of 72 GB like 250. Folders the report measures in full were right before.
+- **An estimated size in the space report no longer adds a file once for each of
+  its names** (bd-xhhm). It added the whole file for every hard link it met. On
+  one server 0.7 GB with 39 names each made a folder of 4.2 GB look like 31, and
+  a build area of 72 GB like 250. Names outside the folder take their share of
+  the file with them, so a package store linked into nine projects is estimated
+  at a tenth. Folders the report measures in full were right before.
 - **The daemon says why it keeps no copy of its log in memory.** When its disk
   came under pressure it logged "not mirroring: … observation pending" and
   nothing after that, also where the reason was a full swap. The reason now
@@ -20,10 +22,41 @@ Versions with published GitHub Release assets are marked **[release]**. Versions
   (bd-a1fo). It searched every parent folder up to `/`. If root kept a
   quarantine there, an ordinary user's `undo` ended with "quarantine search
   incomplete", even with `--root` on a different disk. Quarantining never
-  crosses disks, so the search now stops at the mount point, as in `emergency`.
+  crosses disks, so the search now stops where another filesystem begins, as in
+  `emergency`.
 - **The log gives the reasons when a cleanup keeps some of its files**
   (bd-d4tm). It did so only when all of them were kept. If at least one was
   deleted, the log had a number of skipped files and no reason.
+- **The notice about sbh's own CPU use is sent only when it is over its budget**
+  (bd-n9d7). One scan a minute that used up its allowance for a moment was
+  enough. On 19 servers 51 of 89 such notices named a usage below the budget. Now
+  sbh must have used clearly more than the budget over the last five minutes: by
+  more than the burst it may always spend and five CPU-seconds on top. The notice
+  gives the averages of that time, in its JSON as `used_pct` and `budget_pct`
+  (before: `used_pct_1m` and `pct`). `sbh status` no longer counts "minutes over",
+  and `state.json` has no `over_budget_minutes`.
+- **sbh charges its CPU time at the budget in force when it was used.** With long
+  ticks a budget lowered at the end counted for the whole tick, and one failed
+  reading was followed by the CPU time of the daemon's whole life.
+- **A full ZFS dataset no longer looks unattended when sbh cleans its pool**
+  (bd-t9gn). "Nothing sbh can reclaim there" came with the advice to add a root,
+  although sbh already had roots in other datasets of the same pool, whose free
+  space they share. The notice now names those roots and says when that does not
+  help: if a ZFS quota or reservation is in the way.
+- **Notices for `/tmp`, `/data/tmp` and `/dev/shm` say what they mean**
+  (bd-uxq5). "Pressure Green -> Red on /tmp (87.4% free)" stood for a RAM disk
+  that would be full in 17 minutes. Now it reads "Space in /tmp: 87.4% free, full
+  in 17 min at 26 MiB/s". There is none if the notices for the disk itself have
+  just said as much, both how little is left and how soon it is full: on 14
+  servers that was so for 51 of 66. In JSON the type is `special_location_alert`
+  instead of `pressure_changed`.
+- **The JSON of "nothing sbh can reclaim there" has the key `level` only once.**
+  Strict readers refuse a line with two. The pressure of the full disk is now
+  called `pressure`.
+- **The emergency notice says "disk or swap=Critical"**, not "disk=Critical". On
+  two build servers only the swap was full.
+- **Small cleanups are given in MB.** "Cleaned 20 items on various (up to 0.0 GB
+  freed, estimated)" said neither how much nor where.
 
 ## v0.9.11 **[release]**
 

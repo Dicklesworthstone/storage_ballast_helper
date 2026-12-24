@@ -472,10 +472,15 @@ impl FreedBasis {
     pub fn freed_phrase(self, bytes: u64) -> String {
         #[allow(clippy::cast_precision_loss)]
         let gb = bytes as f64 / 1_073_741_824.0;
+        let amount = if gb < 0.1 {
+            format!("{:.1} MB", gb * 1024.0)
+        } else {
+            format!("{gb:.1} GB")
+        };
         match self {
-            Self::Observed => format!("{gb:.1} GB freed"),
-            Self::Estimated => format!("~{gb:.1} GB freed, estimated"),
-            Self::EstimatedUpperBound => format!("up to {gb:.1} GB freed, estimated"),
+            Self::Observed => format!("{amount} freed"),
+            Self::Estimated => format!("~{amount} freed, estimated"),
+            Self::EstimatedUpperBound => format!("up to {amount} freed, estimated"),
         }
     }
 }
@@ -5843,6 +5848,15 @@ mod tests {
         assert_eq!(
             FreedBasis::EstimatedUpperBound.freed_phrase(gib),
             "up to 2.0 GB freed, estimated"
+        );
+        // Sixteen folders of 7 KiB were announced as "up to 0.0 GB freed".
+        assert_eq!(
+            FreedBasis::EstimatedUpperBound.freed_phrase(16 * 7 * 1024),
+            "up to 0.1 MB freed, estimated"
+        );
+        assert_eq!(
+            FreedBasis::Observed.freed_phrase(81_264_640),
+            "77.5 MB freed"
         );
         assert_eq!(
             serde_json::to_string(&FreedBasis::Estimated).unwrap(),

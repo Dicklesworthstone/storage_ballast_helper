@@ -1258,7 +1258,6 @@ mod tests {
                 pct: 25,
                 used_pct_1m: 1.4,
                 deficit_secs: 0.0,
-                over_budget_minutes: 0,
             },
             idle_reason: None,
             policy: PolicyStateRecord {

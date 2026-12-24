@@ -13841,10 +13841,6 @@ fn render_status(
                         .get("deficit_secs")
                         .and_then(Value::as_f64)
                         .unwrap_or(0.0);
-                    let minutes = budget
-                        .get("over_budget_minutes")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0);
                     let idle = daemon_state
                         .as_ref()
                         .and_then(|state| state.get("idle_reason"))
@@ -13854,7 +13850,7 @@ fn render_status(
                         println!("  CPU budget: off (used {used:.1}% of a core last minute{idle})");
                     } else if deficit > 0.0 {
                         println!(
-                            "  CPU budget: {pct}% of a core, OVER by {deficit:.1} s (used {used:.1}% last minute, {minutes} min over{idle})"
+                            "  CPU budget: {pct}% of a core, OVER by {deficit:.1} s (used {used:.1}% last minute{idle})"
                         );
                     } else {
                         println!(

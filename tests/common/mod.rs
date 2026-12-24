@@ -13,6 +13,7 @@
 
 use std::fmt::Write as _;
 use std::fs;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -70,11 +71,13 @@ pub fn home_in<'a>(command: &'a mut Command, dir: &Path) -> &'a mut Command {
 }
 
 /// Whether an entry in a quarantine above `path` is closed to this user, as
-/// root's are. `emergency` drains those stores first and reports partial
-/// success when it cannot read one, whatever else it was asked to do.
+/// root's are. `emergency` drains those on the same disk first and reports
+/// partial success when it cannot read one, whatever else it was asked to do.
 pub fn quarantine_above_is_closed(path: &Path) -> bool {
+    let disk = |dir: &Path| fs::metadata(dir).map(|found| found.dev()).ok();
     let closed = path
         .ancestors()
+        .take_while(|dir| disk(dir) == disk(path))
         .filter_map(|dir| fs::read_dir(dir.join(".sbh/quarantine")).ok())
         .flatten()
         .flatten()

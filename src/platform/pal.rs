@@ -1450,7 +1450,7 @@ pub fn detect_platform() -> Result<Arc<dyn Platform>> {
     }
 }
 
-fn find_mount<'a>(path: &Path, mounts: &'a [MountPoint]) -> Option<&'a MountPoint> {
+pub(crate) fn find_mount<'a>(path: &Path, mounts: &'a [MountPoint]) -> Option<&'a MountPoint> {
     mounts
         .iter()
         .filter(|mount| path.starts_with(&mount.path))

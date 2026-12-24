@@ -109,8 +109,8 @@ pub const PASS_START_FILL: f64 = 0.95;
 /// The "budget exceeded" line is logged at most this often.
 pub const EXCEEDED_LOG_INTERVAL: Duration = Duration::from_secs(60);
 
-/// Consecutive over-budget minutes before a Warning notification, and the
-/// spacing of repeats while the condition persists.
+/// Minutes the Warning notification looks back on, and so the least spacing of
+/// repeats.
 pub const WARNING_AFTER_MINUTES: u32 = 5;
 
 const WINDOW: Duration = Duration::from_secs(60);
@@ -124,18 +124,54 @@ pub struct CpuBudgetState {
     pub used_pct_1m: f64,
     /// CPU-seconds the daemon is over budget right now (0 when within it).
     pub deficit_secs: f64,
-    /// Consecutive whole minutes the daemon has been over budget.
-    pub over_budget_minutes: u32,
 }
 
 /// What one observation asks the caller to do.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct BudgetTick {
     /// Log the once-per-minute "cpu budget exceeded" line now.
     pub log_exceeded: bool,
-    /// Raise the Warning notification: the number of consecutive minutes
-    /// over budget.
-    pub warn_after_minutes: Option<u32>,
+    /// Raise the Warning notification.
+    pub sustained_excess: Option<SustainedExcess>,
+}
+
+/// Clearly more CPU than the budget over the last minutes.
+///
+/// The budget plus one full bucket is within the module's bound: a scan that
+/// empties the bucket and then waits is no excess, though until v0.9.11 it was
+/// reported as one (bd-n9d7). Another [`BURST_SECS`] are left for what a pass
+/// uses until its guard looks again and for the executor.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SustainedExcess {
+    /// Whole minutes looked at, [`WARNING_AFTER_MINUTES`] or a little more.
+    pub minutes: u32,
+    /// Average over those minutes, as percent of one core.
+    pub used_pct: f64,
+    /// Average budget over those minutes; the behavior mode can change it.
+    pub budget_pct: f64,
+}
+
+/// CPU-seconds used and allowed over some wall time.
+#[derive(Debug, Clone, Copy, Default)]
+struct CpuShare {
+    wall: f64,
+    used: f64,
+    allowed: f64,
+}
+
+impl CpuShare {
+    fn add(&mut self, other: Self) {
+        self.wall += other.wall;
+        self.used += other.used;
+        self.allowed += other.allowed;
+    }
+
+    fn whole_minutes(&self) -> u32 {
+        // Half a second of rounding room for sums of ticks.
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let minutes = ((self.wall + 0.5) / 60.0) as u32;
+        minutes
+    }
 }
 
 /// The token bucket. One instance per daemon, observed by the monitor loop
@@ -145,15 +181,20 @@ pub struct CpuBudget {
     pct: u8,
     burst_secs: f64,
     tokens: f64,
+    /// Wall time not observed yet, up to the last change of `pct`, and the
+    /// CPU-seconds the percentages of that time allow.
+    settled: CpuShare,
     last_wall: Instant,
     last_cpu_secs: f64,
     created: Instant,
     samples: VecDeque<(Instant, f64)>,
     last_exceeded_log: Option<Instant>,
     minute_started: Instant,
-    minute_over: bool,
-    over_budget_minutes: u32,
-    warned_at_minutes: u32,
+    /// `None` while the budget is off. CPU used then is no excess, so the
+    /// first tick after it only starts the minute.
+    minute: Option<CpuShare>,
+    /// Minutes no notice has covered yet, at most [`WARNING_AFTER_MINUTES`].
+    recent: VecDeque<CpuShare>,
 }
 
 impl CpuBudget {
@@ -165,15 +206,15 @@ impl CpuBudget {
             pct: pct.min(100),
             burst_secs: BURST_SECS,
             tokens: BURST_SECS,
+            settled: CpuShare::default(),
             last_wall: now,
             last_cpu_secs: cpu_secs,
             created: now,
             samples: VecDeque::new(),
             last_exceeded_log: None,
             minute_started: now,
-            minute_over: false,
-            over_budget_minutes: 0,
-            warned_at_minutes: 0,
+            minute: Some(CpuShare::default()),
+            recent: VecDeque::new(),
         }
     }
 
@@ -183,9 +224,21 @@ impl CpuBudget {
         self.pct
     }
 
-    /// Change the budget (config reload) without losing the accounting.
-    pub fn set_pct(&mut self, pct: u8) {
+    /// Change the budget from `now` on (behavior mode, config reload). The
+    /// time before keeps the old one: a tick can take a minute.
+    pub fn set_pct(&mut self, pct: u8, now: Instant) {
+        self.settle(now);
         self.pct = pct.min(100);
+    }
+
+    fn settle(&mut self, now: Instant) {
+        let wall = now.saturating_duration_since(self.last_wall).as_secs_f64();
+        self.settled.add(CpuShare {
+            wall,
+            used: 0.0,
+            allowed: wall * self.rate(),
+        });
+        self.last_wall = now;
     }
 
     /// A bucket at `pct` percent of one core holding `burst` CPU-seconds.
@@ -278,15 +331,17 @@ impl CpuBudget {
 
     /// Account for the wall time since the last observation and the CPU the
     /// process spent in it. `cpu_secs` is the process's cumulative user +
-    /// system time.
+    /// system time. A smaller value than before is a failed reading (0): the
+    /// next good one then brings the CPU time of both.
     pub fn observe(&mut self, now: Instant, cpu_secs: f64) -> BudgetTick {
-        let wall = now.saturating_duration_since(self.last_wall).as_secs_f64();
-        let used = (cpu_secs - self.last_cpu_secs).max(0.0);
-        self.last_wall = now;
-        self.last_cpu_secs = cpu_secs;
+        self.settle(now);
+        let mut share = std::mem::take(&mut self.settled);
+        share.used = (cpu_secs - self.last_cpu_secs).max(0.0);
+        let used = share.used;
+        self.last_cpu_secs = self.last_cpu_secs.max(cpu_secs);
 
-        self.tokens = (wall.mul_add(self.rate(), self.tokens) - used)
-            .clamp(-MAX_DEFICIT_SECS, self.burst_secs);
+        self.tokens =
+            (self.tokens + share.allowed - used).clamp(-MAX_DEFICIT_SECS, self.burst_secs);
 
         self.samples.push_back((now, used));
         while self
@@ -299,41 +354,52 @@ impl CpuBudget {
 
         let mut tick = BudgetTick::default();
         if !self.enabled() {
-            self.minute_over = false;
-            self.over_budget_minutes = 0;
-            self.warned_at_minutes = 0;
+            self.minute = None;
+            self.recent.clear();
             return tick;
         }
-        if self.tokens < 0.0 {
-            self.minute_over = true;
-            if self
+        if self.tokens < 0.0
+            && self
                 .last_exceeded_log
                 .is_none_or(|at| now.saturating_duration_since(at) >= EXCEEDED_LOG_INTERVAL)
-            {
-                self.last_exceeded_log = Some(now);
-                tick.log_exceeded = true;
-            }
+        {
+            self.last_exceeded_log = Some(now);
+            tick.log_exceeded = true;
         }
+        let Some(minute) = &mut self.minute else {
+            self.minute = Some(CpuShare::default());
+            self.minute_started = now;
+            return tick;
+        };
+        minute.add(share);
         if now.saturating_duration_since(self.minute_started) >= WINDOW {
             self.minute_started = now;
-            if self.minute_over {
-                self.over_budget_minutes = self.over_budget_minutes.saturating_add(1);
-            } else {
-                self.over_budget_minutes = 0;
-                self.warned_at_minutes = 0;
-            }
-            self.minute_over = false;
-            if self.over_budget_minutes >= WARNING_AFTER_MINUTES
-                && self
-                    .over_budget_minutes
-                    .saturating_sub(self.warned_at_minutes)
-                    >= WARNING_AFTER_MINUTES
-            {
-                self.warned_at_minutes = self.over_budget_minutes;
-                tick.warn_after_minutes = Some(self.over_budget_minutes);
-            }
+            self.recent.push_back(std::mem::take(minute));
+            tick.sustained_excess = self.take_excess();
         }
         tick
+    }
+
+    /// The excess of the last [`WARNING_AFTER_MINUTES`], if there is one. The
+    /// next one is looked for in the time after it.
+    fn take_excess(&mut self) -> Option<SustainedExcess> {
+        let mut last = CpuShare::default();
+        let mut taken = 0;
+        while last.whole_minutes() < WARNING_AFTER_MINUTES {
+            // A long tick makes a "minute" longer, so fewer can be enough.
+            taken += 1;
+            last.add(*self.recent.iter().nth_back(taken - 1)?);
+        }
+        self.recent.drain(..self.recent.len() - taken);
+        if last.used <= last.allowed + self.burst_secs + BURST_SECS {
+            return None;
+        }
+        self.recent.clear();
+        Some(SustainedExcess {
+            minutes: last.whole_minutes(),
+            used_pct: last.used / last.wall * 100.0,
+            budget_pct: last.allowed / last.wall * 100.0,
+        })
     }
 
     /// How long discretionary work should wait: the time the bucket needs
@@ -368,7 +434,6 @@ impl CpuBudget {
             pct: self.pct,
             used_pct_1m: self.used_pct_1m(now),
             deficit_secs: self.deficit_secs(),
-            over_budget_minutes: self.over_budget_minutes,
         }
     }
 }
@@ -853,7 +918,7 @@ mod tests {
             }
         }
         assert_eq!(b.snapshot(t0 + secs(1.0)), before);
-        b.set_pct(50);
+        b.set_pct(50, t0 + secs(1.0));
         assert_eq!(b.pass_cpu_allowance(PressureLevel::Critical), Some(0.0));
         assert_eq!(b.deficit_secs(), before.deficit_secs);
     }
@@ -862,7 +927,7 @@ mod tests {
     fn explicit_budget_disable_and_operator_guard_keep_their_bypass() {
         let (mut b, t0) = budget(25);
         b.observe(t0 + secs(1.0), 200.0);
-        b.set_pct(0);
+        b.set_pct(0, t0 + secs(1.0));
         for level in [
             PressureLevel::Green,
             PressureLevel::Red,
@@ -873,7 +938,7 @@ mod tests {
         let mut forced = PassCpuGuard::unlimited(t0);
         assert!(!forced.exhausted(t0 + secs(3600.0)));
         // Turning accounting back on does not erase the existing cost.
-        b.set_pct(25);
+        b.set_pct(25, t0 + secs(2.0));
         assert_eq!(b.pass_cpu_allowance(PressureLevel::Critical), Some(0.0));
     }
 
@@ -957,29 +1022,158 @@ mod tests {
     }
 
     #[test]
-    fn warning_after_five_consecutive_over_budget_minutes_then_every_five() {
+    fn warning_after_five_minutes_over_the_budget_then_every_five() {
         let (mut b, t0) = budget(10);
         let mut cpu = 100.0;
-        let mut warnings = Vec::new();
+        let mut warned_at = Vec::new();
         // One observation per second, burning 0.5 s CPU each (5x the budget).
         for s in 1..=(60 * 12) {
             cpu += 0.5;
             let tick = b.observe(t0 + secs(f64::from(s)), cpu);
-            if let Some(minutes) = tick.warn_after_minutes {
-                warnings.push((s, minutes));
+            if let Some(warning) = tick.sustained_excess {
+                warned_at.push(s);
+                assert_eq!(warning.minutes, 5);
+                assert!((warning.used_pct - 50.0).abs() < 1e-6, "{warning:?}");
+                assert!((warning.budget_pct - 10.0).abs() < 1e-6, "{warning:?}");
             }
         }
-        assert_eq!(
-            warnings.iter().map(|(_, m)| *m).collect::<Vec<_>>(),
-            vec![5, 10],
+        assert_eq!(warned_at, [300, 600]);
+    }
+
+    /// bd-n9d7: 51 of 89 notices on 19 hosts named a usage below the budget
+    /// they said was exceeded. One scan a minute that ran the bucket dry for a
+    /// moment was enough.
+    #[test]
+    fn a_scan_that_empties_the_bucket_every_minute_is_not_a_sustained_excess() {
+        // CPU per second: `busy` seconds of each minute at `load`.
+        for (busy, load, warns) in [
+            (20, 1.0, false),  // 33 % of a core
+            (29, 1.0, false),  // 48 %
+            (60, 0.53, false), // a full bucket spent, then paced; 4 s of overshoot
+            (36, 1.0, true),   // 60 %
+        ] {
+            let (mut b, t0) = budget(50);
+            let (mut cpu, mut dipped, mut warnings) = (100.0, 0, Vec::new());
+            for s in 0..300 {
+                cpu += if s % 60 < busy { load } else { 0.0 };
+                let tick = b.observe(t0 + secs(f64::from(s + 1)), cpu);
+                dipped += u32::from(tick.log_exceeded);
+                warnings.extend(tick.sustained_excess);
+            }
+            assert_eq!(!warnings.is_empty(), warns, "{busy} s at {load}");
+            assert!(dipped >= 5 || load < 1.0, "{busy} s: the bucket ran dry");
+            for w in warnings {
+                assert!(w.used_pct > w.budget_pct, "{w:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_budget_lowered_on_the_way_never_makes_the_notice_contradict_itself() {
+        let (mut b, t0) = budget(50);
+        let mut cpu = 100.0;
+        let mut warnings = Vec::new();
+        for s in 1..=300 {
+            if s == 295 {
+                b.set_pct(12, t0 + secs(294.0));
+            }
+            cpu += 0.4; // below 50 %, above 12 %
+            warnings.extend(b.observe(t0 + secs(f64::from(s)), cpu).sustained_excess);
+        }
+        assert!(warnings.is_empty(), "{warnings:?}");
+        for s in 301..=600 {
+            cpu += 0.4;
+            warnings.extend(b.observe(t0 + secs(f64::from(s)), cpu).sustained_excess);
+        }
+        // The first at 420 s: 174 s at 50 % and 126 s at 12 %.
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!((warnings[0].used_pct - 40.0).abs() < 1e-6, "{warnings:?}");
+        assert!(
+            (warnings[0].budget_pct - 34.04).abs() < 1e-6,
             "{warnings:?}"
         );
-        assert_eq!(b.snapshot(t0 + secs(720.0)).over_budget_minutes, 12);
-        // A minute within budget resets the streak. The deficit is capped at
-        // MAX_DEFICIT_SECS, so 700 s at 10% is enough to refill it.
-        let quiet = t0 + secs(720.0 + 700.0);
-        b.observe(quiet, cpu);
-        assert_eq!(b.snapshot(quiet).over_budget_minutes, 0);
+    }
+
+    /// The minutes count together: a quiet one hides no excess, and a little
+    /// more than the budget long ago is none.
+    #[test]
+    fn the_last_five_minutes_count_and_nothing_else() {
+        let long_ago = [&[0.57][..], &[0.5; 20], &[0.53]].concat();
+        // CPU per second in each minute.
+        for (pct, minutes, used_pct) in [
+            (25, &[0.4, 0.2, 0.4, 0.2, 0.4][..], Some(32.0)),
+            // The bucket forgives a deficit past MAX_DEFICIT_SECS and is full
+            // again at the end.
+            (50, &[4.0, 4.0, 0.0, 0.0, 0.0], Some(160.0)),
+            (50, &long_ago, None),
+        ] {
+            let (mut b, t0) = budget(pct);
+            let (mut cpu, mut now, mut warnings) = (100.0, t0, Vec::new());
+            for load in minutes {
+                for _ in 0..60 {
+                    cpu += load;
+                    now += secs(1.0);
+                    warnings.extend(b.observe(now, cpu).sustained_excess);
+                }
+            }
+            assert_eq!(warnings.len(), usize::from(used_pct.is_some()));
+            for (warning, used_pct) in warnings.iter().zip(used_pct) {
+                assert_eq!(warning.minutes, 5);
+                assert!((warning.used_pct - used_pct).abs() < 1e-6, "{warning:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn cpu_used_while_the_budget_was_off_is_no_excess() {
+        let (mut b, t0) = budget(0);
+        b.observe(t0 + secs(60.0), 160.0);
+        b.set_pct(25, t0 + secs(119.0));
+        let mut cpu = 220.0;
+        b.observe(t0 + secs(120.0), cpu);
+        for s in 121..=480 {
+            cpu += 0.2;
+            let tick = b.observe(t0 + secs(f64::from(s)), cpu);
+            assert_eq!(tick.sustained_excess, None, "{s} s");
+        }
+    }
+
+    /// Under pressure on a slow disk a tick can take most of a minute. All of
+    /// it was charged at the budget in force at its end, and five ticks of two
+    /// minutes each were called five minutes.
+    #[test]
+    fn a_long_tick_is_charged_at_the_budgets_of_its_time() {
+        // CPU-seconds in a tick of 45 s: 40 % and 60 % of a core.
+        for (load, warned_minutes) in [(18.0, None), (27.0, Some(6))] {
+            let (mut b, t0) = budget(50);
+            let (mut cpu, mut warning) = (100.0, None);
+            for tick in 1..=8 {
+                let end = f64::from(tick) * 45.0;
+                b.set_pct(12, t0 + secs(end - 1.0));
+                cpu += load;
+                let seen = b.observe(t0 + secs(end), cpu).sustained_excess;
+                warning = warning.or(seen);
+                b.set_pct(50, t0 + secs(end));
+            }
+            assert_eq!(warning.map(|w| w.minutes), warned_minutes, "at {load}");
+            if let Some(warning) = warning {
+                let budget_pct = 2212.0 / 45.0; // 44 s at 50 %, 1 s at 12 %
+                assert!(
+                    (warning.budget_pct - budget_pct).abs() < 1e-6,
+                    "{warning:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_cpu_reading_does_not_charge_the_whole_life_of_the_process() {
+        let (mut b, t0) = budget(25);
+        b.observe(t0 + secs(1.0), 101.0);
+        b.observe(t0 + secs(2.0), 0.0);
+        b.observe(t0 + secs(3.0), 102.0);
+        assert!((b.available_secs() - 3.75).abs() < 1e-9, "{b:?}");
+        assert!((b.used_pct_1m(t0 + secs(3.0)) - 200.0 / 3.0).abs() < 1e-6);
     }
 
     #[test]
@@ -998,7 +1192,7 @@ mod tests {
         let (mut b, t0) = budget(25);
         b.observe(t0 + secs(1.0), 120.0);
         let before = b.deficit_secs();
-        b.set_pct(50);
+        b.set_pct(50, t0 + secs(1.0));
         assert_eq!(b.pct(), 50);
         assert!((b.deficit_secs() - before).abs() < 1e-9);
         assert!(b.yield_for(PressureLevel::Green, secs(1000.0)) < secs(before / 0.25));

@@ -11,6 +11,7 @@ use crate::core::errors::Result;
 use crate::monitor::ewma::DiskRateEstimator;
 use crate::monitor::fs_stats::FsStatsSample;
 use crate::platform::pal::{FsStats, MountPoint, Platform};
+use crate::tuning::writeback::human_bytes;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SpecialKind {
@@ -461,6 +462,8 @@ pub struct SpecialAssessment {
     pub urgency: f64,
     /// Bytes below which the location is short of room.
     pub floor_bytes: u64,
+    /// Full within the alert horizon at the observed write rate.
+    pub filling_fast: bool,
     pub reason: String,
 }
 
@@ -531,30 +534,33 @@ impl HorizonRule {
         } else {
             0.2
         };
+        // Read by people, in the notice as well as in the log.
+        let room = format!(
+            "{} left, {} the alert limit of {}",
+            human_bytes(stats.available_bytes),
+            if short_of_room { "below" } else { "above" },
+            human_bytes(floor_bytes)
+        );
+        let full_in = if actual_horizon < 120.0 {
+            format!("{actual_horizon:.0} s")
+        } else {
+            format!("{:.0} min", actual_horizon / 60.0)
+        };
+        let filling = format!(
+            "full in {full_in} at {}/s",
+            human_bytes(rate_bytes_per_sec.max(0.0) as u64)
+        );
         let reason = match (short_of_room, filling_fast) {
-            (true, true) => format!(
-                "{} free below the {} floor and {:.0}s to exhaustion",
-                stats.available_bytes, floor_bytes, actual_horizon
-            ),
-            (true, false) => format!(
-                "{} free below the {} floor",
-                stats.available_bytes, floor_bytes
-            ),
-            (false, true) => format!(
-                "{:.0}s to exhaustion at {:.0} B/s",
-                actual_horizon,
-                rate_bytes_per_sec.max(0.0)
-            ),
-            (false, false) => format!(
-                "{} free above the {} floor, {:.0}s horizon",
-                stats.available_bytes, floor_bytes, horizon
-            ),
+            (true, true) => format!("{filling}, {room}"),
+            (false, true) => filling,
+            (_, false) => room,
         };
         SpecialAssessment {
             alert,
             horizon_secs: horizon,
             urgency,
             floor_bytes,
+            filling_fast,
             reason,
         }
     }
@@ -1216,6 +1222,10 @@ mod horizon_tests {
         let large = rule.assess(&location(15), &stats(10 * TIB, 10 * GIB), writer, false);
         assert_eq!(small.alert, SpecialAlert::Warning, "{}", small.reason);
         assert_eq!(large.alert, SpecialAlert::Warning, "{}", large.reason);
+        assert_eq!(
+            small.reason,
+            "full in 10 min at 17 MiB/s, 10.0 GiB left, below the alert limit of 15.0 GiB"
+        );
         assert!((small.horizon_secs - large.horizon_secs).abs() < 1e-6);
         assert!((small.urgency - large.urgency).abs() < 1e-9);
         assert!(
@@ -1258,6 +1268,10 @@ mod horizon_tests {
         // 15% free of 64 GiB, quiet: below the 20% RAM floor -> critical.
         let full = rule.assess(&shm, &stats(64 * GIB, 10 * GIB), 0.0, true);
         assert_eq!(full.alert, SpecialAlert::Critical, "{}", full.reason);
+        assert_eq!(
+            full.reason,
+            "10.0 GiB left, below the alert limit of 12.8 GiB"
+        );
         assert!(
             full.urgency >= 0.2,
             "room-only alerts keep a minimum urgency"
@@ -1265,6 +1279,7 @@ mod horizon_tests {
         // 50% free but filling at 1 GiB/s: 32 s to harm -> critical.
         let fast = rule.assess(&shm, &stats(64 * GIB, 32 * GIB), 1024.0 * 1_048_576.0, true);
         assert_eq!(fast.alert, SpecialAlert::Critical, "{}", fast.reason);
+        assert_eq!(fast.reason, "full in 32 s at 1.0 GiB/s");
         assert!(fast.urgency > 0.95);
         // 50% free and quiet -> nothing.
         let quiet = rule.assess(&shm, &stats(64 * GIB, 32 * GIB), 0.0, true);

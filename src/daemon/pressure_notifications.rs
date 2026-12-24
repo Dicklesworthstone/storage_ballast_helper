@@ -341,6 +341,21 @@ impl PressureNotifications {
         }
     }
 
+    /// Whether an accepted notice says that this filesystem is as short of
+    /// free bytes as `level`, or worse, and it still is.
+    pub(super) fn told_of(
+        &self,
+        mount: &Path,
+        device_id: Option<u64>,
+        level: PressureLevel,
+    ) -> bool {
+        self.filesystems
+            .get(&PressureKey::Bytes(FilesystemKey::new(mount, device_id)))
+            .is_some_and(|state| {
+                state.level >= level && state.notified.is_some_and(|(told, _)| told >= level)
+            })
+    }
+
     pub(super) fn observe(
         &mut self,
         observations: &[PressureObservation],
@@ -602,6 +617,43 @@ mod tests {
             transition(notices.last().unwrap()),
             ("/data", "Critical", "Green")
         );
+    }
+
+    /// bd-uxq5: `/data/tmp` stays quiet only if the reader knows about `/`.
+    #[test]
+    fn told_of_needs_a_delivered_notice_about_bytes_that_still_holds() {
+        use NotificationDispatchOutcome::{Accepted, Unavailable};
+        use PressureLevel::{Orange, Red, Yellow};
+
+        let now = Instant::now();
+        let [later, last] = [1, 2].map(|secs| now + Duration::from_secs(secs));
+        let path = Path::new("/data");
+        let bytes = |free, at| Sample::new("/data", Some(7), free, at).observation();
+        let mut tracker = PressureNotifications::default();
+        for (observation, at, accepted, told) in [
+            (inode_observation("/data", 50, now), now, true, None),
+            (bytes(170, now), now, false, None),
+            (bytes(170, now), now, true, Some(Yellow)),
+            (bytes(80, now), now, false, Some(Yellow)), // Red, and nobody knows
+            (bytes(80, now), now, true, Some(Red)),
+            (bytes(120, later), later, true, Some(Orange)),
+            (bytes(500, last), last, true, None),
+        ] {
+            tracker.observe(
+                &[observation],
+                at,
+                |_| {},
+                |_, _| if accepted { Accepted } else { Unavailable },
+            );
+            for level in [Yellow, Orange, Red] {
+                assert_eq!(
+                    tracker.told_of(path, Some(7), level),
+                    told.is_some_and(|told| level <= told),
+                    "{level:?}, {told:?}"
+                );
+            }
+            assert!(!tracker.told_of(path, Some(8), Yellow), "another disk");
+        }
     }
 
     #[test]

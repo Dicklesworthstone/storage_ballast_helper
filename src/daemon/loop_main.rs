@@ -49,7 +49,7 @@ use crate::daemon::control::{
     BallastAction as ControlBallastAction, ControlBackend, ControlCommand, ControlResponse,
     ControlServer, Peer, PolicyAction, persist_policy_mode,
 };
-use crate::daemon::coverage::{UncoveredMountTracker, UncoveredObservation};
+use crate::daemon::coverage::{UncoveredMountTracker, UncoveredObservation, roots_in_same_pool};
 use crate::daemon::cpu_budget::{CpuBudget, MAX_TICK_YIELD, PassCpuGuard, paced_pct};
 use crate::daemon::discovery::{BootstrapDiscoverySnapshot, DiscoverySnapshot, RetainedDiscovery};
 use crate::daemon::filesystem_reclaim::{
@@ -105,7 +105,8 @@ use crate::monitor::pid::{
 use crate::monitor::predictive::{PredictiveAction, PredictiveActionPolicy};
 use crate::monitor::ram_scratch::{SwapReclaimPressure, swap_reclaim_pressure};
 use crate::monitor::special_locations::{
-    AlertThrottle, HorizonRule, SpecialAlert, SpecialLocationRates, SpecialLocationRegistry,
+    AlertThrottle, HorizonRule, SpecialAlert, SpecialAssessment, SpecialLocationRates,
+    SpecialLocationRegistry,
 };
 use crate::monitor::voi_scheduler::VoiScheduler;
 use crate::monitor::voi_scheduler::pressure_order::PressureOrder;
@@ -3472,6 +3473,9 @@ struct MountTickResponse {
     device_id: Option<u64>,
 }
 
+/// Until a forecast notice is repeated while the forecast holds.
+const PREDICTIVE_WARNING_COOLDOWN: Duration = Duration::from_mins(5);
+
 /// Predictive warning cooldown key: a filesystem, or a mount path when the
 /// sample's device is unknown.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -3481,11 +3485,12 @@ enum PredictiveWarningKey {
 }
 
 impl PredictiveWarningKey {
+    fn new(mount: &Path, device_id: Option<u64>) -> Self {
+        device_id.map_or_else(|| Self::Path(mount.to_path_buf()), Self::Device)
+    }
+
     fn of(tick: &MountTickResponse) -> Self {
-        tick.device_id.map_or_else(
-            || Self::Path(tick.response.causing_mount.clone()),
-            Self::Device,
-        )
+        Self::new(&tick.response.causing_mount, tick.device_id)
     }
 
     fn device_id(&self) -> Option<u64> {
@@ -8385,10 +8390,11 @@ impl MonitoringDaemon {
         );
         self.shared_executor_config
             .set_scan_posture(mode.scan_aggressiveness);
-        self.cpu_budget.lock().set_pct(paced_pct(
+        let pct = paced_pct(
             self.config.telemetry.cpu_budget_pct,
             mode.scan_aggressiveness,
-        ));
+        );
+        self.cpu_budget.lock().set_pct(pct, Instant::now());
     }
 
     fn behavior_emergency_lacks_observation(&self) -> bool {
@@ -8601,7 +8607,7 @@ impl MonitoringDaemon {
     }
 
     /// Feed the process's CPU time to the budget, log the once-a-minute
-    /// deficit line, raise the Warning after five over-budget minutes, and
+    /// deficit line, raise the Warning when an excess lasts, and
     /// return how much longer this tick should sleep.
     fn observe_cpu_budget(&mut self, level: PressureLevel) -> Duration {
         let now = Instant::now();
@@ -8627,12 +8633,12 @@ impl MonitoringDaemon {
                 message,
             });
         }
-        if let Some(minutes) = tick.warn_after_minutes {
+        if let Some(excess) = tick.sustained_excess {
             self.notification_manager
                 .notify(&NotificationEvent::CpuBudgetExceeded {
-                    pct: snapshot.pct,
-                    used_pct_1m: snapshot.used_pct_1m,
-                    minutes,
+                    budget_pct: excess.budget_pct,
+                    used_pct: excess.used_pct,
+                    minutes: excess.minutes,
                 });
         }
         budget_yield
@@ -13105,6 +13111,40 @@ impl MonitoringDaemon {
         self.emit_reclaim_unavailable_on_mounts(unprotected, mounts, now);
     }
 
+    /// Why sbh can delete nothing on `mount`, and what the reader can do.
+    fn no_surface_reason(&self, mount: &Path) -> (String, &'static str) {
+        let code = IdleReason::NoSurface.as_str();
+        let pool_roots = self.fs_collector.mount_points().map_or_else(
+            |_| Vec::new(),
+            |mounts| roots_in_same_pool(mount, &self.config.scanner.root_paths, &mounts),
+        );
+        if pool_roots.is_empty() {
+            return (
+                format!(
+                    "no root_path, catalog root, cross_devices fallback or releasable ballast on \
+                     this device (idle_reason={code})"
+                ),
+                "add a scanner.root_path on this device, set \
+                 scanner.catalog_roots_on_pressured_device = true, or run `sbh ballast provision`",
+            );
+        }
+        let roots: Vec<_> = pool_roots
+            .iter()
+            .map(|root| root.display().to_string())
+            .collect();
+        (
+            format!(
+                "no root_path in this ZFS dataset; what sbh deletes under {} in the same pool \
+                 helps here too, unless a ZFS quota or reservation is in the way \
+                 (idle_reason={code})",
+                roots.join(", ")
+            ),
+            "nothing, unless a quota limits this dataset or one above it, or a reservation keeps \
+             what is freed elsewhere (`zfs get quota,refquota,reservation,refreservation`): then \
+             add a scanner.root_path in this dataset",
+        )
+    }
+
     fn emit_reclaim_unavailable_on_mounts(
         &mut self,
         unprotected: &HashMap<PathBuf, PressureLevel>,
@@ -13162,16 +13202,11 @@ impl MonitoringDaemon {
                 continue;
             }
             let level_name = format!("{level:?}").to_lowercase();
-            let reason = format!(
-                "no root_path, catalog root, cross_devices fallback or releasable ballast on \
-                 this device (idle_reason={})",
-                IdleReason::NoSurface.as_str()
-            );
+            let (reason, next) = self.no_surface_reason(&mount);
             if emit {
                 let message = format!(
                     "reclaim unavailable: pressure {level_name} on {} and nothing sbh can reclaim \
-                     there ({reason}). Next: add a scanner.root_path on this device, set \
-                     scanner.catalog_roots_on_pressured_device = true, or run `sbh ballast provision`",
+                     there ({reason}). Next: {next}",
                     mount.display()
                 );
                 eprintln!("[SBH-DAEMON] {message}");
@@ -13184,7 +13219,7 @@ impl MonitoringDaemon {
                 && self.notification_manager.notify_with_outcome(
                     &NotificationEvent::ReclaimUnavailable {
                         mount: mount.to_string_lossy().into_owned(),
-                        level: level_name,
+                        pressure: level_name,
                         reason,
                     },
                 ) == NotificationDispatchOutcome::Accepted
@@ -14633,7 +14668,7 @@ impl MonitoringDaemon {
         // cooldown. Expire old entries by time, so removed mounts cannot grow
         // the map indefinitely and threshold oscillations cannot cause spam.
         self.last_predictive_warning
-            .retain(|_, (_, at)| now.saturating_duration_since(*at) < Duration::from_mins(5));
+            .retain(|_, (_, at)| now.saturating_duration_since(*at) < PREDICTIVE_WARNING_COOLDOWN);
         // Aliases of one filesystem (bind mounts) share its forecast: warn
         // once per filesystem, at the most severe level any alias reached,
         // naming its shortest mount path.
@@ -14816,6 +14851,32 @@ impl MonitoringDaemon {
         self.special_locations = locations;
     }
 
+    /// Whether the notices about a special folder's disk already said all its
+    /// alert says (bd-uxq5): how little room is left in the pressure notice,
+    /// how soon it is full in the forecast. `/data/tmp` is mostly a folder on
+    /// `/`, so its alert usually follows theirs.
+    fn disk_notices_say_as_much(
+        &self,
+        sample: &FsStatsSample,
+        assessment: &SpecialAssessment,
+        level: PressureLevel,
+        now: Instant,
+    ) -> bool {
+        let mount = &sample.stats.mount_point;
+        let device = pressure_observation_device_id(sample, self.fs_collector.is_background());
+        let short_of_room = sample.stats.available_bytes < assessment.floor_bytes;
+        let forecast_sent = || {
+            self.last_predictive_warning
+                .get(&PredictiveWarningKey::new(mount, device))
+                .is_some_and(|(sent, at)| {
+                    *sent >= NotificationLevel::from_pressure(level)
+                        && now.saturating_duration_since(*at) < PREDICTIVE_WARNING_COOLDOWN
+                })
+        };
+        (!short_of_room || self.pressure_notifications.told_of(mount, device, level))
+            && (!assessment.filling_fast || forecast_sent())
+    }
+
     #[allow(clippy::too_many_lines)]
     fn check_special_locations(
         &mut self,
@@ -14953,17 +15014,19 @@ impl MonitoringDaemon {
                     _ if urgency >= 0.75 => PressureLevel::Orange,
                     _ => PressureLevel::Yellow,
                 };
+                // A notice that is left out stays due: the disk can recover
+                // while this alert goes on.
                 let (notify_from, mut notified) = special_episode_step(previous, pressure_level);
-                if let Some(from) = notify_from {
-                    let outcome = self.notification_manager.notify_special_pressure(
-                        &location.path,
-                        from,
-                        pressure_level,
-                        stats.free_pct(),
-                    );
-                    if outcome != NotificationDispatchOutcome::Accepted {
-                        notified = from;
-                    }
+                if let Some(from) = notify_from
+                    && (self.disk_notices_say_as_much(&sample, &assessment, pressure_level, now)
+                        || self.notification_manager.notify_special_pressure(
+                            &location.path,
+                            pressure_level,
+                            stats.free_pct(),
+                            &assessment.reason,
+                        ) != NotificationDispatchOutcome::Accepted)
+                {
+                    notified = from;
                 }
                 // An observed alert keeps the episode alive even when no
                 // channel accepts it. Only successful enqueues advance its
@@ -15483,10 +15546,11 @@ impl MonitoringDaemon {
                     self.reload_notification_config(&new_config.notifications);
                     {
                         let mut budget = self.cpu_budget.lock();
-                        budget.set_pct(paced_pct(
+                        let pct = paced_pct(
                             new_config.telemetry.cpu_budget_pct,
                             self.action_behavior_mode().scan_aggressiveness,
-                        ));
+                        );
+                        budget.set_pct(pct, Instant::now());
                         budget.set_burst_secs(new_config.telemetry.cpu_budget_burst_secs);
                     }
 
@@ -22336,7 +22400,7 @@ fn executor_thread_main(
                 .join(", ");
             let message = if report.items_deleted > 0 || report.items_failed > 0 {
                 format!(
-                    "executor kept {} candidate(s) of a batch ({reasons})",
+                    "executor skipped {} candidate(s) of a batch ({reasons})",
                     report.items_skipped,
                 )
             } else {
@@ -31906,8 +31970,11 @@ mod tests {
     /// host about half of the surveys are spoiled.
     #[cfg(unix)]
     fn with_a_complete_survey(scenario: impl Fn() -> bool) {
+        let complete = (0..20).find(|_| scenario());
+        // Shown when a test fails, and for all of them with `--nocapture`.
+        eprintln!("surveys spoiled before a complete one: {complete:?}");
         assert!(
-            (0..20).any(|_| scenario()),
+            complete.is_some(),
             "20 surveys of this host's processes in a row were spoiled"
         );
     }
@@ -32109,8 +32176,8 @@ mod tests {
         // An executor that cannot see every process keeps both.
         assert_eq!(idle.exists(), some_process_is_hidden());
         let log = std::fs::read_to_string(&daemon.config.paths.jsonl_log).unwrap();
-        let kept = "executor kept 1 candidate(s) of a batch (";
-        assert_eq!(log.contains(kept), !idle.exists(), "{log}");
+        let skipped = "executor skipped 1 candidate(s) of a batch (";
+        assert_eq!(log.contains(skipped), !idle.exists(), "{log}");
         true
     }
 
@@ -41445,7 +41512,7 @@ mod tests {
             .collect();
         let levels: Vec<_> = delivered
             .iter()
-            .map(|event| event["level"].as_str().unwrap())
+            .map(|event| event["pressure"].as_str().unwrap())
             .collect();
         assert_eq!(
             levels,
@@ -41576,6 +41643,81 @@ mod tests {
             1,
             "only a verified healthy observation can emit recovery"
         );
+    }
+
+    /// Six datasets of a server's pool were reported full with "nothing sbh
+    /// can reclaim", and the advice to add a root, while two others in that
+    /// pool had one (bd-t9gn). A dataset of another pool keeps both.
+    #[cfg(unix)]
+    #[test]
+    fn a_full_dataset_names_the_roots_sbh_cleans_in_the_same_pool() {
+        use crate::daemon::notifications::{FileConfig, NotificationConfig};
+        use crate::platform::pal::{MountPoint, PlatformPaths};
+
+        let mut fixture = RegretDaemonFixture::new();
+        let notifications = fixture.directory.path().join("pool-notifications.jsonl");
+        let daemon = &mut fixture.daemon;
+        let mounts = [
+            ("/pool/build", "tank/build"),
+            ("/pool/archive", "tank/archive"),
+            ("/other/archive", "vault/archive"),
+        ]
+        .map(|(path, device)| MountPoint {
+            path: PathBuf::from(path),
+            device: device.to_string(),
+            fs_type: "zfs".to_string(),
+            is_ram_backed: false,
+        });
+        daemon.fs_collector = FsStatsCollector::new(
+            Arc::new(MockPlatform::new(
+                mounts.to_vec(),
+                HashMap::new(),
+                MockPlatform::healthy().memory_info().unwrap(),
+                PlatformPaths::default(),
+            )),
+            Duration::ZERO,
+        );
+        daemon.config.scanner.root_paths = vec![PathBuf::from("/pool/build/ci")];
+        daemon.notification_manager = NotificationManager::from_config(&NotificationConfig {
+            channels: vec!["file".into()],
+            file: FileConfig {
+                path: notifications.clone(),
+            },
+            ..NotificationConfig::default()
+        });
+        let full = ["/other/archive", "/pool/archive"]
+            .map(|mount| (PathBuf::from(mount), PressureLevel::Critical));
+        daemon.uncovered_levels = HashMap::from(full);
+        let unprotected = daemon.uncovered_levels.clone();
+        daemon.emit_reclaim_unavailable(&unprotected, Instant::now());
+        assert!(daemon.notification_manager.drain(Duration::from_secs(2)));
+
+        let same_pool = "no root_path in this ZFS dataset; what sbh deletes under /pool/build/ci \
+                         in the same pool helps here too, unless a ZFS quota or reservation is in \
+                         the way (idle_reason=no_root_path_on_device)";
+        let reasons: Vec<Value> = std::fs::read_to_string(&notifications)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(reasons.len(), 2, "{reasons:?}");
+        assert_eq!(reasons[0]["mount"], "/other/archive");
+        assert!(
+            reasons[0]["reason"]
+                .as_str()
+                .is_some_and(|reason| reason.starts_with("no root_path, catalog root"))
+        );
+        assert_eq!(reasons[1]["mount"], "/pool/archive");
+        assert_eq!(reasons[1]["reason"], same_pool);
+
+        fixture.flush_logger();
+        let log = std::fs::read_to_string(fixture.directory.path().join("activity.jsonl")).unwrap();
+        let advice = |mount: &str| {
+            let line = log.lines().find(|line| line.contains(mount)).unwrap();
+            line.contains("add a scanner.root_path on this device")
+        };
+        assert!(advice("critical on /other/archive"));
+        assert!(!advice("critical on /pool/archive"));
     }
 
     #[cfg(unix)]
@@ -41761,15 +41903,10 @@ mod tests {
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
         assert_eq!(delivered.len(), 3, "{delivered:?}");
-        for (event, (from, to)) in delivered.iter().zip([
-            ("Green", "Yellow"),
-            ("Yellow", "Orange"),
-            ("Green", "Yellow"),
-        ]) {
-            assert_eq!(event["type"], "pressure_changed");
+        for (event, severity) in delivered.iter().zip(["warning", "orange", "warning"]) {
+            assert_eq!(event["type"], "special_location_alert");
             assert_eq!(event["mount"], special.to_string_lossy().as_ref());
-            assert_eq!(event["from"], from);
-            assert_eq!(event["to"], to);
+            assert_eq!(event["severity"], severity);
             assert_eq!(event["free_pct"], 10.0);
         }
         assert!(
@@ -41848,9 +41985,9 @@ mod tests {
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
         assert_eq!(events.len(), 3, "{events:?}");
-        assert_eq!(events[0]["type"], "pressure_changed");
+        assert_eq!(events[0]["type"], "special_location_alert");
         assert_eq!(events[0]["mount"], special.to_string_lossy().as_ref());
-        assert_eq!(events[0]["to"], "Red");
+        assert_eq!(events[0]["severity"], "red");
         assert_eq!(events[1]["type"], "swap_pressure_changed");
         assert_eq!(events[1]["swap_free_bytes"], 0);
         assert_eq!(events[2]["code"], "SBH-2010");
@@ -42227,8 +42364,7 @@ mod tests {
         assert_eq!(delivered.lines().count(), 3);
         for line in delivered.lines() {
             let event: Value = serde_json::from_str(line).unwrap();
-            assert_eq!(event["from"], "Green");
-            assert_eq!(event["to"], "Red");
+            assert_eq!(event["severity"], "red");
             assert_eq!(event["mount"], special.to_string_lossy().as_ref());
         }
     }
@@ -42318,7 +42454,130 @@ mod tests {
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
         assert_eq!(delivered.len(), 1, "{delivered:?}");
-        assert_eq!(delivered[0]["to"], "Red");
+        assert_eq!(delivered[0]["severity"], "red");
+        let said = delivered[0]["summary"].as_str().unwrap();
+        assert!(said.contains("% free, full in "), "{said}");
+    }
+
+    /// A daemon whose only special folder is its scan root.
+    #[cfg(unix)]
+    fn special_folder_fixture() -> RegretDaemonFixture {
+        let mut fixture = RegretDaemonFixture::new();
+        let daemon = &mut fixture.daemon;
+        daemon.config.pressure.prediction.enabled = false;
+        let notifications = &mut daemon.config.notifications;
+        notifications.enabled = true;
+        notifications.channels = vec!["file".into()];
+        notifications.file.path = fixture.directory.path().join("notices.jsonl");
+        notifications.min_notify_interval_secs = 0;
+        notifications.urgent_notify_interval_secs = 0;
+        daemon.notification_manager = NotificationManager::from_config(notifications);
+        daemon.special_locations = SpecialLocationRegistry::new(vec![SpecialLocation {
+            path: daemon.config.scanner.root_paths[0].clone(),
+            kind: SpecialKind::UserTmp,
+            buffer_pct: 15,
+            scan_interval: Duration::ZERO,
+            priority: 160,
+        }]);
+        fixture
+    }
+
+    /// One tick on a disk of 100 GiB. `forecast` is the severity of the last
+    /// forecast notice about it, and how many minutes ago it was sent.
+    /// Returns all that was said about the folder so far.
+    #[cfg(unix)]
+    fn special_folder_tick(
+        fixture: &mut RegretDaemonFixture,
+        free_gib: u64,
+        bytes_per_sec: f64,
+        forecast: Option<(NotificationLevel, u64)>,
+    ) -> Vec<String> {
+        let mount = fixture.directory.path();
+        let daemon = &mut fixture.daemon;
+        let special = daemon.config.scanner.root_paths[0].clone();
+        daemon.platform = Arc::new(
+            disk_pressure_platform(vec![disk_pressure_sample(
+                &mount.to_string_lossy(),
+                100 << 30,
+                free_gib << 30,
+            )])
+            .with_home(mount),
+        );
+        daemon.fs_collector =
+            FsStatsCollector::new(Arc::clone(&daemon.platform), Duration::from_mins(1));
+        daemon.check_pressure().unwrap();
+        daemon.report_pressure_changes(Instant::now());
+        let sample = daemon.fs_collector.collect_sample(&special).unwrap();
+        daemon.special_rates.forget(&special);
+        daemon.special_rates.begin_tick();
+        daemon.special_rates.record_mount(&sample, bytes_per_sec);
+        let key = PredictiveWarningKey::new(
+            &sample.stats.mount_point,
+            pressure_observation_device_id(&sample, false),
+        );
+        daemon.last_predictive_warning = forecast
+            .map(|(level, minutes_ago)| {
+                let ago = Duration::from_mins(minutes_ago);
+                (key, (level, Instant::now().checked_sub(ago).unwrap()))
+            })
+            .into_iter()
+            .collect();
+        let (scan_tx, scan_rx) = bounded(1);
+        daemon.check_special_locations(Some((&scan_tx, &scan_rx)));
+        assert!(scan_rx.try_recv().is_ok(), "without a notice as with one");
+        assert!(daemon.notification_manager.drain(Duration::from_secs(2)));
+        let about_the_folder = format!("Space in {}: ", special.display());
+        std::fs::read_to_string(&daemon.config.notifications.file.path)
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|notice| notice["type"] == "special_location_alert")
+            .map(|notice| {
+                let said = notice["summary"].as_str().unwrap();
+                said.strip_prefix(&about_the_folder).unwrap().to_owned()
+            })
+            .collect()
+    }
+
+    /// 61 of 66 such notices on 14 servers named `/tmp` or `/data/tmp` after a
+    /// notice for `/`, the same disk, had named a level at least as bad
+    /// (bd-uxq5). Ten of the 61 were still the first to say how soon it is
+    /// full.
+    #[cfg(unix)]
+    #[test]
+    fn a_special_folder_is_reported_only_for_what_its_disk_notices_left_out() {
+        use NotificationLevel::{Orange, Warning};
+
+        const RATE: f64 = 100_000_000.0;
+        let short_and_filling = "5.0% free, full in 54 s at 95 MiB/s, 5.0 GiB left, below the \
+                                 alert limit of 15.0 GiB";
+        let filling = "50.0% free, full in 9 min at 95 MiB/s";
+        for (free_gib, rate, forecast, said) in [
+            (5, 0.0, None, None),
+            (5, RATE, None, Some(short_and_filling)),
+            (5, RATE, Some((Warning, 0)), Some(short_and_filling)),
+            (5, RATE, Some((Orange, 4)), None),
+            (5, RATE, Some((Orange, 5)), Some(short_and_filling)),
+            (50, RATE, None, Some(filling)),
+            (50, RATE, Some((Warning, 0)), None),
+        ] {
+            let mut fixture = special_folder_fixture();
+            // Once, not once per tick.
+            for _ in 0..2 {
+                let notices = special_folder_tick(&mut fixture, free_gib, rate, forecast);
+                assert_eq!(
+                    notices,
+                    said.as_slice(),
+                    "{free_gib} GiB, {rate}, {forecast:?}"
+                );
+            }
+        }
+        // The forecast ends and the folder still fills up.
+        let mut fixture = special_folder_fixture();
+        for (forecast, said) in [(Some((Orange, 0)), &[][..]), (None, &[short_and_filling])] {
+            let notices = special_folder_tick(&mut fixture, 5, RATE, forecast);
+            assert_eq!(notices, said, "{forecast:?}");
+        }
     }
 
     #[cfg(unix)]
@@ -54820,7 +55079,7 @@ mod tests {
         assert_eq!(event.type_key(), "behavior_emergency");
         let summary = event.summary();
         assert!(summary.contains("memory=Critical"));
-        assert!(summary.contains("disk=Critical"));
+        assert!(summary.contains("disk or swap=Critical"));
         assert!(summary.contains("ReleaseFirst"));
     }
 

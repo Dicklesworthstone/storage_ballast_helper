@@ -113,6 +113,15 @@ pub enum NotificationEvent {
         mount: String,
         free_pct: f64,
     },
+    /// `/tmp`, `/data/tmp` or `/dev/shm` is short of room or filling up fast.
+    /// `severity` says how loud the alert is. It is no pressure level: a RAM
+    /// disk with 87 % free can be full in a few minutes.
+    SpecialLocationAlert {
+        severity: NotificationLevel,
+        mount: String,
+        free_pct: f64,
+        reason: String,
+    },
     /// Finite filesystem inode capacity, independently of free bytes.
     InodePressureChanged {
         from: String,
@@ -193,19 +202,22 @@ pub enum NotificationEvent {
         code: String,
         message: String,
     },
-    /// The daemon has been over its CPU budget (`telemetry.cpu_budget_pct`)
-    /// for `minutes` consecutive minutes.
+    /// The daemon used clearly more CPU than its budget
+    /// (`telemetry.cpu_budget_pct`) over the last `minutes`. Both percentages
+    /// are averages over them.
     CpuBudgetExceeded {
-        pct: u8,
-        used_pct_1m: f64,
+        budget_pct: f64,
+        used_pct: f64,
         minutes: u32,
     },
     /// A mount is under pressure and sbh has nothing to reclaim on it: no
     /// configured root, no catalog root, no cross-device fallback and no
     /// releasable ballast. Sent once per pressure epoch.
+    ///
+    /// Not `level`: the record around the event has that key already.
     ReclaimUnavailable {
         mount: String,
-        level: String,
+        pressure: String,
         reason: String,
     },
     /// The policy engine changed mode (promotion, demotion, fallback,
@@ -226,6 +238,8 @@ impl NotificationEvent {
             Self::DaemonStarted { .. }
             | Self::DaemonStopped { .. }
             | Self::BallastReplenished { .. } => NotificationLevel::Info,
+
+            Self::SpecialLocationAlert { severity, .. } => *severity,
 
             Self::PressureChanged { to, .. }
             | Self::InodePressureChanged { to, .. }
@@ -296,7 +310,7 @@ impl NotificationEvent {
 
             // The pressure level itself: Orange on an unprotected mount is
             // as loud as Orange anywhere.
-            Self::ReclaimUnavailable { level, .. } => match level.as_str() {
+            Self::ReclaimUnavailable { pressure, .. } => match pressure.as_str() {
                 "critical" => NotificationLevel::Critical,
                 "red" => NotificationLevel::Red,
                 "orange" => NotificationLevel::Orange,
@@ -310,6 +324,7 @@ impl NotificationEvent {
     pub fn type_key(&self) -> &'static str {
         match self {
             Self::PressureChanged { .. } => "pressure_changed",
+            Self::SpecialLocationAlert { .. } => "special_location_alert",
             Self::InodePressureChanged { .. } => "inode_pressure_changed",
             Self::SwapPressureChanged { .. } => "swap_pressure_changed",
             Self::UserQuotaPressureChanged { .. } => "user_quota_pressure_changed",
@@ -340,6 +355,7 @@ impl NotificationEvent {
     fn throttle_scope(&self) -> &str {
         match self {
             Self::PressureChanged { mount, .. }
+            | Self::SpecialLocationAlert { mount, .. }
             | Self::InodePressureChanged { mount, .. }
             | Self::UserQuotaPressureChanged { mount, .. }
             | Self::PredictiveWarning { mount, .. }
@@ -391,6 +407,12 @@ impl NotificationEvent {
                 mount,
                 free_pct,
             } => format!("Pressure {from} -> {to} on {mount} ({free_pct:.1}% free)"),
+            Self::SpecialLocationAlert {
+                mount,
+                free_pct,
+                reason,
+                ..
+            } => format!("Space in {mount}: {free_pct:.1}% free, {reason}"),
             Self::InodePressureChanged {
                 from,
                 to,
@@ -446,9 +468,10 @@ impl NotificationEvent {
                 items_deleted,
                 bytes_freed,
                 freed_basis,
-                mount,
+                ..
             } => format!(
-                "Cleaned {items_deleted} items on {mount} ({})",
+                "Cleaned {items_deleted} {} ({})",
+                if *items_deleted == 1 { "item" } else { "items" },
                 freed_basis.freed_phrase(*bytes_freed)
             ),
             Self::BallastReleased {
@@ -471,7 +494,7 @@ impl NotificationEvent {
                 action,
             } => {
                 format!(
-                    "Emergency pressure response from {source}: memory={memory_level} disk={disk_level} ({action})"
+                    "Emergency pressure response from {source}: memory={memory_level} disk or swap={disk_level} ({action})"
                 )
             }
             Self::DaemonStarted {
@@ -488,18 +511,20 @@ impl NotificationEvent {
             }
             Self::Error { code, message } => format!("[{code}] {message}"),
             Self::CpuBudgetExceeded {
-                pct,
-                used_pct_1m,
+                budget_pct,
+                used_pct,
                 minutes,
             } => format!(
-                "sbh daemon over its CPU budget for {minutes} min ({used_pct_1m:.1}% of a core used, budget {pct}%)"
+                "sbh daemon used {used_pct:.1}% of a core over the last {minutes} min, more than its CPU budget of {budget_pct:.1}%"
             ),
             Self::ReclaimUnavailable {
                 mount,
-                level,
+                pressure,
                 reason,
             } => {
-                format!("Pressure {level} on {mount} and nothing sbh can reclaim there ({reason})")
+                format!(
+                    "Pressure {pressure} on {mount} and nothing sbh can reclaim there ({reason})"
+                )
             }
             Self::PolicyTransition {
                 transition,
@@ -964,6 +989,9 @@ impl WebhookChannel {
         // Extract mount and free_pct from relevant events, or use defaults.
         let (mount, free_pct) = match event {
             NotificationEvent::PressureChanged {
+                mount, free_pct, ..
+            }
+            | NotificationEvent::SpecialLocationAlert {
                 mount, free_pct, ..
             }
             | NotificationEvent::InodePressureChanged {
@@ -1470,21 +1498,20 @@ impl NotificationManager {
         self.dispatch_at(event, Instant::now(), true, event.delivery_scope(device))
     }
 
-    /// Preserve the established pressure event on the wire. The horizon
-    /// monitor needs its own delivery identity even when its location is
-    /// also an ordinary mount with exactly the same pressure level.
+    /// The horizon monitor needs its own delivery identity even when its
+    /// location is also an ordinary mount with exactly the same pressure level.
     pub(super) fn notify_special_pressure(
         &mut self,
         path: &Path,
-        from: PressureLevel,
-        to: PressureLevel,
+        level: PressureLevel,
         free_pct: f64,
+        reason: &str,
     ) -> NotificationDispatchOutcome {
-        let event = NotificationEvent::PressureChanged {
-            from: format!("{from:?}"),
-            to: format!("{to:?}"),
+        let event = NotificationEvent::SpecialLocationAlert {
+            severity: NotificationLevel::from_pressure(level),
             mount: path.to_string_lossy().into_owned(),
             free_pct,
+            reason: reason.to_string(),
         };
         let key = (SPECIAL_LOCATION_ALERT_SCOPE, event.throttle_scope().into());
         self.dispatch_at(&event, Instant::now(), true, key)
@@ -2123,9 +2150,7 @@ mod tests {
             freed_basis: FreedBasis::Observed,
             mount: "/data".to_string(),
         };
-        let summary = event.summary();
-        assert!(summary.contains("5 items"));
-        assert!(summary.contains("(5.0 GB freed)"));
+        assert_eq!(event.summary(), "Cleaned 5 items (5.0 GB freed)");
         // On ext4 the figure is the allocated-size estimate, and says so.
         let estimated = NotificationEvent::CleanupCompleted {
             items_deleted: 5,
@@ -2152,7 +2177,7 @@ mod tests {
         let summary = event.summary();
         assert!(summary.contains("startup"));
         assert!(summary.contains("memory=Critical"));
-        assert!(summary.contains("disk=Critical"));
+        assert!(summary.contains("disk or swap=Critical"));
         assert!(summary.contains("ReleaseFirst"));
     }
 
@@ -2265,6 +2290,20 @@ mod tests {
         let content = fs::read_to_string(&path).unwrap();
         let lines: Vec<&str> = content.lines().collect();
         assert_eq!(lines.len(), 2);
+
+        // An event must not bring a key that the record around it has.
+        let record = ["\"ts\":", "\"level\":", "\"summary\":", "\"type\":"];
+        let no_surface = NotificationEvent::ReclaimUnavailable {
+            mount: "/pool".into(),
+            pressure: "red".into(),
+            reason: "no root".into(),
+        };
+        channel.send(&no_surface);
+        let content = fs::read_to_string(&path).unwrap();
+        let last = content.lines().last().unwrap();
+        for key in record {
+            assert_eq!(last.matches(key).count(), 1, "{key} in {last}");
+        }
 
         // Each line should be valid JSON.
         for line in &lines {
@@ -3148,19 +3187,14 @@ mod tests {
             // The ordinary alert reached the file queue only. A special
             // horizon at the same path and severity still owes both queues.
             assert_eq!(
-                manager.notify_special_pressure(
-                    mount,
-                    PressureLevel::Green,
-                    PressureLevel::Red,
-                    12.5
-                ),
+                manager.notify_special_pressure(mount, PressureLevel::Red, 87.4, "full in 17 min"),
                 NotificationDispatchOutcome::Unavailable
             );
             let special = take_notification(&queues[0]);
-            assert_eq!(special.type_key(), ordinary.type_key());
-            assert!(
-                matches!(special.as_ref(), NotificationEvent::PressureChanged { free_pct, .. }
-                if (*free_pct - 12.5).abs() < f64::EPSILON)
+            assert_eq!(special.level(), ordinary.level());
+            assert_eq!(
+                special.summary(),
+                "Space in /dev/shm: 87.4% free, full in 17 min"
             );
             manager.forget_pending(SPECIAL_LOCATION_ALERT_SCOPE, "/dev/shm");
 
@@ -3609,7 +3643,7 @@ mod tests {
             swap_event(),
             NotificationEvent::ReclaimUnavailable {
                 mount: "/unprotected".into(),
-                level: "critical".into(),
+                pressure: "critical".into(),
                 reason: "no reclaim surface".into(),
             },
         ];
@@ -3987,7 +4021,7 @@ mod tests {
             manager.notify_at(
                 &NotificationEvent::ReclaimUnavailable {
                     mount: mount.into(),
-                    level: "critical".into(),
+                    pressure: "critical".into(),
                     reason: "no reclaimable reserve".into(),
                 },
                 now,

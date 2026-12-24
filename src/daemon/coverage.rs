@@ -15,12 +15,12 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::BuildHasher;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::core::config::PressureConfig;
 use crate::monitor::pid::{PressureLevel, classify_level};
-use crate::platform::pal::{FsStats, MountPoint};
+use crate::platform::pal::{FsStats, MountPoint, find_mount};
 
 /// How often the daemon re-enumerates mounts for this check. Not every tick:
 /// 95328ba removed a per-tick statfs sweep of every mount.
@@ -115,6 +115,32 @@ pub fn watchable_mount(mount: &MountPoint) -> bool {
     !mount.is_ram_backed
         && !mount.fs_type.starts_with("fuse")
         && !NO_LOCAL_SPACE_FS_TYPES.contains(&mount.fs_type.as_str())
+}
+
+/// The scanner roots that lie in the ZFS pool of the volume at `volume`.
+///
+/// Each dataset is a filesystem of its own, so a root in one covers none of
+/// the others. They share the pool's free space though: what sbh deletes under
+/// these roots helps `volume` too, unless a quota on it, or on a dataset above
+/// it, is the limit.
+#[must_use]
+pub fn roots_in_same_pool(volume: &Path, roots: &[PathBuf], mounts: &[MountPoint]) -> Vec<PathBuf> {
+    let pool_at = |path: &Path| {
+        let owner = find_mount(path, mounts).filter(|owner| owner.fs_type == "zfs")?;
+        owner
+            .device
+            .split(['/', '@'])
+            .next()
+            .filter(|pool| !pool.is_empty())
+    };
+    let Some(pool) = pool_at(volume) else {
+        return Vec::new();
+    };
+    roots
+        .iter()
+        .filter(|root| pool_at(root) == Some(pool))
+        .cloned()
+        .collect()
 }
 
 /// A filesystem may have several usable aliases. A failed first alias must
@@ -471,7 +497,6 @@ mod tests {
             assert!(!is_kernel_pseudo_fs(fs), "{fs}");
         }
     }
-    use std::path::Path;
 
     const GIB: u64 = 1 << 30;
 
@@ -577,6 +602,46 @@ mod tests {
             !levels.contains_key(Path::new("/data/ssd")),
             "smaller than {UNCOVERED_MIN_TOTAL_BYTES} bytes"
         );
+    }
+
+    /// css on 2026-12-24: six datasets full with the pool, two others cleaned.
+    #[test]
+    fn a_root_in_another_dataset_of_the_pool_is_found_and_no_other() {
+        let mounts = [
+            mount("/", "/dev/nvme0n1p4", "ext4"),
+            mount("/data/ssd", "buildpool", "zfs"),
+            mount("/data/ssd/tmp", "buildpool/tmp", "zfs"),
+            mount("/data/ssd/build", "buildpool/build", "zfs"),
+            mount("/data/ssd/archive", "buildpool/archive", "zfs"),
+            mount("/data/ssd/snapshot", "buildpool@daily", "zfs"),
+            mount("/bulk/parked", "buildpool2/parked", "zfs"),
+            mount("/disk", "buildpool/tmp", "ext4"),
+            mount("/unnamed", "", "zfs"),
+            mount("/unnamed-too", "", "zfs"),
+        ];
+        let roots = [
+            "/data/tmp",
+            "/data/ssd/tmp",
+            "/data/ssd/build/ci",
+            "/unnamed",
+        ]
+        .map(PathBuf::from);
+        let in_pool = ["/data/ssd/tmp", "/data/ssd/build/ci"].map(PathBuf::from);
+        for (volume, expected) in [
+            ("/data/ssd/archive", &in_pool[..]),
+            ("/data/ssd", &in_pool[..]),
+            ("/data/ssd/snapshot", &in_pool[..]),
+            ("/bulk/parked", &[]),
+            ("/disk", &[]),
+            ("/unnamed-too", &[]),
+            ("/", &[]),
+        ] {
+            assert_eq!(
+                roots_in_same_pool(Path::new(volume), &roots, &mounts),
+                expected,
+                "{volume}"
+            );
+        }
     }
 
     #[test]
