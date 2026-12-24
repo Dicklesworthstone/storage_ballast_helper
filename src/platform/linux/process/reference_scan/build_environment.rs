@@ -3,7 +3,8 @@
 //! Environment and argv observations are independent: losing either must not
 //! erase positives from the other. Both the PAL scorer and native executor use
 //! this sweep. Its completeness is observation coverage, not an exhaustive
-//! resolver of configuration files, process mutations, or mount namespaces.
+//! resolver of configuration files or process mutations. A tool with mounts of
+//! its own names its directories by them; each is reported as sbh has it too.
 //! Raw argument/environment/configuration bytes are never logged.
 
 use std::io;
@@ -100,11 +101,17 @@ pub(super) fn sweep(proc: &impl ProcAccess, proc_root: &Path, limits: Limits) ->
         );
         // Read cwd before argv. If a slow read exhausts the deadline, retain
         // absolute paths already observed without starting another syscall.
+        let view = sweep.view(&process, pid);
         let cwd = if sweep.expired() {
             None
         } else {
             proc.link(&process.join("cwd")).ok()
         };
+        // The configuration files of a sandboxed build are where sbh has them.
+        let cwd = cwd.map(|cwd| {
+            let elsewhere = view.here(&cwd).next().filter(|_| !cwd.is_dir());
+            elsewhere.unwrap_or(cwd)
+        });
         let (argv, paths) = if matches!(tool, Tool::Go | Tool::Compiler) {
             // The shared invocation parser has no CLI destinations for these
             // families yet. Do not add a proc read that supplies no evidence.
@@ -193,6 +200,11 @@ pub(super) fn sweep(proc: &impl ProcAccess, proc_root: &Path, limits: Limits) ->
             // Keep attribution to every live process sharing a cache. The
             // resolver deduplicates within one invocation; the executor later
             // deduplicates paths, but the scorer still needs process identity.
+            for here in view.here(&path) {
+                if !result.push(pid, here) {
+                    break 'processes;
+                }
+            }
             if !result.push(pid, path) {
                 break 'processes;
             }

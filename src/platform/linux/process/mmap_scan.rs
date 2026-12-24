@@ -14,11 +14,13 @@ use std::io::{self, BufRead, BufReader, Read};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::{Arc, OnceLock, Weak, mpsc};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 
+use super::mount_views::MountViews;
 use super::thread_group::{self, ThreadState};
 use super::{OPEN_FILES_MAX_PIDS, OPEN_FILES_SCAN_BUDGET, PROC_ROOT, pid_from_proc_entry_name};
 use crate::core::errors::{Result, SbhError};
@@ -342,6 +344,7 @@ struct Sweep<'a, A> {
     bytes: usize,
     lines: usize,
     resolved: HashMap<PathBuf, PathBuf>,
+    views: MountViews,
     snapshot: Snapshot,
 }
 
@@ -354,6 +357,7 @@ impl<'a, A: Access> Sweep<'a, A> {
             bytes: 0,
             lines: 0,
             resolved: HashMap::new(),
+            views: MountViews::default(),
             snapshot: Snapshot::default(),
         }
     }
@@ -429,6 +433,11 @@ impl<'a, A: Access> Sweep<'a, A> {
                 return;
             }
         };
+        let view = self.views.of(&process).unwrap_or_else(|error| {
+            self.snapshot
+                .fail(format!("PID {pid} mounts unavailable: {error}"));
+            Rc::default()
+        });
         let cap = self
             .limits
             .bytes_per_pid
@@ -484,7 +493,10 @@ impl<'a, A: Access> Sweep<'a, A> {
             self.lines += 1;
             match parse_row(pid, &line) {
                 Ok(Some(region)) => {
-                    for path in path_spellings(&region.path) {
+                    let mut paths = path_spellings(&region.path);
+                    let here: Vec<_> = paths.iter().flat_map(|path| view.here(path)).collect();
+                    paths.extend(here);
+                    for path in paths {
                         if self.snapshot.regions.len() >= self.limits.regions {
                             self.snapshot.fail("mapped-region result limit exceeded");
                             break;

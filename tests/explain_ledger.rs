@@ -2640,3 +2640,95 @@ fn clean_refuses_every_candidate_when_other_users_are_hidden() {
     }
     assert!(target.exists(), "a dry run deletes nothing");
 }
+
+/// bd-huh7: a program with mounts of its own (a sandbox, a container) shows in
+/// `/proc` the paths that it has itself. Whatever it uses must stay all the same.
+#[cfg(target_os = "linux")]
+#[test]
+fn clean_keeps_what_a_process_uses_under_a_mount_of_its_own() {
+    use std::io::Read as _;
+
+    if !nix::unistd::geteuid().is_root() || !common::sees_every_process() {
+        eprintln!("skipped: only root can mount and see every process");
+        return;
+    }
+    let dir = scratch();
+    let config = explain_config(dir.path(), "");
+    let root = dir.path().join("root");
+    let inside = dir.path().join("inside");
+    fs::create_dir(&inside).unwrap();
+    let maps = fs::read_to_string("/proc/self/maps").unwrap();
+    let library = maps
+        .split_whitespace()
+        .find(|word| word.contains("/libgcc_s.so"))
+        .unwrap();
+
+    // Each runs with the target mounted at "$0", waits for its input, and has
+    // the target's real path nowhere: not in its arguments, not in its environment.
+    let uses = [
+        ("folder", r#"cd "$0"; echo; read x"#),
+        (
+            "file",
+            r#"exec 3<"$0/debug/deps/libfixture.rlib"; echo; read x"#,
+        ),
+        ("program", r#"exec "$0/debug/fixture" -c "echo; read x""#),
+        (
+            "library",
+            r#"LD_PRELOAD="$0/debug/fixture.so" exec bash -c "echo; read x""#,
+        ),
+        (
+            "build",
+            r#"CARGO_TARGET_DIR="$0" exec bash -c "printf cargo >/proc/\$\$/comm; echo; read x""#,
+        ),
+    ];
+    let mut running = uses.map(|(name, command)| {
+        let target = definite_target(&root.join(name), Duration::from_hours(48), 256 * 1024);
+        for (from, to) in [
+            ("/bin/bash", "debug/fixture"),
+            (library, "debug/fixture.so"),
+        ] {
+            // Not by this process: a fork of another test could hold the file
+            // open for writing, and then nobody can run it.
+            let copied = Command::new("cp").arg(from).arg(target.join(to)).status();
+            assert!(copied.unwrap().success());
+        }
+        let idle = SystemTime::now() - Duration::from_hours(48);
+        set_mtime_recursive(&target, filetime::FileTime::from_system_time(idle));
+        let mut process = Command::new("unshare")
+            .args(["--mount", "--propagation", "private", "--", "bash", "-c"])
+            .arg(r#"mount --bind "$1" "$2" && exec bash -c "$3" "$2""#)
+            .arg("bash")
+            .args([&target, &inside])
+            .arg(command)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let ready = process.stdout.as_mut().unwrap().read_exact(&mut [0]);
+        ready.unwrap_or_else(|error| panic!("{name}: {error}"));
+        (name, target, process)
+    });
+
+    let clean = || {
+        let root = root.to_str().unwrap();
+        let args = ["--json", "clean", "--yes", "--no-quarantine"];
+        let output = sbh(&config, &[&args[..], &["--min-score", "0", root]].concat());
+        assert!(output.status.success(), "{output:?}");
+        stdout_json(&output)
+    };
+    let report = clean();
+    let kept = running
+        .each_ref()
+        .map(|(name, target, _)| (*name, target.exists()));
+    assert_eq!(kept, uses.map(|(name, _)| (name, true)), "{report}");
+
+    for (_, _, process) in &mut running {
+        drop(process.stdin.take());
+        process.wait().unwrap();
+    }
+    let report = clean();
+    let kept = running
+        .each_ref()
+        .map(|(name, target, _)| (*name, target.exists()));
+    assert_eq!(kept, uses.map(|(name, _)| (name, false)), "{report}");
+}

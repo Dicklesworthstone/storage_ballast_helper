@@ -12,8 +12,10 @@ use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use super::mount_views::{MountViews, View};
 use super::thread_group::{self, ThreadState};
 use super::{
     OPEN_FILES_MAX_PIDS, OPEN_FILES_SCAN_BUDGET, PROC_ROOT, open_file_kind_for_fd,
@@ -140,6 +142,8 @@ struct Sweep<'a, P> {
     /// Bound socket paths by inode, read once, when the first socket
     /// descriptor is seen.
     unix_sockets: Option<unix_sockets::Table>,
+    /// Where sbh finds the files of a process with mounts of its own.
+    views: MountViews,
 }
 
 impl<'a, P: ProcAccess> Sweep<'a, P> {
@@ -153,7 +157,17 @@ impl<'a, P: ProcAccess> Sweep<'a, P> {
             descriptor_limit: None,
             unproven: None,
             unix_sockets: None,
+            views: MountViews::default(),
         }
+    }
+
+    /// The paths of `process` as sbh has them. Without its mount table they
+    /// could be anywhere.
+    fn view(&mut self, process: &Path, pid: i32) -> Rc<View> {
+        self.views.of(process).unwrap_or_else(|_| {
+            self.mark_unproven(pid);
+            Rc::default()
+        })
     }
 
     fn comm(&self, proc_root: &Path, pid: i32) -> String {
@@ -300,6 +314,7 @@ impl<'a, P: ProcAccess> Sweep<'a, P> {
     /// Shared coverage and budget enforcement for annotated PAL results and
     /// the executor's path-only sweep. The latter does not stat each target,
     /// read fdinfo, or resolve every process path before root filtering.
+    /// A file that sbh has under another path is visited under both.
     fn fd_targets(
         &mut self,
         proc_root: &Path,
@@ -320,6 +335,7 @@ impl<'a, P: ProcAccess> Sweep<'a, P> {
                 return;
             }
         };
+        let view = self.view(&process, pid);
         for (seen, entry) in entries.enumerate() {
             let cap = if seen >= self.limits.per_pid {
                 Some(self.limits.per_pid)
@@ -366,6 +382,9 @@ impl<'a, P: ProcAccess> Sweep<'a, P> {
                 if let Some(bound) =
                     socket_inode(&target).and_then(|inode| self.unix_socket_path(proc_root, inode))
                 {
+                    for here in view.here(&bound) {
+                        visit(&process, fd, &fd_path, here);
+                    }
                     visit(&process, fd, &fd_path, bound);
                 } else if !pseudo_target(&target)
                     || (target
@@ -380,6 +399,9 @@ impl<'a, P: ProcAccess> Sweep<'a, P> {
                     self.mark_unproven(pid);
                 }
                 continue;
+            }
+            for here in view.here(&target) {
+                visit(&process, fd, &fd_path, here);
             }
             visit(&process, fd, &fd_path, target);
             if self.expired() {
@@ -413,10 +435,17 @@ impl<'a, P: ProcAccess> Sweep<'a, P> {
             self.mark_unproven(pid);
             return;
         }
-        let executable = resolve_absolute_path(&target);
-        if !roots.iter().any(|root| executable.starts_with(root)) {
+        let view = self.view(&process, pid);
+        let mut executables: Vec<_> = view
+            .here(&target)
+            .chain(std::iter::once(target.clone()))
+            .map(|path| resolve_absolute_path(&path))
+            .filter(|path| roots.iter().any(|root| path.starts_with(root)))
+            .collect();
+        executables.dedup();
+        let Some(executable) = executables.first() else {
             return;
-        }
+        };
 
         // Discover the executable BEFORE optional display metadata. A missing,
         // denied, invalid-byte or oversized comm cannot erase this reference.
@@ -439,10 +468,10 @@ impl<'a, P: ProcAccess> Sweep<'a, P> {
         // This query supplies reference evidence. General process statistics
         // remain available through process_list; fetching command lines and
         // accounting for every visible PID is not required to protect a path.
-        out.push(ProcessInfo {
+        out.extend(executables.into_iter().map(|executable| ProcessInfo {
             pid,
             parent_pid: None,
-            name,
+            name: name.clone(),
             command_line: Vec::new(),
             executable: Some(executable),
             cwd: None,
@@ -451,7 +480,7 @@ impl<'a, P: ProcAccess> Sweep<'a, P> {
             resident_memory_bytes: None,
             cpu_user_micros: None,
             cpu_system_micros: None,
-        });
+        }));
     }
 
     fn no_user_executable(&mut self, process: &Path, pid: i32) -> bool {
@@ -566,7 +595,7 @@ const EXIT_SETTLE: [Duration; 3] = [
     Duration::from_millis(50),
 ];
 
-fn read_proc_bytes(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
+pub(super) fn read_proc_bytes(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
     use std::io::Read as _;
     use std::os::unix::fs::OpenOptionsExt as _;
 
@@ -603,7 +632,7 @@ fn stat_has_no_user_executable(raw: &[u8], pid: i32) -> bool {
         })
 }
 
-fn disappeared(error: &io::Error) -> bool {
+pub(super) fn disappeared(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ESRCH)
 }
 
@@ -645,7 +674,7 @@ fn pseudo_target(path: &Path) -> bool {
 
 /// One bounded path-only sweep for native cleanup preflight. Coverage has the
 /// same meaning as open_files(), including partial positives on access errors.
-/// At most two path spellings are retained per inspected descriptor.
+/// Two spellings are retained of each path that an inspected descriptor has.
 pub(super) fn open_targets() -> Result<(Vec<PathBuf>, bool)> {
     open_targets_with(&NativeProc, Path::new(PROC_ROOT), Limits::default())
 }
@@ -684,9 +713,15 @@ fn open_targets_with(
         // open at this instant (bd-d1kt): rustc compiles a registry crate
         // from that crate's source directory.
         if !own {
+            let process = proc_root.join(pid.to_string());
             // Not through `proc.link`: the sweep's descriptor bounds count links.
-            match fs::read_link(proc_root.join(pid.to_string()).join("cwd")) {
-                Ok(cwd) => add_target_spellings(&mut targets, cwd),
+            match fs::read_link(process.join("cwd")) {
+                Ok(cwd) => {
+                    for here in sweep.view(&process, pid).here(&cwd) {
+                        add_target_spellings(&mut targets, here);
+                    }
+                    add_target_spellings(&mut targets, cwd);
+                }
                 Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
                     refused += 1;
                     denied.get_or_insert(UnreadableProcess {

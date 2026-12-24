@@ -25,6 +25,7 @@ const PROC_STAT: &str = "/proc/stat";
 
 mod deleted_open;
 mod mmap_scan;
+mod mount_views;
 mod reference_scan;
 mod thread_group;
 
@@ -261,12 +262,15 @@ fn read_processes(with_command_lines: bool) -> Result<Vec<ProcessInfo>> {
         .ok()
         .and_then(|raw| parse_proc_boot_time_unix_ms(&raw).ok());
     let mut processes = Vec::new();
+    let mut views = mount_views::MountViews::default();
 
     for pid in proc_pids()? {
         if pid <= 0 || pid == current_pid {
             continue;
         }
-        if let Some(process) = process_info_for_pid(pid, boot_time_unix_ms, with_command_lines) {
+        if let Some(process) =
+            process_info_for_pid(pid, boot_time_unix_ms, with_command_lines, &mut views)
+        {
             processes.push(process);
         }
     }
@@ -401,6 +405,7 @@ fn process_info_for_pid(
     pid: i32,
     boot_time_unix_ms: Option<i64>,
     with_command_line: bool,
+    views: &mut mount_views::MountViews,
 ) -> Option<ProcessInfo> {
     let proc_path = pid_proc_path(pid);
     let name = fs::read_to_string(proc_path.join("comm"))
@@ -430,7 +435,7 @@ fn process_info_for_pid(
             Vec::new()
         },
         executable: fs::read_link(proc_path.join("exe")).ok(),
-        cwd: fs::read_link(proc_path.join("cwd")).ok(),
+        cwd: working_directory(&proc_path, views),
         start_time_unix_ms: stat
             .as_deref()
             .zip(boot_time_unix_ms)
@@ -446,6 +451,22 @@ fn process_info_for_pid(
         cpu_user_micros: cpu.map(|times| times.user_micros),
         cpu_system_micros: cpu.map(|times| times.system_micros),
     })
+}
+
+/// Where a process works, as sbh has it. The path that `/proc` shows stays when
+/// it leads there too, and when there is no other.
+fn working_directory(proc_path: &Path, views: &mut mount_views::MountViews) -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let link = proc_path.join("cwd");
+    let shown = fs::read_link(&link).ok()?;
+    let view = views.of(proc_path).unwrap_or_default();
+    let Some(here) = view.here(&shown).next() else {
+        return Some(shown);
+    };
+    let id = |path: &Path| fs::metadata(path).map(|meta| (meta.dev(), meta.ino())).ok();
+    let leads_there = id(&shown).is_some_and(|shown| Some(shown) == id(&link));
+    Some(if leads_there { shown } else { here })
 }
 
 fn read_command_line(proc_path: &std::path::Path) -> Vec<String> {

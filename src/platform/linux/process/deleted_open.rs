@@ -1012,7 +1012,7 @@ fn parse_mountinfo(raw: &[u8], deadline: Instant) -> io::Result<MountTable> {
     Ok(mounts)
 }
 
-fn unescape_mount_point(raw: &[u8]) -> io::Result<Vec<u8>> {
+pub(super) fn unescape_mount_point(raw: &[u8]) -> io::Result<Vec<u8>> {
     let mut out = Vec::with_capacity(raw.len());
     let mut offset = 0;
     while offset < raw.len() {
