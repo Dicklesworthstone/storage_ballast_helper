@@ -747,8 +747,10 @@ impl DiscoveryProgress {
             )
             .is_none()
         {
+            // Only the folder being read is lost. The waiting ones are
+            // verified when their turn comes. Dropping them ended the cycle
+            // early, each time at the cost of the same folders at its end.
             self.stack.clear();
-            self.deeper_queue.clear();
             self.next = None;
             return;
         }
@@ -765,12 +767,8 @@ impl DiscoveryProgress {
         if let Some(index) = invalid {
             let invalidated_path = self.stack[index].path.clone();
             self.stack.truncate(index);
-            if index == 0 {
-                self.deeper_queue.clear();
-            } else {
-                self.deeper_queue
-                    .retain(|queued| !queued.starts_with(&invalidated_path));
-            }
+            self.deeper_queue
+                .retain(|queued| !queued.starts_with(&invalidated_path));
             self.next = None;
         }
         if let Some(next) = self.next.as_deref()
@@ -2925,6 +2923,57 @@ pub(super) mod tests {
                 DiscoveryLimits::default(),
             ));
             assert!(found.is_empty(), "old reader crossed the new {marker}");
+        }
+    }
+
+    #[test]
+    fn a_folder_lost_while_it_is_read_leaves_the_waiting_ones_in_the_cycle() {
+        for protect in [false, true] {
+            let (_temp, root) = scratch_root();
+            let sessions: Vec<_> = (0..6)
+                .map(|index| root.join(format!("project/session-{index}")))
+                .collect();
+            for session in &sessions {
+                cargo_target(&session.join("scratchpad/target"));
+            }
+            let identity = current_identity(&root).unwrap();
+            let one_entry = DiscoveryLimits {
+                entries: 1,
+                ..DiscoveryLimits::default()
+            };
+            let mut progress = DiscoveryProgress::default();
+            let mut found = Vec::new();
+            let mut lost: Option<PathBuf> = None;
+            let mut complete = false;
+            for _ in 0..200 {
+                complete = progress.discover(&root, identity, &[], &mut found, one_entry);
+                if complete {
+                    break;
+                }
+                // The first session that is read with the others waiting.
+                if lost.is_none()
+                    && let Some(first) = progress.stack.first()
+                    && first.path != root
+                {
+                    let session = first.path.clone();
+                    assert_eq!(progress.deeper_queue.len(), sessions.len() - 1);
+                    if protect {
+                        fs::write(session.join(MARKER_FILENAME), b"keep").unwrap();
+                    } else {
+                        fs::rename(&session, root.with_file_name("moved-session")).unwrap();
+                    }
+                    lost = Some(session);
+                }
+            }
+            assert!(complete, "protect={protect}");
+            let lost = lost.expect("a session must be read across two turns");
+            let expected: std::collections::BTreeSet<_> = sessions
+                .iter()
+                .filter(|session| **session != lost)
+                .map(|session| session.join("scratchpad/target"))
+                .collect();
+            let found: std::collections::BTreeSet<_> = found.into_iter().collect();
+            assert_eq!(found, expected, "protect={protect}");
         }
     }
 

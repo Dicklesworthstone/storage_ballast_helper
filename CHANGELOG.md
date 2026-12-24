@@ -61,6 +61,12 @@ Versions with published GitHub Release assets are marked **[release]**. Versions
   (bd-w4lk). It did so again for each folder it visited and for each of that
   folder's parents. On a Mac with 13 excluded paths that was 73% of its file
   system calls, and no search of the agents' scratch folder ended in three hours.
+- **The same search no longer stops early when a folder disappears under it**
+  (bd-w4lk). It then dropped every folder still waiting, reported a complete
+  search and began again at the start, so folders late in the order could wait
+  for days. On that Mac searches ended after 40 minutes where a full one takes
+  about five hours, and 126 idle targets, 72 GB, waited on a disk with less
+  than 1% free.
 
 ## v0.9.11 **[release]**
 
