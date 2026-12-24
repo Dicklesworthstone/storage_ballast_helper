@@ -70,10 +70,16 @@ pub(crate) fn socket_test_dir() -> tempfile::TempDir {
 ///
 /// Nor may it sit below a quarantine store of the host's own daemon: stores of
 /// parent directories count, and root's entries are unreadable to an ordinary
-/// user (25 lib and CLI tests failed that way on trj, 2026-12-23).
+/// user (25 lib and CLI tests failed that way on trj, 2026-12-23). On two
+/// workers all the usual places have one, so `/mnt` is the last (bd-a1fo).
 #[cfg(test)]
 pub(crate) fn tempdir_outside_git() -> tempfile::TempDir {
-    let candidates = [std::env::temp_dir(), "/tmp".into(), "/var/tmp".into()];
+    let candidates = [
+        std::env::temp_dir(),
+        "/tmp".into(),
+        "/var/tmp".into(),
+        "/mnt".into(),
+    ];
     let base = candidates.iter().find(|base| {
         !scanner::deletion::is_hardcoded_source_tree(&base.join("fixture"))
             && !base

@@ -29320,7 +29320,12 @@ daemon_rss_hard_limit_bytes = 524288000 # raised once already
     /// `sbh emergency` also looks into the stores of parent directories, and
     /// root's entries there are unreadable to an ordinary user.
     fn tempdir_below_no_store() -> TempDir {
-        let candidates = [std::env::temp_dir(), "/tmp".into(), "/var/tmp".into()];
+        let candidates = [
+            std::env::temp_dir(),
+            "/tmp".into(),
+            "/var/tmp".into(),
+            "/mnt".into(),
+        ];
         let base = candidates.iter().find(|base| {
             !base
                 .ancestors()

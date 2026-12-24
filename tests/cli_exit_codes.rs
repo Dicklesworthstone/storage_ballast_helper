@@ -56,7 +56,12 @@ fn disk_tempdir() -> tempfile::TempDir {
 /// on trj root's lie in `/tmp` and above the rch mirror that holds `TMPDIR`, and
 /// an ordinary user cannot read their entries (bd-a1fo).
 fn tempdir_below_no_store() -> tempfile::TempDir {
-    let bases = [std::env::temp_dir(), "/tmp".into(), "/var/tmp".into()];
+    let bases = [
+        std::env::temp_dir(),
+        "/tmp".into(),
+        "/var/tmp".into(),
+        "/mnt".into(),
+    ];
     let base = bases.iter().find(|base| {
         !base
             .ancestors()
