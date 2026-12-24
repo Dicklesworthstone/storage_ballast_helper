@@ -1594,6 +1594,8 @@ A Next.js build (`.next`) goes after <!-- claim:constants.scoring.NEXT_BUILD_IDL
 
 sbh cannot see a web server that hands out the files of a `.next` by itself, since it opens each only for a moment. On macOS it cannot see `next start DIR` from another folder either. `sbh protect` keeps such a build.
 
+One of cargo's download stores (`registry/cache`, `registry/src`, `registry/index`, `git/checkouts` or `git/db` in a cargo home) goes only when cargo has not used that home for <!-- claim:constants.scoring.CARGO_STORE_IDLE_DAYS -->7<!-- /claim --> days, at every pressure level. Builds only read a filled store, so sbh goes by the note that cargo keeps of its last use (`.global-cache` in the cargo home). Where an old cargo wrote none, the newest write in the store counts. A store under 1 MiB stays.
+
 #### macOS User-Named Trash Directories
 
 In volatile temporary roots such as `/tmp` and `/private/tmp`, `sbh` recognizes immediate children named `trash`, `trashed`, or `*-trash-*` as `user-named-trash` candidates. These names are ambiguous by design, so they are never auto-promoted straight to deletion; high-pressure scoring can only place them in **Review** unless another hard veto applies.

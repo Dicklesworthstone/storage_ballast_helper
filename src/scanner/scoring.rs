@@ -16,8 +16,9 @@ use crate::platform::cleanup_catalog::{CleanupConfidence, CleanupRule, ReclaimCo
 use crate::platform::types::{SacredPath, SacredPathSource};
 use crate::platform::{linux, macos};
 use crate::scanner::patterns::{
-    ArtifactCategory, ArtifactClassification, StructuralSignals, is_cargo_registry_internal_path,
-    is_obvious_build_artifact_basename, is_uv_cache_internal_path, within_protected_swiftpm_store,
+    ArtifactCategory, ArtifactClassification, StructuralSignals, is_cargo_cache_store,
+    is_cargo_registry_internal_path, is_obvious_build_artifact_basename, is_uv_cache_internal_path,
+    within_protected_swiftpm_store,
 };
 use crate::scanner::protection::{
     SacredOverlap, SacredOverlapKind, StowawayScanConfig, find_sacred_overlaps_with_config,
@@ -1076,6 +1077,7 @@ impl ScoringEngine {
         named_scratch_veto_reason(input)
             .or_else(|| node_modules_veto_reason(input))
             .or_else(|| build_output_veto_reason(input))
+            .or_else(|| cargo_store_veto_reason(input))
     }
 
     fn vetoed(&self, input: &CandidateInput, reason: Cow<'static, str>) -> CandidacyScore {
@@ -1786,6 +1788,40 @@ fn is_tiny_tree(input: &CandidateInput) -> bool {
             let tree = crate::scanner::walker::replay_opaque_tree_probe(&input.path, &meta, false);
             tree.complete && tree.allocated_bytes < SMALLEST_REBUILDABLE_BYTES
         })
+}
+
+/// Idle days before a cargo download store goes, at every pressure. Cargo's own
+/// cleanup waits one month for sources and three for downloads.
+pub(crate) const CARGO_STORE_IDLE_DAYS: u64 = 7;
+
+/// Refuses a cargo download store in use, or one too small to matter.
+///
+/// Builds only read a filled store, so its write times say nothing about its
+/// use. Cargo notes the last use in `.global-cache`, at the top of its home;
+/// older versions do not, and then the newest write has to do. Without the
+/// limits the same 0.6 to 2.4 MB went and came back 17 times on one build
+/// server (bd-3vib).
+fn cargo_store_veto_reason(input: &CandidateInput) -> Option<Cow<'static, str>> {
+    if !is_cargo_cache_store(&input.path) {
+        return None;
+    }
+    let noted = input
+        .path
+        .ancestors()
+        .nth(2)
+        .and_then(|home| home.join(".global-cache").symlink_metadata().ok())
+        .and_then(|meta| meta.modified().ok())
+        .map(|used| used.elapsed().unwrap_or(Duration::ZERO));
+    let unused = noted.unwrap_or(input.age);
+    if unused < Duration::from_hours(CARGO_STORE_IDLE_DAYS * 24) {
+        return Some(Cow::Owned(format!(
+            "cargo download store: last used {}s ago, needs {CARGO_STORE_IDLE_DAYS} days",
+            unused.as_secs()
+        )));
+    }
+    is_tiny_tree(input).then_some(Cow::Borrowed(
+        "cargo download store too small to be worth fetching again",
+    ))
 }
 
 /// Refuses build output that must stay, or that is too small to matter.
@@ -3519,6 +3555,60 @@ mod tests {
                     size_bytes: 2 << 20,
                     age: Duration::from_hours(hours),
                     classification: classification(0.94, ArtifactCategory::BuildOutput),
+                    signals: StructuralSignals::default(),
+                    active_references: ActiveReferenceSummary::default(),
+                    is_open: false,
+                    excluded: false,
+                },
+                1.0,
+            );
+            match (score.veto_reason.as_deref(), reason) {
+                (None, None) => {
+                    assert_eq!(score.decision.action, DecisionAction::Delete, "{case:?}");
+                }
+                (Some(kept), Some(reason)) => {
+                    assert!(kept.starts_with(reason), "{case:?}: {kept}");
+                }
+                (kept, _) => panic!("{case:?}: {kept:?}"),
+            }
+        }
+    }
+
+    /// Cargo only reads a filled store. One that builds used every day looked
+    /// as old as its last download and went (bd-3vib).
+    #[test]
+    fn a_cargo_store_goes_a_week_after_cargo_last_used_it() {
+        let used = Some("cargo download store: last used");
+        let small = Some("cargo download store too small");
+        // Hours since cargo noted a use, hours since the last write, and MiB.
+        let cases = [
+            ("registry/src", Some(1), 900, 2, used),
+            ("registry/cache", Some(167), 900, 2, used),
+            ("registry/index", Some(169), 900, 2, None),
+            ("git/db", Some(169), 1, 2, None),
+            ("git/checkouts", None, 167, 2, used),
+            ("git/checkouts", None, 169, 2, None),
+            ("registry/src", Some(169), 900, 0, small),
+        ];
+        let tmp = tempfile::tempdir_in("/tmp").unwrap();
+        for (index, case) in cases.into_iter().enumerate() {
+            let (folder, noted, written, mebibytes, reason) = case;
+            let home = tmp.path().join(index.to_string()).join(".cargo");
+            let path = home.join(folder);
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(path.join("a"), vec![b'x'; mebibytes << 20]).unwrap();
+            if let Some(hours) = noted {
+                std::fs::File::create(home.join(".global-cache"))
+                    .unwrap()
+                    .set_modified(std::time::SystemTime::now() - Duration::from_hours(hours))
+                    .unwrap();
+            }
+            let score = default_engine().score_candidate(
+                &CandidateInput {
+                    path,
+                    size_bytes: u64::try_from(mebibytes).unwrap() << 20,
+                    age: Duration::from_hours(written),
+                    classification: classification(0.92, ArtifactCategory::CacheDir),
                     signals: StructuralSignals::default(),
                     active_references: ActiveReferenceSummary::default(),
                     is_open: false,

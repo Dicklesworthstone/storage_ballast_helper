@@ -6,6 +6,7 @@ mod common;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, SystemTime};
 
 use serde_json::{Value, json};
 
@@ -35,11 +36,18 @@ fn git(path: &Path, arguments: &[&str]) -> String {
 }
 
 struct Cache {
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     home: PathBuf,
     store: PathBuf,
     checkout: PathBuf,
     database: PathBuf,
+}
+
+/// Dates the note cargo keeps of its last use of a home.
+fn last_use(home: &Path, hours_ago: u64) {
+    fs::File::create(home.join(".global-cache"))
+        .unwrap()
+        .set_modified(SystemTime::now() - Duration::from_hours(hours_ago))
+        .unwrap();
 }
 
 fn cache(base: &Path, workspace: &Path, name: &str) -> Cache {
@@ -52,7 +60,8 @@ fn cache(base: &Path, workspace: &Path, name: &str) -> Cache {
     .unwrap();
     fs::write(seed.join("src/lib.rs"), b"pub fn dependency() {}\n").unwrap();
     fs::write(seed.join(".gitattributes"), b"src/lib.rs filter=proof\n").unwrap();
-    fs::write(seed.join("exclusive.bin"), vec![19; 262_144]).unwrap();
+    // More than the 1 MiB under which a store stays.
+    fs::write(seed.join("exclusive.bin"), vec![19; 1_310_720]).unwrap();
     fs::write(
         seed.join("shared.bin"),
         b"an external hard link must survive\n",
@@ -99,6 +108,9 @@ fn cache(base: &Path, workspace: &Path, name: &str) -> Cache {
         ],
     );
     fs::write(checkout.join(".cargo-ok"), b"").unwrap();
+    // Past the week that a store stays after cargo's last use, so that every
+    // cache here stays or goes for its own reason.
+    last_use(&home, 8 * 24);
     Cache {
         home,
         store,
@@ -122,7 +134,7 @@ impl Drop for ActiveCargo {
 fn active_cargo(base: &Path, home: &Path) -> ActiveCargo {
     use std::os::unix::fs::symlink;
     use std::process::Stdio;
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     let executable = base.join("cargo");
     symlink(std::env::current_exe().unwrap(), &executable).unwrap();
@@ -189,6 +201,8 @@ fn cargo_git_checkouts_clean_preserves_local_work_and_active_clients() {
     let protected = cache(&base, &workspace, "protected");
     let nested = cache(&base, &workspace, "nested");
     let unfinished = cache(&base, &workspace, "unfinished");
+    let used = cache(&base, &workspace, "used");
+    last_use(&used.home, 1);
     #[cfg(target_os = "linux")]
     let active = cache(&base, &workspace, "active");
     #[cfg(target_os = "linux")]
@@ -259,6 +273,7 @@ fn cargo_git_checkouts_clean_preserves_local_work_and_active_clients() {
         &protected,
         &nested,
         &unfinished,
+        &used,
     ];
     #[cfg(target_os = "linux")]
     caches.push(&active);
