@@ -938,6 +938,8 @@ fn injected_orange_mount_reclaims_only_the_stale_target() {
 
     // The first state write happens before the controllers exist; the next
     // one follows the 30 s state write interval, so allow several intervals.
+    // One written while the ballast plan is still pending knows no reserve
+    // yet (15 of 96 starts on vmi1149989).
     let state = run
         .wait_for_state(
             "per-mount controller states",
@@ -949,9 +951,12 @@ fn injected_orange_mount_reclaims_only_the_stale_target() {
                         controllers
                             .iter()
                             .any(|c| c["mount"] == rootless.to_string_lossy().as_ref())
-                            && controllers
-                                .iter()
-                                .any(|c| c["mount"] == fixture_mount.to_string_lossy().as_ref())
+                            && controllers.iter().any(|c| {
+                                c["mount"] == fixture_mount.to_string_lossy().as_ref()
+                                    && c["reserve_state"]["target_bytes"]
+                                        .as_u64()
+                                        .is_some_and(|bytes| bytes > 0)
+                            })
                     })
             },
         )
@@ -3960,12 +3965,13 @@ fn check_predict_reads_the_daemon_forecast_and_refuses_stale_state() {
 /// was the only one and a replay counted as reclaim progress. Now the scanner
 /// holds it, the pass is unproductive, and the empty-pass cooldown backs off.
 /// A fixture base outside every temp root: inside one every recognized
-/// artifact is `definite` by rule. The cargo target directory is neither temp
-/// nor source, unless the build itself runs from a temp root (a scratch
-/// worktree, a remote worker), in which case the user cache directory stands in.
+/// artifact is `definite` by rule. The project's `target` is neither temp nor
+/// source, unless the build itself runs from a temp root (a scratch worktree, a
+/// remote worker), in which case the user cache directory stands in. Never the
+/// `CARGO_TARGET_DIR` of this run: the cargo that started the tests names it, so
+/// sbh keeps everything below it.
 fn non_temp_scratch_base() -> PathBuf {
     [
-        std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from),
         Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target")),
         std::env::var_os("HOME")
             .map(|home| PathBuf::from(home).join(".cache").join("sbh-test-scratch")),

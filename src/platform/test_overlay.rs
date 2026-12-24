@@ -646,12 +646,17 @@ impl Platform for TestOverlayPlatform {
 #[cfg(test)]
 mod tests {
     use super::{InjectedFsTable, TestOverlayPlatform, refuse_under_service_manager};
-    use crate::platform::pal::{InodeStats, MockPlatform, Platform};
-    use crate::platform::types::MemoryPressureLevel;
+    use crate::core::errors::Result;
+    use crate::platform::pal::{
+        FsStats, InodeStats, MemoryInfo, MockPlatform, MountPoint, Platform, PlatformPaths,
+        ServiceManager,
+    };
+    use crate::platform::types::{
+        MemoryPressure, MemoryPressureCallback, MemoryPressureLevel, SubscriptionHandle,
+    };
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
-    use std::time::Duration;
 
     const TABLE: &str = r#"{"mounts":[
         {"path":"/injected","total":1000000,"free":120000,"fs_type":"btrfs"},
@@ -685,34 +690,66 @@ mod tests {
 
     /// bd-xlwu: a scenario sees its own memory level, at the start and from the
     /// host's running watcher. Without one it sees the host's.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn an_injected_memory_level_replaces_every_reading_of_the_host() {
-        for (name, level) in [
-            ("Normal", MemoryPressureLevel::Normal),
-            ("Critical", MemoryPressureLevel::Critical),
-        ] {
-            let table = InjectedFsTable::parse(&format!(r#"{{"memory_level":"{name}"}}"#)).unwrap();
-            let overlay = TestOverlayPlatform::new(Arc::new(crate::platform::current()), table);
-            assert_eq!(overlay.memory_pressure().unwrap().level, level);
+        /// Short of memory, with a watcher that reports at once; a Mac's own
+        /// reports changes only.
+        struct WarnHost(MockPlatform);
 
-            let (tx, rx) = std::sync::mpsc::channel();
-            let watcher = overlay
-                .subscribe_memory_pressure(Box::new(move |seen| {
-                    let _ = tx.send(seen.level);
-                }))
-                .unwrap();
-            assert_eq!(rx.recv_timeout(Duration::from_secs(60)), Ok(level));
-            drop(watcher);
+        impl Platform for WarnHost {
+            fn fs_stats(&self, path: &Path) -> Result<FsStats> {
+                self.0.fs_stats(path)
+            }
+            fn mount_points(&self) -> Result<Vec<MountPoint>> {
+                self.0.mount_points()
+            }
+            fn is_ram_backed(&self, path: &Path) -> Result<bool> {
+                self.0.is_ram_backed(path)
+            }
+            fn default_paths(&self) -> PlatformPaths {
+                self.0.default_paths()
+            }
+            fn memory_info(&self) -> Result<MemoryInfo> {
+                self.0.memory_info()
+            }
+            fn service_manager(&self) -> Box<dyn ServiceManager> {
+                self.0.service_manager()
+            }
+            fn memory_pressure(&self) -> Result<MemoryPressure> {
+                self.0.memory_pressure()
+            }
+            fn subscribe_memory_pressure(
+                &self,
+                callback: MemoryPressureCallback,
+            ) -> Result<SubscriptionHandle> {
+                callback(self.memory_pressure()?);
+                self.0.subscribe_memory_pressure(callback)
+            }
         }
 
         let mut host = MockPlatform::healthy().memory_pressure().unwrap();
         host.level = MemoryPressureLevel::Warn;
-        let overlay = TestOverlayPlatform::new(
-            Arc::new(MockPlatform::healthy().with_memory_pressure(host.clone())),
-            InjectedFsTable::parse(TABLE).unwrap(),
-        );
-        assert_eq!(overlay.memory_pressure().unwrap(), host);
+        for (table, level) in [
+            (r#"{"memory_level":"Normal"}"#, MemoryPressureLevel::Normal),
+            (
+                r#"{"memory_level":"Critical"}"#,
+                MemoryPressureLevel::Critical,
+            ),
+            (TABLE, MemoryPressureLevel::Warn),
+        ] {
+            let inner = WarnHost(MockPlatform::healthy().with_memory_pressure(host.clone()));
+            let overlay =
+                TestOverlayPlatform::new(Arc::new(inner), InjectedFsTable::parse(table).unwrap());
+            let mut expected = host.clone();
+            expected.level = level;
+            assert_eq!(overlay.memory_pressure().unwrap(), expected);
+
+            let (tx, rx) = std::sync::mpsc::channel();
+            overlay
+                .subscribe_memory_pressure(Box::new(move |seen| tx.send(seen).unwrap()))
+                .unwrap();
+            assert_eq!(rx.try_recv(), Ok(expected));
+        }
     }
 
     #[test]
