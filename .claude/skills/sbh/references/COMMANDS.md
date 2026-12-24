@@ -19,7 +19,7 @@
 | `sbh check` | Pre-flight space check | `--target-free N`, `--need N`, `--predict N` |
 | `sbh scan` | Discover artifacts | `PATHS...`, `--top N`, `--min-score N` |
 | `sbh clean` | Manual cleanup | `PATHS...`, `--target-free N`, `--dry-run`, `--yes` |
-| `sbh emergency` | Zero-write recovery | `PATHS...`, `--target-free N`, `--dry-run`, `--yes` |
+| `sbh emergency` | Zero-write recovery (run with `sudo`) | `PATHS...`, `--target-free N`, `--min-age MINUTES`, `--yes` |
 
 ## Ballast Commands
 

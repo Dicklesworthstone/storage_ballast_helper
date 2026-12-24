@@ -15,7 +15,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus};
+use std::process::{Command, ExitStatus, Output};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 // ──────────────────── process visibility ────────────────────
@@ -61,6 +61,26 @@ pub fn sees_every_process() -> bool {
     true
 }
 
+/// Repeats `run` while a process that started or ended spoiled its look at the
+/// host. sbh then keeps every file, as it must, and the test would show
+/// nothing. Any other outcome is returned at once.
+pub fn repeat_while_spoiled<T>(mut run: impl FnMut() -> T, spoiled: impl Fn(&T) -> bool) -> T {
+    for attempt in 1..=20 {
+        let outcome = run();
+        if !spoiled(&outcome) {
+            return outcome;
+        }
+        eprintln!("look {attempt} at this host's processes was spoiled");
+    }
+    panic!("20 looks at this host's processes in a row were spoiled");
+}
+
+/// Whether a `--json` cleanup deleted nothing for want of a complete look.
+pub fn kept_all_unchecked(output: &Output) -> bool {
+    serde_json::from_slice::<serde_json::Value>(&output.stdout)
+        .is_ok_and(|report| report["items_deleted"] == 0 && report["advice"].is_string())
+}
+
 /// Give `command` a home of its own in `dir`. `emergency` writes its receipts
 /// to the user's home and `explain` lists the ones it finds there, so without
 /// this a test leaves records behind and counts those of others.
@@ -89,6 +109,29 @@ pub fn quarantine_above_is_closed(path: &Path) -> bool {
         );
     }
     closed
+}
+
+/// A directory with no quarantine store above it on its disk. `emergency` and
+/// `undo` also read the stores of those parent directories, and the host's own
+/// daemon keeps some: on trj root's lie in `/tmp` and above the rch mirror that
+/// holds `TMPDIR`, on hz4 in `/`. An ordinary user cannot read their entries
+/// (bd-a1fo).
+pub fn tempdir_below_no_store() -> tempfile::TempDir {
+    let bases = [
+        std::env::temp_dir(),
+        "/tmp".into(),
+        "/var/tmp".into(),
+        "/mnt".into(),
+        "/dev/shm".into(),
+    ];
+    let base = bases.iter().find(|base| {
+        let mount = storage_ballast_helper::scanner::quarantine::mount_point_of(base);
+        base.is_dir()
+            && !base
+                .ancestors()
+                .any(|dir| dir.starts_with(&mount) && dir.join(".sbh/quarantine").exists())
+    });
+    tempfile::tempdir_in(base.unwrap_or(&bases[0])).unwrap()
 }
 
 // ──────────────────── CLI test runner ────────────────────

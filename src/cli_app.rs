@@ -2859,7 +2859,6 @@ fn why_not_report(
         ..active_reference_scan_config(config)
     };
     let mut open_paths = None;
-    let mut active_reference_index = None;
     candidate.is_open = open_status_for_candidate(
         &mut open_paths,
         &scan_roots,
@@ -2869,7 +2868,7 @@ fn why_not_report(
         candidate.classification.category,
     );
     let (active_references, active_reference_checked) = active_references_for_candidate(
-        &mut active_reference_index,
+        &mut ProcessSurvey::default(),
         &scan_roots,
         active_reference_scan,
         &entry.path,
@@ -4059,6 +4058,19 @@ fn running_as_root() -> bool {
     {
         false
     }
+}
+
+/// How this user runs `sbh command` as root. Without root sbh keeps nearly
+/// everything (bd-f0yl), and sudo often does not search `~/.local/bin`.
+fn as_root(command: &str) -> String {
+    if running_as_root() {
+        return format!("sbh {command}");
+    }
+    let program = std::env::current_exe().map_or_else(
+        |_| "sbh".to_string(),
+        |path| shell_quote(&path.to_string_lossy()),
+    );
+    format!("sudo {program} {command}")
 }
 
 fn shell_quote(value: &str) -> String {
@@ -16979,10 +16991,16 @@ fn run_scan(cli: &Cli, args: &ScanArgs) -> Result<(), CliError> {
     let now = SystemTime::now();
     let active_reference_scan = active_reference_scan_config(&config);
     let mut open_paths = None;
-    let mut active_reference_index = None;
+    let mut survey = ProcessSurvey::default();
     let min_file_age_seconds = config.scanner.min_file_age_minutes.saturating_mul(60);
     let visibility_gap = cli_visibility_gap();
-    let preview = CleanupWalk::stream_preview_ranked(
+    let CleanupPreview {
+        walker,
+        scanned_entries: dir_count,
+        opaque_pruned_dirs,
+        rows,
+        ..
+    } = CleanupWalk::stream_preview_ranked(
         walker_config,
         protection,
         |entry| {
@@ -17001,7 +17019,7 @@ fn run_scan(cli: &Cli, args: &ScanArgs) -> Result<(), CliError> {
                     candidate.classification.category,
                 );
                 let (active_references, checked) = active_references_for_candidate(
-                    &mut active_reference_index,
+                    &mut survey,
                     &scan_roots,
                     active_reference_scan,
                     &entry.path,
@@ -17050,13 +17068,8 @@ fn run_scan(cli: &Cli, args: &ScanArgs) -> Result<(), CliError> {
         report_if_held,
     )
     .map_err(|e| CliError::Runtime(e.to_string()))?;
-    let dir_count = preview.scanned_entries;
-    let opaque_pruned_dirs = preview.opaque_pruned_dirs;
-    let walker = &preview.walker;
     let rows = scan_report_rows(
-        preview
-            .rows
-            .map(|(score, trace, reason)| (ScoredScanEntry { score, trace }, reason)),
+        rows.map(|(score, trace, reason)| (ScoredScanEntry { score, trace }, reason)),
         args.min_score,
         args.top,
         args.explain,
@@ -17071,6 +17084,9 @@ fn run_scan(cli: &Cli, args: &ScanArgs) -> Result<(), CliError> {
         .map(|(start, end)| end.saturating_sub(start));
     let total_reclaimable: u64 = candidates.iter().map(|entry| entry.score.size_bytes).sum();
     let total_reported: u64 = report_only.iter().map(|entry| entry.score.size_bytes).sum();
+    let advice = survey
+        .shortfall
+        .map(|reason| unchecked_advice(Some(&reason), "scan"));
 
     match output_mode(cli) {
         OutputMode::Human => {
@@ -17116,9 +17132,18 @@ fn run_scan(cli: &Cli, args: &ScanArgs) -> Result<(), CliError> {
                 }
                 println!();
                 println!("  Total reclaimable: {}", format_bytes(total_reclaimable));
+                // Only `--explain` looks at the processes of every candidate.
+                let kept = if running_as_root() {
+                    ""
+                } else {
+                    " (without root it keeps what it cannot check)"
+                };
                 println!(
-                    "  Use 'sbh clean' to delete these candidates; 'sbh explain --id <id>' explains one, 'sbh explain --why-not <path>' explains an absence."
+                    "  Use 'sbh clean' to delete these candidates{kept}; 'sbh explain --id <id>' explains one, 'sbh explain --why-not <path>' explains an absence."
                 );
+            }
+            if let Some(advice) = &advice {
+                println!("\n  {advice}");
             }
 
             if !report_only.is_empty() {
@@ -17222,6 +17247,9 @@ fn run_scan(cli: &Cli, args: &ScanArgs) -> Result<(), CliError> {
                 "candidates": entries_json,
                 "report_only": report_only_json,
             });
+            if let Some(advice) = advice {
+                payload["advice"] = json!(advice);
+            }
 
             if args.explain {
                 let rejected_json = rejected
@@ -18592,7 +18620,7 @@ fn run_clean(cli: &Cli, args: &CleanArgs) -> Result<(), CliError> {
     let now = SystemTime::now();
     let active_reference_scan = active_reference_scan_config(&config);
     let mut open_paths = None;
-    let mut active_reference_index = None;
+    let mut survey = ProcessSurvey::default();
 
     let CleanupPreview {
         walker,
@@ -18618,7 +18646,7 @@ fn run_clean(cli: &Cli, args: &CleanArgs) -> Result<(), CliError> {
                     candidate.classification.category,
                 );
                 let (active_references, _) = active_references_for_candidate(
-                    &mut active_reference_index,
+                    &mut survey,
                     &root_paths,
                     active_reference_scan,
                     &entry.path,
@@ -18847,6 +18875,7 @@ fn run_clean(cli: &Cli, args: &CleanArgs) -> Result<(), CliError> {
             ))
         },
     );
+    let advice = cleanup_advice(survey.shortfall.as_deref(), &report, &goals, "clean");
     match output_mode(cli) {
         OutputMode::Human => {
             if report.dry_run {
@@ -18863,6 +18892,9 @@ fn run_clean(cli: &Cli, args: &CleanArgs) -> Result<(), CliError> {
                 print_clean_summary(&report);
             }
             print_recovery_goals(&goals);
+            if let Some(advice) = advice {
+                println!("{advice}");
+            }
         }
         OutputMode::Json => {
             let mut payload = clean_report_payload(
@@ -18875,6 +18907,9 @@ fn run_clean(cli: &Cli, args: &CleanArgs) -> Result<(), CliError> {
                 Some(&batch_plan.summary),
             );
             payload["plans_by_mount"] = json!(&batch_plan.filesystems);
+            if let Some(advice) = advice {
+                payload["advice"] = json!(advice);
+            }
             if !goals.is_empty() {
                 payload["recovery_goals"] = serde_json::to_value(&goals)?;
             }
@@ -19350,15 +19385,28 @@ impl CliReferenceSnapshot<ActiveReferenceIndex> {
             || self.evidence.summary_for(path),
             |id| self.evidence.summary_for_candidate(path, id),
         );
-        // A slow survey may already be too old when it completes. Keep its
-        // positive references, but do not let its negative result certify a
-        // candidate. TTL zero means fresh collection for every candidate.
-        if !cache_ttl.is_zero() && self.collected_at.elapsed() > cache_ttl {
-            summary
-                .mark_incomplete("active-reference snapshot expired before candidate evaluation");
+        if let Some(reason) = self.expired(cache_ttl) {
+            summary.mark_incomplete(reason);
         }
         summary
     }
+
+    /// A slow survey may already be too old when it completes. Keep its
+    /// positive references, but do not let its negative result certify a
+    /// candidate. TTL zero means fresh collection for every candidate.
+    fn expired(&self, cache_ttl: Duration) -> Option<&'static str> {
+        (!cache_ttl.is_zero() && self.collected_at.elapsed() > cache_ttl)
+            .then_some("active-reference snapshot expired before candidate evaluation")
+    }
+}
+
+/// What one command knows about the running processes.
+#[derive(Default)]
+struct ProcessSurvey {
+    latest: Option<CliReferenceSnapshot<ActiveReferenceIndex>>,
+    /// Why sbh could not check every process for some folder, which it then
+    /// leaves alone.
+    shortfall: Option<String>,
 }
 
 /// bd-1ouz: why this CLI cannot see every process's references, if it cannot
@@ -19386,8 +19434,56 @@ fn warn_visibility_gap(command: &str) {
     }
 }
 
+/// bd-f0yl: why files stay that nobody may be using, and what helps. An
+/// ordinary user cannot look into other users' processes, and without this
+/// `emergency` only said "no cleanup candidates found" on a full disk.
+fn unchecked_advice(shortfall: Option<&str>, command: &str) -> String {
+    let reason = shortfall.map_or_else(String::new, |reason| format!(" ({reason})"));
+    let next = if running_as_root() {
+        format!(
+            "Run `sbh {command}` again: a process that starts or ends during the check can spoil it. If the reason stays the same, sbh cannot check the processes of this host."
+        )
+    } else if command == "emergency" {
+        // It reads no configuration, so root's run spares the same paths.
+        format!(
+            "Run `{}` with the same arguments: root can inspect every user's processes.",
+            as_root(command)
+        )
+    } else {
+        let preview = if command == "clean" {
+            "clean --dry-run"
+        } else {
+            command
+        };
+        format!(
+            "Root can inspect every user's processes: preview with `{}` and the same paths. Root uses its own configuration and home directory, so what yours protects may be listed.",
+            as_root(preview)
+        )
+    };
+    format!(
+        "sbh could not check every process{reason} and leaves alone whatever may be in use. {next}"
+    )
+}
+
+/// The advice after a cleanup, unless it was not needed or reached its goals.
+fn cleanup_advice(
+    shortfall: Option<&str>,
+    report: &DeletionReport,
+    goals: &[RecoveryGoal],
+    command: &str,
+) -> Option<String> {
+    let refused = report
+        .skipped_by_reason
+        .contains_key(SkipReason::OpenScanIncomplete.as_str());
+    let reached = !goals.is_empty()
+        && goals
+            .iter()
+            .all(|goal| goal.targets_met && goal.issue.is_none());
+    ((shortfall.is_some() || refused) && !reached).then(|| unchecked_advice(shortfall, command))
+}
+
 fn active_references_for_candidate(
-    active_reference_index: &mut Option<CliReferenceSnapshot<ActiveReferenceIndex>>,
+    survey: &mut ProcessSurvey,
     root_paths: &[PathBuf],
     scan_config: ActiveReferenceScanConfig,
     path: &Path,
@@ -19400,17 +19496,22 @@ fn active_references_for_candidate(
         let mut summary = ActiveReferenceSummary::default();
         if let Some(gap) = cli_visibility_gap() {
             summary.mark_incomplete(gap);
+            survey.shortfall.get_or_insert_with(|| gap.to_string());
         }
         return (summary, false);
     }
 
     let snapshot = cli_reference_snapshot(
-        active_reference_index,
+        &mut survey.latest,
         root_paths,
         scan_config.cache_ttl,
         std::time::Instant::now(),
         || collect_active_reference_index_best_effort(root_paths, scan_config.cache_ttl),
     );
+    let missing = snapshot.evidence.incomplete_reason();
+    if let Some(reason) = missing.or_else(|| snapshot.expired(scan_config.cache_ttl)) {
+        survey.shortfall.get_or_insert_with(|| reason.to_string());
+    }
     (
         snapshot.summary_for_candidate(path, identity, scan_config.cache_ttl),
         true,
@@ -19848,10 +19949,11 @@ fn run_check(cli: &Cli, args: &CheckArgs) -> Result<(), CliError> {
             ),
             OutputMode::Human => {
                 println!(
-                    "sbh: {} has {} free but {} required. Run: sbh emergency {}",
+                    "sbh: {} has {} free but {} required. Run: {} {}",
                     capacity.mount_point.display(),
                     format_bytes(capacity.available_bytes),
                     format_bytes(need_bytes),
+                    as_root("emergency"),
                     check_path.display(),
                 );
             }
@@ -19930,10 +20032,11 @@ fn run_check(cli: &Cli, args: &CheckArgs) -> Result<(), CliError> {
         match output_mode(cli) {
             OutputMode::Human => {
                 println!(
-                    "sbh: {} has {} free ({:.1}%). Run: sbh emergency {}{}",
+                    "sbh: {} has {} free ({:.1}%). Run: {} {}{}",
                     capacity.mount_point.display(),
                     format_bytes(capacity.available_bytes),
                     free_pct,
+                    as_root("emergency"),
                     check_path.display(),
                     unprotected.as_ref().map_or_else(String::new, |u| format!(
                         " (the daemon has nothing to reclaim there: reclaim_capability={})",
@@ -22229,10 +22332,12 @@ fn finish_emergency_report(
     dir_count: usize,
     scan_elapsed: Duration,
     scan_stop: Option<CleanupWalkStop>,
+    unchecked: Option<&str>,
     goals: &[RecoveryGoal],
     interruption: Option<(&'static str, CliError)>,
 ) -> Result<(), CliError> {
     quarantine.merge_into(&mut report);
+    let advice = cleanup_advice(unchecked, &report, goals, "emergency");
     let coverage = receipts.coverage();
     let interrupted = interruption
         .as_ref()
@@ -22312,10 +22417,16 @@ fn finish_emergency_report(
                 );
             }
             print_recovery_goals(goals);
+            if let Some(advice) = advice {
+                println!("{advice}");
+            }
         }
         OutputMode::Json => {
             let mut payload =
                 clean_report_payload(plan, &report, dir_count, scan_elapsed, 0, "emergency", None);
+            if let Some(advice) = advice {
+                payload["advice"] = json!(advice);
+            }
             payload["quarantine_drain"] = quarantine.payload();
             payload["ballast_release"] = ballast.payload();
             payload["discovery_budget"] = json!({
@@ -22572,6 +22683,7 @@ fn run_emergency(cli: &Cli, args: &EmergencyArgs) -> Result<(), CliError> {
             0,
             start.elapsed(),
             None,
+            None,
             goals,
             interruption,
         )
@@ -22711,13 +22823,13 @@ fn run_emergency(cli: &Cli, args: &EmergencyArgs) -> Result<(), CliError> {
         opaque_pruning: matches!(config.scanner.engine, ScannerEngineMode::V2),
     };
     let sacred_paths = configured_sacred_paths(&config, platform.as_ref());
-    let (admitted, dir_count, budget_stop) = {
+    let (admitted, dir_count, budget_stop, unchecked) = {
         // Collect active-reference evidence lazily so tiny emergency candidates do
         // not force a global process/fd/mmap probe. Release these snapshots before
         // confirmation and execution, which renews its own evidence.
         let active_reference_scan = active_reference_scan_config(&config);
         let mut open_paths = None;
-        let mut active_reference_index = None;
+        let mut survey = ProcessSurvey::default();
 
         // Classify and score using default weights; the age floor is the flag's,
         // since no config is read.
@@ -22760,7 +22872,7 @@ fn run_emergency(cli: &Cli, args: &EmergencyArgs) -> Result<(), CliError> {
                         candidate.classification.category,
                     );
                     let (active_references, _) = active_references_for_candidate(
-                        &mut active_reference_index,
+                        &mut survey,
                         &root_paths,
                         active_reference_scan,
                         &entry.path,
@@ -22809,7 +22921,7 @@ fn run_emergency(cli: &Cli, args: &EmergencyArgs) -> Result<(), CliError> {
                 })
             })
             .collect();
-        (admitted, dir_count, budget_stop)
+        (admitted, dir_count, budget_stop, survey.shortfall)
     };
 
     let scan_elapsed = start.elapsed();
@@ -22844,8 +22956,13 @@ fn run_emergency(cli: &Cli, args: &EmergencyArgs) -> Result<(), CliError> {
     if plan.candidates.is_empty() {
         if output_mode(cli) == OutputMode::Human {
             println!(
-                "Emergency scan: scanned {dir_count} directories in {:.1}s — no cleanup candidates found.",
+                "Emergency scan: scanned {dir_count} directories in {:.1}s — no cleanup candidates found{}.",
                 scan_elapsed.as_secs_f64(),
+                if unchecked.is_some() {
+                    ", but sbh could not check every process"
+                } else {
+                    ""
+                },
             );
             eprintln!(
                 "Config-level protections are not active in emergency mode. Only .sbh-protect marker files are honored."
@@ -22862,6 +22979,7 @@ fn run_emergency(cli: &Cli, args: &EmergencyArgs) -> Result<(), CliError> {
             dir_count,
             scan_elapsed,
             budget_stop,
+            unchecked.as_deref(),
             &goals,
             None,
         );
@@ -22919,6 +23037,7 @@ fn run_emergency(cli: &Cli, args: &EmergencyArgs) -> Result<(), CliError> {
         dir_count,
         scan_elapsed,
         budget_stop,
+        unchecked.as_deref(),
         &goals,
         confirmation_error.map(|error| ("deletion confirmation", error)),
     )
@@ -32061,13 +32180,16 @@ daemon_rss_hard_limit_bytes = 524288000 # raised once already
         let candidate = roots[0].join("target");
         let now = std::time::Instant::now();
         let ttl = Duration::from_secs(30);
-        let mut cache = Some(CliReferenceSnapshot {
-            evidence: ActiveReferenceIndex::incomplete("process listing was truncated"),
-            roots: roots.to_vec(),
-            collected_at: now,
-        });
+        let mut survey = ProcessSurvey {
+            latest: Some(CliReferenceSnapshot {
+                evidence: ActiveReferenceIndex::incomplete("process listing was truncated"),
+                roots: roots.to_vec(),
+                collected_at: now,
+            }),
+            shortfall: None,
+        };
         let (summary, checked) = active_references_for_candidate(
-            &mut cache,
+            &mut survey,
             &roots,
             ActiveReferenceScanConfig::new(ttl, 0),
             &candidate,
@@ -32076,10 +32198,9 @@ daemon_rss_hard_limit_bytes = 524288000 # raised once already
             ArtifactCategory::CacheDir,
         );
         assert!(checked);
-        assert_eq!(
-            summary.incomplete_reason.as_deref(),
-            Some("process listing was truncated"),
-        );
+        let reason = Some("process listing was truncated");
+        assert_eq!(summary.incomplete_reason.as_deref(), reason);
+        assert_eq!(survey.shortfall.as_deref(), reason);
 
         // Collection finished after its freshness allowance. Its absence of
         // references cannot establish that a late candidate is unused.
@@ -32095,6 +32216,65 @@ daemon_rss_hard_limit_bytes = 524288000 # raised once already
             summary.incomplete_reason.as_deref(),
             Some("active-reference snapshot expired before candidate evaluation"),
         );
+    }
+
+    /// bd-f0yl: a cleanup says why it kept files and what helps, but not when
+    /// the free space it was asked for is there.
+    #[test]
+    fn a_cleanup_explains_an_incomplete_process_check() {
+        let goal = |targets_met, issue: Option<&str>| RecoveryGoal {
+            path: PathBuf::from("/selected"),
+            target_free_pct: Some(10.0),
+            target_free_inodes_pct: None,
+            required: false,
+            available_bytes: Some(100),
+            total_bytes: Some(1_000),
+            free_pct: Some(10.0),
+            total_inodes: None,
+            available_inodes: None,
+            target_available_inodes: None,
+            targets_met,
+            issue: issue.map(str::to_string),
+        };
+        let met = [goal(true, None)];
+        let one_unmet = [goal(true, None), goal(false, None)];
+        let unknown = [goal(true, Some("selected root changed"))];
+        let clear = empty_cleanup_batch(DeletionMode::Unlink).1;
+        let mut refused = empty_cleanup_batch(DeletionMode::Unlink).1;
+        let reason = SkipReason::OpenScanIncomplete.as_str();
+        refused.skipped_by_reason.insert(reason, 1);
+        let ended = Some("process 7 ended");
+        for (shortfall, report, goals, explained) in [
+            (None, &clear, &[][..], false),
+            (ended, &clear, &[], true),
+            (ended, &clear, &one_unmet, true),
+            (ended, &clear, &unknown, true),
+            (ended, &clear, &met, false),
+            (None, &refused, &[], true),
+            (None, &refused, &met, false),
+        ] {
+            let advice = cleanup_advice(shortfall, report, goals, "clean");
+            assert_eq!(advice.is_some(), explained, "{shortfall:?} {goals:?}");
+            let Some(advice) = advice else { continue };
+            assert_eq!(advice.contains("(process 7 ended)"), shortfall.is_some());
+        }
+
+        // Root's `clean` and `scan` read another configuration, which may not
+        // protect the same paths: only a preview is safe to suggest.
+        for (command, suggested) in [
+            ("scan", "scan` and the same paths"),
+            ("clean", "clean --dry-run` and the same paths"),
+            ("emergency", "emergency` with the same arguments"),
+        ] {
+            let advice = unchecked_advice(None, command);
+            if running_as_root() {
+                assert!(advice.contains(&format!("`sbh {command}` again")));
+                continue;
+            }
+            assert!(advice.contains("`sudo /"), "{advice}");
+            assert!(advice.contains(suggested), "{advice}");
+            assert_eq!(advice.contains("its own config"), command != "emergency");
+        }
     }
 
     #[test]

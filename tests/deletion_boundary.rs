@@ -1931,9 +1931,14 @@ fn required_open_file_evidence_is_not_optional_for_direct_mutations() {
             continue;
         }
         let empty_complete_scan = HashSet::new();
-        let outcome = executor
-            .delete_candidate_checked(&item, Some(&empty_complete_scan))
-            .unwrap();
+        let outcome = common::repeat_while_spoiled(
+            || {
+                executor
+                    .delete_candidate_checked(&item, Some(&empty_complete_scan))
+                    .unwrap()
+            },
+            |outcome| *outcome == CheckedDeletion::Skipped(SkipReason::OpenScanIncomplete),
+        );
         match mode {
             DeletionMode::Unlink => assert_eq!(outcome, CheckedDeletion::Deleted),
             DeletionMode::Quarantine => {

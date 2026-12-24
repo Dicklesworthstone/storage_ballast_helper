@@ -802,7 +802,7 @@ Defaults: 10 x 1 GiB = 10 GiB. Ensure ballast dir is on **same mount** as pressu
 ```bash
 sbh scan /data/projects --top 20       # Rank artifacts by score
 sbh clean /data/projects --dry-run     # Preview what would go
-sbh clean --target-free 50G --yes      # Delete until 50 GB free
+sbh clean --target-free 20 --no-quarantine --yes   # Delete for good until 20% is free
 ```
 
 Scoring: Location (.25) + Name (.25) + Age (.20) + Size (.15) + Structure (.15) = 1.0.
@@ -825,9 +825,12 @@ Config globs: `scanner.protected_paths`. Hard vetoes (always enforced): `.git/` 
 Zero-write mode for near-100% full disks. No config file needed.
 
 ```bash
-sbh emergency /data --yes              # Aggressive cleanup NOW
-sbh emergency --target-free 10G        # Stop at 10 GB recovered
+sudo sbh emergency /data --yes                   # Aggressive cleanup NOW
+sudo sbh emergency /data --target-free 5 --yes   # Stop at 5% free
 ```
+
+Without root it keeps nearly everything: only root can see whether another
+user's process needs a folder. The report then says so (`advice` in the JSON).
 
 ---
 

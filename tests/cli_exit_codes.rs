@@ -5,6 +5,7 @@
 
 mod common;
 
+use common::tempdir_below_no_store;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -49,29 +50,6 @@ fn config_in(dir: &Path) -> std::path::PathBuf {
 /// test on a tempdir under a busy tmpfs `/tmp` would test the host instead.
 fn disk_tempdir() -> tempfile::TempDir {
     tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap()
-}
-
-/// A directory with no quarantine store above it on its disk. `emergency` and
-/// `undo` also read the stores of those parent directories, and the host's own
-/// daemon keeps some: on trj root's lie in `/tmp` and above the rch mirror that
-/// holds `TMPDIR`, on hz4 in `/`. An ordinary user cannot read their entries
-/// (bd-a1fo).
-fn tempdir_below_no_store() -> tempfile::TempDir {
-    let bases = [
-        std::env::temp_dir(),
-        "/tmp".into(),
-        "/var/tmp".into(),
-        "/mnt".into(),
-        "/dev/shm".into(),
-    ];
-    let base = bases.iter().find(|base| {
-        let mount = storage_ballast_helper::scanner::quarantine::mount_point_of(base);
-        base.is_dir()
-            && !base
-                .ancestors()
-                .any(|dir| dir.starts_with(&mount) && dir.join(".sbh/quarantine").exists())
-    });
-    tempfile::tempdir_in(base.unwrap_or(&bases[0])).unwrap()
 }
 
 fn stdout(output: &Output) -> String {
@@ -948,6 +926,16 @@ fn explicit_ballast_directory_release_never_initializes_missing_reserve_state() 
     assert!(pool.join("SBH_BALLAST_FILE_00001.dat").exists());
 }
 
+/// What `check` tells this user to run: without root, `emergency` keeps nearly
+/// everything (bd-f0yl).
+fn suggests_emergency(report: &str) -> bool {
+    if nix::unistd::geteuid().is_root() {
+        report.contains("Run: sbh emergency /")
+    } else {
+        report.contains("Run: sudo /") && report.contains("sbh emergency /")
+    }
+}
+
 /// `check --need` above what the volume has is a pressure condition: exit 1
 /// (not the I/O class), and the report is on stdout.
 #[test]
@@ -967,6 +955,7 @@ fn check_unmet_need_is_exit_one_with_the_report_on_stdout() {
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     let out = stdout(&output);
     assert!(out.contains("required"), "report on stdout: {out:?}");
+    assert!(suggests_emergency(&out), "{out:?}");
     assert!(
         !stderr(&output).contains("required"),
         "report must not be on stderr: {}",
@@ -1340,6 +1329,8 @@ fn check_honours_the_absolute_free_floors() {
     fs::write(&config, format!("{base}{percentages}")).unwrap();
     let without_floors = sbh(&config, &["check", &target]);
     assert_eq!(without_floors.status.code(), Some(1), "{without_floors:?}");
+    let out = stdout(&without_floors);
+    assert!(suggests_emergency(&out), "{out:?}");
 
     let floors = "green_min_free_bytes = 4\nyellow_min_free_bytes = 3\n\
                   orange_min_free_bytes = 2\nred_min_free_bytes = 1\n";
@@ -1657,7 +1648,7 @@ fn verified_cleanup_recovers_live_roots_and_reports_missing_peers() {
                 process.output().expect("run verified multi-root cleanup")
             };
 
-            let recovered = run();
+            let recovered = common::repeat_while_spoiled(run, common::kept_all_unchecked);
             assert_eq!(recovered.status.code(), Some(4), "{recovered:?}");
             let report: serde_json::Value = serde_json::from_slice(&recovered.stdout).unwrap();
             assert_eq!(report["items_deleted"], 1, "{report}");
@@ -1940,7 +1931,8 @@ fn verified_emergency_skips_healthy_peers_before_reclaiming_bytes_or_inodes() {
         if verified {
             command.args(["--max-scan-entries", "16"]);
         }
-        let output = command.output().unwrap();
+        let output =
+            common::repeat_while_spoiled(|| command.output().unwrap(), common::kept_all_unchecked);
         // The injected pressured counters remain low after actual removal.
         let exit = if verified { 4 } else { 0 };
         assert_eq!(output.status.code(), Some(exit), "{output:?}");
@@ -2021,30 +2013,33 @@ fn verified_emergency_retains_pressured_nested_roots_below_a_healthy_alias() {
         {"path": &healthy, "fs_type": "ext4", "total": 1_000_000, "free": 900_000},
         {"path": &nested, "fs_type": "ext4", "total": 1_000_000, "free": 1000},
     ]});
-    let output = Command::new(common::sbh_bin_path())
-        .args([
-            "--json",
-            "emergency",
-            "--yes",
-            "--require-target",
-            "--min-age",
-            "0",
-            "--max-scan-entries",
-            "16",
-            "--receipt-dir",
-        ])
-        .arg(directory.path().join("receipts"))
-        .arg(&alias)
-        .arg(alias.join("nested"))
-        .env("SBH_TEST_MODE", "1")
-        .env("SBH_TEST_FS_STATS", table.to_string())
-        .env("SBH_USE_XDG_PATHS", "1")
-        .env("HOME", directory.path().join("home"))
-        .env("XDG_CONFIG_HOME", directory.path().join("config"))
-        .env("XDG_DATA_HOME", directory.path().join("data"))
-        .env("XDG_STATE_HOME", directory.path().join("state"))
-        .output()
-        .unwrap();
+    let run = || {
+        Command::new(common::sbh_bin_path())
+            .args([
+                "--json",
+                "emergency",
+                "--yes",
+                "--require-target",
+                "--min-age",
+                "0",
+                "--max-scan-entries",
+                "16",
+                "--receipt-dir",
+            ])
+            .arg(directory.path().join("receipts"))
+            .arg(&alias)
+            .arg(alias.join("nested"))
+            .env("SBH_TEST_MODE", "1")
+            .env("SBH_TEST_FS_STATS", table.to_string())
+            .env("SBH_USE_XDG_PATHS", "1")
+            .env("HOME", directory.path().join("home"))
+            .env("XDG_CONFIG_HOME", directory.path().join("config"))
+            .env("XDG_DATA_HOME", directory.path().join("data"))
+            .env("XDG_STATE_HOME", directory.path().join("state"))
+            .output()
+            .unwrap()
+    };
+    let output = common::repeat_while_spoiled(run, common::kept_all_unchecked);
     assert_eq!(output.status.code(), Some(4), "{output:?}");
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(report["items_deleted"], 1, "{report}");
@@ -2093,30 +2088,33 @@ fn verified_emergency_preserves_recovered_nested_scope_inside_an_opaque_candidat
         {"path": &root, "fs_type": "ext4", "total": 1_000_000, "free": 1000},
         {"path": &nested, "fs_type": "ext4", "total": 1_000_000, "free": 900_000},
     ]});
-    let output = Command::new(common::sbh_bin_path())
-        .args([
-            "--json",
-            "emergency",
-            "--yes",
-            "--require-target",
-            "--min-age",
-            "0",
-            "--max-scan-entries",
-            "16",
-            "--receipt-dir",
-        ])
-        .arg(directory.path().join("receipts"))
-        .arg(&root)
-        .arg(&alias)
-        .env("SBH_TEST_MODE", "1")
-        .env("SBH_TEST_FS_STATS", table.to_string())
-        .env("SBH_USE_XDG_PATHS", "1")
-        .env("HOME", directory.path().join("home"))
-        .env("XDG_CONFIG_HOME", directory.path().join("config"))
-        .env("XDG_DATA_HOME", directory.path().join("data"))
-        .env("XDG_STATE_HOME", directory.path().join("state"))
-        .output()
-        .unwrap();
+    let run = || {
+        Command::new(common::sbh_bin_path())
+            .args([
+                "--json",
+                "emergency",
+                "--yes",
+                "--require-target",
+                "--min-age",
+                "0",
+                "--max-scan-entries",
+                "16",
+                "--receipt-dir",
+            ])
+            .arg(directory.path().join("receipts"))
+            .arg(&root)
+            .arg(&alias)
+            .env("SBH_TEST_MODE", "1")
+            .env("SBH_TEST_FS_STATS", table.to_string())
+            .env("SBH_USE_XDG_PATHS", "1")
+            .env("HOME", directory.path().join("home"))
+            .env("XDG_CONFIG_HOME", directory.path().join("config"))
+            .env("XDG_DATA_HOME", directory.path().join("data"))
+            .env("XDG_STATE_HOME", directory.path().join("state"))
+            .output()
+            .unwrap()
+    };
+    let output = common::repeat_while_spoiled(run, common::kept_all_unchecked);
     assert_eq!(output.status.code(), Some(4), "{output:?}");
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(report["candidates_count"], 1, "{report}");

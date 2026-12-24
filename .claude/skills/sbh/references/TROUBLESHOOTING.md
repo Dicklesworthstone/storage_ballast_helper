@@ -22,14 +22,13 @@
 **Disk at 100% — can't even write config or log files:**
 
 ```bash
-# Zero-write mode: no config needed, hardcoded heuristics
-sbh emergency /data --yes
+# Zero-write mode: no config needed, hardcoded heuristics. It takes more than
+# `clean` does and heeds `.sbh-protect` markers, but no protection from the
+# configuration. On a terminal, leave out --yes: it lists everything and asks.
+sudo sbh emergency /data --yes
 
 # Release ballast immediately (if provisioned)
 sbh ballast release 5
-
-# Preview first
-sbh emergency /data --dry-run
 ```
 
 **If sbh binary won't run** (disk too full for /tmp):
@@ -37,7 +36,7 @@ sbh emergency /data --dry-run
 # Free /tmp manually first
 rm -rf /tmp/cargo-* /tmp/rustc-* /tmp/*.tmp
 # Then run emergency mode
-sbh emergency / --yes
+sudo sbh emergency / --yes
 ```
 
 ---

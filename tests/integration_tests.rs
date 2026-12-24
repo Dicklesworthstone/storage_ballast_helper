@@ -1063,6 +1063,10 @@ mod protect_cli_regressions {
         }
 
         fn run_at(&self, target: &Path, json: bool) -> Output {
+            self.run_command(&["protect"], target, json)
+        }
+
+        fn run_command(&self, args: &[&str], target: &Path, json: bool) -> Output {
             // As root the fixture copies the binary. Another test thread's
             // fork can still hold that copy's write descriptor when this one
             // execs it (ETXTBSY), so retry the spawn briefly.
@@ -1070,7 +1074,7 @@ mod protect_cli_regressions {
             loop {
                 let mut command = Command::new(&self.binary);
                 self.configure(&mut command, json);
-                match command.arg("protect").arg(target).output() {
+                match command.args(args).arg(target).output() {
                     Err(error)
                         if error.kind() == std::io::ErrorKind::ExecutableFileBusy
                             && attempts < 50 =>
@@ -1480,6 +1484,112 @@ mod protect_cli_regressions {
         assert!(!fixture.sacred().exists());
         assert_marker_only_protection(&fixture);
         assert_success(&report(&fixture.run(true), 0), false, true);
+    }
+
+    /// A cargo target that only a look at the processes can keep.
+    fn idle_build_output(output: &Path) {
+        fs::create_dir_all(output.join("debug/deps")).unwrap();
+        let tag = "Signature: 8a477f597d28d172789f06886806bc55\n";
+        fs::write(output.join("CACHEDIR.TAG"), tag).unwrap();
+        fs::write(output.join(".rustc_info.json"), "{}").unwrap();
+        fs::write(output.join("debug/deps/app.rlib"), vec![7_u8; 262_144]).unwrap();
+    }
+
+    /// bd-f0yl: another user's process may be using any folder, so without root
+    /// sbh keeps them all. `emergency` then only said "no cleanup candidates
+    /// found" on a full disk, and `clean` said nothing at all.
+    #[test]
+    fn cleanup_without_root_says_why_it_kept_everything() {
+        if !geteuid().is_root() && common::sees_every_process() {
+            eprintln!("skipped: no process of another user here");
+            return;
+        }
+        let mut fixture = Fixture::new();
+        // New folders count as young, and no test can set back their ctime.
+        let config = fs::read_to_string(&fixture.config).unwrap();
+        fs::write(&fixture.config, config + "min_file_age_minutes = 0\n").unwrap();
+        let place = common::tempdir_below_no_store();
+        mode(place.path(), 0o755);
+        let work = place.path().canonicalize().unwrap().join("work");
+        let [plain, repos, empty] = ["plain", "repos", "empty"].map(|name| work.join(name));
+        fs::create_dir_all(&empty).unwrap();
+        let kept = [plain.join("cache"), repos.join("app/target")];
+        for output in &kept {
+            idle_build_output(output);
+        }
+        fs::create_dir(repos.join("app/src")).unwrap();
+        fs::write(repos.join("app/Cargo.toml"), "[package]\nname = \"app\"\n").unwrap();
+        fs::write(repos.join("app/src/main.rs"), "fn main() {}\n").unwrap();
+        if geteuid().is_root() {
+            let owner = format!("{}:{}", fixture.caller_uid, fixture.caller_gid);
+            let mut chown = Command::new("chown");
+            let status = chown.arg("-R").arg(owner).arg(&work).status();
+            assert!(status.unwrap().success());
+        }
+
+        let receipts = fixture.root.join("home/receipts");
+        let receipts = ["--receipt-dir", receipts.to_str().unwrap()];
+        let clean = ["clean", "--yes", "--no-quarantine", "--min-score", "0"];
+        // Whatever the free space of this host's disk.
+        let emergency = ["emergency", "--yes", "--min-age", "0", "--target-free"];
+        let unmet = [&emergency[..], &["100", "--force"], &receipts].concat();
+        let met = [&emergency[..], &["0.0001"], &receipts].concat();
+        let preview = ["clean", "--dry-run", "--min-score", "0"];
+        let scan = ["scan", "--min-score", "0"];
+        // One output on its own, one in a project: each has to be the reason.
+        for (args, place, command, how) in [
+            (&scan[..], &repos, "scan", "the same paths"),
+            (&["scan", "--explain"], &plain, "scan", "the same paths"),
+            (&clean, &plain, "clean --dry-run", "the same paths"),
+            (&clean, &repos, "clean --dry-run", "the same paths"),
+            (&preview, &plain, "clean --dry-run", "the same paths"),
+            (&unmet, &plain, "emergency", "the same arguments"),
+            (&unmet, &repos, "emergency", "the same arguments"),
+        ] {
+            let advice = format!("`sudo {} {command}`", fixture.binary.display());
+            for (place, advised) in [(place, true), (&empty, false)] {
+                let output = fixture.run_command(args, place, true);
+                assert_eq!(output.status.code(), Some(0), "{args:?}: {output:?}");
+                let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+                let given = report["advice"].as_str().unwrap_or_default();
+                let complete = given.contains(&advice) && given.contains(how);
+                assert_eq!(complete, advised, "{args:?}: {report}");
+
+                let output = fixture.run_command(args, place, false);
+                assert_eq!(output.status.code(), Some(0), "{args:?}: {output:?}");
+                let said = String::from_utf8_lossy(&output.stdout);
+                assert_eq!(said.contains(&advice), advised, "{args:?}: {said}");
+                let nothing = "candidates found, but sbh could not check every process.";
+                let nothing = said.contains(nothing);
+                assert_eq!(nothing, advised && command == "emergency", "{said}");
+            }
+        }
+        // Plain `scan` offers the output without a look at the processes.
+        let output = fixture.run_command(&scan, &plain, false);
+        let said = String::from_utf8_lossy(&output.stdout);
+        assert!(said.contains("(without root it keeps what it cannot check)"));
+        assert!(kept.iter().all(|output| output.exists()));
+
+        let output = fixture.run_command(&met, &work, true);
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["recovery_goals"][0]["targets_met"], true, "{report}");
+        assert_eq!(report["advice"], Value::Null, "{report}");
+
+        // Nothing else keeps them: root sees every process and takes both.
+        if !geteuid().is_root() {
+            return;
+        }
+        fixture.caller_uid = Uid::from_raw(0);
+        fixture.caller_gid = Gid::from_raw(0);
+        common::repeat_while_spoiled(
+            || {
+                let output = fixture.run_command(&clean, &work, true);
+                serde_json::from_slice::<Value>(&output.stdout).unwrap()
+            },
+            |report| report["advice"].is_string(),
+        );
+        assert!(!kept.iter().any(|output| output.exists()));
+        assert!(repos.join("app/src/main.rs").exists());
     }
 }
 

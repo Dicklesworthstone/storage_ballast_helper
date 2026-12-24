@@ -114,8 +114,8 @@ sbh status --json
 # Live status without TUI
 sbh status --watch
 
-# Emergency ballast release (works on 99% full disk)
-sbh emergency
+# Emergency recovery (works on 99% full disk)
+sudo sbh emergency
 
 # Quick disk pressure check (exit code 0 = safe, 1 = pressure)
 sbh check

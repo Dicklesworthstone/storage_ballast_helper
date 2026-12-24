@@ -67,6 +67,19 @@ Versions with published GitHub Release assets are marked **[release]**. Versions
   for days. On that Mac searches ended after 40 minutes where a full one takes
   about five hours, and 126 idle targets, 72 GB, waited on a disk with less
   than 1% free.
+- **`sbh emergency` without root says why it deleted nothing** (bd-f0yl). Only
+  root can see whether a process of another user needs a folder, so for other
+  users sbh keeps every large one. The report hid that: "no cleanup candidates
+  found", on a disk with 2% free, where root found and deleted the same folder.
+  `clean` said nothing at all. `emergency` and `clean` now end with the reason
+  and with what to run as root, in JSON as `advice`; `scan` does for source
+  projects, and with `--explain` for the rest. For `clean` and `scan` that is a
+  preview, since root uses its own configuration and home directory and may not
+  protect the same paths. What gets deleted and the exit code have not changed.
+  `sbh check` names the command for root as well.
+- **The skill that `install.sh` installs named a target that sbh refuses.**
+  `--target-free` takes a percentage, not `50G`. To free the space at once,
+  `clean` also needs `--no-quarantine`.
 
 ## v0.9.11 **[release]**
 

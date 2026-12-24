@@ -62,7 +62,7 @@ sbh stats --window 24h
 sbh blame --json
 
 # 8) Emergency recovery
-sbh emergency /data --target-free 10 --yes
+sudo sbh emergency /data --target-free 10 --yes
 ```
 
 ## Design Principles
@@ -666,7 +666,7 @@ To use that reserve before removing artifacts or quarantine recovery copies,
 pass its directory to emergency recovery:
 
 ```bash
-sbh emergency /data/tmp --ballast-dir /data/.sbh/ballast --yes
+sudo sbh emergency /data/tmp --ballast-dir /data/.sbh/ballast --yes
 ```
 
 `--ballast-dir` is repeatable and does not load configuration. Each explicit
@@ -2745,6 +2745,8 @@ Source: `src/daemon/notifications.rs`
 
 When a disk is at 99%+ utilization, normal operations may fail because they need to write temporary files, state, or logs. `sbh emergency` begins reclamation without a database or configuration-file prerequisite. It uses built-in defaults and in-memory scoring, reports to stdout/stderr, and leaves daemon state files untouched.
 
+Run it with `sudo`. Before it deletes a build tree or cache, sbh checks that no process uses it, and only root can check the processes of other users. Without root, sbh keeps what it cannot check. `emergency` and `clean` then say so at the end of their report (`advice` in the JSON), and what to run as root. So does `scan` for source projects, and with `--explain` for everything it checks. If `sudo` does not find sbh, give its full path: `sudo "$(command -v sbh)" emergency`. `emergency` reads no configuration, so as root it spares the same paths. `clean` and `scan` as root use root's configuration and home directory, which may not protect the same paths, so look at a `--dry-run` first.
+
 After a quarantine drain physically removes payloads and finalizes their recovery records, the command tries to save completion receipts in the default activity ledger. Payloads left partial, absent, restored, or refused produce no success receipt. A drain without completions never opens the ledger; a receipt-write failure warns and does not stop recovery.
 
 Independently of SQLite, emergency unlinks and quarantine purges write a private JSONL audit record before attempting irreversible work, then a correlated completion, cancellation, or incomplete outcome. A recursive removal can fail after deleting some children: incomplete records keep reclaimed bytes unknown and never count as successful deletions. An attempt with no terminal record means the outcome is unknown, including after a crash. Receipt I/O is advisory; failed writes cannot prevent emergency recovery. The executor renews live deletion authority after the attempt is written. Declined prompts, previews, and candidates refused before an attempt do not create receipts.
@@ -2795,7 +2797,7 @@ when the scan finds no candidates. A script can require verified headroom
 before restarting work.
 
 ```bash
-sbh emergency /data --target-free 15 --force --require-target --yes
+sudo sbh emergency /data --target-free 15 --force --require-target --yes
 ```
 
 Success then requires verified recovery on every path. The command skips
@@ -2820,7 +2822,7 @@ If files cannot be created because the filesystem has exhausted its inodes,
 request an inode recovery target even when plenty of bytes remain:
 
 ```bash
-sbh emergency /data --target-free-inodes 10 --yes
+sudo sbh emergency /data --target-free-inodes 10 --yes
 ```
 
 `--target-free-inodes PERCENT` adds an available-inode goal to the existing
@@ -3546,7 +3548,7 @@ For test harness conventions and structured logging registration, see `docs/test
 - Ask the scorer directly: `sbh explain --why-not <dir>` scores that directory now, runs the deletion preflight, and prints the first thing standing in the way (a `.sbh-protect` marker or protected pattern, an exclusion, a scoring veto, a preflight refusal such as a source tree or an active lease, or a score below `scoring.min_score`) followed by the full factor table. Add `--counterfactual` to see the smallest change of age, size, or pressure that would flip it to Delete, and `--json` for the same report as data.
 - `sbh scan <path> --min-score 0.0` lists everything the scorer saw; each line ends with an id for `sbh explain --id`.
 - Check protections via `sbh protect --list`.
-- Use `sbh emergency <path>` for immediate recovery.
+- Use `sudo sbh emergency <path>` for immediate recovery. Without root sbh cannot check every process and keeps most folders: see [Emergency Recovery](#emergency-recovery).
 
 ### "Cleanup is too conservative"
 - Inspect policy mode (`observe`/`canary`/`enforce`).
