@@ -1380,7 +1380,7 @@ fn run_orange_reclaim(engine: &'static str) -> Vec<String> {
     // A distinct root remains quiet. Neither layout grants a pool to /.
     let shared = fs::metadata(root).unwrap().dev() == fs::metadata(&fixture_mount).unwrap().dev();
     let series = [(12, 110_000_000_000)];
-    let table = table_of(&[
+    let mut mounts = vec![
         mount_entry(&fixture_mount, root_total, root_free, false, &series),
         mount_entry(
             root,
@@ -1389,7 +1389,17 @@ fn run_orange_reclaim(engine: &'static str) -> Vec<String> {
             root_ro,
             if shared { &series } else { &[] },
         ),
-    ]);
+    ];
+    // The injected `/` covers `/dev/shm` as well. Without an entry of its own
+    // the daemon takes the log mirror's place for a disk and turns the mirror
+    // on, while the log writer sees the host's full swap and refuses (bd-d4tm).
+    if Path::new("/dev/shm").is_dir() {
+        mounts.push(
+            r#"{"path":"/dev/shm","fs_type":"tmpfs","total":64000000000,"free":32000000000,"ram_backed":true}"#
+                .to_string(),
+        );
+    }
+    let table = table_of(&mounts);
     let scenario = ScenarioConfig {
         root_paths: vec![fixtures.root.clone()],
         min_file_age_minutes: 1,

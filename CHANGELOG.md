@@ -12,6 +12,10 @@ Versions with published GitHub Release assets are marked **[release]**. Versions
   (bd-xhhm). It added the whole file for every hard link it met. On one server
   0.7 GB with 39 names each made a folder of 4.2 GB look like 31, and a build
   area of 72 GB like 250. Folders the report measures in full were right before.
+- **The daemon says why it keeps no copy of its log in memory.** When its disk
+  came under pressure it logged "not mirroring: … observation pending" and
+  nothing after that, also where the reason was a full swap. The reason now
+  follows as soon as it is known.
 
 ## v0.9.11 **[release]**
 

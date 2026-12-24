@@ -5040,6 +5040,9 @@ pub struct MonitoringDaemon {
     /// When the RAM fallback's headroom was last checked while the logging
     /// mount was pressured (bd-ffjj).
     logging_ram_checked_at: Option<Instant>,
+    /// The last logging line refused the mirror without a reading of the RAM.
+    /// The first reading then gets a line of its own.
+    logging_refusal_unread: bool,
     /// The logger's actual startup destination; resolving a fallback path can
     /// itself touch a filesystem and must not recur on the monitor thread.
     logging_ram_path: Option<PathBuf>,
@@ -7693,6 +7696,7 @@ impl MonitoringDaemon {
             logging_placement,
             logging_level_logged: None,
             logging_ram_checked_at: None,
+            logging_refusal_unread: false,
             logging_ram_path,
             logging_ram_observer: None,
             special_alerts: AlertThrottle::default(),
@@ -8103,7 +8107,8 @@ impl MonitoringDaemon {
     /// (bd-ffjj); Yellow or better turns it off. While pressured, the RAM
     /// headroom is re-checked every [`LOGGING_RAM_RECHECK`], so a mirror stops
     /// when swap fills and a refused one starts once RAM recovers. One log
-    /// line per level or mirror change, never per tick.
+    /// line per level or mirror change, and one more when the RAM is read only
+    /// after it; never per tick.
     fn note_logging_mount_level(&mut self, mount: &Path, level: PressureLevel) {
         if !self.logging_placement.on_monitored_fs
             || mount.to_string_lossy() != self.logging_placement.device
@@ -8123,6 +8128,7 @@ impl MonitoringDaemon {
             return;
         }
         self.logging_level_logged = Some(level);
+        let mut unread = false;
         let refusal = if pressured {
             // A margin to start, the plain floors to keep: no flapping at a
             // threshold (bd-sz85).
@@ -8137,6 +8143,7 @@ impl MonitoringDaemon {
                     }
                     Err(error) => {
                         self.logging_ram_checked_at = None;
+                        unread = true;
                         Some(format!("RAM log headroom is unavailable: {error}"))
                     }
                 }
@@ -8167,9 +8174,14 @@ impl MonitoringDaemon {
         };
         let mirror = pressured && refusal.is_none();
         let mirror_changed = mirror != self.logging_placement.mirroring;
-        if !level_changed && !mirror_changed {
+        // The line of a level change is mostly written before the first
+        // reading. Without a second one "pending" stayed the last word, also
+        // on a host whose swap was full.
+        let first_reading = self.logging_refusal_unread && !unread;
+        if !level_changed && !mirror_changed && !first_reading {
             return;
         }
+        self.logging_refusal_unread = unread;
         let level_name = format!("{level:?}").to_lowercase();
         self.logging_placement.level = Some(level_name.clone());
         if mirror_changed {
@@ -27192,6 +27204,7 @@ mod tests {
             daemon.note_logging_mount_level(Path::new("/"), PressureLevel::Orange);
             assert!(!daemon.logging_placement.mirroring);
             assert!(daemon.logging_ram_checked_at.is_none());
+            assert!(daemon.logging_refusal_unread, "no reading yet");
         }
         assert_eq!(*platform.minima.lock(), vec![15]);
         resume.send(()).unwrap();
@@ -27224,6 +27237,10 @@ mod tests {
             thread::yield_now();
         }
         assert!(!daemon.logging_placement.mirroring);
+        assert!(
+            !daemon.logging_refusal_unread,
+            "the refusal that was read is logged, not the pending one"
+        );
         assert_eq!(*platform.minima.lock(), vec![15, 10, 15, 10]);
 
         // A missing logging mount cannot retain old mirror authority merely
