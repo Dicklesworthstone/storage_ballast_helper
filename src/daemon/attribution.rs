@@ -790,7 +790,7 @@ fn read_directory(
         if FileType::from_raw_mode(stat.st_mode).is_dir() {
             children.push((name.to_owned(), stat));
         } else {
-            own = own.saturating_add(stat_blocks(&stat).unwrap_or(0));
+            own = own.saturating_add(stat_blocks_per_name(&stat).unwrap_or(0));
         }
     }
     let (mut sampled_bytes, mut sampled) = (0_u64, 0_u64);
@@ -799,7 +799,7 @@ fn read_directory(
             return None;
         }
         if let Ok(stat) = statat(directory, name, AtFlags::SYMLINK_NOFOLLOW) {
-            sampled_bytes = sampled_bytes.saturating_add(stat_blocks(&stat).unwrap_or(0));
+            sampled_bytes = sampled_bytes.saturating_add(stat_blocks_per_name(&stat).unwrap_or(0));
             sampled += 1;
         }
     }
@@ -1001,6 +1001,15 @@ fn stat_inode(stat: &Stat) -> Option<u64> {
 #[allow(clippy::useless_conversion)]
 fn stat_blocks(stat: &Stat) -> Option<u64> {
     u64::try_from(stat.st_blocks).ok()?.checked_mul(512)
+}
+
+/// What one name of a file stands for in an estimate, which cannot tell whether
+/// it met the file before. 0.7 GB with 39 names each made a folder of 4 GB look
+/// like 31 (bd-xhhm). Names outside the tree take their part with them, as the
+/// file stays when the tree goes.
+#[allow(clippy::useless_conversion)]
+fn stat_blocks_per_name(stat: &Stat) -> Option<u64> {
+    Some(stat_blocks(stat)? / u64::from(stat.st_nlink).max(1))
 }
 
 /// A file with one link cannot be met twice, so only hard-linked files need
@@ -1695,6 +1704,36 @@ mod tests {
         }
         assert_eq!(sum, exact * BRANCHES as u64);
         let whole = estimate_within(tree.path(), 110, &mut |_| 0);
+        assert_eq!(whole, Some((exact, false)));
+    }
+
+    /// Four folders hold the same eight files. The root costs 5 and one folder 9,
+    /// so 25 reads one of the four.
+    #[test]
+    fn an_estimate_counts_a_file_with_several_names_once() {
+        let tree = tempfile::tempdir().unwrap();
+        let folder = |index: usize| tree.path().join(format!("d{index}"));
+        let mut again = 0;
+        for index in 0..4 {
+            fs::create_dir(folder(index)).unwrap();
+            for name in 0..8 {
+                let file = folder(index).join(format!("f{name}"));
+                if index == 0 {
+                    fs::write(file, vec![8u8; 4096]).unwrap();
+                } else {
+                    let first = folder(0).join(format!("f{name}"));
+                    again += fs::metadata(&first).unwrap().blocks() * 512;
+                    fs::hard_link(first, file).unwrap();
+                }
+            }
+        }
+        let exact = allocated_tree(tree.path()) - again;
+        for pick in 0..4 {
+            let choose = &mut |len: usize| pick.min(len - 1);
+            let estimated = estimate_within(tree.path(), 25, choose);
+            assert_eq!(estimated, Some((exact, true)));
+        }
+        let whole = estimate_within(tree.path(), 1000, &mut |_| 0);
         assert_eq!(whole, Some((exact, false)));
     }
 
