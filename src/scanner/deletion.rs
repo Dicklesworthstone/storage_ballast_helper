@@ -8935,7 +8935,8 @@ mod tests {
         scoring::HOURS_AHEAD.set(13);
 
         let executor = DeletionExecutor::new(offline_config(), None);
-        let candidate = make_identity_candidate(&build, 1, 0.95);
+        let mut candidate = make_identity_candidate(&build, 1, 0.95);
+        candidate.classification.category = ArtifactCategory::BuildOutput;
         // Both ways to look: Linux's own sweep, and the one other systems use.
         let native = crate::platform::current();
         let preflight = || {
