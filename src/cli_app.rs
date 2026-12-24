@@ -17979,10 +17979,12 @@ fn accessible_undo_store(path: &Path) -> io::Result<bool> {
 /// The folders whose store may hold an entry from `path`, up to `/`.
 ///
 /// A test stops below the temp folder. What its host really keeps in
-/// `/.sbh/quarantine`, readable or not, says nothing about the code (bd-lbcw).
+/// `/.sbh/quarantine` or `/tmp/.sbh/quarantine`, readable or not, says nothing
+/// about the code (bd-lbcw).
 fn store_folders(path: &Path) -> impl Iterator<Item = &Path> {
+    let own = cfg!(test).then(|| ["/tmp".into(), "/private/tmp".into(), std::env::temp_dir()]);
     path.ancestors()
-        .take_while(|folder| !cfg!(test) || !std::env::temp_dir().starts_with(folder))
+        .take_while(move |folder| !own.iter().flatten().any(|temp| temp.starts_with(folder)))
 }
 
 /// Inspect known store locations only, never recurse through user data.
