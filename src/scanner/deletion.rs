@@ -45,7 +45,7 @@ use crate::scanner::patterns::{
 use crate::scanner::planner::{hard_veto, rejected_observations};
 use crate::scanner::protection::{self, StowawayScanConfig};
 use crate::scanner::quarantine::{self, QuarantineStore, QuarantineUnavailable};
-use crate::scanner::scoring::{CandidacyScore, DecisionAction, ScoreFactors};
+use crate::scanner::scoring::{self, CandidacyScore, DecisionAction, ScoreFactors};
 use crate::scanner::source_roots::SourceRootPolicy;
 use crate::scanner::walker;
 
@@ -786,6 +786,9 @@ pub enum SkipReason {
     /// Nothing is known against this one, so it must not enter backoff: the
     /// slow candidates do, and leave it the next pass.
     BatchTimeSpent,
+    /// Build output that changed after the scan, or has nothing beside it to be
+    /// built from (`scoring::build_output_keep_reason`).
+    BuildOutputNeeded,
 }
 
 impl SkipReason {
@@ -795,7 +798,7 @@ impl SkipReason {
     /// mapping a `skipped_by_reason` JSON key back to its prose. Previously this
     /// list was duplicated at each call site, so adding a variant silently left
     /// it unexplained. `all_covers_every_variant` guards completeness.
-    pub const ALL: [Self; 28] = [
+    pub const ALL: [Self; 29] = [
         Self::TargetFreeReached,
         Self::PathGone,
         Self::FileOpen,
@@ -824,6 +827,7 @@ impl SkipReason {
         Self::IncrementalQuarantineUnsupported,
         Self::FilesystemRecovery,
         Self::BatchTimeSpent,
+        Self::BuildOutputNeeded,
     ];
 
     /// Resolve a `skipped_by_reason` key back to its variant.
@@ -866,6 +870,7 @@ impl SkipReason {
             Self::IncrementalQuarantineUnsupported => "incremental_quarantine_unsupported",
             Self::FilesystemRecovery => "filesystem_recovery",
             Self::BatchTimeSpent => "batch_time_spent",
+            Self::BuildOutputNeeded => "build_output_needed",
         }
     }
 
@@ -931,6 +936,9 @@ impl SkipReason {
             }
             Self::BatchTimeSpent => {
                 "reading other candidates used up this batch's time — left for the next pass"
+            }
+            Self::BuildOutputNeeded => {
+                "build output that changed since the scan, or that nothing beside it can build again"
             }
         }
     }
@@ -2531,12 +2539,19 @@ impl DeletionExecutor {
                 walker::collect_open_path_ancestors_with_check(platform, &scopes, &continue_scan)
             },
         );
-        let (mut paths, complete) = walker::mutation_reference_paths(
-            platform.unwrap_or(&native),
-            &scopes,
-            descriptors,
-            &continue_scan,
-        );
+        let platform = platform.unwrap_or(&native);
+        let (mut paths, mut complete) =
+            walker::mutation_reference_paths(platform, &scopes, descriptors, &continue_scan);
+        if roots.iter().any(|root| protection::is_next_build(root)) {
+            match walker::serves_an_unknown_next_build(platform) {
+                Ok(false) => {}
+                Ok(true) => {
+                    let builds = roots.iter().filter(|root| protection::is_next_build(root));
+                    held.extend(builds.cloned());
+                }
+                Err(_) => complete = false,
+            }
+        }
         for ((original, physical), scope) in bindings.into_iter().zip(&scopes) {
             if !survey.allowed() {
                 return (held, false);
@@ -2813,6 +2828,14 @@ impl DeletionExecutor {
         //     and does not depend on what any scoring stage did.
         if meta.is_dir() && sacred.contains_sacred(path, &self.config) {
             return Err(SkipReason::SacredStowaway);
+        }
+
+        // 6d. Build output that somebody made or moved here after the scan, or
+        //     whose sources have gone since.
+        if candidate.classification.category == ArtifactCategory::BuildOutput
+            && scoring::build_output_keep_reason(path, Duration::MAX).is_some()
+        {
+            return Err(SkipReason::BuildOutputNeeded);
         }
 
         Ok(())
@@ -5622,6 +5645,7 @@ mod tests {
                 SkipReason::IncrementalQuarantineUnsupported => 25,
                 SkipReason::FilesystemRecovery => 26,
                 SkipReason::BatchTimeSpent => 27,
+                SkipReason::BuildOutputNeeded => 28,
             }
         }
         let mut seen = [false; SkipReason::ALL.len()];
@@ -8905,13 +8929,10 @@ mod tests {
         let project = dir.path().join("site");
         let build = project.join(".next");
         fs::create_dir_all(build.join("server")).unwrap();
+        fs::create_dir(project.join("app")).unwrap();
         fs::write(build.join("package.json"), r#"{"type": "commonjs"}"#).unwrap();
         fs::write(build.join("required-server-files.js"), "self.x={}").unwrap();
-        let mut server = std::process::Command::new("sleep")
-            .arg("60")
-            .current_dir(&project)
-            .spawn()
-            .unwrap();
+        scoring::HOURS_AHEAD.set(13);
 
         let executor = DeletionExecutor::new(offline_config(), None);
         let candidate = make_identity_candidate(&build, 1, 0.95);
@@ -8931,11 +8952,43 @@ mod tests {
                 executor.preflight_check(&candidate, Some(&held), &mut stats, None)
             })
         };
-        let while_served = preflight();
-        server.kill().unwrap();
-        server.wait().unwrap();
-        assert_eq!(while_served, [Err(SkipReason::FileOpen); 2]);
+        // A shell that waits for its input, under a name of its own if given.
+        let while_running = |name: &str, folder: &Path| {
+            use std::io::{Read as _, Write as _};
+            let mut server = std::process::Command::new("sh")
+                .current_dir(folder)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let commands = server.stdin.as_mut().unwrap();
+            if !name.is_empty() {
+                writeln!(commands, "printf '{name}' >/proc/$$/comm").unwrap();
+            }
+            writeln!(commands, "echo").unwrap();
+            let ready = server.stdout.as_mut().unwrap().read_exact(&mut [0]);
+            let result = preflight();
+            server.kill().unwrap();
+            server.wait().unwrap();
+            ready.unwrap();
+            result
+        };
+        let in_use = [Err(SkipReason::FileOpen); 2];
+        assert_eq!(while_running("", &project), in_use);
+        assert_eq!(while_running("", dir.path()), [Ok(()); 2]);
+        // `next start DIR`. macOS does not show the name that Next.js takes.
+        #[cfg(target_os = "linux")]
+        assert_eq!(while_running("next-server (v1", dir.path()), in_use);
         assert_eq!(preflight(), [Ok(()); 2]);
+
+        // Since the scan somebody built the site again, or moved it here, or
+        // took away what it is built from.
+        let needed = [Err(SkipReason::BuildOutputNeeded); 2];
+        scoring::HOURS_AHEAD.set(11);
+        assert_eq!(preflight(), needed);
+        scoring::HOURS_AHEAD.set(13);
+        fs::rename(project.join("app"), dir.path().join("app")).unwrap();
+        assert_eq!(preflight(), needed);
     }
 
     #[test]

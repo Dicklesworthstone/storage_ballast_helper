@@ -147,7 +147,7 @@ use crate::scanner::regret::{
 };
 use crate::scanner::scoring::{
     ActiveReferenceSummary, ArtifactCertainty, CACHE_REDELETION_MEMORY, CandidacyScore,
-    ScoringEngine, cache_redeletion_counts, is_warm_cache,
+    ScoringEngine, cache_redeletion_counts, candidate_arrival_age, is_warm_cache,
 };
 use crate::scanner::walker::{
     ActiveReferenceIndex, ActiveReferenceScanConfig, Below, DirectoryWalker, FsIdentity, TreeAge,
@@ -5456,33 +5456,6 @@ fn adjusted_candidate_age_after_arrival(
         return observed_age;
     }
     observed_age.max(min_age)
-}
-
-/// How long ago a candidate's root came to be where it is: the newer of its
-/// birth time and its status-change time. A copy is born when it is copied;
-/// a tree moved into place keeps its birth time and mtime but gets a new
-/// ctime; an extracted archive is born when it is extracted. Writes deep
-/// inside a build tree change neither. A time in the future counts as now.
-fn candidate_arrival_age(path: &Path) -> Option<Duration> {
-    let metadata = std::fs::symlink_metadata(path).ok()?;
-    #[cfg(unix)]
-    let changed = {
-        use std::os::unix::fs::MetadataExt as _;
-        u64::try_from(metadata.ctime())
-            .ok()
-            .map(|secs| SystemTime::UNIX_EPOCH + Duration::from_secs(secs))
-    };
-    #[cfg(not(unix))]
-    let changed = None;
-    let arrived = [metadata.created().ok(), changed]
-        .into_iter()
-        .flatten()
-        .max()?;
-    Some(
-        SystemTime::now()
-            .duration_since(arrived)
-            .unwrap_or(Duration::ZERO),
-    )
 }
 
 fn push_unique_path(paths: &mut Vec<PathBuf>, candidate: PathBuf) {

@@ -28,7 +28,7 @@ use crate::scanner::patterns::{
     classify_swiftpm_tree, within_protected_swiftpm_store,
 };
 use crate::scanner::protection::ProtectionRegistry;
-use crate::scanner::scoring::ActiveReferenceSummary;
+use crate::scanner::scoring::{ActiveReferenceSummary, holds_next_sources};
 
 mod build_scopes;
 use build_scopes::BuildDirectoryScopes;
@@ -3764,6 +3764,36 @@ pub(crate) fn use_scope(candidate: &Path) -> &Path {
         .unwrap_or(candidate)
 }
 
+/// Whether `process` is a Next.js server with no site in the folder it works in.
+///
+/// `next start DIR` does not go to DIR, and opens a file of the build only
+/// while it reads it. So the server may run on any `.next`, and keeps them all.
+/// Next.js gives its servers this name. One whose folder has been deleted has
+/// lost its build with it.
+fn is_next_server_elsewhere(process: &crate::platform::types::ProcessInfo) -> bool {
+    let Some(folder) = others_working_directory(process)
+        .filter(|_| process.name.starts_with("next-server"))
+        .filter(|folder| {
+            let shown = folder.as_os_str().as_encoded_bytes();
+            !shown.ends_with(b" (deleted)")
+        })
+    else {
+        return false;
+    };
+    // The folder of a container may be one that sbh does not have.
+    let own = PathBuf::from(format!("/proc/{}/cwd", process.pid));
+    ![folder, &own]
+        .iter()
+        .any(|folder| folder.join(".next").is_dir() || holds_next_sources(folder))
+}
+
+/// Whether a process may run on any Next.js build, see
+/// [`is_next_server_elsewhere`].
+pub(crate) fn serves_an_unknown_next_build(platform: &dyn Platform) -> Result<bool> {
+    let processes = platform.process_list_without_command_lines()?;
+    Ok(processes.iter().any(is_next_server_elsewhere))
+}
+
 // The cache and its consumers read the same snapshot. Share all three
 // projections together so a cache fill or hit never copies every path,
 // process name, identity and declared build directory under the cache lock.
@@ -3772,6 +3802,8 @@ struct ReferenceEvidence {
     references: HashMap<PathBuf, ActiveReferenceSummary>,
     references_by_identity: HashMap<FsIdentity, ActiveReferenceSummary>,
     build_scopes: BuildDirectoryScopes,
+    /// The first Next.js server that may run on any build.
+    next_server_elsewhere: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -3887,6 +3919,11 @@ impl ActiveReferenceIndex {
                 |scope| self.summary_for_identity(scope),
             )
         };
+        if scope != path
+            && let Some(server) = &self.evidence.next_server_elsewhere
+        {
+            summary.mark_incomplete(server.clone());
+        }
         self.evidence
             .build_scopes
             .extend_summary(path, &mut summary);
@@ -3964,6 +4001,14 @@ fn collect_process_owners(
                             .indexed_process_mut(process.pid, Some(&process.name))
                             .working_directory = true;
                     });
+                }
+                if is_next_server_elsewhere(&process) {
+                    let (pid, name) = (process.pid, &process.name);
+                    Arc::make_mut(&mut index.evidence)
+                        .next_server_elsewhere
+                        .get_or_insert_with(|| {
+                            format!("pid {pid} ({name}) may run on this build: it works in a folder without one")
+                        });
                 }
                 app_instances.extend(AppInstance::of_process(&process));
                 process_names.insert(process.pid, process.name);
@@ -5162,6 +5207,50 @@ mod tests {
         let identity = identity_for_path(&root, false).unwrap();
         let gone = index.summary_for_candidate(&root.join("gone/.next"), identity);
         assert!(gone.safe_reclaim_reason().is_some(), "{gone:?}");
+    }
+
+    /// bd-huis: `next start DIR` works where somebody typed it, and nothing
+    /// there says which build it runs on.
+    #[test]
+    fn a_next_server_without_a_site_where_it_works_keeps_every_next_build() {
+        let tmp = TempDir::new().unwrap();
+        let root = crate::core::paths::resolve_absolute_path(tmp.path());
+        for folder in ["idle/.next", "idle/dist", "home", "other/app"] {
+            fs::create_dir_all(root.join(folder)).unwrap();
+        }
+        let server = "next-server (v1";
+        let cases = [
+            (server, "home", true),
+            // It shows its site, whatever that calls its build folder.
+            (server, "other", false),
+            (server, "home (deleted)", false),
+            ("node", "home", false),
+        ];
+        for (name, folder, keeps) in cases {
+            let platform = TestActiveRefPlatform {
+                processes: vec![crate::platform::types::ProcessInfo {
+                    cwd: Some(root.join(folder)),
+                    ..process(i32::MAX, name, None)
+                }],
+                ..Default::default()
+            };
+            let index = collect_active_reference_index(&platform, std::slice::from_ref(&root));
+            let used = |folder: &str| {
+                let path = root.join(folder);
+                let identity = identity_for_path(&path, false).unwrap();
+                let summary = index.summary_for_candidate(&path, identity);
+                summary.safe_reclaim_reason().map(String::from)
+            };
+            let reason = keeps.then(|| {
+                let pid = i32::MAX;
+                format!(
+                    "pid {pid} ({name}) may run on this build: it works in a folder without one"
+                )
+            });
+            assert_eq!(used("idle/.next"), reason, "{name} {folder}");
+            assert_eq!(used("idle/dist"), None, "{name} {folder}");
+            assert_eq!(serves_an_unknown_next_build(&platform).unwrap(), keeps);
+        }
     }
 
     #[test]

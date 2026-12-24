@@ -9,7 +9,7 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Write as _};
 use std::path::{Component, Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use crate::core::config::ScoringConfig;
 use crate::platform::cleanup_catalog::{CleanupConfidence, CleanupRule, ReclaimCommand};
@@ -1076,7 +1076,6 @@ impl ScoringEngine {
         named_scratch_veto_reason(input)
             .or_else(|| node_modules_veto_reason(input))
             .or_else(|| build_output_veto_reason(input))
-            .or_else(|| next_build_veto_reason(input))
     }
 
     fn vetoed(&self, input: &CandidateInput, reason: Cow<'static, str>) -> CandidacyScore {
@@ -1789,42 +1788,109 @@ fn is_tiny_tree(input: &CandidateInput) -> bool {
         })
 }
 
-/// Refuses a `dist` or `build` that no build gives back, or too small to
-/// matter (bd-cqku).
-///
-/// An npm package that somebody unpacked looks like a project, with `dist`
-/// beside a `package.json` that even names a build script. But its sources were
-/// never published, so `dist` is all the code there is.
+/// Refuses build output that must stay, or that is too small to matter.
 fn build_output_veto_reason(input: &CandidateInput) -> Option<Cow<'static, str>> {
-    if input.classification.category != ArtifactCategory::BuildOutput
-        || !matches!(input.path.file_name()?.to_str(), Some("dist" | "build"))
-    {
+    if input.classification.category != ArtifactCategory::BuildOutput {
         return None;
     }
-    let reason = if input.path.parent().is_none_or(holds_no_sources) {
-        "build output with nothing beside it to build it from"
-    } else if is_tiny_tree(input) {
-        "build output too small to be worth a broken checkout"
-    } else {
-        return None;
-    };
-    Some(Cow::Borrowed(reason))
+    build_output_keep_reason(&input.path, input.age).or_else(|| {
+        (matches!(input.path.file_name()?.to_str(), Some("dist" | "build")) && is_tiny_tree(input))
+            .then_some(Cow::Borrowed(
+                "build output too small to be worth a broken checkout",
+            ))
+    })
 }
 
 /// Idle hours before a `.next` goes, at every pressure. A finished build may
 /// wait for somebody to start its site, and no process shows that (bd-huis).
 pub(crate) const NEXT_BUILD_IDLE_HOURS: u64 = 12;
 
-fn next_build_veto_reason(input: &CandidateInput) -> Option<Cow<'static, str>> {
-    (input.classification.category == ArtifactCategory::BuildOutput
-        && crate::scanner::protection::is_next_build(&input.path)
-        && input.age < Duration::from_hours(NEXT_BUILD_IDLE_HOURS))
-    .then(|| {
-        Cow::Owned(format!(
-            "Next.js build: idle {}s, needs {NEXT_BUILD_IDLE_HOURS} h",
-            input.age.as_secs()
-        ))
-    })
+/// Why build output stays, by what lies on the disk now: the executor asks
+/// again right before it deletes. `idle` is what the scan found inside it.
+///
+/// An npm package that somebody unpacked looks like a project, with `dist`
+/// beside a `package.json` that even names a build script. But its sources were
+/// never published, so `dist` is all the code there is (bd-cqku). A site copied
+/// to where it runs has its `.next` without the sources, too.
+pub(crate) fn build_output_keep_reason(path: &Path, idle: Duration) -> Option<Cow<'static, str>> {
+    let project = path.parent();
+    match path.file_name()?.to_str()? {
+        "dist" | "build" if project.is_none_or(holds_no_sources) => Some(Cow::Borrowed(
+            "build output with nothing beside it to build it from",
+        )),
+        ".next" if !project.is_some_and(holds_next_sources) => Some(Cow::Borrowed(
+            "Next.js build with no app or pages folder beside it to build it from",
+        )),
+        ".next" => {
+            let idle = idle.min(next_build_idle(path));
+            (idle < Duration::from_hours(NEXT_BUILD_IDLE_HOURS)).then(|| {
+                Cow::Owned(format!(
+                    "Next.js build: idle {}s, needs {NEXT_BUILD_IDLE_HOURS} h",
+                    idle.as_secs()
+                ))
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Whether `project` has what `next build` makes a site from.
+pub(crate) fn holds_next_sources(project: &Path) -> bool {
+    ["app", "pages", "src/app", "src/pages"]
+        .iter()
+        .any(|folder| project.join(folder).is_dir())
+}
+
+/// How long nothing has come, gone or changed at the top of a `.next` and of
+/// its project. A new build does all three, and a move into place keeps every
+/// write time. Zero when it cannot be told.
+fn next_build_idle(build: &Path) -> Duration {
+    let entries: std::io::Result<Vec<PathBuf>> = std::fs::read_dir(build)
+        .and_then(|entries| entries.map(|entry| entry.map(|e| e.path())).collect());
+    let (Ok(entries), Some(project)) = (entries, build.parent()) else {
+        return Duration::ZERO;
+    };
+    entries
+        .iter()
+        .map(PathBuf::as_path)
+        .chain([build, project])
+        .map(candidate_arrival_age)
+        .min()
+        .flatten()
+        .unwrap_or(Duration::ZERO)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How far ahead the clock of [`candidate_arrival_age`] is: a test can
+    /// backdate a write, but neither a birth nor a change.
+    pub(crate) static HOURS_AHEAD: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How long ago a candidate's root came to be where it is: the newer of its
+/// birth time and its status-change time. A copy is born when it is copied;
+/// a tree moved into place keeps its birth time and mtime but gets a new
+/// ctime; an extracted archive is born when it is extracted. Writes deep
+/// inside a build tree change neither. A time in the future counts as now.
+pub(crate) fn candidate_arrival_age(path: &Path) -> Option<Duration> {
+    let metadata = std::fs::symlink_metadata(path).ok()?;
+    #[cfg(unix)]
+    let changed = {
+        use std::os::unix::fs::MetadataExt as _;
+        u64::try_from(metadata.ctime())
+            .ok()
+            .map(|secs| SystemTime::UNIX_EPOCH + Duration::from_secs(secs))
+    };
+    #[cfg(not(unix))]
+    let changed = None;
+    let arrived = [metadata.created().ok(), changed]
+        .into_iter()
+        .flatten()
+        .max()?;
+    let now = SystemTime::now();
+    #[cfg(test)]
+    let now = now + Duration::from_hours(HOURS_AHEAD.get());
+    Some(now.duration_since(arrived).unwrap_or(Duration::ZERO))
 }
 
 /// Whether a folder shows only what npm publishes around the built code:
@@ -2369,8 +2435,8 @@ fn is_system_path(path: &Path) -> bool {
 mod tests {
     use super::{
         ActiveReferenceSummary, ArtifactCertainty, CandidateInput, DecisionAction,
-        HARD_REFUSE_BUNDLE_EXTENSIONS, PACKAGE_MANAGER_MARKS, SMALLEST_REBUILDABLE_BYTES,
-        ScoringEngine, classify_certainty, is_system_path,
+        HARD_REFUSE_BUNDLE_EXTENSIONS, HOURS_AHEAD, PACKAGE_MANAGER_MARKS,
+        SMALLEST_REBUILDABLE_BYTES, ScoringEngine, classify_certainty, is_system_path,
     };
     use crate::core::config::ScoringConfig;
     use crate::platform::types::SacredPathSource;
@@ -3366,7 +3432,7 @@ mod tests {
             (&["CMakeLists.txt"], "build", 2 << 20, None),
             (&["src/index.ts"], "dist", 16 << 10, tiny),
             // Other names keep their own rules.
-            (&[], ".next", 2 << 20, None),
+            (&[], ".output", 2 << 20, None),
         ];
         let tmp = tempfile::tempdir_in("/tmp").unwrap();
         for (index, &(beside, output, bytes, reason)) in cases.iter().enumerate() {
@@ -3377,8 +3443,9 @@ mod tests {
                 std::fs::write(file, "{}").unwrap();
             }
             let path = package.join(output);
-            std::fs::create_dir_all(&path).unwrap();
-            std::fs::write(path.join("index.js"), vec![b'/'; bytes]).unwrap();
+            // One level down: a script at the top is kept as source code anyway.
+            std::fs::create_dir_all(path.join("esm")).unwrap();
+            std::fs::write(path.join("esm/index.js"), vec![b'/'; bytes]).unwrap();
             let score = default_engine().score_candidate(
                 &CandidateInput {
                     path,
@@ -3413,23 +3480,34 @@ mod tests {
                 "self.__SERVER_FILES_MANIFEST={}",
             ),
         ];
-        let young = Some("Next.js build: idle 39600s, needs 12 h");
+        let young = Some("Next.js build: idle 396");
+        let deployed = Some("Next.js build with no app or pages folder beside it");
         let named = Some(("package.json", r#"{"name": "a"}"#));
         let more = Some(("package.json", r#"{"type": "commonjs", "main": "a"}"#));
+        // The build, what is beside it and in it, and hours since the last write
+        // that the scan found and since the last change of the folders.
         let cases = [
-            (".next", None, 13, None),
-            (".next", None, 11, young),
-            (".next", Some(("server.js", "")), 13, source),
-            (".next", named, 13, source),
-            (".next", more, 13, source),
+            (".next", "app", None, 13, 13, None),
+            (".next", "src/pages", None, 13, 13, None),
+            (".next", "app", None, 11, 13, young),
+            // Moved here or built again: the scan may have seen neither.
+            (".next", "app", None, 13, 11, young),
+            // A site copied to where it runs.
+            (".next", "public", None, 900, 900, deployed),
+            (".next", "app", Some(("server.js", "")), 13, 13, source),
+            (".next", "app", named, 13, 13, source),
+            (".next", "app", more, 13, 13, source),
             // Written by somebody, wherever the build is not Next's.
-            ("dist", None, 13, source),
+            ("dist", "app", None, 13, 13, source),
         ];
         let tmp = tempfile::tempdir_in("/tmp").unwrap();
-        for (index, (output, beside, hours, reason)) in cases.into_iter().enumerate() {
+        for (index, case) in cases.into_iter().enumerate() {
+            let (output, sources, beside, hours, unchanged, reason) = case;
+            HOURS_AHEAD.set(unchanged);
             let project = tmp.path().join(index.to_string());
             let path = project.join(output);
             std::fs::create_dir_all(&path).unwrap();
+            std::fs::create_dir_all(project.join(sources)).unwrap();
             std::fs::write(project.join("next.config.ts"), "").unwrap();
             std::fs::write(path.join("BUILD_ID"), vec![b'x'; 2 << 20]).unwrap();
             for (name, text) in written.into_iter().chain(beside) {
@@ -3448,11 +3526,15 @@ mod tests {
                 },
                 1.0,
             );
-            assert_eq!(
-                score.veto_reason.as_deref(),
-                reason,
-                "{output} {beside:?} {hours}"
-            );
+            match (score.veto_reason.as_deref(), reason) {
+                (None, None) => {
+                    assert_eq!(score.decision.action, DecisionAction::Delete, "{case:?}");
+                }
+                (Some(kept), Some(reason)) => {
+                    assert!(kept.starts_with(reason), "{case:?}: {kept}");
+                }
+                (kept, _) => panic!("{case:?}: {kept:?}"),
+            }
         }
     }
 
