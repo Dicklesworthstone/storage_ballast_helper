@@ -1073,7 +1073,10 @@ impl ScoringEngine {
         {
             return Some(Cow::Borrowed("contains source-code marker files"));
         }
-        named_scratch_veto_reason(input).or_else(|| node_modules_veto_reason(input))
+        named_scratch_veto_reason(input)
+            .or_else(|| node_modules_veto_reason(input))
+            .or_else(|| build_output_veto_reason(input))
+            .or_else(|| next_build_veto_reason(input))
     }
 
     fn vetoed(&self, input: &CandidateInput, reason: Cow<'static, str>) -> CandidacyScore {
@@ -1769,18 +1772,105 @@ const PACKAGE_MANAGER_MARKS: [&str; 8] = [
     ".deno",
 ];
 
-/// Deleting a smaller `node_modules` breaks a checkout and frees nothing. Most
-/// hold only a workspace package's links into the shared install: 17,600 of
-/// them gave 19 hosts 0.5 GB (bd-gb55).
-pub const SMALLEST_NODE_MODULES_BYTES: u64 = 1024 * 1024;
+/// Deleting a smaller `node_modules`, `dist` or `build` breaks a checkout and
+/// frees nothing.
+///
+/// Most such `node_modules` hold only a workspace package's links into the
+/// shared install: 17,600 of them gave 19 hosts 0.5 GB (bd-gb55), and 337 small
+/// build outputs 0.04 GB (bd-cqku).
+pub const SMALLEST_REBUILDABLE_BYTES: u64 = 1024 * 1024;
 
 fn is_tiny_tree(input: &CandidateInput) -> bool {
     // A nomination not measured yet may show its top folder's files only.
-    input.size_bytes < SMALLEST_NODE_MODULES_BYTES
+    input.size_bytes < SMALLEST_REBUILDABLE_BYTES
         && input.path.symlink_metadata().is_ok_and(|meta| {
             let tree = crate::scanner::walker::replay_opaque_tree_probe(&input.path, &meta, false);
-            tree.complete && tree.allocated_bytes < SMALLEST_NODE_MODULES_BYTES
+            tree.complete && tree.allocated_bytes < SMALLEST_REBUILDABLE_BYTES
         })
+}
+
+/// Refuses a `dist` or `build` that no build gives back, or too small to
+/// matter (bd-cqku).
+///
+/// An npm package that somebody unpacked looks like a project, with `dist`
+/// beside a `package.json` that even names a build script. But its sources were
+/// never published, so `dist` is all the code there is.
+fn build_output_veto_reason(input: &CandidateInput) -> Option<Cow<'static, str>> {
+    if input.classification.category != ArtifactCategory::BuildOutput
+        || !matches!(input.path.file_name()?.to_str(), Some("dist" | "build"))
+    {
+        return None;
+    }
+    let reason = if input.path.parent().is_none_or(holds_no_sources) {
+        "build output with nothing beside it to build it from"
+    } else if is_tiny_tree(input) {
+        "build output too small to be worth a broken checkout"
+    } else {
+        return None;
+    };
+    Some(Cow::Borrowed(reason))
+}
+
+/// Idle hours before a `.next` goes, at every pressure. A finished build may
+/// wait for somebody to start its site, and no process shows that (bd-huis).
+pub(crate) const NEXT_BUILD_IDLE_HOURS: u64 = 12;
+
+fn next_build_veto_reason(input: &CandidateInput) -> Option<Cow<'static, str>> {
+    (input.classification.category == ArtifactCategory::BuildOutput
+        && crate::scanner::protection::is_next_build(&input.path)
+        && input.age < Duration::from_hours(NEXT_BUILD_IDLE_HOURS))
+    .then(|| {
+        Cow::Owned(format!(
+            "Next.js build: idle {}s, needs {NEXT_BUILD_IDLE_HOURS} h",
+            input.age.as_secs()
+        ))
+    })
+}
+
+/// Whether a folder shows only what npm publishes around the built code:
+/// manifests, lockfiles, licence and readme. Stops at the first other name.
+fn holds_no_sources(folder: &Path) -> bool {
+    std::fs::read_dir(folder).map_or(true, |entries| {
+        entries.map_while(Result::ok).all(|entry| {
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            matches!(
+                name.as_str(),
+                "package.json"
+                    | "package-lock.json"
+                    | "npm-shrinkwrap.json"
+                    | "yarn.lock"
+                    | "pnpm-lock.yaml"
+                    | "bun.lock"
+                    | "bun.lockb"
+                    | "deno.json"
+                    | "deno.lock"
+                    | "node_modules"
+                    | "dist"
+                    | "build"
+                    | ".npmignore"
+                    | ".npmrc"
+                    | ".git"
+                    | ".sbh"
+                    | ".ds_store"
+            ) || matches!(
+                name.split(['.', '-', '_']).next(),
+                Some(
+                    "license"
+                        | "licence"
+                        | "copying"
+                        | "notice"
+                        | "readme"
+                        | "changelog"
+                        | "changes"
+                        | "history"
+                        | "authors"
+                        | "contributors"
+                        | "contributing"
+                        | "security"
+                )
+            )
+        })
+    })
 }
 
 /// Refuses a `node_modules` that is not the install of one project, or too
@@ -2279,7 +2369,7 @@ fn is_system_path(path: &Path) -> bool {
 mod tests {
     use super::{
         ActiveReferenceSummary, ArtifactCertainty, CandidateInput, DecisionAction,
-        HARD_REFUSE_BUNDLE_EXTENSIONS, PACKAGE_MANAGER_MARKS, SMALLEST_NODE_MODULES_BYTES,
+        HARD_REFUSE_BUNDLE_EXTENSIONS, PACKAGE_MANAGER_MARKS, SMALLEST_REBUILDABLE_BYTES,
         ScoringEngine, classify_certainty, is_system_path,
     };
     use crate::core::config::ScoringConfig;
@@ -3205,7 +3295,7 @@ mod tests {
             std::fs::create_dir_all(modules.join(".bin")).unwrap();
             std::fs::create_dir_all(modules.join("package/dist")).unwrap();
             std::fs::write(modules.join("package/dist/index.js"), vec![b'/'; bytes]).unwrap();
-            for size_bytes in [0, SMALLEST_NODE_MODULES_BYTES - 1] {
+            for size_bytes in [0, SMALLEST_REBUILDABLE_BYTES - 1] {
                 let input = CandidateInput {
                     path: modules.clone(),
                     size_bytes,
@@ -3257,6 +3347,111 @@ mod tests {
                 super::node_modules_veto_reason(&input).as_deref(),
                 Some(reason),
                 "{dir}"
+            );
+        }
+    }
+
+    /// bd-cqku: `dist` of an unpacked npm package is its code, not its output.
+    #[test]
+    fn a_build_output_goes_only_if_it_can_be_built_again_and_frees_something() {
+        let nothing = Some("build output with nothing beside it to build it from");
+        let tiny = Some("build output too small to be worth a broken checkout");
+        let published = ["package.json", "LICENSE", "README.md", "CHANGELOG-2.md"];
+        let cases: &[(&[&str], &str, usize, Option<&str>)] = &[
+            (&[], "dist", 2 << 20, nothing),
+            (&["node_modules/x", "yarn.lock"], "dist", 2 << 20, nothing),
+            (&["build/other.js"], "dist", 2 << 20, nothing),
+            (&["src/index.ts"], "dist", 2 << 20, None),
+            (&["index.ts"], "build", 2 << 20, None),
+            (&["CMakeLists.txt"], "build", 2 << 20, None),
+            (&["src/index.ts"], "dist", 16 << 10, tiny),
+            // Other names keep their own rules.
+            (&[], ".next", 2 << 20, None),
+        ];
+        let tmp = tempfile::tempdir_in("/tmp").unwrap();
+        for (index, &(beside, output, bytes, reason)) in cases.iter().enumerate() {
+            let package = tmp.path().join(index.to_string());
+            for name in published.iter().chain(beside) {
+                let file = package.join(name);
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(file, "{}").unwrap();
+            }
+            let path = package.join(output);
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(path.join("index.js"), vec![b'/'; bytes]).unwrap();
+            let score = default_engine().score_candidate(
+                &CandidateInput {
+                    path,
+                    size_bytes: 0,
+                    age: Duration::from_hours(24 * 30),
+                    classification: classification(0.94, ArtifactCategory::BuildOutput),
+                    signals: StructuralSignals::default(),
+                    active_references: ActiveReferenceSummary::default(),
+                    is_open: false,
+                    excluded: false,
+                },
+                1.0,
+            );
+            assert_eq!(
+                score.veto_reason.as_deref(),
+                reason,
+                "{beside:?} {output} {bytes}"
+            );
+        }
+    }
+
+    /// bd-huis: the two files `next build` writes at the top of every `.next`
+    /// kept 78 GB of idle builds on six hosts.
+    #[test]
+    fn a_finished_next_build_goes_after_twelve_idle_hours() {
+        let source = Some("contains source-code marker files");
+        let commonjs = r#"{"type": "commonjs"}"#;
+        let written = [
+            ("package.json", commonjs),
+            (
+                "required-server-files.js",
+                "self.__SERVER_FILES_MANIFEST={}",
+            ),
+        ];
+        let young = Some("Next.js build: idle 39600s, needs 12 h");
+        let named = Some(("package.json", r#"{"name": "a"}"#));
+        let more = Some(("package.json", r#"{"type": "commonjs", "main": "a"}"#));
+        let cases = [
+            (".next", None, 13, None),
+            (".next", None, 11, young),
+            (".next", Some(("server.js", "")), 13, source),
+            (".next", named, 13, source),
+            (".next", more, 13, source),
+            // Written by somebody, wherever the build is not Next's.
+            ("dist", None, 13, source),
+        ];
+        let tmp = tempfile::tempdir_in("/tmp").unwrap();
+        for (index, (output, beside, hours, reason)) in cases.into_iter().enumerate() {
+            let project = tmp.path().join(index.to_string());
+            let path = project.join(output);
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(project.join("next.config.ts"), "").unwrap();
+            std::fs::write(path.join("BUILD_ID"), vec![b'x'; 2 << 20]).unwrap();
+            for (name, text) in written.into_iter().chain(beside) {
+                std::fs::write(path.join(name), text).unwrap();
+            }
+            let score = default_engine().score_candidate(
+                &CandidateInput {
+                    path,
+                    size_bytes: 2 << 20,
+                    age: Duration::from_hours(hours),
+                    classification: classification(0.94, ArtifactCategory::BuildOutput),
+                    signals: StructuralSignals::default(),
+                    active_references: ActiveReferenceSummary::default(),
+                    is_open: false,
+                    excluded: false,
+                },
+                1.0,
+            );
+            assert_eq!(
+                score.veto_reason.as_deref(),
+                reason,
+                "{output} {beside:?} {hours}"
             );
         }
     }

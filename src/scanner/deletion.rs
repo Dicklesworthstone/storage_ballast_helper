@@ -2488,15 +2488,15 @@ impl DeletionExecutor {
     ) -> (HashSet<PathBuf>, bool) {
         let mut held = HashSet::new();
         let mut bindings = Vec::with_capacity(roots.len());
-        let mut physical = Vec::with_capacity(roots.len());
+        let mut scopes = Vec::with_capacity(roots.len());
         for root in roots {
             if !survey.allowed() {
                 return (held, false);
             }
             match fs::canonicalize(root) {
                 Ok(path) if crate::core::paths::resolve_absolute_path(&path) == path => {
-                    physical.push(path);
-                    bindings.push(root);
+                    scopes.push(walker::use_scope(&path).to_path_buf());
+                    bindings.push((root, path));
                 }
                 Err(error)
                     if matches!(
@@ -2511,7 +2511,7 @@ impl DeletionExecutor {
                 _ => return (held, false),
             }
         }
-        if physical.is_empty() {
+        if scopes.is_empty() {
             return (held, survey.allowed());
         }
         let native = crate::platform::current();
@@ -2520,33 +2520,29 @@ impl DeletionExecutor {
             || {
                 #[cfg(target_os = "linux")]
                 {
-                    open_paths_for_batch(&physical, &continue_scan)
+                    open_paths_for_batch(&scopes, &continue_scan)
                 }
                 #[cfg(not(target_os = "linux"))]
                 {
-                    walker::collect_open_path_ancestors_with_check(
-                        &native,
-                        &physical,
-                        &continue_scan,
-                    )
+                    walker::collect_open_path_ancestors_with_check(&native, &scopes, &continue_scan)
                 }
             },
             |platform| {
-                walker::collect_open_path_ancestors_with_check(platform, &physical, &continue_scan)
+                walker::collect_open_path_ancestors_with_check(platform, &scopes, &continue_scan)
             },
         );
         let (mut paths, complete) = walker::mutation_reference_paths(
             platform.unwrap_or(&native),
-            &physical,
+            &scopes,
             descriptors,
             &continue_scan,
         );
-        for (original, physical) in bindings.into_iter().zip(&physical) {
+        for ((original, physical), scope) in bindings.into_iter().zip(&scopes) {
             if !survey.allowed() {
                 return (held, false);
             }
-            if paths.contains(physical)
-                || !fs::canonicalize(original).is_ok_and(|current| current == *physical)
+            if paths.contains(scope)
+                || !fs::canonicalize(original).is_ok_and(|current| current == physical)
             {
                 held.insert(original.clone());
             }
@@ -4518,14 +4514,11 @@ pub(crate) fn source_marker_within(path: &Path, max_entries: usize) -> bool {
         let name_os = entry.file_name();
         let name = name_os.to_string_lossy();
 
-        if protection::is_source_entry(&name, false) {
-            return true;
-        }
-
         // Source extension match — only count regular files, never symlinks.
-        if protection::is_source_entry(&name, true)
-            && entry.file_type().is_ok_and(|file_type| file_type.is_file())
-        {
+        let source = protection::is_source_entry(&name, false)
+            || (protection::is_source_entry(&name, true)
+                && entry.file_type().is_ok_and(|file_type| file_type.is_file()));
+        if source && !protection::is_written_by_next_build(path, &name) {
             return true;
         }
     }
@@ -4591,6 +4584,7 @@ mod tests {
     };
     use crate::platform::types::{
         ExecutablesResult, MappedRegion, OpenFile, OpenFileKind, OpenFileMode, OpenFilesResult,
+        ProcessInfo,
     };
     use crate::scanner::active_lease::{ActiveLease, LeasePolicy};
     use crate::scanner::patterns::is_obvious_build_artifact_basename;
@@ -8903,6 +8897,47 @@ mod tests {
         assert_eq!(result, Err(SkipReason::LooksLikeSourceCode));
     }
 
+    /// bd-huis: a site served by `next start` shows only that a process works
+    /// in its project folder. The build of the same project goes once it ends.
+    #[test]
+    fn a_finished_next_build_goes_once_no_process_works_in_its_project() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let project = dir.path().join("site");
+        let build = project.join(".next");
+        fs::create_dir_all(build.join("server")).unwrap();
+        fs::write(build.join("package.json"), r#"{"type": "commonjs"}"#).unwrap();
+        fs::write(build.join("required-server-files.js"), "self.x={}").unwrap();
+        let mut server = std::process::Command::new("sleep")
+            .arg("60")
+            .current_dir(&project)
+            .spawn()
+            .unwrap();
+
+        let executor = DeletionExecutor::new(offline_config(), None);
+        let candidate = make_identity_candidate(&build, 1, 0.95);
+        // Both ways to look: Linux's own sweep, and the one other systems use.
+        let native = crate::platform::current();
+        let preflight = || {
+            [None, Some(&native as &dyn Platform)].map(|platform| {
+                let survey = ReferenceSurvey {
+                    deadline: Instant::now() + Duration::from_secs(60),
+                    cancelled: AtomicBool::new(false),
+                    completed: AtomicBool::new(false),
+                };
+                let roots = std::slice::from_ref(&build);
+                let (held, _) =
+                    DeletionExecutor::collect_fresh_references(platform, roots, &survey);
+                let mut stats = SacredScanStats::default();
+                executor.preflight_check(&candidate, Some(&held), &mut stats, None)
+            })
+        };
+        let while_served = preflight();
+        server.kill().unwrap();
+        server.wait().unwrap();
+        assert_eq!(while_served, [Err(SkipReason::FileOpen); 2]);
+        assert_eq!(preflight(), [Ok(()); 2]);
+    }
+
     #[test]
     fn preflight_cargo_manifest_still_takes_precedence_over_source_marker() {
         // Defensive: if a dir has BOTH Cargo.toml and a .rs file, the older
@@ -10143,6 +10178,10 @@ mod tests {
 
         fn service_manager(&self) -> Box<dyn ServiceManager> {
             self.inner.service_manager()
+        }
+
+        fn process_list(&self) -> Result<Vec<ProcessInfo>> {
+            self.inner.process_list()
         }
 
         fn open_files_under(&self, path: &Path) -> Result<OpenFilesResult> {

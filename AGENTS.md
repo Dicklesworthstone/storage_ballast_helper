@@ -750,7 +750,8 @@ Every tunable default and hard-coded limit the daemon runs with, read from the c
 | rch | `RCH_PRESSURE_PER_JOB_IDLE_MINUTES` | `30` | Per-job idle floor (minutes) under pressure | `src/scanner/scoring.rs` |
 | rch | `RCH_IDLE_PROBE_MAX_ENTRIES_UNDER_PRESSURE` | `2000000` | Entries the idle probe may walk under pressure | `src/scanner/scoring.rs` |
 | scoring | `MKTEMP_SCRATCH_IDLE_HOURS` | `168` | Idle hours before a folder with nothing but a `mktemp -d` name goes, at every pressure | `src/scanner/scoring.rs` |
-| scoring | `SMALLEST_NODE_MODULES_BYTES` | `1 MiB` | A smaller `node_modules` stays | `src/scanner/scoring.rs` |
+| scoring | `SMALLEST_REBUILDABLE_BYTES` | `1 MiB` | A smaller `node_modules`, `dist` or `build` stays | `src/scanner/scoring.rs` |
+| scoring | `NEXT_BUILD_IDLE_HOURS` | `12` | Idle hours before a Next.js build (`.next`) goes, at every pressure | `src/scanner/scoring.rs` |
 | daemon | `SCANNER_CHANNEL_CAP` | `2` | Monitor → scanner requests in flight | `src/daemon/loop_main.rs` |
 | daemon | `EXECUTOR_CHANNEL_CAP` | `64` | Scanner → executor batches in flight | `src/daemon/loop_main.rs` |
 | daemon | `MEMORY_PRESSURE_CHANNEL_CAP` | `16` | Memory-pressure samples buffered | `src/daemon/loop_main.rs` |

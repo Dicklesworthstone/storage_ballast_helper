@@ -2754,6 +2754,11 @@ fn child_work_item(
     })
 }
 
+/// A folder with an excluded path in it is passed through, like any ordinary
+/// folder. It never becomes a candidate, so it gets no veto of its own either,
+/// and what else lies in it is judged by itself (bd-0hvg). That loses nothing: a
+/// `target` in such a folder is as safe to delete as one in any project, and the
+/// executor looks again for markers above and exclusions inside.
 fn excluded_descendant_signal() -> OpaqueTreeClassification {
     OpaqueTreeClassification {
         disposition: OpaqueTreeDisposition::SignalOnly,
@@ -3674,6 +3679,18 @@ pub(crate) fn collect_open_path_ancestors_with_check(
         return (ancestors, false);
     }
     let mut incomplete = !build_complete;
+    // A process working inside a tree uses it, whatever it holds open. The
+    // Linux sweep counts it too, in `reference_scan::open_targets_with`.
+    if let Ok(processes) = platform.process_list_without_command_lines() {
+        for cwd in processes.iter().filter_map(others_working_directory) {
+            add_open_path_ancestor_chain(&mut ancestors, cwd, &normalized_roots);
+        }
+    } else {
+        incomplete = true;
+    }
+    if !continue_scan() {
+        return (ancestors, false);
+    }
     let probe_roots = common_open_file_probe_root(&normalized_roots).map_or_else(
         || {
             normalized_roots
@@ -3733,6 +3750,18 @@ fn normalized_root_cache_key(root_paths: &[PathBuf]) -> Vec<PathBuf> {
     roots.sort();
     roots.dedup();
     roots
+}
+
+/// The folder whose use keeps `candidate`: the project for a Next.js build, for
+/// anything else the candidate itself (bd-huis).
+///
+/// `next start` works in the project folder and opens a file of `.next` only for
+/// as long as it reads it, so a running site shows no use of `.next` itself.
+pub(crate) fn use_scope(candidate: &Path) -> &Path {
+    candidate
+        .parent()
+        .filter(|_| super::protection::is_next_build(candidate))
+        .unwrap_or(candidate)
 }
 
 // The cache and its consumers read the same snapshot. Share all three
@@ -3842,7 +3871,22 @@ impl ActiveReferenceIndex {
     ) -> ActiveReferenceSummary {
         // Path and identity summaries can contain the same descriptor or
         // mapping. Only add the build flags, which merge by process ID.
-        let mut summary = self.summary_for_identity(identity);
+        let scope = use_scope(path);
+        let mut summary = if scope == path {
+            self.summary_for_identity(identity)
+        } else {
+            identity_for_path(scope, true).map_or_else(
+                |error| {
+                    let mut unknown = self.summary_for_identity(identity);
+                    unknown.mark_incomplete(format!(
+                        "cannot tell whether {} is in use: {error}",
+                        scope.display()
+                    ));
+                    unknown
+                },
+                |scope| self.summary_for_identity(scope),
+            )
+        };
         self.evidence
             .build_scopes
             .extend_summary(path, &mut summary);
@@ -3895,6 +3939,13 @@ impl ActiveReferenceIndex {
     }
 }
 
+/// Where a process works. It uses that tree even without an open handle
+/// (bd-d1kt). sbh's own working directory does not count.
+fn others_working_directory(process: &crate::platform::types::ProcessInfo) -> Option<&Path> {
+    let own = i32::try_from(std::process::id()).is_ok_and(|own| own == process.pid);
+    process.cwd.as_deref().filter(|_| !own)
+}
+
 fn collect_process_owners(
     platform: &dyn Platform,
     roots: &[PathBuf],
@@ -3906,13 +3957,8 @@ fn collect_process_owners(
     // process wedged in mmap, and that would hold the scan with it.
     match platform.process_list_without_command_lines() {
         Ok(processes) => {
-            let own = i32::try_from(std::process::id()).ok();
             for process in processes {
-                // A process working in the tree uses it even without an open
-                // handle (bd-d1kt). Exclude sbh's own working directory.
-                if Some(process.pid) != own
-                    && let Some(cwd) = &process.cwd
-                {
+                if let Some(cwd) = others_working_directory(&process) {
                     index.add_reference(roots, cwd, |summary| {
                         summary
                             .indexed_process_mut(process.pid, Some(&process.name))
@@ -5078,6 +5124,44 @@ mod tests {
             "{reason}"
         );
         assert!(index.summary_for(&resolve(&idle)).is_empty());
+    }
+
+    /// bd-huis: `next start` runs in the project folder and holds nothing open
+    /// in `.next` between two requests.
+    #[test]
+    fn a_process_in_the_project_folder_uses_its_next_build() {
+        let tmp = TempDir::new().unwrap();
+        let root = crate::core::paths::resolve_absolute_path(tmp.path());
+        for folder in ["site/.next", "site/dist", "idle/.next"] {
+            fs::create_dir_all(root.join(folder)).unwrap();
+        }
+        let platform = TestActiveRefPlatform {
+            processes: vec![crate::platform::types::ProcessInfo {
+                cwd: Some(root.join("site")),
+                ..process(42, "next-server", None)
+            }],
+            ..Default::default()
+        };
+        let index = collect_active_reference_index(&platform, std::slice::from_ref(&root));
+        let used = |folder: &str| {
+            let path = root.join(folder);
+            let identity = identity_for_path(&path, false).unwrap();
+            index
+                .summary_for_candidate(&path, identity)
+                .safe_reclaim_reason()
+        };
+        let reason = used("site/.next").unwrap();
+        assert!(
+            reason.contains("pid 42 (next-server) has its working directory here"),
+            "{reason}"
+        );
+        assert_eq!(used("site/dist"), None);
+        assert_eq!(used("idle/.next"), None);
+
+        // A project folder that cannot be looked at may be in use.
+        let identity = identity_for_path(&root, false).unwrap();
+        let gone = index.summary_for_candidate(&root.join("gone/.next"), identity);
+        assert!(gone.safe_reclaim_reason().is_some(), "{gone:?}");
     }
 
     #[test]

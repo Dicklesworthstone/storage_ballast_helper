@@ -72,6 +72,37 @@ pub(crate) fn is_source_entry(name: &str, is_regular_file: bool) -> bool {
                 }))
 }
 
+/// Whether `path` has the name of the folder that Next.js builds into.
+pub(crate) fn is_next_build(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| name == ".next")
+}
+
+/// Whether the entry `name` of `folder` is one that `next build` writes itself,
+/// so no sign of source, though [`is_source_entry`] says so (bd-huis).
+///
+/// Every finished `.next` has two: `required-server-files.js`, and a
+/// `package.json` that says `{"type": "commonjs"}` and nothing else. A manifest
+/// that says more was written by somebody.
+pub(crate) fn is_written_by_next_build(folder: &Path, name: &str) -> bool {
+    is_next_build(folder)
+        && match name {
+            "required-server-files.js" => true,
+            "package.json" => says_only_commonjs(&folder.join(name)),
+            _ => false,
+        }
+}
+
+fn says_only_commonjs(manifest: &Path) -> bool {
+    const LONGEST: u64 = 64;
+    manifest
+        .symlink_metadata()
+        .is_ok_and(|meta| meta.is_file() && meta.len() <= LONGEST)
+        && fs::read(manifest)
+            .ok()
+            .and_then(|text| serde_json::from_slice::<serde_json::Value>(&text).ok())
+            .is_some_and(|value| value == serde_json::json!({"type": "commonjs"}))
+}
+
 /// Whether `dir` itself, not a folder in it, holds a document or a patch: a
 /// report, notes, a diff. Not part of [`is_source_entry`], because build output
 /// has such files too (pytest writes a `README.md` into its cache).

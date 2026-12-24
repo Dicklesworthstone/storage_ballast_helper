@@ -1894,9 +1894,16 @@ pub fn constants() -> Vec<ConstantDoc> {
         ),
         constant(
             "scoring",
-            "SMALLEST_NODE_MODULES_BYTES",
-            fmt_bytes(crate::scanner::scoring::SMALLEST_NODE_MODULES_BYTES),
-            "A smaller `node_modules` stays",
+            "SMALLEST_REBUILDABLE_BYTES",
+            fmt_bytes(crate::scanner::scoring::SMALLEST_REBUILDABLE_BYTES),
+            "A smaller `node_modules`, `dist` or `build` stays",
+            "src/scanner/scoring.rs",
+        ),
+        constant(
+            "scoring",
+            "NEXT_BUILD_IDLE_HOURS",
+            crate::scanner::scoring::NEXT_BUILD_IDLE_HOURS,
+            "Idle hours before a Next.js build (`.next`) goes, at every pressure",
             "src/scanner/scoring.rs",
         ),
     ];
