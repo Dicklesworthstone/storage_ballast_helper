@@ -75,14 +75,76 @@ pub fn rust_child_has_concrete_output(argv: &[u8], environment: &[u8], cwd: Opti
     let Some(invocation) = invocation(Tool::Rust, argv) else {
         return false;
     };
-    matches!(invocation.program, b"rustc" | b"rustdoc" | b"clippy-driver")
-        && (command_directory(&invocation, cwd).is_some()
-            || incremental_directory(&invocation, cwd).is_some())
+    // Rustup and Cargo start the compiler by its full path.
+    matches!(
+        basename(invocation.program),
+        b"rustc" | b"rustdoc" | b"clippy-driver"
+    ) && (command_directory(&invocation, cwd).is_some()
+        || incremental_directory(&invocation, cwd).is_some())
+}
+
+/// Whether a compiler was only asked about itself and therefore writes no
+/// file: `rustc -vV`, `rustc --print sysroot`, Cargo's `rustc - --print=cfg`.
+///
+/// The `--print` kinds are those seen to leave nothing behind. Others do
+/// compile (`native-static-libs`, `link-args`), `KIND=PATH` writes the answer
+/// to a file, and an `@file` may add any option: none of them counts.
+fn is_compiler_query(argv: &[u8]) -> bool {
+    let Some(invocation) = invocation(Tool::Rust, argv) else {
+        return false;
+    };
+    if !matches!(
+        basename(invocation.program),
+        b"rustc" | b"rustdoc" | b"clippy-driver"
+    ) {
+        return false;
+    }
+    let mut options = invocation.args;
+    let mut query = false;
+    while let Some(option) = options.next() {
+        let kind = if option == b"--print" {
+            options.next()
+        } else {
+            option.strip_prefix(b"--print=")
+        };
+        let writes_nothing = match kind {
+            Some(kind) => {
+                query = true;
+                matches!(
+                    kind,
+                    b"cfg"
+                        | b"crate-name"
+                        | b"file-names"
+                        | b"host-tuple"
+                        | b"split-debuginfo"
+                        | b"sysroot"
+                        | b"target-libdir"
+                        | b"target-list"
+                )
+            }
+            None if matches!(option, b"-V" | b"-vV" | b"--version") => {
+                query = true;
+                true
+            }
+            None => {
+                let may_write = matches!(option, b"--print" | b"--")
+                    || [b"@".as_slice(), b"-o", b"--emit", b"--out-dir"]
+                        .iter()
+                        .any(|start| option.starts_with(start));
+                !may_write && (!rustc_value_option(option) || options.next().is_some())
+            }
+        };
+        if !writes_nothing {
+            return false;
+        }
+    }
+    query
 }
 
 /// Whether a non-Cargo Rust process's `CARGO_BUILD_BUILD_DIR` value remains
 /// unresolved after checking `{cargo-cache-home}` expansion and concrete child
 /// compiler/build-script outputs (`--out-dir`, `-C incremental=`, `OUT_DIR=`).
+/// A compiler that only answers a question has no output to resolve.
 ///
 /// Unknown or malformed templates always return `true` (fail closed).
 #[must_use]
@@ -91,6 +153,8 @@ pub fn has_unresolved_rust_child_build_dir(
     environment: &[u8],
     cwd: Option<&Path>,
 ) -> bool {
+    let output_unknown =
+        || !rust_child_has_concrete_output(argv, environment, cwd) && !is_compiler_query(argv);
     match build_environment::cargo_build_dir_env(environment) {
         build_environment::CargoBuildDirEnv::Unset
         | build_environment::CargoBuildDirEnv::Valid(
@@ -100,11 +164,11 @@ pub fn has_unresolved_rust_child_build_dir(
             build_environment::CargoBuildDirTemplate::CargoCacheHome(_),
         ) => {
             build_environment::unresolved_cargo_build_directory_with_cwd(environment, cwd)
-                && !rust_child_has_concrete_output(argv, environment, cwd)
+                && output_unknown()
         }
         build_environment::CargoBuildDirEnv::Valid(
             build_environment::CargoBuildDirTemplate::WorkspaceRoot(_),
-        ) => !rust_child_has_concrete_output(argv, environment, cwd),
+        ) => output_unknown(),
         build_environment::CargoBuildDirEnv::Invalid => true,
     }
 }
@@ -1222,6 +1286,77 @@ mod tests {
             references(CacheLayout::Linux, Tool::Rust, &args, b"", None),
             vec![PathBuf::from("/objects"), PathBuf::from("/last")]
         );
+    }
+
+    #[test]
+    fn a_templated_build_dir_is_settled_by_a_named_output_or_a_question() {
+        let full = b"/home/builder/.rustup/toolchains/nightly/bin/rustc".as_slice();
+        let cargo_asks: &[&[u8]] = &[
+            full,
+            b"-",
+            b"--crate-name",
+            b"___",
+            b"--print=file-names",
+            b"--crate-type",
+            b"bin",
+            b"--print=sysroot",
+            b"--print=split-debuginfo",
+            b"--print=crate-name",
+            b"--print=cfg",
+            b"-Wwarnings",
+        ];
+        let settled: &[&[&[u8]]] = &[
+            // Compiles that name their output, by bare name and by full path.
+            &[b"rustc", b"lib.rs", b"--out-dir=/objects"],
+            &[full, b"lib.rs", b"--out-dir", b"/objects"],
+            &[full, b"lib.rs", b"-C", b"incremental=/incremental"],
+            &[b"/bin/clippy-driver", full, b"lib.rs", b"--out-dir=/o"],
+            // Questions.
+            cargo_asks,
+            &[full, b"-vV"],
+            &[b"rustc", b"--version"],
+            &[full, b"--print", b"sysroot"],
+            &[b"/bin/clippy-driver", full, b"-vV"],
+        ];
+        let open: &[&[&[u8]]] = &[
+            &[full],
+            &[full, b"lib.rs"],
+            &[full, b"lib.rs", b"--crate-name", b"-vV"],
+            &[full, b"lib.rs", b"--cfg", b"--print=cfg"],
+            // These compile, or write their answer to a file.
+            &[full, b"lib.rs", b"--print", b"native-static-libs"],
+            &[full, b"lib.rs", b"--print=cfg", b"--print=link-args"],
+            &[full, b"--print=cfg=/answer"],
+            &[full, b"lib.rs", b"--print=cfg", b"--emit=metadata"],
+            &[full, b"lib.rs", b"--print=cfg", b"-o", b"program"],
+            // Unread options, missing operands, other programs.
+            &[full, b"--print=cfg", b"@more-options"],
+            &[full, b"--print=cfg", b"--", b"lib.rs"],
+            &[full, b"-vV", b"--crate-name"],
+            &[full, b"--print"],
+            &[b"/work/build-script-build", b"--version"],
+        ];
+        for template in ["{workspace-root}/target", "{cargo-cache-home}/build"] {
+            let env = format!("CARGO_BUILD_BUILD_DIR={template}\0").into_bytes();
+            for (expected, table) in [(false, settled), (true, open)] {
+                for args in table {
+                    assert_eq!(
+                        has_unresolved_rust_child_build_dir(&argv(args), &env, None),
+                        expected,
+                        "{template}: {:?}",
+                        args.iter()
+                            .map(|arg| String::from_utf8_lossy(arg))
+                            .collect::<Vec<_>>()
+                    );
+                }
+            }
+        }
+        // A setting Cargo itself could not read holds the batch regardless.
+        assert!(has_unresolved_rust_child_build_dir(
+            &argv(&[full, b"-vV"]),
+            b"CARGO_BUILD_BUILD_DIR={unknown}/target\0",
+            None,
+        ));
     }
 
     #[test]
