@@ -43193,6 +43193,9 @@ mod tests {
     #[test]
     fn ballast_refill_monitor_cancels_blocked_growth_and_publishes_recovery() {
         let mut fixture = RegretDaemonFixture::new();
+        // A mount of its own. On `/` a real reserve of the host would fill the
+        // pool, and the fixture's folder may be on another disk.
+        let mount = fixture.quarantine_mount(1_000_000_000_000, 500_000_000_000);
         let daemon = &mut fixture.daemon;
         daemon.config.ballast.auto_provision = true;
         daemon.config.ballast.file_count = 2;
@@ -43220,27 +43223,8 @@ mod tests {
             Some(&daemon.config.paths.ballast_dir),
         )
         .unwrap();
-        let mount = daemon
-            .ballast_coordinator
-            .pool_for_mount(Path::new("/"))
-            .unwrap()
-            .mount_point
-            .clone();
-        // The mock mount is "/", and stranded-reserve discovery reads the real
-        // legacy locations (/root, /home/*, /Users/*, /var/lib/sbh) on that
-        // device. A host reserve there satisfies the pool, so growth never
-        // reaches the armed probe, and the Orange tick below would release
-        // real files first. Skip on such a host.
-        let foreign = daemon
-            .ballast_coordinator
-            .pool_for_mount(&mount)
-            .map_or(0, crate::ballast::coordinator::BallastPool::available_count);
-        if foreign > 0 {
-            eprintln!(
-                "skipped: {foreign} ballast file(s) from a real reserve on this device are visible to the fixture's pool"
-            );
-            return;
-        }
+        let pool = daemon.ballast_coordinator.pool_for_mount(&mount).unwrap();
+        assert_eq!(pool.available_count(), 0);
         daemon
             .release_controller
             .observe_level(&mount, PressureLevel::Green);

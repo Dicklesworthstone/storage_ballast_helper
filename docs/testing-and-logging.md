@@ -128,7 +128,7 @@ macOS-only tests are compiled out here, `#[ignore]` tests are listed.
 | --- | --- |
 | `cargo test --lib` (default features, with the TUI) | 6372 |
 | `cargo test --lib --no-default-features --features cli,daemon,sqlite` (lean) | 5363 |
-| `cargo test --bin sbh` | 405 |
+| `cargo test --bin sbh` | 406 |
 | `cargo test --test agent_scratch_cli` | 2 |
 | `cargo test --test build_reference_coverage` | 6 |
 | `cargo test --test cargo_profile_reclaim` | 6 |
@@ -185,7 +185,7 @@ macOS-only tests are compiled out here, `#[ignore]` tests are listed.
 | `cargo test --test walker_result_batch` | 10 |
 | Integration test files (sum of the `--test` rows) | 707 |
 | E2E shell cases defined in `scripts/e2e_test.sh` | 130 |
-| **Cargo tests on Linux, default features (lib + bin + integration)** | **7484** |
+| **Cargo tests on Linux, default features (lib + bin + integration)** | **7485** |
 <!-- sbh-census:end -->
 
 ### Binary Tests (CLI)
@@ -491,6 +491,7 @@ Stable event IDs follow `<component>.<action>` pattern:
 | Feature gate error | Missing `--features tui` | TUI tests require explicit feature flag |
 | A `chmod`-based test fails only as root | Root bypasses permission bits, so the provoked `EACCES` never happens | Guard the test with `crate::platform::running_as_root()` and print `SKIP: running as root (<test>)` so a root run shows what it skipped |
 | Quarantine, executor and fallback-log library tests fail on a host that runs sbh | Fixtures in `/tmp` share its mount with the host's own `/tmp/.sbh/quarantine`; a RAM-backed `/tmp` is refused for ballast and fallback logs; other users' processes cannot be read, so the open-file check is incomplete | Give the tests an empty `/tmp`, fixtures on disk and their own process list: `TMPDIR=$(mktemp -d /var/tmp/sbh-tests.XXXXXX) CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER='bwrap --dev-bind / / --tmpfs /tmp --unshare-pid --proc /proc' cargo test --lib`. Without root, bwrap shows root-owned files as uid 65534, so the tests that check ownership (`rch_staging`, `revoke`, `staging_child`, `root_owned_repository`) fail there: run those by name without the runner. Tests that run at once can also hide a process from each other's open-file check; run such a failure again alone |
+| A few ballast library tests end in `Timeout`, `did not finish` or an expired `deadline`, different ones on each run | They write real files and wait 5 to 10 s for the worker. On an overloaded disk that is too short: on hz4, at an I/O pressure of 30 %, one fsync took a second | Run the library suite on a host whose `/proc/pressure/io` is close to zero. A test that fails there too, or fails on every run, has another cause |
 | `daemon_e2e` passes, but its output has `skipped: this user cannot see every process` | Seven of its tests need a deletion to happen. They return early, and count as passed, for a user who cannot read other users' processes | Give them their own process list: `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER='bwrap --dev-bind / / --unshare-pid --proc /proc' cargo test --test daemon_e2e -- --test-threads=1 --nocapture`, and check that no `skipped` line is left |
 | `from_source` cargo/rustc probes fail under `sudo` | `sudo` reset `PATH`/`HOME`, so rustup cannot find a toolchain | Run as `sudo -E env "PATH=$PATH" cargo test --lib`; this is an environment problem, not a permission one |
 

@@ -51,21 +51,25 @@ fn disk_tempdir() -> tempfile::TempDir {
     tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap()
 }
 
-/// A directory with no quarantine store above it. `emergency` and `undo` also
-/// read the stores of parent directories, and the host's own daemon keeps some:
-/// on trj root's lie in `/tmp` and above the rch mirror that holds `TMPDIR`, and
-/// an ordinary user cannot read their entries (bd-a1fo).
+/// A directory with no quarantine store above it on its disk. `emergency` and
+/// `undo` also read the stores of those parent directories, and the host's own
+/// daemon keeps some: on trj root's lie in `/tmp` and above the rch mirror that
+/// holds `TMPDIR`, on hz4 in `/`. An ordinary user cannot read their entries
+/// (bd-a1fo).
 fn tempdir_below_no_store() -> tempfile::TempDir {
     let bases = [
         std::env::temp_dir(),
         "/tmp".into(),
         "/var/tmp".into(),
         "/mnt".into(),
+        "/dev/shm".into(),
     ];
     let base = bases.iter().find(|base| {
-        !base
-            .ancestors()
-            .any(|dir| dir.join(".sbh/quarantine").exists())
+        let mount = storage_ballast_helper::scanner::quarantine::mount_point_of(base);
+        base.is_dir()
+            && !base
+                .ancestors()
+                .any(|dir| dir.starts_with(&mount) && dir.join(".sbh/quarantine").exists())
     });
     tempfile::tempdir_in(base.unwrap_or(&bases[0])).unwrap()
 }
@@ -2356,7 +2360,7 @@ fn undo_bulk_restores_ancestors_before_their_separately_held_children() {
     use storage_ballast_helper::scanner::quarantine::QuarantineStore;
 
     for alias_parent in [false, true] {
-        let directory = tempfile::tempdir_in("/tmp").unwrap();
+        let directory = tempdir_below_no_store();
         let config = config_in(directory.path());
         let root = directory.path().join("root").canonicalize().unwrap();
         let alias = directory.path().join("root-alias");
@@ -2439,7 +2443,7 @@ fn undo_bulk_holds_children_when_the_selected_parent_conflicts_or_uses_a_suffix(
     for (force_suffix, redirected_parent) in
         [(false, false), (true, false), (false, true), (true, true)]
     {
-        let directory = tempfile::tempdir_in("/tmp").unwrap();
+        let directory = tempdir_below_no_store();
         let config = config_in(directory.path());
         let root = directory.path().join("root").canonicalize().unwrap();
         let alias = directory.path().join("root-alias");
@@ -2541,7 +2545,7 @@ fn undo_bulk_preserves_version_order_without_guessing_a_childs_parent_generation
     use storage_ballast_helper::scanner::quarantine::QuarantineStore;
 
     for force_suffix in [false, true] {
-        let directory = tempfile::tempdir_in("/tmp").unwrap();
+        let directory = tempdir_below_no_store();
         let config = config_in(directory.path());
         let root = directory.path().join("root").canonicalize().unwrap();
         let parent = root.join("build-session");

@@ -70,8 +70,9 @@ pub(crate) fn socket_test_dir() -> tempfile::TempDir {
 ///
 /// Nor may it sit below a quarantine store of the host's own daemon: stores of
 /// parent directories count, and root's entries are unreadable to an ordinary
-/// user (25 lib and CLI tests failed that way on trj, 2026-12-23). On two
-/// workers all the usual places have one, so `/mnt` is the last (bd-a1fo).
+/// user (25 lib and CLI tests failed that way on trj, 2026-12-23). Two workers
+/// have one at `/`. A store holds only what was on its own disk, so the last
+/// place is `/dev/shm`, a disk of its own (bd-a1fo).
 #[cfg(test)]
 pub(crate) fn tempdir_outside_git() -> tempfile::TempDir {
     let candidates = [
@@ -79,12 +80,16 @@ pub(crate) fn tempdir_outside_git() -> tempfile::TempDir {
         "/tmp".into(),
         "/var/tmp".into(),
         "/mnt".into(),
+        "/dev/shm".into(),
     ];
     let base = candidates.iter().find(|base| {
-        !scanner::deletion::is_hardcoded_source_tree(&base.join("fixture"))
-            && !base
-                .ancestors()
-                .any(|dir| dir.join(".git").exists() || dir.join(".sbh/quarantine").exists())
+        let mount = scanner::quarantine::mount_point_of(base);
+        base.is_dir()
+            && !scanner::deletion::is_hardcoded_source_tree(&base.join("fixture"))
+            && !base.ancestors().any(|dir| {
+                dir.join(".git").exists()
+                    || dir.starts_with(&mount) && dir.join(".sbh/quarantine").exists()
+            })
     });
     tempfile::tempdir_in(base.unwrap_or(&candidates[1])).expect("scratch directory")
 }

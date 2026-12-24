@@ -17993,6 +17993,8 @@ fn store_folders(path: &Path) -> impl Iterator<Item = &Path> {
 /// manifest must match an authorized original-path scope. A ledger path is
 /// only an exact discovery hint; the store still validates its own manifest.
 fn discover_undo_entries(roots: &[PathBuf], exact_hint: Option<&Path>) -> UndoInventory {
+    use storage_ballast_helper::scanner::walker::identity_for_path;
+
     let mut inventory = UndoInventory::default();
     let mut scopes = Vec::new();
     let mut stores = BTreeSet::new();
@@ -18020,7 +18022,16 @@ fn discover_undo_entries(roots: &[PathBuf], exact_hint: Option<&Path>) -> UndoIn
         for spelling in [lexical.clone(), resolved.clone()] {
             // A payload cannot hold its own quarantine store. In particular,
             // do not probe through a rebuilt symlink at an exact destination.
+            // Quarantining is a rename, so a store above the mount point holds
+            // nothing from here. Another user's unreadable one there must not
+            // make this search incomplete (bd-a1fo).
+            let mut disk = None;
             for ancestor in store_folders(&spelling).skip(usize::from(exact)) {
+                if let Ok(folder) = identity_for_path(ancestor, true)
+                    && *disk.get_or_insert(folder.device_id) != folder.device_id
+                {
+                    break;
+                }
                 stores.insert(QuarantineStore::under(ancestor).root().to_path_buf());
             }
         }
@@ -24962,6 +24973,38 @@ mod tests {
         assert!(!sibling.exists());
     }
 
+    /// On hz4 every search for an entry in RAM ended incomplete, because root
+    /// keeps a store at `/` that an ordinary user cannot read (bd-a1fo).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn undo_ignores_a_broken_store_on_another_disk() {
+        let directory = tempfile::tempdir_in("/tmp").unwrap();
+        let above = directory.path().canonicalize().unwrap();
+        let Ok(other_disk) = tempfile::tempdir_in("/dev/shm") else {
+            return;
+        };
+        let below = above.join("mounted");
+        std::os::unix::fs::symlink(other_disk.path(), &below).unwrap();
+        let (_, held) = undo_fixture(&below, "held", RecoveryState::Intact);
+        std::fs::create_dir(above.join(".sbh")).unwrap();
+        std::fs::write(above.join(".sbh/quarantine"), "not a directory").unwrap();
+
+        let inventory = discover_undo_entries(std::slice::from_ref(&below), None);
+        assert!(inventory.errors.is_empty(), "{:?}", inventory.errors);
+        let origins: Vec<_> = inventory
+            .held
+            .iter()
+            .map(|(_, record)| &record.original_path)
+            .collect();
+        assert_eq!(origins, [&held]);
+
+        // On the same disk the broken store could hold an entry.
+        let same_disk = above.join("folder");
+        std::fs::create_dir(&same_disk).unwrap();
+        let inventory = discover_undo_entries(&[same_disk], None);
+        assert_eq!(inventory.errors.len(), 1, "{:?}", inventory.errors);
+    }
+
     #[cfg(unix)]
     #[test]
     fn undo_path_matches_the_original_basename_without_following_a_rebuilt_symlink() {
@@ -29317,19 +29360,22 @@ daemon_rss_hard_limit_bytes = 524288000 # raised once already
     }
 
     /// A scratch directory below no quarantine store of the host's own daemon.
-    /// `sbh emergency` also looks into the stores of parent directories, and
-    /// root's entries there are unreadable to an ordinary user.
+    /// `sbh emergency` also looks into the stores of parent directories on the
+    /// same disk, and root's entries there are unreadable to an ordinary user.
     fn tempdir_below_no_store() -> TempDir {
         let candidates = [
             std::env::temp_dir(),
             "/tmp".into(),
             "/var/tmp".into(),
             "/mnt".into(),
+            "/dev/shm".into(),
         ];
         let base = candidates.iter().find(|base| {
-            !base
-                .ancestors()
-                .any(|dir| dir.join(".sbh/quarantine").exists())
+            let mount = storage_ballast_helper::scanner::quarantine::mount_point_of(base);
+            base.is_dir()
+                && !base
+                    .ancestors()
+                    .any(|dir| dir.starts_with(&mount) && dir.join(".sbh/quarantine").exists())
         });
         tempfile::tempdir_in(base.unwrap_or(&candidates[0])).unwrap()
     }

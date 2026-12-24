@@ -16,6 +16,11 @@ Versions with published GitHub Release assets are marked **[release]**. Versions
   came under pressure it logged "not mirroring: … observation pending" and
   nothing after that, also where the reason was a full swap. The reason now
   follows as soon as it is known.
+- **`sbh undo` no longer fails over a quarantine folder on another disk**
+  (bd-a1fo). It searched every parent folder up to `/`. If root kept a
+  quarantine there, an ordinary user's `undo` ended with "quarantine search
+  incomplete", even with `--root` on a different disk. Quarantining never
+  crosses disks, so the search now stops at the mount point, as in `emergency`.
 
 ## v0.9.11 **[release]**
 
