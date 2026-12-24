@@ -16303,9 +16303,18 @@ impl ScanSafety {
     }
 
     fn admit(&self, rows: &mut Vec<CandidacyScore>, index: Option<&ScannerCandidateIndex>) {
-        if rows.is_empty() {
-            return;
+        if !rows.is_empty() {
+            let mut mask = self.rejected(rows, index).into_iter();
+            rows.retain(|_| !mask.next().expect("one scope decision per candidate"));
         }
+    }
+
+    /// For each row, whether sbh keeps something inside or around it.
+    fn rejected(
+        &self,
+        rows: &[CandidacyScore],
+        index: Option<&ScannerCandidateIndex>,
+    ) -> Vec<bool> {
         let latest = self.observed_scopes();
         // A persisted row this pass's walk re-scored at the same spelling and
         // identity is about to be replaced by that verdict. Other spellings,
@@ -16320,26 +16329,25 @@ impl ScanSafety {
                         .is_some_and(|binding| binding.walk_verdict)
                 })
             });
+        let evidence = latest.chain(persisted);
         let candidates = rows.iter().map(SafetyObservation::from);
-        let rejected = rejected_with_evidence(candidates, latest.chain(persisted));
-        let mut mask = rejected.into_iter();
-        let mut kept = 0_usize;
-        let mut example = None;
-        rows.retain(|row| {
-            let refused = mask.next().expect("one scope decision per candidate");
-            if refused {
-                kept += 1;
-                example.get_or_insert_with(|| row.path.clone());
-            }
-            !refused
-        });
+        let rejected = rejected_with_evidence(candidates, evidence.clone());
         // The index replay has already reported `verdict=dispatch` for these.
-        if let Some(example) = example {
+        if let Some(first) = rejected.iter().position(|refused| *refused) {
+            let example = &rows[first].path;
+            // None if the two are connected only by another name of a folder.
+            let because = evidence
+                .filter(|row| row.vetoed)
+                .find(|row| row.path.starts_with(example) || example.starts_with(row.path))
+                .map(|row| format!(" (keeps {})", row.path.display()))
+                .unwrap_or_default();
             eprintln!(
-                "[SBH-SCANNER] not dispatched: {kept} candidate(s) inside or around a path this host must keep, such as {}",
+                "[SBH-SCANNER] not dispatched: {} candidate(s) inside or around a folder sbh keeps, such as {}{because}",
+                rejected.iter().filter(|refused| **refused).count(),
                 example.display()
             );
         }
+        rejected
     }
 
     /// Move the folders this pass knows enough about from `pending` to
