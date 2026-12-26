@@ -396,11 +396,46 @@ fn capture_output(
             return Ok(out.kept);
         }
         if !out_progress && !err_progress {
-            std::thread::sleep(
-                Duration::from_millis(20).min(deadline.saturating_duration_since(Instant::now())),
+            let pause =
+                Duration::from_millis(20).min(deadline.saturating_duration_since(Instant::now()));
+            wait_for_output(
+                (!out.eof).then_some(&stdout),
+                (!err.eof).then_some(&stderr),
+                pause,
             );
         }
     }
+}
+
+/// Wait until an open pipe has something to read, for at most `pause`.
+///
+/// macOS gives a new pipe only 512 bytes once its pipe memory is used up. A
+/// fixed 20 ms after every emptied pipe then held rch to 25 KB a second.
+#[cfg(unix)]
+fn wait_for_output(
+    stdout: Option<&impl std::os::fd::AsFd>,
+    stderr: Option<&impl std::os::fd::AsFd>,
+    pause: Duration,
+) {
+    use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+
+    let mut open: Vec<PollFd<'_>> = stdout
+        .map(std::os::fd::AsFd::as_fd)
+        .into_iter()
+        .chain(stderr.map(std::os::fd::AsFd::as_fd))
+        .map(|pipe| PollFd::new(pipe, PollFlags::POLLIN))
+        .collect();
+    let timeout = PollTimeout::try_from(pause).unwrap_or(PollTimeout::ZERO);
+    // With no pipe left this is a plain pause between two looks at the child.
+    if poll(&mut open, timeout).is_err() {
+        std::thread::sleep(pause);
+    }
+}
+
+/// Unreachable: `nonblocking_pipes` has already refused this platform.
+#[cfg(not(unix))]
+fn wait_for_output<O, E>(_stdout: Option<&O>, _stderr: Option<&E>, pause: Duration) {
+    std::thread::sleep(pause);
 }
 
 /// Keep both pipes on the already-retained pass worker. The same safe fcntl
@@ -4248,6 +4283,32 @@ pub(super) mod tests {
             !capture.eof,
             "a read failure cannot establish complete output"
         );
+    }
+
+    #[test]
+    fn waiting_for_output_ends_when_it_arrives() {
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        let (quiet, _held_open) = std::io::pipe().unwrap();
+        std::io::Write::write_all(&mut writer, b"x").unwrap();
+        for (stdout, stderr) in [
+            (Some(&reader), Some(&quiet)),
+            (Some(&quiet), Some(&reader)),
+            (None, Some(&reader)),
+        ] {
+            let started = Instant::now();
+            wait_for_output(stdout, stderr, Duration::from_mins(1));
+            assert!(started.elapsed() < Duration::from_secs(30));
+        }
+        // Nothing to read, or no pipe left: the whole pause.
+        for stdout in [Some(&quiet), None] {
+            let started = Instant::now();
+            wait_for_output(
+                stdout,
+                None::<&std::io::PipeReader>,
+                Duration::from_millis(50),
+            );
+            assert!(started.elapsed() >= Duration::from_millis(50));
+        }
     }
 
     #[test]

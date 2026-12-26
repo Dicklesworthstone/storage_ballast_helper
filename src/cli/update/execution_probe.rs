@@ -10,7 +10,9 @@ pub(super) fn verify(path: &Path, timeout: Duration) -> Result<(), String> {
 }
 
 pub(super) fn installed_version(bin_dir: &Path, timeout: Duration) -> Result<String, String> {
-    const MAX_LINE: u64 = 1024;
+    // The line is read after the probe has exited, so it must fit into the
+    // pipe. The smallest one macOS hands out holds 512 bytes.
+    const MAX_LINE: u64 = 256;
     let installed = bin_dir.join(if cfg!(windows) { "sbh.exe" } else { "sbh" });
     if !installed.is_file() {
         return Err(format!("sbh binary not found at {}", installed.display()));
@@ -161,7 +163,7 @@ mod tests {
             "echo 'something 1.2.3'",
             "echo 'sbh invalid'",
             "echo 'sbh 1.2.3'; echo 'extra'",
-            "printf 'sbh 1.2.3+%01024d' 0",
+            "printf 'sbh 1.2.3+%0256d' 0",
         ] {
             let (dir, _) = script(body);
             let error = installed_version(dir.path(), LAUNCH_LIMIT).unwrap_err();

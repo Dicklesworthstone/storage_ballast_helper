@@ -18,6 +18,10 @@ Versions with published GitHub Release assets are marked **[release]**. Versions
   came under pressure it logged "not mirroring: … observation pending" and
   nothing after that, also where the reason was a full swap. The reason now
   follows as soon as it is known.
+- **sbh reads rch's answer as soon as it arrives.** It used to wait 20 ms each
+  time it had emptied the pipe. On a Mac whose pipe memory is used up a pipe
+  holds 512 bytes, so rch got 25 KB a second through, and a long answer ended in
+  a timeout.
 - **`sbh undo` no longer fails over a quarantine folder on another disk**
   (bd-a1fo). It searched every parent folder up to `/`. If root kept a
   quarantine there, an ordinary user's `undo` ended with "quarantine search
