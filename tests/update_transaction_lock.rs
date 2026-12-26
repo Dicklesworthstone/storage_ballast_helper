@@ -19,6 +19,11 @@ use storage_ballast_helper::cli::{
 use storage_ballast_helper::core::hex_lower;
 use storage_ballast_helper::update_handoff::acquire_update_lock;
 
+/// When a step counts as stuck. It bounds a hang, not the updater's speed: on
+/// a host with an overloaded disk an update took more than 30 s to reach the
+/// restart. The `systemctl` below holds its restart for as long.
+const STUCK: Duration = Duration::from_mins(5);
+
 const SYSTEMCTL: &str = r#"#!/bin/sh
 set -eu
 printf '%s\n' "$*" >> "$SBH_TEST_TRANSACTION_ROOT/calls"
@@ -35,7 +40,7 @@ case "$*" in
         : > "$SBH_TEST_TRANSACTION_ROOT/restart-entered"
         if [ -e "$SBH_TEST_TRANSACTION_ROOT/restart-success" ]; then exit 0; fi
         i=0
-        while [ ! -e "$SBH_TEST_TRANSACTION_ROOT/release-restart" ] && [ "$i" -lt 600 ]; do
+        while [ ! -e "$SBH_TEST_TRANSACTION_ROOT/release-restart" ] && [ "$i" -lt 6000 ]; do
             i=$((i + 1))
             sleep 0.05
         done
@@ -320,7 +325,7 @@ fn replacement_retains_ownership(rollback: bool) {
             .unwrap(),
         reaped: false,
     };
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + STUCK;
     while !fixture.root().join("restart-entered").exists() {
         assert!(
             first.status().is_none(),
@@ -351,7 +356,7 @@ fn replacement_retains_ownership(rollback: bool) {
         calls_before
     );
     fs::write(fixture.root().join("release-restart"), b"done").unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + STUCK;
     let status = loop {
         if let Some(status) = first.status() {
             break status;
@@ -447,7 +452,7 @@ fn rollback_activation_checks_the_running_image(stale: bool) {
             .unwrap(),
         reaped: false,
     };
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + STUCK;
     while !fixture.root().join("restart-entered").exists() {
         assert!(
             rollback.status().is_none(),
@@ -466,7 +471,7 @@ fn rollback_activation_checks_the_running_image(stale: bool) {
     .unwrap();
     // Publish the runtime PID before hashing the full image so activation can observe it.
     assert_eq!(digest(&fixture.binary), expected);
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + STUCK;
     let status = loop {
         if let Some(status) = rollback.status() {
             break status;

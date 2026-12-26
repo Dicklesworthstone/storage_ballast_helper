@@ -52443,32 +52443,41 @@ mod tests {
     /// bd-vnv2: one folder of 56,130 directories used every pre-scan for five
     /// hours, and nothing sorted after it in /data/tmp was examined. The
     /// recursive walk is held here, so only the pre-scan can find the target.
+    ///
+    /// The wide folder's turn is a quarter of the phase. Listing the processes
+    /// for its first target takes longer than that, on every host, so its last
+    /// target has to wait and the project after it does not. The rest of the
+    /// phase is for hosts whose disk stalls for seconds.
     #[test]
     #[allow(clippy::too_many_lines)]
     fn a_wide_folder_does_not_keep_the_prescan_from_the_entries_after_it() {
         let temp = temp_root_scratch_dir();
         let root = temp.path().join("scan-root");
         let wide = root.join("a-runs");
-        for index in 0..4000 {
-            std::fs::create_dir_all(wide.join(format!("run-{index:04}/workspace"))).unwrap();
+        for index in 0..10 {
+            std::fs::create_dir_all(wide.join(format!("run-{index}/workspace"))).unwrap();
         }
-        let project = root.join("b-project");
-        let target = project.join("target");
-        std::fs::create_dir_all(target.join("debug/deps")).unwrap();
-        std::fs::write(
-            project.join("Cargo.toml"),
-            "[package]\nname = \"fixture\"\n",
-        )
-        .unwrap();
-        std::fs::write(target.join("debug/artifact.o"), [0xA5_u8; 8192]).unwrap();
-        write_cargo_cachedir_tag(&target);
+        let [first, _last, after] = ["a-runs/run-1", "a-runs/run-9", "b-project"].map(|name| {
+            let project = root.join(name);
+            let target = project.join("target");
+            std::fs::create_dir_all(target.join("debug/deps")).unwrap();
+            std::fs::write(
+                project.join("Cargo.toml"),
+                "[package]\nname = \"fixture\"\n",
+            )
+            .unwrap();
+            std::fs::write(target.join("debug/artifact.o"), [0xA5_u8; 8192]).unwrap();
+            write_cargo_cachedir_tag(&target);
+            target
+        });
         let mut config = Config::default();
         config.scanner.engine = ScannerEngineMode::V2;
         config.scanner.root_paths = vec![root.clone()];
         config.scanner.parallelism = 1;
         config.scanner.min_file_age_minutes = 0;
-        config.scanner.active_reference_min_size_bytes = u64::MAX;
-        config.scanner.prescan_time_budget_secs = 1;
+        config.scanner.active_reference_min_size_bytes = 0;
+        config.scanner.active_reference_cache_ttl_secs = 0;
+        config.scanner.prescan_time_budget_secs = 12;
         config.scanner.log_truncation.enabled = false;
         config.scoring.min_score = 0.0;
         let mut request = event_test_request_for_config(vec![root.clone()], &config.scanner);
@@ -52507,13 +52516,17 @@ mod tests {
         let (_feedback_tx, feedback_rx) = bounded::<ScannerIndexFeedback>(1);
         scan_tx.send(request).unwrap();
         drop(scan_tx);
+        let platform: Arc<dyn Platform> = Arc::new(
+            MockPlatform::healthy_native_root()
+                .with_process_list_delay(Duration::from_millis(3200)),
+        );
         scanner_thread_main(
             &scan_rx,
             &del_tx,
             &logger,
             &Arc::new(RwLock::new(config.scoring.clone())),
             &Arc::new(RwLock::new(config.scanner.clone())),
-            &(Arc::new(MockPlatform::healthy_native_root()) as Arc<dyn Platform>),
+            &platform,
             &ThreadHeartbeat::new("prescan-turns"),
             &report_tx,
             &Arc::new(AtomicBool::new(false)),
@@ -52528,17 +52541,13 @@ mod tests {
         );
         logger.shutdown();
         logger_join.join().unwrap();
-        let dispatched: Vec<_> = del_rx
+        let dispatched: BTreeSet<_> = del_rx
             .try_iter()
             .flat_map(|batch| batch.candidates.into_iter().map(|candidate| candidate.path))
             .collect();
+        assert_eq!(dispatched, BTreeSet::from([first, after]));
         let cursor = PrescanCursor::load(&cursor_path);
-        // A fast host may finish the wide folder within its turn.
-        eprintln!(
-            "wide folder left waiting: {}",
-            cursor.resumes_shallow_entry(&root, &wide)
-        );
-        assert_eq!(dispatched, [target]);
+        assert!(cursor.resumes_shallow_entry(&root, &wide));
     }
 
     #[test]

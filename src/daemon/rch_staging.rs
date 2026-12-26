@@ -4516,7 +4516,7 @@ pub(super) mod tests {
         }
 
         fn ready(&self) -> bool {
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = Instant::now() + Duration::from_secs(10);
             while Instant::now() < deadline {
                 if self.dir.join("cleanup-ready").exists() {
                     return true;
@@ -4628,14 +4628,16 @@ pub(super) mod tests {
             let (_temp, root) = scratch();
             let (mut runner, cleanup) = CleanupDescendant::new(&root, mode);
             if mode == "timeout" {
-                runner.timeout = Duration::from_secs(2);
+                // The grandchild must be running when this deadline passes. A
+                // Mac busy with builds took more than 2 s to start it.
+                runner.timeout = Duration::from_secs(10);
             }
             let (tx, rx) = mpsc::sync_channel(1);
             let worker = std::thread::spawn(move || {
                 let _ = tx.send(runner.run(&[], &AtomicBool::new(false)));
             });
             let ready = cleanup.ready();
-            let result = rx.recv_timeout(Duration::from_secs(5));
+            let result = rx.recv_timeout(Duration::from_secs(20));
             let mutated = cleanup.release_and_observe();
             worker.join().unwrap();
             assert!(ready, "{mode}: cleanup grandchild did not reach its gate");
