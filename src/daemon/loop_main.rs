@@ -14678,7 +14678,8 @@ impl MonitoringDaemon {
             &Path,
             NotificationEvent,
         )> = Vec::new();
-        for tick in responses {
+        let wanted = self.config.notifications.forecasts;
+        for tick in responses.iter().filter(|_| wanted) {
             let Some(event) = predictive_warning_event(tick, &self.config.pressure.prediction)
             else {
                 continue;
@@ -14851,11 +14852,11 @@ impl MonitoringDaemon {
         self.special_locations = locations;
     }
 
-    /// Whether the notices about a special folder's disk already said all its
-    /// alert says (bd-uxq5): how little room is left in the pressure notice,
-    /// how soon it is full in the forecast. `/data/tmp` is mostly a folder on
-    /// `/`, so its alert usually follows theirs.
-    fn disk_notices_say_as_much(
+    /// Whether a notice about a special folder would add nothing (bd-uxq5): how
+    /// little room is left is in its disk's pressure notice already, and how
+    /// soon it is full in the forecast's, or nobody asked for forecasts.
+    /// `/data/tmp` is mostly a folder on `/`, so its alert usually follows theirs.
+    fn special_notice_adds_nothing(
         &self,
         sample: &FsStatsSample,
         assessment: &SpecialAssessment,
@@ -14874,7 +14875,7 @@ impl MonitoringDaemon {
                 })
         };
         (!short_of_room || self.pressure_notifications.told_of(mount, device, level))
-            && (!assessment.filling_fast || forecast_sent())
+            && (!assessment.filling_fast || !self.config.notifications.forecasts || forecast_sent())
     }
 
     #[allow(clippy::too_many_lines)]
@@ -15018,7 +15019,7 @@ impl MonitoringDaemon {
                 // while this alert goes on.
                 let (notify_from, mut notified) = special_episode_step(previous, pressure_level);
                 if let Some(from) = notify_from
-                    && (self.disk_notices_say_as_much(&sample, &assessment, pressure_level, now)
+                    && (self.special_notice_adds_nothing(&sample, &assessment, pressure_level, now)
                         || self.notification_manager.notify_special_pressure(
                             &location.path,
                             pressure_level,
@@ -35402,15 +35403,24 @@ mod tests {
         daemon.mount_responses = vec![steady.clone(), filling];
         let (scan_tx, scan_rx) = bounded(4);
         let (del_tx, _del_rx) = bounded(4);
-        daemon.handle_pressure(&steady.response, &scan_tx, &scan_rx, &del_tx);
-        assert!(daemon.notification_manager.drain(Duration::from_secs(2)));
-
-        let warnings: Vec<Value> = std::fs::read_to_string(&notifications)
-            .unwrap()
-            .lines()
-            .map(|line| serde_json::from_str::<Value>(line).unwrap())
-            .filter(|event| event["type"] == "predictive_warning")
-            .collect();
+        let mut warnings_after_a_tick = |forecasts: Option<bool>| -> Vec<Value> {
+            if let Some(wanted) = forecasts {
+                daemon.config.notifications.forecasts = wanted;
+            }
+            daemon.handle_pressure(&steady.response, &scan_tx, &scan_rx, &del_tx);
+            assert!(daemon.notification_manager.drain(Duration::from_secs(2)));
+            std::fs::read_to_string(&notifications)
+                .unwrap_or_default()
+                .lines()
+                .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                .filter(|event| event["type"] == "predictive_warning")
+                .collect()
+        };
+        assert!(
+            warnings_after_a_tick(None).is_empty(),
+            "only on request: most of them come to nothing (bd-hosd)"
+        );
+        let warnings = warnings_after_a_tick(Some(true));
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert_eq!(warnings[0]["mount"], "/filling");
         assert_eq!(warnings[0]["minutes_remaining"], 24.0);
@@ -35435,6 +35445,7 @@ mod tests {
             .path()
             .join("predictive-notifications.jsonl");
         let daemon = &mut fixture.daemon;
+        daemon.config.notifications.forecasts = true;
         // Disable the channel's separate throttle to exercise the daemon's
         // five-minute episode logic with an injected clock, without sleeps.
         daemon.notification_manager = NotificationManager::from_config(&NotificationConfig {
@@ -35503,6 +35514,7 @@ mod tests {
         let mut fixture = RegretDaemonFixture::new();
         let notifications = fixture.directory.path().join("predictive-aliases.jsonl");
         let daemon = &mut fixture.daemon;
+        daemon.config.notifications.forecasts = true;
         daemon.notification_manager = NotificationManager::from_config(&NotificationConfig {
             enabled: true,
             channels: vec!["file".into()],
@@ -35580,6 +35592,7 @@ mod tests {
         let mut fixture = RegretDaemonFixture::new();
         let notifications = fixture.directory.path().join("predictive-acceptance.jsonl");
         let daemon = &mut fixture.daemon;
+        daemon.config.notifications.forecasts = true;
         let mut config = NotificationConfig {
             enabled: false,
             channels: vec!["file".into()],
@@ -35971,6 +35984,7 @@ mod tests {
         let mount = install_disk_pressure_probe(&mut fixture, TOTAL, FREE, false);
         let notifications = fixture.directory.path().join("collapsed-runway.jsonl");
         let daemon = &mut fixture.daemon;
+        daemon.config.notifications.forecasts = true;
         daemon.notification_manager = NotificationManager::from_config(&NotificationConfig {
             enabled: true,
             channels: vec!["file".into()],
@@ -42476,6 +42490,7 @@ mod tests {
         notifications.file.path = fixture.directory.path().join("notices.jsonl");
         notifications.min_notify_interval_secs = 0;
         notifications.urgent_notify_interval_secs = 0;
+        notifications.forecasts = true;
         daemon.notification_manager = NotificationManager::from_config(notifications);
         daemon.special_locations = SpecialLocationRegistry::new(vec![SpecialLocation {
             path: daemon.config.scanner.root_paths[0].clone(),
@@ -42582,6 +42597,16 @@ mod tests {
         for (forecast, said) in [(Some((Orange, 0)), &[][..]), (None, &[short_and_filling])] {
             let notices = special_folder_tick(&mut fixture, 5, RATE, forecast);
             assert_eq!(notices, said, "{forecast:?}");
+        }
+        // Nobody asked for forecasts: what the disk's notice left out about
+        // the room counts, and how soon it is full is no reason (bd-hosd).
+        let little_room = "14.0% free, full in 3 min at 95 MiB/s, 14.0 GiB left, below the alert \
+                           limit of 15.0 GiB";
+        for (free_gib, said) in [(5, None), (14, Some(little_room)), (50, None)] {
+            let mut fixture = special_folder_fixture();
+            fixture.daemon.config.notifications.forecasts = false;
+            let notices = special_folder_tick(&mut fixture, free_gib, RATE, None);
+            assert_eq!(notices, said.as_slice(), "{free_gib} GiB, no forecasts");
         }
     }
 

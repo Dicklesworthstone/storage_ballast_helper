@@ -555,6 +555,11 @@ pub struct NotificationConfig {
     /// Minimum seconds between Red/Critical notifications of the same category.
     /// The default is five minutes so emergency desktop alerts remain useful.
     pub urgent_notify_interval_secs: u64,
+    /// Also send notices that rest on a forecast alone: a disk or a special
+    /// folder that still has room but is expected to be full soon. Off by
+    /// default: on eight servers 648 of them in a day stood against three disks
+    /// that filled up (bd-hosd). The daemon acts on its forecasts either way.
+    pub forecasts: bool,
     pub desktop: DesktopConfig,
     pub webhook: WebhookConfig,
     pub file: FileConfig,
@@ -568,6 +573,7 @@ impl Default for NotificationConfig {
             channels: default_channels(),
             min_notify_interval_secs: DEFAULT_NOTIFY_INTERVAL_SECS,
             urgent_notify_interval_secs: DEFAULT_URGENT_NOTIFY_INTERVAL_SECS,
+            forecasts: false,
             desktop: DesktopConfig::default(),
             webhook: WebhookConfig::default(),
             file: FileConfig::default(),

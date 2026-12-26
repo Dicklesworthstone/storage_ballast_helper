@@ -995,6 +995,7 @@ enabled = true
 channels = ["journal", "file"]          # macOS default adds "desktop"
 min_notify_interval_secs = 60
 urgent_notify_interval_secs = 300
+forecasts = false                       # true: also "disk full in ~20m", which is often wrong
 
 [notifications.desktop]
 enabled = false                         # macOS default: true
@@ -2447,8 +2448,10 @@ prior while the local estimator warms up. Cached readings retain their original
 timestamps and never count as new samples. A changed filesystem, resized volume,
 failed read, or gap longer than three nominal polling intervals restarts local
 learning. Stable or increasing available space clears the consumption signal.
-The horizon can therefore warn about a rapidly filling tmpfs before its fullness
-threshold is crossed, without adding cleanup roots or releasing disk ballast.
+The horizon can therefore start a cleanup of a rapidly filling tmpfs before its
+fullness threshold is crossed, without adding cleanup roots or releasing disk
+ballast. It is logged, and with `notifications.forecasts = true` also sent as a
+notice.
 
 The registry asks the active Platform Abstraction Layer (PAL) for mount inventory. Linux reads `/proc/mounts`; macOS uses its PAL mount inventory from `statfs`/`getmntinfo` and APFS metadata. Fallback entries for `/tmp` and `/data/tmp` are added when they are not already covered. Operator-provided custom paths can override auto-discovered defaults. Duplicate paths are deduplicated, with later entries taking precedence.
 
@@ -2726,6 +2729,13 @@ minutes), so a Critical+Critical memory/disk event can alert promptly without
 spamming Notification Center.
 
 **Notification event types:** `PressureChanged`, `PredictiveWarning`, `CleanupCompleted`, `BallastReleased`, `BallastReplenished`, `BehaviorEmergency`, `DaemonStarted`, `DaemonStopped`, `Error`.
+
+**Forecasts are not sent unless you ask for them** (`forecasts = true`). They say
+that a disk or a special folder which still has room will be full soon, and on
+machines that build all day most of them come to nothing: 648 in one day on eight
+servers, on which three disks filled up. The daemon acts on its forecasts either
+way, `sbh status` shows them, and you are told when free space really falls below
+a threshold.
 
 **Severity levels (ordered):** Info, Warning, Orange, Red, Critical. Each channel only dispatches events at or above its configured `min_level`.
 

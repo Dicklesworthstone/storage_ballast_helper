@@ -4,6 +4,19 @@ All notable changes to `storage_ballast_helper` (`sbh`) are documented here.
 
 Versions with published GitHub Release assets are marked **[release]**. Versions without that marker were tagged or referenced in commit messages but not published as GitHub Releases. `scripts/changelog_check.sh --all` audits the markers against GitHub, and `scripts/dsr_release.sh publish` refuses to publish a tag that has no section here. Commit links point to the canonical repository at `https://github.com/Dicklesworthstone/storage_ballast_helper`.
 
+## Unreleased
+
+### Changed
+
+- **"Disk full in 20 minutes" is no longer sent unless you ask for it**
+  (bd-hosd). On eight servers there were 648 such notices in one day and three
+  disks that filled up, one of them without a notice. Alerts that `/tmp`,
+  `/data/tmp` or `/dev/shm` still has room but will be full soon use the same
+  kind of estimate and stop with them. `forecasts = true` under
+  `[notifications]` brings both back. sbh still acts on its forecasts,
+  `sbh status` shows them, and it still tells you when free space falls below a
+  threshold. The estimate itself is no better than before.
+
 ## v0.9.12 **[release]**
 
 Compare: [`v0.9.7...v0.9.12`](https://github.com/Dicklesworthstone/storage_ballast_helper/compare/v0.9.7...v0.9.12)

@@ -91,6 +91,7 @@ enabled = true
 channels = ["journal", "file"]
 min_notify_interval_secs = 60
 urgent_notify_interval_secs = 300
+forecasts = false
 
 [notifications.desktop]
 enabled = false
