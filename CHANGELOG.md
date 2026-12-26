@@ -77,6 +77,14 @@ Versions with published GitHub Release assets are marked **[release]**. Versions
   preview, since root uses its own configuration and home directory and may not
   protect the same paths. What gets deleted and the exit code have not changed.
   `sbh check` names the command for root as well.
+- **Reserve files of an early version no longer keep the real reserve from being
+  built** (bd-um89). The first versions kept no lock file, and sbh deletes no
+  reserve without one. It still counted such files as reserve, so every release
+  of them failed, and while they were there it built no other. On one server
+  three files of 1 MB stood in the way of 10 GB, and under pressure sbh tried
+  them about every second: 347,643 failures in two days, each logged twice. They
+  no longer count, and sbh leaves them alone. `sbh ballast status` and the log at
+  the start name their folder, so you can remove them by hand.
 - **The skill that `install.sh` installs named a target that sbh refuses.**
   `--target-free` takes a percentage, not `50G`. To free the space at once,
   `clean` also needs `--no-quarantine`.

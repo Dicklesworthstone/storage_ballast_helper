@@ -9662,8 +9662,8 @@ fn run_ballast(cli: &Cli, args: &BallastArgs) -> Result<(), CliError> {
                                 for dir in &volume.unreachable_reserve {
                                     println!(
                                         "      not releasable by the service (read-only in its \
-                                         sandbox; grant it in ReadWritePaths= or release those \
-                                         files by hand): {}",
+                                         sandbox, or without a .lock file; grant it in \
+                                         ReadWritePaths= or remove those files by hand): {}",
                                         dir.display()
                                     );
                                 }

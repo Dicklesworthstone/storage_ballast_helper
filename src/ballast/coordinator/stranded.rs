@@ -68,6 +68,13 @@ fn legacy_dirs_with_homes(
     dirs
 }
 
+/// Whether a retired pool still has the lock file every release takes first.
+/// Early versions kept none. Reserve in such a pool can never be released, so
+/// adopting it would only fail each release and hold back the configured pool.
+pub(super) fn has_pool_lock(directory: &Path) -> bool {
+    std::fs::symlink_metadata(directory.join(".lock")).is_ok_and(|meta| meta.is_file())
+}
+
 pub(super) fn health(configured: u64, managed: BallastHealth, bytes: u64) -> BallastHealth {
     if managed == BallastHealth::Indeterminate {
         managed

@@ -108,7 +108,8 @@ pub struct BallastPool {
     /// Verified, identity-bound reserve outside the managed directory. Release
     /// retired files first; never provision into a former installation's pool.
     stranded: StrandedReserve,
-    /// Ballast directories on this filesystem that are read-only to us.
+    /// Ballast directories on this filesystem that are read-only to us or have
+    /// no lock file.
     unreachable_reserve: Vec<PathBuf>,
 }
 
@@ -171,8 +172,8 @@ pub struct PoolInventory {
     pub orphans: Vec<PathBuf>,
     /// Directories on this pool's filesystem that hold sbh ballast this
     /// process cannot remove, because they are read-only to it (outside a
-    /// `ProtectSystem=strict` unit's `ReadWritePaths=`). Never counted as
-    /// releasable.
+    /// `ProtectSystem=strict` unit's `ReadWritePaths=`) or come from an early
+    /// version that kept no lock file. Never counted as releasable.
     pub unreachable_reserve: Vec<PathBuf>,
     pub skipped: bool,
     pub skip_reason: Option<String>,
@@ -2639,7 +2640,10 @@ impl InstalledService {
 /// `ReadWritePaths=` is read-only (trj, 2026-10-16: 10 GiB at `/.sbh/ballast`
 /// while the configured pool was empty and `/` stayed at Critical). Inside
 /// the sandbox the mount reports that itself; outside it (a root
-/// `sbh ballast status`) the installed unit's sandbox decides.
+/// `sbh ballast status`) the installed unit's sandbox decides. A pool of an
+/// early version has no lock file and belongs to the second group too: three
+/// 1 MiB files of that kind failed a release every second and kept trj's
+/// configured 10 GiB from being built (bd-um89).
 /// Discovery subsequently deduplicates directory inode aliases and excludes
 /// any alias of the managed directory itself.
 fn stranded_pool_dirs(
@@ -2664,7 +2668,7 @@ fn stranded_pool_dirs(
                 && std::fs::canonicalize(dir).map_or(true, |real| sandbox.denies_write(&real))
         })
     };
-    let (mut stranded, mut unreachable) = (Vec::new(), Vec::new());
+    let (mut retired, mut unreachable) = (Vec::new(), Vec::new());
     for dir in std::iter::once(mount_path)
         .chain(
             aliases
@@ -2674,7 +2678,7 @@ fn stranded_pool_dirs(
         )
         .map(|root| root.join(BALLAST_SUBDIR))
         .chain(legacy_dirs.iter().cloned())
-        .filter(|dir| dir != resolved_dir)
+        .filter(|dir| !same_dir(dir, resolved_dir))
         .filter(|dir| {
             !service
                 .ballast_dir
@@ -2683,16 +2687,18 @@ fn stranded_pool_dirs(
         })
     {
         match pool_filesystem_access(&dir, mount_path, aliases, platform, mounts) {
-            Some(true) if !service_denied(&dir) => stranded.push(dir),
+            Some(true) if !service_denied(&dir) && stranded::has_pool_lock(&dir) => {
+                retired.push(dir);
+            }
             Some(_) if holds_ballast_files(&dir) => unreachable.push(dir),
             _ => {}
         }
     }
-    for dirs in [&mut stranded, &mut unreachable] {
+    for dirs in [&mut retired, &mut unreachable] {
         dirs.sort();
         dirs.dedup();
     }
-    (stranded, unreachable)
+    (retired, unreachable)
 }
 
 /// Whether `dir` directly contains a canonically named sbh ballast file.
@@ -5244,8 +5250,10 @@ mod tests {
         let mount = tempfile::tempdir().unwrap();
         let live = mount.path().join("root-home/.local/share/sbh/ballast");
         let former = mount.path().join("old-user/.local/share/sbh/ballast");
-        fs::create_dir_all(&live).unwrap();
-        fs::create_dir_all(&former).unwrap();
+        for dir in [&live, &former] {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join(".lock"), b"").unwrap();
+        }
         let live_alias = mount.path().join("live-link");
         std::os::unix::fs::symlink(&live, &live_alias).unwrap();
         let resolved = mount.path().join("test-daemon/ballast");
@@ -5298,6 +5306,7 @@ mod tests {
         let denied_empty = mount.path().join("home/old/.local/share/sbh/ballast");
         for dir in [&denied, &granted, &denied_empty] {
             fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join(".lock"), b"").unwrap();
         }
         for dir in [&denied, &granted] {
             fs::write(dir.join("SBH_BALLAST_FILE_00001.dat"), b"former").unwrap();
@@ -5688,6 +5697,77 @@ mod tests {
             impostor.exists(),
             "files sbh did not create are never released"
         );
+    }
+
+    /// Early versions kept no lock file. Their reserve can never be released,
+    /// so it must not count, fail each release or hold back the configured
+    /// pool (bd-um89: trj, 347,643 failed releases of three 1 MiB files in two
+    /// days, and no reserve at all).
+    #[test]
+    fn a_retired_pool_without_a_lock_neither_counts_nor_blocks_the_configured_pool() {
+        let mount = tempfile::tempdir().unwrap();
+        let retired = mount.path().join(BALLAST_SUBDIR);
+        let mut legacy = BallastManager::new(retired.clone(), tiny_ballast_config()).unwrap();
+        legacy.set_provision_floor(0.0);
+        assert_eq!(legacy.provision(None).unwrap().files_created, 3);
+        drop(legacy);
+        fs::rename(retired.join(".lock"), mount.path().join("lock-kept-aside")).unwrap();
+
+        let platform = MockPlatform::new(
+            vec![mock_mount(mount.path(), "/dev/sda1")],
+            HashMap::from([(mount.path().to_path_buf(), mock_stats(mount.path(), false))]),
+            mock_memory(),
+            PlatformPaths::default(),
+        );
+        let configured = mount.path().join("custom/ballast");
+        let watched = [mount.path().to_path_buf()];
+        let observed = BallastPoolCoordinator::inventory_for_config(
+            &tiny_ballast_config(),
+            &watched,
+            &platform,
+            Some(&configured),
+        )
+        .unwrap();
+        assert_eq!(observed[0].releasable_bytes, 0);
+        assert_eq!(observed[0].unreachable_reserve, vec![retired.clone()]);
+
+        let mut coordinator = BallastPoolCoordinator::discover_with_configured_dir(
+            &tiny_ballast_config(),
+            &watched,
+            &platform,
+            Some(&configured),
+        )
+        .unwrap();
+        // Nothing to release yet, and nothing that fails.
+        let empty = coordinator.release_for_mount(mount.path(), 1).unwrap();
+        assert!(empty.is_none(), "{empty:?}");
+        coordinator.set_provision_floor(0.0);
+        let provisioned = coordinator.provision_all(&platform).unwrap();
+        assert_eq!(provisioned.total_files_created(), 3);
+        let pool = coordinator.pool_for_mount(mount.path()).unwrap();
+        assert!(pool.stranded_files().is_empty());
+        assert_eq!(pool.available_count(), 3);
+
+        let report = coordinator
+            .release_for_mount(mount.path(), 3)
+            .unwrap()
+            .unwrap();
+        assert_eq!(report.files_released, 3);
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert!(
+            report
+                .released
+                .iter()
+                .all(|(path, _)| path.starts_with(&configured))
+        );
+        for index in 1..=3 {
+            assert!(
+                retired
+                    .join(format!("SBH_BALLAST_FILE_{index:05}.dat"))
+                    .exists()
+            );
+        }
+        assert!(!retired.join(".lock").exists());
     }
 
     #[test]

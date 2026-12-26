@@ -7850,7 +7850,7 @@ impl MonitoringDaemon {
             );
             for directory in &pool.unreachable_reserve {
                 eprintln!(
-                    "[SBH-DAEMON] ballast reserve at {} is read-only to this service and cannot be released for {}; check systemd ReadWritePaths= or release those files by hand",
+                    "[SBH-DAEMON] ballast reserve at {} cannot be released for {}: it is read-only to this service or has no .lock file; check systemd ReadWritePaths= or remove those files by hand",
                     directory.display(),
                     pool.mount_point.display()
                 );
