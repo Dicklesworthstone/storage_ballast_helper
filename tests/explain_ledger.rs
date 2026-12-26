@@ -516,10 +516,17 @@ fn daemon_deletions_resolve_through_explain_and_the_ledger_is_pinned() {
             "--json", "explain", "--since", "1h", "--limit", "1000", "--level", "0",
         ],
     ));
-    let last_records = ids_of(&last, "decision_id");
+    // Root also sees the host's own emergency receipts. They have no ledger
+    // row, and may be older than the hour.
+    let ledger_rows = |payload: &Value| {
+        let mut rows = ids_of(payload, "decision_id");
+        rows.remove("null");
+        rows
+    };
+    let last_records = ledger_rows(&last);
     assert_eq!(
         last_records,
-        ids_of(&since, "decision_id"),
+        ledger_rows(&since),
         "--last and --since disagree"
     );
     assert_eq!(

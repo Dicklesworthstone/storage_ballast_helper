@@ -4698,12 +4698,18 @@ enabled = false
     let env = [("HOME", home.as_str()), ("XDG_STATE_HOME", home.as_str())];
     let run = |name: &str, args: &[&str]| common::run_cli_case_with_env(name, args, &env);
 
-    // Nothing recorded yet: explain fails with the empty-ledger hint.
+    // Nothing recorded yet: explain fails with the empty-ledger hint. Root
+    // also sees the host's own receipts in /var/lib/sbh/emergency; if there
+    // are any, they are all it may show.
     let empty = run(
         "explain_before_any_decision",
         &["--config", &config_arg, "explain", "--last", "1", "--json"],
     );
-    assert!(!empty.status.success(), "no ledger yet must fail");
+    assert!(
+        !empty.status.success() || parse_json_stdout(&empty)["source"] == "emergency_receipt",
+        "no ledger yet must fail: {}",
+        empty.stdout
+    );
 
     let clean = run(
         "clean_dry_run_records_decisions",
@@ -4732,12 +4738,7 @@ enabled = false
     assert_cli_success(&last, "explain --last 50 --json");
     let payload = parse_json_stdout(&last);
     assert_eq!(payload["command"], "explain");
-    assert_eq!(payload["source"], "sqlite");
     let decisions = payload["decisions"].as_array().expect("decisions array");
-    assert!(
-        !decisions.is_empty(),
-        "clean recorded at least one decision"
-    );
     // clean canonicalizes its scan roots (resolve_scan_roots), so on macOS
     // the recorded path carries the /private/var prefix of the tempdir.
     // Accept either spelling of the same tree.
@@ -4750,6 +4751,13 @@ enabled = false
                 .is_some_and(|p| Path::new(p) == target || Path::new(p) == target_canonical)
         })
         .unwrap_or_else(|| panic!("no decision for {}: {decisions:?}", target.display()));
+    // Listed together with receipts, each record names its own source.
+    let source = if payload["source"] == "mixed" {
+        &decision["source"]
+    } else {
+        &payload["source"]
+    };
+    assert_eq!(source, "sqlite");
     let id = decision["id"].as_str().expect("decision id").to_string();
     assert_eq!(id.len(), 12, "stable ids are 12 hex chars: {id}");
     assert!(id.bytes().all(|b| b.is_ascii_hexdigit()));
