@@ -85,6 +85,12 @@ Versions with published GitHub Release assets are marked **[release]**. Versions
   them about every second: 347,643 failures in two days, each logged twice. They
   no longer count, and sbh leaves them alone. `sbh ballast status` and the log at
   the start name their folder, so you can remove them by hand.
+- **Empty lock files in the quarantine no longer switch off its size limit**
+  (bd-73b6). A quarantined `debug` folder makes its entry look like a Cargo
+  target, and another program had put Cargo's three lock files there. sbh deleted
+  the build after a day, took the locks for content it could not account for, and
+  from then on kept to no limit for that quarantine. It logged that about once a
+  minute on two servers.
 - **The skill that `install.sh` installs named a target that sbh refuses.**
   `--target-free` takes a percentage, not `50G`. To free the space at once,
   `clean` also needs `--no-quarantine`.

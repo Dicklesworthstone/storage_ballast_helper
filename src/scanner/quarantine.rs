@@ -1699,14 +1699,25 @@ pub fn mount_point_of(path: &Path) -> PathBuf {
     }
 }
 
+/// The lock files Cargo keeps in a build profile.
+const CARGO_LOCKS: [&str; 3] = [".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock"];
+
 /// An entry directory without a record holds nothing to recover when it is
 /// empty or keeps only a protection marker. Restoring a protected entry moves
 /// its payload out but leaves the operator's marker, and with it the
 /// directory; that must not make every later search of the store incomplete.
+/// The same goes for empty Cargo locks: an entry that holds a `debug` folder
+/// looks like a target directory, and another program had locked four of them
+/// (hz3 and yto, 2026-12-24). After the purge the locks remained, and the size
+/// cap of that store was suspended for good (bd-73b6).
 fn holds_no_payload(path: &Path) -> io::Result<bool> {
     for child in fs::read_dir(path)? {
         let child = child?;
-        if child.file_name() != MARKER_FILENAME || !child.file_type()?.is_file() {
+        let name = child.file_name();
+        let idle_file = child.file_type()?.is_file()
+            && (name == MARKER_FILENAME
+                || (CARGO_LOCKS.iter().any(|lock| name == *lock) && child.metadata()?.len() == 0));
+        if !idle_file {
             return Ok(false);
         }
     }
@@ -1817,6 +1828,37 @@ mod tests {
         fs::write(entry.join("payload"), b"x").unwrap();
         let damaged = store.inventory().unwrap();
         assert!(!damaged.is_complete());
+        assert!(damaged.issues.iter().any(|issue| issue.path == entry));
+    }
+
+    #[test]
+    fn inventory_ignores_a_purged_entry_kept_only_by_empty_cargo_locks() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = QuarantineStore::at(dir.path().join("q"));
+        store
+            .quarantine(
+                &tree(dir.path(), "debug", 1),
+                "locked",
+                100,
+                Duration::ZERO,
+                None,
+            )
+            .unwrap();
+        // Another program takes the entry for a target directory and locks it.
+        let entry = store.entry_dir("locked");
+        for lock in CARGO_LOCKS {
+            fs::write(entry.join(lock), b"").unwrap();
+        }
+        assert!(store.purge("locked").unwrap() > 0);
+        assert!(!entry.join("debug").exists());
+        assert!(entry.join(CARGO_LOCKS[0]).exists());
+        let inventory = store.inventory().unwrap();
+        assert!(inventory.is_complete(), "{:?}", inventory.issues);
+        assert!(inventory.records.is_empty());
+
+        // A lock with content is not one of Cargo's, and may be payload.
+        fs::write(entry.join(CARGO_LOCKS[0]), b"x").unwrap();
+        let damaged = store.inventory().unwrap();
         assert!(damaged.issues.iter().any(|issue| issue.path == entry));
     }
 
