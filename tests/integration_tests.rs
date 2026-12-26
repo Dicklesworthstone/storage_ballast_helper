@@ -1937,10 +1937,12 @@ fn macos_aware_help_text_is_visible() {
 fn release_doctor_json_failure_exits_nonzero_after_parseable_report() {
     let empty_path = tempfile::tempdir().expect("create empty PATH fixture");
     let path_value = empty_path.path().to_string_lossy().to_string();
+    // On macOS the keychain tools run by absolute path. An empty home has no
+    // keychain, so a signing identity on this host cannot pass a check.
     let result = common::run_cli_case_with_env(
         "release_doctor_json_failure_exits_nonzero_after_parseable_report",
         &["--json", "doctor", "--release"],
-        &[("PATH", &path_value)],
+        &[("PATH", &path_value), ("HOME", &path_value)],
     );
 
     assert!(
@@ -1967,23 +1969,10 @@ fn release_doctor_json_failure_exits_nonzero_after_parseable_report() {
     assert_eq!(payload["notary_profile"].as_str(), Some("sbh-notary"));
     assert_eq!(payload["ok"].as_bool(), Some(false));
     assert_eq!(payload["passed"].as_u64(), Some(0));
-    // The three tool-availability checks fail under an empty PATH on every
-    // platform. The two drift checks (latest assets, tap version) warn when
-    // gh is reachable through the fallback PATH (macOS) and fail when it is
-    // not (Linux); either way the doctor must not report ok, and exactly the
-    // three tool checks must fail.
-    let warnings = payload["warnings"].as_u64().unwrap_or_else(|| {
-        panic!(
-            "release doctor JSON missing warnings count: {payload}; log={}",
-            result.log_path.display()
-        )
-    });
-    assert!(
-        warnings <= 2,
-        "unexpected warning count {warnings}; payload={payload}; log={}",
-        result.log_path.display()
-    );
-    assert_eq!(payload["failed"].as_u64(), Some(3));
+    // The three credential and tool checks fail. The two drift checks (latest
+    // assets, tap version) only warn, because `gh` could not be started.
+    assert_eq!(payload["warnings"].as_u64(), Some(2), "{payload}");
+    assert_eq!(payload["failed"].as_u64(), Some(3), "{payload}");
 
     let checks = payload["checks"].as_array().unwrap_or_else(|| {
         panic!(

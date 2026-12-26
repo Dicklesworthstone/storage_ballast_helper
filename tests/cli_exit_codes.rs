@@ -2315,6 +2315,10 @@ fn undo_partial_inventory_lists_healthy_entries_and_blocks_bulk_restore_before_m
 
 #[cfg(unix)]
 #[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "APFS rejects non-UTF-8 file names (EILSEQ)"
+)]
 fn undo_partial_inventory_json_reports_non_utf8_metadata_names() {
     use std::os::unix::ffi::OsStringExt;
     use storage_ballast_helper::scanner::quarantine::QuarantineStore;

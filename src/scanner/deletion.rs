@@ -3418,6 +3418,7 @@ struct MountWriteRecord {
 
 /// What a visible mount point leads to.
 #[derive(Clone)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 struct MountView {
     state: MountWriteState,
     /// `major:minor` of the superblock.
