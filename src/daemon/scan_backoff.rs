@@ -27,6 +27,11 @@ use crate::platform::cleanup_catalog::ExpandedCatalogRoot;
 /// retaining unbounded path histories would turn monitoring into a memory leak.
 const MAX_SCOPES: usize = 256;
 
+/// After this many finished event passes in a row that found nothing, the pause
+/// before the next one stops doubling: at eight times the base interval, 12
+/// minutes by default.
+const EVENT_PASS_DOUBLINGS_END: u32 = 4;
+
 /// Actual executor outcomes for one scanner pass, never shared with a peer
 /// filesystem or with a later pass over the same roots.
 #[derive(Debug, Default)]
@@ -171,6 +176,10 @@ impl ScanBackoffs {
 
     pub(super) fn for_request(&mut self, request: &ScanRequest, now: Instant) -> &mut ScanBackoff {
         let scope = ScanScope::new(request);
+        let changed_files_can_wait = self
+            .policy
+            .as_ref()
+            .is_some_and(|(_, scoring)| scoring.definite_floor_maintenance_idle_hours > 0);
         // A broader pending pass must not be hidden by an older completed
         // scope for a smaller goal. Otherwise use the newest actual result:
         // polling a deferred request does not renew its evidence.
@@ -196,6 +205,7 @@ impl ScanBackoffs {
             let entry = &mut self.scopes[index];
             entry.last_used = now;
             entry.state.requested_scope = Some(scope);
+            entry.state.changed_files_can_wait = changed_files_can_wait;
             return &mut entry.state;
         }
         if self.scopes.len() >= MAX_SCOPES {
@@ -210,6 +220,7 @@ impl ScanBackoffs {
         self.scopes.push(ScopedBackoff {
             state: ScanBackoff {
                 scope: Some(scope),
+                changed_files_can_wait,
                 ..ScanBackoff::default()
             },
             last_used: now,
@@ -245,6 +256,15 @@ pub(super) struct ScanBackoff {
     /// back the pressure-driven pass that can: with a change every 90 s that one
     /// never ran, and a Yellow mount never went idle to rebuild its reserve (bd-0ggy).
     last_empty_event_pass_at: Option<Instant>,
+    /// Finished event passes in a row that found nothing. One that was cut short does
+    /// not count, and the next one goes on with its walk after the base interval.
+    consecutive_empty_event_passes: u32,
+    event_walk_cut_short: bool,
+    /// Green and Yellow passes delete nothing that was in use in the last hours
+    /// (`definite_floor_maintenance_idle_hours`), so what just changed can wait. A new
+    /// folder directly in `/tmp` makes an event pass walk all of `/tmp`, and vmi1153651
+    /// spent 88% of its scanning on 2,446 event passes in a day (bd-ira0).
+    changed_files_can_wait: bool,
 }
 
 impl ScanBackoff {
@@ -278,6 +298,11 @@ impl ScanBackoff {
     fn count_empty(&mut self, timed_out: bool, walked_every_root: bool, now: Instant) {
         if self.from_events {
             self.last_empty_event_pass_at = Some(now);
+            self.event_walk_cut_short = timed_out;
+            if !timed_out {
+                self.consecutive_empty_event_passes =
+                    self.consecutive_empty_event_passes.saturating_add(1);
+            }
         } else {
             record_empty_pass(
                 &mut self.consecutive_empty,
@@ -334,6 +359,7 @@ impl ScanBackoff {
                 &mut self.full_walk_last_empty_at,
             );
             self.last_empty_event_pass_at = None;
+            self.consecutive_empty_event_passes = 0;
         } else if outcome == Some(false) {
             self.count_empty(false, self.pending_walked_every_root, now);
             if let Some(level) = self.last_pass_level {
@@ -368,6 +394,7 @@ impl ScanBackoff {
             self.full_walk_consecutive_empty = 0;
             self.full_walk_inconclusive_empty = 0;
             self.last_empty_event_pass_at = None;
+            self.consecutive_empty_event_passes = 0;
         }
     }
 
@@ -397,12 +424,15 @@ impl ScanBackoff {
             if last_empty.is_some_and(|last| now.saturating_duration_since(last) < base) {
                 return true;
             }
-            // A dirty-root event pass waits only the base interval. An event
+            // A dirty-root event pass has its own, shorter backoff. An event
             // pass that walks every root (Orange and above) is a full walk and
             // is paced like one: waiting only the base interval re-walked a
             // barren tree every ~90 s at Critical for days (hz3, 2026-12-14).
             if !walks_every_root {
-                return false;
+                let pause = self.event_pass_cooldown(interval_secs);
+                return self
+                    .last_empty_event_pass_at
+                    .is_some_and(|last| now.saturating_duration_since(last) < pause);
             }
         }
         if walks_every_root {
@@ -425,6 +455,17 @@ impl ScanBackoff {
 
     pub(super) fn cooldown(&self, interval_secs: u64) -> Duration {
         effective_empty_pass_cooldown(interval_secs, self.consecutive_empty)
+    }
+
+    /// How long the next pass started by file changes waits after one that found nothing.
+    pub(super) fn event_pass_cooldown(&self, interval_secs: u64) -> Duration {
+        let empty = if self.changed_files_can_wait && !self.event_walk_cut_short {
+            self.consecutive_empty_event_passes
+                .min(EVENT_PASS_DOUBLINGS_END)
+        } else {
+            1
+        };
+        effective_empty_pass_cooldown(interval_secs.max(1), empty)
     }
 
     pub(super) fn full_walk_cooldown(&self, interval_secs: u64) -> Duration {
@@ -1161,6 +1202,71 @@ mod tests {
         drop(receipt);
         state.confirm_dispatch(&shared, at(461));
         assert!(!state.cooldown_active(&yellow, true, false, 90, at(461)));
+    }
+
+    /// bd-ira0: files that keep changing started a pass every 90 s for days, although
+    /// nothing that just changed may go at Yellow for the next 12 hours.
+    #[test]
+    fn event_passes_that_find_nothing_come_less_often_but_an_unfinished_walk_goes_on() {
+        const FINISHED: bool = false;
+        const CUT_SHORT: bool = true;
+        let shared = test_executor_config();
+        let yellow = request("/fixture", PressureLevel::Yellow);
+        // The pause that follows each pass. With no idle hours a file can go
+        // right after it changed, so the passes keep their pace.
+        for (idle_hours, passes) in [
+            (
+                12,
+                &[
+                    (FINISHED, 90),
+                    (FINISHED, 180),
+                    (CUT_SHORT, 90),
+                    (CUT_SHORT, 90),
+                    (FINISHED, 360),
+                    (FINISHED, 720),
+                    (FINISHED, 720),
+                ][..],
+            ),
+            (0, &[(FINISHED, 90), (FINISHED, 90), (FINISHED, 90)]),
+        ] {
+            let mut backoffs = ScanBackoffs::default();
+            backoffs.reconfigure(
+                &yellow.admitted_scanner,
+                &ScoringConfig {
+                    definite_floor_maintenance_idle_hours: idle_hours,
+                    ..ScoringConfig::default()
+                },
+            );
+            let mut now = Instant::now();
+            for (timed_out, pause) in passes {
+                let state = backoffs.for_request(&yellow, now);
+                assert!(!state.cooldown_active(&yellow, true, false, 90, now));
+                state.begin_pass(true);
+                state.record_empty(*timed_out, PressureLevel::Yellow, true, now);
+                assert_eq!(state.event_pass_cooldown(90), Duration::from_secs(*pause));
+                now += Duration::from_secs(pause - 1);
+                assert!(state.cooldown_active(&yellow, true, false, 90, now));
+                assert!(
+                    !state.cooldown_active(&yellow, false, false, 90, now),
+                    "the pressure-driven pass does not wait for it"
+                );
+                now += Duration::from_secs(1);
+            }
+
+            // One that frees something starts over.
+            let state = backoffs.for_request(&yellow, now);
+            state.begin_pass(true);
+            let progress = Arc::new(ScanDispatchProgress::default());
+            let receipt = progress.receipt();
+            state.record_dispatch(progress, None, false);
+            receipt.note_reclaim();
+            drop(receipt);
+            state.confirm_dispatch(&shared, now);
+            assert!(!state.cooldown_active(&yellow, true, false, 90, now));
+            state.begin_pass(true);
+            state.record_empty(FINISHED, PressureLevel::Yellow, false, now);
+            assert_eq!(state.event_pass_cooldown(90), Duration::from_secs(90));
+        }
     }
 
     /// After a reload an event pass walks a root whole. Rising pressure still

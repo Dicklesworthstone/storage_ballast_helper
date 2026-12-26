@@ -5855,10 +5855,13 @@ struct PendingScannerEvents {
 }
 
 impl PendingScannerEvents {
-    fn remember(&mut self, fresh: EventInvalidation) {
+    fn remember(&mut self, fresh: EventInvalidation, configured_roots: &[PathBuf]) {
         if fresh.requires_reconciliation() || fresh.requires_index_generation_bump() {
             match self.invalidation.as_mut() {
-                Some(kept) => kept.merge(fresh),
+                Some(kept) => {
+                    kept.merge(fresh);
+                    kept.bound(configured_roots);
+                }
                 None => self.invalidation = Some(fresh),
             }
         }
@@ -6034,7 +6037,7 @@ fn event_triggered_request(
     // reload. The next monitor request configures the replacement source
     // and supplies a fresh pressure/authorization template.
     let event_config = current_event_source_config(Some(source), config)?;
-    pending.remember(source.drain());
+    pending.remember(source.drain(), &config.root_paths);
     templates.next_request(pending, &event_config, config)
 }
 
@@ -20754,8 +20757,16 @@ fn scanner_thread_main(
                     } else {
                         "dirty roots only"
                     };
+                    // File changes start passes at Green and Yellow only.
+                    let after_a_change = if request_level <= PressureLevel::Yellow {
+                        let pause = backoff
+                            .event_pass_cooldown(current_scanner_config.min_rescan_interval_secs);
+                        format!("; after a file change: in ≥{}s", pause.as_secs())
+                    } else {
+                        String::new()
+                    };
                     eprintln!(
-                        "[SBH-SCANNER] no reclaimable progress this pass ({candidates_found} candidates, {held_by_certainty} held below {pass_min_certainty}, 0 dispatched, timed_out={scan_timed_out}, {scope}); backing off rescans (consecutive={consecutive_empty_passes}, next pressure-driven scan in ≥{next_secs}s; full walks: consecutive={full_walks}, next in ≥{full_walk_secs}s)"
+                        "[SBH-SCANNER] no reclaimable progress this pass ({candidates_found} candidates, {held_by_certainty} held below {pass_min_certainty}, 0 dispatched, timed_out={scan_timed_out}, {scope}); backing off rescans (consecutive={consecutive_empty_passes}, next pressure-driven scan in ≥{next_secs}s; full walks: consecutive={full_walks}, next in ≥{full_walk_secs}s{after_a_change})"
                     );
                 }
             } else {
@@ -59126,10 +59137,11 @@ cat plan.json
             &config,
         ));
         let mut pending = PendingScannerEvents::default();
-        pending.remember(tracker.apply_event(FsEvent {
+        let overflow = tracker.apply_event(FsEvent {
             kind: FsEventKind::Overflow,
             path: None,
-        }));
+        });
+        pending.remember(overflow, &config.root_paths);
         let invalidation =
             pending.take_invalidation(EventInvalidation::empty(), &config.root_paths);
         invalidation.apply_to_index(&mut index);
@@ -59323,6 +59335,7 @@ cat plan.json
                 kind: FsEventKind::WatchBudgetExceeded,
                 path: Some(root_b.clone()),
             }),
+            &config.root_paths,
         );
         let mut last_poll = Instant::now().checked_sub(EVENT_POLL_INTERVAL).unwrap();
         let mut templates = EventPassTemplates::default();

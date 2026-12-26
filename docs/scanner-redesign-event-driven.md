@@ -130,8 +130,8 @@ children and never the path itself, or when more than 64 projects are dirty in o
 drain; nested scan paths collapse into their ancestor), and the scanner thread polls
 the event source every 2 s while idle, issuing its own Green/Yellow request from the
 last main-loop request's roots and level. Such a pass is `reason=event` in
-`scan_complete` and is paced by the base `min_rescan_interval_secs`, not the
-empty-pass exponential backoff. `path_events_resolve_to_project_scan_paths_without_generation_bump`
+`scan_complete` and has a backoff of its own, from the base `min_rescan_interval_secs`
+to eight times that (bd-ira0), not the longer one of the pressure-driven passes. `path_events_resolve_to_project_scan_paths_without_generation_bump`
 pins the resolution rules; the daemon e2e `green_event_scopes_the_pass_to_the_changed_project`
 shows a file written under a small project producing an event pass that walks a
 fraction of the directories the forced full pass walked.

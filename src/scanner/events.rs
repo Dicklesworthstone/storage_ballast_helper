@@ -812,6 +812,25 @@ impl EventInvalidation {
         self.generation_bump |= other.generation_bump;
         self.reasons.extend(other.reasons);
     }
+
+    /// Keep an invalidation that waits for its pass small, while more and more
+    /// is merged into it. It must have been through [`Self::resolve_scan_roots`]:
+    /// from then on a dirty root covers every changed path, so the paths can go.
+    /// More dirty projects than one drain may name become their root, as there.
+    pub fn bound(&mut self, roots: &[PathBuf]) {
+        if self.dirty_paths.len() > MAX_WAITING_DIRTY_PATHS {
+            self.dirty_paths.clear();
+        }
+        for root in roots {
+            for scopes in [&mut self.dirty_roots, &mut self.discovery_roots] {
+                let below = scopes.iter().filter(|path| path.starts_with(root));
+                if below.count() > MAX_EVENT_SCAN_PATHS_PER_ROOT {
+                    scopes.retain(|path| !path.starts_with(root));
+                    scopes.insert(root.clone());
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1223,6 +1242,10 @@ enum EventSourceBackend {
 /// Distinct project scan paths one root may carry per drain before the
 /// whole root is reconciled instead.
 const MAX_EVENT_SCAN_PATHS_PER_ROOT: usize = 64;
+
+/// Changed paths kept while they wait for a pass. ts2 collected 75,644 in one
+/// wait of 90 s (2026-12-26), and a wait can take 12 minutes.
+const MAX_WAITING_DIRTY_PATHS: usize = 20_000;
 
 /// The scan path for a change at `path` under `root`: the depth-1 directory
 /// containing it, unless the change is at depth ≤ 1 or that directory is an
@@ -2266,6 +2289,51 @@ mod tests {
             assert_eq!(index.get(candidate.identity).unwrap().score, None);
             assert_eq!(index.event_generation(), 0);
         }
+    }
+
+    /// bd-ira0: changes pile up for minutes while their pass waits. The folders
+    /// that cover them are enough to revoke what is known about them.
+    #[test]
+    fn a_waiting_invalidation_stays_small_and_revokes_as_much() {
+        let root = PathBuf::from("/tmp/root");
+        let roots = [root.clone()];
+        let tracker = DirtyRootTracker::new(&roots);
+        let drained = |paths: &mut dyn Iterator<Item = String>| {
+            let mut fresh = EventInvalidation::empty();
+            for path in paths {
+                fresh.merge(tracker.apply_event(FsEvent {
+                    kind: FsEventKind::Modify,
+                    path: Some(root.join(path)),
+                }));
+            }
+            fresh.resolve_scan_roots(&roots);
+            fresh
+        };
+        let mut waiting = drained(&mut std::iter::once("proj/src/first".to_string()));
+        waiting.bound(&roots);
+        assert_eq!(waiting.dirty_paths().len(), 1, "few paths are kept");
+        waiting.merge(drained(
+            &mut (0..MAX_WAITING_DIRTY_PATHS).map(|n| format!("proj/src/{n}")),
+        ));
+        waiting.bound(&roots);
+        assert!(waiting.dirty_paths().is_empty());
+        assert_eq!(waiting.dirty_roots(), &BTreeSet::from([root.join("proj")]));
+
+        let (mut index, candidate) = replay_fixture(&root);
+        waiting.apply_to_index(&mut index);
+        assert_eq!(index.get(candidate.identity).unwrap().score, None);
+        let ranked = index.ranked_records(SystemTime::UNIX_EPOCH, usize::MAX);
+        assert_eq!(ranked.len(), 1, "the neighbour keeps its place");
+
+        // One drain names 40 projects and the next one 40 others.
+        for first in [0, 40] {
+            waiting.merge(drained(
+                &mut (first..first + 40).map(|n| format!("p{n}/src/x")),
+            ));
+            waiting.bound(&roots);
+        }
+        assert_eq!(waiting.dirty_roots(), &BTreeSet::from([root.clone()]));
+        assert_eq!(waiting.discovery_roots(), &BTreeSet::from([root]));
     }
 
     #[test]

@@ -16,6 +16,13 @@ Versions with published GitHub Release assets are marked **[release]**. Versions
   `[notifications]` brings both back. sbh still acts on its forecasts,
   `sbh status` shows them, and it still tells you when free space falls below a
   threshold. The estimate itself is no better than before.
+- **Changing files make sbh search less often while it finds nothing**
+  (bd-ira0). At Green and Yellow a change started a search every 90 seconds, and
+  a new folder directly in `/tmp` made that a search of all of `/tmp`. Nothing
+  that just changed may be deleted there for the next 12 hours, though. On one
+  server these searches took 88% of the scanning time. The pause now doubles up
+  to 12 minutes as long as they find nothing. A search that was cut short still
+  goes on after 90 seconds, and Orange and above are as before.
 
 ## v0.9.12 **[release]**
 
