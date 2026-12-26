@@ -124,14 +124,18 @@ pub fn tempdir_below_no_store() -> tempfile::TempDir {
         "/mnt".into(),
         "/dev/shm".into(),
     ];
-    let base = bases.iter().find(|base| {
+    let usable = |base: &&PathBuf| {
         let mount = storage_ballast_helper::scanner::quarantine::mount_point_of(base);
         base.is_dir()
             && !base
                 .ancestors()
                 .any(|dir| dir.starts_with(&mount) && dir.join(".sbh/quarantine").exists())
-    });
-    tempfile::tempdir_in(base.unwrap_or(&bases[0])).unwrap()
+    };
+    bases
+        .iter()
+        .filter(usable)
+        .find_map(|base| tempfile::tempdir_in(base).ok())
+        .unwrap_or_else(|| tempfile::tempdir_in(&bases[0]).unwrap())
 }
 
 // ──────────────────── CLI test runner ────────────────────

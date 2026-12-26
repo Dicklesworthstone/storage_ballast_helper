@@ -72,7 +72,9 @@ pub(crate) fn socket_test_dir() -> tempfile::TempDir {
 /// parent directories count, and root's entries are unreadable to an ordinary
 /// user (25 lib and CLI tests failed that way on trj, 2026-12-23). Two workers
 /// have one at `/`. A store holds only what was on its own disk, so the last
-/// place is `/dev/shm`, a disk of its own (bd-a1fo).
+/// place is `/dev/shm`, a disk of its own (bd-a1fo). An ordinary user cannot
+/// write to `/mnt` (322 lib tests failed on one worker, 2026-12-26), so a place
+/// counts only once the directory exists.
 #[cfg(test)]
 pub(crate) fn tempdir_outside_git() -> tempfile::TempDir {
     let candidates = [
@@ -82,7 +84,7 @@ pub(crate) fn tempdir_outside_git() -> tempfile::TempDir {
         "/mnt".into(),
         "/dev/shm".into(),
     ];
-    let base = candidates.iter().find(|base| {
+    let usable = |base: &&std::path::PathBuf| {
         let mount = scanner::quarantine::mount_point_of(base);
         base.is_dir()
             && !scanner::deletion::is_hardcoded_source_tree(&base.join("fixture"))
@@ -90,6 +92,10 @@ pub(crate) fn tempdir_outside_git() -> tempfile::TempDir {
                 dir.join(".git").exists()
                     || dir.starts_with(&mount) && dir.join(".sbh/quarantine").exists()
             })
-    });
-    tempfile::tempdir_in(base.unwrap_or(&candidates[1])).expect("scratch directory")
+    };
+    candidates
+        .iter()
+        .filter(usable)
+        .find_map(|base| tempfile::tempdir_in(base).ok())
+        .unwrap_or_else(|| tempfile::tempdir_in(&candidates[1]).expect("scratch directory"))
 }

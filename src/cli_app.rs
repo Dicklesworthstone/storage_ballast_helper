@@ -29485,14 +29485,18 @@ daemon_rss_hard_limit_bytes = 524288000 # raised once already
             "/mnt".into(),
             "/dev/shm".into(),
         ];
-        let base = candidates.iter().find(|base| {
+        let usable = |base: &&PathBuf| {
             let mount = storage_ballast_helper::scanner::quarantine::mount_point_of(base);
             base.is_dir()
                 && !base
                     .ancestors()
                     .any(|dir| dir.starts_with(&mount) && dir.join(".sbh/quarantine").exists())
-        });
-        tempfile::tempdir_in(base.unwrap_or(&candidates[0])).unwrap()
+        };
+        candidates
+            .iter()
+            .filter(usable)
+            .find_map(|base| tempfile::tempdir_in(base).ok())
+            .unwrap_or_else(|| tempfile::tempdir_in(&candidates[0]).unwrap())
     }
 
     #[test]
