@@ -393,7 +393,8 @@ mod tests {
     }
 
     fn finish(worker: &mut BallastReplenisher) -> ReplenishmentResult {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        // Only bounds a hang: on a saturated disk one fsync takes seconds.
+        let deadline = Instant::now() + Duration::from_mins(5);
         loop {
             if let Some((_, result)) = worker.poll() {
                 return result.unwrap();
