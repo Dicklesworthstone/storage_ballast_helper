@@ -165,9 +165,12 @@ compression separate from swap:
 | `swap_used_bytes` | Bytes spilled to disk-backed swap. |
 | `linux_psi_avg10` | Always `None` on macOS. |
 
-Apple exposes memory-pressure levels through dispatch memory pressure sources,
-but not the numeric thresholds that produce those levels. Current `sbh` code
-therefore infers the same native levels from VM stats conservatively:
+The level is the kernel's own, `kern.memorystatus_vm_pressure_level` (1 normal,
+2 warn, 4 critical). Dispatch memory pressure events only make `sbh` read it at
+once. Their flags are not used: events that arrive together are merged, so a
+warning and its all-clear can come as one. Without any event `sbh` reads the
+level every five seconds. If the kernel gives no known level, it is inferred
+from VM stats conservatively:
 
 | macOS VM state | Native `MemoryPressureLevel` |
 |---|---|
@@ -176,10 +179,6 @@ therefore infers the same native levels from VM stats conservatively:
 | free pages `< 5%` and compressor is at least `10%` of pages | `Warn` |
 | free pages `< 5%` and swap is active | `Warn` |
 | otherwise | `Normal` |
-
-When a future native dispatch event source is wired in, the event labels should
-feed the same `MemoryPressureLevel` enum. The daemon behavior table should not
-change just because the signal source changes from polling to events.
 
 ## Why Behavior Mapping Is The Stable Contract
 

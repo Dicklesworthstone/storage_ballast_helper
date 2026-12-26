@@ -98,6 +98,11 @@ Versions with published GitHub Release assets are marked **[release]**. Versions
 - **The skill that `install.sh` installs named a target that sbh refuses.**
   `--target-free` takes a percentage, not `50G`. To free the space at once,
   `clean` also needs `--no-quarantine`.
+- **On a Mac sbh notices by itself when memory is no longer short** (bd-mw7n). It
+  waited for macOS to say so, and in 2 of 31 cases on one Mac it never learned of
+  it. sbh then worked with a quarter of its CPU time until its next start, once
+  for more than 19 hours on a nearly full disk. Now it also asks every five
+  seconds.
 
 ## v0.9.11 **[release]**
 

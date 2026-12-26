@@ -284,6 +284,7 @@ impl SubscriptionHandle {
     }
 
     #[must_use]
+    #[cfg(target_os = "linux")]
     pub(crate) fn active_with_liveness(source: impl Into<String>, liveness: Arc<()>) -> Self {
         let resource: Arc<dyn Any + Send + Sync> = liveness;
         Self {

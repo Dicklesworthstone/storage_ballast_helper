@@ -30,6 +30,7 @@ use crate::platform::types::{
     OpenFilesResult, PalError, ProcessInfo, ProcessIo, ProcessIoSnapshot, SacredPath, SelfStats,
     ServiceKind, SnapshotThinningEstimate, SubscriptionHandle,
 };
+use crossbeam_channel::{Receiver, bounded};
 use parking_lot::RwLock;
 
 mod executables;
@@ -585,39 +586,29 @@ fn memory_pressure_with_kernel_level(
     pressure
 }
 
+/// An event is only the reason to read the kernel's level at once; its flags
+/// are not used. Dispatch merges the flags of events that arrive together, so
+/// a warning and its all-clear can come as one event, and an all-clear can
+/// stay away. The daemon then kept Warn until it was restarted. Without any
+/// event the level is read again after the polling interval.
 fn spawn_native_memory_pressure_subscription(
     callback: Arc<dyn Fn(MemoryPressure) + Send + Sync + 'static>,
 ) -> Result<SubscriptionHandle> {
-    let source = sbh_mach::subscribe_memory_pressure_events(move |event| {
-        callback(memory_pressure_from_dispatch_event(event));
+    let (wake, woken) = bounded(1);
+    let events = sbh_mach::subscribe_memory_pressure_events(move |_| {
+        // Full means that a reading is due already.
+        let _ = wake.try_send(());
     })
     .map_err(|error| macos_method_error("subscribe_memory_pressure", &error))?;
 
-    Ok(SubscriptionHandle::active_with_resource(
+    spawn_woken_memory_pressure_subscription(
         "macos-memory-pressure-dispatch",
-        source,
-    ))
-}
-
-fn memory_pressure_from_dispatch_event(event: sbh_mach::MemoryPressureEvent) -> MemoryPressure {
-    let dispatch_level = memory_pressure_level_from_dispatch_event(event);
-    let mut pressure = read_current_memory_pressure("subscribe_memory_pressure.dispatch")
-        .unwrap_or_else(|_| empty_memory_pressure(dispatch_level));
-    if dispatch_level != MemoryPressureLevel::Unknown {
-        pressure.level = dispatch_level;
-    }
-    pressure
-}
-
-fn memory_pressure_level_from_dispatch_event(
-    event: sbh_mach::MemoryPressureEvent,
-) -> MemoryPressureLevel {
-    match event {
-        sbh_mach::MemoryPressureEvent::Normal => MemoryPressureLevel::Normal,
-        sbh_mach::MemoryPressureEvent::Warn => MemoryPressureLevel::Warn,
-        sbh_mach::MemoryPressureEvent::Critical => MemoryPressureLevel::Critical,
-        sbh_mach::MemoryPressureEvent::Unknown(_) => MemoryPressureLevel::Unknown,
-    }
+        MEMORY_PRESSURE_POLL_INTERVAL,
+        events,
+        woken,
+        Box::new(move |pressure| callback(pressure)),
+        || read_current_memory_pressure("subscribe_memory_pressure"),
+    )
 }
 
 fn empty_memory_pressure(level: MemoryPressureLevel) -> MemoryPressure {
@@ -642,6 +633,26 @@ fn spawn_memory_pressure_subscription<F>(
 where
     F: Fn() -> Result<MemoryPressure> + Send + 'static,
 {
+    // Nothing is ever sent here: every reading waits for the interval.
+    let (wake, woken) = bounded(1);
+    spawn_woken_memory_pressure_subscription(source, interval, wake, woken, callback, sampler)
+}
+
+/// Read the level whenever `woken` receives something, and at the latest after
+/// `interval`. The handle keeps `events` alive, which must own the sender of
+/// `woken`: dropping the handle then also ends a wait in progress.
+fn spawn_woken_memory_pressure_subscription<E, F>(
+    source: &'static str,
+    interval: Duration,
+    events: E,
+    woken: Receiver<()>,
+    callback: MemoryPressureCallback,
+    sampler: F,
+) -> Result<SubscriptionHandle>
+where
+    E: Send + Sync + 'static,
+    F: Fn() -> Result<MemoryPressure> + Send + 'static,
+{
     let initial = sampler().unwrap_or_else(|_| empty_memory_pressure(MemoryPressureLevel::Unknown));
     let liveness = Arc::new(());
     let weak_liveness = Arc::downgrade(&liveness);
@@ -652,7 +663,9 @@ where
             polling_subscription_loop(
                 initial,
                 &weak_liveness,
-                || std::thread::sleep(interval),
+                || {
+                    let _ = woken.recv_timeout(interval);
+                },
                 sampler,
                 callback,
             );
@@ -660,7 +673,12 @@ where
         .map_err(|error| macos_method_error("subscribe_memory_pressure", &error))?;
     drop(thread);
 
-    Ok(SubscriptionHandle::active_with_liveness(source, liveness))
+    // Fields drop in this order: when the sender goes away and ends the wait,
+    // the loop must already see that the subscription is over.
+    Ok(SubscriptionHandle::active_with_resource(
+        source,
+        (liveness, events),
+    ))
 }
 
 /// Publish the subscription's own seed even if the daemon's earlier sample
@@ -1301,8 +1319,8 @@ mod tests {
     use std::io::Write;
     use std::os::unix::fs::MetadataExt;
     use std::path::{Path, PathBuf};
-    use std::sync::{Arc, Mutex, mpsc};
-    use std::time::Duration;
+    use std::sync::{Arc, Mutex, Weak, mpsc};
+    use std::time::{Duration, Instant};
 
     use crate::platform::macos::sys::{
         ApfsContainer, ApfsInventory, ApfsVolume, ApfsVolumeRole,
@@ -1517,38 +1535,136 @@ mod tests {
         }
     }
 
+    /// A subscription whose kernel level and events the test controls: what it
+    /// reports, the level, the only sender of events, and a witness that is
+    /// gone once the thread has ended.
+    struct WokenSubscription {
+        reported: mpsc::Receiver<MemoryPressureLevel>,
+        level: Arc<Mutex<MemoryPressureLevel>>,
+        events: Weak<crossbeam_channel::Sender<()>>,
+        thread: Weak<()>,
+        handle: super::SubscriptionHandle,
+    }
+
+    impl WokenSubscription {
+        fn start(interval: Duration) -> Self {
+            let level = Arc::new(Mutex::new(MemoryPressureLevel::Normal));
+            let kernel = Arc::clone(&level);
+            let (wake, woken) = crossbeam_channel::bounded(1);
+            let wake = Arc::new(wake);
+            let events = Arc::downgrade(&wake);
+            let in_thread = Arc::new(());
+            let thread = Arc::downgrade(&in_thread);
+            let (tx, reported) = mpsc::channel();
+            let handle = super::spawn_woken_memory_pressure_subscription(
+                "test-memory-pressure-woken",
+                interval,
+                wake,
+                woken,
+                Box::new(move |pressure| {
+                    let _ = tx.send(pressure.level);
+                }),
+                move || {
+                    std::hint::black_box(&in_thread);
+                    Ok(test_memory_pressure(*kernel.lock().unwrap()))
+                },
+            )
+            .expect("subscription should start");
+            let started = Self {
+                reported,
+                level,
+                events,
+                thread,
+                handle,
+            };
+            assert_eq!(started.next_level(), MemoryPressureLevel::Normal);
+            started
+        }
+
+        fn next_level(&self) -> MemoryPressureLevel {
+            self.reported
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the subscription must report the changed level")
+        }
+
+        fn set(&self, level: MemoryPressureLevel) {
+            *self.level.lock().unwrap() = level;
+        }
+
+        fn event(&self) {
+            let events = self.events.upgrade().expect("subscription is active");
+            let _ = events.try_send(());
+        }
+    }
+
     #[test]
-    fn dispatch_memory_pressure_events_map_to_pal_levels() {
-        assert_eq!(
-            super::memory_pressure_level_from_dispatch_event(sbh_mach::MemoryPressureEvent::Normal),
-            MemoryPressureLevel::Normal
-        );
-        assert_eq!(
-            super::memory_pressure_level_from_dispatch_event(sbh_mach::MemoryPressureEvent::Warn),
-            MemoryPressureLevel::Warn
-        );
-        assert_eq!(
-            super::memory_pressure_level_from_dispatch_event(
-                sbh_mach::MemoryPressureEvent::Critical
-            ),
-            MemoryPressureLevel::Critical
-        );
-        assert_eq!(
-            super::memory_pressure_level_from_dispatch_event(
-                sbh_mach::MemoryPressureEvent::Unknown(0)
-            ),
-            MemoryPressureLevel::Unknown
+    fn a_lost_all_clear_is_noticed_without_an_event() {
+        let subscription = WokenSubscription::start(Duration::from_millis(20));
+        subscription.set(MemoryPressureLevel::Warn);
+        subscription.event();
+        assert_eq!(subscription.next_level(), MemoryPressureLevel::Warn);
+
+        // macOS is back to normal, and no event says so.
+        subscription.set(MemoryPressureLevel::Normal);
+        assert_eq!(subscription.next_level(), MemoryPressureLevel::Normal);
+        assert!(
+            subscription
+                .reported
+                .recv_timeout(Duration::from_millis(200))
+                .is_err(),
+            "a steady level is reported once"
         );
     }
 
     #[test]
-    fn native_memory_pressure_subscription_constructs() {
-        let callback: Arc<dyn Fn(MemoryPressure) + Send + Sync + 'static> = Arc::new(|_| {});
+    fn an_event_reports_the_kernel_level_long_before_the_interval() {
+        let subscription = WokenSubscription::start(Duration::from_secs(3600));
+        for level in [
+            MemoryPressureLevel::Critical,
+            MemoryPressureLevel::Warn,
+            MemoryPressureLevel::Normal,
+        ] {
+            subscription.set(level);
+            subscription.event();
+            assert_eq!(subscription.next_level(), level);
+        }
+    }
+
+    #[test]
+    fn dropping_a_subscription_ends_its_wait_at_once() {
+        let WokenSubscription {
+            thread,
+            handle,
+            reported: _reported,
+            ..
+        } = WokenSubscription::start(Duration::from_secs(3600));
+        assert!(thread.upgrade().is_some(), "the thread waits for an hour");
+
+        drop(handle);
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while thread.upgrade().is_some() {
+            assert!(Instant::now() < deadline, "the thread is still waiting");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn native_memory_pressure_subscription_reports_the_current_level() {
+        let (tx, rx) = mpsc::channel();
+        let callback: Arc<dyn Fn(MemoryPressure) + Send + Sync + 'static> =
+            Arc::new(move |pressure| {
+                let _ = tx.send(pressure);
+            });
         let handle = super::spawn_native_memory_pressure_subscription(callback)
             .expect("native dispatch memory-pressure source should construct");
 
         assert!(handle.active);
         assert_eq!(handle.source, "macos-memory-pressure-dispatch");
+        let first = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the level is reported without waiting for an event");
+        assert_ne!(first.level, MemoryPressureLevel::Unknown);
         drop(handle);
     }
 
