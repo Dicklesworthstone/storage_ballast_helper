@@ -14,12 +14,13 @@
 # `dsr fallback` stop on a failure, even with --skip-checks.
 #
 # Usage: scripts/dsr_native_checks.sh [HOST] [MAC_HOST]
-#   HOST      default: $SBH_NATIVE_HOST, else trj
+#   HOST      default: $SBH_NATIVE_HOST, else vmi1149989
 #   MAC_HOST  default: $SBH_NATIVE_MAC_HOST, else mac-mini-max
 #
-# trj is the default: dsr's Linux build host with room for the fresh
-# cargo target dirs and a 1 GiB Btrfs image (ts1's root sat at 100% on
-# 2026-10-19). mac-mini-max is the host dsr builds the darwin binaries on.
+# Never trj: it serves production, and its owner allows no builds or tests
+# there except rch's (2026-10-18). vmi1149989 is an rch worker with room for
+# the fresh cargo target dirs and a 1 GiB Btrfs image. mac-mini-max is the
+# host dsr builds the darwin binaries on.
 #
 # HOST needs: Linux, passwordless sudo, systemd, btrfs-progs, mkfs.ext4, no sbh
 # quarantine in /, /mnt, /home or the home directory, a C compiler,
@@ -31,7 +32,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-HOST="${1:-${SBH_NATIVE_HOST:-trj}}"
+HOST="${1:-${SBH_NATIVE_HOST:-vmi1149989}}"
 MAC_HOST="${2:-${SBH_NATIVE_MAC_HOST:-mac-mini-max}}"
 REV="$(git -C "${ROOT}" rev-parse HEAD)"
 # Relative to the remote home directory: never /tmp on a shared build host.

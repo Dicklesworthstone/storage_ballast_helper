@@ -359,9 +359,10 @@ temporary paths go through that link.
 Every native stage builds with rustup's cargo in a scratch directory under
 `target/` and never goes through rch. The RAM-scratch stage retains its scratch
 directory for diagnostics after a failure; the others remove theirs.
-`scripts/dsr_native_checks.sh [HOST] [MAC_HOST]` runs the Linux stages on a dsr
-build host (default `trj`) and `native-macos` on a Mac (default `mac-mini-max`)
-at the same time, both for `git archive HEAD`, and removes its remote copies;
+`scripts/dsr_native_checks.sh [HOST] [MAC_HOST]` runs the Linux stages on a
+server with sudo (default `vmi1149989`; never trj, a production host) and
+`native-macos` on a Mac (default `mac-mini-max`) at the same time, both for
+`git archive HEAD`, and removes its remote copies;
 dsr runs it as a required check before every sbh build.
 
 **Docs update lint:** `scripts/ci_docs_update_check.sh` compares a head
