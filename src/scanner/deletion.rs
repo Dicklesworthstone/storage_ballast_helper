@@ -10902,7 +10902,7 @@ mod tests {
         let Some(survey) = gate.active.lock().upgrade() else {
             return;
         };
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_mins(1);
         while !survey.completed.load(Ordering::Acquire) {
             assert!(
                 Instant::now() < deadline,
@@ -10918,17 +10918,23 @@ mod tests {
         let (release, blocked) = mpsc::sync_channel(1);
         let entered = Arc::new(AtomicBool::new(false));
         let observed = Arc::clone(&entered);
-        let started = Instant::now();
-        let result = gate.collect(started + Duration::from_secs(1), None, move |_| {
+        let returned = Arc::new(AtomicBool::new(false));
+        let ended = Arc::clone(&returned);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let result = gate.collect(deadline, None, move |_| {
             observed.store(true, Ordering::SeqCst);
             // A native call may return a complete observation after its
             // caller has already timed out. That success has no authority.
-            let _ = blocked.recv_timeout(Duration::from_secs(5));
+            let _ = blocked.recv_timeout(Duration::from_mins(1));
+            ended.store(true, Ordering::SeqCst);
             (HashSet::from([PathBuf::from("/old-result")]), true)
         });
         assert_eq!(result, Err(SkipReason::OpenScanIncomplete));
         assert!(entered.load(Ordering::SeqCst));
-        assert!(started.elapsed() < Duration::from_secs(3));
+        assert!(
+            !returned.load(Ordering::SeqCst),
+            "the deadline waited for the native call"
+        );
         let next = gate.collect(Instant::now() + Duration::from_secs(5), None, |_| {
             panic!("a cancelled native call must retain its worker slot")
         });
@@ -10977,6 +10983,8 @@ mod tests {
         let pending = store.root().join(format!("{id}.pending"));
         let entered = Arc::new(AtomicBool::new(false));
         let observed = Arc::clone(&entered);
+        let returned = Arc::new(AtomicBool::new(false));
+        let ended = Arc::clone(&returned);
         let attempted = Arc::new(AtomicBool::new(false));
         let receipt_seen = Arc::clone(&attempted);
         let (release, blocked) = mpsc::sync_channel(1);
@@ -10990,7 +10998,8 @@ mod tests {
             };
             if at_boundary {
                 observed.store(true, Ordering::SeqCst);
-                let _ = blocked.lock().recv_timeout(Duration::from_secs(5));
+                let _ = blocked.lock().recv_timeout(Duration::from_mins(1));
+                ended.store(true, Ordering::SeqCst);
             }
         }));
         let config = DeletionConfig {
@@ -11018,10 +11027,12 @@ mod tests {
             });
         }
         let skip = |_: &Path| entered.load(Ordering::SeqCst).then_some(reason);
-        let started = Instant::now();
         let report = executor.execute(&executor.plan(vec![candidate.clone()]), Some(&skip));
         assert!(entered.load(Ordering::SeqCst));
-        assert!(started.elapsed() < Duration::from_secs(3));
+        assert!(
+            !returned.load(Ordering::SeqCst),
+            "the stop waited for the native call"
+        );
         assert_eq!(
             report.skipped_by_reason.get(reason.as_str()),
             Some(&1),
