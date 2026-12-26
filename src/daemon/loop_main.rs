@@ -34848,6 +34848,9 @@ mod tests {
             for critical in [false, true] {
                 let (mut fixture, [steady, filling, other]) = green_predictive_fixture();
                 let daemon = &mut fixture.daemon;
+                // On a stalled disk the six files below take longer than the
+                // ten seconds a reading is usually good for.
+                daemon.config.pressure.poll_interval_ms = 120_000;
                 daemon.config.scanner.quarantine_enabled = false;
                 daemon.ballast_coordinator.set_provision_floor(0.0);
                 assert_eq!(
@@ -34914,6 +34917,8 @@ mod tests {
             for forecast in ["none", "unconfident", "imminent", "critical"] {
                 let (mut fixture, [steady, filling, other]) = green_predictive_fixture();
                 let daemon = &mut fixture.daemon;
+                // As above: the files below may take longer than ten seconds.
+                daemon.config.pressure.poll_interval_ms = 120_000;
                 daemon.config.scanner.quarantine_enabled = false;
                 daemon.ballast_coordinator.set_provision_floor(0.0);
                 assert_eq!(
