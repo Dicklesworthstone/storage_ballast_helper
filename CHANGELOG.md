@@ -4,7 +4,13 @@ All notable changes to `storage_ballast_helper` (`sbh`) are documented here.
 
 Versions with published GitHub Release assets are marked **[release]**. Versions without that marker were tagged or referenced in commit messages but not published as GitHub Releases. `scripts/changelog_check.sh --all` audits the markers against GitHub, and `scripts/dsr_release.sh publish` refuses to publish a tag that has no section here. Commit links point to the canonical repository at `https://github.com/Dicklesworthstone/storage_ballast_helper`.
 
-## Unreleased
+## v0.9.12 **[release]**
+
+Compare: [`v0.9.7...v0.9.12`](https://github.com/Dicklesworthstone/storage_ballast_helper/compare/v0.9.7...v0.9.12)
+
+This is the first published version since v0.9.7, so it also brings everything
+listed under v0.9.11, v0.9.10, v0.9.9 and v0.9.8. **Read "Before upgrading" under
+v0.9.9 first, and what v0.9.10 says about finished Next.js builds.**
 
 ### Changed
 
@@ -53,17 +59,6 @@ Versions with published GitHub Release assets are marked **[release]**. Versions
   (bd-nbmv). Above 100,000 entries every save failed, on four servers for 60
   hours, and a restart began with old knowledge. The saved file now leaves out the
   same folders at any size. On that server 4,937 of 87,294 entries stay.
-
-## v0.9.12 **[release]**
-
-Compare: [`v0.9.7...v0.9.12`](https://github.com/Dicklesworthstone/storage_ballast_helper/compare/v0.9.7...v0.9.12)
-
-This is the first published version since v0.9.7, so it also brings everything
-listed under v0.9.11, v0.9.10, v0.9.9 and v0.9.8. **Read "Before upgrading" under
-v0.9.9 first, and what v0.9.10 says about finished Next.js builds.**
-
-### Fixed
-
 - **An estimated size in the space report no longer adds a file once for each of
   its names** (bd-xhhm). It added the whole file for every hard link it met. On
   one server 0.7 GB with 39 names each made a folder of 4.2 GB look like 31, and
