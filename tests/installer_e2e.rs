@@ -3148,12 +3148,13 @@ fn install_script_unpacks_the_release_skill_only_when_its_checksum_matches() {
                 .status()
                 .unwrap();
             assert!(packed.success());
-            let mut digest = hex_lower(Sha256::digest(
-                std::fs::read(release.join(archive)).unwrap(),
-            ));
-            if archive == "skill.tar.gz" && !checksum_matches {
-                digest = "0".repeat(64);
-            }
+            let digest = if archive == "skill.tar.gz" && !checksum_matches {
+                "0".repeat(64)
+            } else {
+                hex_lower(Sha256::digest(
+                    std::fs::read(release.join(archive)).unwrap(),
+                ))
+            };
             std::fs::write(
                 release.join(format!("{archive}.sha256")),
                 format!("{digest}  {archive}\n"),
