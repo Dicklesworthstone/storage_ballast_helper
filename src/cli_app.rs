@@ -34457,7 +34457,13 @@ daemon_rss_hard_limit_bytes = 524288000 # raised once already
         );
 
         let document = DocsDocument::build(&root);
-        for name in ["README.md", "AGENTS.md"] {
+        for name in [
+            "README.md",
+            "AGENTS.md",
+            ".claude/skills/sbh/references/ARCHITECTURE.md",
+            ".claude/skills/sbh/references/COMMANDS.md",
+            ".claude/skills/sbh/references/TROUBLESHOOTING.md",
+        ] {
             let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(name);
             let drifted = check_file(&path, &document).expect("generated regions render");
             assert!(
@@ -34465,6 +34471,79 @@ daemon_rss_hard_limit_bytes = 524288000 # raised once already
                 "{name} generated regions drifted: {drifted:?}; run `sbh docs --render {name}`"
             );
         }
+    }
+
+    /// The agent skill is what most callers of sbh read (bd-7nde): its config
+    /// template loads and holds the defaults, and so does every row of its
+    /// config reference. The installer's built-in copy says the same.
+    #[test]
+    fn agent_skill_states_the_real_defaults() {
+        let skill = Path::new(env!("CARGO_MANIFEST_DIR")).join(".claude/skills/sbh");
+        let read = |name: &str| std::fs::read_to_string(skill.join(name)).expect(name);
+        let defaults = serde_json::to_value(Config::default()).expect("defaults");
+
+        let (template, unknown) =
+            Config::parse_toml(&read("assets/config-template.toml")).expect("the template parses");
+        assert!(unknown.is_empty(), "unknown keys: {unknown:?}");
+        template.validate().expect("the template is valid");
+        assert_eq!(serde_json::to_value(&template).expect("template"), defaults);
+
+        let reference = read("references/CONFIG.md");
+        let mut section = Vec::new();
+        let mut checked = 0;
+        for line in reference.lines() {
+            if let Some(heading) = line.strip_prefix("## ") {
+                section = heading
+                    .strip_prefix('[')
+                    .and_then(|h| h.strip_suffix(']'))
+                    .map_or_else(Vec::new, |h| h.split('.').collect());
+            }
+            let cells: Vec<&str> = line.split(" | ").collect();
+            let (Some(key), Some(stated)) = (
+                cells[0]
+                    .strip_prefix("| `")
+                    .and_then(|c| c.strip_suffix('`')),
+                cells.get(1).map(|c| c.trim_matches('`')),
+            ) else {
+                continue;
+            };
+            assert!(
+                !section.is_empty(),
+                "a key outside a config section: {line}"
+            );
+            // The scan roots are the one default here that differs by system.
+            if key == "root_paths" && cfg!(not(target_os = "linux")) {
+                continue;
+            }
+            let real = section
+                .iter()
+                .copied()
+                .chain(key.split('.'))
+                .try_fold(&defaults, |value, part| value.get(part));
+            let stated: serde_json::Value = serde_json::from_str(stated).expect(line);
+            assert_eq!(
+                real,
+                Some(&stated),
+                "CONFIG.md, [{}] {key}",
+                section.join(".")
+            );
+            checked += 1;
+        }
+        assert!(checked >= 40, "only {checked} rows of CONFIG.md were read");
+
+        let installer = include_str!("../scripts/install.sh");
+        let built_in = installer
+            .split_once("<< 'SKILL_EOF' > \"$skill_temp_file\"\n")
+            .and_then(|(_, rest)| rest.split_once("\nSKILL_EOF\n"))
+            .map(|(text, _)| text)
+            .expect("the installer's built-in skill");
+        let body =
+            |text: &str, end: &str| text.split_once(end).expect("a last section").0.to_owned();
+        assert_eq!(
+            body(built_in, "## Docs"),
+            body(&read("SKILL.md"), "## Reference Index"),
+            "copy SKILL.md into scripts/install.sh, up to its last section"
+        );
     }
 
     /// Claims coverage guard (bd-rc-master-ajg1.12.4): bare numbers in the

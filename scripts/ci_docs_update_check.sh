@@ -40,8 +40,8 @@ docs_drift_check() {
     error "docs drift check: sbh binary not found at ${bin}"
     return 3
   fi
-  if ! (cd "${root}" && "${bin}" docs --check README.md AGENTS.md); then
-    error "generated README/AGENTS.md regions have drifted; run: sbh docs --render README.md AGENTS.md"
+  if ! (cd "${root}" && "${bin}" docs --check README.md AGENTS.md .claude/skills/sbh/references/*.md); then
+    error "generated regions have drifted; run: sbh docs --render README.md AGENTS.md .claude/skills/sbh/references/*.md"
     return 1
   fi
   if ! "${root}/scripts/quality-gate.sh" --check-stages; then

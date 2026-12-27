@@ -1783,7 +1783,7 @@ As described above, the progressive delivery system (observe/canary/enforce) ens
 
 #### Layer 5: Guardrails and Drift Detection
 
-The guardrail system continuously validates that the forecasting and scoring pipeline is well-calibrated. If predictions drift from reality, the system automatically falls back to safe mode. See the Guardrails section below for details.
+The guardrail system continuously validates that the forecasting and scoring pipeline is well-calibrated. If predictions drift from reality, the daemon logs it; below Enforce mode it also falls back to safe mode (`calibration_breach_action`). See the Guardrails section below for details.
 
 #### rch Build Pools
 

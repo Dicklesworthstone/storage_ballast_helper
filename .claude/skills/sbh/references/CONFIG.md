@@ -1,18 +1,20 @@
 # Configuration Reference
 
-**File:** `~/.config/sbh/config.toml`
-**Fallback:** `/etc/sbh/config.toml`
-**Override:** `--config <PATH>` or `SBH_CONFIG` env var
+The keys people change. `sbh config show` prints all of them with the values in use, `sbh config diff` what differs from the defaults.
+
+**File:** `sbh config path` prints the one in use and why: `--config <PATH>`, `SBH_CONFIG`, the file of the installed service, your own (`~/.config/sbh/config.toml`, on macOS `~/Library/Application Support/sbh/config.toml`) or `/etc/sbh/config.toml`. Root uses `/etc/sbh/config.toml` if it exists. What a file leaves out has the defaults below. Environment variables are applied last.
+
+After a change: `sbh config validate`, then `sudo sbh daemon reload`.
 
 ## [pressure]
 
 | Key | Default | Description |
 |-----|---------|-------------|
-| `green_min_free_pct` | 20.0 | Free % above which everything is healthy |
-| `yellow_min_free_pct` | 14.0 | Free % threshold for increased monitoring |
-| `orange_min_free_pct` | 10.0 | Free % threshold for ballast release + cleanup |
-| `red_min_free_pct` | 6.0 | Free % threshold for aggressive cleanup |
-| `poll_interval_ms` | 1000 | Milliseconds between pressure checks (min: 100) |
+| `green_min_free_pct` | `20.0` | Free % above which everything is healthy |
+| `yellow_min_free_pct` | `14.0` | Yellow at or above this free % |
+| `orange_min_free_pct` | `10.0` | Orange at or above this free %: ballast release and cleanup |
+| `red_min_free_pct` | `6.0` | Red at or above this free %, Critical below it |
+| `poll_interval_ms` | `5000` | Milliseconds between pressure checks |
 
 **Constraint:** Thresholds must strictly descend: green > yellow > orange > red.
 
@@ -20,13 +22,13 @@
 
 | Key | Default | Description |
 |-----|---------|-------------|
-| `enabled` | true | Enable predictive pressure forecasting |
-| `action_horizon_minutes` | 30.0 | Pre-emptive scan when exhaustion predicted within this window |
-| `warning_horizon_minutes` | 60.0 | Early notification horizon |
-| `min_confidence` | 0.7 | Minimum confidence to act on prediction |
-| `min_samples` | 5 | Minimum EWMA samples before prediction |
-| `imminent_danger_minutes` | 5.0 | Imminent danger threshold |
-| `critical_danger_minutes` | 2.0 | Critical danger threshold |
+| `enabled` | `true` | Act on forecasts |
+| `action_horizon_minutes` | `30.0` | Scan early when the disk is forecast to fill within this time |
+| `warning_horizon_minutes` | `60.0` | Warn within this time |
+| `min_confidence` | `0.7` | Confidence needed to act |
+| `min_samples` | `5` | Samples needed before forecasting |
+| `imminent_danger_minutes` | `5.0` | Treated as imminent |
+| `critical_danger_minutes` | `2.0` | Treated as critical |
 
 **Constraint:** critical < imminent < action < warning.
 
@@ -34,136 +36,75 @@
 
 | Key | Default | Description |
 |-----|---------|-------------|
-| `root_paths` | `["/data/projects"]` | Directories to scan for artifacts |
-| `excluded_paths` | `[]` | Directories to skip entirely |
-| `protected_paths` | `[]` | Glob patterns for protection |
-| `min_file_age_minutes` | 10 | Minimum age before an artifact can be deleted |
-| `max_depth` | 10 | Maximum directory traversal depth |
-| `parallelism` | auto | Number of walker threads (defaults to CPU count) |
-| `follow_symlinks` | false | Follow symlinks during traversal |
-| `cross_devices` | false | Cross filesystem boundaries |
-| `dry_run` | false | Preview mode (no deletions) |
-| `max_delete_batch` | 20 | Maximum items per deletion batch |
-| `repeat_deletion_base_cooldown_secs` | 300 | Base cooldown between repeated deletions of same pattern |
-| `repeat_deletion_max_cooldown_secs` | 3600 | Max cooldown (exponential backoff cap) |
+| `root_paths` | `["/tmp", "/data/tmp", "/var/tmp"]` | Folders to clean (these are the Linux defaults) |
+| `protected_paths` | `[]` | Glob patterns that are never cleaned |
+| `allow_source_tree_roots` | `false` | Accept a scan root that holds source trees |
+| `min_file_age_minutes` | `5` | Younger folders stay |
+| `max_depth` | `10` | Maximum directory depth |
+| `cross_devices` | `false` | Cross filesystem boundaries |
+| `dry_run` | `false` | Report only, delete nothing |
+| `max_delete_batch` | `20` | Maximum folders per batch |
+| `quarantine_enabled` | `true` | At Green, move folders aside first; `sbh undo` puts them back |
+| `quarantine_ttl_hours` | `24` | Quarantined folders are deleted after this |
+
+`excluded_paths` (folders not entered at all) and `parallelism` (scanner threads) depend on the system; see `sbh config show`.
 
 ## [scoring]
 
 | Key | Default | Description |
 |-----|---------|-------------|
-| `min_score` | 0.45 | Minimum total score for candidacy |
-| `location_weight` | 0.25 | Weight for directory-type signal |
-| `name_weight` | 0.25 | Weight for known artifact name patterns |
-| `age_weight` | 0.20 | Weight for time since last access |
-| `size_weight` | 0.15 | Weight for reclaimable bytes |
-| `structure_weight` | 0.15 | Weight for directory structure signals |
-| `false_positive_loss` | 50.0 | Cost of wrongly deleting a file |
-| `false_negative_loss` | 30.0 | Cost of missing a deletable artifact |
-| `calibration_floor` | 0.55 | Minimum calibration for adaptive decisions |
+| `min_score` | `0.35` | Lowest score that becomes a candidate |
+| `calibration_floor` | `0.4` | Calibration needed for adaptive decisions |
+| `false_positive_loss` | `50.0` | Cost of deleting something wanted |
+| `false_negative_loss` | `30.0` | Cost of keeping an artifact |
 
-**Constraint:** All five weights must sum to exactly 1.0.
-**Constraint:** `min_score` <= `calibration_floor`.
+**Constraint:** The five weights in ARCHITECTURE.md must sum to 1.0, and `min_score` <= `calibration_floor`.
 
 ## [ballast]
 
 | Key | Default | Description |
 |-----|---------|-------------|
-| `file_count` | 10 | Number of ballast files to provision |
-| `file_size_bytes` | 1073741824 | Size per file (1 GiB) |
-| `replenish_cooldown_minutes` | 30 | Wait time before replenishing after release |
-| `auto_provision` | true | Auto-provision on daemon start |
+| `file_count` | `10` | Ballast files per volume |
+| `file_size_bytes` | `1073741824` | Size per file (1 GiB) |
+| `replenish_cooldown_minutes` | `10` | Wait before released files are rebuilt |
+| `auto_provision` | `true` | Create the files when the daemon starts |
 
-**Constraint:** `file_count` <= 100000, `file_size_bytes` >= 4096.
-
-### Per-volume overrides
+Another size for one volume:
 
 ```toml
 [ballast.overrides."/data"]
-enabled = true
 file_count = 20
 file_size_bytes = 2147483648
 ```
-
-## [scheduler] (VOI)
-
-| Key | Default | Description |
-|-----|---------|-------------|
-| `enabled` | true | Enable Value-of-Information scan scheduling |
-| `scan_budget_per_interval` | 5 | Max scans per monitoring interval |
-| `io_cost_weight` | 0.1 | IO cost penalty weight |
 
 ## [notifications]
 
 | Key | Default | Description |
 |-----|---------|-------------|
-| `desktop.enabled` | false | Desktop notifications (notify-send / osascript) |
-| `desktop.min_level` | "Orange" | Minimum severity for desktop |
-| `webhook.enabled` | false | HTTP webhook notifications |
-| `webhook.url` | — | Webhook endpoint URL |
-| `webhook.min_level` | "Red" | Minimum severity for webhook |
-| `file.enabled` | false | File-based notifications |
-| `file.path` | — | Notification log file path |
-| `journal.enabled` | false | systemd journal notifications |
-
-## [paths]
-
-| Key | Default | Description |
-|-----|---------|-------------|
-| `config_file` | `~/.config/sbh/config.toml` | Config file location |
-| `ballast_dir` | `~/.local/share/sbh/ballast/` | Ballast pool directory |
-| `state_file` | `~/.local/share/sbh/state.json` | Runtime state file |
-| `sqlite_db` | `~/.local/share/sbh/activity.sqlite3` | SQLite log database |
-| `jsonl_log` | `~/.local/share/sbh/activity.jsonl` | JSONL log file |
-
-## [dashboard]
-
-| Key | Default | Description |
-|-----|---------|-------------|
-| `mode` | "New" | Dashboard mode: "New" or "Legacy" |
-| `kill_switch` | false | Disable dashboard entirely |
+| `enabled` | `true` | Send notifications |
+| `channels` | `["journal", "file"]` | Where to: `journal`, `file`, `desktop`, `webhook` |
+| `forecasts` | `false` | Also send "disk full in N minutes" |
+| `desktop.enabled` | `false` | Desktop notifications (notify-send / osascript) |
+| `desktop.min_level` | `"orange"` | Least severe level for the desktop |
+| `webhook.enabled` | `false` | HTTP webhook |
+| `webhook.url` | `""` | Webhook address |
+| `webhook.min_level` | `"red"` | Least severe level for the webhook |
 
 ## [policy]
 
 | Key | Default | Description |
 |-----|---------|-------------|
-| `mode` | "enforce" | Policy mode: "observe", "canary", "enforce" |
+| `initial_mode` | `"enforce"` | `observe` deletes nothing, `canary` a few folders an hour, `enforce` cleans normally |
 
-## Environment Variable Overrides
+`sbh policy status|promote|demote` changes it in the running daemon.
 
-Any config key can be overridden by setting an environment variable:
-- Prefix: `SBH_`
-- Convert section separators to `_`
-- Uppercase everything
+## Environment Variables
 
-Examples:
+Only the variables `sbh docs --section env-vars` lists are read, for example:
+
 ```bash
-SBH_PRESSURE_POLL_INTERVAL_MS=500
+SBH_PRESSURE_POLL_INTERVAL_MS=2000
 SBH_PREDICTION_ENABLED=false
 SBH_SCANNER_DRY_RUN=true
-SBH_SCORING_MIN_SCORE=0.6
-SBH_BALLAST_FILE_COUNT=20
-SBH_DASHBOARD_MODE=Legacy
+SBH_SCORING_MIN_SCORE=0.38
 ```
-
-## Config Loading Order
-
-1. Explicit `--config <PATH>` flag
-2. `SBH_CONFIG` environment variable
-3. `~/.config/sbh/config.toml`
-4. `/etc/sbh/config.toml`
-5. Built-in defaults
-6. Environment variable overrides applied last
-
-## Validation
-
-```bash
-sbh config validate            # Check all constraints
-sbh config diff                # Show delta from defaults
-```
-
-Config validation checks:
-- Pressure thresholds strictly descend
-- Scoring weights sum to 1.0
-- File paths are accessible
-- Glob patterns compile
-- Numeric bounds are respected

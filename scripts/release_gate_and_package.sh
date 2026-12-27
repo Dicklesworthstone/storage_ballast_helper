@@ -9,6 +9,7 @@
 #   4. Aggregate checksum manifest: SHA256SUMS.txt (all archives + mirrors)
 #   5. Raw binary checksum manifest: SHA256SUMS (raw platform binaries)
 #   6. Provenance document: release-provenance.json
+#   7. The agent skill: skill.tar.gz (+ .sha256 sidecar)
 #
 # And runs authoritative pre-publication / post-publication audits via:
 #   sbh doctor --release --assets <DIR|TAG>
@@ -217,8 +218,8 @@ if [[ "$mode" == "verify" ]]; then
     echo "    ✓ ${raw}"
   done
 
-  # 3. Check SHA256SUMS, SHA256SUMS.txt, and release-provenance.json
-  for manifest in "SHA256SUMS.txt" "SHA256SUMS" "release-provenance.json"; do
+  # 3. Check the checksum lists, the provenance document and the agent skill
+  for manifest in "SHA256SUMS.txt" "SHA256SUMS" "release-provenance.json" "skill.tar.gz" "skill.tar.gz.sha256"; do
     if ! jq -e --arg name "$manifest" '.assets[] | select(.name == $name)' >/dev/null <<<"$release_json"; then
       echo "error: missing manifest on GitHub release: ${manifest}" >&2
       exit 1
@@ -311,6 +312,18 @@ if [[ "$mode" == "package" ]]; then
       fi
     fi
   done
+
+  # The agent skill of this version. install.sh unpacks it into
+  # ~/.claude/skills and ~/.codex/skills, so everything sits below sbh/.
+  echo "  Packing the agent skill skill.tar.gz..."
+  skill_commit="HEAD"
+  if git -C "$root_dir" rev-parse "${tag}^{commit}" >/dev/null 2>&1; then
+    skill_commit="${tag}^{commit}"
+  fi
+  git -C "$root_dir" archive --format=tar.gz --prefix=sbh/ \
+    -o "${artifact_dir}/skill.tar.gz" "$(git -C "$root_dir" rev-parse "$skill_commit"):.claude/skills/sbh"
+  printf '%s  %s\n' "$(compute_sha256 "${artifact_dir}/skill.tar.gz")" "skill.tar.gz" \
+    > "${artifact_dir}/skill.tar.gz.sha256"
 
   # Step 2: Generate aggregate manifest SHA256SUMS.txt
   echo "  Generating aggregate SHA256SUMS.txt..."

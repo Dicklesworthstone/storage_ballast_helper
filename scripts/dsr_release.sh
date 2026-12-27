@@ -211,7 +211,7 @@ step_publish() {
         gh release upload "${TAG}" --repo "${REPO}" --clobber \
             release-provenance.json SHA256SUMS SHA256SUMS.txt \
             sbh_darwin_amd64 sbh_darwin_arm64 sbh_linux_amd64 sbh_linux_arm64 \
-            sbh-*.tar.xz sbh-*.tar.xz.sha256 \
+            sbh-*.tar.xz sbh-*.tar.xz.sha256 skill.tar.gz skill.tar.gz.sha256 \
             "$(basename "${MANIFEST}")" "$(basename "${MANIFEST}").minisig"
     )
     local bin="${WORK}/verify-bin"

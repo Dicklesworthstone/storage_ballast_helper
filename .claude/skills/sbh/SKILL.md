@@ -13,24 +13,25 @@ Prevents disk-full disasters via ballast files, artifact scanning, and predictiv
 
 ```bash
 sbh status                     # Pressure level + free space
-sbh status --json | jq '.pressure'  # Machine-parseable
+sbh status --json | jq '.pressure.overall'  # Machine-parseable
 sbh check --need 5G            # "Do I have 5 GB free?"
 sbh check --predict 30         # "Will I run out in 30 min?"
 ```
 
-Exit codes: 0 = healthy, 1 = pressure, 2 = error.
+Exit codes: 0 = fine, 1 = pressure or a wrong argument, 2 = runtime or I/O failure, 3 = internal error, 4 = partly done.
 
 ---
 
 ## Daemon
 
 ```bash
-sbh daemon                          # Foreground (debugging)
-systemctl --user start sbh          # Systemd user scope
-sbh install --systemd --user --auto # Install + start (Linux)
-sbh install --launchd --auto        # Install + start (macOS)
-sbh install --wizard                # Guided interactive setup
+sudo sbh install --auto        # Install + start as a system service (Linux and macOS)
+sudo systemctl status sbh      # Is it running? (Linux)
+sudo sbh daemon ping           # Does it answer?
+sbh install --wizard           # Guided interactive setup
 ```
+
+Run it as root. Without root sbh cannot see which folders other users' processes need, so it keeps nearly everything.
 
 **Signals:** `SIGHUP` = reload config, `SIGUSR1` = force scan now, `SIGTERM` = graceful stop.
 
@@ -54,12 +55,13 @@ Defaults: 10 x 1 GiB = 10 GiB. Ensure ballast dir is on **same mount** as pressu
 ## Scanning & Cleanup
 
 ```bash
-sbh scan /data/projects --top 20       # Rank artifacts by score
-sbh clean /data/projects --dry-run     # Preview what would go
+sbh scan /data/tmp --top 20            # Rank artifacts by score
+sbh clean /data/tmp --dry-run          # Preview what would go
 sbh clean --target-free 20 --no-quarantine --yes   # Delete for good until 20% is free
+sbh explain --why-not /path            # Why does sbh keep this folder?
 ```
 
-Scoring: Location (.25) + Name (.25) + Age (.20) + Size (.15) + Structure (.15) = 1.0.
+Never delete by name pattern (`/tmp/cargo-*`): a build may be using the folder. `sbh clean` checks that first.
 
 ---
 
@@ -68,9 +70,10 @@ Scoring: Location (.25) + Name (.25) + Age (.20) + Size (.15) + Structure (.15) 
 ```bash
 sbh protect /path              # .sbh-protect marker (subtree)
 sbh unprotect /path            # Remove marker
+sbh undo --list                # Quarantined folders; `sbh undo <ID>` puts one back
 ```
 
-Config globs: `scanner.protected_paths`. Hard vetoes (always enforced): `.git/` dirs, open files, age < 10 min, non-writable parents.
+Config globs: `scanner.protected_paths`. Hard vetoes (always enforced): `.git/` dirs, folders in use, files younger than `min_file_age_minutes`, non-writable parents.
 
 ---
 
@@ -79,8 +82,8 @@ Config globs: `scanner.protected_paths`. Hard vetoes (always enforced): `.git/` 
 Zero-write mode for near-100% full disks. No config file needed.
 
 ```bash
-sudo sbh emergency /data --yes                   # Aggressive cleanup NOW
-sudo sbh emergency /data --target-free 5 --yes   # Stop at 5% free
+sudo sbh emergency /data                         # Lists everything, then asks
+sudo sbh emergency /data --target-free 5 --yes   # No question; stop at 5% free
 ```
 
 Without root it keeps nearly everything: only root can see whether another
@@ -94,20 +97,21 @@ user's process needs a folder. The report then says so (`advice` in the JSON).
 sbh dashboard                  # TUI: 7 screens (1-7 to jump)
 sbh stats --window 24h         # Activity over last 24 hours
 sbh blame --top 10             # Top 10 pressure sources
-sbh explain --id <ID>          # Why was this decision made?
+sbh explain --path /path       # Why was this deleted?
+sbh doctor --service           # Is the installed service what sbh would install?
 ```
 
 ---
 
 ## Configuration
 
-Config: `~/.config/sbh/config.toml` | Env: `SBH_` prefix | Fallback: `/etc/sbh/config.toml`
+`sbh config path` prints the file in use and why. The installed service has its own, usually `/etc/sbh/config.toml`; without a service it is `~/.config/sbh/config.toml`.
 
 ```bash
 sbh config show                # Current values
 sbh config validate            # Check constraints
 sbh config set KEY VALUE       # Change a value
-sbh tune --apply --yes         # Auto-tune for this system
+sbh tune                       # Suggestions for this system; --apply sets them
 ```
 
 ---
@@ -117,7 +121,8 @@ sbh tune --apply --yes         # Auto-tune for this system
 | Don't | Do Instead |
 |-------|------------|
 | Ballast on `/tmp` | `paths.ballast_dir` on same mount as pressure source |
-| Daemon as root, CLI as user | `--user` scope — avoids state file permission mismatch |
+| Daemon without root | `sudo sbh install --auto` |
+| `rm -rf /tmp/cargo-*` on a full disk | `sbh ballast release 5`, then `sudo sbh emergency` |
 | Skip pre-build check | `sbh check --need 10G` in CI/hook |
 | Delete `.sbh-protect` by hand | `sbh unprotect /path` |
 | Wait for Red to act | Act at Yellow — agent swarms escalate fast |
@@ -129,7 +134,7 @@ sbh tune --apply --yes         # Auto-tune for this system
 
 | Topic | File |
 |-------|------|
-| All commands, flags, env vars | [COMMANDS.md](references/COMMANDS.md) |
-| Full config key reference | [CONFIG.md](references/CONFIG.md) |
+| All commands, pressure levels, exit codes, paths | [COMMANDS.md](references/COMMANDS.md) |
+| Config keys with their defaults | [CONFIG.md](references/CONFIG.md) |
 | Error codes, symptom-fix tables | [TROUBLESHOOTING.md](references/TROUBLESHOOTING.md) |
-| Architecture, safety layers, internals | [ARCHITECTURE.md](references/ARCHITECTURE.md) |
+| Architecture, safety layers | [ARCHITECTURE.md](references/ARCHITECTURE.md) |

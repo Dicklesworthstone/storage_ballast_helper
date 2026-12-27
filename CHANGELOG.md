@@ -4,6 +4,20 @@ All notable changes to `storage_ballast_helper` (`sbh`) are documented here.
 
 Versions with published GitHub Release assets are marked **[release]**. Versions without that marker were tagged or referenced in commit messages but not published as GitHub Releases. `scripts/changelog_check.sh --all` audits the markers against GitHub, and `scripts/dsr_release.sh publish` refuses to publish a tag that has no section here. Commit links point to the canonical repository at `https://github.com/Dicklesworthstone/storage_ballast_helper`.
 
+## Next version
+
+### Fixed
+
+- **The installer now brings the full agent skill** (bd-7nde). It has always
+  asked the release for `skill.tar.gz`, and no release had that file, so everyone
+  got a short built-in text. Releases now contain the skill with a checksum, and
+  the installer checks it before unpacking.
+- **What the skill says is right again** (bd-7nde). sbh refused its config
+  template. On a full disk it advised `rm -rf /tmp/cargo-*`, which also removes
+  builds that are running. Many defaults were those of an old version, and
+  its check script stopped at the first finding. The defaults and tables are now
+  compared with the program in the tests.
+
 ## v0.9.12 **[release]**
 
 Compare: [`v0.9.7...v0.9.12`](https://github.com/Dicklesworthstone/storage_ballast_helper/compare/v0.9.7...v0.9.12)

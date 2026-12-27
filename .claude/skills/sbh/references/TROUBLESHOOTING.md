@@ -1,202 +1,120 @@
 # Troubleshooting
 
-**First step**: `sbh status --json` to check current pressure and daemon health.
-
-## Symptom Index
-
-| Symptom | Jump To |
-|---------|---------|
-| Disk full, can't write anything | [Emergency Recovery](#emergency-recovery) |
-| Daemon not running / won't start | [Daemon Issues](#daemon-issues) |
-| Ballast not freeing space | [Ballast Issues](#ballast-issues) |
-| Scanner finds nothing / 0 scans | [Scanner Issues](#scanner-issues) |
-| CLI can't read daemon state | [Permissions](#permissions) |
-| Config errors on startup | [Configuration](#configuration) |
-| Service won't install | [Service Issues](#service-issues) |
-| Error code SBH-XXXX | [Error Codes](#error-codes) |
-
----
+**First step:** `sbh status` (free space, pressure, is the daemon running), then `sbh doctor --service`.
 
 ## Emergency Recovery
 
-**Disk at 100% — can't even write config or log files:**
+The disk is full and even config or log files cannot be written:
 
 ```bash
-# Zero-write mode: no config needed, hardcoded heuristics. It takes more than
-# `clean` does and heeds `.sbh-protect` markers, but no protection from the
-# configuration. On a terminal, leave out --yes: it lists everything and asks.
-sudo sbh emergency /data --yes
-
-# Release ballast immediately (if provisioned)
+# Give back the reserve first, if there is one. This takes milliseconds.
 sbh ballast release 5
+
+# Zero-write mode: no config needed. It takes more than `clean` does and heeds
+# `.sbh-protect` markers, but no protection from the configuration.
+# Without --yes it lists everything and asks.
+sudo sbh emergency /data
 ```
 
-**If sbh binary won't run** (disk too full for /tmp):
-```bash
-# Free /tmp manually first
-rm -rf /tmp/cargo-* /tmp/rustc-* /tmp/*.tmp
-# Then run emergency mode
-sudo sbh emergency / --yes
-```
+**Do not clear folders by name** (`rm -rf /tmp/cargo-*`). Builds that are running keep their files there. `sbh emergency` needs no free space and checks every folder for a process that uses it.
+
+If the sbh program itself is missing, copy it from another machine to a disk with room, or to `/dev/shm`, and start it from there.
 
 ---
 
-## Daemon Issues
+## Daemon
 
 | Symptom | Check | Fix |
 |---------|-------|-----|
-| Not running | `systemctl --user status sbh` | `systemctl --user start sbh` |
-| Crashes on start | `journalctl --user -u sbh -n 50` | Check config: `sbh config validate` |
-| Watchdog restart loops | `journalctl --user -u sbh --since "1h ago"` | Check disk space and permissions |
-| Scans never complete | `sbh status --json \| jq '.scanner'` | Check `scanner.root_paths` accessibility |
-| High CPU usage | `top -p $(pidof sbh)` | Reduce `scanner.parallelism`, increase `poll_interval_ms` |
+| Not running | `systemctl status sbh` | `sudo systemctl start sbh` |
+| Stops at once | `sudo journalctl -u sbh -n 50` | `sudo sbh config validate` names a bad setting |
+| No answer to `sudo sbh daemon ping` | `sudo journalctl -u sbh -n 200` | A line with "control socket" names the reason, such as a lock file of another user |
+| Unit differs from what sbh installs | `sbh doctor --service` | `sudo sbh service --systemd reinstall-unit` (keeps a backup) |
+| Much CPU | `sbh explain --last 20` | Narrow `scanner.root_paths`, add `scanner.excluded_paths` |
 
-**Start daemon in foreground for debugging:**
+For a service installed for one user add `--user` to `systemctl` and `journalctl`. Such a service keeps nearly everything, because it cannot see other users' processes.
+
+**Scan now:** `sudo sbh daemon scan-now`. **In the foreground:** `sudo sbh daemon --verbose`.
+
+---
+
+## It Deletes Too Little
+
 ```bash
-sbh daemon --verbose
+sbh explain --why-not /path/to/folder       # The first rule that keeps it
+sbh scan /data/tmp --top 20                 # What would be next
+sudo journalctl -u sbh --since -1h          # "held back" lines: what the last scans kept, and why
 ```
 
-**Force immediate scan:**
+| Reason | Meaning |
+|--------|---------|
+| Not under a scan root | Only `scanner.root_paths` are cleaned; `sbh config show` |
+| Used by a process | Some process has a file open there or runs in it |
+| Too young | Younger than `scanner.min_file_age_minutes`, or than the longer time some kinds of folders need |
+| Protected | A `.sbh-protect` marker in or above it, or `scanner.protected_paths` |
+| Contains `.git` | Never deleted |
+
+## It Deleted Something Wanted
+
 ```bash
-kill -USR1 $(pidof sbh)
+sbh explain --path /path/to/folder   # When and why
+sbh undo --path /path/to/folder      # Works while it is in quarantine
+sbh protect /path/to/folder          # For the next time
 ```
 
 ---
 
-## Ballast Issues
+## Ballast
 
 | Symptom | Cause | Fix |
 |---------|-------|-----|
-| Ballast on wrong filesystem | Ballast dir and pressure source on different mounts | Set `paths.ballast_dir` to same mount as monitored path |
-| Provision fails | Disk already too full | Free space first, then `sbh ballast provision` |
-| Release doesn't help | Ballast files on different volume than the one under pressure | Check `sbh ballast status` — verify mount points match |
-| Verify reports corruption | Ballast header overwritten or file truncated | `sbh ballast provision` rebuilds corrupted files |
-| Replenish skipped | Cooldown not elapsed or still under pressure | Wait for green pressure + cooldown (default: 30 min) |
-
-**Check which mount has ballast vs pressure:**
-```bash
-sbh ballast status --json | jq '.volumes[].mount_point'
-sbh status --json | jq '.pressure.mount_point'
-```
-
----
-
-## Scanner Issues
-
-| Symptom | Cause | Fix |
-|---------|-------|-----|
-| Zero scans completed | Scanner channel starvation (known production issue) | Update to latest sbh version |
-| No candidates found | `scanner.root_paths` empty or wrong | `sbh config show \| grep root_paths` |
-| Important files scored | Needs protection | `sbh protect /path/to/important` |
-| Slow scanning | Too many files, deep trees | Reduce `scanner.max_depth`, add `excluded_paths` |
-| "SBH-2003 Safety veto" | Hard veto triggered | Expected behavior — file is protected or too recent |
-
-**Test scanner manually:**
-```bash
-sbh scan /data/projects --top 10 --json
-```
-
----
-
-## Permissions
-
-| Symptom | Cause | Fix |
-|---------|-------|-----|
-| CLI can't read state.json | Daemon runs as root, CLI as user | Use `--user` scope for daemon |
-| Can't write config | Config dir permissions | `chmod 755 ~/.config/sbh` |
-| Can't provision ballast | Ballast dir not writable | `chmod 755 ~/.local/share/sbh/ballast` |
-| Systemd unit denied | Need sudo for system scope | Use `--user` or `sudo sbh install --systemd` |
+| Release does not help | The ballast lies on another volume | `sbh ballast status` shows the volume of each pool; set `paths.ballast_dir` |
+| Provision does nothing | Too little free space | Free space first, then `sbh ballast provision` |
+| Verify reports a damaged file | File cut short or overwritten | `sbh ballast provision` rebuilds it |
+| Not rebuilt | Pressure is not over, or the cooldown is not | Wait, or `sbh ballast replenish` |
 
 ---
 
 ## Configuration
 
-| Error | Cause | Fix |
-|-------|-------|-----|
-| SBH-1001 Invalid config | Bad value in config.toml | `sbh config validate` shows exact issue |
-| SBH-1002 Missing config | No config file found | `sbh install --auto` creates default config |
-| SBH-1003 Parse failure | Invalid TOML syntax | Check for missing quotes, wrong bracket style |
-| Weights don't sum to 1.0 | Scoring misconfiguration | Adjust `scoring.*_weight` values |
-| Thresholds not descending | Pressure misconfiguration | Ensure green > yellow > orange > red |
-
-**Reset to known-good config:**
-```bash
-sbh config reset
-sbh config validate
-```
-
----
-
-## Service Issues
-
-| Symptom | Cause | Fix |
-|---------|-------|-----|
-| `systemctl start` fails | Unit file not installed | `sbh install --systemd --user` |
-| Service starts but daemon exits | Config error or missing paths | `journalctl --user -u sbh -n 20` |
-| Launchd plist errors | Plist malformed | `sbh install --launchd` regenerates |
-| Two sbh binaries on PATH | Old install at `~/.local/bin`, new at `/usr/local/bin` | Remove old: check `which -a sbh` |
-| HOME not set in systemd | Data goes to /tmp, lost on reboot | Add `Environment=HOME=/home/youruser` to unit override |
-
-**Fix HOME for systemd:**
-```bash
-sudo systemctl edit sbh
-# Add under [Service]:
-# Environment=HOME=/home/youruser
-sudo systemctl restart sbh
-```
+| Symptom | Fix |
+|---------|-----|
+| A setting has no effect | `sbh config path` names the file in use and why. After a change: `sudo sbh daemon reload` |
+| "unknown key" | `sbh config validate` names each one |
+| Start from scratch | `sbh config reset`, then `sbh config validate` |
+| Two versions of sbh | `type -a sbh` lists them; `sbh --version` shows which one runs |
 
 ---
 
 ## Error Codes
 
-### Configuration (SBH-1xxx)
-
-| Code | Error | Fix |
-|------|-------|-----|
-| SBH-1001 | Invalid config value | Check `sbh config validate` output |
-| SBH-1002 | Config file missing | Run `sbh install --auto` or create manually |
-| SBH-1003 | TOML parse error | Fix TOML syntax (missing quotes, brackets) |
-| SBH-1101 | Unsupported platform | Feature not available on this OS |
-
-### Runtime (SBH-2xxx)
-
-| Code | Error | Fix |
-|------|-------|-----|
-| SBH-2001 | Filesystem stats failed | Check path exists and is accessible |
-| SBH-2002 | Mount table parse error | `/proc/mounts` or `mount` output changed |
-| SBH-2003 | Safety veto | Expected: file is protected, too new, or open |
-| SBH-2101 | Serialization error | State file corrupted — daemon will recreate |
-| SBH-2102 | SQLite error | Check DB permissions, disk space |
-
-### System (SBH-3xxx)
-
-| Code | Error | Fix |
-|------|-------|-----|
-| SBH-3001 | Permission denied | Check file/directory ownership and permissions |
-| SBH-3002 | IO failure | Check disk health, permissions, available space |
-| SBH-3003 | Channel closed | Internal thread died — daemon will restart thread (up to 3x) |
-| SBH-3900 | Runtime failure | Check logs: `journalctl --user -u sbh` |
-
-**Retryable errors:** SBH-2001, SBH-2102, SBH-3002, SBH-3003, SBH-3900.
+<!-- sbh-docs:begin error-codes -->
+| Code | Variant | Family | Retryable | Typical cause |
+| --- | --- | --- | --- | --- |
+| `SBH-1001` | `InvalidConfig` | Configuration | no | A config value or structure failed validation |
+| `SBH-1002` | `MissingConfig` | Configuration | no | No config file at the expected path |
+| `SBH-1003` | `ConfigParse` | Configuration | no | Invalid TOML syntax or types |
+| `SBH-1101` | `UnsupportedPlatform` | Platform | no | The feature is unavailable on this OS |
+| `SBH-1102` | `Pal` | Platform | no | A platform abstraction call is not implemented or failed |
+| `SBH-2001` | `FsStats` | Runtime | yes | Cannot stat a watched path or special location |
+| `SBH-2002` | `MountParse` | Runtime | no | The mount table could not be parsed |
+| `SBH-2003` | `SafetyVeto` | Runtime | no | A hard veto stopped a deletion |
+| `SBH-2101` | `Serialization` | Serialization | no | JSON or TOML encoding/decoding failed |
+| `SBH-2102` | `Sql` | Serialization | yes | SQLite query, schema, or lock failure |
+| `SBH-3001` | `PermissionDenied` | System | no | Insufficient filesystem permissions |
+| `SBH-3002` | `Io` | System | yes | File read/write error |
+| `SBH-3003` | `ChannelClosed` | System | yes | A daemon thread went away; its channel is closed |
+| `SBH-3900` | `Runtime` | System | yes | Any other runtime failure |
+<!-- sbh-docs:end -->
 
 ---
 
-## Diagnostic Report
+## Report for a Bug
 
 ```bash
-# Comprehensive status dump
-sbh status --json > /tmp/sbh-diag.json
-sbh config show >> /tmp/sbh-diag.json
-sbh ballast status --json >> /tmp/sbh-diag.json
-sbh stats --json >> /tmp/sbh-diag.json
-```
-
----
-
-## Getting Help
-
-```bash
-sbh --help                     # General help
-sbh <command> --help           # Command-specific help
-sbh version --verbose          # Build metadata
+sbh version --verbose
+sbh status --json
+sbh config show
+sbh ballast status --json
+sbh stats --json
 ```

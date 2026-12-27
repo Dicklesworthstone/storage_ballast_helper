@@ -1,94 +1,91 @@
 # Command Reference
 
-## Global Flags
+`sbh <command> --help` lists the flags. Every command takes `--config <PATH>`, `--json`, `--no-color`, `-v` and `-q`.
 
-| Flag | Purpose |
-|------|---------|
-| `--config <PATH>` | Override config file path |
-| `--json` | Machine-readable JSON output |
-| `--no-color` | Disable ANSI colors |
-| `-v, --verbose` | Increase verbosity |
-| `-q, --quiet` | Errors only |
-
-## Core Commands
-
-| Command | Purpose | Key Flags |
-|---------|---------|-----------|
-| `sbh daemon` | Run monitoring loop | `--verbose` |
-| `sbh status` | Health + pressure | `--watch`, `--json` |
-| `sbh check` | Pre-flight space check | `--target-free N`, `--need N`, `--predict N` |
-| `sbh scan` | Discover artifacts | `PATHS...`, `--top N`, `--min-score N` |
-| `sbh clean` | Manual cleanup | `PATHS...`, `--target-free N`, `--dry-run`, `--yes` |
-| `sbh emergency` | Zero-write recovery (run with `sudo`) | `PATHS...`, `--target-free N`, `--min-age MINUTES`, `--yes` |
-
-## Ballast Commands
-
+<!-- sbh-docs:begin commands -->
 | Command | Purpose |
-|---------|---------|
-| `sbh ballast status` | Per-volume inventory |
-| `sbh ballast provision` | Create/rebuild pool |
-| `sbh ballast release <N>` | Release N files immediately |
-| `sbh ballast replenish` | Rebuild released files |
-| `sbh ballast verify` | Check file integrity |
-
-## Observability
-
-| Command | Purpose | Key Flags |
-|---------|---------|-----------|
-| `sbh stats` | Time-window statistics | `--window WINDOW`, `--top-patterns N`, `--top-deletions N` |
-| `sbh blame` | Attribute pressure by process | `--top N` |
-| `sbh dashboard` | Live TUI (7 screens) | — |
-| `sbh explain` | Decision evidence | `--id <decision-id>` |
-
-## Configuration
-
-| Command | Purpose |
-|---------|---------|
-| `sbh config path` | Show config file location |
-| `sbh config show` | Display current config |
-| `sbh config validate` | Check for errors |
-| `sbh config diff` | Show changes from defaults |
-| `sbh config reset` | Reset to defaults |
-| `sbh config set <KEY> <VALUE>` | Change a config value |
-
-## Lifecycle
-
-| Command | Purpose | Key Flags |
-|---------|---------|-----------|
-| `sbh install` | Install as service | `--systemd`, `--launchd`, `--user`, `--from-source`, `--wizard`, `--auto`, `--ballast-count N`, `--ballast-size MB`, `--dry-run` |
-| `sbh uninstall` | Remove service | `--systemd`, `--launchd`, `--purge` |
-| `sbh setup` | Post-install setup | `--all`, `--path`, `--verify`, `--completions SHELLS` |
-| `sbh update` | Check/apply updates | — |
-| `sbh tune` | Tuning recommendations | `--apply`, `--yes` |
-
-## Protection
-
-| Command | Purpose |
-|---------|---------|
-| `sbh protect <PATH>` | Protect path subtree (.sbh-protect marker) |
-| `sbh protect --list` | List all protected paths |
-| `sbh unprotect <PATH>` | Remove protection |
-
-## Utility
-
-| Command | Purpose |
-|---------|---------|
-| `sbh version [--verbose]` | Version + build metadata |
-| `sbh completions <SHELL>` | Generate completions (bash, zsh, fish) |
-
----
+| --- | --- |
+| `sbh daemon` | Run the monitoring daemon |
+| `sbh daemon ping` | Liveness: pid, start time, version, uptime, policy mode |
+| `sbh daemon scan-now` | Queue a scan of selected paths within the configured scanner roots |
+| `sbh daemon reload` | Re-read the config file (the SIGHUP path) |
+| `sbh daemon shutdown` | Ask the daemon to stop cleanly |
+| `sbh policy` | Show or change the running daemon's policy mode over the control socket |
+| `sbh policy status` | Show the active mode (observe, canary, enforce) |
+| `sbh policy promote` | observe -> canary, canary -> enforce; persisted to `[policy] initial_mode` |
+| `sbh policy demote` | enforce -> canary, canary -> observe; persisted to `[policy] initial_mode` |
+| `sbh install` | Install sbh as a system service |
+| `sbh uninstall` | Remove sbh system integration |
+| `sbh status` | Show current health and pressure status |
+| `sbh service` | Inspect and control the installed service |
+| `sbh service status` | Show loaded/running state and service metadata |
+| `sbh service restart` | Restart the service |
+| `sbh service logs` | Print recent service log lines |
+| `sbh service reinstall-unit` | Replace the installed systemd unit with the one sbh generates (timestamped backup beside it; drop-ins are kept unless purged) |
+| `sbh stats` | Show aggregated historical statistics |
+| `sbh scan` | Run a manual scan for reclaim candidates |
+| `sbh clean` | Run a manual cleanup pass |
+| `sbh undo` | Restore quarantined entries to their original paths |
+| `sbh ballast` | Manage ballast pools and files |
+| `sbh ballast status` | Show ballast inventory and reclaimable totals |
+| `sbh ballast provision` | Create/rebuild ballast files |
+| `sbh ballast release` | Release N ballast files |
+| `sbh ballast replenish` | Replenish previously released ballast |
+| `sbh ballast verify` | Verify ballast integrity |
+| `sbh config` | View and update configuration state |
+| `sbh config path` | Print resolved config file path |
+| `sbh config show` | Print effective merged configuration |
+| `sbh config validate` | Validate configuration and exit |
+| `sbh config diff` | Show effective-vs-default config diff |
+| `sbh config reset` | Reset to generated defaults |
+| `sbh config set` | Set a specific config key |
+| `sbh version` | Show version and optional build metadata |
+| `sbh emergency` | Emergency recovery using built-in defaults |
+| `sbh protect` | Protect a path subtree from sbh cleanup |
+| `sbh unprotect` | Remove protection marker from a path |
+| `sbh lease` | Run and renew bounded, process-scoped active-target leases |
+| `sbh lease run` | Create a fresh target and replace sbh with the leased command |
+| `sbh lease renew` | Extend the soft deadline of the current inherited lease |
+| `sbh lease status` | Inspect whether a target or descendant is protected by a live lease |
+| `sbh tune` | Show/apply tuning recommendations |
+| `sbh check` | Pre-build disk pressure check |
+| `sbh blame` | Attribute disk pressure by process/agent |
+| `sbh explain` | Explain recorded cleanup decisions from the evidence ledger |
+| `sbh dashboard` | Live TUI-style dashboard |
+| `sbh docs` | Generated documentation: the document as JSON, or render/check the marked regions of a file (README tables come from here) |
+| `sbh doctor` | Run diagnostics |
+| `sbh metrics` | Print the daemon's Prometheus textfile export (`metrics.prom`) |
+| `sbh completions` | Generate shell completions |
+| `sbh update` | Check for and apply updates |
+| `sbh setup` | Post-install setup: PATH, completions, and verification |
+| `sbh bootstrap` | Scan the install footprint and repair stale PATH lines, unit paths, permissions, legacy paths, and missing state (backups first) |
+| `sbh log` | View activity log entries |
+| `sbh truncate-logs` | Truncate active append-only logs in place (e.g. agent codex-tui.log) |
+<!-- sbh-docs:end -->
 
 ## Pressure Levels
 
-| Level | Free % | Daemon Response |
-|-------|--------|-----------------|
-| Green | > 20% | Normal monitoring, no action |
-| Yellow | 14-20% | Increased scan frequency |
-| Orange | 10-14% | Ballast release + artifact cleanup |
-| Red | 6-10% | Aggressive cleanup |
-| Critical | < 3% | Emergency mode, maximum reclaim |
+<!-- sbh-docs:begin pressure-levels -->
+| Level | Default free % | Scan interval | Ballast release | Max delete batch |
+| --- | --- | --- | --- | --- |
+| Green | > 20% | base interval | 0 files | 2, 5 above urgency 0.5, 10 above urgency 0.8 |
+| Yellow | 14-20% | base/2 (at least 500 ms) | 0-1 files (urgency > 0.55) | 5 |
+| Orange | 10-14% | base/4 (at least 250 ms) | 1-3 files (urgency > 0.75) | 10 |
+| Red | 6-10% | base/8 (at least 125 ms) | 3-5 files (urgency > 0.85) | 20 + 60 x max(urgency - 0.5, 0) |
+| Critical | < 6% | 100 ms | 10 files | 40 + 120 x max(urgency - 0.5, 0) |
+<!-- sbh-docs:end -->
 
----
+## Exit Codes
+
+<!-- sbh-docs:begin exit-codes -->
+| Code | Meaning | Examples |
+| --- | --- | --- |
+| 0 | ok | `clean`/`emergency` with nothing to reclaim, `check` above threshold |
+| 1 | user error, or a pressure condition | bad arguments, `check` below threshold or `--need` unmet, predicted full |
+| 2 | runtime or I/O failure | cannot stat a path, config unreadable |
+| 3 | internal error | invariant violation, JSON encoding failure |
+| 4 | partial success | `clean`/`emergency` with failed deletions, `ballast`/`setup` with failed steps |
+<!-- sbh-docs:end -->
 
 ## Dashboard (7 Screens)
 
@@ -102,29 +99,7 @@
 | `6` | LogSearch | Log viewer with search and filter |
 | `7` | Diagnostics | Daemon health, thread status, RSS |
 
-**Keybindings:** `1-7` jump to screen, `Tab` cycle panes, `b` ballast, `x` quick-release, `?` help overlay, `v` VOI overlay, `!` incident playbook, `:` or `Ctrl-P` command palette, `Esc` close overlay, `q` quit.
-
----
-
-## Environment Variables
-
-| Variable | Purpose | Example |
-|----------|---------|---------|
-| `SBH_CONFIG` | Config file override | `~/.config/sbh/custom.toml` |
-| `SBH_PRESSURE_POLL_INTERVAL_MS` | Override poll interval | `500` |
-| `SBH_PREDICTION_ENABLED` | Toggle prediction | `true` |
-| `SBH_SCANNER_DRY_RUN` | Force dry-run mode | `true` |
-| `SBH_DASHBOARD_MODE` | Dashboard mode | `New` or `Legacy` |
-
-All config keys: prefix `SBH_`, replace dots with `_`, uppercase.
-
-## Exit Codes
-
-| Code | Meaning |
-|------|---------|
-| 0 | Success / healthy |
-| 1 | Pressure detected / operation failed |
-| 2 | Configuration or usage error |
+`?` shows the keys, `q` quits.
 
 ## Signal Handling
 
@@ -136,10 +111,11 @@ All config keys: prefix `SBH_`, replace dots with `_`, uppercase.
 
 ## File Paths
 
-| Path | Purpose |
-|------|---------|
-| `~/.config/sbh/config.toml` | Configuration |
-| `~/.local/share/sbh/state.json` | Runtime state |
-| `~/.local/share/sbh/activity.sqlite3` | SQLite activity log |
-| `~/.local/share/sbh/activity.jsonl` | JSONL activity log |
-| `~/.local/share/sbh/ballast/` | Ballast file pool |
+| File | System service (Linux) | One user |
+|------|------------------------|----------|
+| Configuration | the file the service was installed with, usually `/etc/sbh/config.toml` | `~/.config/sbh/config.toml` |
+| Runtime state | `/var/lib/sbh/state.json` | `~/.local/share/sbh/state.json` |
+| Activity log | `/var/lib/sbh/activity.sqlite3` and `.jsonl` | `~/.local/share/sbh/activity.sqlite3` and `.jsonl` |
+| Ballast pool | `/var/lib/sbh/ballast/` | `~/.local/share/sbh/ballast/` |
+
+`sbh config path` and `sbh config show` print what is in use. On macOS the system service keeps its data in `/private/var/sbh`.
