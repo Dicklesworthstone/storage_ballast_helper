@@ -100,6 +100,22 @@ pub(crate) fn tempdir_outside_git() -> tempfile::TempDir {
         .unwrap_or_else(|| tempfile::tempdir_in(&candidates[1]).expect("scratch directory"))
 }
 
+/// Writes a shell script that the test runs right away.
+///
+/// Another process writes it. A process that some other test starts meanwhile
+/// holds every file this one has open until its own program runs, and a program
+/// open for writing cannot be started ("Text file busy").
+#[cfg(all(test, unix))]
+pub(crate) fn write_script(path: &std::path::Path, script: &str) {
+    let written = std::process::Command::new("/bin/sh")
+        .args(["-c", r#"printf %s "$2" > "$1" && chmod 755 "$1""#, "sh"])
+        .arg(path)
+        .arg(script)
+        .status()
+        .unwrap();
+    assert!(written.success(), "{}: {written}", path.display());
+}
+
 /// Dates `dir` and everything in it ten days back.
 #[cfg(test)]
 pub(crate) fn leave_alone_for_ten_days(dir: &std::path::Path) {

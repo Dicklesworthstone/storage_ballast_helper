@@ -58080,7 +58080,7 @@ mod tests {
             std::fs::set_permissions(runner.path(), std::fs::Permissions::from_mode(0o700))
                 .unwrap();
             let binary = runner.path().join("rch");
-            std::fs::write(
+            crate::write_script(
                 &binary,
                 r#"#!/bin/sh
 cd "$(dirname "$0")" || exit 2
@@ -58090,9 +58090,7 @@ case " $* " in
 esac
 cat plan.json
 "#,
-            )
-            .unwrap();
-            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+            );
             std::fs::write(
                 runner.path().join("plan.json"),
                 json!({

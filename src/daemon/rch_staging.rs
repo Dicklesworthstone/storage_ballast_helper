@@ -1883,8 +1883,7 @@ pub(super) mod tests {
 
     fn script_runner(dir: &Path, script: &str) -> RchRunner {
         let binary = dir.join("fake-rch");
-        fs::write(&binary, script).unwrap();
-        fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::write_script(&binary, script);
         RchRunner {
             admitted: fs::symlink_metadata(&binary).unwrap(),
             binary: fs::canonicalize(binary).unwrap(),
