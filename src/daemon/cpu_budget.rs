@@ -113,7 +113,7 @@ pub const PASS_START_FILL: f64 = 0.95;
 
 /// Longest the bucket may keep a pressured host without a scan pass, counted
 /// from the start of the last one.
-pub const STARVED_AFTER: Duration = Duration::from_secs(15 * 60);
+pub const STARVED_AFTER: Duration = Duration::from_mins(15);
 
 /// Most CPU-seconds such a pass may use. On trj, where this was found, a whole
 /// pass takes about 120 and the next one resumes where this one stopped.
