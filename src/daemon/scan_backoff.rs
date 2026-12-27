@@ -176,7 +176,7 @@ impl ScanBackoffs {
 
     pub(super) fn for_request(&mut self, request: &ScanRequest, now: Instant) -> &mut ScanBackoff {
         let scope = ScanScope::new(request);
-        let changed_files_can_wait = self
+        let can_wait = self
             .policy
             .as_ref()
             .is_some_and(|(_, scoring)| scoring.definite_floor_maintenance_idle_hours > 0);
@@ -205,7 +205,7 @@ impl ScanBackoffs {
             let entry = &mut self.scopes[index];
             entry.last_used = now;
             entry.state.requested_scope = Some(scope);
-            entry.state.changed_files_can_wait = changed_files_can_wait;
+            entry.state.event_passes.can_wait = can_wait;
             return &mut entry.state;
         }
         if self.scopes.len() >= MAX_SCOPES {
@@ -220,7 +220,10 @@ impl ScanBackoffs {
         self.scopes.push(ScopedBackoff {
             state: ScanBackoff {
                 scope: Some(scope),
-                changed_files_can_wait,
+                event_passes: EventPasses {
+                    can_wait,
+                    ..EventPasses::default()
+                },
                 ..ScanBackoff::default()
             },
             last_used: now,
@@ -251,20 +254,25 @@ pub(super) struct ScanBackoff {
     full_walk_inconclusive_empty: u32,
     /// Whether file changes started the current or last pass, and not pressure.
     from_events: bool,
-    /// The last empty pass that file changes started. It delays only the next one
-    /// of its kind. Such a pass cannot park a mount in Reclaim, so it must not hold
-    /// back the pressure-driven pass that can: with a change every 90 s that one
-    /// never ran, and a Yellow mount never went idle to rebuild its reserve (bd-0ggy).
-    last_empty_event_pass_at: Option<Instant>,
-    /// Finished event passes in a row that found nothing. One that was cut short does
-    /// not count, and the next one goes on with its walk after the base interval.
-    consecutive_empty_event_passes: u32,
-    event_walk_cut_short: bool,
+    event_passes: EventPasses,
+}
+
+/// What the empty passes that file changes started left behind. They delay only the
+/// next one of their kind. Such a pass cannot park a mount in Reclaim, so it must not
+/// hold back the pressure-driven pass that can: with a change every 90 s that one
+/// never ran, and a Yellow mount never went idle to rebuild its reserve (bd-0ggy).
+#[derive(Default)]
+struct EventPasses {
+    last_empty_at: Option<Instant>,
+    /// Finished ones in a row. One that was cut short does not count, and the next
+    /// one goes on with its walk after the base interval.
+    consecutive_empty: u32,
+    cut_short: bool,
     /// Green and Yellow passes delete nothing that was in use in the last hours
     /// (`definite_floor_maintenance_idle_hours`), so what just changed can wait. A new
     /// folder directly in `/tmp` makes an event pass walk all of `/tmp`, and vmi1153651
     /// spent 88% of its scanning on 2,446 event passes in a day (bd-ira0).
-    changed_files_can_wait: bool,
+    can_wait: bool,
 }
 
 impl ScanBackoff {
@@ -297,11 +305,11 @@ impl ScanBackoff {
 
     fn count_empty(&mut self, timed_out: bool, walked_every_root: bool, now: Instant) {
         if self.from_events {
-            self.last_empty_event_pass_at = Some(now);
-            self.event_walk_cut_short = timed_out;
+            let passes = &mut self.event_passes;
+            passes.last_empty_at = Some(now);
+            passes.cut_short = timed_out;
             if !timed_out {
-                self.consecutive_empty_event_passes =
-                    self.consecutive_empty_event_passes.saturating_add(1);
+                passes.consecutive_empty = passes.consecutive_empty.saturating_add(1);
             }
         } else {
             record_empty_pass(
@@ -358,8 +366,8 @@ impl ScanBackoff {
                 &mut self.full_walk_inconclusive_empty,
                 &mut self.full_walk_last_empty_at,
             );
-            self.last_empty_event_pass_at = None;
-            self.consecutive_empty_event_passes = 0;
+            self.event_passes.last_empty_at = None;
+            self.event_passes.consecutive_empty = 0;
         } else if outcome == Some(false) {
             self.count_empty(false, self.pending_walked_every_root, now);
             if let Some(level) = self.last_pass_level {
@@ -393,8 +401,8 @@ impl ScanBackoff {
             self.full_walk_last_empty_at = None;
             self.full_walk_consecutive_empty = 0;
             self.full_walk_inconclusive_empty = 0;
-            self.last_empty_event_pass_at = None;
-            self.consecutive_empty_event_passes = 0;
+            self.event_passes.last_empty_at = None;
+            self.event_passes.consecutive_empty = 0;
         }
     }
 
@@ -420,7 +428,7 @@ impl ScanBackoff {
         }
         if from_events {
             let base = Duration::from_secs(interval_secs.max(1));
-            let last_empty = self.last_empty_at.max(self.last_empty_event_pass_at);
+            let last_empty = self.last_empty_at.max(self.event_passes.last_empty_at);
             if last_empty.is_some_and(|last| now.saturating_duration_since(last) < base) {
                 return true;
             }
@@ -431,7 +439,8 @@ impl ScanBackoff {
             if !walks_every_root {
                 let pause = self.event_pass_cooldown(interval_secs);
                 return self
-                    .last_empty_event_pass_at
+                    .event_passes
+                    .last_empty_at
                     .is_some_and(|last| now.saturating_duration_since(last) < pause);
             }
         }
@@ -459,9 +468,9 @@ impl ScanBackoff {
 
     /// How long the next pass started by file changes waits after one that found nothing.
     pub(super) fn event_pass_cooldown(&self, interval_secs: u64) -> Duration {
-        let empty = if self.changed_files_can_wait && !self.event_walk_cut_short {
-            self.consecutive_empty_event_passes
-                .min(EVENT_PASS_DOUBLINGS_END)
+        let passes = &self.event_passes;
+        let empty = if passes.can_wait && !passes.cut_short {
+            passes.consecutive_empty.min(EVENT_PASS_DOUBLINGS_END)
         } else {
             1
         };
