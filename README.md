@@ -2455,8 +2455,8 @@ notice.
 
 The log mentions such an alert, and a full disk that sbh may not clean, when it
 begins and at once when it gets worse. As long as nothing changes it is repeated
-after `special_locations.alert_interval_minutes` (15), then after twice as long
-each time, up to a day. It is over once the place has been fine for 15 minutes, so
+after `special_locations.alert_interval_minutes`, then after twice as long each
+time, up to a day. It is over once the place has been fine for that interval, so
 free space that hovers around a limit is one incident and not one per crossing.
 
 The registry asks the active Platform Abstraction Layer (PAL) for mount inventory. Linux reads `/proc/mounts`; macOS uses its PAL mount inventory from `statfs`/`getmntinfo` and APFS metadata. Fallback entries for `/tmp` and `/data/tmp` are added when they are not already covered. Operator-provided custom paths can override auto-discovered defaults. Duplicate paths are deduplicated, with later entries taking precedence.
@@ -2738,10 +2738,10 @@ spamming Notification Center.
 
 **Forecasts are not sent unless you ask for them** (`forecasts = true`). They say
 that a disk or a special folder which still has room will be full soon, and on
-machines that build all day most of them come to nothing: 648 in one day on eight
-servers, on which three disks filled up. The daemon acts on its forecasts either
-way, `sbh status` shows them, and you are told when free space really falls below
-a threshold.
+machines that build all day most of them come to nothing: several hundred in one
+day on eight servers, where three disks filled up. The daemon acts on its
+forecasts either way, `sbh status` shows them, and you are told when free space
+really falls below a threshold.
 
 **Severity levels (ordered):** Info, Warning, Orange, Red, Critical. Each channel only dispatches events at or above its configured `min_level`.
 
@@ -2891,7 +2891,7 @@ the duration of an individual filesystem call.
 
 Most of the index is folders that must stay, usually because of a `Cargo.toml` or
 `.git` in them. Such a veto refuses what lies above or below it. Above
-<!-- claim:constants.scanner.LIVE_RECORD_LIMIT -->100000<!-- /claim --> entries, about 150 MB, the
+<!-- claim:constants.scanner.LIVE_RECORD_LIMIT -->100000<!-- /claim --> entries, to save memory, the
 index gives up those that touch no folder sbh has ever scored. Every folder it has
 scored keeps all vetoes around it, also while the folder itself must stay. In a
 folder scored for the first time later, sbh looks for vetoes then, as it does with
@@ -2899,7 +2899,7 @@ an empty index.
 
 What feeds the index is platform-specific, and the daemon says which at startup (`scanner_events: backend=... complete=... reason=...` in the activity log, `sbh scan --json` capability fields):
 
-- **Linux:** recursive `inotify` watches over the configured roots, planned against `scanner.event_watch_budget` (<!-- claim:constants.scanner.event_watch_budget -->8192<!-- /claim --> by default). Every root and every depth-1 directory always gets a watch; the rest of the budget goes to the most active directories, ranked by a per-directory event-rate EWMA with a directory-mtime prior for subtrees that have never been watched. Directories left without a watch under a watched parent form the *frontier*: they are reconciled as their own scan paths (never the whole root, unless a root has more than 256 of them) and afterwards rely on the maintenance pass. While the plan is incomplete the daemon re-plans every 15 minutes from the observed rates, restarting the watches without losing events. A change under a project resolves to that project directory (the depth-1 directory below the configured root) as the scan path; the root itself is used when the change is at the root, when that directory is an artifact tree, or when more than 64 projects are dirty at once. The scanner polls the event source every 2 seconds while idle and runs the scoped pass itself at Green or Yellow (`reason=event` in `scan_complete`), so a new `target/` is seen within seconds instead of at the next maintenance walk. It waits `min_rescan_interval_secs` after a pass that found nothing, and after more of them in a row up to eight times as long (12 minutes by default): what has just changed is not deleted at Green or Yellow before `scoring.definite_floor_maintenance_idle_hours`. With 0 there the wait stays the same, and a walk that was cut short always goes on after the first wait. An inotify queue overflow reconciles everything once and then backs off: overflows inside the backoff window (30 s, doubling per consecutive overflow up to 30 min) are coalesced into one deferred reconciliation. The activity log carries `frontier_dirs`, `overflows`, `backoff_secs` and `replans`, and `scan_complete` details carry `event_overflows` and `event_watch_replans`. `fanotify` is **not implemented**: the crate forbids `unsafe`, the safe wrapper available to it does not report file handles (`FAN_REPORT_FID`), and filesystem-wide marks need `CAP_SYS_ADMIN`, which a user-scope service does not have. The capability probe reports it as deferred.
+- **Linux:** recursive `inotify` watches over the configured roots, planned against `scanner.event_watch_budget` (<!-- claim:constants.scanner.event_watch_budget -->8192<!-- /claim --> by default). Every root and every depth-1 directory always gets a watch; the rest of the budget goes to the most active directories, ranked by a per-directory event-rate EWMA with a directory-mtime prior for subtrees that have never been watched. Directories left without a watch under a watched parent form the *frontier*: they are reconciled as their own scan paths (never the whole root, unless a root has more than 256 of them) and afterwards rely on the maintenance pass. While the plan is incomplete the daemon re-plans every 15 minutes from the observed rates, restarting the watches without losing events. A change under a project resolves to that project directory (the depth-1 directory below the configured root) as the scan path; the root itself is used when the change is at the root, when that directory is an artifact tree, or when more than 64 projects are dirty at once. The scanner polls the event source every 2 seconds while idle and runs the scoped pass itself at Green or Yellow (`reason=event` in `scan_complete`), so a new `target/` is seen within seconds instead of at the next maintenance walk. It waits `min_rescan_interval_secs` after a pass that found nothing, and after more of them in a row up to eight times as long: what has just changed is not deleted at Green or Yellow before `scoring.definite_floor_maintenance_idle_hours`. With that set to zero the wait stays the same, and a walk that was cut short always goes on after the first wait. An inotify queue overflow reconciles everything once and then backs off: overflows inside the backoff window (30 s, doubling per consecutive overflow up to 30 min) are coalesced into one deferred reconciliation. The activity log carries `frontier_dirs`, `overflows`, `backoff_secs` and `replans`, and `scan_complete` details carry `event_overflows` and `event_watch_replans`. `fanotify` is **not implemented**: the crate forbids `unsafe`, the safe wrapper available to it does not report file handles (`FAN_REPORT_FID`), and filesystem-wide marks need `CAP_SYS_ADMIN`, which a user-scope service does not have. The capability probe reports it as deferred.
 - **macOS:** a recursive FSEvents stream over the configured roots (`crates/sbh_mach` owns the native stream behind safe wrappers; `src/scanner/events/fsevents.rs` translates paths and invalidates the scanner view). Startup and every replan mark the roots dirty, so the first pass after a daemon start reconciles instead of replaying the candidate index; a dropped or overflowing stream forces a full reconciliation. `scanner.event_source = "reconciliation-only"` turns it off.
 - **Everything else:** reconciliation only; the bound on staleness is the maintenance cadence (`pressure.maintenance_interval_secs`) plus the pressure-driven passes.
 
