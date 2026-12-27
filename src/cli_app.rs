@@ -34505,6 +34505,13 @@ daemon_rss_hard_limit_bytes = 524288000 # raised once already
                     .and_then(|c| c.strip_suffix('`')),
                 cells.get(1).map(|c| c.trim_matches('`')),
             ) else {
+                assert!(
+                    !line.starts_with('|')
+                        || line.starts_with("| Key |")
+                        || line.starts_with("|--")
+                        || line.starts_with("| --"),
+                    "a row this test cannot read: {line}"
+                );
                 continue;
             };
             assert!(
@@ -34529,7 +34536,7 @@ daemon_rss_hard_limit_bytes = 524288000 # raised once already
             );
             checked += 1;
         }
-        assert!(checked >= 40, "only {checked} rows of CONFIG.md were read");
+        assert_ne!(checked, 0, "no row of CONFIG.md was read");
 
         let installer = include_str!("../scripts/install.sh");
         let built_in = installer
