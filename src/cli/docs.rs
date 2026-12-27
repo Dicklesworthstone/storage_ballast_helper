@@ -2047,6 +2047,20 @@ fn daemon_constants() -> Vec<ConstantDoc> {
         ),
         constant(
             "daemon",
+            "STARVED_AFTER_MINUTES",
+            crate::daemon::cpu_budget::STARVED_AFTER.as_secs() / 60,
+            "Longest the CPU budget may keep an Orange or worse host without a scan pass",
+            "src/daemon/cpu_budget.rs",
+        ),
+        constant(
+            "daemon",
+            "STARVED_PASS_SECS",
+            crate::daemon::cpu_budget::STARVED_PASS_SECS,
+            "Most CPU-seconds a pass started that way may use",
+            "src/daemon/cpu_budget.rs",
+        ),
+        constant(
+            "daemon",
             "TARGET_TIER_PASS_MINUTES",
             crate::daemon::target_tier::PASS_INTERVAL.as_secs() / 60,
             "Shortest gap between two target-only passes",
