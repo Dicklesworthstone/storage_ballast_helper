@@ -3117,3 +3117,96 @@ fn install_script_never_downgrades_the_service_unasked() {
     let (service, _, text) = install_over_a_service_reporting("9.9.10", Some("v9.9.9"));
     assert_eq!(service, payload, "a pinned --version downgrades: {text}");
 }
+
+/// scripts/install.sh gives Claude Code and Codex the skill of the release
+/// (bd-7nde), and its built-in text when the archive does not match its
+/// checksum. A stub `curl` serves both files; the archive is this checkout's
+/// skill, packed the way the release packager does it.
+#[cfg(target_os = "linux")]
+#[test]
+fn install_script_unpacks_the_release_skill_only_when_its_checksum_matches() {
+    use std::process::Command;
+
+    let install = |checksum_matches: bool| {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let release = root.join("release");
+        std::fs::create_dir_all(root.join("units")).unwrap();
+        std::fs::create_dir_all(&release).unwrap();
+        std::fs::write(release.join("sbh"), "#!/bin/sh\necho 'sbh 9.9.9'\n").unwrap();
+        let skills = Path::new(env!("CARGO_MANIFEST_DIR")).join(".claude/skills");
+        for (archive, from) in [
+            ("artifact.tar.xz", release.as_path()),
+            ("skill.tar.gz", &skills),
+        ] {
+            let packed = Command::new("tar")
+                .arg("-caf")
+                .arg(release.join(archive))
+                .arg("-C")
+                .arg(from)
+                .arg("sbh")
+                .status()
+                .unwrap();
+            assert!(packed.success());
+            let mut digest = hex_lower(Sha256::digest(
+                std::fs::read(release.join(archive)).unwrap(),
+            ));
+            if archive == "skill.tar.gz" && !checksum_matches {
+                digest = "0".repeat(64);
+            }
+            std::fs::write(
+                release.join(format!("{archive}.sha256")),
+                format!("{digest}  {archive}\n"),
+            )
+            .unwrap();
+        }
+
+        let curl = root.join("stubs/curl");
+        std::fs::create_dir_all(curl.parent().unwrap()).unwrap();
+        std::fs::write(
+            &curl,
+            format!(
+                "#!/bin/sh\nout=/dev/stdout\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    \
+                 -o|--output) out=$2; shift ;;\n    http*|file*) name=${{1##*/}} ;;\n  esac\n  \
+                 shift\ndone\n[ -f '{0}'/\"$name\" ] || exit 22\ncat '{0}'/\"$name\" > \"$out\"\n",
+                release.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let output = Command::new("bash")
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/install.sh"))
+            .args(["--user", "--no-color"])
+            .env("HOME", root.join("home"))
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", root.join("stubs").display()),
+            )
+            .env("SBH_TEST_MODE", "1")
+            .env("SBH_SYSTEMD_UNIT_DIR", root.join("units"))
+            .env("SBH_INSTALLER_ASSET_URL", "file:///artifact.tar.xz")
+            .env(
+                "SBH_INSTALLER_CHECKSUM_URL",
+                "file:///artifact.tar.xz.sha256",
+            )
+            .output()
+            .unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.status.success(), "{text}");
+        [".claude", ".codex"].map(|agent| {
+            let installed = root.join("home").join(agent).join("skills/sbh");
+            let main = std::fs::read_to_string(installed.join("SKILL.md"))
+                .unwrap_or_else(|error| panic!("{agent}: {error}: {text}"));
+            assert!(main.contains("name: sbh"), "{agent}: {main}");
+            installed.join("assets/config-template.toml").is_file()
+        })
+    };
+
+    assert_eq!(install(true), [true, true], "the full skill");
+    assert_eq!(install(false), [false, false], "the built-in text only");
+}
