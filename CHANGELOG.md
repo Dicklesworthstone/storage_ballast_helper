@@ -23,6 +23,26 @@ Versions with published GitHub Release assets are marked **[release]**. Versions
   server these searches took 88% of the scanning time. The pause now doubles up
   to 12 minutes as long as they find nothing. A search that was cut short still
   goes on after 90 seconds, and Orange and above are as before.
+- **An alert that stays the same is repeated less and less often** (bd-8k8v). A
+  full disk that sbh may not clean was logged and sent every 15 minutes, for
+  weeks. `/tmp` or `/data/tmp` close to its limit was logged each time free space
+  crossed it, on one server 160 times in two days. The first repeat still comes
+  after 15 minutes, then the pause doubles up to a day. A place that is fine for
+  less than 15 minutes has not recovered. New and worse alerts still come at once.
+  Of 5,614 such lines on 18 servers in two days, 1,073 would be left.
+
+### Fixed
+
+- **The daemon no longer uses more and more memory on big servers** (bd-hdmt).
+  It remembered every source folder it had walked past. On one server that made
+  319,310 entries and 647 MB, and above 512 MB the daemon looks at the disks only
+  once a minute. Above 100,000 entries it now forgets the folders that must stay
+  and touch nothing it has ever considered for deletion. Around everything it has
+  considered it still knows each folder that must stay.
+- **What sbh knows about scanned folders is saved again on big servers**
+  (bd-nbmv). Above 100,000 entries every save failed, on four servers for 60
+  hours, and a restart began with old knowledge. The saved file now leaves out the
+  same folders at any size. On that server 4,937 of 87,294 entries stay.
 
 ## v0.9.12 **[release]**
 

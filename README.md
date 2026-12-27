@@ -2453,6 +2453,12 @@ fullness threshold is crossed, without adding cleanup roots or releasing disk
 ballast. It is logged, and with `notifications.forecasts = true` also sent as a
 notice.
 
+The log mentions such an alert, and a full disk that sbh may not clean, when it
+begins and at once when it gets worse. As long as nothing changes it is repeated
+after `special_locations.alert_interval_minutes` (15), then after twice as long
+each time, up to a day. It is over once the place has been fine for 15 minutes, so
+free space that hovers around a limit is one incident and not one per crossing.
+
 The registry asks the active Platform Abstraction Layer (PAL) for mount inventory. Linux reads `/proc/mounts`; macOS uses its PAL mount inventory from `statfs`/`getmntinfo` and APFS metadata. Fallback entries for `/tmp` and `/data/tmp` are added when they are not already covered. Operator-provided custom paths can override auto-discovered defaults. Duplicate paths are deduplicated, with later entries taking precedence.
 
 #### Swap-Thrash Detection
@@ -2883,6 +2889,14 @@ their safety relationships and require fresh scoring before replay if promoted.
 The probe budget bounds maintenance work, not the total size of a live index or
 the duration of an individual filesystem call.
 
+Most of the index is folders that must stay, usually because of a `Cargo.toml` or
+`.git` in them. Such a veto refuses what lies above or below it. Above
+<!-- claim:constants.scanner.LIVE_RECORD_LIMIT -->100000<!-- /claim --> entries, about 150 MB, the
+index gives up those that touch no folder sbh has ever scored. Every folder it has
+scored keeps all vetoes around it, also while the folder itself must stay. In a
+folder scored for the first time later, sbh looks for vetoes then, as it does with
+an empty index.
+
 What feeds the index is platform-specific, and the daemon says which at startup (`scanner_events: backend=... complete=... reason=...` in the activity log, `sbh scan --json` capability fields):
 
 - **Linux:** recursive `inotify` watches over the configured roots, planned against `scanner.event_watch_budget` (<!-- claim:constants.scanner.event_watch_budget -->8192<!-- /claim --> by default). Every root and every depth-1 directory always gets a watch; the rest of the budget goes to the most active directories, ranked by a per-directory event-rate EWMA with a directory-mtime prior for subtrees that have never been watched. Directories left without a watch under a watched parent form the *frontier*: they are reconciled as their own scan paths (never the whole root, unless a root has more than 256 of them) and afterwards rely on the maintenance pass. While the plan is incomplete the daemon re-plans every 15 minutes from the observed rates, restarting the watches without losing events. A change under a project resolves to that project directory (the depth-1 directory below the configured root) as the scan path; the root itself is used when the change is at the root, when that directory is an artifact tree, or when more than 64 projects are dirty at once. The scanner polls the event source every 2 seconds while idle and runs the scoped pass itself at Green or Yellow (`reason=event` in `scan_complete`), so a new `target/` is seen within seconds instead of at the next maintenance walk. It waits `min_rescan_interval_secs` after a pass that found nothing, and after more of them in a row up to eight times as long (12 minutes by default): what has just changed is not deleted at Green or Yellow before `scoring.definite_floor_maintenance_idle_hours`. With 0 there the wait stays the same, and a walk that was cut short always goes on after the first wait. An inotify queue overflow reconciles everything once and then backs off: overflows inside the backoff window (30 s, doubling per consecutive overflow up to 30 min) are coalesced into one deferred reconciliation. The activity log carries `frontier_dirs`, `overflows`, `backoff_secs` and `replans`, and `scan_complete` details carry `event_overflows` and `event_watch_replans`. `fanotify` is **not implemented**: the crate forbids `unsafe`, the safe wrapper available to it does not report file handles (`FAN_REPORT_FID`), and filesystem-wide marks need `CAP_SYS_ADMIN`, which a user-scope service does not have. The capability probe reports it as deferred.
@@ -2912,7 +2926,7 @@ sbh scan --ab /data/projects --top 200 --json --out ab.json   # artifact JSON
 
 Compare `scanned_entries`, `process_cpu_micros`, candidates, hard vetoes, and the `only_in_v1` / `only_in_v2` sets; v2 promotion requires `v2_candidates_vetoed_by_v1` to be empty.
 
-The v2 checkpoint contains a version, root/config fingerprint, event generation, serialized candidate records, and a SHA-256 integrity hash. If it is missing, stale, or corrupt, v2 rebuilds conservatively through bounded reconciliation rather than trusting stale state.
+The v2 checkpoint contains a version, root/config fingerprint, event generation, the records of all folders sbh has scored with the vetoes that touch one of them, and a SHA-256 integrity hash. Other vetoes refuse nothing and are left out. If it is missing, stale, or corrupt, v2 rebuilds conservatively through bounded reconciliation rather than trusting stale state.
 
 Source: `src/scanner/index.rs`; legacy Merkle implementation: `src/scanner/merkle.rs`
 

@@ -5010,7 +5010,7 @@ pub struct MonitoringDaemon {
     reclaim_alerts: AlertThrottle,
     /// Successfully enqueued reclaim-unavailable alerts, separate from log
     /// cadence so rejected alerts and full-level escalations remain eligible.
-    last_reclaim_notify: HashMap<PathBuf, (PressureLevel, Instant)>,
+    reclaim_notices: AlertThrottle<PressureLevel>,
     /// Watchable volumes no scanner root covers, with their last level
     /// (`coverage`), re-measured every `UNCOVERED_REFRESH_INTERVAL`. They
     /// feed only the ReclaimUnavailable alert, never policy.
@@ -7691,7 +7691,7 @@ impl MonitoringDaemon {
             policy_transitions_seen: 0,
             floor_limited: HashSet::new(),
             reclaim_alerts: AlertThrottle::default(),
-            last_reclaim_notify: HashMap::new(),
+            reclaim_notices: AlertThrottle::default(),
             uncovered_levels: HashMap::new(),
             uncovered_unknown: HashSet::new(),
             uncovered_tracker: UncoveredMountTracker::default(),
@@ -11516,7 +11516,7 @@ impl MonitoringDaemon {
             self.emergency_mounts.remove(mount);
             self.last_forecast_log.remove(mount);
             self.last_scan_admission.remove(mount);
-            self.last_reclaim_notify.remove(mount);
+            self.reclaim_notices.forget(mount);
             self.attribution_reported.remove(mount);
             self.attribution_pressured_since.remove(mount);
             self.floor_limited.remove(mount);
@@ -13049,11 +13049,10 @@ impl MonitoringDaemon {
         for mount in snapshot.retired {
             // Ownership changed or the filesystem is now covered. Its old
             // acknowledgement must not silence a new device at this path.
-            self.last_reclaim_notify.remove(&mount);
+            self.reclaim_notices.forget(&mount);
             self.notification_manager
                 .forget_pending("reclaim_unavailable", &mount.to_string_lossy());
-            self.reclaim_alerts
-                .should_emit(&mount, SpecialAlert::None, now, Duration::ZERO);
+            self.reclaim_alerts.forget(&mount);
         }
         self.uncovered_levels = snapshot.levels;
         self.uncovered_unknown = snapshot.unknown;
@@ -13084,13 +13083,6 @@ impl MonitoringDaemon {
         self.refresh_uncovered_levels(now);
         let unprotected = self.uncovered_levels.clone();
         let mounts: Vec<_> = unprotected.keys().cloned().collect();
-        self.last_reclaim_notify.retain(|mount, _| {
-            !unprotected.contains_key(mount)
-                || self.uncovered_unknown.contains(mount)
-                || unprotected
-                    .get(mount)
-                    .is_some_and(|level| *level != PressureLevel::Green)
-        });
         self.emit_reclaim_unavailable_on_mounts(&unprotected, mounts, now);
     }
 
@@ -13099,18 +13091,18 @@ impl MonitoringDaemon {
         unprotected: &HashMap<PathBuf, PressureLevel>,
         now: Instant,
     ) {
-        let mounts = self
+        let mounts: Vec<_> = self
             .mount_controllers
             .keys()
             .chain(self.uncovered_levels.keys())
             .cloned()
             .collect();
-        self.last_reclaim_notify.retain(|mount, _| {
-            self.uncovered_unknown.contains(mount)
-                || unprotected
-                    .get(mount)
-                    .is_some_and(|level| *level != PressureLevel::Green)
-        });
+        // What sbh no longer watches is no incident any more.
+        let watched = |mount: &Path| {
+            self.uncovered_unknown.contains(mount) || mounts.iter().any(|known| known == mount)
+        };
+        self.reclaim_notices.retain(watched);
+        self.reclaim_alerts.retain(watched);
         self.emit_reclaim_unavailable_on_mounts(unprotected, mounts, now);
     }
 
@@ -13183,6 +13175,7 @@ impl MonitoringDaemon {
                 .reclaim_alerts
                 .should_emit(&mount, severity, now, interval);
             let Some(level) = level else {
+                self.reclaim_notices.over(&mount, now, interval);
                 self.notification_manager
                     .forget_pending("reclaim_unavailable", &mount.to_string_lossy());
                 if emit {
@@ -13195,12 +13188,7 @@ impl MonitoringDaemon {
                 }
                 continue;
             };
-            let should_notify =
-                self.last_reclaim_notify
-                    .get(&mount)
-                    .is_none_or(|(previous, at)| {
-                        level > *previous || now.saturating_duration_since(*at) >= interval
-                    });
+            let should_notify = self.reclaim_notices.due(&mount, level, now, interval);
             if !emit && !should_notify {
                 continue;
             }
@@ -13230,7 +13218,7 @@ impl MonitoringDaemon {
                 // A rejected first alert, escalation or reminder remains due
                 // on the next tick without duplicating its activity-log event.
                 // Keep the accepted high-water level through brief oscillations.
-                self.last_reclaim_notify.insert(mount, (level, now));
+                self.reclaim_notices.reported(&mount, level, now);
             }
         }
     }
@@ -14623,7 +14611,7 @@ impl MonitoringDaemon {
         }
         self.pressure_notifications.rearm_notifications();
         self.quota_notifications.rearm_notifications();
-        self.last_reclaim_notify.clear();
+        self.reclaim_notices.clear();
         for notification in self.recovery_notifications.values_mut() {
             notification.accepted = false;
         }
@@ -41481,13 +41469,13 @@ mod tests {
             notify_config.enabled = enabled;
             daemon.notification_manager.update_config(&notify_config);
             unprotected.insert(mount.clone(), level);
-            let previously_accepted = daemon.last_reclaim_notify.get(&mount).copied();
+            let previously_accepted = daemon.reclaim_notices.last_report(&mount);
             for _ in 0..2 {
                 daemon.emit_reclaim_unavailable(&unprotected, now + Duration::from_secs(seconds));
             }
             if !enabled {
                 assert_eq!(
-                    daemon.last_reclaim_notify.get(&mount).copied(),
+                    daemon.reclaim_notices.last_report(&mount),
                     previously_accepted
                 );
             }
@@ -41510,30 +41498,33 @@ mod tests {
         daemon.emit_reclaim_unavailable(&unprotected, reminder);
         daemon.emit_reclaim_unavailable(&unprotected, reminder);
         assert_eq!(
-            daemon.last_reclaim_notify[&mount],
-            (PressureLevel::Critical, now + Duration::from_secs(10))
+            daemon.reclaim_notices.last_report(&mount),
+            Some((PressureLevel::Critical, now + Duration::from_secs(10), 0))
         );
         notify_config.enabled = true;
         daemon.notification_manager.update_config(&notify_config);
         daemon.emit_reclaim_unavailable(&unprotected, reminder + Duration::from_secs(1));
         daemon.emit_reclaim_unavailable(&unprotected, reminder + Duration::from_secs(2));
 
-        // Recovery and monitoring removal end the episode; neither produces
-        // a bogus "reclaim unavailable at green" notification.
+        // A lasting recovery and monitoring removal end the episode; neither
+        // produces a bogus "reclaim unavailable at green" notification.
         unprotected.insert(mount.clone(), PressureLevel::Green);
         daemon.emit_reclaim_unavailable(&unprotected, reminder + Duration::from_secs(3));
-        assert!(!daemon.last_reclaim_notify.contains_key(&mount));
+        assert!(daemon.reclaim_notices.last_report(&mount).is_some());
+        let recovered = reminder + interval + Duration::from_secs(3);
+        daemon.emit_reclaim_unavailable(&unprotected, recovered);
+        assert!(daemon.reclaim_notices.last_report(&mount).is_none());
         unprotected.insert(mount.clone(), PressureLevel::Yellow);
-        daemon.emit_reclaim_unavailable(&unprotected, reminder + Duration::from_secs(4));
+        daemon.emit_reclaim_unavailable(&unprotected, recovered + Duration::from_secs(1));
         daemon.uncovered_levels.remove(&mount);
         unprotected.clear();
-        daemon.emit_reclaim_unavailable(&unprotected, reminder + Duration::from_secs(5));
-        assert!(daemon.last_reclaim_notify.is_empty());
+        daemon.emit_reclaim_unavailable(&unprotected, recovered + Duration::from_secs(2));
+        assert!(daemon.reclaim_notices.last_report(&mount).is_none());
         daemon
             .uncovered_levels
             .insert(mount.clone(), PressureLevel::Yellow);
         unprotected.insert(mount.clone(), PressureLevel::Yellow);
-        daemon.emit_reclaim_unavailable(&unprotected, reminder + Duration::from_secs(6));
+        daemon.emit_reclaim_unavailable(&unprotected, recovered + Duration::from_secs(3));
         assert!(daemon.notification_manager.drain(Duration::from_secs(2)));
         let delivered: Vec<Value> = std::fs::read_to_string(&notifications)
             .unwrap()
@@ -41565,8 +41556,8 @@ mod tests {
             logs.iter()
                 .filter(|event| event["error_code"] == "SBH-2006")
                 .count(),
-            4,
-            "retries and full-level escalations retain the original observation/log cadence: {logs:?}"
+            5,
+            "retries and full-level escalations add no log lines of their own: {logs:?}"
         );
         assert_eq!(
             logs.iter()
@@ -41577,6 +41568,59 @@ mod tests {
             1,
             "recovery is logged once: {logs:?}"
         );
+    }
+
+    /// A disk that sbh may not clean and nobody empties: 672 warnings and as many
+    /// notifications a week, one of each every 15 minutes.
+    #[cfg(unix)]
+    #[test]
+    fn a_disk_that_stays_full_is_mentioned_ever_less_often_and_a_worse_one_at_once() {
+        use crate::daemon::notifications::{FileConfig, NotificationConfig};
+
+        let mut fixture = RegretDaemonFixture::new();
+        let notifications = fixture.directory.path().join("week.jsonl");
+        let daemon = &mut fixture.daemon;
+        let mount = PathBuf::from("/backup");
+        daemon.notification_manager = NotificationManager::from_config(&NotificationConfig {
+            channels: vec!["file".into()],
+            min_notify_interval_secs: 0,
+            urgent_notify_interval_secs: 0,
+            file: FileConfig {
+                path: notifications.clone(),
+            },
+            ..NotificationConfig::default()
+        });
+        let start = Instant::now();
+        let sent = |daemon: &mut MonitoringDaemon, level, minutes: std::ops::Range<u64>| {
+            let unprotected = HashMap::from([(mount.clone(), level)]);
+            daemon.uncovered_levels = unprotected.clone();
+            let before = std::fs::read_to_string(&notifications).unwrap_or_default();
+            for minute in minutes.step_by(5) {
+                daemon.emit_reclaim_unavailable(&unprotected, start + Duration::from_mins(minute));
+            }
+            assert!(daemon.notification_manager.drain(Duration::from_secs(5)));
+            let after = std::fs::read_to_string(&notifications).unwrap_or_default();
+            after.lines().count() - before.lines().count()
+        };
+        let week = 7 * 24 * 60;
+        // After 0, 15 and 45 minutes, 1:45, 3:45, 7:45, 15:45 and 31:45 hours, then daily.
+        assert_eq!(sent(daemon, PressureLevel::Yellow, 0..week), 13);
+        // It gets worse: at once, and again after 15 minutes.
+        assert_eq!(sent(daemon, PressureLevel::Critical, week..week + 20), 2);
+        // Five better minutes are no recovery, so its return is no news.
+        assert_eq!(sent(daemon, PressureLevel::Green, week + 20..week + 25), 0);
+        assert_eq!(
+            sent(daemon, PressureLevel::Critical, week + 25..week + 45),
+            0
+        );
+        // Someone empties it, and it fills up again.
+        assert_eq!(sent(daemon, PressureLevel::Green, week + 45..week + 65), 0);
+        assert_eq!(sent(daemon, PressureLevel::Yellow, week + 65..week + 85), 2);
+
+        fixture.flush_logger();
+        let log = std::fs::read_to_string(fixture.directory.path().join("activity.jsonl")).unwrap();
+        let warnings = log.lines().filter(|line| line.contains("SBH-2006")).count();
+        assert_eq!(warnings, 13 + 2 + 2);
     }
 
     #[cfg(unix)]
@@ -41606,14 +41650,15 @@ mod tests {
         let mut unprotected = daemon.uncovered_levels.clone();
         let now = Instant::now();
         daemon.emit_reclaim_unavailable(&unprotected, now);
-        let accepted = daemon.last_reclaim_notify[&mount];
+        let accepted = daemon.reclaim_notices.last_report(&mount);
+        assert!(accepted.is_some());
 
         daemon.uncovered_unknown.insert(mount.clone());
         daemon.emit_reclaim_unavailable(&HashMap::new(), now + Duration::from_secs(1));
-        assert_eq!(daemon.last_reclaim_notify[&mount], accepted);
+        assert_eq!(daemon.reclaim_notices.last_report(&mount), accepted);
         daemon.uncovered_unknown.clear();
         daemon.emit_reclaim_unavailable(&unprotected, now + Duration::from_secs(2));
-        assert_eq!(daemon.last_reclaim_notify[&mount], accepted);
+        assert_eq!(daemon.reclaim_notices.last_report(&mount), accepted);
         assert!(daemon.notification_manager.drain(Duration::from_secs(2)));
         assert_eq!(
             std::fs::read_to_string(&notifications)
@@ -41629,7 +41674,7 @@ mod tests {
             + Duration::from_secs(3);
         daemon.uncovered_unknown.insert(mount.clone());
         daemon.emit_reclaim_unavailable_on_mounts(&unprotected, vec![mount.clone()], reminder);
-        assert_eq!(daemon.last_reclaim_notify[&mount], accepted);
+        assert_eq!(daemon.reclaim_notices.last_report(&mount), accepted);
         assert!(daemon.notification_manager.drain(Duration::from_secs(2)));
         assert_eq!(
             std::fs::read_to_string(&notifications)
@@ -41658,8 +41703,13 @@ mod tests {
 
         unprotected.insert(mount.clone(), PressureLevel::Green);
         daemon.uncovered_levels = unprotected.clone();
-        daemon.emit_reclaim_unavailable(&unprotected, reminder + Duration::from_secs(3));
-        assert!(!daemon.last_reclaim_notify.contains_key(&mount));
+        let interval = Duration::from_mins(daemon.config.special_locations.alert_interval_minutes);
+        for healthy in [Duration::ZERO, interval] {
+            assert!(daemon.reclaim_notices.last_report(&mount).is_some());
+            let seen = reminder + Duration::from_secs(3) + healthy;
+            daemon.emit_reclaim_unavailable(&unprotected, seen);
+        }
+        assert!(daemon.reclaim_notices.last_report(&mount).is_none());
         fixture.flush_logger();
         let logs =
             std::fs::read_to_string(fixture.directory.path().join("activity.jsonl")).unwrap();

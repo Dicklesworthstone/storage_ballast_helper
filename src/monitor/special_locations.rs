@@ -566,21 +566,119 @@ impl HorizonRule {
     }
 }
 
-/// One alert per location per interval; a change of severity is reported
-/// at once.
-#[derive(Debug, Default)]
-pub struct AlertThrottle {
-    last: HashMap<PathBuf, (SpecialAlert, Instant)>,
+/// The longest pause between two reminders of the same unchanged condition.
+const LONGEST_REMINDER_PAUSE: Duration = Duration::from_hours(24);
+
+/// How long an unchanged condition stays quiet after `reminders` repeats: it
+/// doubles from `interval` up to a day.
+fn reminder_pause(interval: Duration, reminders: u32) -> Duration {
+    interval
+        .saturating_mul(1 << reminders.min(16))
+        .min(LONGEST_REMINDER_PAUSE.max(interval))
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Incident<S> {
+    /// The severity of the last report.
+    severity: S,
+    reported_at: Instant,
+    /// Reports since then that said nothing new.
+    reminders: u32,
+    last_seen: Instant,
+}
+
+/// Paces the reports about one condition per location.
+///
+/// The first one and a higher severity are due at once, the same again after
+/// [`reminder_pause`]. The incident is over once the location has been fine for
+/// a whole interval.
+///
+/// A disk that stayed full was reported every 15 minutes, and one hovering
+/// around its limit at each crossing. That was 5,614 log lines in two days on
+/// 18 servers (2026-12-26), of which these rules keep 1,073.
+#[derive(Debug)]
+pub struct AlertThrottle<S = SpecialAlert> {
+    incidents: HashMap<PathBuf, Incident<S>>,
+}
+
+impl<S> Default for AlertThrottle<S> {
+    fn default() -> Self {
+        Self {
+            incidents: HashMap::new(),
+        }
+    }
+}
+
+impl<S: Copy + Ord> AlertThrottle<S> {
+    pub(crate) fn forget(&mut self, path: &Path) {
+        self.incidents.remove(path);
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.incidents.clear();
+    }
+
+    pub(crate) fn retain(&mut self, watched: impl Fn(&Path) -> bool) {
+        self.incidents.retain(|path, _| watched(path));
+    }
+
+    /// The condition is there now: is it due for a report? It stays due until
+    /// [`reported`](Self::reported) says that one went out.
+    pub(crate) fn due(
+        &mut self,
+        path: &Path,
+        severity: S,
+        now: Instant,
+        interval: Duration,
+    ) -> bool {
+        self.incidents.get_mut(path).is_none_or(|incident| {
+            incident.last_seen = now;
+            severity > incident.severity
+                || now.saturating_duration_since(incident.reported_at)
+                    >= reminder_pause(interval, incident.reminders)
+        })
+    }
+
+    pub(crate) fn reported(&mut self, path: &Path, severity: S, now: Instant) {
+        let reminders = self
+            .incidents
+            .get(path)
+            .filter(|incident| severity <= incident.severity)
+            .map_or(0, |incident| incident.reminders.saturating_add(1));
+        self.incidents.insert(
+            path.to_path_buf(),
+            Incident {
+                severity,
+                reported_at: now,
+                reminders,
+                last_seen: now,
+            },
+        );
+    }
+
+    /// The location is fine now: has it been for a whole `interval`? True once.
+    pub(crate) fn over(&mut self, path: &Path, now: Instant, interval: Duration) -> bool {
+        let over = self
+            .incidents
+            .get(path)
+            .is_some_and(|incident| now.saturating_duration_since(incident.last_seen) >= interval);
+        if over {
+            self.forget(path);
+        }
+        over
+    }
+
+    /// Severity, time and number of the last reminder.
+    #[cfg(test)]
+    pub(crate) fn last_report(&self, path: &Path) -> Option<(S, Instant, u32)> {
+        let incident = self.incidents.get(path)?;
+        Some((incident.severity, incident.reported_at, incident.reminders))
+    }
 }
 
 impl AlertThrottle {
-    pub(crate) fn forget(&mut self, path: &Path) {
-        self.last.remove(path);
-    }
-
-    /// Whether an alert of `severity` for `path` should be emitted now.
-    /// `SpecialAlert::None` clears the location (the recovery is reported
-    /// once) and never repeats.
+    /// Whether to say something about `path` now, given its current severity.
+    /// `SpecialAlert::None` is reported once, when the incident is over.
     pub fn should_emit(
         &mut self,
         path: &Path,
@@ -588,23 +686,14 @@ impl AlertThrottle {
         now: Instant,
         interval: Duration,
     ) -> bool {
-        let previous = self.last.get(path).copied();
-        let emit = match previous {
-            None => severity != SpecialAlert::None,
-            Some((last_severity, at)) => {
-                last_severity != severity
-                    || (severity != SpecialAlert::None
-                        && now.saturating_duration_since(at) >= interval)
-            }
-        };
-        if emit {
-            if severity == SpecialAlert::None {
-                self.last.remove(path);
-            } else {
-                self.last.insert(path.to_path_buf(), (severity, now));
-            }
+        if severity == SpecialAlert::None {
+            return self.over(path, now, interval);
         }
-        emit
+        let due = self.due(path, severity, now, interval);
+        if due {
+            self.reported(path, severity, now);
+        }
+        due
     }
 }
 
@@ -1147,6 +1236,7 @@ mod rate_tests {
 mod horizon_tests {
     use super::{
         AlertThrottle, HorizonRule, SpecialAlert, SpecialKind, SpecialLocation, horizon_secs,
+        reminder_pause,
     };
     use crate::platform::pal::FsStats;
     use std::path::{Path, PathBuf};
@@ -1303,7 +1393,7 @@ mod horizon_tests {
     }
 
     #[test]
-    fn throttle_reports_changes_at_once_and_repeats_once_per_interval() {
+    fn throttle_reports_changes_at_once_and_doubles_the_pause_between_repeats() {
         let mut throttle = AlertThrottle::default();
         let path = Path::new("/data/tmp");
         let now = Instant::now();
@@ -1328,19 +1418,36 @@ mod horizon_tests {
             now + Duration::from_mins(21),
             interval
         ));
-        // Recovery is reported once, then stays quiet.
-        assert!(throttle.should_emit(
-            path,
-            SpecialAlert::None,
-            now + Duration::from_mins(22),
-            interval
-        ));
-        assert!(!throttle.should_emit(
-            path,
-            SpecialAlert::None,
-            now + Duration::from_mins(40),
-            interval
-        ));
+        for (minute, severity, says) in [
+            // Nothing changes: the next one comes 30 minutes later, not 15.
+            (50, SpecialAlert::Critical, false),
+            (51, SpecialAlert::Critical, true),
+            // It hovers around its limit: still the same incident.
+            (52, SpecialAlert::None, false),
+            (60, SpecialAlert::Warning, false),
+            (70, SpecialAlert::None, false),
+            (74, SpecialAlert::Critical, false),
+            (110, SpecialAlert::Critical, false),
+            (111, SpecialAlert::Critical, true),
+            // Recovery is reported once it has lasted, then stays quiet.
+            (125, SpecialAlert::None, false),
+            (126, SpecialAlert::None, true),
+            (127, SpecialAlert::None, false),
+            // The next incident starts over.
+            (128, SpecialAlert::Warning, true),
+            (142, SpecialAlert::Warning, false),
+            (143, SpecialAlert::Warning, true),
+        ] {
+            assert_eq!(
+                throttle.should_emit(path, severity, now + Duration::from_mins(minute), interval),
+                says,
+                "{severity:?} after {minute} minutes"
+            );
+        }
+        assert_eq!(reminder_pause(interval, 6), Duration::from_hours(16));
+        assert_eq!(reminder_pause(interval, u32::MAX), Duration::from_hours(24));
+        let weekly = Duration::from_hours(7 * 24);
+        assert_eq!(reminder_pause(weekly, 0), weekly, "a longer setting stays");
         // Ten minutes of the same reading: zero alerts.
         let mut quiet = AlertThrottle::default();
         for minute in 0..10 {

@@ -527,8 +527,10 @@ impl std::str::FromStr for ScannerEventSourceMode {
 /// `alert_horizon_minutes` at its observed write rate, or when it is short
 /// of room: below its percent buffer capped at `absolute_floor_bytes` for
 /// disk-backed roots (760 GiB free on a 5.5 TiB volume is not short of
-/// room), below 20% free for RAM-backed ones. One alert per location per
-/// `alert_interval_minutes`; a change of severity is reported at once.
+/// room), below 20% free for RAM-backed ones. What gets worse is reported at
+/// once, an unchanged alert again after `alert_interval_minutes`, then after
+/// twice as long each time, up to a day. Recovery counts once it has lasted
+/// `alert_interval_minutes`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct SpecialLocationsConfig {
@@ -536,7 +538,7 @@ pub struct SpecialLocationsConfig {
     pub absolute_floor_bytes: u64,
     /// Alert when a location would be exhausted within this many minutes.
     pub alert_horizon_minutes: u64,
-    /// Minimum minutes between repeated alerts for the same location.
+    /// Minutes until an unchanged alert is repeated for the first time.
     pub alert_interval_minutes: u64,
 }
 
