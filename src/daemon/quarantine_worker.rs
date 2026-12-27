@@ -717,6 +717,8 @@ pub(super) struct QuarantineSweepContext {
     regret: Arc<SharedRegret>,
     logger: ActivityLoggerHandle,
     shutdown: Arc<AtomicBool>,
+    /// The notes `sbh clean` leaves about its stores lie beside this file.
+    state_file: PathBuf,
 }
 
 /// Native observations are captured on the retained worker. A shared byte
@@ -931,6 +933,7 @@ impl QuarantineSweepContext {
             regret: Arc::clone(&daemon.regret),
             logger: daemon.logger_handle.clone(),
             shutdown: daemon.signal_handler.shutdown_token(),
+            state_file: daemon.config.paths.state_file.clone(),
         }
     }
 
@@ -1134,7 +1137,7 @@ impl QuarantineSweepContext {
     }
 
     fn prepare_stores(&self, task: &SweepTask, lease: Option<&SweepLease>) -> SweepStores {
-        use crate::scanner::quarantine::{QuarantineInventoryIssue, QuarantineScope};
+        use crate::scanner::quarantine::{self, QuarantineInventoryIssue, QuarantineScope};
 
         let mut prepared = SweepStores {
             stores: Vec::new(),
@@ -1142,6 +1145,7 @@ impl QuarantineSweepContext {
             mounts: HashMap::new(),
             scope: (!task.resource_scoped()).then(|| {
                 QuarantineScope::capture(&task.roots, self.admitted_scanner.cross_devices)
+                    .with_registered(quarantine::registered(&self.state_file))
             }),
             issues: Vec::new(),
             cap_bytes: None,
@@ -1206,7 +1210,13 @@ impl QuarantineSweepContext {
                     .owners
                     .insert(store.root().to_path_buf(), binding.owner.path.clone());
                 prepared.stores.push(store);
-            } else {
+            } else if !prepared
+                .scope
+                .as_ref()
+                .is_some_and(|scope| scope.only_registered(&store))
+            {
+                // `sbh clean` may have worked on a mount that is not watched.
+                // This mount's own totals are complete without that store.
                 prepared.issues.push(QuarantineInventoryIssue {
                     path: store.root().to_path_buf(),
                     error: "quarantine store no longer belongs to an admitted mount".into(),
@@ -1841,6 +1851,72 @@ mod tests {
             self.daemon.logger_handle.shutdown();
             if let Some(logger) = self.daemon.logger_join.take() {
                 let _ = logger.join();
+            }
+        }
+    }
+
+    /// bd-z1a5: `sbh clean` on a folder the daemon does not watch.
+    #[test]
+    fn what_clean_held_outside_the_watched_folders_goes_and_nothing_else() {
+        let hold = |base: &Path, id: &str, ttl: Duration, by_clean: bool| {
+            let source = base.join(id).join("target");
+            fs::create_dir_all(&source).unwrap();
+            fs::write(source.join("payload.bin"), b"retained").unwrap();
+            let mut decision = serde_json::json!({
+                "category": "RustTarget",
+                "certainty": "Definite",
+            });
+            if by_clean {
+                decision["made_by_clean"] = serde_json::json!(true);
+            }
+            QuarantineStore::under(base)
+                .quarantine(&source, id, 8, ttl, Some(decision))
+                .unwrap()
+        };
+        let day = Duration::from_hours(24);
+        for pressured in [false, true] {
+            let mut fixture = Fixture::new(pressured);
+            // The fixture's cap of 0 % would take everything.
+            let mut config = fixture.daemon.config.clone();
+            config.scanner.quarantine_max_bytes_pct = 5;
+            fixture.daemon.apply_config_reload(Ok(config));
+            let base = fixture.directory.path().canonicalize().unwrap();
+            let state_file = &fixture.daemon.config.paths.state_file;
+            let (outside, protected, replaced, unnoted) = (
+                base.join("outside"),
+                base.join("protected"),
+                base.join("replaced"),
+                base.join("unnoted"),
+            );
+            let expired = hold(&outside, "expired", Duration::ZERO, true);
+            let fresh = hold(&outside, "fresh", day, true);
+            let unmarked = hold(&outside, "unmarked", Duration::ZERO, false);
+            let marker = hold(&protected, "marker", Duration::ZERO, true);
+            fs::write(protected.join("marker/.sbh-protect"), b"").unwrap();
+            let never_noted = hold(&unnoted, "never-noted", Duration::ZERO, true);
+            hold(&replaced, "first", Duration::ZERO, true);
+            for folder in [&outside, &protected, &replaced] {
+                crate::scanner::quarantine::register(state_file, &QuarantineStore::under(folder))
+                    .unwrap();
+            }
+            fs::rename(&replaced, base.join("replaced-old")).unwrap();
+            let in_replacement = hold(&replaced, "second", Duration::ZERO, true);
+            // The project may be gone by the time its build output expires.
+            fs::remove_dir(outside.join("expired")).unwrap();
+
+            let completion = fixture.sweep(pressured);
+            assert!(completion.attempted, "pressured: {pressured}");
+            assert!(completion.recovery_incidents.is_empty());
+            assert!(!expired.quarantine_path.exists(), "pressured: {pressured}");
+            // Pressure takes what has not expired yet, like in a watched folder.
+            assert_eq!(fresh.quarantine_path.exists(), !pressured);
+            for kept in [&unmarked, &marker, &never_noted, &in_replacement] {
+                assert_eq!(
+                    fs::read(kept.quarantine_path.join("payload.bin")).unwrap(),
+                    b"retained",
+                    "{} (pressured: {pressured})",
+                    kept.decision_id,
+                );
             }
         }
     }

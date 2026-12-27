@@ -122,7 +122,9 @@ pub use scope::QuarantineScope;
 mod scope {
     use super::{Component, Path, PathBuf, fs, io};
     use crate::scanner::deletion::SkipReason;
-    use crate::scanner::quarantine::{QuarantineInventoryIssue, QuarantineRecord, QuarantineStore};
+    use crate::scanner::quarantine::{
+        QuarantineInventoryIssue, QuarantineRecord, QuarantineStore, RegisteredStore,
+    };
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     struct RootBinding {
@@ -247,6 +249,7 @@ mod scope {
     #[derive(Debug, Clone)]
     pub struct QuarantineScope {
         roots: Vec<RootBinding>,
+        registered: Vec<RegisteredStore>,
         issues: Vec<QuarantineInventoryIssue>,
         cross_devices: bool,
     }
@@ -296,6 +299,7 @@ mod scope {
         pub(crate) fn capture(roots: &[PathBuf], cross_devices: bool) -> Self {
             let mut scope = Self {
                 roots: Vec::new(),
+                registered: Vec::new(),
                 issues: Vec::new(),
                 cross_devices,
             };
@@ -306,6 +310,34 @@ mod scope {
                 }
             }
             scope
+        }
+
+        /// Add the stores `sbh clean` registered. They are looked at wherever
+        /// they lie, for the entries `sbh clean` made there and no others.
+        pub(crate) fn with_registered(mut self, stores: Vec<RegisteredStore>) -> Self {
+            self.registered = stores;
+            self
+        }
+
+        /// Whether `store` is one of the registered ones and still the
+        /// directory it was.
+        fn is_registered(&self, store: &QuarantineStore) -> bool {
+            self.registered
+                .iter()
+                .any(|known| known.root == store.root() && known.is_current())
+        }
+
+        /// Whether nothing but a note led to `store`: it lies neither under a
+        /// watched folder nor above one.
+        pub(crate) fn only_registered(&self, store: &QuarantineStore) -> bool {
+            self.registered.iter().any(|known| {
+                known.root == store.root()
+                    && known.base().is_some_and(|base| {
+                        !self.roots.iter().any(|root| {
+                            base.starts_with(&root.resolved) || root.resolved.starts_with(base)
+                        })
+                    })
+            })
         }
 
         /// Find existing under-root stores on this device, and a mount fallback
@@ -382,6 +414,16 @@ mod scope {
                 append_store(&mut discovered, mount, device);
                 append_store(&mut discovered, &binding.resolved, device);
             }
+            for known in &self.registered {
+                // One that is gone or was replaced is not this mount's
+                // business: it must not make the mount's totals unknown.
+                if known.device_id == device
+                    && known.is_current()
+                    && let Some(base) = known.base()
+                {
+                    append_store(&mut discovered, base, device);
+                }
+            }
             if !binding.current() {
                 discovered.stores.clear();
                 discovered
@@ -457,6 +499,18 @@ mod scope {
                 if (under_root || parent_bound) && parent.current() {
                     return Ok(resolved);
                 }
+            }
+            // Outside the watched folders the authority is the caller of `sbh
+            // clean`, who named this folder: the record says so, the store is
+            // the one that run registered, and the record is anchored to it
+            // (compared above). Where the original stood may be gone or
+            // rebuilt by now; the payload is identified by its own inode.
+            if record.made_by_clean()
+                && record.identity_anchor.is_some()
+                && store_resolved == store.root()
+                && self.is_registered(store)
+            {
+                return Ok(resolved);
             }
             Err(SkipReason::PolicyChanged)
         }

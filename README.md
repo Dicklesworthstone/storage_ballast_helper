@@ -1849,6 +1849,16 @@ Purges remain limited to recorded original paths
 within the current configured scope; sharing a store does not authorize
 removing an unselected sibling.
 
+`sbh clean PATH` also works on a folder no `scanner.root_paths` entry covers.
+It leaves a note about that quarantine in `quarantine-stores/` beside
+`state.json`, and the daemon then empties what `sbh clean` put there like any
+other entry. Entries in such a folder that `sbh clean` did not mark stay. The
+daemon cannot empty a quarantine while it is not running or may remove nothing,
+on a disk where it watches no folder, or where its systemd unit may not write,
+and only root can leave a note for a system service.
+`sbh clean` then says that the space stays occupied and why (`quarantine` in the
+JSON report). `sbh status` lists quarantines outside the watched folders.
+
 Aliases of the same physical quarantine store count once; distinct nested
 stores contribute separately. Expiry and capacity cleanup share one traversal
 budget, and successive sweeps rotate the first store considered for expiry.
@@ -1924,10 +1934,11 @@ Undo also checks quarantine stores along the original path's ancestors, so
 an entry held at its filesystem's fallback store remains discoverable after
 its entire scan root was moved. `--root` limits recovered entries to original
 paths in that scope; it never includes siblings just because they share a
-store. Aliases of a store are deduplicated. For a manual clean outside the
-configured roots, `--path <original>` supplies an exact search scope, and a
-requested decision ID can use its existing read-only decision ledger as a
-location hint. Explicit `--root` constraints always take precedence. The
+store. Aliases of a store are deduplicated. Folders outside the configured
+roots that `sbh clean` worked on are searched too. `--path <original>` supplies
+an exact search scope, and a requested decision ID can use its existing
+read-only decision ledger as a location hint.
+Explicit `--root` constraints always take precedence. The
 manifest is checked again under the store lock before restoration, so a
 changed origin or reused decision ID must be reviewed again.
 

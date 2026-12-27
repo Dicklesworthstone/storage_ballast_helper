@@ -22,6 +22,14 @@ Versions with published GitHub Release assets are marked **[release]**. Versions
   needs more than that, so no scan ever got its turn: 78 minutes on one server,
   with the disk at Red. At Orange or worse, a scan now starts 15 minutes after
   the last one all the same, with at most 60 CPU-seconds.
+- **What `sbh clean` sets aside in a folder sbh does not watch no longer stays
+  there for good** (bd-z1a5). The space was meant to come back after 24 hours, or
+  sooner on a full disk, but the daemon only looked in the folders it watches.
+  On one server 10 GB stayed occupied that way. The daemon now empties those
+  too. Where it cannot, `sbh clean` says so and why. `sbh undo --list` and
+  `sbh status` show such entries. **Entries from earlier versions stay**, because
+  nothing marks them as made by `sbh clean`; `sbh emergency PATH` frees them after
+  a confirmation.
 
 ## v0.9.12 **[release]**
 

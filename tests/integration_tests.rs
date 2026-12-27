@@ -4625,6 +4625,138 @@ enabled = false
     );
 }
 
+/// bd-z1a5: `sbh clean PATH` on a folder the config does not watch. Its
+/// quarantine used to be invisible to `status` and `undo --list`, and nothing
+/// said that its space would never come back.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn clean_outside_the_watched_folders_stays_visible_and_says_who_empties_it() {
+    if !common::sees_every_process() {
+        return;
+    }
+    let dir = tempfile::Builder::new()
+        .prefix("sbh-outside-")
+        .tempdir_in(system_temp_base())
+        .expect("temp dir");
+    let base = dir.path().canonicalize().unwrap();
+    let (watched, outside, state_dir) = (
+        base.join("watched"),
+        base.join("outside"),
+        base.join("state"),
+    );
+    for folder in [&watched, &outside, &state_dir, &base.join("ballast")] {
+        fs::create_dir_all(folder).unwrap();
+    }
+    common::create_fake_rust_target(&outside, Duration::from_hours(72));
+    let config_path = base.join("config.toml");
+    fs::write(
+        &config_path,
+        format!(
+            r#"[paths]
+state_file = "{}"
+sqlite_db = "{}"
+jsonl_log = "{}"
+ballast_dir = "{}"
+
+[scanner]
+include_user_temp_dir = false
+root_paths = ["{}"]
+min_file_age_minutes = 0
+max_depth = 8
+parallelism = 1
+
+[ballast]
+file_count = 1
+file_size_bytes = 4096
+
+[notifications]
+enabled = false
+"#,
+            toml_path(&state_dir.join("state.json")),
+            toml_path(&state_dir.join("activity.sqlite3")),
+            toml_path(&state_dir.join("activity.jsonl")),
+            toml_path(&base.join("ballast")),
+            toml_path(&watched),
+        ),
+    )
+    .expect("write config");
+    let config_arg = config_path.to_string_lossy().to_string();
+    let outside_arg = outside.to_string_lossy().to_string();
+    let report = |case: &str, args: &[&str], key: &str| -> Value {
+        let result = common::run_cli_case(case, &[&["--config", &config_arg], args].concat());
+        assert_cli_success(&result, case);
+        result
+            .stdout
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .find(|value| value.get(key).is_some())
+            .unwrap_or_else(|| panic!("no JSON line with {key:?} in {:?}", result.stdout))
+    };
+    let clean_args = ["clean", &outside_arg, "--yes", "--min-score", "0"];
+
+    let planned = common::run_cli_case(
+        "clean_outside_dry_run_text",
+        &[&["--config", &config_arg], &clean_args[..], &["--dry-run"]].concat(),
+    );
+    assert_cli_success(&planned, "clean --dry-run");
+    let store = outside.join(".sbh").join("quarantine");
+    assert!(
+        planned.stdout.contains(&format!(
+            "The space under {} stays occupied: no sbh service is running.",
+            store.display()
+        )),
+        "{}",
+        planned.stdout
+    );
+    assert!(!store.exists(), "a dry run holds nothing");
+
+    let cleaned = report(
+        "clean_outside_json",
+        &[&clean_args[..], &["--json"]].concat(),
+        "items_quarantined",
+    );
+    assert_eq!(cleaned["items_quarantined"], 1, "{cleaned}");
+    let outlook = &cleaned["quarantine"];
+    assert_eq!(outlook["expires_after_hours"], 24, "{outlook}");
+    assert_eq!(outlook["stores"].as_array().unwrap().len(), 1, "{outlook}");
+    assert_eq!(
+        outlook["stores"][0]["path"],
+        store.to_string_lossy().as_ref()
+    );
+    assert_eq!(outlook["stores"][0]["emptied_by_service"], false);
+    assert_eq!(outlook["stores"][0]["reason"], "no sbh service is running");
+
+    let status = report(
+        "status_names_the_outside_store",
+        &["status", "--json"],
+        "quarantine",
+    );
+    let found = &status["quarantine"]["outside_watched_folders"];
+    assert_eq!(found.as_array().unwrap().len(), 1, "{found}");
+    assert_eq!(found[0]["path"], store.to_string_lossy().as_ref());
+    assert_eq!(found[0]["entries"], 1, "{found}");
+    assert_eq!(found[0]["left_alone_entries"], 0, "{found}");
+
+    let listing = report("undo_list_finds_it", &["undo", "--list", "--json"], "held");
+    let held = listing["held"].as_array().unwrap();
+    assert_eq!(held.len(), 1, "{listing}");
+    let original = PathBuf::from(held[0]["original_path"].as_str().unwrap());
+    assert!(original.starts_with(&outside) && !original.exists());
+
+    let restored = report(
+        "undo_all_since_restores_it",
+        &["undo", "--all-since", "1h", "--json"],
+        "restored",
+    );
+    assert_eq!(restored["restored"].as_array().unwrap().len(), 1);
+    assert!(original.is_dir(), "{}", original.display());
+    let status = report("status_after_undo", &["status", "--json"], "quarantine");
+    assert_eq!(
+        status["quarantine"]["outside_watched_folders"],
+        serde_json::json!([])
+    );
+}
+
 #[test]
 #[allow(clippy::too_many_lines)]
 fn explain_reads_back_decisions_recorded_by_clean_dry_run() {

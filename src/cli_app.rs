@@ -40,7 +40,7 @@ use storage_ballast_helper::daemon::loop_main::{
     catalog_tree_age, mildest_deletion_level, probe_catalog_root, quarantine_path_hold,
 };
 use storage_ballast_helper::daemon::mount_controller::{MountStateRecord, ReclaimCapability};
-use storage_ballast_helper::daemon::policy::{BehaviorDispatchTable, disk_label};
+use storage_ballast_helper::daemon::policy::{ActiveMode, BehaviorDispatchTable, disk_label};
 use storage_ballast_helper::daemon::process_io_history::ProcessIoHistory;
 use storage_ballast_helper::daemon::self_monitor::{
     BallastPoolState, DAEMON_STATE_STALE_THRESHOLD_SECS, PressureObservationGap,
@@ -94,7 +94,7 @@ use storage_ballast_helper::scanner::planner::{
 };
 use storage_ballast_helper::scanner::protection::{self, ProtectionRegistry};
 use storage_ballast_helper::scanner::quarantine::{
-    QuarantineCompletion, QuarantineInventory, QuarantineReceiptOutcome, QuarantineRecord,
+    self, QuarantineCompletion, QuarantineInventory, QuarantineReceiptOutcome, QuarantineRecord,
     QuarantineStore, RecoveryState, RestoreOutcome, StuckEntry,
 };
 use storage_ballast_helper::scanner::scoring::{
@@ -728,7 +728,8 @@ struct UndoArgs {
     /// `<name>.restored-<decision-id>` instead of refusing.
     #[arg(long)]
     force_suffix: bool,
-    /// Original-path scopes to recover (default: scanner.root_paths).
+    /// Original-path scopes to recover (default: scanner.root_paths and the
+    /// folders `sbh clean` worked on).
     /// Also checks ancestor quarantine stores without including sibling entries.
     #[arg(long = "root", value_name = "PATH")]
     roots: Vec<PathBuf>,
@@ -10874,6 +10875,104 @@ fn burst_reserve_recommendations(
     recs
 }
 
+/// The folders whose quarantine this installation knows of: the watched ones
+/// and those `sbh clean` worked on.
+fn quarantine_folders(config: &Config) -> Vec<PathBuf> {
+    let mut folders = config.scanner.root_paths.clone();
+    for known in quarantine::registered(&config.paths.state_file) {
+        if let Some(base) = known.base()
+            && !folders.iter().any(|folder| {
+                folder == base || folder.canonicalize().is_ok_and(|real| real == base)
+            })
+        {
+            folders.push(base.to_path_buf());
+        }
+    }
+    folders
+}
+
+/// What a quarantine holds from outside the watched folders.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+struct OutsideQuarantine {
+    path: PathBuf,
+    entries: usize,
+    bytes: u64,
+    /// Of these, entries `sbh clean` did not mark: made before it did, or when
+    /// the folder was still watched. The daemon leaves them alone.
+    left_alone_entries: usize,
+    left_alone_bytes: u64,
+}
+
+/// The watched folders, as configured and resolved.
+fn watched_folders(config: &Config) -> Vec<PathBuf> {
+    config
+        .scanner
+        .root_paths
+        .iter()
+        .flat_map(|root| [Some(root.clone()), root.canonicalize().ok()])
+        .flatten()
+        .collect()
+}
+
+fn quarantines_outside_watched_folders(config: &Config) -> Vec<OutsideQuarantine> {
+    let watched = watched_folders(config);
+    quarantine::registered(&config.paths.state_file)
+        .into_iter()
+        .filter_map(|known| {
+            let mut found = OutsideQuarantine {
+                path: known.root.clone(),
+                entries: 0,
+                bytes: 0,
+                left_alone_entries: 0,
+                left_alone_bytes: 0,
+            };
+            for record in known.store().records().ok()? {
+                if watched
+                    .iter()
+                    .any(|root| record.original_path.starts_with(root))
+                {
+                    continue;
+                }
+                found.entries += 1;
+                found.bytes = found.bytes.saturating_add(record.size_bytes);
+                if !record.made_by_clean() {
+                    found.left_alone_entries += 1;
+                    found.left_alone_bytes =
+                        found.left_alone_bytes.saturating_add(record.size_bytes);
+                }
+            }
+            (found.entries > 0).then_some(found)
+        })
+        .collect()
+}
+
+fn outside_quarantine_line(found: &OutsideQuarantine) -> String {
+    use std::fmt::Write as _;
+
+    let mut line = format!(
+        "{}: {} entr{}, {}",
+        found.path.display(),
+        found.entries,
+        if found.entries == 1 { "y" } else { "ies" },
+        format_bytes(found.bytes),
+    );
+    if found.left_alone_entries > 0 {
+        let folder = found
+            .path
+            .parent()
+            .and_then(Path::parent)
+            .unwrap_or(&found.path);
+        let _ = write!(
+            line,
+            "; {} of them ({}) stay until `sbh emergency {}`",
+            found.left_alone_entries,
+            format_bytes(found.left_alone_bytes),
+            folder.display(),
+        );
+    }
+    line
+}
+
 /// #16: fail loudly when a ballast reserve is configured but not actually
 /// releasable. A dashboard reading configured totals alone can believe a full
 /// reserve exists after every file has been released or lost — exactly when
@@ -10889,7 +10988,7 @@ fn burst_reserve_recommendations(
 fn quarantine_retry_entries(config: &Config) -> (Vec<StuckEntry>, Vec<String>) {
     let mut stuck = Vec::new();
     let mut unreadable: Vec<String> = Vec::new();
-    for root in &config.scanner.root_paths {
+    for root in &quarantine_folders(config) {
         let store = QuarantineStore::under(root);
         match store.inspect_stuck_entries() {
             Ok(entries) => {
@@ -13579,6 +13678,7 @@ fn render_status(
     // during a sweep, so status repeats the latest report per mount.
     let space_reports = read_space_reports(&config.paths.sqlite_db);
     let (stuck_entries, unreadable_quarantine_roots) = quarantine_retry_entries(&config);
+    let outside_quarantines = quarantines_outside_watched_folders(&config);
     let needs_operator = stuck_entries
         .iter()
         .filter(|entry| entry.needs_operator())
@@ -14029,6 +14129,12 @@ fn render_status(
                     println!("    {}", quarantine_entry_detail(entry));
                 }
             }
+            if !outside_quarantines.is_empty() {
+                println!("\nQuarantine outside the watched folders:");
+                for found in &outside_quarantines {
+                    println!("  {}", outside_quarantine_line(found));
+                }
+            }
 
             // Ballast info: configured pool vs actually releasable reserve (#16).
             println!("\nBallast (configured directory only):");
@@ -14193,6 +14299,7 @@ fn render_status(
                     "needs_operator_count": needs_operator,
                     "unreadable_roots": unreadable_quarantine_roots,
                     "stuck_entries": stuck_entries.iter().map(quarantine_entry_status).collect::<Vec<_>>(),
+                    "outside_watched_folders": outside_quarantines,
                 },
                 "daemon_running": daemon_running,
                 "source": status_source,
@@ -18318,9 +18425,7 @@ fn run_undo(cli: &Cli, args: &UndoArgs) -> Result<(), CliError> {
         }
     };
     let roots: Vec<PathBuf> = if args.roots.is_empty() {
-        config
-            .as_ref()
-            .map_or_else(Vec::new, |config| config.scanner.root_paths.clone())
+        config.as_ref().map_or_else(Vec::new, quarantine_folders)
     } else {
         args.roots.clone()
     };
@@ -18706,7 +18811,8 @@ fn run_clean(cli: &Cli, args: &CleanArgs) -> Result<(), CliError> {
         quarantine_roots: root_paths.clone(),
         ..Default::default()
     };
-    let executor = clean_executor_with_receipts(deletion_config, &config.paths.sqlite_db);
+    let executor =
+        clean_executor_with_receipts(deletion_config, &config.paths.sqlite_db).for_clean();
     // Keep the plan members newest in history. A walk that refused every
     // candidate should still explain the holds. Only admissions reach planning.
     let recorded_decisions =
@@ -18764,11 +18870,29 @@ fn run_clean(cli: &Cli, args: &CleanArgs) -> Result<(), CliError> {
         }
     }
 
+    // Where the plan would hold its entries. Asked before anything moves: a
+    // moved candidate no longer tells which filesystem it was on.
+    let stores: BTreeSet<PathBuf> = if plan.mode == DeletionMode::Quarantine {
+        plan.candidates
+            .iter()
+            .map(|candidate| quarantine::quarantine_root_for(&candidate.path, &root_paths))
+            .collect()
+    } else {
+        BTreeSet::new()
+    };
+    let keeper = (!stores.is_empty()).then(|| QuarantineKeeper::observe(&config));
+    let planned_stores: Vec<_> = keeper.as_ref().map_or_else(Vec::new, |keeper| {
+        stores
+            .iter()
+            .map(|store| (store.clone(), keeper.gap(store)))
+            .collect()
+    });
+
     // Display the plan.
     if !plan.candidates.is_empty() && output_mode(cli) == OutputMode::Human {
         let operation = match plan.mode {
             DeletionMode::Unlink => "deletion",
-            DeletionMode::Quarantine => "quarantine (no space freed until purge)",
+            DeletionMode::Quarantine => "quarantine (no space freed at once)",
         };
         println!("Candidates for {operation}:\n");
         print_deletion_plan(&plan);
@@ -18777,6 +18901,9 @@ fn run_clean(cli: &Cli, args: &CleanArgs) -> Result<(), CliError> {
             plan.estimated_items,
             format_bytes(plan.total_reclaimable_bytes)
         );
+        for line in quarantine_outlook_lines(&planned_stores, config.scanner.quarantine_ttl_hours) {
+            println!("  {line}");
+        }
         if protected_count > 0 {
             println!(
                 "  {protected_count} directories protected (use 'sbh protect --list' to see)."
@@ -18876,12 +19003,18 @@ fn run_clean(cli: &Cli, args: &CleanArgs) -> Result<(), CliError> {
         },
     );
     let advice = cleanup_advice(survey.shortfall.as_deref(), &report, &goals, "clean");
+    let filled_stores = match &keeper {
+        Some(keeper) if report.items_quarantined > 0 => {
+            register_clean_stores(&config, keeper, &stores)
+        }
+        _ => Vec::new(),
+    };
     match output_mode(cli) {
         OutputMode::Human => {
             if report.dry_run {
                 let operation = match plan.mode {
                     DeletionMode::Unlink => "freed",
-                    DeletionMode::Quarantine => "quarantined (no space freed until purge)",
+                    DeletionMode::Quarantine => "quarantined (no space freed at once)",
                 };
                 println!(
                     "Dry run complete: {} items ({}) would be {operation}.",
@@ -18890,6 +19023,16 @@ fn run_clean(cli: &Cli, args: &CleanArgs) -> Result<(), CliError> {
                 );
             } else if !plan.candidates.is_empty() || report.items_skipped > 0 {
                 print_clean_summary(&report);
+            }
+            // The plan above already said when the space comes back. Repeat
+            // only what turned out differently.
+            let news: Vec<_> = filled_stores
+                .iter()
+                .filter(|store| !planned_stores.contains(store))
+                .cloned()
+                .collect();
+            for line in quarantine_outlook_lines(&news, config.scanner.quarantine_ttl_hours) {
+                println!("  {line}");
             }
             print_recovery_goals(&goals);
             if let Some(advice) = advice {
@@ -18907,6 +19050,14 @@ fn run_clean(cli: &Cli, args: &CleanArgs) -> Result<(), CliError> {
                 Some(&batch_plan.summary),
             );
             payload["plans_by_mount"] = json!(&batch_plan.filesystems);
+            payload["quarantine"] = quarantine_outlook_json(
+                if report.dry_run {
+                    &planned_stores
+                } else {
+                    &filled_stores
+                },
+                config.scanner.quarantine_ttl_hours,
+            );
             if let Some(advice) = advice {
                 payload["advice"] = json!(advice);
             }
@@ -18918,6 +19069,137 @@ fn run_clean(cli: &Cli, args: &CleanArgs) -> Result<(), CliError> {
         }
     }
     result
+}
+
+/// What the daemon can do for a quarantine `sbh clean` fills.
+///
+/// An entry expires only if the daemon removes it. Where it cannot, the space
+/// stays occupied for good, so the command has to say so (bd-z1a5).
+struct QuarantineKeeper {
+    running: bool,
+    removes: bool,
+    sandbox: Option<storage_ballast_helper::daemon::service::ServiceSandbox>,
+    watched: Vec<PathBuf>,
+    watched_devices: BTreeSet<u64>,
+    /// Whether this user may leave the daemon a note about a store.
+    can_note: bool,
+}
+
+impl QuarantineKeeper {
+    fn observe(config: &Config) -> Self {
+        use storage_ballast_helper::scanner::walker::identity_for_path;
+
+        let service_active = detect_platform()
+            .ok()
+            .and_then(|platform| platform.service_manager().status().ok())
+            .filter(|state| state != "unknown")
+            .map(|state| state == "active");
+        Self {
+            running: detect_daemon_liveness(&config.paths.state_file, service_active).running,
+            removes: config.policy.initial_mode == ActiveMode::Enforce && !config.scanner.dry_run,
+            sandbox: storage_ballast_helper::core::config::installed_service_sandbox(),
+            watched_devices: config
+                .scanner
+                .root_paths
+                .iter()
+                .filter_map(|root| identity_for_path(root, true).ok())
+                .map(|identity| identity.device_id)
+                .collect(),
+            watched: watched_folders(config),
+            can_note: quarantine::can_register(&config.paths.state_file),
+        }
+    }
+
+    /// Whether the daemon comes across `store` without a note.
+    fn finds(&self, store: &Path) -> bool {
+        self.watched.iter().any(|folder| store.starts_with(folder))
+    }
+
+    /// Why the daemon will not empty `store`, or `None` when it will.
+    fn gap(&self, store: &Path) -> Option<String> {
+        use storage_ballast_helper::scanner::walker::identity_for_path;
+
+        let device = store
+            .ancestors()
+            .find_map(|folder| identity_for_path(folder, true).ok())
+            .map(|identity| identity.device_id);
+        if !self.running {
+            Some("no sbh service is running".into())
+        } else if !self.removes {
+            Some("the sbh service is set to remove nothing".into())
+        } else if device.is_none_or(|device| !self.watched_devices.contains(&device)) {
+            Some("the sbh service watches no folder on this disk".into())
+        } else if self
+            .sandbox
+            .as_ref()
+            .is_some_and(|sandbox| sandbox.denies_write(store))
+        {
+            Some("the sbh service may not write there (its unit's ReadWritePaths=)".into())
+        } else if !self.can_note && !self.finds(store) {
+            Some("only root can tell the sbh service about this folder".into())
+        } else {
+            None
+        }
+    }
+}
+
+/// Tell the daemon about the stores this run filled: each with the reason why
+/// it will not be emptied, if there is one. A store nothing went into is left
+/// out. The note is written either way, for a service that starts later.
+fn register_clean_stores(
+    config: &Config,
+    keeper: &QuarantineKeeper,
+    stores: &BTreeSet<PathBuf>,
+) -> Vec<(PathBuf, Option<String>)> {
+    stores
+        .iter()
+        .filter(|store| store.is_dir())
+        .map(|store| {
+            let registered = quarantine::register(
+                &config.paths.state_file,
+                &QuarantineStore::at(store.clone()),
+            );
+            let gap = keeper.gap(store).or_else(|| {
+                registered
+                    .err()
+                    .filter(|_| !keeper.finds(store))
+                    .map(|error| format!("the sbh service could not be told: {error}"))
+            });
+            (store.clone(), gap)
+        })
+        .collect()
+}
+
+fn quarantine_outlook_json(stores: &[(PathBuf, Option<String>)], ttl_hours: u64) -> Value {
+    json!({
+        "expires_after_hours": ttl_hours,
+        "stores": stores.iter().map(|(store, gap)| json!({
+            "path": store,
+            "emptied_by_service": gap.is_none(),
+            "reason": gap,
+        })).collect::<Vec<_>>(),
+    })
+}
+
+/// When the space of quarantined entries comes back, one line per answer.
+fn quarantine_outlook_lines(stores: &[(PathBuf, Option<String>)], ttl_hours: u64) -> Vec<String> {
+    let mut lines = Vec::new();
+    if stores.iter().any(|(_, gap)| gap.is_none()) {
+        lines.push(format!(
+            "The space comes back within {ttl_hours} h, sooner when the disk runs short."
+        ));
+    }
+    for (store, gap) in stores {
+        if let Some(gap) = gap {
+            let folder = store.parent().and_then(Path::parent).unwrap_or(store);
+            lines.push(format!(
+                "The space under {} stays occupied: {gap}. `sbh emergency {}` frees it after a confirmation; `sbh clean --no-quarantine` removes for good at once.",
+                store.display(),
+                folder.display(),
+            ));
+        }
+    }
+    lines
 }
 
 /// Skip the inventory when the goals are met or quarantine cannot perform inode recovery.
@@ -26515,6 +26797,87 @@ daemon_rss_hard_limit_bytes = 524288000 # raised once already
         let platform = MockPlatform::healthy();
         let config = Config::default();
         assert!(build_writeback_tuning(&config, &platform, false).is_none());
+    }
+
+    /// bd-z1a5: `sbh clean` promises the space back only where the service
+    /// can and may empty the store, and knows about it.
+    #[test]
+    fn clean_names_what_keeps_the_service_from_emptying_a_quarantine() {
+        use storage_ballast_helper::daemon::service::ServiceSandbox;
+        use storage_ballast_helper::scanner::walker::identity_for_path;
+
+        let directory = TempDir::new().unwrap();
+        let base = directory.path().canonicalize().unwrap();
+        let (watched, outside) = (base.join("watched"), base.join("outside"));
+        let inside_store = watched.join("project/.sbh/quarantine");
+        let outside_store = outside.join(".sbh/quarantine");
+        std::fs::create_dir_all(&watched).unwrap();
+        let device = identity_for_path(&base, true).unwrap().device_id;
+        let able = || QuarantineKeeper {
+            running: true,
+            removes: true,
+            sandbox: None,
+            watched: vec![watched.clone()],
+            watched_devices: BTreeSet::from([device]),
+            can_note: true,
+        };
+        assert_eq!(able().gap(&inside_store), None);
+        assert_eq!(able().gap(&outside_store), None);
+
+        let strict = ServiceSandbox::from_unit_texts(&[format!(
+            "[Service]\nProtectSystem=strict\nProtectHome=read-only\nReadWritePaths={}\n",
+            watched.display()
+        )]);
+        // (keeper, reason in the watched folder, reason outside of it)
+        let gone = Some("no sbh service is running");
+        let idle = Some("the sbh service is set to remove nothing");
+        let far = Some("the sbh service watches no folder on this disk");
+        let cases = [
+            (
+                QuarantineKeeper {
+                    running: false,
+                    ..able()
+                },
+                gone,
+                gone,
+            ),
+            (
+                QuarantineKeeper {
+                    removes: false,
+                    ..able()
+                },
+                idle,
+                idle,
+            ),
+            (
+                QuarantineKeeper {
+                    watched_devices: BTreeSet::new(),
+                    ..able()
+                },
+                far,
+                far,
+            ),
+            (
+                QuarantineKeeper {
+                    sandbox: Some(strict),
+                    ..able()
+                },
+                None,
+                Some("the sbh service may not write there (its unit's ReadWritePaths=)"),
+            ),
+            (
+                QuarantineKeeper {
+                    can_note: false,
+                    ..able()
+                },
+                None,
+                Some("only root can tell the sbh service about this folder"),
+            ),
+        ];
+        for (keeper, inside, outside) in cases {
+            assert_eq!(keeper.gap(&inside_store).as_deref(), inside);
+            assert_eq!(keeper.gap(&outside_store).as_deref(), outside);
+        }
     }
 
     #[test]

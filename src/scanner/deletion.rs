@@ -1369,6 +1369,7 @@ type UnlinkReceipt =
 pub struct DeletionExecutor {
     config: DeletionConfig,
     target_only_root: Option<PathBuf>,
+    for_clean: bool,
     logger: Option<ActivityLoggerHandle>,
     activity_observer: Option<ActivityObserver>,
     recovery_observer: Option<RecoveryObserver>,
@@ -1413,6 +1414,7 @@ impl DeletionExecutor {
         Self {
             config,
             target_only_root: None,
+            for_clean: false,
             logger,
             activity_observer: None,
             recovery_observer: None,
@@ -1427,6 +1429,15 @@ impl DeletionExecutor {
     #[cfg(any(feature = "daemon", test))]
     pub(crate) fn with_target_only_root(mut self, root: Option<PathBuf>) -> Self {
         self.target_only_root = root;
+        self
+    }
+
+    /// This executor works for `sbh clean`: its quarantined entries say so and
+    /// may expire outside the folders the daemon watches. The daemon's own
+    /// executors never set this.
+    #[must_use]
+    pub const fn for_clean(mut self) -> Self {
+        self.for_clean = true;
         self
     }
 
@@ -3175,6 +3186,25 @@ impl DeletionExecutor {
         }
     }
 
+    /// What a quarantine record keeps of the decision: the structural evidence
+    /// for removal receipts and policy renewal even after the decision log ages
+    /// out. A generic `CacheDir` classification alone cannot prove target-only
+    /// admission.
+    fn quarantine_evidence(&self, candidate: &CandidacyScore) -> serde_json::Value {
+        let mut evidence = serde_json::json!({
+            "category": format!("{:?}", candidate.classification.category),
+            "certainty": format!("{:?}", candidate.decision.certainty),
+            "score": candidate.total_score,
+        });
+        if let Some(root) = self.target_only_root.as_deref().and_then(Path::to_str) {
+            evidence["target_only_root"] = serde_json::Value::from(root);
+        }
+        if self.for_clean {
+            evidence[quarantine::MADE_BY_CLEAN] = serde_json::Value::from(true);
+        }
+        evidence
+    }
+
     fn quarantine_after_check(
         &self,
         candidate: &CandidacyScore,
@@ -3223,24 +3253,13 @@ impl DeletionExecutor {
                 checks.recovery,
             );
         };
-        // Preserve the original structural evidence for removal receipts and
-        // policy renewal even after the decision log ages out. A generic
-        // CacheDir classification alone cannot prove target-only admission.
-        let mut decision = serde_json::json!({
-            "category": format!("{:?}", candidate.classification.category),
-            "certainty": format!("{:?}", candidate.decision.certainty),
-            "score": candidate.total_score,
-        });
-        if let Some(root) = self.target_only_root.as_deref().and_then(Path::to_str) {
-            decision["target_only_root"] = serde_json::Value::from(root);
-        }
         match store.quarantine_checked(
             path,
             metadata,
             &decision_id,
             candidate.size_bytes,
             self.config.quarantine_ttl,
-            Some(decision),
+            Some(self.quarantine_evidence(candidate)),
             Some(&renew_authority),
             Some(&recover),
         ) {
@@ -3361,7 +3380,7 @@ fn identity_is_supported(identity: walker::FsIdentity) -> bool {
 /// only checks if any write bit is set.
 /// Whether this process can write into a directory, and if not, why.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Writability {
+pub(super) enum Writability {
     Writable,
     /// The filesystem is mounted read-only: recovery, not a retry.
     ReadOnlyFilesystem,
@@ -3378,7 +3397,7 @@ fn classify_access_error(errno: nix::errno::Errno) -> Writability {
     }
 }
 
-fn writability(path: &Path) -> Writability {
+pub(super) fn writability(path: &Path) -> Writability {
     match fs_writability(path) {
         // ProtectSystem=strict makes every path outside ReadWritePaths= a
         // read-only bind, which also answers EROFS: a sandbox refusal.

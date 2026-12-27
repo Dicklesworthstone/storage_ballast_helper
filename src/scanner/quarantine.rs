@@ -31,6 +31,7 @@ use crate::scanner::protection::{MARKER_FILENAME, create_marker};
 
 mod budget;
 mod placement;
+mod registered;
 mod safety;
 
 pub use budget::DEFAULT_DRAIN_WORK;
@@ -39,6 +40,7 @@ use budget::PurgeBudget;
 pub(crate) use budget::sweep_maintenance_stores;
 #[cfg(feature = "daemon")]
 pub(crate) use placement::QuarantineScope;
+pub use registered::{RegisteredStore, can_register, register, registered};
 #[cfg(all(target_os = "linux", any(test, feature = "daemon")))]
 pub(crate) use safety::mount_id as descriptor_mount_id;
 #[cfg(unix)]
@@ -48,6 +50,10 @@ pub(crate) use safety::{remove_direct, remove_direct_with_authority};
 
 /// Directory under the mount's `.sbh` that holds quarantined entries.
 pub const QUARANTINE_DIR_NAME: &str = "quarantine";
+
+/// Key in a record's decision snapshot that says `sbh clean` made the entry
+/// (see [`QuarantineRecord::made_by_clean`]).
+pub(crate) const MADE_BY_CLEAN: &str = "made_by_clean";
 
 /// Default time an entry stays in quarantine before it is unlinked.
 pub const DEFAULT_TTL_HOURS: u64 = 24;
@@ -555,6 +561,19 @@ impl QuarantineRecord {
         }
         self.category()
             .filter(|category| *category != ArtifactCategory::Unknown)
+    }
+
+    /// Whether `sbh clean` made this entry, on folders its caller named.
+    ///
+    /// That caller chose the folder and was promised that the entry expires,
+    /// so the daemon may remove it outside the folders it watches too.
+    #[must_use]
+    pub fn made_by_clean(&self) -> bool {
+        self.decision
+            .as_ref()
+            .and_then(|decision| decision.get(MADE_BY_CLEAN))
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
     }
 }
 

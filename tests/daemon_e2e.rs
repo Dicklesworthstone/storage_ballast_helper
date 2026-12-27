@@ -2898,6 +2898,86 @@ fn green_quarantine_holds_the_stale_target_and_orange_drains_it_first() {
     assert!(status.success(), "{status}");
 }
 
+/// bd-z1a5: what `sbh clean` holds in a folder the daemon does not watch is
+/// drained when its filesystem runs short. Nothing used to empty such a
+/// quarantine: on one server 10 GB stayed occupied.
+#[test]
+fn what_clean_held_outside_the_watched_folders_is_drained_at_orange() {
+    if !common::sees_every_process() {
+        return;
+    }
+    let dir = scratch();
+    let base = dir.path().canonicalize().unwrap();
+    let (watched, outside) = (base.join("watched"), base.join("outside"));
+    fs::create_dir_all(&watched).unwrap();
+    let target = definite_target(&outside.join("proj"), Duration::from_hours(72), 64 * 1024);
+    write_manifest_beside(&target);
+    // Green until t=100 s, which leaves time for the clean, then Orange.
+    let (root, root_total, root_free, root_ro) = quiet_root_mount();
+    let table = table_of(&[
+        mount_entry(
+            &base,
+            1_000_000_000_000,
+            500_000_000_000,
+            false,
+            &[(100, 110_000_000_000)],
+        ),
+        mount_entry(root, root_total, root_free, root_ro, &[]),
+    ]);
+    let scenario = ScenarioConfig {
+        root_paths: vec![watched],
+        min_file_age_minutes: 0,
+        ..ScenarioConfig::default()
+    };
+    let mut run = DaemonRun::spawn(&base, &scenario, Some(&table));
+    run.wait_for_state("the first state", Duration::from_secs(60), |_| true)
+        .unwrap_or_else(|e| panic!("{e}"));
+
+    let clean = Command::new(common::sbh_bin_path())
+        .arg("--config")
+        .arg(&run.config_path)
+        .arg("clean")
+        .arg(&outside)
+        .args(["--yes", "--min-score", "0", "--json"])
+        // Not the sandbox of the sbh service installed on this host.
+        .env("SBH_TEST_MODE", "1")
+        .output()
+        .expect("run sbh clean");
+    assert!(clean.status.success(), "{clean:?}");
+    let report: Value = String::from_utf8_lossy(&clean.stdout)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|value| value.get("quarantine").is_some())
+        .unwrap_or_else(|| panic!("no report in {clean:?}"));
+    assert_eq!(report["items_quarantined"], 1, "{report}");
+    let store = outside.join(".sbh").join("quarantine");
+    let outlook = &report["quarantine"]["stores"][0];
+    assert_eq!(outlook["path"], store.to_string_lossy().as_ref());
+    assert_eq!(outlook["emptied_by_service"], true, "{outlook}");
+    let held = || {
+        fs::read_dir(&store)
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.path().extension().is_some_and(|kind| kind == "json"))
+            .count()
+    };
+    assert_eq!(held(), 1);
+
+    run.wait_until(
+        "the quarantine outside the watched folders drained at Orange",
+        Duration::from_secs(200),
+        |run| run.stderr_count("for pressure") >= 1 && held() == 0,
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    assert!(
+        run.wall_secs() >= 100.0,
+        "a fresh entry stays while there is room: {}",
+        run.stderr_tail()
+    );
+    let status = run.stop();
+    assert!(status.success(), "{status}");
+}
+
 /// Scenario `regret` (Q4): the fixture mount is Orange, so its stale
 /// target is removed for good; recreating it while a process works under
 /// the project directory is a `regret` outcome, which reaches the ledger,
