@@ -35399,13 +35399,14 @@ mod tests {
         // and would announce /steady full in one minute at 99% confidence.
         daemon.last_predictive_action = filling.predictive_action.clone();
         daemon.last_ewma_confidence = 0.99;
-        daemon.mount_responses = vec![steady.clone(), filling];
         let (scan_tx, scan_rx) = bounded(4);
         let (del_tx, _del_rx) = bounded(4);
         let mut warnings_after_a_tick = |forecasts: Option<bool>| -> Vec<Value> {
             if let Some(wanted) = forecasts {
                 daemon.config.notifications.forecasts = wanted;
             }
+            // A tick uses up its readings.
+            daemon.mount_responses = vec![steady.clone(), filling.clone()];
             daemon.handle_pressure(&steady.response, &scan_tx, &scan_rx, &del_tx);
             assert!(daemon.notification_manager.drain(Duration::from_secs(2)));
             std::fs::read_to_string(&notifications)
@@ -41619,8 +41620,15 @@ mod tests {
 
         fixture.flush_logger();
         let log = std::fs::read_to_string(fixture.directory.path().join("activity.jsonl")).unwrap();
-        let warnings = log.lines().filter(|line| line.contains("SBH-2006")).count();
-        assert_eq!(warnings, 13 + 2 + 2);
+        let written = log
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|event| event["error_code"] == "SBH-2006")
+            .count();
+        // This week takes under a minute, and the log writes the same line at
+        // most three times a minute. It counts what it leaves out.
+        let left_out = fixture.daemon.logger_handle.suppressed_diagnostics();
+        assert_eq!(written as u64 + left_out, 13 + 2 + 2, "{log}");
     }
 
     #[cfg(unix)]
@@ -42459,6 +42467,8 @@ mod tests {
         let daemon = &mut fixture.daemon;
         daemon.config.notifications.enabled = true;
         daemon.config.notifications.channels = vec!["file".into()];
+        // Only the horizon raises this alert: the folder has room.
+        daemon.config.notifications.forecasts = true;
         daemon.config.notifications.file.path = notifications.clone();
         daemon
             .notification_manager
