@@ -1763,20 +1763,24 @@ impl RchStagingTier {
                         &runner,
                         &stop,
                     );
-                    let summary = pass_line(
+                    let mut message = pass_line(
                         report.summary(&entry.base, entry.level, entry.min_idle),
                         began.elapsed(),
                         stop.load(Ordering::Acquire),
                         stop_reason.get().copied(),
                     );
-                    eprintln!("[SBH-RCH] {summary}");
-                    match report.error {
-                        Some(error) => logger.send(ActivityEvent::Warning {
-                            code: WARNING_CODE.to_string(),
-                            message: format!("{summary}; rch run failed: {error}"),
-                        }),
-                        None => logger.send(ActivityEvent::Info { message: summary }),
+                    if let Some(error) = &report.error {
+                        let _ = write!(message, "; rch run failed: {error}");
                     }
+                    eprintln!("[SBH-RCH] {message}");
+                    logger.send(if report.error.is_some() {
+                        ActivityEvent::Warning {
+                            code: WARNING_CODE.to_string(),
+                            message,
+                        }
+                    } else {
+                        ActivityEvent::Info { message }
+                    });
                 }
             });
         if let Err(error) = spawned {
@@ -1948,11 +1952,11 @@ pub(super) mod tests {
     }
 
     fn calls(dir: &Path) -> Vec<String> {
-        fs::read_to_string(dir.join("calls.log"))
-            .unwrap_or_default()
-            .lines()
-            .map(str::to_string)
-            .collect()
+        let log = match fs::read_to_string(dir.join("calls.log")) {
+            Err(error) if error.kind() == ErrorKind::NotFound => String::new(),
+            read => read.expect("calls.log"),
+        };
+        log.lines().map(str::to_string).collect()
     }
 
     #[derive(Clone, Copy)]

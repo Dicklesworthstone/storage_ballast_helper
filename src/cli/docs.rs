@@ -1896,7 +1896,7 @@ pub fn constants() -> Vec<ConstantDoc> {
             "scoring",
             "MKTEMP_SCRATCH_IDLE_HOURS",
             crate::scanner::scoring::MKTEMP_SCRATCH_IDLE_HOURS,
-            "Idle hours before a folder with nothing but a `mktemp -d` name goes, at every pressure",
+            "Idle hours before a folder with nothing but a temp name (`tmp.AbC123xyz`, `.tmpAb12Cd`) goes, at every pressure",
             "src/scanner/scoring.rs",
         ),
         constant(

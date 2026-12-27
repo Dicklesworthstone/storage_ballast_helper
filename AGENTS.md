@@ -750,7 +750,7 @@ Every tunable default and hard-coded limit the daemon runs with, read from the c
 | rch | `RCH_PRESSURE_POOLED_IDLE_MINUTES` | `60` | Pooled idle floor (minutes) under pressure | `src/scanner/scoring.rs` |
 | rch | `RCH_PRESSURE_PER_JOB_IDLE_MINUTES` | `30` | Per-job idle floor (minutes) under pressure | `src/scanner/scoring.rs` |
 | rch | `RCH_IDLE_PROBE_MAX_ENTRIES_UNDER_PRESSURE` | `2000000` | Entries the idle probe may walk under pressure | `src/scanner/scoring.rs` |
-| scoring | `MKTEMP_SCRATCH_IDLE_HOURS` | `168` | Idle hours before a folder with nothing but a `mktemp -d` name goes, at every pressure | `src/scanner/scoring.rs` |
+| scoring | `MKTEMP_SCRATCH_IDLE_HOURS` | `168` | Idle hours before a folder with nothing but a temp name (`tmp.AbC123xyz`, `.tmpAb12Cd`) goes, at every pressure | `src/scanner/scoring.rs` |
 | scoring | `SMALLEST_REBUILDABLE_BYTES` | `1 MiB` | A smaller `node_modules`, `dist`, `build` or cargo store stays | `src/scanner/scoring.rs` |
 | scoring | `NEXT_BUILD_IDLE_HOURS` | `12` | Idle hours before a Next.js build (`.next`) goes, at every pressure | `src/scanner/scoring.rs` |
 | scoring | `CARGO_STORE_IDLE_DAYS` | `7` | Days after cargo's last use before one of its download stores goes, at every pressure | `src/scanner/scoring.rs` |

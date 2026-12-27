@@ -99,3 +99,24 @@ pub(crate) fn tempdir_outside_git() -> tempfile::TempDir {
         .find_map(|base| tempfile::tempdir_in(base).ok())
         .unwrap_or_else(|| tempfile::tempdir_in(&candidates[1]).expect("scratch directory"))
 }
+
+/// Dates `dir` and everything in it ten days back.
+#[cfg(test)]
+pub(crate) fn leave_alone_for_ten_days(dir: &std::path::Path) {
+    let then = std::time::SystemTime::now() - std::time::Duration::from_hours(240);
+    let date_back = |path: &std::path::Path| {
+        std::fs::File::open(path)
+            .unwrap()
+            .set_modified(then)
+            .unwrap();
+    };
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            leave_alone_for_ten_days(&path);
+        } else {
+            date_back(&path);
+        }
+    }
+    date_back(dir);
+}

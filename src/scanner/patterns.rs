@@ -2105,9 +2105,11 @@ fn builtin_patterns() -> Vec<ArtifactPattern> {
             confidence: 0.45,
             category: ArtifactCategory::CacheDir,
         },
+        // Not a prefix: `.cache-run-complete.staging-conflict-fixture` was a
+        // test's data, one of 274 such folders deleted on ts2 (bd-wrhq).
         ArtifactPattern {
             name: "dot-cache",
-            kind: MatchKind::Prefix(".cache"),
+            kind: MatchKind::Exact(".cache"),
             confidence: 0.62,
             category: ArtifactCategory::CacheDir,
         },
@@ -2411,6 +2413,7 @@ mod tests {
         is_obvious_build_artifact_basename, is_obvious_build_artifact_basename_given,
         structural_score,
     };
+    use crate::leave_alone_for_ten_days;
     use crate::platform::{linux, macos};
     use std::path::{Path, PathBuf};
 
@@ -3894,6 +3897,18 @@ mod tests {
             StructuralSignals::default(),
         );
         assert_eq!(dot_tmp.pattern_name, "dot-tmp");
+        // A cache is called `.cache`. What only starts like it can be anything.
+        for (name, category) in [
+            (".cache", ArtifactCategory::CacheDir),
+            (
+                ".cache-run-complete.staging-conflict-fixture",
+                ArtifactCategory::Unknown,
+            ),
+        ] {
+            let path = Path::new("/data/tmp/publication-lane").join(name);
+            let class = registry.classify(&path, StructuralSignals::default());
+            assert_eq!(class.category, category, "{name}");
+        }
         // A repository checked out into mktemp scratch is not reclaimable.
         let with_git = registry.classify(
             Path::new("/tmp/tmp.AbC123xyzQ"),
@@ -3922,28 +3937,18 @@ mod tests {
         assert_eq!(class.pattern_name, "mktemp-scratch");
     }
 
-    /// Dates `dir` and everything in it ten days back.
-    fn leave_alone_for_ten_days(dir: &Path) {
-        let then = std::time::SystemTime::now() - std::time::Duration::from_hours(240);
-        for entry in std::fs::read_dir(dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                leave_alone_for_ten_days(&path);
-            } else {
-                std::fs::File::open(path)
-                    .unwrap()
-                    .set_modified(then)
-                    .unwrap();
-            }
-        }
-        std::fs::File::open(dir)
-            .unwrap()
-            .set_modified(then)
-            .unwrap();
-    }
-
     #[test]
     fn stale_mktemp_scratch_is_reclaimed_but_fresh_scratch_is_kept() {
+        stale_temp_folder_is_reclaimed_but_a_fresh_one_is_kept("fsfs-quickstart.ZH7Q3npF");
+    }
+
+    /// bd-wrhq: these went after half an hour, 23,000 in two and a half days.
+    #[test]
+    fn a_folder_named_by_rusts_tempfile_waits_as_long_as_one_from_mktemp() {
+        stale_temp_folder_is_reclaimed_but_a_fresh_one_is_kept(".tmpAb12Cd");
+    }
+
+    fn stale_temp_folder_is_reclaimed_but_a_fresh_one_is_kept(name: &str) {
         use crate::core::config::ScoringConfig;
         use crate::scanner::scoring::{
             ActiveReferenceSummary, CandidateInput, DecisionAction, ScoringEngine,
@@ -3952,7 +3957,7 @@ mod tests {
         let registry = ArtifactPatternRegistry::default();
         let mut engine = ScoringEngine::from_config(&ScoringConfig::default(), 30);
         let base = tempfile::tempdir_in("/tmp").expect("tempdir under /tmp");
-        let path = base.path().join("bl/fsfs-quickstart.ZH7Q3npF");
+        let path = base.path().join("bl").join(name);
         let deep = path.join("copy/crates/core/data/output.bin");
         std::fs::create_dir_all(deep.parent().unwrap()).unwrap();
         std::fs::write(&deep, "x").unwrap();
@@ -3974,7 +3979,7 @@ mod tests {
         let fresh = engine.score_candidate(&candidate(Duration::from_mins(10)), 0.95);
         assert_eq!(fresh.decision.action, DecisionAction::Keep, "{fresh:?}");
         let unreadable = CandidateInput {
-            path: path.with_file_name("not-there.ZH7Q3npF"),
+            path: base.path().join("not-there").join(name),
             ..candidate(week)
         };
         let unreadable = engine.score_candidate(&unreadable, 1.0);
@@ -3999,6 +4004,16 @@ mod tests {
         std::fs::write(&deep, "y").unwrap();
         let used = engine.score_candidate(&candidate(week), 1.0);
         assert!(used.vetoed, "{used:?}");
+        leave_alone_for_ten_days(path);
+        let left = engine.score_candidate(&candidate(week), 1.0);
+        assert_eq!(left.decision.action, DecisionAction::Delete, "{left:?}");
+        let report = path.join("RESULTS.md");
+        std::fs::write(&report, "x").unwrap();
+        leave_alone_for_ten_days(path);
+        let reported = engine.score_candidate(&candidate(week), 1.0);
+        assert!(reported.vetoed, "{reported:?}");
+        std::fs::remove_file(report).unwrap();
+        std::fs::write(&deep, "z").unwrap();
         // A folder that stays anyway is not read: 765,000 entries on one host.
         engine.set_regret(
             std::collections::HashMap::new(),

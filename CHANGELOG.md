@@ -33,6 +33,16 @@ Versions with published GitHub Release assets are marked **[release]**. Versions
 
 ### Fixed
 
+- **Folders that Rust programs name `.tmpXXXXXX` are no longer deleted after
+  half an hour** (bd-wrhq). When space was short, sbh took them for their name
+  alone. A long test can go that long without a write. In two and a half days
+  23,000 went on 18 servers, most of them less than a day old, for 0.5% of the
+  space sbh freed. They now wait a week without a write, like folders from
+  `mktemp -d` since v0.9.9, and stay while a report or a patch lies in them. With
+  build output in them they go as before. `.cache` means a folder of just that
+  name now: `.cache-run-complete.staging-conflict-fixture` was a test's data.
+- **A failed `rch` call no longer looks like "0 trees" in the system journal.**
+  The reason was only in sbh's own log.
 - **The daemon no longer uses more and more memory on big servers** (bd-hdmt).
   It remembered every source folder it had walked past. On one server that made
   319,310 entries and 647 MB, and above 512 MB the daemon looks at the disks only

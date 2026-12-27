@@ -62158,6 +62158,8 @@ cat plan.json
         std::fs::create_dir_all(repository.join("refs")).unwrap();
         std::fs::create_dir(repository.join("objects")).unwrap();
         std::fs::write(repository.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        // All of them: a recent write would keep a folder by itself.
+        crate::leave_alone_for_ten_days(&root);
 
         let mut config = Config::default();
         config.scanner.root_paths = vec![root.clone()];
@@ -62169,8 +62171,6 @@ cat plan.json
         config.scanner.max_scan_duty_cycle_pct = 100;
         config.scanner.log_truncation.enabled = false;
         config.scoring.min_score = 0.0;
-        // The folders are seconds old, which alone would keep them.
-        config.scoring.false_positive_loss = 1.0;
         let executor_config = Arc::new(SharedExecutorConfig::new(
             false,
             10,
@@ -62280,6 +62280,10 @@ cat plan.json
             }
             std::fs::File::create(root.join(format!("log-{index}"))).unwrap();
         }
+        // A recent write would keep a folder by itself.
+        for folder in [&finished, &too_deep, &protected] {
+            crate::leave_alone_for_ten_days(folder);
+        }
 
         let mut config = Config::default();
         config.scanner.root_paths = vec![root.clone()];
@@ -62291,8 +62295,6 @@ cat plan.json
         config.scanner.max_scan_duty_cycle_pct = 100;
         config.scanner.log_truncation.enabled = false;
         config.scoring.min_score = 0.0;
-        // The folders are seconds old, which alone would keep them.
-        config.scoring.false_positive_loss = 1.0;
         let executor_config = Arc::new(SharedExecutorConfig::new(
             false,
             10,

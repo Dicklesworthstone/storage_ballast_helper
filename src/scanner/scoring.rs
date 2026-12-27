@@ -1716,17 +1716,19 @@ fn is_macos_application_support_cache_path(text: &str) -> bool {
             || (contains_ci(text, "/Service Worker/") && contains_ci(text, "/CacheStorage")))
 }
 
-/// Idle hours before a `mktemp -d` folder goes for its name alone. The name says
-/// that a program made the folder, not that anybody is done with it: on one host
-/// open tasks pointed to 17 of them, idle for up to five days. A week is also
-/// what `check --agent-scratch` calls idle (bd-jja6).
+/// Idle hours before a folder goes for the name that `mktemp -d` or Rust's
+/// tempfile (`.tmpAb12Cd`) gave it. The name says that a program made the folder,
+/// not that anybody is done with it: on one host open tasks pointed to 17 of
+/// them, idle for up to five days. A week is also what `check --agent-scratch`
+/// calls idle (bd-jja6). `.tmpAb12Cd` used to go after half an hour: 23,000 in
+/// two and a half days on 18 hosts, for 0.5% of the space sbh freed (bd-wrhq).
 pub(crate) const MKTEMP_SCRATCH_IDLE_HOURS: u64 = 168;
 
-/// Refuses a folder that only its `mktemp -d` name marks as scratch while it may
-/// still be in use, and for good when it holds a report or a patch: agents keep
-/// whole reviews in such folders (bd-jja6).
+/// Refuses a folder that only its temp name marks as scratch while it may still
+/// be in use, and for good when it holds a report or a patch: agents keep whole
+/// reviews in such folders (bd-jja6).
 fn named_scratch_veto_reason(input: &CandidateInput) -> Option<Cow<'static, str>> {
-    if !is_known_only_by_mktemp_name(input) {
+    if !is_known_only_by_temp_name(input) {
         return None;
     }
     if input.age < Duration::from_hours(MKTEMP_SCRATCH_IDLE_HOURS) {
@@ -1740,15 +1742,18 @@ fn named_scratch_veto_reason(input: &CandidateInput) -> Option<Cow<'static, str>
     ))
 }
 
-fn is_known_only_by_mktemp_name(input: &CandidateInput) -> bool {
-    input.classification.pattern_name == "mktemp-scratch" && !input.signals.has_strong_signal()
+fn is_known_only_by_temp_name(input: &CandidateInput) -> bool {
+    matches!(
+        input.classification.pattern_name.as_ref(),
+        "mktemp-scratch" | "dot-tmp"
+    ) && !input.signals.has_strong_signal()
 }
 
 /// The age of a candidate comes from a sample of three levels, and people work
 /// further down. No limit on the entries: a folder too large to read would stay
 /// for good, and the largest one seen (2.5 million, 56 GB) took 17 seconds.
 fn named_scratch_activity_veto_reason(input: &CandidateInput) -> Option<Cow<'static, str>> {
-    if !is_known_only_by_mktemp_name(input) {
+    if !is_known_only_by_temp_name(input) {
         return None;
     }
     let idle = Duration::from_hours(MKTEMP_SCRATCH_IDLE_HOURS);
