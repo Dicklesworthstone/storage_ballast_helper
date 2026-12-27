@@ -34515,14 +34515,14 @@ daemon_rss_hard_limit_bytes = 524288000 # raised once already
             if key == "root_paths" && cfg!(not(target_os = "linux")) {
                 continue;
             }
-            let real = section
+            let compiled = section
                 .iter()
                 .copied()
                 .chain(key.split('.'))
                 .try_fold(&defaults, |value, part| value.get(part));
             let stated: serde_json::Value = serde_json::from_str(stated).expect(line);
             assert_eq!(
-                real,
+                compiled,
                 Some(&stated),
                 "CONFIG.md, [{}] {key}",
                 section.join(".")
