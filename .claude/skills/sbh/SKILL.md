@@ -73,7 +73,7 @@ sbh unprotect /path            # Remove marker
 sbh undo --list                # Quarantined folders; `sbh undo <ID>` puts one back
 ```
 
-Config globs: `scanner.protected_paths`. Hard vetoes (always enforced): `.git/` dirs, folders in use, files younger than `min_file_age_minutes`, non-writable parents.
+Config globs: `scanner.protected_paths`. Hard vetoes (always enforced): `.git/` dirs, folders in use, builds an installed program links into, files younger than `min_file_age_minutes`, non-writable parents.
 
 ---
 

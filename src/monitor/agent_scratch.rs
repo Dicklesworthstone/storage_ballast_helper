@@ -22,6 +22,7 @@ use serde::{Serialize, Serializer};
 use crate::platform::pal::Platform;
 use crate::scanner::protection::{MARKER_FILENAME, ProtectionRegistry};
 use crate::scanner::quarantine::open_beneath;
+use crate::scanner::scoring::ActiveReferenceSummary;
 use crate::scanner::walker::{ActiveReferenceIndex, collect_active_reference_index};
 
 const MAX_SESSIONS: usize = 2048;
@@ -831,9 +832,7 @@ fn classify(session: &mut Session, index: &ActiveReferenceIndex, min_idle_days: 
     if let Some(transcript) = &session.transcript {
         references.push(index.summary_for(transcript));
     }
-    let active = references
-        .iter()
-        .any(|summary| summary.processes.iter().any(|process| !process.is_empty()));
+    let active = references.iter().any(ActiveReferenceSummary::is_in_use);
     let complete = references
         .iter()
         .all(|summary| summary.incomplete_reason.is_none());

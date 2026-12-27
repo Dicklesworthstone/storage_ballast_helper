@@ -4070,6 +4070,13 @@ pub fn collect_active_reference_index(
         index.complete = false;
     }
     let process_names = collect_process_owners(platform, &roots, &mut index);
+    for installed in super::installed_programs::known().iter() {
+        index.add_reference(&roots, &installed.program, |summary| {
+            summary
+                .installed_at
+                .get_or_insert_with(|| installed.installed_at.clone());
+        });
+    }
 
     // The cargo home and target directory a live build names are in use for
     // as long as it runs, whatever it holds open (bd-d1kt). Coverage matters:

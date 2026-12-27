@@ -30,6 +30,11 @@ Versions with published GitHub Release assets are marked **[release]**. Versions
   `sbh status` show such entries. **Entries from earlier versions stay**, because
   nothing marks them as made by `sbh clean`; `sbh emergency PATH` frees them after
   a confirmation.
+- **A build stays when an installed program runs from it** (bd-m5gu). With
+  `ln -s ~/tool/target/release/tool ~/.local/bin/tool` nothing opens the program
+  between two runs, so its build looked idle. Deleting it would leave a dead link.
+  The same goes for a program that a systemd unit, a launchd job or a cron job
+  starts straight from a build.
 
 ## v0.9.12 **[release]**
 

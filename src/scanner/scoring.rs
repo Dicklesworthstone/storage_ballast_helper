@@ -187,6 +187,9 @@ pub struct EvidenceLedger {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ActiveReferenceSummary {
     pub processes: Vec<ActiveReferenceProcess>,
+    /// The link or service definition through which a program in the tree is
+    /// installed (bd-m5gu). It is needed whether or not it runs right now.
+    pub installed_at: Option<PathBuf>,
     pub incomplete_reason: Option<String>,
 }
 
@@ -211,8 +214,7 @@ pub struct ActiveReferenceProcess {
 impl ActiveReferenceSummary {
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.incomplete_reason.is_none()
-            && self.processes.iter().all(ActiveReferenceProcess::is_empty)
+        self.incomplete_reason.is_none() && !self.is_in_use()
     }
 
     pub fn add_open_file_descriptor(&mut self, pid: i32, name: Option<String>) {
@@ -258,31 +260,37 @@ impl ActiveReferenceSummary {
             .iter()
             .filter(|process| !process.is_empty())
             .collect::<Vec<_>>();
-        if active.is_empty() && self.incomplete_reason.is_none() {
-            return None;
-        }
-
-        let mut process_reasons = active
+        let mut reasons = active
             .iter()
             .take(3)
             .map(|process| process.safe_reclaim_reason())
             .collect::<Vec<_>>();
-        let remaining = active.len().saturating_sub(process_reasons.len());
+        let remaining = active.len().saturating_sub(reasons.len());
         if remaining > 0 {
-            process_reasons.push(format!("and {remaining} more processes"));
+            reasons.push(format!("and {remaining} more processes"));
         }
-        if let Some(reason) = &self.incomplete_reason {
-            process_reasons.push(reason.clone());
+        if let Some(installed_at) = &self.installed_at {
+            reasons.push(format!(
+                "{} runs a program from here",
+                installed_at.display()
+            ));
         }
-
-        if active.is_empty() {
+        if reasons.is_empty() {
             return self.incomplete_reason.clone().map(Cow::Owned);
         }
+        reasons.extend(self.incomplete_reason.clone());
 
         Some(Cow::Owned(format!(
             "Cannot reclaim safely: {}",
-            process_reasons.join("; ")
+            reasons.join("; ")
         )))
+    }
+
+    /// Whether something was found that needs the tree. What an incomplete
+    /// sweep may have missed does not count.
+    #[must_use]
+    pub fn is_in_use(&self) -> bool {
+        self.installed_at.is_some() || self.processes.iter().any(|process| !process.is_empty())
     }
 
     /// The private walk index owns its summaries from construction and keeps

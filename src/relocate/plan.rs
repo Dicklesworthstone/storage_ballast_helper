@@ -339,7 +339,7 @@ impl Holders {
         let Some(reason) = summary.safe_reclaim_reason() else {
             return Self::None;
         };
-        if summary.processes.iter().any(|process| !process.is_empty()) {
+        if summary.is_in_use() {
             Self::Held(reason.into_owned())
         } else {
             Self::Unknown(reason.into_owned())

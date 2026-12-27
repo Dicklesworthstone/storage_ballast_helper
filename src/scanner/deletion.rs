@@ -38,6 +38,7 @@ use crate::platform::pal::Platform;
 use crate::platform::sacred_catalog::cross_platform_sacred_paths;
 use crate::platform::types::SacredPath;
 use crate::scanner::active_lease;
+use crate::scanner::installed_programs;
 use crate::scanner::patterns::{
     ArtifactCategory, ArtifactClassification, StructuralSignals,
     is_obvious_build_artifact_basename_given,
@@ -794,6 +795,9 @@ pub enum SkipReason {
     /// Build output that changed after the scan, or has nothing beside it to be
     /// built from (`scoring::build_output_keep_reason`).
     BuildOutputNeeded,
+    /// A link in a program folder, or a service, leads to a program in the
+    /// candidate (`installed_programs`).
+    InstalledProgram,
 }
 
 impl SkipReason {
@@ -803,7 +807,7 @@ impl SkipReason {
     /// mapping a `skipped_by_reason` JSON key back to its prose. Previously this
     /// list was duplicated at each call site, so adding a variant silently left
     /// it unexplained. `all_covers_every_variant` guards completeness.
-    pub const ALL: [Self; 29] = [
+    pub const ALL: [Self; 30] = [
         Self::TargetFreeReached,
         Self::PathGone,
         Self::FileOpen,
@@ -833,6 +837,7 @@ impl SkipReason {
         Self::FilesystemRecovery,
         Self::BatchTimeSpent,
         Self::BuildOutputNeeded,
+        Self::InstalledProgram,
     ];
 
     /// Resolve a `skipped_by_reason` key back to its variant.
@@ -876,6 +881,7 @@ impl SkipReason {
             Self::FilesystemRecovery => "filesystem_recovery",
             Self::BatchTimeSpent => "batch_time_spent",
             Self::BuildOutputNeeded => "build_output_needed",
+            Self::InstalledProgram => "installed_program",
         }
     }
 
@@ -944,6 +950,9 @@ impl SkipReason {
             }
             Self::BuildOutputNeeded => {
                 "build output that changed since the scan, or that nothing beside it can build again"
+            }
+            Self::InstalledProgram => {
+                "a link in a program folder, or a service, runs a program from inside it"
             }
         }
     }
@@ -2852,6 +2861,12 @@ impl DeletionExecutor {
             && scoring::build_output_keep_reason(path, Duration::MAX).is_some()
         {
             return Err(SkipReason::BuildOutputNeeded);
+        }
+
+        // 6e. A link or a service leads to a program in it. Nothing opens that
+        //     program between two runs, so the open-file check cannot see it.
+        if meta.is_dir() && installed_programs::is_installed_from(path) {
+            return Err(SkipReason::InstalledProgram);
         }
 
         Ok(())
@@ -5671,6 +5686,7 @@ mod tests {
                 SkipReason::FilesystemRecovery => 26,
                 SkipReason::BatchTimeSpent => 27,
                 SkipReason::BuildOutputNeeded => 28,
+                SkipReason::InstalledProgram => 29,
             }
         }
         let mut seen = [false; SkipReason::ALL.len()];
@@ -9035,6 +9051,35 @@ mod tests {
         fs::rename(dir.path().join("app"), project.join("app")).unwrap();
         assert!(settles(&preflight, free));
         assert_eq!(while_running("", &project), in_use);
+    }
+
+    /// bd-m5gu: `ln -s …/target/release/tool ~/.local/bin/tool`. Whatever chose
+    /// the build, it stays as long as the link leads into it.
+    #[cfg(unix)]
+    #[test]
+    fn a_build_an_installed_program_runs_from_goes_only_without_the_link() {
+        let (builds, home) = (scratch_dir(), scratch_dir());
+        let target = builds.path().join("target");
+        fs::create_dir_all(target.join("release")).unwrap();
+        fs::write(target.join("release/tool"), b"program").unwrap();
+        let programs = home.path().join(".local/bin");
+        fs::create_dir_all(&programs).unwrap();
+        let link = programs.join("tool");
+        std::os::unix::fs::symlink(target.join("release/tool"), &link).unwrap();
+
+        let executor = DeletionExecutor::new(DeletionConfig::default(), None);
+        let candidate = make_candidate(&target, 1, 1.0);
+        let preflight =
+            || executor.preflight_check(&candidate, None, &mut SacredScanStats::default(), None);
+        installed_programs::TEST_HOME.set(Some(home.path().to_path_buf()));
+        let linked = preflight();
+        // A copy does not need the build it came from.
+        fs::remove_file(&link).unwrap();
+        fs::write(&link, b"program").unwrap();
+        let copied = preflight();
+        installed_programs::TEST_HOME.set(None);
+        assert_eq!(linked, Err(SkipReason::InstalledProgram));
+        assert_eq!(copied, Ok(()));
     }
 
     #[test]

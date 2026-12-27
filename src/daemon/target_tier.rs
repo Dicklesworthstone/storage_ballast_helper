@@ -28,7 +28,9 @@
 //! 4. within `scanner.target_only_idle_hours`, the directory was neither
 //!    created nor modified (the walker's age rule) and nothing inside it was
 //!    modified;
-//! 5. no process holds a file open in it or works inside it.
+//! 5. no process holds a file open in it or works inside it, and no link in a
+//!    program folder and no service leads to a program in it
+//!    (`scanner::installed_programs`).
 //!
 //! The survivors share the ordinary scanner's regret calibration, category
 //! suspensions and repeated-cache-deletion idle floors, then reach the executor
@@ -2468,6 +2470,34 @@ pub(super) mod tests {
             assert!(!candidate.vetoed);
             assert_eq!(candidate.decision.action, DecisionAction::Delete);
         }
+    }
+
+    /// bd-m5gu: nothing runs or opens the program between two uses.
+    #[cfg(unix)]
+    #[test]
+    fn a_target_an_installed_program_runs_from_stays() {
+        use crate::scanner::installed_programs::TEST_HOME;
+
+        let (_temp, root) = scratch_root();
+        for name in ["target-idle", "target-installed"] {
+            cargo_target(&root.join(name));
+        }
+        age(&root, 48);
+        let home = tempfile::tempdir().unwrap();
+        let programs = home.path().join(".local/bin");
+        fs::create_dir_all(&programs).unwrap();
+        let link = programs.join("demo");
+        let program = root.join("target-installed/debug/deps/libdemo.rlib");
+        std::os::unix::fs::symlink(program, &link).unwrap();
+
+        TEST_HOME.set(Some(home.path().to_path_buf()));
+        let linked = select_in(&root, &MockPlatform::healthy());
+        fs::remove_file(&link).unwrap();
+        let unlinked = select_in(&root, &MockPlatform::healthy());
+        TEST_HOME.set(None);
+        assert_eq!(names(&linked), ["target-idle"]);
+        assert_eq!(linked.left.get("vetoed"), Some(&1));
+        assert_eq!(names(&unlinked), ["target-idle", "target-installed"]);
     }
 
     #[test]
