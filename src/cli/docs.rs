@@ -1184,6 +1184,13 @@ pub fn constants() -> Vec<ConstantDoc> {
             "src/scanner/index.rs",
         ),
         constant(
+            "scanner",
+            "LIVE_RECORD_LIMIT",
+            crate::scanner::index::LIVE_RECORD_LIMIT,
+            "Indexed folders above which vetoes that touch nothing scored are given up",
+            "src/scanner/index.rs",
+        ),
+        constant(
             "ewma",
             "DEFAULT_RATE_HISTORY_CAP",
             ewma::DEFAULT_RATE_HISTORY_CAP,

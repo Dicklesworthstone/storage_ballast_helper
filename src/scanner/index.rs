@@ -7,7 +7,7 @@
 
 #![allow(missing_docs)]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::ops::Bound::{Excluded, Unbounded};
 use std::path::{Path, PathBuf};
@@ -42,6 +42,12 @@ const CHECKPOINT_VERSION: u32 = 5;
 /// Native identity checks per completed scanner pass. This bounds maintenance
 /// work, not the size of the live index or a blocking filesystem syscall.
 pub const STALE_OBSERVATION_PROBE_BUDGET: usize = 256;
+
+/// Records above which the live index gives up its unused vetoes.
+///
+/// A record takes about 1.5 KB of memory, and the daemon slows down at 512 MB:
+/// 319,310 records did that to one server for 37 hours (2026-12-26).
+pub const LIVE_RECORD_LIMIT: usize = 100_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum IndexedEntryKind {
@@ -851,6 +857,42 @@ impl ScannerCandidateIndex {
         true
     }
 
+    /// The primary records in use, in index order.
+    ///
+    /// These are all folders that sbh has scored, also one it must keep today,
+    /// everything else that is no veto, and the vetoes that touch one of these
+    /// at any known spelling.
+    ///
+    /// A veto refuses what lies above or below it, so one beside all of these
+    /// refuses nothing. When a folder there is scored for the first time, that
+    /// pass looks for vetoes itself, as it does with an empty index. On the
+    /// four servers with the largest indexes (2026-12-26), 77% to 99% of the
+    /// records were such vetoes, most of them a `Cargo.toml` in source code.
+    fn records_in_use(&self) -> Vec<&CandidateIndexRecord> {
+        let needed = |row: &CandidateIndexRecord| {
+            !row.safety_state.is_veto()
+                || row.score.is_some()
+                || row.fail_count > 0
+                // Joins the vetoes and candidates below two spellings of one folder.
+                || self.alias_paths.contains_key(&row.identity)
+        };
+        let mut kept = HashSet::new();
+        let mut above = HashSet::new();
+        let primary = self.records.values().filter(|row| needed(row));
+        for row in primary.chain(self.aliases.values()) {
+            kept.insert(row.path.as_path());
+            above.extend(row.path.ancestors().skip(1));
+        }
+        self.records
+            .values()
+            .filter(|row| {
+                needed(row)
+                    || above.contains(row.path.as_path())
+                    || row.path.ancestors().any(|path| kept.contains(path))
+            })
+            .collect()
+    }
+
     /// Retire obsolete observations with bounded native maintenance work.
     ///
     /// Path events revoke scores without advancing the global generation, so
@@ -859,6 +901,7 @@ impl ScannerCandidateIndex {
     /// in that generation. Only confirmed absence or replacement retires a
     /// binding; unreadable safety evidence remains intact. Older-generation
     /// hints without veto, alias or retry evidence can still retire in memory.
+    /// Above [`LIVE_RECORD_LIMIT`] only the records in use stay.
     /// Returns the number of primary or alternate observations retired.
     pub fn evict_stale(&mut self, now: SystemTime) -> usize {
         self.evict_stale_with_probe(now, STALE_OBSERVATION_PROBE_BUDGET, |path| {
@@ -911,6 +954,14 @@ impl ScannerCandidateIndex {
                 // sweep positively establishes that this binding has gone.
                 || record.fail_count > 0
         });
+        if self.records.len() > LIVE_RECORD_LIMIT {
+            let used: HashSet<_> = self
+                .records_in_use()
+                .into_iter()
+                .map(|record| record.identity)
+                .collect();
+            self.records.retain(|identity, _| used.contains(identity));
+        }
         let records = &self.records;
         self.paths
             .retain(|_, identity| records.contains_key(identity));
@@ -1814,6 +1865,57 @@ mod tests {
         assert!(index.get(failing.identity).is_some());
         assert!(index.get(current.identity).is_some());
         assert_eq!(index.paths.len(), index.len());
+    }
+
+    /// ts2 (2026-12-26): 319,310 records, 99% of them vetoes that touched no
+    /// folder sbh had ever scored, and none was ever given up.
+    #[test]
+    fn a_full_index_gives_up_only_the_vetoes_that_touch_nothing_scored() {
+        use CandidateSafetyState::{Safe, Vetoed};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let template = observed_record(tmp.path(), Vetoed);
+        let row = |path: String, inode: usize, safety_state, score| CandidateIndexRecord {
+            path: PathBuf::from(path),
+            identity: IndexedIdentity {
+                inode: inode as u64,
+                ..template.identity
+            },
+            safety_state,
+            score,
+            ..template.clone()
+        };
+        let source = |inode| row(format!("/src/{inode}/Cargo.toml"), inode, Vetoed, None);
+        let sweep = |index: &mut ScannerCandidateIndex| {
+            index.evict_stale_with_probe(SystemTime::now(), 0, |_| unreachable!())
+        };
+        let used = [
+            ("/cache/free", Safe, Some(0.9)),
+            ("/cache/held", Safe, Some(0.9)),
+            ("/cache/held/deep/Cargo.toml", Vetoed, None),
+            // Too young today, and it will still hold source code tomorrow.
+            ("/cache/young", Vetoed, Some(0.0)),
+            ("/cache/young/deep/Cargo.toml", Vetoed, None),
+        ];
+        let mut index = ScannerCandidateIndex::new(context("full"));
+        for (inode, (path, safety_state, score)) in used.into_iter().enumerate() {
+            index.upsert(row(path.to_string(), inode, safety_state, score));
+        }
+        for inode in used.len()..LIVE_RECORD_LIMIT {
+            index.upsert(source(inode));
+        }
+        assert_eq!(sweep(&mut index), 0, "nothing goes while there is room");
+        assert_eq!(index.len(), LIVE_RECORD_LIMIT);
+
+        index.upsert(source(LIVE_RECORD_LIMIT));
+        assert_eq!(sweep(&mut index), LIVE_RECORD_LIMIT + 1 - used.len());
+        let paths: Vec<_> = index.paths.keys().collect();
+        assert_eq!(paths, used.map(|(path, ..)| Path::new(path)));
+
+        index.upsert(row("/cache/young".to_string(), 3, Safe, Some(0.9)));
+        let ranked = index.ranked_records(SystemTime::now(), 10);
+        assert_eq!(ranked.len(), 1, "both folders with source code stay held");
+        assert_eq!(ranked[0].path, Path::new("/cache/free"));
     }
 
     #[test]

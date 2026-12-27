@@ -649,6 +649,7 @@ Every tunable default and hard-coded limit the daemon runs with, read from the c
 | emergency | `MAX_PENDING_RECEIPTS` | `256` | Receipt records held in memory while every destination fails | `src/cli/emergency_receipt.rs` |
 | emergency | `MAX_PENDING_RECEIPT_BYTES` | `4 MiB` | Receipt and path bytes held in memory while every destination fails | `src/cli/emergency_receipt.rs` |
 | scanner | `STALE_OBSERVATION_PROBE_BUDGET` | `256` | Indexed path bindings re-identified per completed scanner pass | `src/scanner/index.rs` |
+| scanner | `LIVE_RECORD_LIMIT` | `100000` | Indexed folders above which vetoes that touch nothing scored are given up | `src/scanner/index.rs` |
 | ewma | `DEFAULT_RATE_HISTORY_CAP` | `200` | Estimator's own history cap | `src/monitor/ewma.rs` |
 | ewma | `BURST_CALIBRATION_MIN` | `30` | Samples before burstiness is calibrated | `src/monitor/ewma.rs` |
 | guardrails | `min_observations` | `60` | Observations before the guard can alarm | `src/monitor/guardrails.rs` |

@@ -1,6 +1,6 @@
 //! Bounded, crash-consistent persistence for scanner hints.
 //!
-//! Serialize the live ordered map twice (hash, then file), never clone every
+//! Serialize the records twice (hash, then file), never clone every
 //! record or build a second index-sized JSON buffer. A private staging file is
 //! flushed and synced before atomic replacement. A failed save cannot truncate
 //! the last good checkpoint or a predictable `.tmp` path belonging to someone
@@ -15,8 +15,7 @@ use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
 use serde::de::{self, SeqAccess, Visitor};
-use serde::ser::SerializeSeq;
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::{
@@ -78,26 +77,14 @@ fn read_records<'de, D: Deserializer<'de>>(
     deserializer.deserialize_seq(RecordsVisitor)
 }
 
-struct OrderedRecords<'a, K>(&'a BTreeMap<K, CandidateIndexRecord>);
-
-impl<K> Serialize for OrderedRecords<'_, K> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-        let mut sequence = serializer.serialize_seq(Some(self.0.len()))?;
-        for record in self.0.values() {
-            sequence.serialize_element(record)?;
-        }
-        sequence.end()
-    }
-}
-
 #[derive(Serialize)]
 struct CheckpointView<'a> {
     version: u32,
     context: &'a ScannerIndexContext,
     event_generation: u64,
-    records: OrderedRecords<'a, IndexedIdentity>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    aliases: Option<OrderedRecords<'a, PathBuf>>,
+    records: &'a [&'a CandidateIndexRecord],
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    aliases: &'a [&'a CandidateIndexRecord],
     integrity_hash: [u8; 32],
 }
 
@@ -298,27 +285,29 @@ fn save_with(
     limit: u64,
     before_publish: impl FnOnce(&Path) -> io::Result<()>,
 ) -> io::Result<()> {
-    if index.records.len().saturating_add(index.aliases.len()) > MAX_CHECKPOINT_RECORDS {
+    // Four servers saved nothing for 60 hours, because this counted the vetoes
+    // that touch nothing sbh has scored as well.
+    let records = index.records_in_use();
+    let aliases: Vec<_> = index.aliases.values().collect();
+    if records.len().saturating_add(aliases.len()) > MAX_CHECKPOINT_RECORDS {
         return Err(invalid("scanner checkpoint record limit exceeded"));
     }
-    let records = OrderedRecords(&index.records);
-    let aliases = (!index.aliases.is_empty()).then_some(OrderedRecords(&index.aliases));
-    let integrity_hash = if let Some(aliases) = &aliases {
+    let integrity_hash = if aliases.is_empty() {
+        integrity_hash(&index.context, index.event_generation, &records, limit)?
+    } else {
         integrity_hash(
             &index.context,
             index.event_generation,
-            &(&records, aliases),
+            &(&records, &aliases),
             limit,
         )?
-    } else {
-        integrity_hash(&index.context, index.event_generation, &records, limit)?
     };
     let checkpoint = CheckpointView {
         version: CHECKPOINT_VERSION,
         context: &index.context,
         event_generation: index.event_generation,
-        records,
-        aliases,
+        records: &records,
+        aliases: &aliases,
         integrity_hash,
     };
     let parent = path
@@ -871,5 +860,118 @@ mod tests {
         assert!(loaded.is_empty());
         assert!(loaded.paths.is_empty());
         assert_eq!(fs::read(path).unwrap(), bytes);
+    }
+
+    /// A candidate, or a folder that must stay and was never scored.
+    fn row(path: &str, inode: u64, safety_state: CandidateSafetyState) -> CandidateIndexRecord {
+        let mut row = fixture("row").records.into_values().next().unwrap();
+        row.path = PathBuf::from(path);
+        row.identity.inode = inode;
+        row.safety_state = safety_state;
+        row.score = (!safety_state.is_veto()).then_some(0.9);
+        row
+    }
+
+    /// Four servers saved nothing for 60 hours: they knew of more than 100,000
+    /// folders that must stay, and of a few hundred candidates.
+    #[test]
+    fn any_number_of_vetoes_beside_the_candidates_leaves_room_to_save_them() {
+        use CandidateSafetyState::{Safe, Vetoed};
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("index.json");
+        let mut index = ScannerCandidateIndex::new(fixture("busy").context);
+        let last = MAX_CHECKPOINT_RECORDS as u64;
+        for inode in 0..=last {
+            index.upsert(row(&format!("/src/{inode}"), inode, Vetoed));
+        }
+        index.upsert(row("/cache/free", last + 1, Safe));
+        index.upsert(row("/cache/held", last + 2, Safe));
+        index.upsert(row("/cache/held/keep", last + 3, Vetoed));
+        save(&index, &path).unwrap();
+        let (loaded, status) = load(&path, index.context.clone());
+        assert_eq!(status, ScannerIndexLoadStatus::Loaded);
+        let paths: Vec<_> = loaded.paths.keys().collect();
+        assert_eq!(
+            paths,
+            ["/cache/free", "/cache/held", "/cache/held/keep"].map(Path::new)
+        );
+        for index in [&index, &loaded] {
+            let ranked = index.ranked_records(UNIX_EPOCH, 10);
+            assert_eq!(ranked.len(), 1, "a veto inside a candidate still holds it");
+            assert_eq!(ranked[0].path, Path::new("/cache/free"));
+        }
+
+        // Candidates still count against the limit.
+        for inode in 0..=last {
+            index.upsert(row(&format!("/src/{inode}"), inode, Safe));
+        }
+        assert!(save(&index, &path).is_err());
+    }
+
+    proptest::proptest! {
+        /// The records in use refuse every folder sbh has scored exactly as the
+        /// whole index does: also one that is a veto itself today, and when the
+        /// other veto lies below another spelling of a folder.
+        #[test]
+        fn the_records_in_use_refuse_exactly_what_the_whole_index_does(
+            rows in proptest::collection::vec(
+                ("(/[abc]){1,4}", 0u8..4, proptest::option::of("(/[abc]){1,4}")),
+                0..24,
+            ),
+        ) {
+            use crate::scanner::planner::{SafetyObservation, rejected_with_evidence};
+
+            let mut index = ScannerCandidateIndex::new(fixture("any").context);
+            let taken = |index: &ScannerCandidateIndex, path: &str| {
+                index.paths.contains_key(Path::new(path)) || index.aliases.contains_key(Path::new(path))
+            };
+            for (inode, (path, state, other)) in rows.iter().enumerate() {
+                if taken(&index, path) {
+                    continue;
+                }
+                let safety_state = match state {
+                    0 => CandidateSafetyState::Safe,
+                    1 => CandidateSafetyState::ActiveReference,
+                    _ => CandidateSafetyState::Vetoed,
+                };
+                let mut record = row(path, inode as u64, safety_state);
+                if *state == 1 {
+                    record.score = Some(0.0);
+                }
+                index.upsert(record.clone());
+                if let Some(other) = other && !taken(&index, other) {
+                    record.path = PathBuf::from(other);
+                    index.insert_alias(record);
+                }
+            }
+            let mut in_use = index.clone();
+            in_use.records = index
+                .records_in_use()
+                .into_iter()
+                .map(|row| (row.identity, row.clone()))
+                .collect();
+            // Each scored folder as if nothing but its surroundings held it.
+            let refused = |index: &ScannerCandidateIndex| -> BTreeMap<PathBuf, bool> {
+                index
+                    .records
+                    .values()
+                    .chain(index.aliases.values())
+                    .filter(|row| row.score.is_some())
+                    .map(|row| {
+                        let candidate = SafetyObservation {
+                            vetoed: false,
+                            ..row.safety_observation()
+                        };
+                        let others = index
+                            .safety_observations()
+                            .filter(|other| other.path != row.path);
+                        let refused = rejected_with_evidence(std::iter::once(candidate), others);
+                        (row.path.clone(), refused[0])
+                    })
+                    .collect()
+            };
+            proptest::prop_assert_eq!(refused(&in_use), refused(&index));
+        }
     }
 }
