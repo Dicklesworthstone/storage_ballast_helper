@@ -34518,8 +34518,9 @@ daemon_rss_hard_limit_bytes = 524288000 # raised once already
                 !section.is_empty(),
                 "a key outside a config section: {line}"
             );
-            // The scan roots are the one default here that differs by system.
-            if key == "root_paths" && cfg!(not(target_os = "linux")) {
+            // The column holds the Linux default. A row whose default differs on
+            // macOS says so in its description.
+            if cfg!(not(target_os = "linux")) && line.contains("macOS") {
                 continue;
             }
             let compiled = section

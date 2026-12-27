@@ -36,7 +36,7 @@ After a change: `sbh config validate`, then `sudo sbh daemon reload`.
 
 | Key | Default | Description |
 |-----|---------|-------------|
-| `root_paths` | `["/tmp", "/data/tmp", "/var/tmp"]` | Folders to clean (these are the Linux defaults) |
+| `root_paths` | `["/tmp", "/data/tmp", "/var/tmp"]` | Folders to clean (macOS has its own defaults) |
 | `protected_paths` | `[]` | Glob patterns that are never cleaned |
 | `allow_source_tree_roots` | `false` | Accept a scan root that holds source trees |
 | `min_file_age_minutes` | `5` | Younger folders stay |
@@ -82,10 +82,10 @@ file_size_bytes = 2147483648
 | Key | Default | Description |
 |-----|---------|-------------|
 | `enabled` | `true` | Send notifications |
-| `channels` | `["journal", "file"]` | Where to: `journal`, `file`, `desktop`, `webhook` |
+| `channels` | `["journal", "file"]` | Where to: `journal`, `file`, `desktop`, `webhook` (macOS default: also `desktop`) |
 | `forecasts` | `false` | Also send "disk full in N minutes" |
-| `desktop.enabled` | `false` | Desktop notifications (notify-send / osascript) |
-| `desktop.min_level` | `"orange"` | Least severe level for the desktop |
+| `desktop.enabled` | `false` | Desktop notifications (notify-send / osascript; macOS default: `true`) |
+| `desktop.min_level` | `"orange"` | Least severe level for the desktop (macOS default: `"critical"`) |
 | `webhook.enabled` | `false` | HTTP webhook |
 | `webhook.url` | `""` | Webhook address |
 | `webhook.min_level` | `"red"` | Least severe level for the webhook |

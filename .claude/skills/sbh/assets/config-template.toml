@@ -30,7 +30,8 @@ auto_provision = true
 # file_size_bytes = 2147483648
 
 [notifications]
-channels = ["journal", "file"] # also: "desktop", "webhook"
+# Default: "journal" and "file", on macOS also "desktop". A list here replaces them.
+# channels = ["journal", "file", "webhook"]
 
 # [notifications.webhook]
 # enabled = true
