@@ -17,6 +17,11 @@ Versions with published GitHub Release assets are marked **[release]**. Versions
   builds that are running. Many defaults were those of an old version, and
   its check script stopped at the first finding. The defaults and tables are now
   compared with the program in the tests.
+- **Scans no longer stop while memory is tight** (bd-kun0). Tight memory halves
+  the daemon's CPU budget. On a host with thousands of processes, watching alone
+  needs more than that, so no scan ever got its turn: 78 minutes on one server,
+  with the disk at Red. At Orange or worse, a scan now starts 15 minutes after
+  the last one all the same, with at most 60 CPU-seconds.
 
 ## v0.9.12 **[release]**
 

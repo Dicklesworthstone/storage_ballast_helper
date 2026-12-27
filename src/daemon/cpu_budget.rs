@@ -43,6 +43,11 @@
 //! for days with hundreds of GiB still available (bd-gh0x, bd-51ti). Such passes
 //! use the same measured CPU allowance as other levels. Operator and
 //! config-reload scans continue to bypass pass admission at the caller.
+//!
+//! One exception to the bound: where watching alone costs more than the
+//! refill, the bucket never fills, and scanning would stop for good
+//! (bd-kun0). So under pressure a pass may start [`STARVED_AFTER`] after the
+//! last one all the same ([`CpuBudget::starved_pass_allowance`]).
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -105,6 +110,14 @@ pub const PASS_MIN_TOKENS: f64 = 1.0;
 /// Fraction of the burst the bucket must hold before a discretionary pass
 /// starts, so each pass gets a real slice rather than the first CPU-second.
 pub const PASS_START_FILL: f64 = 0.95;
+
+/// Longest the bucket may keep a pressured host without a scan pass, counted
+/// from the start of the last one.
+pub const STARVED_AFTER: Duration = Duration::from_secs(15 * 60);
+
+/// Most CPU-seconds such a pass may use. On trj, where this was found, a whole
+/// pass takes about 120 and the next one resumes where this one stopped.
+pub const STARVED_PASS_SECS: f64 = 60.0;
 
 /// The "budget exceeded" line is logged at most this often.
 pub const EXCEEDED_LOG_INTERVAL: Duration = Duration::from_secs(60);
@@ -195,6 +208,8 @@ pub struct CpuBudget {
     minute: Option<CpuShare>,
     /// Minutes no notice has covered yet, at most [`WARNING_AFTER_MINUTES`].
     recent: VecDeque<CpuShare>,
+    /// When a scan pass last started; before the first, the daemon's start.
+    last_pass_started: Instant,
 }
 
 impl CpuBudget {
@@ -215,6 +230,7 @@ impl CpuBudget {
             minute_started: now,
             minute: Some(CpuShare::default()),
             recent: VecDeque::new(),
+            last_pass_started: now,
         }
     }
 
@@ -327,6 +343,31 @@ impl CpuBudget {
             return Some(0.0);
         }
         Some(available)
+    }
+
+    /// Note that a scan pass of any kind starts.
+    pub fn pass_started(&mut self, now: Instant) {
+        self.last_pass_started = now;
+    }
+
+    /// What a pass may spend that [`Self::pass_cpu_allowance`] keeps waiting,
+    /// in CPU-seconds; `None` means go on waiting.
+    ///
+    /// On trj watching took about 20% of a core, and tight memory had lowered
+    /// the budget to 12%: no pass in 78 minutes with the disk at Red
+    /// (bd-kun0). The allowance is what the budget earns in
+    /// [`STARVED_AFTER`], so a small budget stays small. Do not pace such a
+    /// pass by the refill: watching uses that up, and the pass would pause
+    /// until its deadline.
+    #[must_use]
+    pub fn starved_pass_allowance(&self, level: PressureLevel, now: Instant) -> Option<f64> {
+        if !self.enabled()
+            || level < PressureLevel::Orange
+            || now.saturating_duration_since(self.last_pass_started) < STARVED_AFTER
+        {
+            return None;
+        }
+        Some((self.rate() * STARVED_AFTER.as_secs_f64()).min(STARVED_PASS_SECS))
     }
 
     /// Account for the wall time since the last observation and the CPU the
@@ -958,6 +999,47 @@ mod tests {
         );
         wider.set_burst_secs(2.0);
         assert_eq!(wider.pass_cpu_allowance(PressureLevel::Critical), Some(2.0));
+    }
+
+    /// bd-kun0: trj's numbers. Watching takes 20% of a core, the budget is 12%,
+    /// so the bucket only gets deeper into debt.
+    #[test]
+    fn a_base_load_above_the_budget_delays_a_pressured_pass_but_never_stops_it() {
+        let (mut b, t0) = budget(12);
+        let mut starts = Vec::new();
+        for minute in 1..=60_u32 {
+            let now = t0 + secs(f64::from(minute) * 60.0);
+            b.observe(now, f64::from(minute).mul_add(12.0, 100.0));
+            if minute == 1 {
+                continue; // The bucket was full at the start.
+            }
+            assert_eq!(b.pass_cpu_allowance(PressureLevel::Critical), Some(0.0));
+            for calm in [PressureLevel::Green, PressureLevel::Yellow] {
+                assert_eq!(b.starved_pass_allowance(calm, now), None);
+            }
+            if let Some(cpu_secs) = b.starved_pass_allowance(PressureLevel::Orange, now) {
+                assert!((cpu_secs - STARVED_PASS_SECS).abs() < 1e-9);
+                b.pass_started(now);
+                starts.push(minute);
+                assert_eq!(b.starved_pass_allowance(PressureLevel::Critical, now), None);
+            }
+        }
+        assert_eq!(starts, [15, 30, 45, 60]);
+        assert!((b.deficit_secs() - MAX_DEFICIT_SECS).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_starved_pass_gets_no_more_than_a_small_budget_earns_meanwhile() {
+        let (small, t0) = budget(2);
+        let late = t0 + STARVED_AFTER;
+        let allowed = small.starved_pass_allowance(PressureLevel::Critical, late);
+        assert!((allowed.unwrap() - 18.0).abs() < 1e-9, "{allowed:?}");
+        // Without a budget nothing waits, so nothing starves.
+        let (off, t0) = budget(0);
+        assert_eq!(
+            off.starved_pass_allowance(PressureLevel::Critical, t0 + STARVED_AFTER),
+            None
+        );
     }
 
     #[test]

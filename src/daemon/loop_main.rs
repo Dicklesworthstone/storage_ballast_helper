@@ -50,7 +50,9 @@ use crate::daemon::control::{
     ControlServer, Peer, PolicyAction, persist_policy_mode,
 };
 use crate::daemon::coverage::{UncoveredMountTracker, UncoveredObservation, roots_in_same_pool};
-use crate::daemon::cpu_budget::{CpuBudget, MAX_TICK_YIELD, PassCpuGuard, paced_pct};
+use crate::daemon::cpu_budget::{
+    CpuBudget, MAX_TICK_YIELD, PassCpuGuard, STARVED_AFTER, paced_pct,
+};
 use crate::daemon::discovery::{BootstrapDiscoverySnapshot, DiscoverySnapshot, RetainedDiscovery};
 use crate::daemon::filesystem_reclaim::{
     CatalogPass, CatalogReads, DiscoveryScope, FilesystemReclaimScope,
@@ -18288,10 +18290,21 @@ fn scanner_thread_main(
         // again by the next tick; a maintenance request waits in
         // `waiting_maintenance`. Forced operator and config-reload scans
         // bypass that pacing.
+        let mut starved_allowance = None;
         let budget_allowance = if request.bypass_scan_pacing() || request.config_update.is_some() {
             None
         } else {
-            cpu_budget.lock().pass_cpu_allowance(request.pressure_level)
+            let (funded, starved) = {
+                let budget = cpu_budget.lock();
+                (
+                    budget.pass_cpu_allowance(request.pressure_level),
+                    budget.starved_pass_allowance(request.pressure_level, Instant::now()),
+                )
+            };
+            if funded.is_some_and(|cpu_secs| cpu_secs <= 0.0) {
+                starved_allowance = starved;
+            }
+            starved_allowance.or(funded)
         };
         if budget_allowance.is_some_and(|cpu_secs| cpu_secs <= 0.0) {
             heartbeat.beat();
@@ -18330,6 +18343,14 @@ fn scanner_thread_main(
             event_request_templates.pass_started(&request);
         }
         let pass_started_at = Instant::now();
+        cpu_budget.lock().pass_started(pass_started_at);
+        if let Some(cpu_secs) = starved_allowance {
+            eprintln!(
+                "[SBH-SCANNER] no pass for {} min or more because the daemon is over its CPU budget; this one may use {cpu_secs:.0} CPU-s all the same (level={:?})",
+                STARVED_AFTER.as_secs() / 60,
+                request.pressure_level,
+            );
+        }
         // A catalog pass can probe hundreds of trees on this thread.
         let probe_next_catalog_root = || {
             heartbeat.beat();
@@ -18666,20 +18687,23 @@ fn scanner_thread_main(
         // pressure, passes cooperatively pace (pausing walker threads briefly
         // while wall-time credit refills at `pct/100`) so large trees finish
         // within `scan_time_budget_secs` while still strictly obeying the
-        // `pct/100 * wall + burst` daemon CPU bound.
+        // `pct/100 * wall + burst` daemon CPU bound. A starved pass is not
+        // paced: there is no refill to wait for.
         let walk_pause_token = Arc::new(AtomicBool::new(false));
-        let cpu_guard =
-            if request.pressure_level >= PressureLevel::Orange && budget_allowance.is_some() {
-                let budget_ref = Arc::clone(cpu_budget);
-                PassCpuGuard::new(budget_allowance, scan_start, current_scan_cpu_secs).with_pacing(
-                    move || {
-                        let budget = budget_ref.lock();
-                        budget.enabled().then(|| budget.rate())
-                    },
-                )
-            } else {
-                PassCpuGuard::new(budget_allowance, scan_start, current_scan_cpu_secs)
-            };
+        let cpu_guard = if request.pressure_level >= PressureLevel::Orange
+            && budget_allowance.is_some()
+            && starved_allowance.is_none()
+        {
+            let budget_ref = Arc::clone(cpu_budget);
+            PassCpuGuard::new(budget_allowance, scan_start, current_scan_cpu_secs).with_pacing(
+                move || {
+                    let budget = budget_ref.lock();
+                    budget.enabled().then(|| budget.rate())
+                },
+            )
+        } else {
+            PassCpuGuard::new(budget_allowance, scan_start, current_scan_cpu_secs)
+        };
         let mut limits = PassLimits::new(
             scan_start,
             scan_deadline,
@@ -51339,13 +51363,21 @@ mod tests {
     /// bd-du48: under pressure the monitor repeats its request on every tick,
     /// and an idle ts2 daemon re-proved the mount for each one it then
     /// dropped. Pacing goes first; a pass still never starts on a mount that
-    /// was replaced after the request was made.
+    /// was replaced after the request was made. And pacing ends: after
+    /// `STARVED_AFTER` without a pass one of the four requests starts one
+    /// (bd-kun0).
     #[cfg(target_os = "linux")]
     #[test]
     #[allow(clippy::too_many_lines)]
     fn a_paced_request_costs_no_mount_check_and_a_replaced_mount_starts_no_pass() {
-        for (budget_spent, replaced) in [(true, false), (false, true), (false, false)] {
-            let case = format!("budget_spent={budget_spent} replaced={replaced}");
+        for (budget_spent, starved, replaced) in [
+            (true, false, false),
+            (true, true, false),
+            (true, true, true),
+            (false, false, true),
+            (false, false, false),
+        ] {
+            let case = format!("budget_spent={budget_spent} starved={starved} replaced={replaced}");
             let temp = temp_root_scratch_dir();
             let root = temp.path().join("scan-root");
             std::fs::create_dir_all(root.join("project/src")).unwrap();
@@ -51377,9 +51409,14 @@ mod tests {
             counting.probed.store(0, Ordering::SeqCst);
 
             let started = Instant::now();
-            let mut budget = CpuBudget::new(25, started, 0.0);
+            let waited = if starved {
+                STARVED_AFTER
+            } else {
+                Duration::ZERO
+            };
+            let mut budget = CpuBudget::new(25, started.checked_sub(waited).unwrap(), 0.0);
             if budget_spent {
-                budget.observe(started, 100.0);
+                budget.observe(started, 1000.0);
             }
             let (logger, logger_join) = spawn_logger(DualLoggerConfig {
                 sqlite_path: None,
@@ -51436,9 +51473,9 @@ mod tests {
                 .try_iter()
                 .filter(|report| matches!(report, WorkerReport::ScanCompleted { .. }))
                 .count();
-            let runs = !budget_spent && !replaced;
+            let runs = (!budget_spent || starved) && !replaced;
             assert_eq!(passes, usize::from(runs), "{case}");
-            if budget_spent {
+            if budget_spent && !starved {
                 assert_eq!(counting.probed.load(Ordering::SeqCst), 0, "{case}");
             }
         }
