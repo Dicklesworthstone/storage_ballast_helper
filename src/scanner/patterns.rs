@@ -2413,7 +2413,6 @@ mod tests {
         is_obvious_build_artifact_basename, is_obvious_build_artifact_basename_given,
         structural_score,
     };
-    use crate::leave_alone_for_ten_days;
     use crate::platform::{linux, macos};
     use std::path::{Path, PathBuf};
 
@@ -3946,6 +3945,26 @@ mod tests {
     #[test]
     fn a_folder_named_by_rusts_tempfile_waits_as_long_as_one_from_mktemp() {
         stale_temp_folder_is_reclaimed_but_a_fresh_one_is_kept(".tmpAb12Cd");
+    }
+
+    /// Dates `dir` and everything in it ten days back.
+    fn leave_alone_for_ten_days(dir: &Path) {
+        let then = std::time::SystemTime::now() - std::time::Duration::from_hours(240);
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                leave_alone_for_ten_days(&path);
+            } else {
+                std::fs::File::open(path)
+                    .unwrap()
+                    .set_modified(then)
+                    .unwrap();
+            }
+        }
+        std::fs::File::open(dir)
+            .unwrap()
+            .set_modified(then)
+            .unwrap();
     }
 
     fn stale_temp_folder_is_reclaimed_but_a_fresh_one_is_kept(name: &str) {
