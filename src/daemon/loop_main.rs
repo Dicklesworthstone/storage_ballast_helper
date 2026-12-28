@@ -50961,11 +50961,12 @@ mod tests {
         assert!(!shared.holds_recursive_scan(&request));
     }
 
-    // Ordinary scanner tests also start real inotify workers without taking
-    // test_serial. One can win the process-wide slot between that guard's
-    // initial check and either subscription. A busy slot intentionally defers
-    // repair for 30s, beyond these fixtures' 10s handoff deadline. Give each
-    // fixture its own real gates, just as separate daemons have in production.
+    // Ordinary scanner tests also start real inotify workers, and one of them
+    // can win the process-wide slot before either subscription. A busy slot
+    // intentionally defers repair for 30s, beyond these fixtures' 10s handoff
+    // deadline. These fixtures run a scanner thread and reach its slots from
+    // the test's thread, so give each a process of its own, just as separate
+    // daemons have in production.
     #[cfg(target_os = "linux")]
     fn run_with_own_watch_worker(fixture: fn()) {
         let current = thread::current();
@@ -50996,7 +50997,6 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[allow(clippy::too_many_lines)]
     fn scanner_memory_posture_fixture() {
-        let _serial = crate::scanner::events::test_serial();
         let verification = crate::scanner::events::hold_root_verification();
         let temp = temp_root_scratch_dir();
         let root = temp.path().join("scan-root");
@@ -60490,7 +60490,6 @@ cat plan.json
     #[cfg(target_os = "linux")]
     #[allow(clippy::too_many_lines)]
     fn scanner_event_subscription_fixture() {
-        let _serial = crate::scanner::events::test_serial();
         let temp = temp_root_scratch_dir();
         let root_a = temp.path().join("a");
         let root_b = temp.path().join("b");

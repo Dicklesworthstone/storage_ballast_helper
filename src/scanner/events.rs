@@ -31,7 +31,7 @@ mod watch_planner;
 #[cfg(target_os = "linux")]
 mod watch_rebuild;
 #[cfg(all(test, target_os = "linux"))]
-pub(crate) use watch_rebuild::{hold_root_verification, test_serial, wait_for_watch_handoff};
+pub(crate) use watch_rebuild::{hold_root_verification, wait_for_watch_handoff};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum EventBackendKind {
@@ -1323,7 +1323,7 @@ mod tests {
     #[test]
     fn absent_root_recovers_real_events_without_replacing_healthy_watches() {
         #[cfg(target_os = "linux")]
-        let _serial = watch_rebuild::test_serial();
+        let _slots = watch_rebuild::own_slots();
         let retained = tempfile::tempdir().unwrap().keep();
         let healthy = retained.join("healthy");
         let later = retained.join("later");
@@ -1404,7 +1404,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn all_absent_roots_wait_cheaply_then_recover_without_overriding_opt_out() {
-        let _serial = watch_rebuild::test_serial();
+        let _slots = watch_rebuild::own_slots();
         let retained = tempfile::tempdir().unwrap().keep();
         let root = retained.join("later");
         let t0 = Instant::now();
@@ -2030,7 +2030,7 @@ mod tests {
         use std::thread;
         use std::time::{Duration, Instant};
 
-        let _serial = watch_rebuild::test_serial();
+        let _slots = watch_rebuild::own_slots();
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("root");
         let nested = root.join("nested");
@@ -2073,7 +2073,7 @@ mod tests {
     fn linux_replan_moves_watches_to_the_hot_frontier() {
         use std::thread;
 
-        let _rebuild_guard = watch_rebuild::test_serial();
+        let _slots = watch_rebuild::own_slots();
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("root");
         let a = root.join("a");
@@ -2413,7 +2413,7 @@ mod tests {
     #[test]
     fn startup_revokes_offline_and_pre_subscription_checkpoint_evidence() {
         use crate::scanner::index::ScannerIndexLoadStatus;
-        let _serial = watch_rebuild::test_serial();
+        let _slots = watch_rebuild::own_slots();
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("root");
         fs::create_dir_all(root.join("proj/target/debug")).unwrap();

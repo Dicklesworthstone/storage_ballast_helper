@@ -24,21 +24,35 @@ use super::{
     ScannerEventSourceMode, WATCH_REPAIR_INTERVAL,
 };
 
+/// The three admission slots. An unavailable absent path must not occupy the
+/// verification slot for healthy, already watched roots. All of them survive
+/// source replacement.
+#[derive(Clone, Default)]
+struct Gates {
+    rebuild: Arc<AtomicBool>,
+    roots: Arc<AtomicBool>,
+    absent_roots: Arc<AtomicBool>,
+}
+
+fn gates() -> Gates {
+    static GATES: OnceLock<Gates> = OnceLock::new();
+    #[cfg(test)]
+    if let Some(own) = OWN_GATES.with_borrow(Clone::clone) {
+        return own;
+    }
+    GATES.get_or_init(Gates::default).clone()
+}
+
 fn global_gate() -> Arc<AtomicBool> {
-    static GATE: OnceLock<Arc<AtomicBool>> = OnceLock::new();
-    Arc::clone(GATE.get_or_init(|| Arc::new(AtomicBool::new(false))))
+    gates().rebuild
 }
 
 fn root_audit_gate() -> Arc<AtomicBool> {
-    static GATE: OnceLock<Arc<AtomicBool>> = OnceLock::new();
-    Arc::clone(GATE.get_or_init(|| Arc::new(AtomicBool::new(false))))
+    gates().roots
 }
 
 fn absent_root_audit_gate() -> Arc<AtomicBool> {
-    // An unavailable absent path must not occupy the verification slot for
-    // healthy, already watched roots. Both slots survive source replacement.
-    static GATE: OnceLock<Arc<AtomicBool>> = OnceLock::new();
-    Arc::clone(GATE.get_or_init(|| Arc::new(AtomicBool::new(false))))
+    gates().absent_roots
 }
 
 struct Permit(Arc<AtomicBool>);
@@ -604,18 +618,26 @@ fn failed(source: &mut ScannerEventSource, error: &io::Error) -> EventInvalidati
 #[cfg(test)]
 const TEST_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
-// Only tests using the real process-wide admission gate serialize with each
-// other. Protocol tests inject independent gates and still run concurrently.
 #[cfg(test)]
-pub fn test_serial() -> std::sync::MutexGuard<'static, ()> {
-    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let guard = SERIAL
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    wait_free(&global_gate());
-    wait_free(&root_audit_gate());
-    wait_free(&absent_root_audit_gate());
-    guard
+thread_local! {
+    static OWN_GATES: std::cell::RefCell<Option<Gates>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Free slots for the sources this test polls, until the guard drops. A source
+/// takes its slots on the thread that polls it, so the scanner threads of
+/// unrelated tests, which use the process-wide ones, cannot win these, and
+/// `finish_rebuild` can wait until this test's own workers gave them back. A
+/// busy slot puts a rebuild off for 30s, longer than any test waits (bd-hg3m).
+#[cfg(test)]
+pub(super) fn own_slots() -> impl Drop {
+    struct Release;
+    impl Drop for Release {
+        fn drop(&mut self) {
+            OWN_GATES.set(None);
+        }
+    }
+    OWN_GATES.set(Some(Gates::default()));
+    Release
 }
 
 #[cfg(test)]
@@ -654,6 +676,9 @@ pub(super) fn drain_after_absent_audit(
         invalidation.merge(source.drain_at(now));
         thread::sleep(std::time::Duration::from_millis(1));
     }
+    if let Some(own) = OWN_GATES.with_borrow(Clone::clone) {
+        wait_free(&own.absent_roots);
+    }
     invalidation
 }
 
@@ -669,6 +694,13 @@ pub(super) fn finish_rebuild(source: &mut ScannerEventSource, now: Instant) -> E
         assert!(Instant::now() < deadline, "rebuild did not complete");
         invalidation.merge(source.drain_at(now));
         thread::sleep(std::time::Duration::from_millis(1));
+    }
+    // The handoff is not the end of its worker, which still closes the retired
+    // watches and only then gives its slot back. Production tries again later;
+    // a test's next step may need the slot at once.
+    if let Some(own) = OWN_GATES.with_borrow(Clone::clone) {
+        wait_free(&own.rebuild);
+        wait_free(&own.roots);
     }
     invalidation
 }
@@ -706,7 +738,7 @@ mod tests {
 
     #[test]
     fn startup_obeys_an_abandoned_workers_slot_and_retries_after_it_exits() {
-        let _serial = test_serial();
+        let _slots = own_slots();
         let temp = tempfile::tempdir().unwrap();
         let old_root = temp.path().join("old-root");
         let root = temp.path().join("current-root");
@@ -790,7 +822,7 @@ mod tests {
 
     #[test]
     fn startup_without_native_roots_does_not_attempt_worker_admission() {
-        let _serial = test_serial();
+        let _slots = own_slots();
         let _permit = Permit::acquire(global_gate()).unwrap();
         let temp = tempfile::tempdir().unwrap();
         let config = EventSourceConfig::from_scanner_config(
@@ -890,7 +922,7 @@ mod tests {
 
     #[test]
     fn prepared_absent_root_is_rechecked_before_publishing_coverage() {
-        let _serial = test_serial();
+        let _slots = own_slots();
         let retained = tempfile::tempdir().unwrap().keep();
         let healthy = retained.join("healthy");
         let later = retained.join("later");
@@ -975,7 +1007,7 @@ mod tests {
 
     #[test]
     fn prepared_alias_binding_is_rechecked_after_waiting_for_handoff() {
-        let _serial = test_serial();
+        let _slots = own_slots();
         let temp = tempfile::tempdir().unwrap();
         let base = fs::canonicalize(temp.path()).unwrap();
         let first = base.join("first");
@@ -1066,7 +1098,7 @@ mod tests {
 
     #[test]
     fn blocked_absence_audit_keeps_healthy_events_and_its_slot_across_source_replacement() {
-        let _serial = test_serial();
+        let _slots = own_slots();
         let temp = tempfile::tempdir().unwrap();
         let healthy = temp.path().join("healthy");
         let absent = temp.path().join("absent");
@@ -1162,7 +1194,7 @@ mod tests {
 
     #[test]
     fn absent_audit_rejects_failures_and_expired_success_without_renewing_evidence() {
-        let _serial = test_serial();
+        let _slots = own_slots();
         for (result, age) in [
             (Ok(RootAuditOutcome::AbsentRootChanged), Duration::ZERO),
             (
@@ -1202,7 +1234,7 @@ mod tests {
 
     #[test]
     fn rebuilt_watch_coverage_discards_an_older_absence_audit() {
-        let _serial = test_serial();
+        let _slots = own_slots();
         let temp = tempfile::tempdir().unwrap();
         let healthy = temp.path().join("healthy");
         let later = temp.path().join("later");
@@ -1258,7 +1290,7 @@ mod tests {
     }
 
     fn fixture() -> (tempfile::TempDir, ScannerEventSource, PathBuf, Instant) {
-        let _serial = test_serial();
+        let _slots = own_slots();
         let temp = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(temp.path()).unwrap().join("root");
         fs::create_dir_all(root.join("project")).unwrap();
