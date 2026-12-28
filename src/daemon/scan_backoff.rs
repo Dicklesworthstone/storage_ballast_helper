@@ -252,6 +252,10 @@ pub(super) struct ScanBackoff {
     full_walk_last_empty_at: Option<Instant>,
     full_walk_consecutive_empty: u32,
     full_walk_inconclusive_empty: u32,
+    /// The level of the request being considered, if it rose above the last pass's. The
+    /// waits do not hold that request back, but they end for the others only when its
+    /// pass starts: the duty cycle or the CPU budget may still put it off (bd-4q94).
+    risen_to: Option<PressureLevel>,
     /// Whether file changes started the current or last pass, and not pressure.
     from_events: bool,
     event_passes: EventPasses,
@@ -280,6 +284,20 @@ impl ScanBackoff {
     /// receipt only after the new pass actually starts, never while a CPU or
     /// duty-cycle gate merely defers a dequeued request.
     pub(super) fn begin_pass(&mut self, from_events: bool) {
+        if let Some(level) = self.risen_to.take() {
+            eprintln!(
+                "[SBH-SCANNER] pressure rose to {level:?} for this scope; empty-pass backoff reset (was consecutive={})",
+                self.consecutive_empty
+            );
+            self.last_empty_at = None;
+            self.consecutive_empty = 0;
+            self.inconclusive_empty = 0;
+            self.full_walk_last_empty_at = None;
+            self.full_walk_consecutive_empty = 0;
+            self.full_walk_inconclusive_empty = 0;
+            self.event_passes.last_empty_at = None;
+            self.event_passes.consecutive_empty = 0;
+        }
         self.from_events = from_events;
         // A smaller request may reuse a broader pass's pacing, but its own
         // result cannot renew evidence for the former larger objective.
@@ -381,29 +399,17 @@ impl ScanBackoff {
         // A forecast withdrawn while queued establishes no empty result.
     }
 
-    pub(super) fn reset_on_escalation(&mut self, request: &ScanRequest, now: Instant) {
+    /// Ask this for every request, before [`Self::cooldown_active`].
+    pub(super) fn note_escalation(&mut self, request: &ScanRequest, now: Instant) {
         // Either one can hold this request back; an event pass may set only the second.
         let waits = self
             .last_empty_at
             .or(self.full_walk_last_empty_at)
             .is_some();
-        if waits
+        self.risen_to = (waits
             && pressure_escalated(self.last_pass_level, request)
-            && !rise_already_scanned_empty(self.empty_level_peak, request.pressure_level, now)
-        {
-            eprintln!(
-                "[SBH-SCANNER] pressure rose to {:?} for this scope; empty-pass backoff reset (was consecutive={})",
-                request.pressure_level, self.consecutive_empty
-            );
-            self.last_empty_at = None;
-            self.consecutive_empty = 0;
-            self.inconclusive_empty = 0;
-            self.full_walk_last_empty_at = None;
-            self.full_walk_consecutive_empty = 0;
-            self.full_walk_inconclusive_empty = 0;
-            self.event_passes.last_empty_at = None;
-            self.event_passes.consecutive_empty = 0;
-        }
+            && !rise_already_scanned_empty(self.empty_level_peak, request.pressure_level, now))
+        .then_some(request.pressure_level);
     }
 
     /// `walks_every_root`: the request will walk every root whole (Orange and above,
@@ -425,6 +431,9 @@ impl ScanBackoff {
             && request.free_pct.is_some()
         {
             return true;
+        }
+        if self.risen_to.is_some() {
+            return false;
         }
         if from_events {
             let base = Duration::from_secs(interval_secs.max(1));
@@ -708,7 +717,7 @@ mod tests {
         let mut critical = ram_request(4096);
         critical.pressure_level = PressureLevel::Critical;
         let state = backoffs.for_request(&critical, now);
-        state.reset_on_escalation(&critical, now);
+        state.note_escalation(&critical, now);
         assert!(!state.cooldown_active(&critical, false, true, 90, now));
     }
 
@@ -1061,9 +1070,7 @@ mod tests {
         let peer = request("/b", PressureLevel::Orange);
         exhaust(&mut backoffs, &orange, now);
         exhaust(&mut backoffs, &peer, now);
-        backoffs
-            .for_request(&red, now)
-            .reset_on_escalation(&red, now);
+        backoffs.for_request(&red, now).note_escalation(&red, now);
         assert!(
             !backoffs
                 .for_request(&red, now)
@@ -1079,9 +1086,7 @@ mod tests {
         let state = backoffs.for_request(&orange, now);
         state.record_empty(false, orange.pressure_level, true, now);
         state.last_pass_level = Some(orange.pressure_level);
-        backoffs
-            .for_request(&red, now)
-            .reset_on_escalation(&red, now);
+        backoffs.for_request(&red, now).note_escalation(&red, now);
         assert!(
             backoffs
                 .for_request(&red, now)
@@ -1292,9 +1297,47 @@ mod tests {
         let orange = request("/fixture", PressureLevel::Orange);
         let state = backoffs.for_request(&orange, now);
         assert!(state.cooldown_active(&orange, false, true, 90, now));
-        state.reset_on_escalation(&orange, now);
+        state.note_escalation(&orange, now);
         assert!(!state.cooldown_active(&orange, false, true, 90, now));
+        state.begin_pass(false);
         assert!(!state.cooldown_active(&yellow, true, false, 90, now));
+    }
+
+    /// bd-4q94: ovh-a's RAM disk was Yellow as a disk and Red as a special location. Each
+    /// Red request ended every wait and was then put off by the duty cycle, so the next
+    /// event pass took the turn: 481 of them in 12 hours, and not one Red pass.
+    #[test]
+    fn a_rise_that_is_put_off_ends_nobody_elses_wait() {
+        let start = Instant::now();
+        let at = |secs: u64| start + Duration::from_secs(secs);
+        let mut backoffs = ScanBackoffs::default();
+        let yellow = request("/tmp", PressureLevel::Yellow);
+        let red = request("/tmp", PressureLevel::Red);
+        let state = backoffs.for_request(&yellow, start);
+        state.begin_pass(true);
+        state.record_empty(true, PressureLevel::Yellow, true, start);
+        state.last_pass_level = Some(PressureLevel::Yellow);
+
+        let waits = |backoffs: &mut ScanBackoffs, scan: &ScanRequest, from_events, now| {
+            let state = backoffs.for_request(scan, now);
+            state.note_escalation(scan, now);
+            state.cooldown_active(scan, from_events, true, 90, now)
+        };
+        for secs in [1, 5, 15, 89] {
+            assert!(!waits(&mut backoffs, &red, false, at(secs)), "{secs}");
+            assert!(waits(&mut backoffs, &yellow, true, at(secs)), "{secs}");
+        }
+
+        // Once the Red pass runs, the old streak is over and its own begins.
+        assert!(!waits(&mut backoffs, &red, false, at(90)));
+        let state = backoffs.for_request(&red, at(90));
+        state.begin_pass(false);
+        assert!(!state.cooldown_active(&yellow, true, true, 90, at(90)));
+        state.record_empty(false, PressureLevel::Red, true, at(95));
+        state.last_pass_level = Some(PressureLevel::Red);
+        assert_eq!(state.consecutive_empty(), 1);
+        assert!(waits(&mut backoffs, &yellow, true, at(184)));
+        assert!(!waits(&mut backoffs, &yellow, true, at(185)));
     }
 
     /// An event pass at Orange and above walks every root, so the full-walk

@@ -18486,7 +18486,7 @@ fn scanner_thread_main(
         // predecessor's empty result or consume its escalation history.
         scan_backoffs.confirm_dispatches(executor_config, Instant::now());
         let backoff = scan_backoffs.for_request(&request, Instant::now());
-        backoff.reset_on_escalation(&request, Instant::now());
+        backoff.note_escalation(&request, Instant::now());
         let request_level = request.pressure_level;
         let request_background = request.maintenance || request_from_events;
 

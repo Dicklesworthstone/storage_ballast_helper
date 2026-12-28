@@ -50,6 +50,12 @@ Versions with published GitHub Release assets are marked **[release]**. Versions
   against a crash, although only the state folder had changed. On a server with
   an overloaded disk the scanner waited 2.6 s in 45 s for that alone. The
   folders above are now synced only when sbh has just created one.
+- **An almost full RAM disk gets the scan its state asks for** (bd-4q94). When
+  sbh rated a folder worse than at its last scan, it ended all pauses between
+  scans there, then often had to put off the new scan itself. The short scans
+  that file changes start went first, every 20 s instead of every 90 s, and the
+  urgent one never had its turn: on one server 481 short scans in 12 hours and
+  no urgent one. The pauses now end only when the urgent scan starts.
 
 ## v0.9.13 **[release]**
 
