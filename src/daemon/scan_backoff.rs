@@ -11,9 +11,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use super::{
-    ScanRequest, SharedExecutorConfig, confirm_scanner_dispatch, effective_empty_pass_cooldown,
-    empty_pass_cooldown_active, note_empty_pass_level, pressure_escalated, record_dispatching_pass,
-    record_empty_pass, rise_already_scanned_empty,
+    PassStop, ScanRequest, SharedExecutorConfig, confirm_scanner_dispatch,
+    effective_empty_pass_cooldown, empty_pass_cooldown_active, note_empty_pass_level,
+    pressure_escalated, record_dispatching_pass, record_empty_pass, rise_already_scanned_empty,
 };
 use crate::core::config::{ScannerConfig, ScoringConfig};
 use crate::daemon::filesystem_reclaim::FilesystemReclaimScope;
@@ -26,6 +26,11 @@ use crate::platform::cleanup_catalog::ExpandedCatalogRoot;
 /// Event subtrees can change indefinitely; forgetting pacing is safe, whereas
 /// retaining unbounded path histories would turn monitoring into a memory leak.
 const MAX_SCOPES: usize = 256;
+
+/// Longest that memory at Warn may keep the broad walk away from a scope at Orange or
+/// worse. Without a walk sbh finds next to nothing: on css 753 such passes had one
+/// candidate together, and up to 163 minutes passed between two walks (bd-pkyw).
+pub const HELD_WALK_AFTER: Duration = Duration::from_mins(30);
 
 /// After this many finished event passes in a row that found nothing, the pause
 /// before the next one stops doubling: at eight times the base interval, 12
@@ -220,6 +225,7 @@ impl ScanBackoffs {
         self.scopes.push(ScopedBackoff {
             state: ScanBackoff {
                 scope: Some(scope),
+                walked_at: Some(now),
                 event_passes: EventPasses {
                     can_wait,
                     ..EventPasses::default()
@@ -256,6 +262,9 @@ pub(super) struct ScanBackoff {
     /// waits do not hold that request back, but they end for the others only when its
     /// pass starts: the duty cycle or the CPU budget may still put it off (bd-4q94).
     risen_to: Option<PressureLevel>,
+    /// When a broad walk last looked at something here, or else when the scanner first
+    /// heard of this scope.
+    walked_at: Option<Instant>,
     /// Whether file changes started the current or last pass, and not pressure.
     from_events: bool,
     event_passes: EventPasses,
@@ -469,6 +478,30 @@ impl ScanBackoff {
             request,
             self.consecutive_empty,
         )
+    }
+
+    /// A pass ended after `entries` of its walk. A walk that tight memory cut short
+    /// does not count: on css memory stays at Warn for 1.5 minutes in the median, and
+    /// every other time it goes to Critical then.
+    pub(super) fn note_walk(&mut self, entries: usize, stop: Option<PassStop>, now: Instant) {
+        if entries > 0 && stop != Some(PassStop::ScanPosture) {
+            self.walked_at = Some(now);
+        }
+    }
+
+    /// Whether this pressured scope has gone `after` or longer without a broad walk.
+    /// Passes that only relieve RAM or inodes have limits of their own.
+    pub(super) fn walk_overdue(
+        &self,
+        request: &ScanRequest,
+        after: Duration,
+        now: Instant,
+    ) -> bool {
+        request.pressure_level >= PressureLevel::Orange
+            && !request.has_resource_reclaim()
+            && self
+                .walked_at
+                .is_some_and(|at| now.saturating_duration_since(at) >= after)
     }
 
     pub(super) fn cooldown(&self, interval_secs: u64) -> Duration {
@@ -1338,6 +1371,66 @@ mod tests {
         assert_eq!(state.consecutive_empty(), 1);
         assert!(waits(&mut backoffs, &yellow, true, at(184)));
         assert!(!waits(&mut backoffs, &yellow, true, at(185)));
+    }
+
+    /// bd-pkyw: each pressured scope counts for itself, and only from its last walk.
+    #[test]
+    fn a_walk_is_overdue_only_where_pressure_had_none_for_long_enough() {
+        let start = Instant::now();
+        let late = start + HELD_WALK_AFTER;
+        let mut backoffs = ScanBackoffs::default();
+        let overdue = |backoffs: &mut ScanBackoffs, scan: &ScanRequest, now| {
+            backoffs
+                .for_request(scan, now)
+                .walk_overdue(scan, HELD_WALK_AFTER, now)
+        };
+        for level in [
+            PressureLevel::Critical,
+            PressureLevel::Red,
+            PressureLevel::Orange,
+        ] {
+            let scan = request("/a", level);
+            assert!(!overdue(&mut backoffs, &scan, start), "{level:?}");
+            assert!(
+                !overdue(&mut backoffs, &scan, start + Duration::from_mins(29)),
+                "{level:?}"
+            );
+            assert!(overdue(&mut backoffs, &scan, late), "{level:?}");
+        }
+        for calm in [PressureLevel::Yellow, PressureLevel::Green] {
+            assert!(!overdue(&mut backoffs, &request("/a", calm), late));
+        }
+        let ram = ram_request(8192);
+        assert!(!overdue(&mut backoffs, &ram, start));
+        assert!(!overdue(&mut backoffs, &ram, late));
+
+        // The walk of another scope does not count here, nor does a pass without a walk
+        // or a walk that tight memory cut short.
+        let (scan, peer) = (
+            request("/a", PressureLevel::Red),
+            request("/b", PressureLevel::Red),
+        );
+        backoffs.for_request(&peer, late).note_walk(9, None, late);
+        exhaust(&mut backoffs, &scan, late);
+        for (entries, stop) in [
+            (0, None),
+            (0, Some(PassStop::ScanPosture)),
+            (9, Some(PassStop::ScanPosture)),
+        ] {
+            backoffs
+                .for_request(&scan, late)
+                .note_walk(entries, stop, late);
+            assert!(overdue(&mut backoffs, &scan, late), "{entries} {stop:?}");
+        }
+        let mut walked = late;
+        for stop in [None, Some(PassStop::Wall), Some(PassStop::Cpu)] {
+            backoffs
+                .for_request(&scan, walked)
+                .note_walk(9, stop, walked);
+            assert!(!overdue(&mut backoffs, &scan, walked), "{stop:?}");
+            walked += HELD_WALK_AFTER;
+            assert!(overdue(&mut backoffs, &scan, walked), "{stop:?}");
+        }
     }
 
     /// An event pass at Orange and above walks every root, so the full-walk

@@ -169,7 +169,7 @@ mod regret_worker;
 
 #[path = "scan_backoff.rs"]
 mod scan_backoff;
-pub(crate) use scan_backoff::ScanDispatchReceipt;
+pub(crate) use scan_backoff::{HELD_WALK_AFTER, ScanDispatchReceipt};
 use scan_backoff::{ScanBackoffs, ScanDispatchProgress};
 
 // ──────────────────── channel capacities ────────────────────
@@ -292,6 +292,8 @@ struct SharedExecutorConfig {
     /// Live discovery posture. Memory pressure narrows scanning without
     /// revoking the cleanup authority of already-known candidates.
     scan_posture: RwLock<ScanAggressiveness>,
+    /// [`HELD_WALK_AFTER`]; a field so that a test need not wait that long.
+    held_walk_after: Duration,
     /// Physical-pressure certainty floor while backing pressure drives the
     /// global cell. Swap relief must not loosen unrelated disk batches.
     ram_reclaim_certainty_floor: AtomicU8,
@@ -345,6 +347,7 @@ impl SharedExecutorConfig {
             )),
             observation_gap_blocks_deletion: AtomicBool::new(false),
             scan_posture: RwLock::new(ScanAggressiveness::Normal),
+            held_walk_after: HELD_WALK_AFTER,
             ram_reclaim_certainty_floor: AtomicU8::new(ArtifactCertainty::Unclear.rank()),
             ram_reclaim_blocks_ordinary_deletion: AtomicBool::new(false),
             inode_pressure: RwLock::new(InodePressureConfig::default()),
@@ -494,6 +497,15 @@ impl SharedExecutorConfig {
             ScanAggressiveness::DefiniteOnly => request.catalog_roots.is_empty(),
             _ => false,
         }
+    }
+
+    /// As [`Self::holds_recursive_scan`], except that a walk that is overdue goes
+    /// ahead while memory is at Warn. At Critical it stays held (bd-pkyw).
+    fn holds_walk(&self, request: &ScanRequest, overdue: bool) -> bool {
+        self.holds_recursive_scan(request)
+            && !(overdue
+                && self.scan_posture_for(request) == ScanAggressiveness::DefiniteOnly
+                && self.behavior_policy.read().1 == MemoryPressureLevel::Warn)
     }
 
     fn min_score(&self) -> f64 {
@@ -20039,7 +20051,15 @@ fn scanner_thread_main(
         // Catalog-only requests do not walk: each derived root is one opaque
         // candidate unit, sized and dated by a bounded probe, and flows
         // through the same classification, scoring, vetoes and dispatch below.
-        let recursive_scan_held = executor_config.holds_recursive_scan(&request);
+        let walk_overdue =
+            backoff.walk_overdue(&request, executor_config.held_walk_after, Instant::now());
+        let recursive_scan_held = executor_config.holds_walk(&request, walk_overdue);
+        if !recursive_scan_held && executor_config.holds_recursive_scan(&request) {
+            eprintln!(
+                "[SBH-SCANNER] tight memory has held back the full walk for {} min or more; this pass does one all the same (level={request_level:?})",
+                executor_config.held_walk_after.as_secs() / 60,
+            );
+        }
         let uses_dispatch_cursor = request.scan_now.is_none()
             && (!request.force_full_scan || request.has_resource_reclaim())
             && request.catalog_roots.is_empty()
@@ -20172,7 +20192,7 @@ fn scanner_thread_main(
                 walk_stop = Some(PassStop::PolicyChanged);
                 break;
             }
-            if executor_config.holds_recursive_scan(&request) {
+            if executor_config.holds_walk(&request, walk_overdue) {
                 cancel_token.store(true, Ordering::Relaxed);
                 scan_timed_out = true;
                 walk_stop = Some(PassStop::ScanPosture);
@@ -20212,7 +20232,7 @@ fn scanner_thread_main(
                 scanner_should_exit = true;
                 break;
             }
-            if executor_config.holds_recursive_scan(&request) {
+            if executor_config.holds_walk(&request, walk_overdue) {
                 // The popped entry is no longer in the stream's unfinished
                 // receipt. Keep its ancestors eligible for the next pass.
                 mark_non_barren(&mut non_barren_dirs, &entry.path);
@@ -20417,7 +20437,7 @@ fn scanner_thread_main(
                     || {
                         heartbeat.beat();
                         scanner_should_exit = shutdown.load(Ordering::Relaxed);
-                        walk_stop = if executor_config.holds_recursive_scan(&request) {
+                        walk_stop = if executor_config.holds_walk(&request, walk_overdue) {
                             Some(PassStop::ScanPosture)
                         } else {
                             limits.walk_stop()
@@ -20823,6 +20843,7 @@ fn scanner_thread_main(
             total_scan_duration.as_secs_f64(),
             if scan_timed_out { " (timed out)" } else { "" },
         );
+        backoff.note_walk(paths_scanned, walk_stop, Instant::now());
         if held_for_look > 0 {
             eprintln!(
                 "[SBH-SCANNER] {held_for_look} deletable folders directly under a scan root \
@@ -51863,6 +51884,29 @@ mod tests {
         requests: Vec<ScanRequest>,
         regret: &Arc<SharedRegret>,
     ) -> (Vec<PathBuf>, bool) {
+        let executor_config =
+            SharedExecutorConfig::new(false, 10, &config.scoring, 60, 3600, false, 0);
+        run_scanner_queue_under(
+            scratch,
+            config,
+            current,
+            platform,
+            requests,
+            regret,
+            executor_config,
+        )
+    }
+
+    #[cfg(unix)]
+    fn run_scanner_queue_under(
+        scratch: &Path,
+        config: &Config,
+        current: ScannerConfig,
+        platform: &Arc<dyn Platform>,
+        requests: Vec<ScanRequest>,
+        regret: &Arc<SharedRegret>,
+        executor_config: SharedExecutorConfig,
+    ) -> (Vec<PathBuf>, bool) {
         let (scan_tx, scan_rx) = bounded(requests.len());
         let (report_tx, report_rx) = bounded(2 * requests.len());
         for request in requests {
@@ -51899,15 +51943,7 @@ mod tests {
             &cursor_path,
             &feedback_rx,
             &Arc::new(Mutex::new(CpuBudget::new(0, Instant::now(), 0.0))),
-            &Arc::new(SharedExecutorConfig::new(
-                false,
-                10,
-                &config.scoring,
-                60,
-                3600,
-                false,
-                0,
-            )),
+            &Arc::new(executor_config),
             regret,
             None,
             &Mutex::new(PolicyEngine::new(PolicyConfig::default())),
@@ -51919,6 +51955,70 @@ mod tests {
             .flat_map(|batch| batch.candidates.into_iter().map(|candidate| candidate.path))
             .collect();
         (dispatched, report_rx.try_recv().is_ok())
+    }
+
+    /// bd-pkyw: tight memory holds the broad walk back on a full disk, but not for
+    /// good. Only a walk finds a folder this deep. At memory Critical it stays off.
+    #[cfg(unix)]
+    #[test]
+    fn an_overdue_walk_goes_ahead_at_memory_warn_and_not_at_critical() {
+        for (memory, overdue, walks) in [
+            (MemoryPressureLevel::Warn, false, false),
+            (MemoryPressureLevel::Warn, true, true),
+            (MemoryPressureLevel::Critical, true, false),
+        ] {
+            let temp = temp_root_scratch_dir();
+            let root = temp.path().join("scan-root");
+            let project = root.join("deep/one/two/three");
+            let target = project.join("target");
+            for child in ["debug/deps", "debug/incremental", "debug/.fingerprint"] {
+                std::fs::create_dir_all(target.join(child)).unwrap();
+            }
+            std::fs::write(project.join("Cargo.toml"), "[package]\nname = \"deep\"\n").unwrap();
+            write_cargo_cachedir_tag(&target);
+            std::fs::write(target.join("debug/deps/libdeep.rlib"), [0xA5_u8; 8192]).unwrap();
+            let mut config = Config::default();
+            config.scanner.root_paths = vec![root.clone()];
+            config.scanner.parallelism = 1;
+            config.scanner.min_file_age_minutes = 0;
+            config.scanner.active_reference_min_size_bytes = u64::MAX;
+            config.scanner.log_truncation.enabled = false;
+            config.scoring.min_score = 0.0;
+            let mut request = event_test_request_for_config(vec![root], &config.scanner);
+            request.pressure_level = PressureLevel::Critical;
+            request.urgency = 1.0;
+            request.free_pct = Some(1.0);
+
+            let table = BehaviorDispatchTable::default();
+            let mut executor_config =
+                SharedExecutorConfig::new(false, 10, &config.scoring, 60, 3600, false, 0);
+            executor_config.set_behavior_policy(&table, memory, PressureLevel::Critical);
+            executor_config.set_scan_posture(
+                table
+                    .mode_for(memory, PressureLevel::Critical)
+                    .scan_aggressiveness,
+            );
+            assert!(executor_config.holds_recursive_scan(&request), "{memory:?}");
+            if overdue {
+                executor_config.held_walk_after = Duration::ZERO;
+            }
+            let platform: Arc<dyn Platform> = Arc::new(MockPlatform::healthy());
+            let (dispatched, reported) = run_scanner_queue_under(
+                temp.path(),
+                &config,
+                config.scanner.clone(),
+                &platform,
+                vec![request],
+                &Arc::new(SharedRegret::new(&config)),
+                executor_config,
+            );
+            assert!(reported, "{memory:?} overdue={overdue}");
+            assert_eq!(
+                dispatched.contains(&target),
+                walks,
+                "{memory:?} overdue={overdue}: {dispatched:?}"
+            );
+        }
     }
 
     /// The request queue is an admission boundary too: a reload must not

@@ -56,6 +56,13 @@ Versions with published GitHub Release assets are marked **[release]**. Versions
   that file changes start went first, every 20 s instead of every 90 s, and the
   urgent one never had its turn: on one server 481 short scans in 12 hours and
   no urgent one. The pauses now end only when the urgent scan starts.
+- **Tight memory no longer switches the full scan off for hours while the disk is
+  full** (bd-pkyw). With memory at Warn and the disk at Red or Critical, sbh only
+  took quick looks, without a time limit. On one server 753 of them found one
+  folder in all, and up to 2.7 hours passed between two full scans. Folders on a
+  disk at Orange or worse now get a full scan 30 minutes after their last one, at
+  the slow pace used while memory is tight. With memory at Critical nothing
+  changes, and neither do the rules for what may be deleted.
 
 ## v0.9.13 **[release]**
 

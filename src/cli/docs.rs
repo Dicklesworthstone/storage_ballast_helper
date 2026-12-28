@@ -2061,6 +2061,13 @@ fn daemon_constants() -> Vec<ConstantDoc> {
         ),
         constant(
             "daemon",
+            "HELD_WALK_MINUTES",
+            daemon::HELD_WALK_AFTER.as_secs() / 60,
+            "Longest memory at Warn may keep an Orange or worse disk without a broad walk",
+            "src/daemon/scan_backoff.rs",
+        ),
+        constant(
+            "daemon",
             "TARGET_TIER_PASS_MINUTES",
             crate::daemon::target_tier::PASS_INTERVAL.as_secs() / 60,
             "Shortest gap between two target-only passes",
