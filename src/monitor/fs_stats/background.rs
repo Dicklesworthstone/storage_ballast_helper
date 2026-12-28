@@ -424,8 +424,7 @@ where
     /// exists. A probe that finished but whose result has not been received
     /// still counts: its result is taken only by the next `observe`, so the
     /// caller that waits for it does not miss it. Nothing starts or waits.
-    #[cfg(test)]
-    fn pending_since(&self, key: &K) -> Option<Instant> {
+    pub fn pending_since(&self, key: &K) -> Option<Instant> {
         let state = self
             .state
             .lock()

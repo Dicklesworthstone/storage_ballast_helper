@@ -14,6 +14,8 @@ Versions with published GitHub Release assets are marked **[release]**. Versions
   to reclaim" for 26 days, until it was full. sbh now tries to list each
   configured folder. When it cannot, it logs that, sends a notification with the
   folder and what to do, and shows it in `sbh status` and `sbh doctor --system`.
+  A folder that gives no answer for five minutes is reported the same way, such
+  as one on a dead network disk.
   **On a Mac with folders on an external disk, run `sbh doctor --system` after
   the upgrade.** `sbh doctor --pal` only tells what the terminal may read.
 

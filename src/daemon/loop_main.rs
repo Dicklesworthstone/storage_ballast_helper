@@ -8115,9 +8115,9 @@ impl MonitoringDaemon {
         }
     }
 
-    /// Say it once when the system starts or stops refusing a configured
-    /// folder, at every pressure level: a scan sees such a folder as empty,
-    /// and a disk that looks clean is not looked at until it is full.
+    /// Say it once when a configured folder can no longer be read, or can
+    /// again, at every pressure level: a scan sees such a folder as empty, and
+    /// a disk that looks clean is not looked at until it is full.
     fn poll_root_access(&mut self) {
         use crate::daemon::notifications::NotificationDispatchOutcome;
 
@@ -8126,7 +8126,7 @@ impl MonitoringDaemon {
             .poll(&configured_folders(&self.config.scanner))
         {
             match change {
-                AccessChange::Refused(root) => {
+                AccessChange::Unreadable(root) => {
                     let message = format!("{}. Next: {}", root.message(), root.next);
                     eprintln!("[SBH-DAEMON] {message}");
                     self.logger_handle.send(ActivityEvent::Warning {
@@ -8138,7 +8138,10 @@ impl MonitoringDaemon {
                     self.notification_manager
                         .forget_pending("root_unreadable", &folder.to_string_lossy());
                     // It may be readable now, or gone with its disk.
-                    let message = format!("the system no longer refuses {}", folder.display());
+                    let message = format!(
+                        "nothing keeps sbh from reading {} any more",
+                        folder.display()
+                    );
                     eprintln!("[SBH-DAEMON] {message}");
                     self.logger_handle.send(ActivityEvent::Info { message });
                 }

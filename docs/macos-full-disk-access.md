@@ -12,6 +12,9 @@ in a terminal or over SSH uses the rights of that terminal, so `sbh doctor --pal
 can report `granted` while the service is refused. What the service itself was
 refused is in `sbh status` and `sbh doctor --system` (`reclaim.root_access`).
 
+When the check says `no answer`, look at the Mac's screen. While macOS waits for
+an answer to a permission question, a program that reads the disk can hang.
+
 ## Grant Access
 
 1. Open System Settings.
