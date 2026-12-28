@@ -42,6 +42,7 @@ pub use dispatch_cursor::{
     WalkDispatchCursor, WalkDispatchPosition,
 };
 use exclusions::{ExclusionRelation, WalkExclusions};
+pub(crate) use exclusions::{other_disks_below, other_disks_to_skip};
 mod gaps;
 pub(crate) use gaps::{Below, WalkGaps};
 mod read_ahead;
@@ -1495,6 +1496,7 @@ pub struct DirectoryWalker {
     /// 50,000 of them in a resumed scan.
     known_empty: Arc<HashSet<PathBuf>>,
     whole_folders: Arc<HashSet<PathBuf>>,
+    other_disks: HashSet<PathBuf>,
     protection: Arc<parking_lot::RwLock<ProtectionRegistry>>,
     heartbeat: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Shared cancellation flag. When set to `true`, walker threads exit promptly
@@ -1522,6 +1524,7 @@ impl DirectoryWalker {
             config: Arc::new(config),
             known_empty: Arc::default(),
             whole_folders: Arc::default(),
+            other_disks: HashSet::new(),
             protection: Arc::new(parking_lot::RwLock::new(protection)),
             heartbeat: None,
             cancel: Arc::new(AtomicBool::new(false)),
@@ -1577,6 +1580,16 @@ impl DirectoryWalker {
         } else {
             folders
         });
+        self
+    }
+
+    /// Do not touch these mount points of other filesystems, see
+    /// [`other_disks_below`]. Without effect when the walk crosses devices.
+    #[must_use]
+    pub(crate) fn with_other_disks(mut self, folders: HashSet<PathBuf>) -> Self {
+        if !self.config.cross_devices {
+            self.other_disks = folders;
+        }
         self
     }
 
@@ -1647,7 +1660,8 @@ impl DirectoryWalker {
     /// The walk runs in background threads. Dropping the stream sets the
     /// walker's cancel flag, so one walker serves one stream.
     pub fn stream(&self) -> Result<WalkStream> {
-        let exclusions = WalkExclusions::new(&self.config)?;
+        let mut exclusions = WalkExclusions::new(&self.config)?;
+        exclusions.end_at_other_disks(&self.other_disks);
         let dispatch_cursor = self
             .dispatch_cursor
             .as_ref()
@@ -1942,7 +1956,13 @@ fn process_directory(
         ExclusionRelation::ContainsExcluded => {
             opaque_tree = Some(Box::new(excluded_descendant_signal()));
         }
-        ExclusionRelation::Clear => {}
+        ExclusionRelation::OtherDisk if depth > 0 => {
+            windows.omit_beyond(dir_path);
+            windows.reads.lock().forget(dir_path);
+            return;
+        }
+        // The other disk can be a scan root of its own.
+        ExclusionRelation::OtherDisk | ExclusionRelation::Clear => {}
     }
 
     // Check protection registry (covers config patterns and previously discovered markers).
@@ -2725,6 +2745,10 @@ fn child_work_item(
         windows.omit(&path);
         return None;
     }
+    if exclusion == ExclusionRelation::OtherDisk {
+        windows.omit_beyond(&path);
+        return None;
+    }
     let mut opaque_tree = if config.opaque_pruning {
         classify_opaque_tree(&path, context)
     } else {
@@ -2773,11 +2797,11 @@ fn child_work_item(
     })
 }
 
-/// A folder with an excluded path in it is passed through, like any ordinary
-/// folder. It never becomes a candidate, so it gets no veto of its own either,
-/// and what else lies in it is judged by itself (bd-0hvg). That loses nothing: a
-/// `target` in such a folder is as safe to delete as one in any project, and the
-/// executor looks again for markers above and exclusions inside.
+/// A folder with an excluded path or another disk in it is passed through, like
+/// any ordinary folder. It never becomes a candidate, so it gets no veto of its
+/// own either, and what else lies in it is judged by itself (bd-0hvg). That loses
+/// nothing: a `target` in such a folder is as safe to delete as one in any
+/// project, and the executor looks again for markers above and exclusions inside.
 fn excluded_descendant_signal() -> OpaqueTreeClassification {
     OpaqueTreeClassification {
         disposition: OpaqueTreeDisposition::SignalOnly,
@@ -4394,6 +4418,7 @@ pub fn is_path_open<S: std::hash::BuildHasher>(
 mod tests {
     use super::*;
     use crate::core::config::ScoringConfig;
+    use crate::platform::pal::MountPoint;
     use crate::scanner::patterns::ArtifactPatternRegistry;
     use crate::scanner::protection;
     use crate::scanner::scoring::{
@@ -5907,6 +5932,78 @@ mod tests {
         assert_eq!(
             gaps.iter().collect::<Vec<_>>(),
             [(empty.as_path(), Below::Unknown)],
+        );
+    }
+
+    /// bd-ntbv: a folder that hangs whoever opens it lay below a healthy root,
+    /// and the walk opened it before it compared the devices.
+    #[test]
+    fn a_walk_ends_before_another_disk_and_only_passes_through_around_it() {
+        let tmp = TempDir::new().unwrap();
+        let cache = tmp.path().join("cache");
+        let disk = cache.join("disk");
+        fs::create_dir_all(disk.join("leaf")).unwrap();
+        fs::create_dir(cache.join("other")).unwrap();
+        fs::write(cache.join("CACHEDIR.TAG"), VALID_CACHEDIR_TAG).unwrap();
+        for cross_devices in [false, true] {
+            let mut config = test_config(tmp.path());
+            config.cross_devices = cross_devices;
+            // A disk can be a root as well: that one is walked.
+            let own_root = tmp.path().join("own-root");
+            fs::create_dir_all(own_root.join("found")).unwrap();
+            config.root_paths.push(own_root.clone());
+            let mut stream = DirectoryWalker::new(config, ProtectionRegistry::marker_only())
+                .with_other_disks(HashSet::from([disk.clone(), own_root.clone()]))
+                .stream()
+                .unwrap();
+            let entries: HashMap<_, _> = stream
+                .by_ref()
+                .map(|entry| (entry.path.clone(), entry))
+                .collect();
+            assert!(entries.contains_key(&cache.join("other")));
+            assert!(entries.contains_key(&own_root.join("found")));
+            assert_eq!(entries.contains_key(&disk), cross_devices);
+            assert_eq!(entries.contains_key(&disk.join("leaf")), cross_devices);
+            // Nothing sizes or deletes the folder around it as a whole.
+            assert_eq!(entries[&cache].opaque_tree.is_some(), !cross_devices);
+            let gaps = stream.gaps_after_cancel(Duration::ZERO).unwrap();
+            let ends = (!cross_devices).then_some(Below::Separate);
+            assert_eq!(gaps.skipped(&disk), ends);
+        }
+    }
+
+    #[test]
+    fn the_mount_table_tells_which_folders_below_a_root_are_other_disks() {
+        let mount = |path: &str, device: &str, fs_type: &str| MountPoint {
+            path: path.into(),
+            device: device.into(),
+            fs_type: fs_type.into(),
+            is_ram_backed: false,
+        };
+        let mounts = [
+            mount("/", "/dev/a", "btrfs"),
+            mount("/sbh-t/work", "/dev/a", "btrfs"),
+            mount("/sbh-t/work/usb", "/dev/b", "ext4"),
+            mount("/sbh-t/work/usb/again", "/dev/b", "ext4"),
+            mount("/sbh-t/work/net", "server:/share", "nfs4"),
+            mount("/sbh-t/work/net", "auto", "autofs"),
+            mount("/sbh-t/workshop", "/dev/c", "xfs"),
+        ];
+        let below = |roots: &[&str]| {
+            let roots: Vec<PathBuf> = roots.iter().map(PathBuf::from).collect();
+            let mut found: Vec<_> = other_disks_below(&roots, &mounts).into_iter().collect();
+            found.sort();
+            found
+        };
+        // Not the root itself, not the subvolume, and not what lies on the
+        // same second disk once more: nobody gets there without passing `usb`.
+        assert_eq!(
+            below(&["/sbh-t/work"]),
+            [PathBuf::from("/sbh-t/work/net"), "/sbh-t/work/usb".into()]
+        );
+        assert_eq!(
+            below(&["/sbh-t/work/usb", "/sbh-t/workshop"]),
+            Vec::<PathBuf>::new()
         );
     }
 

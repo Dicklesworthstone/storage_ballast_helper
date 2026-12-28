@@ -7,10 +7,11 @@
 
 #![allow(missing_docs)]
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
+use parking_lot::Mutex;
 use signal_hook::consts::{SIGINT, SIGTERM};
 
 use crate::platform::pal::{NoopServiceManager, ServiceManager};
@@ -36,6 +37,8 @@ pub(crate) fn process_signal_test_guard() -> parking_lot::MutexGuard<'static, ()
 #[allow(clippy::struct_field_names)]
 pub struct SignalHandler {
     shutdown_flag: Arc<AtomicBool>,
+    /// Stop flags of single workers; a shutdown sets them too.
+    worker_flags: Arc<Mutex<Vec<Weak<AtomicBool>>>>,
     reload_flag: Arc<AtomicBool>,
     scan_flag: Arc<AtomicBool>,
     status_dump_flag: Arc<AtomicBool>,
@@ -48,15 +51,19 @@ impl SignalHandler {
     /// Registration is best-effort; failures are logged to stderr but not fatal.
     #[must_use]
     pub fn new() -> Self {
-        let handler = Self {
+        let handler = Self::unregistered();
+        handler.register_signals();
+        handler
+    }
+
+    fn unregistered() -> Self {
+        Self {
             shutdown_flag: Arc::new(AtomicBool::new(false)),
+            worker_flags: Arc::default(),
             reload_flag: Arc::new(AtomicBool::new(false)),
             scan_flag: Arc::new(AtomicBool::new(false)),
             status_dump_flag: Arc::new(AtomicBool::new(false)),
-        };
-
-        handler.register_signals();
-        handler
+        }
     }
 
     /// Check whether a shutdown has been requested.
@@ -69,6 +76,19 @@ impl SignalHandler {
     #[must_use]
     pub(crate) fn shutdown_token(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.shutdown_flag)
+    }
+
+    /// A stop flag for one worker thread. A shutdown sets it as well, and the
+    /// daemon can set it alone to have that worker replaced.
+    #[must_use]
+    pub(crate) fn worker_token(&self) -> Arc<AtomicBool> {
+        let mut flags = self.worker_flags.lock();
+        // Under the lock, so a shutdown requested meanwhile cannot miss it.
+        let flag = Arc::new(AtomicBool::new(self.should_shutdown()));
+        flags.retain(|known| known.strong_count() > 0);
+        flags.push(Arc::downgrade(&flag));
+        drop(flags);
+        flag
     }
 
     /// Check (and clear) whether a config reload has been requested.
@@ -98,6 +118,9 @@ impl SignalHandler {
     /// Programmatically request shutdown (e.g., from watchdog timeout or error escalation).
     pub fn request_shutdown(&self) {
         self.shutdown_flag.store(true, Ordering::Relaxed);
+        for flag in self.worker_flags.lock().iter().filter_map(Weak::upgrade) {
+            flag.store(true, Ordering::Relaxed);
+        }
     }
 
     /// Programmatically request a config reload.
@@ -381,12 +404,7 @@ mod tests {
 
     #[test]
     fn signal_handler_default_state() {
-        let handler = SignalHandler {
-            shutdown_flag: Arc::new(AtomicBool::new(false)),
-            reload_flag: Arc::new(AtomicBool::new(false)),
-            scan_flag: Arc::new(AtomicBool::new(false)),
-            status_dump_flag: Arc::new(AtomicBool::new(false)),
-        };
+        let handler = SignalHandler::unregistered();
 
         assert!(!handler.should_shutdown());
         assert!(!handler.should_reload());
@@ -396,12 +414,7 @@ mod tests {
 
     #[test]
     fn programmatic_shutdown_request() {
-        let handler = SignalHandler {
-            shutdown_flag: Arc::new(AtomicBool::new(false)),
-            reload_flag: Arc::new(AtomicBool::new(false)),
-            scan_flag: Arc::new(AtomicBool::new(false)),
-            status_dump_flag: Arc::new(AtomicBool::new(false)),
-        };
+        let handler = SignalHandler::unregistered();
 
         assert!(!handler.should_shutdown());
         handler.request_shutdown();
@@ -409,13 +422,20 @@ mod tests {
     }
 
     #[test]
+    fn a_shutdown_stops_every_worker_and_a_worker_stops_alone() {
+        let handler = SignalHandler::unregistered();
+        let (first, second) = (handler.worker_token(), handler.worker_token());
+        first.store(true, Ordering::Relaxed);
+        assert!(!second.load(Ordering::Relaxed) && !handler.should_shutdown());
+
+        handler.request_shutdown();
+        assert!(second.load(Ordering::Relaxed));
+        assert!(handler.worker_token().load(Ordering::Relaxed));
+    }
+
+    #[test]
     fn reload_flag_clears_on_read() {
-        let handler = SignalHandler {
-            shutdown_flag: Arc::new(AtomicBool::new(false)),
-            reload_flag: Arc::new(AtomicBool::new(false)),
-            scan_flag: Arc::new(AtomicBool::new(false)),
-            status_dump_flag: Arc::new(AtomicBool::new(false)),
-        };
+        let handler = SignalHandler::unregistered();
 
         handler.request_reload();
         assert!(handler.should_reload()); // First read: true
@@ -424,12 +444,7 @@ mod tests {
 
     #[test]
     fn scan_flag_clears_on_read() {
-        let handler = SignalHandler {
-            shutdown_flag: Arc::new(AtomicBool::new(false)),
-            reload_flag: Arc::new(AtomicBool::new(false)),
-            scan_flag: Arc::new(AtomicBool::new(false)),
-            status_dump_flag: Arc::new(AtomicBool::new(false)),
-        };
+        let handler = SignalHandler::unregistered();
 
         handler.request_scan();
         assert!(handler.should_scan());
@@ -438,12 +453,7 @@ mod tests {
 
     #[test]
     fn status_dump_flag_clears_on_read() {
-        let handler = SignalHandler {
-            shutdown_flag: Arc::new(AtomicBool::new(false)),
-            reload_flag: Arc::new(AtomicBool::new(false)),
-            scan_flag: Arc::new(AtomicBool::new(false)),
-            status_dump_flag: Arc::new(AtomicBool::new(false)),
-        };
+        let handler = SignalHandler::unregistered();
 
         handler.request_status_dump();
         assert!(handler.should_dump_status());
@@ -452,12 +462,7 @@ mod tests {
 
     #[test]
     fn pending_status_dump_check_does_not_clear_flag() {
-        let handler = SignalHandler {
-            shutdown_flag: Arc::new(AtomicBool::new(false)),
-            reload_flag: Arc::new(AtomicBool::new(false)),
-            scan_flag: Arc::new(AtomicBool::new(false)),
-            status_dump_flag: Arc::new(AtomicBool::new(false)),
-        };
+        let handler = SignalHandler::unregistered();
 
         handler.request_status_dump();
         assert!(handler.has_pending_status_dump());
@@ -483,12 +488,7 @@ mod tests {
 
     #[test]
     fn handler_is_clone_and_send() {
-        let handler = SignalHandler {
-            shutdown_flag: Arc::new(AtomicBool::new(false)),
-            reload_flag: Arc::new(AtomicBool::new(false)),
-            scan_flag: Arc::new(AtomicBool::new(false)),
-            status_dump_flag: Arc::new(AtomicBool::new(false)),
-        };
+        let handler = SignalHandler::unregistered();
         let h2 = handler.clone();
 
         handler.request_shutdown();

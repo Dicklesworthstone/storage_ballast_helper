@@ -1,7 +1,8 @@
 //! Bounded read-only startup and reload discovery.
 //!
 //! A native lookup cannot be cancelled safely. Its single slot remains occupied
-//! across new requests, expiry and shutdown until the thread has really exited.
+//! across new requests, expiry and shutdown until the thread has really exited,
+//! or the folder it hangs in is no longer looked up (`give_up_outdated`).
 //! Complete discovery is atomic. A separate bounded operation may open the
 //! existing configured reserve for release while unrelated layout work waits.
 
@@ -16,6 +17,7 @@ use crate::ballast::coordinator::{
 use crate::ballast::release::BallastReleaseController;
 use crate::core::config::Config;
 use crate::core::errors::Result;
+use crate::daemon::root_access::LostWorkers;
 use crate::daemon::self_monitor::{
     BallastPoolState, LoggingState, SelfMonitor, assess_logging_placement,
     nearest_existing_ancestor,
@@ -85,6 +87,18 @@ impl<T: Send + 'static> RetainedDiscovery<T> {
 
     pub(super) fn error(&self) -> Option<&str> {
         self.error.as_deref()
+    }
+
+    /// Free the slot of a worker whose result a newer request made worthless,
+    /// if it still runs: it hangs in a folder that has been left out since.
+    pub(super) fn give_up_outdated(&mut self, lost: &mut LostWorkers) {
+        if let Some(worker) = self
+            .worker
+            .take_if(|worker| worker.generation != self.generation && !worker.handle.is_finished())
+            && let Err(handle) = lost.give_up("discovery", worker.handle)
+        {
+            self.worker = Some(Worker { handle, ..worker });
+        }
     }
 
     #[cfg(test)]
@@ -497,6 +511,34 @@ mod tests {
         finish(&discovery);
         assert_eq!(discovery.poll(now, || unreachable!()), Some(2));
         assert!(!discovery.pending());
+    }
+
+    #[test]
+    fn only_an_outdated_lookup_that_still_runs_is_given_up() {
+        let mut discovery = RetainedDiscovery::default();
+        let mut lost = LostWorkers::default();
+        let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
+        let now = Instant::now();
+        discovery.request();
+        discovery.poll(now, move || {
+            let _ = release_rx.recv();
+            Ok(1)
+        });
+        discovery.give_up_outdated(&mut lost);
+        assert!(discovery.occupied(), "nobody asked again");
+
+        discovery.request();
+        discovery.give_up_outdated(&mut lost);
+        assert!(!discovery.occupied());
+        assert!(discovery.poll(now, || Ok(2)).is_none());
+        finish(&discovery);
+        discovery.request();
+        discovery.give_up_outdated(&mut lost);
+        assert!(discovery.occupied(), "it is done and gets collected");
+        discovery.poll(now, || Ok(3));
+        finish(&discovery);
+        assert_eq!(discovery.poll(now, || unreachable!()), Some(3));
+        drop(release_tx);
     }
 
     /// The slowest tick throttle sleeps a minute, plus the tick itself. A

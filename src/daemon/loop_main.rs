@@ -76,7 +76,7 @@ use crate::daemon::quota_notifications::QuotaNotifications;
 use crate::daemon::ram_reclaim::RamReclaimRequest;
 use crate::daemon::rch_staging::{RchStagingTier, TierMounts};
 use crate::daemon::recovery_probe::{BackgroundProbes, RecoveryGeneration, RecoveryHolds};
-use crate::daemon::root_access::{AccessChange, RootAccess, configured_folders};
+use crate::daemon::root_access::{AccessChange, ConfiguredFolders, LostWorkers, RootAccess};
 use crate::daemon::scan_now::{ScanNowClaim, ScanNowQueue, ScanNowScope};
 use crate::daemon::self_monitor::{
     DaemonLock, DiscoveryState, LoggingState, MountPressure, MountRateState, PolicyStateRecord,
@@ -156,7 +156,7 @@ use crate::scanner::scoring::{
 use crate::scanner::walker::{
     ActiveReferenceIndex, ActiveReferenceScanConfig, Below, DirectoryWalker, FsIdentity, TreeAge,
     WalkDispatchCursor, WalkEntry, WalkGaps, WalkStream, WalkerConfig,
-    collect_active_reference_index_cached, collect_open_path_ancestors_shared,
+    collect_active_reference_index_cached, collect_open_path_ancestors_shared, other_disks_to_skip,
 };
 
 #[path = "quarantine_worker.rs"]
@@ -1253,6 +1253,28 @@ impl ThreadHealth {
             .retain(|t| now.duration_since(*t) < RESPAWN_WINDOW);
         self.panic_times.push(now);
         self.panic_times.len() <= MAX_RESPAWNS as usize
+    }
+
+    /// A worker that was told to stop makes way for a new one. If it hangs it
+    /// is given up, and keeps its slot when too many already are.
+    fn renew(
+        name: &str,
+        worker: &mut Option<thread::JoinHandle<()>>,
+        lost: &mut LostWorkers,
+        spawn: impl FnOnce() -> Result<thread::JoinHandle<()>>,
+    ) -> Result<()> {
+        if let Some(old) = worker.take() {
+            if old.is_finished() {
+                let _ = old.join();
+            } else if let Err(old) = lost.give_up(name, old) {
+                *worker = Some(old);
+                return Ok(());
+            }
+        }
+        *worker = Some(spawn().map_err(|error| SbhError::Runtime {
+            details: format!("failed to renew {name} thread: {error}"),
+        })?);
+        Ok(())
     }
 
     /// A live worker keeps its slot. A confirmed exit is reaped before any
@@ -4249,12 +4271,19 @@ struct PrescanAdmission<'a> {
     request: &'a ScanRequest,
     filesystem: Option<DiscoveryScope<'a>>,
     exclusions: ResolvedExclusions,
+    /// Mount points a scan that stays on its disk must not touch.
+    other_disks: &'a HashSet<PathBuf>,
     follow_symlinks: bool,
 }
 
 impl<'a> PrescanAdmission<'a> {
-    fn new(request: &'a ScanRequest, config: &ScannerConfig) -> Self {
+    fn new(
+        request: &'a ScanRequest,
+        config: &ScannerConfig,
+        other_disks: &'a HashSet<PathBuf>,
+    ) -> Self {
         Self {
+            other_disks,
             request,
             filesystem: request
                 .filesystem_reclaim
@@ -4266,12 +4295,19 @@ impl<'a> PrescanAdmission<'a> {
     }
 
     fn admits(&mut self, path: &Path) -> bool {
-        self.filesystem
-            .as_mut()
-            .is_none_or(|scope| scope.contains_path(path))
+        !self.other_disks.contains(path)
+            && self
+                .filesystem
+                .as_mut()
+                .is_none_or(|scope| scope.contains_path(path))
             && self.request.permits_resource_path(path)
             && prescan_is_dir(path, self.follow_symlinks)
             && !self.exclusions.excludes(path)
+    }
+
+    /// Sizing or deleting `path` would reach another disk.
+    fn holds_other_disk(&self, path: &Path) -> bool {
+        self.other_disks.iter().any(|disk| disk.starts_with(path))
     }
 }
 
@@ -4305,7 +4341,8 @@ fn prescan_disposition(
     let recognized = patterns
         .classify(path, StructuralSignals::default())
         .category
-        != crate::scanner::patterns::ArtifactCategory::Unknown;
+        != crate::scanner::patterns::ArtifactCategory::Unknown
+        && !admission.holds_other_disk(path);
     match (depth, recognized) {
         (1, true) => ShallowDisposition::CandidateAndDescend,
         (_, true) => ShallowDisposition::Candidate,
@@ -5198,6 +5235,16 @@ pub struct MonitoringDaemon {
     full_disk_access_granted_logged: bool,
     /// Configured folders the system does not let the daemon read (bd-2ehh).
     root_access: RootAccess,
+    /// What the configuration names; `config.scanner` lacks `left_out`.
+    configured_folders: ConfiguredFolders,
+    /// Folders no scan goes to because they give no answer (bd-ntbv). The last
+    /// capacity reading is there if only their contents cannot be listed.
+    left_out: BTreeMap<PathBuf, Option<Box<FsStatsSample>>>,
+    scanner_stop: Arc<AtomicBool>,
+    executor_stop: Arc<AtomicBool>,
+    /// When threads that were told to stop get replaced.
+    renew_workers_at: Option<Instant>,
+    lost_workers: LostWorkers,
     process_io_history: ProcessIoSampler,
     /// Per-mount write-burst windows and the reserve they imply
     /// (bd-rc-master-ajg1.2.18), persisted beside `state.json`.
@@ -7633,6 +7680,9 @@ impl MonitoringDaemon {
         // 12. Thread heartbeats for worker health detection.
         let scanner_heartbeat = ThreadHeartbeat::new("sbh-scanner");
         let executor_heartbeat = ThreadHeartbeat::new("sbh-executor");
+        let scanner_stop = signal_handler.worker_token();
+        let executor_stop = signal_handler.worker_token();
+        let configured_folders = ConfiguredFolders::of(&config.scanner);
 
         // 13. Notification manager.
         let notification_manager = NotificationManager::from_config(&config.notifications);
@@ -7791,6 +7841,12 @@ impl MonitoringDaemon {
             last_full_disk_access_state: None,
             full_disk_access_granted_logged: false,
             root_access: RootAccess::new(),
+            configured_folders,
+            left_out: BTreeMap::new(),
+            scanner_stop,
+            executor_stop,
+            renew_workers_at: None,
+            lost_workers: LostWorkers::default(),
             process_io_history,
             burst_stats,
             self_monitor,
@@ -8121,10 +8177,11 @@ impl MonitoringDaemon {
     fn poll_root_access(&mut self) {
         use crate::daemon::notifications::NotificationDispatchOutcome;
 
-        for change in self
-            .root_access
-            .poll(&configured_folders(&self.config.scanner))
-        {
+        self.root_access.hurry(matches!(
+            self.scanner_heartbeat.status(THREAD_STALL_THRESHOLD),
+            ThreadStatus::Stalled { .. }
+        ));
+        for change in self.root_access.poll(&self.configured_folders.all()) {
             match change {
                 AccessChange::Unreadable(root) => {
                     let message = format!("{}. Next: {}", root.message(), root.next);
@@ -8157,6 +8214,71 @@ impl MonitoringDaemon {
         });
         self.self_monitor
             .update_unreadable_roots(self.root_access.records());
+        self.leave_out_silent_folders();
+    }
+
+    /// Keep every worker away from the folders that give no answer.
+    ///
+    /// Whoever reads such a folder waits until it answers, and one was enough
+    /// to end all scans and deletions on every disk (bd-ntbv). Nothing can end
+    /// that wait, so the workers that may be caught in it are replaced.
+    fn leave_out_silent_folders(&mut self) {
+        let silent = self.root_access.silent();
+        if silent.iter().eq(self.left_out.keys()) {
+            return;
+        }
+        let returned: Vec<PathBuf> = self
+            .left_out
+            .keys()
+            .filter(|folder| !silent.contains(*folder))
+            .cloned()
+            .collect();
+        for folder in returned {
+            self.left_out.remove(&folder);
+            self.say_folder_scope(&folder, "is part of scans again");
+        }
+        let mut newly_silent = false;
+        for folder in silent {
+            if !self.left_out.contains_key(&folder) {
+                newly_silent = true;
+                self.say_folder_scope(&folder, "is left out of every scan until it answers");
+                let capacity = self.fs_collector.collect_sample(&folder).ok();
+                self.left_out.insert(folder, capacity.map(Box::new));
+            }
+        }
+
+        // The same way a changed configuration file takes effect.
+        let mut config = self.config.clone();
+        config.unknown_keys.clear();
+        self.configured_folders
+            .put_into(&mut config.scanner, &BTreeSet::new());
+        self.apply_config_reload(Ok(config));
+        if newly_silent {
+            self.scanner_stop.store(true, Ordering::Release);
+            self.executor_stop.store(true, Ordering::Release);
+            self.renew_workers_at = Some(Instant::now() + THREAD_HEALTH_CHECK_INTERVAL);
+        }
+    }
+
+    fn say_folder_scope(&self, folder: &Path, scope: &str) {
+        let message = format!("{} {scope}", folder.display());
+        eprintln!("[SBH-DAEMON] {message}");
+        self.logger_handle.send(ActivityEvent::Info { message });
+    }
+
+    /// Let go of the helper threads that still hang in a folder left out some
+    /// seconds ago. Each has lost its authority by the reload.
+    fn give_up_hanging_helpers(&mut self) {
+        let lost = &mut self.lost_workers;
+        self.quarantine_sweeper
+            .give_up_cancelled(&self.shared_executor_config.quarantine_first, lost);
+        self.target_tier.give_up_revoked(lost);
+        if let Some(discovery) = &mut self.discovery {
+            discovery.give_up_outdated(lost);
+        }
+        if let Some(discovery) = &mut self.bootstrap_discovery {
+            discovery.give_up_outdated(lost);
+        }
     }
 
     /// bd-rc-master-ajg1.7.4: when the mount carrying the daemon's own files
@@ -9997,11 +10119,31 @@ impl MonitoringDaemon {
                 eprintln!("[SBH-DAEMON] {}; stopping", exit.reason());
                 break exit;
             }
-            if last_health_check.elapsed() >= THREAD_HEALTH_CHECK_INTERVAL {
+            if last_health_check.elapsed() >= THREAD_HEALTH_CHECK_INTERVAL
+                // A worker told to stop ends on its own; that is no panic.
+                && self.renew_workers_at.is_none_or(|due| tick_start >= due)
+            {
                 last_health_check = Instant::now();
-                let health_result = scanner_health
-                    .respawn_if_finished("scanner", &mut scanner_join, || {
+                let renew = self.renew_workers_at.take().is_some();
+                let mut lost = std::mem::take(&mut self.lost_workers);
+                let mut check =
+                    |name: &str,
+                     health: &mut ThreadHealth,
+                     worker: &mut Option<thread::JoinHandle<()>>,
+                     spawn: &mut dyn FnMut() -> Result<thread::JoinHandle<()>>| {
+                        if renew {
+                            ThreadHealth::renew(name, worker, &mut lost, spawn)
+                        } else {
+                            health.respawn_if_finished(name, worker, spawn)
+                        }
+                    };
+                let health_result = check(
+                    "scanner",
+                    &mut scanner_health,
+                    &mut scanner_join,
+                    &mut || {
                         self.scanner_heartbeat = ThreadHeartbeat::new("sbh-scanner");
+                        self.scanner_stop = self.signal_handler.worker_token();
                         self.spawn_scanner_thread(
                             scan_rx.clone(),
                             del_tx.clone(),
@@ -10010,10 +10152,16 @@ impl MonitoringDaemon {
                             report_tx.clone(),
                             index_feedback_rx.clone(),
                         )
-                    })
-                    .and_then(|()| {
-                        executor_health.respawn_if_finished("executor", &mut executor_join, || {
+                    },
+                )
+                .and_then(|()| {
+                    check(
+                        "executor",
+                        &mut executor_health,
+                        &mut executor_join,
+                        &mut || {
                             self.executor_heartbeat = ThreadHeartbeat::new("sbh-executor");
+                            self.executor_stop = self.signal_handler.worker_token();
                             self.spawn_executor_thread(
                                 del_rx.clone(),
                                 self.logger_handle.clone(),
@@ -10021,8 +10169,13 @@ impl MonitoringDaemon {
                                 report_tx.clone(),
                                 index_feedback_tx.clone(),
                             )
-                        })
-                    });
+                        },
+                    )
+                });
+                self.lost_workers = lost;
+                if renew {
+                    self.give_up_hanging_helpers();
+                }
                 if let Err(error) = health_result {
                     let requested = self.signal_handler.should_shutdown();
                     self.begin_shutdown();
@@ -10649,6 +10802,10 @@ impl MonitoringDaemon {
         // roots. Observe their own pressure without expanding scanner scope.
         for path in &self.config.scanner.rch_staging_bases {
             push_unique_path(&mut paths, path.clone());
+        }
+        // The disk of a folder that is left out still fills up.
+        for last in self.left_out.values().flatten() {
+            push_unique_path(&mut paths, last.stats.mount_point.clone());
         }
         // These remain observed after Recovery exits. Compression remembers
         // globally monitored mounts and requires their fresh tick forever;
@@ -11989,7 +12146,11 @@ impl MonitoringDaemon {
                     RootDisk::Of(root) => !root.same_disk_as(own),
                     RootDisk::Nowhere => true,
                     RootDisk::Unknown => false,
-                })
+                }) && !self
+                    .left_out
+                    .values()
+                    .flatten()
+                    .any(|root| root.same_disk_as(own))
             });
             let catalog = if disk_has_no_root
                 && !cross_device_fallback
@@ -12013,9 +12174,15 @@ impl MonitoringDaemon {
                 .iter()
                 .filter(|root| self.root_access.refuses(root))
                 .count();
+            let silent_roots = self
+                .left_out
+                .values()
+                .flatten()
+                .filter(|root| root.stats.mount_point == mount)
+                .count();
             let surface = MountSurface {
                 configured_roots: roots_here.len() - refused_roots,
-                refused_roots,
+                refused_roots: refused_roots + silent_roots,
                 peer_roots,
                 catalog_roots: catalog.len(),
                 ballast_pool: has_pool && (tick.inode_reclaim.is_none() || physical_release_here),
@@ -13171,8 +13338,7 @@ impl MonitoringDaemon {
         {
             return (
                 format!(
-                    "the system does not let sbh read the folders configured there \
-                     (idle_reason={})",
+                    "sbh cannot read the folders configured there (idle_reason={})",
                     IdleReason::RootsUnreadable.as_str()
                 ),
                 "`sbh doctor --system` names each folder and how to allow it",
@@ -15447,7 +15613,10 @@ impl MonitoringDaemon {
             Ok(requested)
         });
         match validated {
-            Ok(new_config) => {
+            Ok(mut new_config) => {
+                self.configured_folders = ConfiguredFolders::of(&new_config.scanner);
+                self.configured_folders
+                    .put_into(&mut new_config.scanner, &self.root_access.silent());
                 let old_hash = self.config.stable_hash().unwrap_or_default();
                 let new_hash = new_config.stable_hash().unwrap_or_default();
 
@@ -15703,7 +15872,7 @@ impl MonitoringDaemon {
         let scoring_config = Arc::clone(&self.shared_scoring_config);
         let scanner_config = Arc::clone(&self.shared_scanner_config);
         let platform = Arc::clone(&self.platform);
-        let shutdown = self.signal_handler.shutdown_token();
+        let shutdown = Arc::clone(&self.scanner_stop);
         let scanner_index_path = self.config.paths.scanner_index_file();
         let prescan_cursor_path = self.config.paths.prescan_cursor_file();
         let cpu_budget = Arc::clone(&self.cpu_budget);
@@ -15966,7 +16135,7 @@ impl MonitoringDaemon {
         let policy_engine = Arc::clone(&self.policy_engine);
         let regret = Arc::clone(&self.regret);
         let shared_guard_diagnostics = Arc::clone(&self.shared_guard_diagnostics);
-        let shutdown = self.signal_handler.shutdown_token();
+        let shutdown = Arc::clone(&self.executor_stop);
         let platform_sacred_paths = self.platform.sacred_paths();
         let platform = Arc::clone(&self.platform);
 
@@ -17913,6 +18082,7 @@ fn start_recursive_walk(
     mut config: WalkerConfig,
     known_empty: HashSet<PathBuf>,
     whole_folders: HashSet<PathBuf>,
+    other_disks: HashSet<PathBuf>,
     protection: ProtectionRegistry,
     heartbeat: &Arc<ThreadHeartbeat>,
     request: &ScanRequest,
@@ -17953,6 +18123,7 @@ fn start_recursive_walk(
         .without_file_sizes()
         .with_known_empty(known_empty)
         .with_whole_folders(whole_folders)
+        .with_other_disks(other_disks)
         .with_heartbeat({
             let heartbeat = Arc::clone(heartbeat);
             move || heartbeat.beat()
@@ -18796,12 +18967,14 @@ fn scanner_thread_main(
         // dispatch zero when they are all protected/dampened.
         backoff.begin_pass(request_from_events);
         let mut dispatched_this_pass = PassDispatch::new(&configured_scoring);
+        let crosses_disks = current_scanner_config.cross_devices
+            && !request.has_resource_reclaim()
+            && request.scan_now.is_none();
+        let other_disks = other_disks_to_skip(platform.as_ref(), &active_scan_paths, crosses_disks);
         let mut scan_safety = ScanSafety::new(
             &active_scan_paths,
             current_scanner_config.follow_symlinks && !request.has_resource_reclaim(),
-            current_scanner_config.cross_devices
-                && !request.has_resource_reclaim()
-                && request.scan_now.is_none(),
+            crosses_disks,
             platform.as_ref(),
         );
         // Replay and the priority pre-scan may find more useful candidates
@@ -19138,7 +19311,8 @@ fn scanner_thread_main(
             prescan_engine.set_regret(regret_view.0.clone(), regret_view.1.clone());
             prescan_engine.set_cache_redeletions(cache_redeletions.clone());
             prescan_engine.set_maintenance_pass(maintenance_pass);
-            let mut admission = PrescanAdmission::new(&request, &current_scanner_config);
+            let mut admission =
+                PrescanAdmission::new(&request, &current_scanner_config, &other_disks);
             // A catalog root is one unit under its rule's own minimum age, so
             // no sweep nominates anything inside one.
             let prescan_root_order: Vec<PathBuf> = if request.catalog_roots.is_empty() {
@@ -19825,9 +19999,7 @@ fn scanner_thread_main(
             max_depth: current_scanner_config.max_depth,
             follow_symlinks: current_scanner_config.follow_symlinks
                 && !request.has_resource_reclaim(),
-            cross_devices: current_scanner_config.cross_devices
-                && !request.has_resource_reclaim()
-                && request.scan_now.is_none(),
+            cross_devices: crosses_disks,
             parallelism: if scanner_index_enabled {
                 v2_effective_parallelism(&current_scanner_config, request.pressure_level)
             } else {
@@ -19887,6 +20059,7 @@ fn scanner_thread_main(
                 walker_config,
                 barren,
                 scan_cursor.whole_folders(),
+                other_disks,
                 protection,
                 heartbeat,
                 &request,
@@ -52312,7 +52485,7 @@ mod tests {
             prescan_disposition(
                 &target,
                 2,
-                &mut PrescanAdmission::new(&request, &config),
+                &mut PrescanAdmission::new(&request, &config, &HashSet::new()),
                 &mut protection,
                 &mut known_git_dirs,
                 &patterns,
@@ -52327,7 +52500,7 @@ mod tests {
             prescan_disposition(
                 &target,
                 2,
-                &mut PrescanAdmission::new(&request, &config),
+                &mut PrescanAdmission::new(&request, &config, &HashSet::new()),
                 &mut protection,
                 &mut known_git_dirs,
                 &patterns,
@@ -52335,6 +52508,46 @@ mod tests {
             ShallowDisposition::Skip,
             "an explicitly excluded non-root ancestor still protects its subtree",
         );
+    }
+
+    /// The mounted folder is a dangling name here: looking at it would not
+    /// find a folder, as looking at a dead network disk would never return.
+    #[test]
+    fn the_prescan_keeps_off_other_disks_and_never_nominates_a_folder_around_one() {
+        let temp = temp_root_scratch_dir();
+        let root = temp.path().join("scan-root");
+        let target = root.join("target");
+        let sibling = root.join("other/target");
+        std::fs::create_dir_all(target.join("debug")).unwrap();
+        std::fs::create_dir_all(&sibling).unwrap();
+        let mounted = target.join("debug/disk");
+        let config = ScannerConfig {
+            root_paths: vec![root.clone()],
+            ..ScannerConfig::default()
+        };
+        let request = event_test_request_for_config(vec![root], &config);
+        let disposition = |path: &Path, depth, other_disks: &HashSet<PathBuf>| {
+            prescan_disposition(
+                path,
+                depth,
+                &mut PrescanAdmission::new(&request, &config, other_disks),
+                &mut ProtectionRegistry::marker_only(),
+                &mut HashSet::new(),
+                &ArtifactPatternRegistry::default(),
+            )
+        };
+        let (none, one) = (HashSet::new(), HashSet::from([mounted]));
+        assert_eq!(
+            disposition(&target, 1, &none),
+            ShallowDisposition::CandidateAndDescend
+        );
+        assert_eq!(disposition(&target, 1, &one), ShallowDisposition::Descend);
+        assert_eq!(
+            disposition(&sibling, 2, &one),
+            ShallowDisposition::Candidate
+        );
+        let itself = HashSet::from([sibling.clone()]);
+        assert_eq!(disposition(&sibling, 2, &itself), ShallowDisposition::Skip);
     }
 
     /// A pre-scan phase that runs out of *its own* wall budget must hand the
@@ -52539,7 +52752,8 @@ mod tests {
         let mut known_git_dirs = HashSet::new();
         let patterns = ArtifactPatternRegistry::default();
         let mut completed = HashSet::new();
-        let mut admission = PrescanAdmission::new(&request, &config.scanner);
+        let other_disks = HashSet::new();
+        let mut admission = PrescanAdmission::new(&request, &config.scanner, &other_disks);
         loop {
             match cursor
                 .poll_shallow(
@@ -52912,6 +53126,7 @@ mod tests {
                 },
                 HashSet::new(),
                 HashSet::new(),
+                HashSet::new(),
                 ProtectionRegistry::marker_only(),
                 &heartbeat,
                 &request,
@@ -53002,6 +53217,7 @@ mod tests {
                 config(),
                 HashSet::new(),
                 HashSet::new(),
+                HashSet::new(),
                 ProtectionRegistry::marker_only(),
                 &heartbeat,
                 &request,
@@ -53036,6 +53252,7 @@ mod tests {
                 invalid,
                 HashSet::new(),
                 HashSet::new(),
+                HashSet::new(),
                 ProtectionRegistry::marker_only(),
                 &heartbeat,
                 &request,
@@ -53048,6 +53265,7 @@ mod tests {
         );
         let (stream, _, stop) = start_recursive_walk(
             config(),
+            HashSet::new(),
             HashSet::new(),
             HashSet::new(),
             ProtectionRegistry::marker_only(),
@@ -53102,6 +53320,7 @@ mod tests {
                     excluded_paths: HashSet::new(),
                     opaque_pruning: false,
                 },
+                HashSet::new(),
                 HashSet::new(),
                 HashSet::new(),
                 ProtectionRegistry::marker_only(),
@@ -53167,6 +53386,7 @@ mod tests {
                 excluded_paths: HashSet::new(),
                 opaque_pruning: false,
             },
+            HashSet::new(),
             HashSet::new(),
             HashSet::new(),
             ProtectionRegistry::marker_only(),
@@ -57852,6 +58072,86 @@ mod tests {
         assert_eq!(worker.as_ref().unwrap().thread().id(), original_id);
         release.send(()).unwrap();
         worker.take().unwrap().join().unwrap();
+    }
+
+    /// bd-ntbv: the folder a scan hangs in is taken out, and a new scan thread
+    /// cleans the other one while the old thread still hangs.
+    #[cfg(unix)]
+    #[test]
+    fn a_silent_folder_is_left_out_and_the_hanging_workers_are_replaced() {
+        let mut fixture = RegretDaemonFixture::new();
+        let healthy = fixture.daemon.config.scanner.root_paths[0].clone();
+        let silent = fixture.directory.path().join("silent");
+        std::fs::create_dir(&silent).unwrap();
+        fixture
+            .daemon
+            .config
+            .scanner
+            .root_paths
+            .push(silent.clone());
+        let daemon = &mut fixture.daemon;
+        daemon.configured_folders = ConfiguredFolders::of(&daemon.config.scanner);
+        let (answer, silence) = bounded::<()>(0);
+        let hanging = silence.clone();
+        let asked = silent.clone();
+        daemon.root_access = RootAccess::reading_with(
+            move |folder| {
+                if folder == asked {
+                    let _ = hanging.recv();
+                }
+                Ok(None)
+            },
+            Duration::ZERO,
+            Duration::from_millis(50),
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while daemon.left_out.is_empty() {
+            assert!(daemon.renew_workers_at.is_none());
+            assert!(Instant::now() < deadline, "never left out");
+            daemon.poll_root_access();
+            thread::sleep(Duration::from_millis(1));
+        }
+        let only_healthy = std::slice::from_ref(&healthy);
+        assert_eq!(daemon.config.scanner.root_paths, only_healthy);
+        assert_eq!(daemon.shared_scanner_config.read().root_paths, only_healthy);
+        // Its disk still answers, so it stays under observation.
+        assert!(daemon.left_out[&silent].is_some());
+        assert!(daemon.scanner_stop.load(Ordering::Acquire));
+        assert!(daemon.executor_stop.load(Ordering::Acquire));
+        assert!(!daemon.signal_handler.should_shutdown());
+        assert!(daemon.renew_workers_at.take().is_some());
+
+        // The configuration file read again still names it.
+        let mut file = daemon.config.clone();
+        file.scanner.root_paths = vec![healthy.clone(), silent.clone()];
+        file.scanner.min_file_age_minutes += 1;
+        daemon.apply_config_reload(Ok(file));
+        assert_eq!(daemon.config.scanner.root_paths, only_healthy);
+        daemon.poll_root_access();
+        assert!(daemon.renew_workers_at.is_none(), "replaced once");
+
+        // One worker hangs, the other one came back and ended.
+        let mut lost = LostWorkers::default();
+        let mut hangs = Some(thread::spawn(move || {
+            let _ = silence.recv();
+        }));
+        let mut ended = Some(finished_worker_for_health_test());
+        for worker in [&mut hangs, &mut ended] {
+            let old = worker.as_ref().unwrap().thread().id();
+            ThreadHealth::renew("test", worker, &mut lost, || Ok(thread::spawn(|| {}))).unwrap();
+            assert_ne!(worker.as_ref().unwrap().thread().id(), old);
+        }
+
+        drop(answer);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !daemon.left_out.is_empty() {
+            assert!(Instant::now() < deadline, "never taken back in");
+            daemon.poll_root_access();
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(daemon.config.scanner.root_paths, [healthy, silent]);
+        assert!(daemon.renew_workers_at.is_none(), "nobody hangs now");
     }
 
     #[cfg(unix)]

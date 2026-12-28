@@ -1756,13 +1756,14 @@ fn verified_clean_skips_inventory_and_ledger_but_preserves_nested_mount_discover
             "inodes": {"total": 1000, "free": 120, "available": 100},
         })
     };
-    let run = |mounts: Vec<serde_json::Value>, args: &[&str]| {
+    let run = |mounts: Vec<serde_json::Value>, args: &[&str], cross_devices: bool| {
         let output = Command::new(common::sbh_bin_path())
             .arg("--config")
             .arg(&config)
             .args(["--json", "clean"])
             .args(args)
             .arg(&root)
+            .env("SBH_SCANNER_CROSS_DEVICES", cross_devices.to_string())
             .env("SBH_TEST_MODE", "1")
             .env(
                 "SBH_TEST_FS_STATS",
@@ -1777,7 +1778,7 @@ fn verified_clean_skips_inventory_and_ledger_but_preserves_nested_mount_discover
         vec!["--target-free", "90", "--require-target"],
         vec!["--target-free-inodes", "10"],
     ] {
-        let report = run(vec![mount(&root, 900)], &args);
+        let report = run(vec![mount(&root, 900)], &args, false);
         assert_eq!(
             report["scan_skipped_reason"], "targets_already_met",
             "{report}"
@@ -1788,12 +1789,17 @@ fn verified_clean_skips_inventory_and_ledger_but_preserves_nested_mount_discover
         assert_eq!(report["plans_by_mount"].as_array().unwrap().len(), 1);
         assert!(!dir.path().join("data/activity.sqlite3").exists());
     }
-    let nested_report = run(
-        vec![mount(&root, 900), mount(&nested, 10)],
-        &["--target-free", "20", "--require-target", "--yes"],
-    );
-    assert!(nested_report["scan_skipped_reason"].is_null());
-    assert!(nested_report["scanned_directories"].as_u64().unwrap() > 0);
+    // The scan runs either way, and enters the other disk only when allowed.
+    for cross_devices in [false, true] {
+        let nested_report = run(
+            vec![mount(&root, 900), mount(&nested, 10)],
+            &["--target-free", "20", "--require-target", "--yes"],
+            cross_devices,
+        );
+        assert!(nested_report["scan_skipped_reason"].is_null());
+        let scanned = nested_report["scanned_directories"].as_u64().unwrap();
+        assert_eq!(scanned > 0, cross_devices, "{nested_report}");
+    }
 }
 
 /// Repeated verified-recovery requests should observe capacity without

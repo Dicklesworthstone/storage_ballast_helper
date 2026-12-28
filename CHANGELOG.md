@@ -18,6 +18,16 @@ Versions with published GitHub Release assets are marked **[release]**. Versions
   as one on a dead network disk.
   **On a Mac with folders on an external disk, run `sbh doctor --system` after
   the upgrade.** `sbh doctor --pal` only tells what the terminal may read.
+- **One folder that never answers no longer stops the cleanup of all others**
+  (bd-ntbv). A dead network disk holds a program that reads it for good, and so
+  does macOS while a permission question is open on the screen. The scan then
+  hung, and nothing was deleted on any disk until sbh was restarted. sbh now
+  leaves such a folder out after five minutes, replaces the threads that hang in
+  it and carries on with the rest. When the folder answers, it is scanned again.
+- **A scan no longer touches other disks below a watched folder** (bd-ntbv),
+  unless `scanner.cross_devices` is on. It used to look at them before it turned
+  back, so a dead one hung it as well. The first, quick look for build output
+  even went into them.
 
 ## v0.9.13 **[release]**
 

@@ -1201,6 +1201,13 @@ system refuses would look empty to a scan, so it is logged and notified once,
 shown by `sbh status`, and a FAIL in `sbh doctor --system`. A mount where sbh
 has nothing else to act on then reports `roots_unreadable`.
 
+A folder can also give no answer at all, for example on a dead network disk.
+Whoever reads it hangs until it answers, so after five minutes the daemon
+leaves the folder out of every scan and replaces the threads that hang there.
+The other folders are cleaned as before. The first answer brings the folder
+back. The number of hanging threads is limited: when too many hang already,
+the next one is not replaced until another has returned.
+
 Missing or expired observations provide no authority for automatic maintenance,
 predictive scans, or cross-device fallback roots. Healthy observed roots can
 still be dispatched while a peer is unavailable. An explicit `SIGUSR1` scan
@@ -2979,7 +2986,7 @@ During scoring, an `OpenPathCache` provides memoized subtree-open checks. For ea
 
 Two invariants prevent the walker from escaping its intended scope:
 
-- **Cross-device guard**: Unless `scanner.cross_devices` is explicitly enabled, the walker records each root path's device ID at seed time. When processing subdirectories, any entry on a different device (i.e., a mount point) is skipped entirely. This prevents accidentally walking into large foreign filesystems mounted under a watched path.
+- **Cross-device guard**: Unless `scanner.cross_devices` is explicitly enabled, the walker records each root path's device ID at seed time. When processing subdirectories, any entry on a different device (i.e., a mount point) is skipped entirely. A folder where the mount table shows another filesystem is not even looked at, because a dead network disk hangs whoever does. This prevents accidentally walking into large foreign filesystems mounted under a watched path.
 
 - **Symlink safety**: By default, the walker uses `symlink_metadata()` (lstat) rather than `metadata()` (stat), so symlinks are examined without following them. Symlinks to directories are not enqueued for traversal, preventing symlink loops and escapes outside watched paths. The pre-flight safety checks independently reject symlinks at deletion time.
 
@@ -3618,7 +3625,8 @@ For test harness conventions and structured logging registration, see `docs/test
 - Give the program the service runs Full Disk Access and restart the service:
   `docs/macos-full-disk-access.md`.
 - When it says `no answer`, look at the Mac's screen: while macOS waits for an
-  answer to a permission question, a program that reads the disk can hang.
+  answer to a permission question, a program that reads the disk can hang. sbh
+  leaves the folder out until then and cleans the others.
 
 ### "Dashboard shows DEGRADED"
 - Confirm daemon is running: Linux `systemctl status sbh`; macOS

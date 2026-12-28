@@ -63,6 +63,7 @@ use parking_lot::{Mutex, RwLock};
 use crate::core::config::{Config, ScannerConfig};
 use crate::core::paths::resolve_absolute_path;
 use crate::daemon::loop_main::{DeletionBatch, SharedRegret};
+use crate::daemon::root_access::LostWorkers;
 use crate::logger::dual::{ActivityEvent, ActivityLoggerHandle};
 use crate::monitor::pid::PressureLevel;
 use crate::platform::pal::Platform;
@@ -1776,8 +1777,11 @@ pub struct TargetTier {
     /// Cover a native sample collected just before the worker finishes.
     forecast_intervention_was_running: bool,
     /// Retain even a cancelled, blocked worker until it actually exits. Never
-    /// create replacement threads to work around uninterruptible native I/O.
+    /// create replacement threads to work around uninterruptible native I/O,
+    /// unless the folder it hangs in is left out ([`Self::give_up_revoked`]).
     worker: Option<std::thread::JoinHandle<()>>,
+    /// The generation `worker` belongs to.
+    worker_revoked: Arc<AtomicBool>,
     /// A probe which finds no due roots must not spend the pass cooldown.
     started: Option<Receiver<Instant>>,
     pressure: Arc<RwLock<MountPressure>>,
@@ -1870,6 +1874,22 @@ impl TargetTier {
         self.scanner = Some(scanner.clone());
     }
 
+    /// Free the slot of a revoked worker that still runs: it hangs in a folder
+    /// that has been left out since.
+    pub(super) fn give_up_revoked(&mut self, lost: &mut LostWorkers) {
+        let Some(worker) = self
+            .worker
+            .take_if(|worker| self.worker_revoked.load(Ordering::Acquire) && !worker.is_finished())
+        else {
+            return;
+        };
+        match lost.give_up("target folders", worker) {
+            // Its guard clears the old flag whenever it ends.
+            Ok(()) => self.running = Arc::default(),
+            Err(worker) => self.worker = Some(worker),
+        }
+    }
+
     fn retire_discovery_progress(&mut self) {
         self.continuation_due.store(false, Ordering::Release);
         self.continuation_due = Arc::new(AtomicBool::new(false));
@@ -1908,6 +1928,7 @@ impl TargetTier {
         match spawned {
             Ok(worker) => {
                 self.worker = Some(worker);
+                self.worker_revoked = Arc::clone(&self.revoked);
                 self.retired_progress = None;
             }
             Err(error) => {
@@ -2059,6 +2080,7 @@ impl TargetTier {
         match spawned {
             Ok(worker) => {
                 self.worker = Some(worker);
+                self.worker_revoked = Arc::clone(&self.revoked);
                 self.started = Some(started_rx);
             }
             Err(error) => {
@@ -3882,6 +3904,30 @@ pub(super) mod tests {
             );
             drop(guard);
         }
+    }
+
+    #[test]
+    fn a_revoked_worker_that_hangs_gives_its_slot_back() {
+        let mut tier = TargetTier::default();
+        let mut lost = LostWorkers::default();
+        let (answer, silence) = crossbeam_channel::bounded::<()>(0);
+        tier.running.store(true, Ordering::Release);
+        let guard = RunningGuard(Arc::clone(&tier.running));
+        tier.worker_revoked = Arc::clone(&tier.revoked);
+        tier.worker = Some(std::thread::spawn(move || {
+            let _guard = guard;
+            let _ = silence.recv();
+        }));
+        tier.give_up_revoked(&mut lost);
+        assert!(
+            tier.worker.is_some(),
+            "it still works for the current scope"
+        );
+
+        tier.withdraw_pressure();
+        tier.give_up_revoked(&mut lost);
+        assert!(tier.worker.is_none() && !tier.running.load(Ordering::Acquire));
+        drop(answer);
     }
 
     #[test]

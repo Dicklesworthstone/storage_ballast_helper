@@ -6,12 +6,12 @@
 
 use super::{
     ActiveMode, ActivityEvent, ActivityLoggerHandle, Arc, AtomicBool, AtomicU64, CandidacyScore,
-    Config, Duration, HashMap, HashSet, Instant, MonitoringDaemon, MountTickResponse, Mutex,
-    Ordering, Path, PathBuf, Platform, PolicyEngine, PressureLevel, QUARANTINE_FIRST_CHANCE_SECS,
-    QUARANTINE_PRESSURE_RETRY_SECS, QUARANTINE_SWEEP_INTERVAL, QuarantineRecord, QuarantineStore,
-    QuarantineSweepMode, RecoveryIncident, RwLock, ScannerConfig, SharedExecutorConfig,
-    SharedRegret, SkipReason, SystemTime, VecDeque, bounded, scanner_mutation_scope_matches,
-    thread,
+    Config, Duration, HashMap, HashSet, Instant, LostWorkers, MonitoringDaemon, MountTickResponse,
+    Mutex, Ordering, Path, PathBuf, Platform, PolicyEngine, PressureLevel,
+    QUARANTINE_FIRST_CHANCE_SECS, QUARANTINE_PRESSURE_RETRY_SECS, QUARANTINE_SWEEP_INTERVAL,
+    QuarantineRecord, QuarantineStore, QuarantineSweepMode, RecoveryIncident, RwLock,
+    ScannerConfig, SharedExecutorConfig, SharedRegret, SkipReason, SystemTime, VecDeque, bounded,
+    scanner_mutation_scope_matches, thread,
 };
 
 use crate::scanner::quarantine::{
@@ -284,7 +284,8 @@ pub(super) struct QuarantineSweepCompletion {
 
 /// One running worker, one maintenance task per known device, and separate
 /// pressure/resource tasks per mount. Pending work retains fair turns.
-/// A cancelled native operation retains its handle until it really exits.
+/// A cancelled native operation retains its handle until it really exits, or
+/// the folder it hangs in is left out (`give_up_cancelled`).
 #[derive(Default)]
 pub(super) struct QuarantineSweeper {
     generation: Arc<AtomicU64>,
@@ -324,6 +325,21 @@ impl QuarantineSweeper {
         self.completed_relief.clear();
         self.last_finished.clear();
         self.next_root.clear();
+    }
+
+    /// Free the slot of a cancelled sweep that still runs: it hangs in a folder
+    /// that has been left out since. A failure it meets later still revokes
+    /// authority, as the worker publishes that itself.
+    pub(super) fn give_up_cancelled(&mut self, first: &QuarantineFirst, lost: &mut LostWorkers) {
+        let Some(running) = self.running.take_if(|running| {
+            running.lease.cancelled.load(Ordering::Acquire) && !running.worker.is_finished()
+        }) else {
+            return;
+        };
+        first.finish(&running.lease);
+        if let Err(worker) = lost.give_up("quarantine", running.worker) {
+            self.running = Some(RunningSweep { worker, ..running });
+        }
     }
 
     pub(super) fn poll(
@@ -3231,6 +3247,47 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn a_cancelled_sweep_that_hangs_gives_its_slot_and_its_mounts_back() {
+        let (_fixture, ticks, roots, config) = scheduler_fixture();
+        let mut sweeper = QuarantineSweeper::default();
+        let mut lost = LostWorkers::default();
+        let now = Instant::now();
+        sweeper.observe(
+            &ticks,
+            &roots,
+            &HashSet::new(),
+            &config,
+            (ActiveMode::Enforce, 0),
+            now,
+        );
+        let task = sweeper.pending.pop_front().unwrap();
+        let mount = task.mount().to_path_buf();
+        let lease = SweepLease {
+            generation: Arc::clone(&sweeper.generation),
+            admitted_generation: sweeper.generation.load(Ordering::Acquire),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            deadline: now + Duration::from_secs(30),
+        };
+        let first = QuarantineFirst::default();
+        first.install(vec![mount.clone()], lease.clone());
+        let (answer, silence) = bounded::<()>(0);
+        sweeper.running = Some(RunningSweep {
+            task,
+            lease,
+            worker: thread::spawn(move || {
+                let _ = silence.recv();
+                SweepResult::default()
+            }),
+        });
+        sweeper.give_up_cancelled(&first, &mut lost);
+        assert!(sweeper.busy() && first.holds_mount(&mount), "still allowed");
+        sweeper.cancel();
+        sweeper.give_up_cancelled(&first, &mut lost);
+        assert!(!sweeper.busy() && !first.holds_mount(&mount));
+        drop(answer);
     }
 
     #[test]

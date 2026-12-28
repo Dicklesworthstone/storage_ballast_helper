@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 
 use super::WalkerConfig;
 use crate::core::errors::{Result, SbhError};
+use crate::core::paths::resolve_absolute_path;
+use crate::platform::pal::{MountPoint, Platform};
 use crate::scanner::protection::exclusion_path_spellings;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -17,6 +19,54 @@ pub(super) enum ExclusionRelation {
     Clear,
     Excluded,
     ContainsExcluded,
+    /// Another filesystem is mounted here and this walk stays on its own.
+    OtherDisk,
+}
+
+/// The folders beneath `roots` where another filesystem is mounted, spelled as
+/// a walk of `roots` meets them.
+///
+/// The mount table alone says so. A dead network disk hangs whoever touches
+/// it, even for its metadata, and one such folder below a healthy root ended
+/// all scans (bd-ntbv). A mount of the same device, such as a bind mount or a
+/// second btrfs subvolume, is not listed: its metadata tells more.
+pub fn other_disks_below(roots: &[PathBuf], mounts: &[MountPoint]) -> HashSet<PathBuf> {
+    let leads_elsewhere = |mount: &MountPoint| {
+        mounts
+            .iter()
+            .filter(|around| around.path != mount.path && mount.path.starts_with(&around.path))
+            .max_by_key(|around| around.path.as_os_str().len())
+            .is_some_and(|around| around.device != mount.device || around.fs_type != mount.fs_type)
+    };
+    let mut found = HashSet::new();
+    for root in roots {
+        let resolved = resolve_absolute_path(root);
+        for mount in mounts {
+            if mount.path != resolved
+                && let Ok(below) = mount.path.strip_prefix(&resolved)
+                && leads_elsewhere(mount)
+            {
+                found.insert(root.join(below));
+            }
+        }
+    }
+    found
+}
+
+/// The [`other_disks_below`] the roots of one walk; none when it enters them.
+/// Without a mount table the walk still compares devices, folder by folder.
+pub fn other_disks_to_skip(
+    platform: &dyn Platform,
+    roots: &[PathBuf],
+    cross_devices: bool,
+) -> HashSet<PathBuf> {
+    if cross_devices {
+        return HashSet::new();
+    }
+    platform.mount_points().map_or_else(
+        |_| HashSet::new(),
+        |mounts| other_disks_below(roots, &mounts),
+    )
 }
 
 #[derive(Default)]
@@ -24,6 +74,7 @@ pub(super) struct WalkExclusions {
     recursive: HashSet<PathBuf>,
     exact: HashSet<PathBuf>,
     ancestors: HashSet<PathBuf>,
+    other_disks: HashSet<PathBuf>,
     unresolved_roots: HashSet<PathBuf>,
 }
 
@@ -79,6 +130,17 @@ impl WalkExclusions {
         Ok(result)
     }
 
+    /// End the walk before each of these, and pass through the folders around
+    /// them: measuring or deleting such a folder would reach the other disk.
+    pub(super) fn end_at_other_disks(&mut self, disks: &HashSet<PathBuf>) {
+        for disk in disks {
+            for around in disk.ancestors().skip(1) {
+                self.ancestors.insert(around.to_path_buf());
+            }
+            self.other_disks.insert(disk.clone());
+        }
+    }
+
     pub(super) fn root_is_unresolved(&self, root: &Path) -> bool {
         self.unresolved_roots.contains(root)
     }
@@ -101,6 +163,8 @@ impl WalkExclusions {
                 .any(|parent| self.recursive.contains(parent))
         {
             ExclusionRelation::Excluded
+        } else if self.other_disks.contains(path) {
+            ExclusionRelation::OtherDisk
         } else if self.ancestors.contains(path) {
             ExclusionRelation::ContainsExcluded
         } else {
@@ -111,7 +175,10 @@ impl WalkExclusions {
     pub(super) fn relation(&self, path: &Path, follow_symlinks: bool) -> ExclusionRelation {
         let direct = self.spelling_relation(path);
         if !follow_symlinks
-            || direct == ExclusionRelation::Excluded
+            || matches!(
+                direct,
+                ExclusionRelation::Excluded | ExclusionRelation::OtherDisk
+            )
             || (self.recursive.is_empty() && self.exact.is_empty())
         {
             return direct;

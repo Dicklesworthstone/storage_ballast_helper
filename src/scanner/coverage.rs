@@ -13,7 +13,7 @@ use crate::scanner::protection::ProtectionRegistry;
 use crate::scanner::scoring::{CandidacyScore, WalkScore};
 use crate::scanner::walker::{
     Below, DirectoryWalker, FsIdentity, WalkEntry, WalkGaps, WalkStream, WalkerConfig,
-    identity_for_path,
+    identity_for_path, other_disks_below, other_disks_to_skip,
 };
 
 /// A scan root, its resolved path and its directory's identity.
@@ -231,6 +231,16 @@ impl RootCoverage {
         // and partial coverage receipts.
         let mut ambiguous = HashSet::new();
         let mut owners = HashMap::new();
+        // A different-device nested mount (e.g. a tmpfs or loopback mount
+        // inside /tmp or /data/tmp) is never entered when `cross_devices ==
+        // false` and cannot share (dev, ino) with the entries around it. Do
+        // not ask it for its identity either: a dead one never answers.
+        let never_entered = if cross_devices {
+            HashSet::new()
+        } else {
+            let around: Vec<PathBuf> = bindings.iter().map(|(_, real, _)| real.clone()).collect();
+            other_disks_below(&around, &mounts)
+        };
         for (_, real, id) in &bindings {
             if let Some(mount) = mounts
                 .iter()
@@ -248,7 +258,10 @@ impl RootCoverage {
                 ambiguous.insert(id.device_id);
             }
             for mount in &mounts {
-                if mount.path != *real && mount.path.starts_with(real) {
+                if mount.path != *real
+                    && mount.path.starts_with(real)
+                    && !never_entered.contains(&mount.path)
+                {
                     let Ok(nested) = identity_for_path(&mount.path, true) else {
                         // An unreadable nested mount makes this enclosing device
                         // ambiguous, without invalidating unrelated volumes.
@@ -265,10 +278,6 @@ impl RootCoverage {
                         ambiguous.insert(id.device_id);
                         ambiguous.insert(nested.device_id);
                     }
-                    // A different-device nested mount (e.g. a tmpfs or loopback
-                    // mount inside /tmp or /data/tmp) is never entered when
-                    // `cross_devices == false` and cannot share (dev, ino) with
-                    // entries on `id.device_id`.
                 }
             }
         }
@@ -618,12 +627,15 @@ impl CleanupWalk {
     }
 
     fn start(config: WalkerConfig, protection: ProtectionRegistry) -> Result<(Self, WalkStream)> {
+        let platform = detect_platform()?;
         let coverage = RootCoverage::new(
             &config.root_paths,
             config.follow_symlinks,
             config.cross_devices,
-            detect_platform()?.as_ref(),
+            platform.as_ref(),
         );
+        let other_disks =
+            other_disks_to_skip(platform.as_ref(), &config.root_paths, config.cross_devices);
         // Roots are not emitted as entries, but their identities connect aliases.
         let roots = config
             .root_paths
@@ -637,7 +649,7 @@ impl CleanupWalk {
                 .filter_map(|root| root.canonicalize().ok())
                 .collect()
         });
-        let walker = DirectoryWalker::new(config, protection);
+        let walker = DirectoryWalker::new(config, protection).with_other_disks(other_disks);
         let stream = walker.stream()?;
         Ok((
             Self {
@@ -1478,9 +1490,17 @@ mod tests {
                 },
                 MountPoint {
                     path: missing_nested,
-                    device: "tmpfs".into(),
-                    fs_type: "tmpfs".into(),
-                    is_ram_backed: true,
+                    device: "root-dev".into(),
+                    fs_type: "apfs".into(),
+                    is_ram_backed: false,
+                },
+                // The table already says that this is another disk, so nobody
+                // asks it, and it may be as dead as it likes (bd-ntbv).
+                MountPoint {
+                    path: root_b.join("dead-nested"),
+                    device: "server:/share".into(),
+                    fs_type: "nfs".into(),
+                    is_ram_backed: false,
                 },
             ],
             HashMap::new(),
@@ -1493,6 +1513,10 @@ mod tests {
             coverage.isolated_roots.is_empty(),
             "unreadable nested mount inside root_a must still mark root_a ambiguous"
         );
+        let coverage = RootCoverage::new(std::slice::from_ref(&root_b), false, false, &platform);
+        assert_eq!(coverage.isolated_roots, std::slice::from_ref(&root_b));
+        let crossing = RootCoverage::new(std::slice::from_ref(&root_b), false, true, &platform);
+        assert!(crossing.isolated_roots.is_empty());
 
         // Nested existing dir on the SAME device as root_a simulates a bind mount
         // inside root_a -> must remain ambiguous even when cross_devices=false.
