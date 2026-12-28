@@ -3838,11 +3838,15 @@ fn wide_fixture(dir: &Path, projects: usize, files: usize) -> PathBuf {
 
 /// One daemon over the wide fixture at Green with a one-second maintenance
 /// interval on the full-walk v1 engine: `(cpu_secs, wall_secs, exceeded
-/// lines, cpu_secs before daemon_start, run)`.
-fn run_expensive_scanner(cpu_budget_pct: u8, wall: Duration) -> (f64, f64, usize, f64, DaemonRun) {
-    let dir = scratch();
-    let root = wide_fixture(dir.path(), 300, 40);
-    let fixture_mount = dir.path().to_path_buf();
+/// lines, cpu_secs before daemon_start, run)`. The run goes on in `dir`,
+/// which the caller keeps until it has stopped.
+fn run_expensive_scanner(
+    dir: &Path,
+    cpu_budget_pct: u8,
+    wall: Duration,
+) -> (f64, f64, usize, f64, DaemonRun) {
+    let root = wide_fixture(dir, 300, 40);
+    let fixture_mount = dir.to_path_buf();
     let table = injected_table(&[
         (&fixture_mount, 1_000_000_000_000, 500_000_000_000, false),
         quiet_root_mount(),
@@ -3855,7 +3859,7 @@ fn run_expensive_scanner(cpu_budget_pct: u8, wall: Duration) -> (f64, f64, usize
         cpu_budget_pct,
         ..ScenarioConfig::default()
     };
-    let mut run = DaemonRun::spawn(dir.path(), &scenario, Some(&table));
+    let mut run = DaemonRun::spawn(dir, &scenario, Some(&table));
     run.wait_until("the daemon start event", Duration::from_secs(30), |run| {
         !run.events_of("daemon_start").is_empty()
     })
@@ -3871,8 +3875,6 @@ fn run_expensive_scanner(cpu_budget_pct: u8, wall: Duration) -> (f64, f64, usize
     .unwrap_or_else(|e| panic!("[budget {cpu_budget_pct}] {e}"));
     let (cpu, elapsed) = run.cpu_sample();
     let exceeded = run.stderr_count("cpu budget exceeded");
-    // Keep the scratch dir alive with the run; the caller stops it.
-    std::mem::forget(dir);
     (cpu, elapsed, exceeded, startup_cpu, run)
 }
 
@@ -3917,10 +3919,19 @@ fn budget_excess_evidence(run: &DaemonRun, startup_cpu: f64) -> String {
 #[test]
 fn cpu_budget_bounds_an_expensive_scanner_at_green() {
     let window = Duration::from_secs(75);
-    let unbudgeted = std::thread::spawn(move || run_expensive_scanner(0, window));
-    let (cpu, wall, exceeded, startup_cpu, run) = run_expensive_scanner(5, window);
-    let (free_cpu, free_wall, free_exceeded, _, free_run) =
-        unbudgeted.join().expect("unbudgeted run");
+    // Declared before the runs, so that each folder goes after its daemon. A
+    // run leaves 15,000 files, and sbh keeps a folder with a database in it:
+    // 120 of them had piled up on ten build servers (bd-l6bs).
+    let (dir, free_dir) = (scratch(), scratch());
+    let (budgeted, unbudgeted) = std::thread::scope(|scope| {
+        let unbudgeted = scope.spawn(|| run_expensive_scanner(free_dir.path(), 0, window));
+        (
+            run_expensive_scanner(dir.path(), 5, window),
+            unbudgeted.join().expect("unbudgeted run"),
+        )
+    });
+    let (cpu, wall, exceeded, startup_cpu, run) = budgeted;
+    let (free_cpu, free_wall, free_exceeded, _, free_run) = unbudgeted;
     let _ = writeln!(
         std::io::stderr(),
         "cpu budget 5%: {cpu:.2} s over {wall:.1} s ({:.1}%), {startup_cpu:.2} s before \
