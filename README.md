@@ -3209,7 +3209,7 @@ The top-level fields of the state document, generated from `DaemonState` by `sbh
 | `last_updated` | string | RFC 3339 time of this write |
 | `pressure` | object | Per-mount pressure levels and free space |
 | `tmpfs_quotas` | object | Per-user tmpfs quota evidence with its own probe time (reporting only) |
-| `unreadable_roots` | array | Configured folders the daemon cannot read, because the system refuses or does not answer: path, error, what to do |
+| `unreadable_roots` | array | Configured folders the daemon cannot read, because the system refuses or does not answer: path, error, what to do. With `exclusion`, an excluded or protected path that does not answer |
 | `ballast` | object | Ballast summary: provisioned and released counts |
 | `ballast_pools` | array | One record per managed pool (mount, directory, counts) |
 | `voi` | object | VOI scan scheduler snapshot as of the last plan |
@@ -3630,6 +3630,9 @@ For test harness conventions and structured logging registration, see `docs/test
 - When it says `no answer`, look at the Mac's screen: while macOS waits for an
   answer to a permission question, a program that reads the disk can hang. sbh
   leaves the folder out until then and cleans the others.
+- An excluded or protected path that gives no answer stops all cleaning, on
+  Linux too. The check names it. Bring its disk back, or take the path out of
+  the configuration and restart the service.
 
 ### "Dashboard shows DEGRADED"
 - Confirm daemon is running: Linux `systemctl status sbh`; macOS

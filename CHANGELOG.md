@@ -41,7 +41,10 @@ Versions with published GitHub Release assets are marked **[release]**. Versions
 - **Protecting a dead disk no longer stops all cleaning** (bd-ihu7). With
   `/mnt/share/*` in `scanner.protected_paths`, every scan asked that disk
   whether it is a link, and hung if it was dead. The kernel knows the answer. A
-  protected or excluded folder further down on a dead disk still hangs the scan.
+  protected or excluded folder further down on a dead disk still stops all
+  cleaning: it could be a link, and then nobody knows what it protects. After
+  five minutes sbh now names it in the log, in a notification, in `sbh status`
+  and in `sbh doctor --system`.
 
 ## v0.9.13 **[release]**
 

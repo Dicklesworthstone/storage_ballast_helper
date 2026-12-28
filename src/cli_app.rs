@@ -25949,6 +25949,7 @@ mod tests {
         };
         let refused = |path: &str| UnreadableRoot {
             path: path.into(),
+            exclusion: false,
             error: "no answer".into(),
             next: String::new(),
         };
@@ -38088,6 +38089,7 @@ daemon_rss_hard_limit_bytes = 524288000 # raised once already
             "mount_controllers": [blind],
             "unreadable_roots": [{
                 "path": "/Volumes/BUILD/build",
+                "exclusion": false,
                 "error": "Operation not permitted (os error 1)",
                 "next": "add /usr/local/bin/sbh",
             }],

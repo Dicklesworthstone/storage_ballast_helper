@@ -12,6 +12,10 @@
 //! that enters the folder hangs the same way and takes every other folder with
 //! it (bd-ntbv), so that is reported too and the daemon works without the
 //! folder until it answers.
+//!
+//! An excluded or protected path that gives no answer cannot be left out like
+//! that: it may be a link, and then the folder it protects is unknown. Scans
+//! wait for it, and all this check can do is to name it (bd-ihu7).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -24,6 +28,7 @@ use std::time::Duration;
 use crate::core::config::ScannerConfig;
 use crate::daemon::self_monitor::UnreadableRoot;
 use crate::monitor::fs_stats::background::BoundedObserver;
+use crate::scanner::protection::{exclusion_path_spellings, protected_places};
 
 /// Time between two reads of one folder.
 const RECHECK_INTERVAL: Duration = Duration::from_mins(5);
@@ -62,12 +67,41 @@ pub(super) struct RootAccess {
     observer: BoundedObserver<PathBuf, Option<UnreadableRoot>>,
     recheck: Duration,
     no_answer_after: Duration,
+    no_answer: fn(&Path) -> UnreadableRoot,
     unreadable: BTreeMap<PathBuf, Unreadable>,
 }
 
 impl RootAccess {
     pub(super) fn new() -> Self {
         Self::reading_with(list, RECHECK_INTERVAL, NO_ANSWER_AFTER)
+    }
+
+    /// The same for the [`exclusions`], which have to be resolved and not
+    /// listed. A scan reports one that cannot be resolved by itself; here only
+    /// those count that never come back.
+    pub(super) fn to_exclusions() -> Self {
+        Self::resolving_with(
+            |path| {
+                let _ = exclusion_path_spellings(path);
+            },
+            RECHECK_INTERVAL,
+            NO_ANSWER_AFTER,
+        )
+    }
+
+    pub(super) fn resolving_with(
+        resolve: impl Fn(&Path) + Send + Sync + 'static,
+        recheck: Duration,
+        no_answer_after: Duration,
+    ) -> Self {
+        let read = move |path: &Path| {
+            resolve(path);
+            Ok(None)
+        };
+        Self {
+            no_answer: exclusion_without_answer,
+            ..Self::reading_with(read, recheck, no_answer_after)
+        }
     }
 
     pub(super) fn reading_with(
@@ -85,6 +119,7 @@ impl RootAccess {
             ),
             recheck,
             no_answer_after,
+            no_answer,
             unreadable: BTreeMap::new(),
         }
     }
@@ -103,7 +138,7 @@ impl RootAccess {
                 .is_some_and(|asked| asked.elapsed() >= self.no_answer_after);
             let (problem, refused) = match answer {
                 // Also when an earlier answer is not too old yet.
-                _ if hangs => (Some(no_answer(folder)), false),
+                _ if hangs => (Some((self.no_answer)(folder)), false),
                 Ok(answer) => (answer.value, true),
                 Err(_) => continue,
             };
@@ -183,6 +218,17 @@ impl RootAccess {
             known.announced = false;
         }
     }
+}
+
+/// Every excluded path and the fixed part of every protected one. Each scan
+/// resolves them before it reads the first folder.
+pub(super) fn exclusions(scanner: &ScannerConfig) -> BTreeSet<PathBuf> {
+    scanner
+        .excluded_paths
+        .iter()
+        .cloned()
+        .chain(protected_places(&scanner.protected_paths))
+        .collect()
 }
 
 /// The folders the configuration file names. The daemon works with this list
@@ -283,6 +329,7 @@ fn list(folder: &Path) -> Result<Option<UnreadableRoot>, String> {
     };
     Ok(Some(UnreadableRoot {
         path: folder.to_string_lossy().into_owned(),
+        exclusion: false,
         error: error.to_string(),
         next,
     }))
@@ -298,8 +345,23 @@ fn no_answer(folder: &Path) -> UnreadableRoot {
     };
     UnreadableRoot {
         path: folder.to_string_lossy().into_owned(),
+        exclusion: false,
         error: format!("no answer after {} minutes", NO_ANSWER_AFTER.as_secs() / 60),
         next: next.to_string(),
+    }
+}
+
+/// Only its owner can say whether the path may be given up.
+fn exclusion_without_answer(path: &Path) -> UnreadableRoot {
+    let silent = no_answer(path);
+    UnreadableRoot {
+        exclusion: true,
+        next: format!(
+            "{}. If it is gone for good, take the path out of scanner.excluded_paths or \
+             scanner.protected_paths and restart the sbh service",
+            silent.next
+        ),
+        ..silent
     }
 }
 
@@ -331,6 +393,7 @@ mod tests {
     fn refusal(path: &str) -> UnreadableRoot {
         UnreadableRoot {
             path: path.to_string(),
+            exclusion: false,
             error: "Operation not permitted (os error 1)".to_string(),
             next: "allow it".to_string(),
         }

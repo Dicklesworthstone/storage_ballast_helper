@@ -1348,6 +1348,9 @@ pub struct PressureObservationGap {
 pub struct UnreadableRoot {
     /// The folder; for a pattern, the one whose entries it is matched against.
     pub path: String,
+    /// It is not a folder to clean but an excluded or protected one. Any folder
+    /// could lie in it as long as nobody knows where it leads.
+    pub exclusion: bool,
     /// What the system answered.
     pub error: String,
     /// What the operator can do about it.
@@ -1358,10 +1361,15 @@ impl UnreadableRoot {
     /// One line for the log, `sbh status` and `sbh doctor`.
     #[must_use]
     pub fn message(&self) -> String {
-        format!(
-            "cannot read {} ({}): sbh finds and cleans nothing there",
-            self.path, self.error
-        )
+        let Self { path, error, .. } = self;
+        if self.exclusion {
+            format!(
+                "cannot tell where the excluded or protected path {path} leads ({error}): sbh \
+                 cleans nothing at all until it answers"
+            )
+        } else {
+            format!("cannot read {path} ({error}): sbh finds and cleans nothing there")
+        }
     }
 }
 

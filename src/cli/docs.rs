@@ -2335,7 +2335,7 @@ const STATE_FIELD_MEANINGS: &[(&str, &str)] = &[
     ),
     (
         "unreadable_roots",
-        "Configured folders the daemon cannot read, because the system refuses or does not answer: path, error, what to do",
+        "Configured folders the daemon cannot read, because the system refuses or does not answer: path, error, what to do. With `exclusion`, an excluded or protected path that does not answer",
     ),
     (
         "ballast",

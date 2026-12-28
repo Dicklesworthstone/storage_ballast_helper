@@ -256,6 +256,21 @@ pub(crate) fn exclusion_path_spellings(path: &Path) -> std::io::Result<[PathBuf;
     Ok([absolute, resolved])
 }
 
+/// The paths that have to be resolved before protection by these patterns can
+/// be judged: `/nas/keep` for `/nas/keep/*`. A pattern without a fixed start
+/// needs none.
+pub(crate) fn protected_places(patterns: &[String]) -> impl Iterator<Item = PathBuf> {
+    patterns.iter().filter_map(|pattern| {
+        let expanded = expand_home_pattern(pattern.trim()).replace('\\', "/");
+        let place = if contains_glob_metachar(&expanded) {
+            literal_glob_prefix_path(&expanded)?
+        } else {
+            PathBuf::from(expanded)
+        };
+        place.is_absolute().then_some(place)
+    })
+}
+
 /// Test current configured protection without the discovery resolver's cache.
 ///
 /// Covers exact path overlap, glob matches at the candidate or its ancestors,

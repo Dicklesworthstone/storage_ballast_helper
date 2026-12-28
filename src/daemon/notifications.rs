@@ -22,6 +22,7 @@ use crossbeam_channel::{Sender, bounded};
 use serde::{Deserialize, Serialize};
 
 use crate::ballast::coordinator::{BallastReserveSnapshot, BallastReserveState};
+use crate::daemon::self_monitor::UnreadableRoot;
 use crate::monitor::pid::PressureLevel;
 use crate::scanner::deletion::FreedBasis;
 
@@ -222,11 +223,7 @@ pub enum NotificationEvent {
     },
     /// The system does not let sbh read a configured folder, so nothing in it
     /// is ever cleaned. Sent once, at any pressure level.
-    RootUnreadable {
-        path: String,
-        error: String,
-        next: String,
-    },
+    RootUnreadable(UnreadableRoot),
     /// The policy engine changed mode (promotion, demotion, fallback,
     /// recovery, emergency escalation).
     PolicyTransition {
@@ -312,7 +309,7 @@ impl NotificationEvent {
             Self::Error { .. } => NotificationLevel::Red,
 
             Self::CpuBudgetExceeded { .. }
-            | Self::RootUnreadable { .. }
+            | Self::RootUnreadable(_)
             | Self::PolicyTransition { .. } => NotificationLevel::Warning,
 
             // The pressure level itself: Orange on an unprotected mount is
@@ -353,7 +350,7 @@ impl NotificationEvent {
             Self::Error { .. } => "error",
             Self::CpuBudgetExceeded { .. } => "cpu_budget_exceeded",
             Self::ReclaimUnavailable { .. } => "reclaim_unavailable",
-            Self::RootUnreadable { .. } => "root_unreadable",
+            Self::RootUnreadable(_) => "root_unreadable",
             Self::PolicyTransition { .. } => "policy_transition",
         }
     }
@@ -372,7 +369,7 @@ impl NotificationEvent {
             | Self::BallastReplenished { mount, .. }
             | Self::BallastReserveChanged { mount, .. }
             | Self::ReclaimUnavailable { mount, .. } => mount,
-            Self::RootUnreadable { path, .. } => path,
+            Self::RootUnreadable(root) => &root.path,
             Self::Error { code, .. } => code,
             Self::SwapPressureChanged { .. }
             | Self::BehaviorEmergency { .. }
@@ -535,8 +532,8 @@ impl NotificationEvent {
                     "Pressure {pressure} on {mount} and nothing sbh can reclaim there ({reason})"
                 )
             }
-            Self::RootUnreadable { path, error, next } => {
-                format!("sbh cannot read {path} ({error}) and cleans nothing there. Next: {next}")
+            Self::RootUnreadable(root) => {
+                format!("The service {}. Next: {}", root.message(), root.next)
             }
             Self::PolicyTransition {
                 transition,

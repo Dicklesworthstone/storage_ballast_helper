@@ -76,7 +76,7 @@ use crate::daemon::quota_notifications::QuotaNotifications;
 use crate::daemon::ram_reclaim::RamReclaimRequest;
 use crate::daemon::rch_staging::{RchStagingTier, TierMounts};
 use crate::daemon::recovery_probe::{BackgroundProbes, RecoveryGeneration, RecoveryHolds};
-use crate::daemon::root_access::{AccessChange, ConfiguredFolders, LostWorkers, RootAccess};
+use crate::daemon::root_access::{self, AccessChange, ConfiguredFolders, LostWorkers, RootAccess};
 use crate::daemon::scan_now::{ScanNowClaim, ScanNowQueue, ScanNowScope};
 use crate::daemon::self_monitor::{
     DaemonLock, DiscoveryState, LoggingState, MountPressure, MountRateState, PolicyStateRecord,
@@ -5235,6 +5235,8 @@ pub struct MonitoringDaemon {
     full_disk_access_granted_logged: bool,
     /// Configured folders the system does not let the daemon read (bd-2ehh).
     root_access: RootAccess,
+    /// Excluded and protected paths that give no answer (bd-ihu7).
+    exclusion_access: RootAccess,
     /// What the configuration names; `config.scanner` lacks `left_out`.
     configured_folders: ConfiguredFolders,
     /// Folders no scan goes to because they give no answer (bd-ntbv). The last
@@ -7841,6 +7843,7 @@ impl MonitoringDaemon {
             last_full_disk_access_state: None,
             full_disk_access_granted_logged: false,
             root_access: RootAccess::new(),
+            exclusion_access: RootAccess::to_exclusions(),
             configured_folders,
             left_out: BTreeMap::new(),
             scanner_stop,
@@ -8177,11 +8180,18 @@ impl MonitoringDaemon {
     fn poll_root_access(&mut self) {
         use crate::daemon::notifications::NotificationDispatchOutcome;
 
-        self.root_access.hurry(matches!(
+        let scanner_is_stuck = matches!(
             self.scanner_heartbeat.status(THREAD_STALL_THRESHOLD),
             ThreadStatus::Stalled { .. }
-        ));
-        for change in self.root_access.poll(&self.configured_folders.all()) {
+        );
+        self.root_access.hurry(scanner_is_stuck);
+        self.exclusion_access.hurry(scanner_is_stuck);
+        let mut changes = self.root_access.poll(&self.configured_folders.all());
+        changes.extend(
+            self.exclusion_access
+                .poll(&root_access::exclusions(&self.config.scanner)),
+        );
+        for change in changes {
             match change {
                 AccessChange::Unreadable(root) => {
                     let message = format!("{}. Next: {}", root.message(), root.next);
@@ -8205,15 +8215,15 @@ impl MonitoringDaemon {
             }
         }
         let notifications = &mut self.notification_manager;
-        self.root_access.announce(|root| {
-            notifications.notify_with_outcome(&NotificationEvent::RootUnreadable {
-                path: root.path.clone(),
-                error: root.error.clone(),
-                next: root.next.clone(),
-            }) == NotificationDispatchOutcome::Accepted
-        });
-        self.self_monitor
-            .update_unreadable_roots(self.root_access.records());
+        let mut unreadable = Vec::new();
+        for access in [&mut self.root_access, &mut self.exclusion_access] {
+            access.announce(|root| {
+                notifications.notify_with_outcome(&NotificationEvent::RootUnreadable(root.clone()))
+                    == NotificationDispatchOutcome::Accepted
+            });
+            unreadable.extend(access.records());
+        }
+        self.self_monitor.update_unreadable_roots(unreadable);
         self.leave_out_silent_folders();
     }
 
@@ -14848,6 +14858,7 @@ impl MonitoringDaemon {
         self.pressure_notifications.rearm_notifications();
         self.quota_notifications.rearm_notifications();
         self.root_access.rearm_notifications();
+        self.exclusion_access.rearm_notifications();
         self.reclaim_notices.clear();
         for notification in self.recovery_notifications.values_mut() {
             notification.accepted = false;
@@ -58152,6 +58163,69 @@ mod tests {
         }
         assert_eq!(daemon.config.scanner.root_paths, [healthy, silent]);
         assert!(daemon.renew_workers_at.is_none(), "nobody hangs now");
+    }
+
+    /// bd-ihu7: without its answer nobody knows which folder it protects, so it
+    /// stays in force. The report names it.
+    #[cfg(unix)]
+    #[test]
+    fn a_silent_exclusion_is_named_and_stays_in_force() {
+        let mut fixture = RegretDaemonFixture::new();
+        let daemon = &mut fixture.daemon;
+        daemon.config.scanner.excluded_paths = vec!["/nas/dead/keep".into()];
+        daemon.config.scanner.protected_paths = vec!["/nas/dead/safe/*".into()];
+        let before = daemon.config.scanner.clone();
+        let (answer, silence) = bounded::<()>(0);
+        daemon.exclusion_access = RootAccess::resolving_with(
+            move |path| {
+                if path.starts_with("/nas/dead") {
+                    let _ = silence.recv();
+                }
+            },
+            Duration::ZERO,
+            Duration::from_millis(50),
+        );
+
+        let named = |daemon: &MonitoringDaemon| -> Vec<(String, bool)> {
+            let records = daemon.exclusion_access.records();
+            assert!(records.iter().all(|record| {
+                record.message().contains("cleans nothing at all")
+                    && record.next.contains("scanner.excluded_paths")
+            }));
+            records
+                .into_iter()
+                .map(|record| (record.path, record.exclusion))
+                .collect()
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while named(daemon).len() < 2 {
+            assert!(Instant::now() < deadline, "never named");
+            daemon.poll_root_access();
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            named(daemon),
+            [
+                ("/nas/dead/keep".to_string(), true),
+                ("/nas/dead/safe".to_string(), true)
+            ]
+        );
+        assert!(daemon.left_out.is_empty() && daemon.renew_workers_at.is_none());
+        let after = &daemon.shared_scanner_config.read().clone();
+        assert_eq!(daemon.config.scanner.excluded_paths, before.excluded_paths);
+        assert_eq!(
+            daemon.config.scanner.protected_paths,
+            before.protected_paths
+        );
+        assert_eq!(after.root_paths, before.root_paths);
+
+        drop(answer);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !named(daemon).is_empty() {
+            assert!(Instant::now() < deadline, "never taken back");
+            daemon.poll_root_access();
+            thread::sleep(Duration::from_millis(1));
+        }
     }
 
     #[cfg(unix)]
