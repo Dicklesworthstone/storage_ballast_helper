@@ -2986,7 +2986,7 @@ During scoring, an `OpenPathCache` provides memoized subtree-open checks. For ea
 
 Two invariants prevent the walker from escaping its intended scope:
 
-- **Cross-device guard**: Unless `scanner.cross_devices` is explicitly enabled, the walker records each root path's device ID at seed time. When processing subdirectories, any entry on a different device (i.e., a mount point) is skipped entirely. A folder where the mount table shows another filesystem is not even looked at, because a dead network disk hangs whoever does. This prevents accidentally walking into large foreign filesystems mounted under a watched path.
+- **Cross-device guard**: Unless `scanner.cross_devices` is explicitly enabled, the walker records each root path's device ID at seed time. When processing subdirectories, any entry on a different device (i.e., a mount point) is skipped entirely. A folder where the mount table shows another filesystem is not even looked at, neither by a walk nor by the Linux change watcher, because a dead network disk hangs whoever does. This prevents accidentally walking into large foreign filesystems mounted under a watched path.
 
 - **Symlink safety**: By default, the walker uses `symlink_metadata()` (lstat) rather than `metadata()` (stat), so symlinks are examined without following them. Symlinks to directories are not enqueued for traversal, preventing symlink loops and escapes outside watched paths. The pre-flight safety checks independently reject symlinks at deletion time.
 

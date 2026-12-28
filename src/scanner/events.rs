@@ -83,6 +83,7 @@ pub struct EventSourceConfig {
     root_paths: Vec<PathBuf>,
     mode: ScannerEventSourceMode,
     watch_budget: usize,
+    cross_devices: bool,
 }
 
 impl EventSourceConfig {
@@ -95,6 +96,7 @@ impl EventSourceConfig {
             root_paths: roots,
             mode: scanner_config.event_source,
             watch_budget: scanner_config.event_watch_budget,
+            cross_devices: scanner_config.cross_devices,
         }
     }
 
@@ -191,7 +193,7 @@ impl EventSourcePlan {
                     "scanner.event_watch_budget is 0",
                 );
             }
-            Self::recursive_inotify(&config.root_paths, config.watch_budget, rates, now)
+            Self::recursive_inotify(config, rates, now)
         }
     }
 
@@ -211,12 +213,14 @@ impl EventSourcePlan {
 
     #[cfg(any(target_os = "linux", test))]
     fn recursive_inotify(
-        root_paths: &[PathBuf],
-        watch_budget: usize,
+        config: &EventSourceConfig,
         rates: &EventRateTracker,
         now: Instant,
     ) -> Self {
-        let enumeration = watch_planner::enumerate(root_paths, watch_budget, rates, now);
+        let root_paths = config.root_paths();
+        let watch_budget = config.watch_budget;
+        let enumeration =
+            watch_planner::enumerate(root_paths, watch_budget, config.cross_devices, rates, now);
         let allocation = allocate_watches(&enumeration.candidates, watch_budget);
 
         let mut dirty_roots = enumeration.unreadable_roots.clone();
@@ -1476,8 +1480,7 @@ mod tests {
         fs::create_dir(root.join("a").join("b")).unwrap();
 
         let plan = EventSourcePlan::recursive_inotify(
-            std::slice::from_ref(&root),
-            8,
+            &event_config(std::slice::from_ref(&root), 8),
             &EventRateTracker::default(),
             Instant::now(),
         );
@@ -1503,8 +1506,7 @@ mod tests {
 
         // Budget 1: only the root is watched; `a` and `c` are the frontier.
         let plan = EventSourcePlan::recursive_inotify(
-            std::slice::from_ref(&root),
-            1,
+            &event_config(std::slice::from_ref(&root), 1),
             &EventRateTracker::default(),
             Instant::now(),
         );
@@ -1520,8 +1522,7 @@ mod tests {
 
         // Budget 3: root and both depth-1 dirs are mandatory; `a/b` is frontier.
         let plan = EventSourcePlan::recursive_inotify(
-            std::slice::from_ref(&root),
-            3,
+            &event_config(std::slice::from_ref(&root), 3),
             &EventRateTracker::default(),
             Instant::now(),
         );
@@ -1551,7 +1552,11 @@ mod tests {
         assert!(rates.rate(&hot, now) > rates.rate(&cold, now));
 
         // Budget 4 = root + a + b + one depth-2 directory: the hot one.
-        let plan = EventSourcePlan::recursive_inotify(std::slice::from_ref(&root), 4, &rates, now);
+        let plan = EventSourcePlan::recursive_inotify(
+            &event_config(std::slice::from_ref(&root), 4),
+            &rates,
+            now,
+        );
 
         assert!(plan.watched_dirs.contains(&hot));
         assert!(!plan.watched_dirs.contains(&cold));

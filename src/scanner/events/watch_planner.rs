@@ -6,7 +6,7 @@
 //! their parent remains a reconciliation gap. Limits bound discovery, not watch
 //! installation or an individual kernel-blocked filesystem operation.
 
-use std::collections::{BTreeSet, BinaryHeap, VecDeque};
+use std::collections::{BTreeSet, BinaryHeap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::fs::{self, Metadata};
 use std::io;
@@ -14,6 +14,8 @@ use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 use super::{EventRateTracker, WatchCandidate, WatchEnumeration, candidate_rate};
+use crate::platform::pal::detect_platform;
+use crate::scanner::walker::other_disks_to_skip;
 
 const ENUMERATION_FACTOR: usize = 4;
 const MAX_CANDIDATES: usize = 65_536;
@@ -82,10 +84,14 @@ trait Access {
     fn metadata(&self, path: &Path) -> io::Result<Metadata>;
     fn root(&self, path: &Path) -> io::Result<(PathBuf, Metadata)>;
     fn entries(&self, path: &Path) -> io::Result<Entries>;
+    /// Where other disks are mounted below these roots, without touching them.
+    fn other_disks(&self, roots: &[PathBuf]) -> HashSet<PathBuf>;
     fn now(&self) -> Instant;
 }
 
-struct Native;
+struct Native {
+    cross_devices: bool,
+}
 
 impl Access for Native {
     fn metadata(&self, path: &Path) -> io::Result<Metadata> {
@@ -121,6 +127,13 @@ impl Access for Native {
                 directory: entry.file_type()?.is_dir(),
             })
         })))
+    }
+
+    fn other_disks(&self, roots: &[PathBuf]) -> HashSet<PathBuf> {
+        detect_platform().map_or_else(
+            |_| HashSet::new(),
+            |platform| other_disks_to_skip(platform.as_ref(), roots, self.cross_devices),
+        )
     }
 
     fn now(&self) -> Instant {
@@ -186,10 +199,17 @@ impl Budget {
 pub(super) fn enumerate(
     roots: &[PathBuf],
     watch_budget: usize,
+    cross_devices: bool,
     rates: &EventRateTracker,
     now: Instant,
 ) -> WatchEnumeration {
-    enumerate_with(&Native, roots, rates, now, Limits::for_budget(watch_budget))
+    enumerate_with(
+        &Native { cross_devices },
+        roots,
+        rates,
+        now,
+        Limits::for_budget(watch_budget),
+    )
 }
 
 fn gap(result: &mut WatchEnumeration, path: &Path, reason: &str) {
@@ -310,6 +330,12 @@ fn enumerate_with(
         &mut budget,
         &mut result,
     );
+    let planned: Vec<PathBuf> = result
+        .candidates
+        .iter()
+        .map(|root| root.path.clone())
+        .collect();
+    let other_disks = access.other_disks(&planned);
 
     while let Some((index, before)) = queue.pop_front() {
         let parent = result.candidates[index].clone();
@@ -353,7 +379,10 @@ fn enumerate_with(
                 break;
             }
             let path = parent.path.join(name);
-            if seen.contains(&path) {
+            // No scan enters another disk either, so this is no gap. One that
+            // does not answer would keep this thread, and with it the only
+            // rebuild slot (bd-rqrv).
+            if seen.contains(&path) || other_disks.contains(&path) {
                 continue;
             }
             let metadata = match access.metadata(&path) {
@@ -475,6 +504,10 @@ mod tests {
     use std::collections::BTreeMap;
     use std::rc::Rc;
 
+    const NATIVE: Native = Native {
+        cross_devices: false,
+    };
+
     #[derive(Clone)]
     enum Listing {
         Rows(Vec<std::result::Result<(OsString, bool), io::ErrorKind>>),
@@ -487,6 +520,7 @@ mod tests {
         listings: BTreeMap<PathBuf, Listing>,
         denied: BTreeSet<PathBuf>,
         missing: BTreeSet<PathBuf>,
+        other_disks: HashSet<PathBuf>,
         opened: RefCell<Vec<PathBuf>>,
         reads: Rc<Cell<usize>>,
         milliseconds: Rc<Cell<u64>>,
@@ -502,6 +536,7 @@ mod tests {
                 listings: BTreeMap::new(),
                 denied: BTreeSet::new(),
                 missing: BTreeSet::new(),
+                other_disks: HashSet::new(),
                 opened: RefCell::new(Vec::new()),
                 reads: Rc::new(Cell::new(0)),
                 milliseconds: Rc::new(Cell::new(0)),
@@ -581,6 +616,10 @@ mod tests {
                         .map_err(io::Error::from)
                 })
             })))
+        }
+
+        fn other_disks(&self, _roots: &[PathBuf]) -> HashSet<PathBuf> {
+            self.other_disks.clone()
         }
 
         fn now(&self) -> Instant {
@@ -959,6 +998,28 @@ mod tests {
         }
     }
 
+    /// hz2 and yto have FUSE mounts below `/tmp` (2026-12-27).
+    #[test]
+    fn another_disk_is_watched_only_as_a_root_of_its_own() {
+        let (_temp, mut mock) = Mock::fixture();
+        mock.dirs("/r", &["a", "disk"]);
+        mock.dirs("/r/disk", &["b"]);
+        // Whoever asks for its metadata leaves a gap here, and hangs for real.
+        mock.denied.insert(PathBuf::from("/r/disk"));
+        mock.other_disks.insert(PathBuf::from("/r/disk"));
+        let result = mock.run(&["/r"], limits());
+        assert_eq!(paths(&result), ["/r", "/r/a"].map(PathBuf::from));
+        assert!(result.truncated.is_empty(), "{result:?}");
+
+        mock.denied.clear();
+        let result = mock.run(&["/r", "/r/disk"], limits());
+        assert_eq!(
+            paths(&result),
+            ["/r", "/r/disk", "/r/a", "/r/disk/b"].map(PathBuf::from)
+        );
+        assert!(result.truncated.is_empty(), "{result:?}");
+    }
+
     #[test]
     fn real_directory_enumeration_preserves_contents_and_hot_watch_priority() {
         let temp = tempfile::tempdir().unwrap().keep();
@@ -972,7 +1033,7 @@ mod tests {
             rates.record(&root.join("b/hot"), now);
         }
         let result = enumerate_with(
-            &Native,
+            &NATIVE,
             std::slice::from_ref(&root),
             &rates,
             now,
@@ -1003,7 +1064,7 @@ mod tests {
         fs::create_dir_all(outside.join("must-not-watch")).unwrap();
         std::os::unix::fs::symlink(&outside, root.join("alias")).unwrap();
         let child_only = enumerate_with(
-            &Native,
+            &NATIVE,
             std::slice::from_ref(&root),
             &EventRateTracker::default(),
             Instant::now(),
@@ -1015,7 +1076,7 @@ mod tests {
         assert_eq!(paths(&child_only), vec![root.clone()]);
         assert!(child_only.truncated.is_empty());
         let result = enumerate_with(
-            &Native,
+            &NATIVE,
             &[root.clone(), root.join("alias")],
             &EventRateTracker::default(),
             Instant::now(),
@@ -1053,6 +1114,7 @@ mod tests {
         let result = enumerate(
             &[broken.clone(), file_alias.clone(), missing.clone()],
             16,
+            false,
             &EventRateTracker::default(),
             Instant::now(),
         );
@@ -1075,6 +1137,7 @@ mod tests {
         let result = enumerate(
             &[alias.join("root")],
             16,
+            false,
             &EventRateTracker::default(),
             Instant::now(),
         );
@@ -1089,6 +1152,7 @@ mod tests {
         let rebound = enumerate(
             &[alias.join("root")],
             16,
+            false,
             &EventRateTracker::default(),
             Instant::now(),
         );
@@ -1108,6 +1172,7 @@ mod tests {
         let observed = enumerate(
             &[temp.path().to_path_buf()],
             16,
+            false,
             &EventRateTracker::default(),
             Instant::now(),
         );
@@ -1145,8 +1210,7 @@ mod tests {
             &crate::core::config::ScannerConfig::default(),
         );
         let plan = super::super::EventSourcePlan::recursive_inotify(
-            &config.root_paths,
-            config.watch_budget,
+            &config,
             &EventRateTracker::default(),
             Instant::now(),
         );

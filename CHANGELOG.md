@@ -27,7 +27,8 @@ Versions with published GitHub Release assets are marked **[release]**. Versions
 - **A scan no longer touches other disks below a watched folder** (bd-ntbv),
   unless `scanner.cross_devices` is on. It used to look at them before it turned
   back, so a dead one hung it as well. The first, quick look for build output
-  even went into them.
+  even went into them. On Linux, sbh no longer watches them for changes either
+  (bd-rqrv).
 
 ## v0.9.13 **[release]**
 
