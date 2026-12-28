@@ -13713,6 +13713,13 @@ fn render_status(
         .map_or(local_quotas, |evidence| Ok(&evidence.report));
     let process_visibility =
         process_attribution_visibility(platform.name(), &config.paths.state_file);
+    // From here on every mount left is asked for its figures.
+    let (mounts, mut not_asked): (Vec<_>, Vec<_>) = mounts
+        .into_iter()
+        .partition(|mount| status_asks_mount(mount, &config.scanner.root_paths, &unreadable_roots));
+    not_asked.extend(platform.network_mounts().into_iter().filter(|mount| {
+        !storage_ballast_helper::daemon::coverage::is_kernel_pseudo_fs(&mount.fs_type)
+    }));
     // Inode limits also apply to tmpfs. Keep their counters explicit and
     // combine their pressure with byte and quota evidence in the main table.
     let inode_mounts: Vec<_> = mounts
@@ -13848,6 +13855,13 @@ fn render_status(
                     free_pct,
                     level.to_uppercase(),
                 );
+            }
+
+            if !not_asked.is_empty() {
+                println!("\nNot asked (a network or FUSE disk can hang whoever asks it):");
+                for mount in &not_asked {
+                    println!("  {} ({})", mount.path.display(), mount.fs_type);
+                }
             }
 
             if !inode_mounts.is_empty() {
@@ -14362,6 +14376,10 @@ fn render_status(
             "service_scope": service_scope,
             "pressure": {
                 "mounts": mounts_json,
+                "not_asked": not_asked.iter().map(|mount| json!({
+                    "path": mount.path,
+                    "fs_type": mount.fs_type,
+                })).collect::<Vec<_>>(),
                 "overall": overall_level,
                 "tmpfs_quotas": quota_json,
                 "inode_mounts": inode_mounts.iter().map(|(path, inodes)| json!({
@@ -15108,6 +15126,24 @@ fn status_quota_mount<'a>(
         .mounts
         .iter()
         .find(|mount| mount.mount_point == path)
+}
+
+/// Whether `status` may ask `mount` for its figures. A dead network disk hung
+/// it, and nothing about the disk that is filling up got printed (bd-edku). A
+/// child process or a thread would only move that wait: both stay until the
+/// disk answers, one more with every `status`. So such a disk is asked only
+/// when a watched folder lies on it and the daemon can read that folder.
+fn status_asks_mount(
+    mount: &storage_ballast_helper::platform::pal::MountPoint,
+    roots: &[PathBuf],
+    unreadable: &[UnreadableRoot],
+) -> bool {
+    let on_mount = |path: &Path| path.starts_with(&mount.path);
+    !storage_ballast_helper::daemon::coverage::may_never_answer(&mount.fs_type)
+        || (roots.iter().any(|root| on_mount(root))
+            && !unreadable
+                .iter()
+                .any(|root| on_mount(Path::new(&root.path))))
 }
 
 /// Reporting combines independent byte, inode and per-user quota pressure.
@@ -25885,6 +25921,38 @@ mod tests {
         assert!(!disabled.prevents_check());
         assert!(disabled.pressure.is_none());
         assert_eq!(disabled.stats, critical.stats);
+    }
+
+    /// bd-edku: `status` printed nothing while any network disk was dead.
+    #[test]
+    fn status_asks_a_network_disk_only_for_a_folder_the_daemon_can_read() {
+        let mount = |path: &str, fs_type: &str| storage_ballast_helper::platform::pal::MountPoint {
+            path: path.into(),
+            device: "x".into(),
+            fs_type: fs_type.into(),
+            is_ram_backed: false,
+        };
+        let refused = |path: &str| UnreadableRoot {
+            path: path.into(),
+            error: "no answer".into(),
+            next: String::new(),
+        };
+        let roots = [PathBuf::from("/work"), PathBuf::from("/nas/builds")];
+        for (path, fs_type, unreadable, asked) in [
+            ("/work/share", "nfs4", vec![], false),
+            ("/home/me/remote", "fuse.sshfs", vec![], false),
+            ("/work/share", "ext4", vec![], true),
+            ("/media/stick", "fuseblk", vec![], true),
+            ("/nas", "nfs4", vec![], true),
+            ("/nas", "nfs4", vec![refused("/work")], true),
+            ("/nas", "nfs4", vec![refused("/nas/builds")], false),
+        ] {
+            assert_eq!(
+                status_asks_mount(&mount(path, fs_type), &roots, &unreadable),
+                asked,
+                "{path} ({fs_type}), unreadable: {unreadable:?}"
+            );
+        }
     }
 
     #[test]

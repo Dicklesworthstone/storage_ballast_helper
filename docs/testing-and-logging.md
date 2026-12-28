@@ -126,15 +126,15 @@ macOS-only tests are compiled out here, `#[ignore]` tests are listed.
 <!-- sbh-census:begin -->
 | Target | Tests |
 | --- | --- |
-| `cargo test --lib` (default features, with the TUI) | 6421 |
-| `cargo test --lib --no-default-features --features cli,daemon,sqlite` (lean) | 5412 |
-| `cargo test --bin sbh` | 410 |
+| `cargo test --lib` (default features, with the TUI) | 6423 |
+| `cargo test --lib --no-default-features --features cli,daemon,sqlite` (lean) | 5414 |
+| `cargo test --bin sbh` | 411 |
 | `cargo test --test agent_scratch_cli` | 2 |
 | `cargo test --test build_reference_coverage` | 6 |
 | `cargo test --test cargo_profile_reclaim` | 6 |
 | `cargo test --test clean_cargo_git_checkouts` | 1 |
 | `cargo test --test clean_workspace_artifacts` | 1 |
-| `cargo test --test cli_exit_codes` | 61 |
+| `cargo test --test cli_exit_codes` | 62 |
 | `cargo test --test compression_activity` | 4 |
 | `cargo test --test compression_discovery` | 4 |
 | `cargo test --test daemon_e2e` | 31 |
@@ -175,7 +175,7 @@ macOS-only tests are compiled out here, `#[ignore]` tests are listed.
 | `cargo test --test root_install_script` | 3 |
 | `cargo test --test scanner_index_retirement` | 3 |
 | `cargo test --test self_update_service_restart` | 17 |
-| `cargo test --test source_root_cli` | 7 |
+| `cargo test --test source_root_cli` | 8 |
 | `cargo test --test source_root_default_executor` | 16 |
 | `cargo test --test stress_harness` | 9 |
 | `cargo test --test stress_tests` | 12 |
@@ -183,9 +183,9 @@ macOS-only tests are compiled out here, `#[ignore]` tests are listed.
 | `cargo test --test tmpfs_quota_status` | 5 |
 | `cargo test --test update_transaction_lock` | 9 |
 | `cargo test --test walker_result_batch` | 10 |
-| Integration test files (sum of the `--test` rows) | 712 |
+| Integration test files (sum of the `--test` rows) | 714 |
 | E2E shell cases defined in `scripts/e2e_test.sh` | 130 |
-| **Cargo tests on Linux, default features (lib + bin + integration)** | **7543** |
+| **Cargo tests on Linux, default features (lib + bin + integration)** | **7548** |
 <!-- sbh-census:end -->
 
 ### Binary Tests (CLI)

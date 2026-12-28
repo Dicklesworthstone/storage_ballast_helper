@@ -181,6 +181,51 @@ fn configured_ballast_status_and_doctor_use_native_volume_targets_read_only() {
     }
 }
 
+/// A dead network disk hangs whoever asks it, so `status` names one it did
+/// not ask instead of leaving it out in silence (bd-edku).
+#[test]
+fn status_names_the_network_disks_it_did_not_ask() {
+    let dir = disk_tempdir();
+    let config = config_in(dir.path());
+    let share = dir.path().join("share");
+    let run = |json: bool| {
+        let mut command = Command::new(common::sbh_bin_path());
+        command.arg("--config").arg(&config);
+        if json {
+            command.arg("--json");
+        }
+        let mounts = serde_json::json!({"mounts": [
+            {"path": dir.path(), "fs_type": "ext4", "total": 1000, "free": 900},
+            {"path": &share, "fs_type": "nfs4", "total": 1000, "free": 10},
+        ]});
+        command
+            .arg("status")
+            .env("SBH_TEST_MODE", "1")
+            .env("SBH_OUTPUT_FORMAT", "human")
+            .env("SBH_TEST_FS_STATS", mounts.to_string())
+            .output()
+            .unwrap()
+    };
+    let output = run(true);
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let paths = |rows: &serde_json::Value| -> Vec<String> {
+        let rows = rows.as_array().unwrap().iter();
+        rows.map(|row| row["path"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let share = share.display().to_string();
+    let pressure = &report["pressure"];
+    assert!(paths(&pressure["not_asked"]).contains(&share), "{pressure}");
+    assert!(!paths(&pressure["mounts"]).contains(&share), "{pressure}");
+    assert!(!paths(&pressure["inode_mounts"]).contains(&share));
+    assert!(paths(&pressure["mounts"]).contains(&dir.path().display().to_string()));
+    let human = run(false);
+    assert!(
+        stdout(&human).contains(&format!("  {share} (nfs4)")),
+        "{human:?}"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn configured_ballast_status_and_doctor_explain_blocked_growth_without_provision_advice() {

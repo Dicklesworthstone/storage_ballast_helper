@@ -239,6 +239,30 @@ fn source_root_clear_configuration_passes_but_new_repository_is_not_cached() {
     reported(&fixture.run(&["doctor", "--json"]), &fixture.root);
 }
 
+/// No scan enters another disk below a root unless told to, and a dead network
+/// disk hangs whoever looks into it (bd-edku).
+#[test]
+fn source_root_check_looks_into_another_disk_only_when_scans_do() {
+    let fixture = Fixture::new(false);
+    let other_disk = fs::canonicalize(fixture.repository("share")).unwrap();
+    let root = fs::canonicalize(&fixture.root).unwrap();
+    let mount = |path: &Path, fs_type: &str| json!({"path": path, "fs_type": fs_type, "total": 1000, "free": 900});
+    let mounts = json!({"mounts": [mount(&root, "ext4"), mount(&other_disk, "nfs4")]});
+    for (cross_devices, finding) in [(false, "clear"), (true, "git_worktree")] {
+        fixture.configure(false, &format!("cross_devices = {cross_devices}\n"));
+        let output = fixture
+            .command(&["doctor", "--json"])
+            .env("SBH_TEST_MODE", "1")
+            .env("SBH_TEST_FS_STATS", mounts.to_string())
+            .output()
+            .unwrap();
+        assert_eq!(
+            json(&output)["source_roots"]["roots"][0]["finding"],
+            finding
+        );
+    }
+}
+
 #[test]
 fn source_root_diagnostics_do_not_make_unsafe_config_impossible_to_inspect() {
     let fixture = Fixture::new(false);

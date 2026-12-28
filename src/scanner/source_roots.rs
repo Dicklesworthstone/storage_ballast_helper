@@ -32,6 +32,7 @@
 //! and nested repositories are already vetoed per candidate. Enforcement
 //! waits for a narrower definition.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -40,6 +41,9 @@ use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+
+use crate::platform::pal::detect_platform;
+use crate::scanner::walker::other_disks_to_skip;
 
 /// Limits are independent of the artifact walk's depth and exclusions: those
 /// must not hide a nested repository from root-level source protection.
@@ -51,6 +55,10 @@ pub struct InspectionLimits {
     pub max_entries: usize,
     /// Cooperative wall-clock budget per root.
     pub time_budget: Duration,
+    /// Whether other disks mounted below a root are looked into. Off, they are
+    /// taken from the mount table and left alone: no scan enters them then, and
+    /// a dead network disk hangs whoever does (bd-edku).
+    pub cross_devices: bool,
 }
 
 impl Default for InspectionLimits {
@@ -59,6 +67,7 @@ impl Default for InspectionLimits {
             max_depth: 32,
             max_entries: 16_384,
             time_budget: Duration::from_millis(200),
+            cross_devices: true,
         }
     }
 }
@@ -255,9 +264,12 @@ fn git_marker(directory: &Path) -> io::Result<bool> {
     }
 }
 
+/// `other_disks` names the folders below a resolved root to leave alone, see
+/// [`InspectionLimits::cross_devices`].
 fn inspect(
     root: &Path,
     limits: InspectionLimits,
+    other_disks: impl Fn(&Path) -> HashSet<PathBuf>,
     resolved: &mut Option<PathBuf>,
 ) -> std::result::Result<Option<PathBuf>, String> {
     let mut budget = Budget {
@@ -286,6 +298,7 @@ fn inspect(
         }
     }
 
+    let other_disks = other_disks(&canonical);
     let mut pending = vec![(canonical, 0usize)];
     while let Some((directory, depth)) = pending.pop() {
         budget.step()?;
@@ -300,6 +313,9 @@ fn inspect(
                 return budget.finish(Some(directory));
             }
             let path = entry.path();
+            if other_disks.contains(&path) {
+                continue;
+            }
             let kind = entry
                 .file_type()
                 .map_err(|error| format!("cannot inspect {}: {error}", path.display()))?;
@@ -340,8 +356,17 @@ fn inspect(
 /// exclusions, Git ownership, or the artifact scanner's traversal budget.
 #[must_use]
 pub fn inspect_root(root: &Path, allow: bool, limits: InspectionLimits) -> SourceRootStatus {
+    let other_disks = |root: &Path| {
+        if limits.cross_devices {
+            return HashSet::new();
+        }
+        detect_platform().map_or_else(
+            |_| HashSet::new(),
+            |platform| other_disks_to_skip(platform.as_ref(), &[root.to_path_buf()], false),
+        )
+    };
     let mut resolved_root = None;
-    let result = inspect(root, limits, &mut resolved_root);
+    let result = inspect(root, limits, other_disks, &mut resolved_root);
     let (finding, repositories, reclaim_allowed, detail) = match result {
         Ok(None) => (
             RootFinding::Clear,
@@ -376,12 +401,12 @@ pub fn inspect_root(root: &Path, allow: bool, limits: InspectionLimits) -> Sourc
 /// Inspect all configured roots, retaining every root's diagnostic and applying
 /// the same overlapping-root vetoes used by final deletion authorization.
 #[must_use]
-pub fn inspect_roots(roots: &[PathBuf], allow: bool) -> SourceRootReport {
+pub fn inspect_roots(roots: &[PathBuf], allow: bool, limits: InspectionLimits) -> SourceRootReport {
     let mut report = SourceRootReport {
         allow_source_tree_roots: allow,
         roots: roots
             .iter()
-            .map(|root| inspect_root(root, allow, InspectionLimits::default()))
+            .map(|root| inspect_root(root, allow, limits))
             .collect(),
     };
     report.apply_overlap_denials();
@@ -424,7 +449,8 @@ impl PolicyState {
             .iter()
             .map(|root| root.root.clone())
             .collect();
-        let mut report = inspect_roots(&roots, self.report.allow_source_tree_roots);
+        let allow = self.report.allow_source_tree_roots;
+        let mut report = inspect_roots(&roots, allow, InspectionLimits::default());
         report.retain_unresolved_boundaries(&self.report);
         self.report = report;
     }
@@ -518,7 +544,7 @@ impl SourceRootPolicy {
     pub fn new(roots: &[PathBuf], allow: bool) -> Self {
         Self {
             inner: Arc::new(Mutex::new(PolicyState {
-                report: inspect_roots(roots, allow),
+                report: inspect_roots(roots, allow, InspectionLimits::default()),
                 installed: true,
                 backstop: false,
                 retired_paths: Vec::new(),
@@ -560,7 +586,7 @@ impl SourceRootPolicy {
             return;
         }
         state.remember_locations();
-        let mut report = inspect_roots(&combined, false);
+        let mut report = inspect_roots(&combined, false, InspectionLimits::default());
         report.retain_unresolved_boundaries(&state.report);
         state.report = report;
         // Do not mark this explicit: otherwise adding a clear fallback root
@@ -573,7 +599,7 @@ impl SourceRootPolicy {
     pub fn replace(&self, roots: &[PathBuf], allow: bool) {
         let mut state = self.inner.lock();
         state.remember_locations();
-        let mut report = inspect_roots(roots, allow);
+        let mut report = inspect_roots(roots, allow, InspectionLimits::default());
         report.retain_unresolved_boundaries(&state.report);
         state.report = report;
         state.installed = true;
@@ -992,7 +1018,7 @@ mod tests {
     fn report_json_retains_blocked_root_repository_and_explicit_allowance() {
         let dir = scratch();
         mkdir(&dir.path().join("nested/.git"));
-        let report = inspect_roots(&[dir.path().to_path_buf()], false);
+        let report = inspect_roots(&[dir.path().to_path_buf()], false, limits());
         let json = serde_json::to_value(&report).unwrap();
         assert_eq!(json["allow_source_tree_roots"], false);
         assert_eq!(json["roots"][0]["finding"], "git_worktree");
@@ -1062,7 +1088,7 @@ mod tests {
             vec![cache.clone(), dir.path().to_path_buf(), missing.clone()],
             vec![missing, dir.path().to_path_buf(), cache],
         ] {
-            let report = inspect_roots(&roots, true);
+            let report = inspect_roots(&roots, true, limits());
             assert!(report.allowed_roots().is_empty());
             assert_eq!(report.failures().len(), 3);
         }

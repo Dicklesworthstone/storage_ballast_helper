@@ -465,6 +465,12 @@ pub trait Platform: Send + Sync {
         Ok(None)
     }
     fn mount_points(&self) -> Result<Vec<MountPoint>>;
+    /// Disks of other machines that [`Self::mount_points`] leaves out (macOS),
+    /// from the kernel's table without asking any of them. They only tell where
+    /// not to go, so a table that cannot be read gives none.
+    fn network_mounts(&self) -> Vec<MountPoint> {
+        Vec::new()
+    }
     /// The directory each reachable mount shows, read fresh and without
     /// touching the mounted filesystems. `None` where the platform does not
     /// say, or its answer is incomplete: then nothing may be concluded about
@@ -493,6 +499,13 @@ pub trait Platform: Send + Sync {
     /// Native platforms may need more than symlink resolution (APFS firmlinks).
     fn mount_lookup_path(&self, path: &Path) -> Result<PathBuf> {
         Ok(crate::core::paths::resolve_absolute_path(path))
+    }
+    /// [`Self::mount_lookup_path`] of a mount from this platform's own table.
+    /// Native platforms must not touch what is mounted there: a dead network
+    /// disk hangs whoever asks it for anything, and `sbh clean` of a healthy
+    /// disk hung with it (bd-edku).
+    fn mounted_lookup_path(&self, mount: &Path) -> Result<PathBuf> {
+        self.mount_lookup_path(mount)
     }
     /// Fresh query spelling for background observations that also authorize
     /// path scope. Native implementations must bypass ancestor alias caches.
@@ -824,6 +837,7 @@ impl ServiceManager for NoopServiceManager {
 pub struct MockPlatform {
     name: &'static str,
     mounts: Vec<MountPoint>,
+    network_mounts: Vec<MountPoint>,
     stats_by_mount: HashMap<PathBuf, FsStats>,
     inode_stats_by_mount: HashMap<PathBuf, InodeStats>,
     memory: MemoryInfo,
@@ -862,6 +876,7 @@ impl MockPlatform {
         Self {
             name: "mock",
             mounts,
+            network_mounts: Vec::new(),
             stats_by_mount,
             inode_stats_by_mount: HashMap::new(),
             memory,
@@ -973,6 +988,12 @@ impl MockPlatform {
     #[must_use]
     pub fn with_process_io(mut self, io: ProcessIo) -> Self {
         self.process_io.insert(io.pid, io);
+        self
+    }
+
+    #[must_use]
+    pub fn with_network_mounts(mut self, mounts: Vec<MountPoint>) -> Self {
+        self.network_mounts = mounts;
         self
     }
 
@@ -1118,6 +1139,10 @@ impl Platform for MockPlatform {
 
     fn mount_points(&self) -> Result<Vec<MountPoint>> {
         Ok(self.mounts.clone())
+    }
+
+    fn network_mounts(&self) -> Vec<MountPoint> {
+        self.network_mounts.clone()
     }
 
     /// Native platforms map a path to its filesystem after resolving

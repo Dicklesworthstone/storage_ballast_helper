@@ -32,9 +32,10 @@ pub const UNCOVERED_MIN_TOTAL_BYTES: u64 = 1 << 30;
 /// At most this many capacity lookups are attempted per poll, including failures.
 pub const UNCOVERED_MAX_MOUNTS: usize = 64;
 
-/// Kernel pseudo filesystems, RAM-backed and image filesystems, and network
-/// mounts: none of them holds local space this host can reclaim. FUSE types
-/// (`fuse`, `fuseblk`, `fuse.*`) are excluded by prefix.
+/// Kernel pseudo filesystems, RAM-backed and image filesystems, and shares of
+/// a virtual machine's host: like [`NETWORK_FS_TYPES`], none of them holds
+/// local space this host can reclaim. FUSE types (`fuse`, `fuseblk`, `fuse.*`)
+/// are excluded by prefix.
 const NO_LOCAL_SPACE_FS_TYPES: &[&str] = &[
     "proc",
     "sysfs",
@@ -63,13 +64,17 @@ const NO_LOCAL_SPACE_FS_TYPES: &[&str] = &[
     "squashfs",
     "iso9660",
     "overlay",
+    "9p",
+    "virtiofs",
+];
+
+/// Filesystems whose data lies on another machine.
+const NETWORK_FS_TYPES: &[&str] = &[
     "nfs",
     "nfs4",
     "cifs",
     "smb3",
     "smbfs",
-    "9p",
-    "virtiofs",
     "ceph",
     "glusterfs",
     "afs",
@@ -77,8 +82,10 @@ const NO_LOCAL_SPACE_FS_TYPES: &[&str] = &[
 
 /// Kernel pseudo filesystems. They report a size, sometimes a full one
 /// (macOS `devfs` always reads 100% used), but no file in them can be
-/// reclaimed, so their "pressure" means nothing.
+/// reclaimed, so their "pressure" means nothing. `autofs` only marks where a
+/// disk gets mounted, and asking it would mount that disk.
 const KERNEL_PSEUDO_FS_TYPES: &[&str] = &[
+    "autofs",
     "proc",
     "sysfs",
     "devtmpfs",
@@ -109,11 +116,22 @@ pub fn is_kernel_pseudo_fs(fs_type: &str) -> bool {
     KERNEL_PSEUDO_FS_TYPES.contains(&fs_type)
 }
 
+/// Whether a disk of this type may leave a question unanswered for good.
+///
+/// A network disk whose server is gone does, and so does a FUSE program that
+/// hangs. Whoever asks one hangs, even beyond `SIGKILL`. A local disk behind a
+/// FUSE driver (`fuseblk`) is as good as any other.
+#[must_use]
+pub fn may_never_answer(fs_type: &str) -> bool {
+    NETWORK_FS_TYPES.contains(&fs_type) || fs_type == "fuse" || fs_type.starts_with("fuse.")
+}
+
 /// Whether `mount` can hold local data that fills up.
 #[must_use]
 pub fn watchable_mount(mount: &MountPoint) -> bool {
     !mount.is_ram_backed
         && !mount.fs_type.starts_with("fuse")
+        && !NETWORK_FS_TYPES.contains(&mount.fs_type.as_str())
         && !NO_LOCAL_SPACE_FS_TYPES.contains(&mount.fs_type.as_str())
 }
 
@@ -489,7 +507,7 @@ mod tests {
 
     #[test]
     fn kernel_pseudo_filesystems_are_named_and_others_are_not() {
-        for fs in ["devfs", "proc", "sysfs", "cgroup2"] {
+        for fs in ["devfs", "proc", "sysfs", "cgroup2", "autofs"] {
             assert!(is_kernel_pseudo_fs(fs), "{fs}");
             assert!(NO_LOCAL_SPACE_FS_TYPES.contains(&fs), "{fs}");
         }

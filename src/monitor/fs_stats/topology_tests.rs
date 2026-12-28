@@ -20,6 +20,8 @@ struct ChangingPlatform {
     discoveries: AtomicUsize,
     fail_discovery: AtomicBool,
     next_probe: Mutex<Option<ProbeGate>>,
+    /// A disk that never answers: a test fails where a program would hang.
+    silent: RwLock<Option<PathBuf>>,
 }
 
 impl ChangingPlatform {
@@ -52,6 +54,24 @@ impl ChangingPlatform {
 }
 
 impl Platform for ChangingPlatform {
+    fn mount_lookup_path(&self, path: &Path) -> Result<PathBuf> {
+        if let Some(silent) = self.silent.read().as_ref() {
+            assert!(
+                !path.starts_with(silent),
+                "{} never answers",
+                path.display()
+            );
+        }
+        Ok(crate::core::paths::resolve_absolute_path(path))
+    }
+
+    fn mounted_lookup_path(&self, mount: &Path) -> Result<PathBuf> {
+        if self.silent.read().as_deref() == Some(mount) {
+            return Ok(mount.to_path_buf());
+        }
+        self.mount_lookup_path(mount)
+    }
+
     fn fs_stats(&self, path: &Path) -> Result<FsStats> {
         self.calls.lock().push(path.to_path_buf());
         // Capture the old result before blocking, including an old failure.
@@ -434,6 +454,25 @@ fn a_batch_deduplicates_mount_probes_and_has_deterministic_probe_order() {
     assert_eq!(result[&inputs[0]].available_bytes, 4);
     assert_eq!(result[&inputs[1]].available_bytes, 80);
     assert_eq!(*platform.calls.lock(), vec![path, child]);
+}
+
+/// `sbh clean` of a healthy disk hung as long as any other mounted disk gave
+/// no answer (bd-edku).
+#[test]
+fn a_disk_that_never_answers_is_not_asked_about_another() {
+    let (_temp, path, platform, collector) = fixture();
+    let silent = path.join("silent");
+    platform.install(mount(&silent, "dead-server:/share"), 5);
+    *platform.silent.write() = Some(silent.clone());
+    let work = path.join("work");
+    std::fs::create_dir(&work).unwrap();
+    assert_eq!(collector.collect(&work).unwrap().mount_point, path);
+    let many = collector
+        .collect_many(&[path.clone(), work.clone()])
+        .unwrap();
+    assert_eq!(many[&work].mount_point, path);
+    assert_eq!(*platform.calls.lock(), vec![path]);
+    assert!(!silent.exists());
 }
 
 #[cfg(unix)]

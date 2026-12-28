@@ -6005,6 +6005,25 @@ mod tests {
             below(&["/sbh-t/work/usb", "/sbh-t/workshop"]),
             Vec::<PathBuf>::new()
         );
+        // A Mac's list of its own disks has none of another machine.
+        let mac = crate::platform::pal::MockPlatform::new(
+            vec![mount("/", "/dev/a", "apfs")],
+            HashMap::new(),
+            crate::platform::pal::MemoryInfo {
+                total_bytes: 1,
+                available_bytes: 1,
+                swap_total_bytes: 0,
+                swap_free_bytes: 0,
+            },
+            crate::platform::pal::PlatformPaths::default(),
+        )
+        .with_network_mounts(vec![mount("/sbh-t/work/net", "server:/share", "nfs")]);
+        let roots = ["/sbh-t/work".into()];
+        assert_eq!(
+            other_disks_to_skip(&mac, &roots, false),
+            HashSet::from(["/sbh-t/work/net".into()])
+        );
+        assert!(other_disks_to_skip(&mac, &roots, true).is_empty());
     }
 
     /// The pass that saw a folder empty did not enter another disk below it,

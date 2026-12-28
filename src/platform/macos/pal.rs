@@ -102,6 +102,20 @@ impl Platform for MacOsPal {
             .map_err(|error| macos_method_error("mount_points", &error))
     }
 
+    fn network_mounts(&self) -> Vec<MountPoint> {
+        sbh_mach::getfsstat()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|mount| !mount.is_local)
+            .map(|mount| MountPoint {
+                path: mount.mount_point,
+                device: mount.device,
+                fs_type: mount.fs_type,
+                is_ram_backed: false,
+            })
+            .collect()
+    }
+
     fn mount_identity(&self, path: &Path) -> Result<MountPoint> {
         // statfs carries this volume's native mount source, including APFS
         // identity. A global mount inventory can probe unrelated volumes.
@@ -114,6 +128,19 @@ impl Platform for MacOsPal {
         let resolved = crate::core::paths::resolve_absolute_path(path);
         sys::resolve_firmlinked_path(&resolved)
             .map_err(|error| macos_method_error("mount_lookup_path", &error))
+    }
+
+    fn mounted_lookup_path(&self, mount: &Path) -> Result<PathBuf> {
+        // A mount point is a folder, never a link: resolving the folder around
+        // it is enough. Firmlinks come from a list.
+        let resolved = match (mount.parent(), mount.file_name()) {
+            (Some(around), Some(name)) => {
+                crate::core::paths::resolve_absolute_path(around).join(name)
+            }
+            _ => mount.to_path_buf(),
+        };
+        sys::resolve_firmlinked_path(&resolved)
+            .map_err(|error| macos_method_error("mounted_lookup_path", &error))
     }
 
     fn observe_mount_lookup_path(&self, path: &Path) -> Result<PathBuf> {
@@ -2272,6 +2299,29 @@ mod tests {
         assert!(vm.is_apfs_vm_volume);
         assert!(!vm.is_apfs_system_snapshot);
         assert!(!vm.is_apfs_data_volume);
+    }
+
+    /// `mount_points` leaves out the disks of other machines, so whoever has to
+    /// stay off them needs this second list. `/sbin/mount` is the judge.
+    #[test]
+    fn the_two_mount_lists_together_hold_every_mount_of_this_mac() {
+        let output = std::process::Command::new("/sbin/mount").output().unwrap();
+        let platform = MacOsPal::new();
+        let paths = |mounts: Vec<crate::platform::pal::MountPoint>| -> Vec<PathBuf> {
+            mounts.into_iter().map(|mount| mount.path).collect()
+        };
+        let own = paths(platform.mount_points().unwrap());
+        let network = paths(platform.network_mounts());
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
+            let (mount, options) = line.rsplit_once(" (").unwrap();
+            let path = PathBuf::from(mount.split_once(" on ").unwrap().1);
+            let local = options
+                .trim_end_matches(')')
+                .split(", ")
+                .any(|option| option == "local");
+            assert_eq!(own.contains(&path), local, "{line}");
+            assert_eq!(network.contains(&path), !local, "{line}");
+        }
     }
 
     #[test]

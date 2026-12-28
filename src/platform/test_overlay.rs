@@ -364,6 +364,12 @@ impl Platform for TestOverlayPlatform {
         Ok(mounts)
     }
 
+    fn network_mounts(&self) -> Vec<MountPoint> {
+        let mut mounts = self.inner.network_mounts();
+        mounts.retain(|real| self.table.owner(&real.path).is_none());
+        mounts
+    }
+
     fn mount_identity(&self, path: &Path) -> Result<MountPoint> {
         self.table.owner(path).map_or_else(
             || self.inner.mount_identity(path),
@@ -375,6 +381,13 @@ impl Platform for TestOverlayPlatform {
         self.table.owner(path).map_or_else(
             || self.inner.mount_lookup_path(path),
             |_| Ok(crate::core::paths::resolve_absolute_path(path)),
+        )
+    }
+
+    fn mounted_lookup_path(&self, mount: &Path) -> Result<PathBuf> {
+        self.table.owner(mount).map_or_else(
+            || self.inner.mounted_lookup_path(mount),
+            |_| Ok(crate::core::paths::resolve_absolute_path(mount)),
         )
     }
 

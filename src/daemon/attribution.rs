@@ -23,6 +23,9 @@ use std::time::{Duration, Instant};
 
 use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, Stat, open, openat, statat};
 
+use crate::platform::pal::{MountPoint, detect_platform};
+use crate::scanner::walker::other_disks_below;
+
 /// Top-level directories whose children are reported instead of themselves.
 const CONTAINERS: &[&str] = &["home", "data", "var", "srv", "opt", "Users", "root"];
 /// Directory-read attempts shared by discovery and all recursive probes.
@@ -125,9 +128,50 @@ struct WorkBudget {
     remaining: usize,
     examined: usize,
     deadline: Instant,
+    /// Names under which other disks are mounted, by the inode of the folder
+    /// around them. Even their `stat` can wait for good on a dead network
+    /// disk, and with it every later report (bd-edku).
+    other_disks: HashMap<u64, Vec<CString>>,
 }
 
 impl WorkBudget {
+    fn new(remaining: usize, deadline: Instant) -> Self {
+        Self {
+            remaining,
+            examined: 0,
+            deadline,
+            other_disks: HashMap::new(),
+        }
+    }
+
+    /// Leave the disks in `mounts` alone that are mounted below `mount`.
+    fn leave_out(&mut self, mount: &Path, mounts: &[MountPoint]) {
+        let Ok(device) = std::fs::metadata(mount).map(|metadata| metadata.dev()) else {
+            return;
+        };
+        let disks = other_disks_below(&[mount.to_path_buf()], mounts);
+        for disk in &disks {
+            let (Some(around), Some(name)) = (disk.parent(), disk.file_name()) else {
+                continue;
+            };
+            // What lies on another disk itself is never reached.
+            if around.ancestors().any(|above| disks.contains(above)) {
+                continue;
+            }
+            if let Ok(folder) = std::fs::metadata(around)
+                && folder.dev() == device
+                && let Ok(name) = CString::new(name.as_bytes())
+            {
+                self.other_disks.entry(folder.ino()).or_default().push(name);
+            }
+        }
+    }
+
+    /// The names in the folder `inode` that lead to another disk.
+    fn other_disks_in(&self, inode: u64) -> Vec<CString> {
+        self.other_disks.get(&inode).cloned().unwrap_or_default()
+    }
+
     fn take(&mut self, allowance: &mut usize, deadline: Instant) -> bool {
         if self.remaining == 0 || *allowance == 0 || Instant::now() >= deadline.min(self.deadline) {
             return false;
@@ -229,16 +273,26 @@ fn top_consumers_with_gate(
     let started = Instant::now();
     let anchor = mount.to_path_buf();
     bounded_probe(active, started + PROBE_WAIT_BUDGET, move || {
-        let mut work = WorkBudget {
-            remaining: budget.min(PROBE_BUDGET_ENTRIES),
-            examined: 0,
-            deadline: started + PROBE_TIME_BUDGET,
-        };
+        let mut work = WorkBudget::new(
+            budget.min(PROBE_BUDGET_ENTRIES),
+            started + PROBE_TIME_BUDGET,
+        );
+        work.leave_out(&anchor, &mounts_now());
         // All filesystem calls, including anchor resolution, stay off the
         // monitor. A cooperative deadline alone cannot bound blocked I/O.
         collect_consumers(&anchor, top, &mut work)
     })
     .unwrap_or_else(|| unknown(mount))
+}
+
+/// Without a mount table every entry is still checked for its device.
+fn mounts_now() -> Vec<MountPoint> {
+    let Ok(platform) = detect_platform() else {
+        return Vec::new();
+    };
+    let mut mounts = platform.mount_points().unwrap_or_default();
+    mounts.extend(platform.network_mounts());
+    mounts
 }
 
 fn unknown(mount: &Path) -> Vec<Consumer> {
@@ -747,7 +801,9 @@ fn read_directory(
     deadline: Instant,
     choose: &mut impl FnMut(usize) -> usize,
 ) -> Option<Listing> {
-    let mut own = directory.metadata().ok()?.blocks().checked_mul(512)?;
+    let stamp = directory.metadata().ok()?;
+    let mut own = stamp.blocks().checked_mul(512)?;
+    let other_disks = work.other_disks_in(stamp.ino());
     let mut entries = Dir::read_from(directory).ok()?;
     let mut children = Vec::new();
     let (mut files, mut sample) = (0_usize, Vec::with_capacity(FILE_SAMPLE));
@@ -776,6 +832,9 @@ fn read_directory(
             continue;
         }
         if kind != FileType::Directory && kind != FileType::Unknown {
+            continue;
+        }
+        if other_disks.iter().any(|disk| disk.as_c_str() == name) {
             continue;
         }
         if !work.take(allowance, deadline) {
@@ -826,6 +885,7 @@ fn discover(
     let Ok(mut entries) = Dir::read_from(&parent.directory) else {
         return false;
     };
+    let other_disks = work.other_disks_in(stamp.ino());
     let mut complete = true;
     let mut listed = 0_usize;
     loop {
@@ -844,7 +904,9 @@ fn discover(
         if matches!(name.to_bytes(), b"." | b"..") {
             continue;
         }
-        if !matches!(entry.file_type(), FileType::Directory | FileType::Unknown) {
+        if !matches!(entry.file_type(), FileType::Directory | FileType::Unknown)
+            || other_disks.iter().any(|disk| disk.as_c_str() == name)
+        {
             continue;
         }
         let entry = Found {
@@ -903,6 +965,7 @@ fn measure_directory(
     let Ok(mut entries) = Dir::read_from(directory) else {
         return (bytes, false);
     };
+    let other_disks = work.other_disks_in(stamp.ino());
     let mut complete = true;
     loop {
         if !work.take(allowance, deadline) {
@@ -917,7 +980,9 @@ fn measure_directory(
             continue;
         };
         let name = entry.file_name();
-        if matches!(name.to_bytes(), b"." | b"..") {
+        if matches!(name.to_bytes(), b"." | b"..")
+            || other_disks.iter().any(|disk| disk.as_c_str() == name)
+        {
             continue;
         }
         let Ok(stat) = statat(directory, name, AtFlags::SYMLINK_NOFOLLOW) else {
@@ -1070,11 +1135,11 @@ fn drill_down_with_gate(
         let anchor = mount.to_path_buf();
         let directory = parent.path.clone();
         let children = bounded_probe(Arc::clone(active), started + PROBE_WAIT_BUDGET, move || {
-            let mut work = WorkBudget {
-                remaining: budget.min(PROBE_BUDGET_ENTRIES),
-                examined: 0,
-                deadline: started + PROBE_TIME_BUDGET,
-            };
+            let mut work = WorkBudget::new(
+                budget.min(PROBE_BUDGET_ENTRIES),
+                started + PROBE_TIME_BUDGET,
+            );
+            work.leave_out(&anchor, &mounts_now());
             collect_within(&anchor, &directory, DRILL_TOP, &mut work)
         });
         let Some(children) =
@@ -1254,11 +1319,7 @@ mod tests {
                 fs::write(dir.join(format!("f{file}")), b"x").unwrap();
             }
         }
-        let mut work = WorkBudget {
-            remaining: 100,
-            examined: 0,
-            deadline: Instant::now() + Duration::from_secs(30),
-        };
+        let mut work = WorkBudget::new(100, Instant::now() + Duration::from_secs(30));
         let consumers = collect_consumers(mount.path(), 8, &mut work);
         assert_eq!(consumers.len(), 8);
         assert!(work.examined <= 100);
@@ -1266,14 +1327,49 @@ mod tests {
         assert!(consumers.iter().all(|consumer| !consumer.complete));
     }
 
+    /// Folders stand in for the other disks: were one asked, it would be
+    /// found, listed or counted, since it really is on the same disk.
+    #[test]
+    fn other_disks_in_the_mount_table_are_not_even_asked_for_their_device() {
+        let mount = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(mount.path()).unwrap();
+        let disk = |path: PathBuf, device: &str| MountPoint {
+            path,
+            device: device.to_owned(),
+            fs_type: "ext4".to_owned(),
+            is_ram_backed: false,
+        };
+        let others = [root.join("share"), root.join("tree/deep/share")];
+        let mounts = [
+            disk(root.clone(), "/dev/a"),
+            disk(others[0].clone(), "server:/one"),
+            disk(others[0].join("again"), "server:/two"),
+            disk(others[1].clone(), "server:/three"),
+        ];
+        for folder in &others {
+            fs::create_dir_all(folder).unwrap();
+            fs::write(folder.join("blob"), vec![7u8; 4 * 1024 * 1024]).unwrap();
+        }
+        fs::write(root.join("tree/deep/own"), vec![7u8; 64 * 1024]).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut work = WorkBudget::new(1_000, deadline);
+        work.leave_out(&root, &mounts);
+        assert_eq!(work.other_disks.values().flatten().count(), 2);
+        let consumers = collect_consumers(&root, 8, &mut work);
+        assert_eq!(consumers.len(), 1, "{consumers:?}");
+        assert_eq!(consumers[0].path, root.join("tree"));
+        assert!(consumers[0].complete && consumers[0].bytes < 1024 * 1024);
+        // The estimate of a tree the walk cannot finish leaves it out as well.
+        let tree = File::open(root.join("tree")).unwrap();
+        let device = tree.metadata().unwrap().dev();
+        let estimate = estimate_tree(&tree, device, &mut work, &mut 500, deadline, &mut |_| 0);
+        assert!(estimate.unwrap().bytes < 1024 * 1024);
+    }
+
     #[test]
     fn exhausted_deadline_is_unknown_not_an_empty_healthy_inventory() {
         let mount = tempfile::tempdir().unwrap();
-        let mut work = WorkBudget {
-            remaining: 100,
-            examined: 0,
-            deadline: Instant::now(),
-        };
+        let mut work = WorkBudget::new(100, Instant::now());
         let consumers = collect_consumers(mount.path(), REPORT_TOP, &mut work);
         assert_eq!(work.examined, 0);
         assert_eq!(consumers, unknown(mount.path()));
@@ -1541,11 +1637,7 @@ mod tests {
     ) -> Option<(u64, bool)> {
         let root = File::open(path).unwrap();
         let device = root.metadata().unwrap().dev();
-        let mut work = WorkBudget {
-            remaining: units,
-            examined: 0,
-            deadline: Instant::now() + Duration::from_secs(30),
-        };
+        let mut work = WorkBudget::new(units, Instant::now() + Duration::from_secs(30));
         let mut allowance = units;
         estimate_tree(
             &root,
@@ -1758,11 +1850,7 @@ mod tests {
         }
         fs::create_dir(mount.path().join("small")).unwrap();
         fs::write(mount.path().join("small/data"), vec![4u8; 64 * 1024]).unwrap();
-        let mut work = WorkBudget {
-            remaining: 100,
-            examined: 0,
-            deadline: Instant::now() + Duration::from_secs(30),
-        };
+        let mut work = WorkBudget::new(100, Instant::now() + Duration::from_secs(30));
         let consumers = collect_consumers(mount.path(), 8, &mut work);
         assert_eq!(consumers.len(), 2, "{consumers:?}");
         let (big, small) = (&consumers[0], &consumers[1]);
@@ -1796,11 +1884,7 @@ mod tests {
             fs::write(dir.join("data"), vec![6u8; 4096]).unwrap();
         }
         let read = || {
-            let mut work = WorkBudget {
-                remaining: 8_000,
-                examined: 0,
-                deadline: Instant::now() + Duration::from_secs(30),
-            };
+            let mut work = WorkBudget::new(8_000, Instant::now() + Duration::from_secs(30));
             collect_consumers(mount.path(), 8, &mut work).swap_remove(0)
         };
 
@@ -1831,11 +1915,7 @@ mod tests {
         fs::hard_link(tree.path().join("linked"), tree.path().join("link")).unwrap();
         let directory = File::open(tree.path()).unwrap();
         let device = directory.metadata().unwrap().dev();
-        let mut work = WorkBudget {
-            remaining: 1_000,
-            examined: 0,
-            deadline: Instant::now() + Duration::from_secs(10),
-        };
+        let mut work = WorkBudget::new(1_000, Instant::now() + Duration::from_secs(10));
         let mut allowance = 1_000;
         let mut seen = Counted::default();
         let (bytes, _) = measure_directory(

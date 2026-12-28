@@ -151,6 +151,11 @@ impl Platform for LinuxPal {
             })
     }
 
+    fn mounted_lookup_path(&self, mount: &Path) -> Result<PathBuf> {
+        // The kernel lists where a mount is, not the links that led there.
+        Ok(mount.to_path_buf())
+    }
+
     fn observe_mount_lookup_path(&self, path: &Path) -> Result<PathBuf> {
         resolve_mount_path(path)
     }

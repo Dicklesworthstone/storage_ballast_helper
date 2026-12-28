@@ -2045,8 +2045,11 @@ healthy pressure; disabling the inode monitor preserves valid raw counters.
 `sbh status` shows inode availability separately, and its JSON includes
 `pressure.inode_mounts` for writable disk and RAM-backed mounts. Each mount's
 main `level` and `pressure.overall` use the strongest observed byte, inode,
-or user-quota pressure. Pressured tmpfs mounts appear in the main table even
-when their user quota is healthy; healthy RAM-backed mounts stay omitted.
+or user-quota pressure. A network or FUSE disk is asked for its figures only
+when a watched folder lies on it, since a dead one hangs whoever asks; the
+others are named under `pressure.not_asked`. Pressured tmpfs mounts appear in
+the main table even when their user quota is healthy; healthy RAM-backed mounts
+stay omitted.
 The JSON `filesystem_level` preserves the byte-only level when inode or
 quota pressure is present, and `free` / `free_pct` remain byte measurements.
 

@@ -668,7 +668,7 @@ impl FsStatsCollector {
             .iter()
             .map(|mount| {
                 self.platform
-                    .mount_lookup_path(&mount.path)
+                    .mounted_lookup_path(&mount.path)
                     .map(|resolved| MountBinding::of(mount, resolved))
             })
             .collect::<Result<Vec<_>>>()?;

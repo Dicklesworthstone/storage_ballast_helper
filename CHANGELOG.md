@@ -29,6 +29,13 @@ Versions with published GitHub Release assets are marked **[release]**. Versions
   back, so a dead one hung it as well. The first, quick look for build output
   even went into them. On Linux, sbh no longer watches them for changes either
   (bd-rqrv).
+- **Commands no longer hang while some mounted disk is dead** (bd-edku). `sbh
+  scan`, `clean`, `status`, `doctor` and `config validate` asked every mounted
+  disk, wherever it was, and printed nothing until all had answered. `scan` and
+  `clean` now ask only the disks they work on. `status` no longer asks network
+  and FUSE disks, except where a watched folder lies on one. It names those it
+  did not ask, in the JSON output as `pressure.not_asked`. A dead disk also no
+  longer ends the daemon's reports about the largest folders.
 
 ## v0.9.13 **[release]**
 

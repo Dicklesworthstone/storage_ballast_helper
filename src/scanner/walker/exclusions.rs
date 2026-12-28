@@ -65,7 +65,10 @@ pub fn other_disks_to_skip(
     }
     platform.mount_points().map_or_else(
         |_| HashSet::new(),
-        |mounts| other_disks_below(roots, &mounts),
+        |mut mounts| {
+            mounts.extend(platform.network_mounts());
+            other_disks_below(roots, &mounts)
+        },
     )
 }
 

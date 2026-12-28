@@ -2832,6 +2832,10 @@ impl Config {
         crate::scanner::source_roots::inspect_roots(
             &self.scanner.root_paths,
             self.scanner.allow_source_tree_roots,
+            crate::scanner::source_roots::InspectionLimits {
+                cross_devices: self.scanner.cross_devices,
+                ..Default::default()
+            },
         )
     }
 
