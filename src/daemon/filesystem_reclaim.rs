@@ -718,6 +718,13 @@ impl DiscoveryProof<'_> {
 }
 
 impl<'a> DiscoveryScope<'a> {
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(
+            clippy::needless_pass_by_ref_mut,
+            reason = "only Linux keeps proven parents"
+        )
+    )]
     pub(crate) fn contains_path(&mut self, path: &Path) -> bool {
         #[cfg(target_os = "linux")]
         if self.is_child_of_proven(path) {
