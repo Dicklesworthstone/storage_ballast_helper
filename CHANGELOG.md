@@ -45,6 +45,11 @@ Versions with published GitHub Release assets are marked **[release]**. Versions
   cleaning: it could be a link, and then nobody knows what it protects. After
   five minutes sbh now names it in the log, in a notification, in `sbh status`
   and in `sbh doctor --system`.
+- **Saving the scan state no longer syncs every folder up to `/`** (bd-75kq).
+  After each save sbh made the state folder and all folders above it safe
+  against a crash, although only the state folder had changed. On a server with
+  an overloaded disk the scanner waited 2.6 s in 45 s for that alone. The
+  folders above are now synced only when sbh has just created one.
 
 ## v0.9.13 **[release]**
 

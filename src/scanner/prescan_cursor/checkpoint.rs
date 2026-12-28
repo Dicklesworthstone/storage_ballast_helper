@@ -17,6 +17,7 @@ use sha2::{Digest, Sha256};
 
 use super::shallow::{MAX_SHALLOW_BYTES, MAX_SHALLOW_ROOTS, ShallowFrame, ShallowPosition};
 use super::{PrescanCursor, PressureOrder, WalkDispatchCursor, WalkDispatchPosition};
+use crate::core::paths::create_folder_durably;
 use crate::scanner::walker::{MAX_DISPATCH_CURSOR_BYTES, MAX_DISPATCH_CURSOR_ROWS};
 
 const VERSION: u32 = 6;
@@ -733,17 +734,8 @@ pub(super) fn save(cursor: &PrescanCursor, path: &Path) -> io::Result<()> {
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)?;
+    create_folder_durably(parent)?;
     let mut staging = StagingFile::create(parent)?;
-    #[cfg(unix)]
-    {
-        // Persist newly created ancestor links as well as the final rename.
-        // This is checkpoint I/O, never a per-entry scanner operation.
-        let absolute = fs::canonicalize(parent)?;
-        for ancestor in absolute.ancestors() {
-            File::open(ancestor)?.sync_all()?;
-        }
-    }
     staging.file.write_all(&bytes)?;
     staging.publish(filename)
 }

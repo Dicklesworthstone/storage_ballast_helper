@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::env;
+use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -332,6 +333,48 @@ fn normalize_syntactic(path: &Path) -> PathBuf {
     components.into_iter().collect()
 }
 
+/// Create `folder` with whatever is missing above it, so that it survives a crash.
+///
+/// A folder that exists costs no sync: each one further up, `/` included, can
+/// wait seconds for the journal of a busy disk (bd-75kq). The caller syncs
+/// `folder` itself once its file is in it.
+pub fn create_folder_durably(folder: &Path) -> io::Result<()> {
+    create_folder_with(folder, sync_folder)
+}
+
+/// Make the names in `folder` survive a crash: files created or renamed there.
+pub fn sync_folder(folder: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    std::fs::File::open(folder)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = folder;
+    Ok(())
+}
+
+fn create_folder_with(
+    folder: &Path,
+    mut sync: impl FnMut(&Path) -> io::Result<()>,
+) -> io::Result<()> {
+    if folder.is_dir() {
+        return Ok(());
+    }
+    let existing = folder
+        .ancestors()
+        .find(|above| above.is_dir())
+        .unwrap_or_else(|| Path::new("."));
+    let existing = std::fs::canonicalize(existing)?;
+    std::fs::create_dir_all(folder)?;
+    // The name of a new folder is stored in the one above it, through links.
+    let created = std::fs::canonicalize(folder)?;
+    for above in created.ancestors().skip(1) {
+        sync(above)?;
+        if above == existing {
+            break;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -616,6 +659,53 @@ mod tests {
             resolve_absolute_path(&alias),
             std::fs::canonicalize(&second).unwrap()
         );
+    }
+
+    #[test]
+    fn only_a_new_folder_costs_syncs_and_only_up_to_the_first_that_existed() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(temp.path()).unwrap();
+        let state = base.join("share/sbh/state");
+        let mut synced = Vec::new();
+        create_folder_with(&state, |above| {
+            assert!(state.is_dir(), "a name is synced once it is there");
+            synced.push(above.to_path_buf());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            synced,
+            [base.join("share/sbh"), base.join("share"), base.clone()]
+        );
+        for existing in [state.as_path(), Path::new("."), Path::new("/")] {
+            create_folder_with(existing, |above| panic!("synced {}", above.display())).unwrap();
+        }
+        let file = base.join("file");
+        std::fs::write(&file, b"kept").unwrap();
+        assert!(create_folder_durably(&file.join("below")).is_err());
+        assert!(create_folder_durably(&file).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), b"kept");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_folder_behind_a_link_is_synced_where_its_name_really_is() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(temp.path()).unwrap();
+        std::fs::create_dir_all(base.join("disk/data")).unwrap();
+        std::os::unix::fs::symlink(base.join("disk/data"), base.join("link")).unwrap();
+        let mut synced = Vec::new();
+        create_folder_with(&base.join("link/sbh"), |above| {
+            synced.push(above.to_path_buf());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(synced, [base.join("disk/data")]);
+        let error = create_folder_with(&base.join("link/other"), |_| {
+            Err(io::Error::other("the disk refused"))
+        })
+        .unwrap_err();
+        assert_eq!(error.to_string(), "the disk refused");
     }
 
     #[test]

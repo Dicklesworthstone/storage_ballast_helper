@@ -23,6 +23,7 @@ use super::{
     ScannerIndexContext, ScannerIndexLoadStatus,
 };
 use crate::core::errors::{Result, SbhError};
+use crate::core::paths::{create_folder_durably, sync_folder};
 
 // Checkpoint I/O limits, not limits on the live scanner. An oversized live
 // index remains usable; its failed checkpoint save retains the previous file.
@@ -259,21 +260,6 @@ impl Drop for StagingFile {
     }
 }
 
-fn sync_parents(parent: &Path) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        // Newly created ancestors must also survive a restart. Resolve aliases
-        // so the directory links synced are those that actually hold the file.
-        let resolved = fs::canonicalize(parent)?;
-        for directory in resolved.ancestors() {
-            File::open(directory)?.sync_all()?;
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = parent;
-    Ok(())
-}
-
 pub(super) fn save(index: &ScannerCandidateIndex, path: &Path) -> Result<()> {
     save_with(index, path, MAX_CHECKPOINT_BYTES, |_| Ok(()))
         .map_err(|error| SbhError::io(path, error))
@@ -314,7 +300,7 @@ fn save_with(
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)?;
+    create_folder_durably(parent)?;
     let mut stage = StagingFile::create(parent)?;
     {
         let mut writer = LimitedWriter {
@@ -338,7 +324,7 @@ fn save_with(
     stage.published = true;
     // A sync failure here is reported even though the complete new snapshot
     // may already be visible. Never try to roll it back over another writer.
-    sync_parents(parent)
+    sync_folder(parent)
 }
 
 pub(super) fn load(
