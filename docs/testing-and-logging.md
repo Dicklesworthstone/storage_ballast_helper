@@ -134,7 +134,7 @@ macOS-only tests are compiled out here, `#[ignore]` tests are listed.
 | `cargo test --test cargo_profile_reclaim` | 6 |
 | `cargo test --test clean_cargo_git_checkouts` | 1 |
 | `cargo test --test clean_workspace_artifacts` | 1 |
-| `cargo test --test cli_exit_codes` | 62 |
+| `cargo test --test cli_exit_codes` | 63 |
 | `cargo test --test compression_activity` | 4 |
 | `cargo test --test compression_discovery` | 4 |
 | `cargo test --test daemon_e2e` | 31 |
@@ -183,9 +183,9 @@ macOS-only tests are compiled out here, `#[ignore]` tests are listed.
 | `cargo test --test tmpfs_quota_status` | 5 |
 | `cargo test --test update_transaction_lock` | 9 |
 | `cargo test --test walker_result_batch` | 10 |
-| Integration test files (sum of the `--test` rows) | 714 |
+| Integration test files (sum of the `--test` rows) | 715 |
 | E2E shell cases defined in `scripts/e2e_test.sh` | 130 |
-| **Cargo tests on Linux, default features (lib + bin + integration)** | **7548** |
+| **Cargo tests on Linux, default features (lib + bin + integration)** | **7549** |
 <!-- sbh-census:end -->
 
 ### Binary Tests (CLI)

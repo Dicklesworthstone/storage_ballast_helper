@@ -226,6 +226,64 @@ fn status_names_the_network_disks_it_did_not_ask() {
     );
 }
 
+/// Scans keep off other disks below a watched folder, and so do the commands
+/// that look there for protections: a dead one hangs them all (bd-edku).
+#[test]
+fn protections_are_looked_up_on_another_disk_only_when_scans_go_there() {
+    let dir = disk_tempdir();
+    let config = config_in(dir.path());
+    let around = dir.path().join("root").canonicalize().unwrap().join("a");
+    // Looking for a marker in its top folder is enough to hang on a dead disk.
+    let [kept, builds] = ["kept", "builds"].map(|name| around.join(name));
+    fs::create_dir_all(&kept).unwrap();
+    fs::write(kept.join(".sbh-protect"), "").unwrap();
+    fs::create_dir_all(builds.join("target/debug/deps")).unwrap();
+    fs::create_dir_all(builds.join("target/debug/incremental")).unwrap();
+    fs::write(builds.join("target/.rustc_info.json"), "{}").unwrap();
+    let mounts = serde_json::json!({"mounts": [
+        {"path": dir.path(), "fs_type": "ext4", "total": 1000, "free": 900},
+        {"path": &kept, "fs_type": "nfs4", "total": 1000, "free": 10},
+        {"path": &builds, "fs_type": "nfs4", "total": 1000, "free": 10},
+    ]});
+    let settings = fs::read_to_string(&config).unwrap();
+    for cross_devices in [false, true] {
+        let scanner = format!("[scanner]\ncross_devices = {cross_devices}\n");
+        fs::write(&config, settings.replace("[scanner]\n", &scanner)).unwrap();
+        let run = |args: &[&str]| -> serde_json::Value {
+            let mut command = Command::new(common::sbh_bin_path());
+            let output = common::home_in(&mut command, dir.path())
+                .arg("--config")
+                .arg(&config)
+                .arg("--json")
+                .args(args)
+                .env("SBH_TEST_MODE", "1")
+                .env("SBH_TEST_FS_STATS", mounts.to_string())
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            serde_json::from_slice(&output.stdout).unwrap()
+        };
+        let listed = run(&["protect", "--list"]);
+        let mut sources = listed["protections"].as_array().unwrap().iter();
+        assert_eq!(
+            sources.any(|entry| entry["source"] == "marker"),
+            cross_devices,
+            "{listed}"
+        );
+        let sacred = run(&["status", "--sacred"]);
+        assert_eq!(sacred["marker_count"], u64::from(cross_devices));
+        let candidates = sacred["scan_candidate_count"].as_u64().unwrap();
+        assert_eq!(candidates > 0, cross_devices, "{sacred}");
+        let explained = run(&["explain", "--why-not", around.to_str().unwrap()]);
+        let verdict = explained["verdict"].as_str().unwrap();
+        assert_eq!(
+            verdict.contains("another disk"),
+            !cross_devices,
+            "{verdict}"
+        );
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn configured_ballast_status_and_doctor_explain_blocked_growth_without_provision_advice() {

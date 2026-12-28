@@ -19,7 +19,9 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use crate::core::errors::{Result, SbhError};
+use crate::platform::pal::detect_platform;
 use crate::platform::types::{SacredPath, SacredPathKind, SacredPathSource};
+use crate::scanner::walker::other_disks_to_skip;
 
 /// Filename placed in directories to protect them from sbh cleanup.
 pub const MARKER_FILENAME: &str = ".sbh-protect";
@@ -896,9 +898,28 @@ impl ProtectionRegistry {
     /// This performs a depth-first traversal up to `max_depth` levels.
     /// Protected directories are recorded but NOT descended into further
     /// (we already know the entire subtree is protected).
-    pub fn discover_markers(&mut self, root: &Path, max_depth: usize) -> Result<usize> {
+    ///
+    /// Without `cross_devices` it keeps off other disks below `root`, as scans
+    /// do: a dead one hangs whoever looks for a marker there (bd-edku).
+    pub fn discover_markers(
+        &mut self,
+        root: &Path,
+        max_depth: usize,
+        cross_devices: bool,
+    ) -> Result<usize> {
         let mut found = 0usize;
-        let mut queue: Vec<(PathBuf, usize)> = vec![(normalize_path_for_protection(root), 0)];
+        let root = normalize_path_for_protection(root);
+        let other_disks = detect_platform().map_or_else(
+            |_| HashSet::new(),
+            |platform| {
+                other_disks_to_skip(
+                    platform.as_ref(),
+                    std::slice::from_ref(&root),
+                    cross_devices,
+                )
+            },
+        );
+        let mut queue: Vec<(PathBuf, usize)> = vec![(root, 0)];
 
         while let Some((dir, depth)) = queue.pop() {
             let marker_path = dir.join(MARKER_FILENAME);
@@ -936,8 +957,9 @@ impl ProtectionRegistry {
                 let Ok(ft) = entry.file_type() else {
                     continue;
                 };
-                if ft.is_dir() {
-                    queue.push((entry.path(), depth + 1));
+                let path = entry.path();
+                if ft.is_dir() && !other_disks.contains(&path) {
+                    queue.push((path, depth + 1));
                 }
             }
         }
@@ -2317,7 +2339,7 @@ mod tests {
         create_marker(&b_deep, None).unwrap();
 
         let mut reg = ProtectionRegistry::marker_only();
-        let count = reg.discover_markers(tmp.path(), 10).unwrap();
+        let count = reg.discover_markers(tmp.path(), 10, false).unwrap();
 
         assert_eq!(count, 2);
         assert_eq!(reg.marker_count(), 2);
@@ -2343,7 +2365,7 @@ mod tests {
         create_marker(&nested, None).unwrap();
 
         let mut reg = ProtectionRegistry::marker_only();
-        let count = reg.discover_markers(tmp.path(), 10).unwrap();
+        let count = reg.discover_markers(tmp.path(), 10, false).unwrap();
 
         // Only the top-level marker should be found since we don't descend.
         assert_eq!(count, 1);
@@ -2470,11 +2492,11 @@ mod tests {
         create_marker(&deep, None).unwrap();
 
         let mut reg = ProtectionRegistry::marker_only();
-        let count = reg.discover_markers(tmp.path(), 2).unwrap();
+        let count = reg.discover_markers(tmp.path(), 2, false).unwrap();
         assert_eq!(count, 0); // Too deep to find
 
         let mut reg2 = ProtectionRegistry::marker_only();
-        let count2 = reg2.discover_markers(tmp.path(), 4).unwrap();
+        let count2 = reg2.discover_markers(tmp.path(), 4, false).unwrap();
         assert_eq!(count2, 1);
     }
 
@@ -2581,7 +2603,7 @@ mod tests {
         .unwrap();
 
         let mut reg = ProtectionRegistry::marker_only();
-        reg.discover_markers(tmp.path(), 1).unwrap();
+        reg.discover_markers(tmp.path(), 1, false).unwrap();
 
         let entries = reg.list_protections();
         assert_eq!(entries.len(), 1);
@@ -2612,7 +2634,7 @@ protected_at = "2026-05-07T03:50:00Z"
         .unwrap();
 
         let mut reg = ProtectionRegistry::marker_only();
-        reg.discover_markers(tmp.path(), 1).unwrap();
+        reg.discover_markers(tmp.path(), 1, false).unwrap();
 
         let entries = reg.list_protections();
         assert_eq!(entries.len(), 1);
@@ -2631,7 +2653,7 @@ protected_at = "2026-05-07T03:50:00Z"
         create_marker(tmp.path(), None).unwrap();
 
         let mut reg = ProtectionRegistry::marker_only();
-        reg.discover_markers(tmp.path(), 1).unwrap();
+        reg.discover_markers(tmp.path(), 1, false).unwrap();
 
         assert_eq!(reg.marker_count(), 1);
         let entries = reg.list_protections();

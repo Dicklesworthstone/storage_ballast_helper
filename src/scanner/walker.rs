@@ -41,8 +41,9 @@ pub use dispatch_cursor::{
     MAX_DISPATCH_CURSOR_BYTES, MAX_DISPATCH_CURSOR_PATH_BYTES, MAX_DISPATCH_CURSOR_ROWS,
     WalkDispatchCursor, WalkDispatchPosition,
 };
+pub(crate) use exclusions::other_disks_below;
+pub use exclusions::other_disks_to_skip;
 use exclusions::{ExclusionRelation, WalkExclusions};
-pub(crate) use exclusions::{other_disks_below, other_disks_to_skip};
 mod gaps;
 pub(crate) use gaps::{Below, WalkGaps};
 mod read_ahead;
@@ -1584,9 +1585,9 @@ impl DirectoryWalker {
     }
 
     /// Do not touch these mount points of other filesystems, see
-    /// [`other_disks_below`]. Without effect when the walk crosses devices.
+    /// [`other_disks_to_skip`]. Without effect when the walk crosses devices.
     #[must_use]
-    pub(crate) fn with_other_disks(mut self, folders: HashSet<PathBuf>) -> Self {
+    pub fn with_other_disks(mut self, folders: HashSet<PathBuf>) -> Self {
         if !self.config.cross_devices {
             self.other_disks = folders;
         }
@@ -2805,7 +2806,7 @@ fn child_work_item(
 fn excluded_descendant_signal() -> OpaqueTreeClassification {
     OpaqueTreeClassification {
         disposition: OpaqueTreeDisposition::SignalOnly,
-        reason: "contains an excluded path".into(),
+        reason: "contains an excluded path or another disk".into(),
         classification: ArtifactClassification::unknown(),
         registry_classification: false,
         tree_last_modified: None,

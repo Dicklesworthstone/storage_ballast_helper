@@ -106,7 +106,7 @@ use storage_ballast_helper::scanner::walker::{
     ActiveReferenceIndex, ActiveReferenceScanConfig, DirectoryWalker, FsIdentity, TreeAge,
     WalkerConfig, collect_active_reference_index_cached_with_timestamp,
     collect_open_path_ancestors, collect_open_path_ancestors_shared_with_timestamp,
-    is_path_open_by_ancestor,
+    is_path_open_by_ancestor, other_disks_to_skip,
 };
 
 const LIVE_REFRESH_MIN_MS: u64 = 100;
@@ -2747,13 +2747,21 @@ fn walk_single_entry(
         .iter()
         .cloned()
         .collect::<HashSet<_>>();
+    // Other disks beside the target are left out as such: an exclusion gets
+    // resolved, and a dead network disk would hang whoever does that.
+    let platform = detect_platform().map_err(|e| CliError::Runtime(e.to_string()))?;
+    let other_disks = other_disks_to_skip(
+        platform.as_ref(),
+        &[parent.to_path_buf()],
+        config.scanner.cross_devices,
+    );
     if let Ok(siblings) = std::fs::read_dir(parent) {
         excluded_paths.extend(
             siblings
                 .flatten()
                 .filter(|sibling| sibling.file_type().is_ok_and(|kind| kind.is_dir()))
                 .map(|sibling| sibling.path())
-                .filter(|sibling| sibling != path),
+                .filter(|sibling| sibling != path && !other_disks.contains(sibling)),
         );
     }
     let walker = DirectoryWalker::new(
@@ -2767,7 +2775,8 @@ fn walk_single_entry(
             opaque_pruning: selected_scanner_engine.opaque_pruning(),
         },
         protection,
-    );
+    )
+    .with_other_disks(other_disks);
     let entries = walker
         .walk()
         .map_err(|e| CliError::Runtime(e.to_string()))?;
@@ -2792,7 +2801,7 @@ fn why_not_report(
     let mut protection = ProtectionRegistry::new(protection_patterns)
         .map_err(|e| CliError::Runtime(e.to_string()))?;
     // A marker inside the directory protects it; so does one on any ancestor.
-    let _ = protection.discover_markers(path, 1);
+    let _ = protection.discover_markers(path, 1, config.scanner.cross_devices);
     let _ = protection.discover_ancestor_markers(path);
     let protection_reason = protection.protection_reason(path);
     // Exclusions cover subtrees and enclosing deletion candidates. The default
@@ -12814,7 +12823,7 @@ fn collect_sacred_status_report(config: &Config) -> Result<SacredStatusReport, C
 
     let root_paths = canonical_scan_roots(config);
     for root in &root_paths {
-        let _ = registry.discover_markers(root, 3);
+        let _ = registry.discover_markers(root, 3, config.scanner.cross_devices);
     }
 
     let protections = registry.list_protections();
@@ -12909,7 +12918,13 @@ fn count_sacred_scan_overlaps(
             .collect::<HashSet<_>>(),
         opaque_pruning: matches!(config.scanner.engine, ScannerEngineMode::V2),
     };
-    let walker = DirectoryWalker::new(walker_config, registry);
+    let platform = detect_platform().map_err(|e| CliError::Runtime(e.to_string()))?;
+    let other_disks = other_disks_to_skip(
+        platform.as_ref(),
+        &walker_config.root_paths,
+        walker_config.cross_devices,
+    );
+    let walker = DirectoryWalker::new(walker_config, registry).with_other_disks(other_disks);
     let entries = walker
         .walk()
         .map_err(|e| CliError::Runtime(e.to_string()))?;
@@ -15947,7 +15962,7 @@ fn run_protect_list(cli: &Cli) -> Result<(), CliError> {
         .map_err(|e| CliError::Runtime(e.to_string()))?;
 
     for root in &config.scanner.root_paths {
-        let _ = registry.discover_markers(root, 3);
+        let _ = registry.discover_markers(root, 3, config.scanner.cross_devices);
     }
 
     let protections = registry.list_protections();
