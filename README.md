@@ -1196,6 +1196,10 @@ safety checks before writing.
 macOS Full Disk Access diagnostics use one retained background worker at startup
 and on five-minute refreshes. A stalled home or Mail directory cannot delay
 pressure checks; diagnostic results older than ten minutes are discarded.
+In the same rhythm the daemon tries to list every configured folder. One the
+system refuses would look empty to a scan, so it is logged and notified once,
+shown by `sbh status`, and a FAIL in `sbh doctor --system`. A mount where sbh
+has nothing else to act on then reports `roots_unreadable`.
 
 Missing or expired observations provide no authority for automatic maintenance,
 predictive scans, or cross-device fallback roots. Healthy observed roots can
@@ -3195,6 +3199,7 @@ The top-level fields of the state document, generated from `DaemonState` by `sbh
 | `last_updated` | string | RFC 3339 time of this write |
 | `pressure` | object | Per-mount pressure levels and free space |
 | `tmpfs_quotas` | object | Per-user tmpfs quota evidence with its own probe time (reporting only) |
+| `unreadable_roots` | array | Configured folders the system does not let the daemon read: path, error, what to do |
 | `ballast` | object | Ballast summary: provisioned and released counts |
 | `ballast_pools` | array | One record per managed pool (mount, directory, counts) |
 | `voi` | object | VOI scan scheduler snapshot as of the last plan |
@@ -3604,6 +3609,14 @@ For test harness conventions and structured logging registration, see `docs/test
 - Follow `docs/macos-full-disk-access.md`.
 - Restart the launchd service after changing the grant:
   `sbh service --launchd --scope user restart`.
+
+### "sbh finds nothing on an external disk (macOS)"
+- Run `sbh doctor --system`. `reclaim.root_access` names the folders the service
+  cannot read. macOS hides external disks from a service without Full Disk
+  Access, even one that runs as root, while the same command in a terminal can
+  read them.
+- Give the program the service runs Full Disk Access and restart the service:
+  `docs/macos-full-disk-access.md`.
 
 ### "Dashboard shows DEGRADED"
 - Confirm daemon is running: Linux `systemctl status sbh`; macOS

@@ -47,8 +47,12 @@ pub const DEFAULT_RECOVERY_CLEAN_WINDOWS: u32 = 3;
 /// roots exist, the catalog derivation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct MountSurface {
-    /// Configured `scanner.root_paths` that live on this mount.
+    /// Configured `scanner.root_paths` that live on this mount and are not
+    /// known to be unreadable.
     pub configured_roots: usize,
+    /// Configured roots on this mount the system does not let sbh read. They
+    /// look empty, so they are nothing sbh can act on.
+    pub refused_roots: usize,
     /// Configured roots on this mount's disk that another mount of it shows.
     /// That mount sees the same pressure and scans them, so this one does not.
     pub peer_roots: usize,
@@ -110,6 +114,8 @@ impl MountSurface {
     const fn observe_reason(self) -> IdleReason {
         if self.peer_roots > 0 {
             IdleReason::ScannedThroughAnotherMount
+        } else if self.refused_roots > 0 {
+            IdleReason::RootsUnreadable
         } else {
             IdleReason::NoSurface
         }
@@ -178,6 +184,8 @@ pub enum IdleReason {
     /// this device: sbh has nothing it could act on.
     #[serde(rename = "no_root_path_on_device")]
     NoSurface,
+    /// The system lets sbh read none of the configured roots here.
+    RootsUnreadable,
     /// The configured roots of this disk are on another mount of it.
     ScannedThroughAnotherMount,
     /// The last full pass produced zero dispatchable candidates and the pool
@@ -193,6 +201,7 @@ impl IdleReason {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::NoSurface => "no_root_path_on_device",
+            Self::RootsUnreadable => "roots_unreadable",
             Self::ScannedThroughAnotherMount => "scanned_through_another_mount",
             Self::NothingToReclaim => "nothing_to_reclaim",
             Self::WriteFailure => "write_failure",
@@ -695,6 +704,11 @@ impl MountController {
         if releasable_ballast || !matches!(self.state, MountState::Reclaim | MountState::Maintain) {
             return None;
         }
+        // A pass over folders sbh cannot read finds nothing, whatever is in
+        // them (bd-2ehh).
+        if self.surface.refused_roots > 0 && !self.surface.scannable() {
+            return None;
+        }
         self.empty_passes = self.empty_passes.saturating_add(1);
         self.idle_wake.cover();
         let before = self.state;
@@ -1163,6 +1177,51 @@ mod tests {
             }
             .scannable()
         );
+    }
+
+    /// Folders the system hides from sbh look empty. They must not end in
+    /// "nothing to reclaim" (bd-2ehh).
+    #[test]
+    fn a_mount_whose_roots_sbh_cannot_read_says_so() {
+        let now = Instant::now();
+        let refused = MountSurface {
+            refused_roots: 1,
+            ..MountSurface::default()
+        };
+        let mut controller = fresh();
+        controller.observe(input(PressureLevel::Critical, configured(), now));
+        assert_eq!(controller.state(), MountState::Reclaim);
+        let decision = controller.observe(input(PressureLevel::Critical, refused, now));
+        assert!(!decision.scan);
+        assert_eq!(controller.state(), MountState::ObserveOnly);
+        assert_eq!(controller.idle_reason(), Some(IdleReason::RootsUnreadable));
+        let record = serde_json::to_value(controller.record(now)).unwrap();
+        assert_eq!(record["idle_reason"], "roots_unreadable");
+        assert_eq!(record["reclaim_capability"], "none");
+
+        // A pass that was still running over them proves nothing, also where
+        // a reserve keeps the mount working.
+        let with_reserve = MountSurface {
+            ballast_pool: true,
+            ..refused
+        };
+        controller.observe(input(PressureLevel::Critical, with_reserve, now));
+        assert_eq!(controller.state(), MountState::Reclaim);
+        assert_eq!(controller.note_pass(0, false, now), None);
+        assert_eq!(controller.state(), MountState::Reclaim);
+
+        // Next to a readable root an empty pass is an answer again.
+        let partly = MountSurface {
+            configured_roots: 1,
+            ..refused
+        };
+        assert!(
+            controller
+                .observe(input(PressureLevel::Critical, partly, now))
+                .scan
+        );
+        controller.note_pass(0, false, now);
+        assert_eq!(controller.idle_reason(), Some(IdleReason::NothingToReclaim));
     }
 
     /// Roots that another mount of the disk shows are scanned there: this

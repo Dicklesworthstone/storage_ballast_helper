@@ -2334,6 +2334,10 @@ const STATE_FIELD_MEANINGS: &[(&str, &str)] = &[
         "Per-user tmpfs quota evidence with its own probe time (reporting only)",
     ),
     (
+        "unreadable_roots",
+        "Configured folders the system does not let the daemon read: path, error, what to do",
+    ),
+    (
         "ballast",
         "Ballast summary: provisioned and released counts",
     ),

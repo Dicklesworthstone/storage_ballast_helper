@@ -76,6 +76,7 @@ use crate::daemon::quota_notifications::QuotaNotifications;
 use crate::daemon::ram_reclaim::RamReclaimRequest;
 use crate::daemon::rch_staging::{RchStagingTier, TierMounts};
 use crate::daemon::recovery_probe::{BackgroundProbes, RecoveryGeneration, RecoveryHolds};
+use crate::daemon::root_access::{AccessChange, RootAccess, configured_folders};
 use crate::daemon::scan_now::{ScanNowClaim, ScanNowQueue, ScanNowScope};
 use crate::daemon::self_monitor::{
     DaemonLock, DiscoveryState, LoggingState, MountPressure, MountRateState, PolicyStateRecord,
@@ -5195,6 +5196,8 @@ pub struct MonitoringDaemon {
     last_full_disk_access_check: Option<Instant>,
     last_full_disk_access_state: Option<FullDiskAccessState>,
     full_disk_access_granted_logged: bool,
+    /// Configured folders the system does not let the daemon read (bd-2ehh).
+    root_access: RootAccess,
     process_io_history: ProcessIoSampler,
     /// Per-mount write-burst windows and the reserve they imply
     /// (bd-rc-master-ajg1.2.18), persisted beside `state.json`.
@@ -7787,6 +7790,7 @@ impl MonitoringDaemon {
             last_full_disk_access_check: None,
             last_full_disk_access_state: None,
             full_disk_access_granted_logged: false,
+            root_access: RootAccess::new(),
             process_io_history,
             burst_stats,
             self_monitor,
@@ -8109,6 +8113,47 @@ impl MonitoringDaemon {
                 });
             }
         }
+    }
+
+    /// Say it once when the system starts or stops refusing a configured
+    /// folder, at every pressure level: a scan sees such a folder as empty,
+    /// and a disk that looks clean is not looked at until it is full.
+    fn poll_root_access(&mut self) {
+        use crate::daemon::notifications::NotificationDispatchOutcome;
+
+        for change in self
+            .root_access
+            .poll(&configured_folders(&self.config.scanner))
+        {
+            match change {
+                AccessChange::Refused(root) => {
+                    let message = format!("{}. Next: {}", root.message(), root.next);
+                    eprintln!("[SBH-DAEMON] {message}");
+                    self.logger_handle.send(ActivityEvent::Warning {
+                        code: "SBH-3001".to_string(),
+                        message,
+                    });
+                }
+                AccessChange::Readable(folder) => {
+                    self.notification_manager
+                        .forget_pending("root_unreadable", &folder.to_string_lossy());
+                    // It may be readable now, or gone with its disk.
+                    let message = format!("the system no longer refuses {}", folder.display());
+                    eprintln!("[SBH-DAEMON] {message}");
+                    self.logger_handle.send(ActivityEvent::Info { message });
+                }
+            }
+        }
+        let notifications = &mut self.notification_manager;
+        self.root_access.announce(|root| {
+            notifications.notify_with_outcome(&NotificationEvent::RootUnreadable {
+                path: root.path.clone(),
+                error: root.error.clone(),
+                next: root.next.clone(),
+            }) == NotificationDispatchOutcome::Accepted
+        });
+        self.self_monitor
+            .update_unreadable_roots(self.root_access.records());
     }
 
     /// bd-rc-master-ajg1.7.4: when the mount carrying the daemon's own files
@@ -10000,6 +10045,7 @@ impl MonitoringDaemon {
 
             // 2b. Periodically re-check macOS FDA grants and log success when granted.
             self.maybe_log_full_disk_access_status(false);
+            self.poll_root_access();
             // A queued filesystem failure must revoke an earlier recovery
             // success before this tick consumes it or dispatches more work.
             self.drain_worker_reports(&report_rx);
@@ -11960,8 +12006,13 @@ impl MonitoringDaemon {
                     self.behavior_state.memory_level,
                     tick.filesystem_response.level,
                 )) || tick.imminent_danger;
+            let refused_roots = roots_here
+                .iter()
+                .filter(|root| self.root_access.refuses(root))
+                .count();
             let surface = MountSurface {
-                configured_roots: roots_here.len(),
+                configured_roots: roots_here.len() - refused_roots,
+                refused_roots,
                 peer_roots,
                 catalog_roots: catalog.len(),
                 ballast_pool: has_pool && (tick.inode_reclaim.is_none() || physical_release_here),
@@ -12751,11 +12802,10 @@ impl MonitoringDaemon {
                 .is_none_or(|last| now.duration_since(last) >= DEVICE_AFFINITY_WARN_INTERVAL);
             if should_warn {
                 self.last_device_affinity_warn = Some(now);
+                let (reason, _) = self.no_surface_reason(&mount);
                 let msg = format!(
-                    "pressure on {} ({level:?}) but no root_path, ballast pool or cross_devices \
-                     fallback covers that device; observing only (idle_reason={})",
+                    "pressure on {} ({level:?}), observing only: {reason}",
                     mount.display(),
-                    IdleReason::NoSurface.as_str()
                 );
                 eprintln!("[SBH-DAEMON] {msg}");
                 self.logger_handle
@@ -13110,6 +13160,21 @@ impl MonitoringDaemon {
 
     /// Why sbh can delete nothing on `mount`, and what the reader can do.
     fn no_surface_reason(&self, mount: &Path) -> (String, &'static str) {
+        if self
+            .mount_controllers
+            .get(mount)
+            .and_then(MountController::idle_reason)
+            == Some(IdleReason::RootsUnreadable)
+        {
+            return (
+                format!(
+                    "the system does not let sbh read the folders configured there \
+                     (idle_reason={})",
+                    IdleReason::RootsUnreadable.as_str()
+                ),
+                "`sbh doctor --system` names each folder and how to allow it",
+            );
+        }
         let code = IdleReason::NoSurface.as_str();
         let pool_roots = self.fs_collector.mount_points().map_or_else(
             |_| Vec::new(),
@@ -14613,6 +14678,7 @@ impl MonitoringDaemon {
         }
         self.pressure_notifications.rearm_notifications();
         self.quota_notifications.rearm_notifications();
+        self.root_access.rearm_notifications();
         self.reclaim_notices.clear();
         for notification in self.recovery_notifications.values_mut() {
             notification.accepted = false;

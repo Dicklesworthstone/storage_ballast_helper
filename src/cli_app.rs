@@ -39,11 +39,13 @@ use storage_ballast_helper::daemon::loop_main::{
     CATALOG_AGE_CHECK_BUDGET, DaemonArgs as RuntimeDaemonArgs, MonitoringDaemon, ProbedCatalogRoot,
     catalog_tree_age, mildest_deletion_level, probe_catalog_root, quarantine_path_hold,
 };
-use storage_ballast_helper::daemon::mount_controller::{MountStateRecord, ReclaimCapability};
+use storage_ballast_helper::daemon::mount_controller::{
+    IdleReason, MountStateRecord, ReclaimCapability,
+};
 use storage_ballast_helper::daemon::policy::{ActiveMode, BehaviorDispatchTable, disk_label};
 use storage_ballast_helper::daemon::process_io_history::ProcessIoHistory;
 use storage_ballast_helper::daemon::self_monitor::{
-    BallastPoolState, DAEMON_STATE_STALE_THRESHOLD_SECS, PressureObservationGap,
+    BallastPoolState, DAEMON_STATE_STALE_THRESHOLD_SECS, PressureObservationGap, UnreadableRoot,
     assess_logging_placement, detect_daemon_liveness,
 };
 use storage_ballast_helper::daemon::service::{
@@ -12457,7 +12459,11 @@ fn macos_full_disk_access_check(
                 "macos.full_disk_access",
                 "Full Disk Access",
                 "PASS",
-                status.doctor_message(),
+                format!(
+                    "{}. This is the access of the terminal that ran it; \
+                     `sbh doctor --system` shows the folders the service cannot read",
+                    status.doctor_message()
+                ),
                 None,
             ),
             FullDiskAccessState::Missing => doctor_check(
@@ -12627,7 +12633,8 @@ fn full_disk_access_follow_up(
             "Open Privacy & Security, then Full Disk Access.".to_string(),
             "Click the + button and authenticate if macOS asks.".to_string(),
             format!(
-                "Select the installed sbh binary at {}.",
+                "Select the installed sbh binary at {}. If a system service runs another one, \
+                 select that: `launchctl print system/com.sbh.daemon | grep program` names it.",
                 installed_binary.display()
             ),
             format!(
@@ -13657,6 +13664,10 @@ fn render_status(
         .and_then(|state| state.get("pressure_observation_gaps"))
         .and_then(|gaps| serde_json::from_value(gaps.clone()).ok())
         .unwrap_or_default();
+    // What the service was refused, not what this terminal may read.
+    let unreadable_roots = live_reserve_state
+        .as_ref()
+        .map_or_else(Vec::new, unreadable_roots_in);
 
     // Open SQLite database for recent activity (optional, read-only).
     let db_stats = if config.paths.sqlite_db.exists() {
@@ -13747,6 +13758,10 @@ fn render_status(
                 live_reserve_state.is_some(),
             ) {
                 println!("{line}");
+            }
+            for root in &unreadable_roots {
+                println!("  WARNING: the daemon {}", root.message().escape_debug());
+                println!("    Next: {}", root.next.escape_debug());
             }
 
             if let Some(warning) = reserve_status.warning_summary() {
@@ -14332,6 +14347,7 @@ fn render_status(
                     "cpu_secs_total": state.get("cpu_secs_total").cloned().unwrap_or(Value::Null),
                     "cpu_budget": state.get("cpu_budget").cloned().unwrap_or(Value::Null),
                     "idle_reason": state.get("idle_reason").cloned().unwrap_or(Value::Null),
+                    "unreadable_roots": state.get("unreadable_roots").cloned().unwrap_or(Value::Null),
                     "threads": state.get("threads").cloned().unwrap_or(Value::Null),
                     "stopped_at": state.get("stopped_at").cloned().unwrap_or(Value::Null),
                     "exit_reason": state.get("exit_reason").cloned().unwrap_or(Value::Null),
@@ -15646,6 +15662,14 @@ fn space_report_status_lines(reports: &Result<Vec<SpaceReport>, String>) -> Vec<
         "  Sizes are observations of where the bytes are, never deletion authority.".to_string(),
     );
     lines
+}
+
+/// The configured folders a daemon's `state.json` says it cannot read.
+fn unreadable_roots_in(state: &Value) -> Vec<UnreadableRoot> {
+    state
+        .get("unreadable_roots")
+        .and_then(|roots| serde_json::from_value(roots.clone()).ok())
+        .unwrap_or_default()
 }
 
 /// Missing observations are retained as diagnostic evidence, never fresh
@@ -20872,7 +20896,20 @@ fn reclaim_capability_checks_at(
             Some("Start the daemon and wait for fresh inventory observations.".into()),
         )];
     }
-    let mut checks = Vec::new();
+    // A terminal can have rights the service lacks, so only the daemon's own
+    // attempt counts here.
+    let mut checks: Vec<DoctorCheck> = unreadable_roots_in(state)
+        .into_iter()
+        .map(|root| {
+            doctor_check(
+                "reclaim.root_access",
+                "Folders the service can read",
+                "FAIL",
+                format!("the service {}", root.message()),
+                Some(root.next),
+            )
+        })
+        .collect();
     if reserve_discovery_pending(state) {
         checks.push(doctor_check(
             "reclaim.reserve",
@@ -20932,13 +20969,20 @@ fn reclaim_capability_checks_at(
                     record.level,
                     record.reclaim_capability.as_str()
                 ),
-                Some(format!(
-                    "Give the daemon a surface on {}: add a `scanner.root_paths` entry on that \
-                     device, set `scanner.catalog_roots_on_pressured_device = true` to clean \
-                     known-safe caches there, or run `sbh ballast provision` for an \
-                     instant-release reserve.",
-                    record.mount
-                )),
+                Some(if record.idle_reason == Some(IdleReason::RootsUnreadable) {
+                    format!(
+                        "Let the service read the folders configured on {}, listed above.",
+                        record.mount
+                    )
+                } else {
+                    format!(
+                        "Give the daemon a surface on {}: add a `scanner.root_paths` entry on \
+                         that device, set `scanner.catalog_roots_on_pressured_device = true` to \
+                         clean known-safe caches there, or run `sbh ballast provision` for an \
+                         instant-release reserve.",
+                        record.mount
+                    )
+                }),
             ));
             continue;
         }
@@ -37942,6 +37986,56 @@ daemon_rss_hard_limit_bytes = 524288000 # raised once already
         let view = controller_reserve_view(&controller, None, now, Some(42));
         assert!(view.present_bytes.is_none());
         assert!(view.to_controller_json(&controller)["reserve_state"]["horizon_minutes"].is_null());
+    }
+
+    /// What this terminal may read says nothing about the service (bd-2ehh).
+    #[test]
+    fn doctor_reports_the_folders_the_service_was_refused() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-27T21:30:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let mut blind = reserve_controller_fixture("/Volumes/BUILD");
+        blind["state"] = json!("observe_only");
+        blind["surface"] = json!("none");
+        blind["idle_reason"] = json!("roots_unreadable");
+        blind["reclaim_capability"] = json!("none");
+        let mut state = json!({
+            "pid": 42,
+            "last_updated": now.to_rfc3339(),
+            "mount_controllers": [blind],
+            "unreadable_roots": [{
+                "path": "/Volumes/BUILD/build",
+                "error": "Operation not permitted (os error 1)",
+                "next": "add /usr/local/bin/sbh",
+            }],
+        });
+        let checks = reclaim_capability_checks_at(&state, now, Some(42));
+        assert_eq!(checks.len(), 2, "{checks:?}");
+        assert_eq!(checks[0].id, "reclaim.root_access");
+        assert_eq!(checks[0].status, "FAIL");
+        assert_eq!(
+            checks[0].message,
+            "the service cannot read /Volumes/BUILD/build (Operation not permitted (os error \
+             1)): sbh finds and cleans nothing there"
+        );
+        assert_eq!(
+            checks[0].remediation.as_deref(),
+            Some("add /usr/local/bin/sbh")
+        );
+        assert_eq!(checks[1].id, "reclaim.capability");
+        assert!(
+            checks[1]
+                .remediation
+                .as_deref()
+                .is_some_and(|next| !next.contains("root_paths")),
+            "{checks:?}"
+        );
+
+        // At Green too: the disk will not stay empty.
+        state["mount_controllers"][0]["level"] = json!("green");
+        let checks = reclaim_capability_checks_at(&state, now, Some(42));
+        assert_eq!(checks.len(), 1, "{checks:?}");
+        assert_eq!(checks[0].id, "reclaim.root_access");
     }
 
     #[test]

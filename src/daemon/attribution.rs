@@ -1164,6 +1164,13 @@ fn push_entries(out: &mut String, consumers: &[Consumer]) {
         if index > 0 {
             out.push_str(", ");
         }
+        // Nothing measured is no small size: the folder could not be read,
+        // or not in time.
+        if !consumer.complete && consumer.bytes == 0 && consumer.estimated.is_none() {
+            #[allow(clippy::unnecessary_debug_formatting)]
+            let _ = write!(out, "{:?} size unknown", consumer.path);
+            continue;
+        }
         // An estimate above the measured part is shown as an estimate; a
         // measurement cut short is a lower bound.
         let (bytes, mark, suffix) = match consumer.estimated {
@@ -1990,6 +1997,13 @@ mod tests {
         assert_eq!(parse_report(&text), Some(("critical", "/data")));
         let spaced = report("red", Path::new("/mnt/a for over b"), 10, &[], &[]);
         assert_eq!(parse_report(&spaced), Some(("red", "/mnt/a for over b")));
+        // A disk nobody could read is not a disk with nothing on it: the Mac
+        // of bd-2ehh got ">=0.0 GiB" for 931 GiB, 201 times.
+        let blind = Path::new("/Volumes/BUILD");
+        let text = report("critical", blind, 10, &unknown(blind), &[]);
+        assert!(text.contains("\"/Volumes/BUILD\" size unknown"), "{text}");
+        assert!(!text.contains("0.0 GiB"), "{text}");
+        assert_eq!(parse_report(&text), Some(("critical", "/Volumes/BUILD")));
         // Budget warnings share the code and are not reports.
         assert_eq!(
             parse_report("priority pre-scan stopped by cpu after 38 entries in 1.0s"),

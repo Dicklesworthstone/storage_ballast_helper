@@ -4,6 +4,19 @@ All notable changes to `storage_ballast_helper` (`sbh`) are documented here.
 
 Versions with published GitHub Release assets are marked **[release]**. Versions without that marker were tagged or referenced in commit messages but not published as GitHub Releases. `scripts/changelog_check.sh --all` audits the markers against GitHub, and `scripts/dsr_release.sh publish` refuses to publish a tag that has no section here. Commit links point to the canonical repository at `https://github.com/Dicklesworthstone/storage_ballast_helper`.
 
+## Unreleased
+
+### Fixed
+
+- **A folder the system does not let sbh read no longer passes for an empty
+  one** (bd-2ehh). macOS hides external disks from a service without Full Disk
+  Access, even one that runs as root. On one Mac sbh called such a disk "nothing
+  to reclaim" for 26 days, until it was full. sbh now tries to list each
+  configured folder. When it cannot, it logs that, sends a notification with the
+  folder and what to do, and shows it in `sbh status` and `sbh doctor --system`.
+  **On a Mac with folders on an external disk, run `sbh doctor --system` after
+  the upgrade.** `sbh doctor --pal` only tells what the terminal may read.
+
 ## v0.9.13 **[release]**
 
 Compare: [`v0.9.12...v0.9.13`](https://github.com/Dicklesworthstone/storage_ballast_helper/compare/v0.9.12...v0.9.13)

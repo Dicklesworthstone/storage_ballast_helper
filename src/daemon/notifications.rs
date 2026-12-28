@@ -220,6 +220,13 @@ pub enum NotificationEvent {
         pressure: String,
         reason: String,
     },
+    /// The system does not let sbh read a configured folder, so nothing in it
+    /// is ever cleaned. Sent once, at any pressure level.
+    RootUnreadable {
+        path: String,
+        error: String,
+        next: String,
+    },
     /// The policy engine changed mode (promotion, demotion, fallback,
     /// recovery, emergency escalation).
     PolicyTransition {
@@ -304,9 +311,9 @@ impl NotificationEvent {
 
             Self::Error { .. } => NotificationLevel::Red,
 
-            Self::CpuBudgetExceeded { .. } | Self::PolicyTransition { .. } => {
-                NotificationLevel::Warning
-            }
+            Self::CpuBudgetExceeded { .. }
+            | Self::RootUnreadable { .. }
+            | Self::PolicyTransition { .. } => NotificationLevel::Warning,
 
             // The pressure level itself: Orange on an unprotected mount is
             // as loud as Orange anywhere.
@@ -346,6 +353,7 @@ impl NotificationEvent {
             Self::Error { .. } => "error",
             Self::CpuBudgetExceeded { .. } => "cpu_budget_exceeded",
             Self::ReclaimUnavailable { .. } => "reclaim_unavailable",
+            Self::RootUnreadable { .. } => "root_unreadable",
             Self::PolicyTransition { .. } => "policy_transition",
         }
     }
@@ -364,6 +372,7 @@ impl NotificationEvent {
             | Self::BallastReplenished { mount, .. }
             | Self::BallastReserveChanged { mount, .. }
             | Self::ReclaimUnavailable { mount, .. } => mount,
+            Self::RootUnreadable { path, .. } => path,
             Self::Error { code, .. } => code,
             Self::SwapPressureChanged { .. }
             | Self::BehaviorEmergency { .. }
@@ -525,6 +534,9 @@ impl NotificationEvent {
                 format!(
                     "Pressure {pressure} on {mount} and nothing sbh can reclaim there ({reason})"
                 )
+            }
+            Self::RootUnreadable { path, error, next } => {
+                format!("sbh cannot read {path} ({error}) and cleans nothing there. Next: {next}")
             }
             Self::PolicyTransition {
                 transition,

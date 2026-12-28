@@ -126,9 +126,9 @@ macOS-only tests are compiled out here, `#[ignore]` tests are listed.
 <!-- sbh-census:begin -->
 | Target | Tests |
 | --- | --- |
-| `cargo test --lib` (default features, with the TUI) | 6403 |
-| `cargo test --lib --no-default-features --features cli,daemon,sqlite` (lean) | 5394 |
-| `cargo test --bin sbh` | 409 |
+| `cargo test --lib` (default features, with the TUI) | 6410 |
+| `cargo test --lib --no-default-features --features cli,daemon,sqlite` (lean) | 5401 |
+| `cargo test --bin sbh` | 410 |
 | `cargo test --test agent_scratch_cli` | 2 |
 | `cargo test --test build_reference_coverage` | 6 |
 | `cargo test --test cargo_profile_reclaim` | 6 |
@@ -137,7 +137,7 @@ macOS-only tests are compiled out here, `#[ignore]` tests are listed.
 | `cargo test --test cli_exit_codes` | 61 |
 | `cargo test --test compression_activity` | 4 |
 | `cargo test --test compression_discovery` | 4 |
-| `cargo test --test daemon_e2e` | 30 |
+| `cargo test --test daemon_e2e` | 31 |
 | `cargo test --test dashboard_integration_tests` | 31 |
 | `cargo test --test dashboard_pty` | 6 |
 | `cargo test --test decision_plane_e2e` | 7 |
@@ -183,9 +183,9 @@ macOS-only tests are compiled out here, `#[ignore]` tests are listed.
 | `cargo test --test tmpfs_quota_status` | 5 |
 | `cargo test --test update_transaction_lock` | 9 |
 | `cargo test --test walker_result_batch` | 10 |
-| Integration test files (sum of the `--test` rows) | 711 |
+| Integration test files (sum of the `--test` rows) | 712 |
 | E2E shell cases defined in `scripts/e2e_test.sh` | 130 |
-| **Cargo tests on Linux, default features (lib + bin + integration)** | **7523** |
+| **Cargo tests on Linux, default features (lib + bin + integration)** | **7532** |
 <!-- sbh-census:end -->
 
 ### Binary Tests (CLI)

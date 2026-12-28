@@ -797,6 +797,8 @@ pub struct DaemonState {
     /// These records explain a hold; they never provide cleanup authority.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pressure_observation_gaps: Vec<PressureObservationGap>,
+    /// Configured folders the system does not let the daemon read (bd-2ehh).
+    pub unreadable_roots: Vec<UnreadableRoot>,
     pub ballast: BallastState,
     /// Every pool the daemon manages, one record per mount (empty from a
     /// daemon older than this field).
@@ -833,8 +835,8 @@ pub struct DaemonState {
     pub cpu_budget: CpuBudgetState,
     /// Why the whole daemon is idle, when every mount is observe-only or
     /// idle: the dominant per-mount idle reason (`no_root_path_on_device`,
-    /// `scanned_through_another_mount`, `nothing_to_reclaim`,
-    /// `write_failure`). Absent while any mount works.
+    /// `roots_unreadable`, `scanned_through_another_mount`,
+    /// `nothing_to_reclaim`, `write_failure`). Absent while any mount works.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_reason: Option<String>,
     /// The policy engine: mode, how long it has held it, the last fallback
@@ -1340,6 +1342,29 @@ pub struct PressureObservationGap {
     pub query_failures: Vec<String>,
 }
 
+/// A configured folder the system does not let the daemon list. To a scan it
+/// looks empty.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnreadableRoot {
+    /// The folder; for a pattern, the one whose entries it is matched against.
+    pub path: String,
+    /// What the system answered.
+    pub error: String,
+    /// What the operator can do about it.
+    pub next: String,
+}
+
+impl UnreadableRoot {
+    /// One line for the log, `sbh status` and `sbh doctor`.
+    #[must_use]
+    pub fn message(&self) -> String {
+        format!(
+            "cannot read {} ({}): sbh finds and cleans nothing there",
+            self.path, self.error
+        )
+    }
+}
+
 /// Pressure info for a single mount.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MountPressure {
@@ -1563,6 +1588,8 @@ pub struct SelfMonitor {
     mount_snapshot: Vec<MountPressure>,
     /// Missing pressure evidence retained separately from current readings.
     pressure_observation_gaps_snapshot: Vec<PressureObservationGap>,
+    /// Configured folders the daemon cannot read, set when that list changes.
+    unreadable_roots_snapshot: Vec<UnreadableRoot>,
     /// Updated only when the asynchronous quota worker changes lifecycle state.
     tmpfs_quota_snapshot: TmpfsQuotaState,
     /// Latest per-mount controller records, set by the main loop each tick.
@@ -1642,6 +1669,15 @@ impl SelfMonitor {
     /// turning a retained pressure level into a current mount observation.
     pub fn set_pressure_observation_gaps(&mut self, gaps: Vec<PressureObservationGap>) {
         self.pressure_observation_gaps_snapshot = gaps;
+    }
+
+    /// Publish which configured folders the daemon cannot read. A change goes
+    /// out with the next tick instead of the next periodic write.
+    pub fn update_unreadable_roots(&mut self, roots: Vec<UnreadableRoot>) {
+        if self.unreadable_roots_snapshot != roots {
+            self.unreadable_roots_snapshot = roots;
+            self.force_next_write();
+        }
     }
 
     /// Retain independent quota evidence promptly without changing controller
@@ -1875,6 +1911,7 @@ impl SelfMonitor {
             last_stderr_cap: None,
             mount_snapshot: Vec::new(),
             pressure_observation_gaps_snapshot: Vec::new(),
+            unreadable_roots_snapshot: Vec::new(),
             tmpfs_quota_snapshot: TmpfsQuotaState::default(),
             controller_snapshot: Vec::new(),
             rate_snapshot: std::collections::BTreeMap::new(),
@@ -2013,6 +2050,7 @@ impl SelfMonitor {
             // completed quota observation. Copy only when a write is due.
             tmpfs_quotas: self.tmpfs_quota_snapshot.clone(),
             pressure_observation_gaps: self.pressure_observation_gaps_snapshot.clone(),
+            unreadable_roots: self.unreadable_roots_snapshot.clone(),
             ballast: BallastState {
                 available: ballast_available,
                 total: ballast_total,

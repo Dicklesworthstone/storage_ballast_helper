@@ -130,7 +130,8 @@ pub struct Selection {
     pub candidates: Vec<CandidacyScore>,
     /// Target dirs found by discovery.
     pub discovered: usize,
-    /// Why the others were left alone, by reason.
+    /// Why the others were left alone, by reason; `folder_unreadable` counts
+    /// folders that could not be searched at all.
     pub left: BTreeMap<&'static str, usize>,
     /// False when a budget stopped discovery or left a candidate unsurveyed.
     pub complete: bool,
@@ -703,6 +704,9 @@ struct DiscoveryProgress {
     next: Option<PathBuf>,
     deeper_queue: VecDeque<PathBuf>,
     started: bool,
+    /// Folders of this turn the system would not list; the survey takes the
+    /// count.
+    unreadable: usize,
     /// At most the current candidate page; the survey takes these witnesses
     /// with its names and retains only the unfinished tail.
     page_witnesses: HashMap<PathBuf, DiscoveryWitness>,
@@ -900,14 +904,19 @@ impl DiscoveryProgress {
                         self.deeper_queue.push_back(dir);
                         continue;
                     }
-                    if let Ok(listing) = fs::read_dir(&dir) {
-                        self.stack.push(DiscoveryFrame {
+                    match fs::read_dir(&dir) {
+                        Ok(listing) => self.stack.push(DiscoveryFrame {
                             path: dir,
                             identity: current,
                             listing,
                             listing_done: false,
                             subdirs: VecDeque::new(),
-                        });
+                        }),
+                        // Nothing found below it is not nothing there.
+                        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                            self.unreadable += 1;
+                        }
+                        Err(_) => {}
                     }
                 }
                 continue;
@@ -1241,6 +1250,9 @@ fn survey_page(
                 .discovery
                 .discover(root, identity, &excluded, &mut found, limits.discovery);
         witnesses = std::mem::take(&mut progress.discovery.page_witnesses);
+        for _ in 0..std::mem::take(&mut progress.discovery.unreadable) {
+            selection.leave("folder_unreadable");
+        }
         resuming || !selection.complete
     } else {
         selection.complete = !progress.discovery.started;
@@ -4023,6 +4035,32 @@ pub(super) mod tests {
             ]
         );
         assert!(expand_roots(&[temp.path().join("absent-*")]).is_empty());
+    }
+
+    /// A folder that cannot be listed is not an empty one (bd-2ehh). Root is
+    /// let in by every mode, so this proves something only as another user.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_cannot_be_listed_is_counted() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if crate::platform::running_as_root() {
+            return;
+        }
+        let (_temp, root) = scratch_root();
+        let closed = root.join("closed");
+        fs::create_dir(&closed).unwrap();
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o100)).unwrap();
+        let selection = select_in(&root, &MockPlatform::healthy());
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(selection.left.get("folder_unreadable"), Some(&1));
+        assert!(
+            selection
+                .summary(&root)
+                .contains("target dirs=0 nominated=0 (0 B) left: folder_unreadable=1"),
+            "{}",
+            selection.summary(&root)
+        );
     }
 
     #[test]

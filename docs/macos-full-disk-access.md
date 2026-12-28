@@ -5,6 +5,13 @@ by Transparency, Consent, and Control. `sbh` uses a read-only probe against
 `~/Library/Mail/V*/MailData/Envelope Index` to tell whether the running binary
 has Full Disk Access.
 
+External disks need the grant too. Without it macOS answers `Operation not
+permitted` when the background service lists a folder on one, even when the
+service runs as root. The answer is about the program that asks: a command typed
+in a terminal or over SSH uses the rights of that terminal, so `sbh doctor --pal`
+can report `granted` while the service is refused. What the service itself was
+refused is in `sbh status` and `sbh doctor --system` (`reclaim.root_access`).
+
 ## Grant Access
 
 1. Open System Settings.
@@ -12,7 +19,9 @@ has Full Disk Access.
 3. Open Full Disk Access.
 4. Click the plus button and authenticate if macOS asks.
 5. Press Command+Shift+G in the file picker.
-6. Enter `~/.local/bin`.
+6. Enter the folder of the program the service runs. `launchctl print
+   system/com.sbh.daemon | grep program` prints its path for a system service.
+   A user install uses `~/.local/bin`.
 7. Select `sbh`.
 8. Turn `sbh` on in the Full Disk Access list.
 9. Restart the `sbh` launchd service or rerun the command that needed access.
@@ -58,6 +67,10 @@ it logs:
 ```text
 macOS Full Disk Access granted for sbh
 ```
+
+It also tries to list every folder in `scanner.root_paths` and
+`scanner.target_only_roots`. The first refusal is logged and sent as a
+notification with the folder, the system's answer and the program to allow.
 
 ## JSON Automation
 

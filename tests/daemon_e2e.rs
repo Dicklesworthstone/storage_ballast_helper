@@ -899,6 +899,109 @@ fn test_mode_daemon_refuses_to_start_under_a_service_manager() {
     );
 }
 
+/// A configured folder the system does not let the daemon list must not pass
+/// for an empty one (bd-2ehh: a full external disk on a Mac was "nothing to
+/// reclaim" for 26 days). A plain file stands in for it: listing one fails for
+/// root as well, which every mode lets in.
+#[test]
+fn a_folder_the_daemon_cannot_read_is_reported_everywhere() {
+    let dir = two_mount_scratch();
+    let refused = dir.path().join("refused");
+    fs::write(&refused, b"not a folder").unwrap();
+    let mount = dir.path().to_path_buf();
+    // Read-only means no ballast pool: the refused root is all there is.
+    let table = injected_table(&[
+        (&mount, 1_000_000_000_000, 110_000_000_000, true),
+        (Path::new("/"), 1_000_000_000_000, 550_000_000_000, true),
+    ]);
+    let notify = dir.path().join("notify.jsonl");
+    let scenario = ScenarioConfig {
+        root_paths: vec![refused.clone()],
+        notify_file: Some(notify.clone()),
+        ..ScenarioConfig::default()
+    };
+    let mut run = DaemonRun::spawn(dir.path(), &scenario, Some(&table));
+    let state = run
+        .wait_for_state(
+            "the refused folder in state.json",
+            Duration::from_secs(120),
+            |state| {
+                state["mount_controllers"]
+                    .as_array()
+                    .is_some_and(|controllers| {
+                        controllers
+                            .iter()
+                            .any(|c| c["idle_reason"] == "roots_unreadable")
+                    })
+            },
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+    let path = refused.to_string_lossy();
+    assert_eq!(state["unreadable_roots"][0]["path"], path.as_ref());
+    let controller = state["mount_controllers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["mount"] == mount.to_string_lossy().as_ref())
+        .unwrap();
+    assert_eq!(controller["state"], "observe_only", "{controller}");
+    assert_eq!(controller["reclaim_capability"], "none", "{controller}");
+
+    let cli = |args: &[&str]| {
+        let output = Command::new(common::sbh_bin_path())
+            .arg("--config")
+            .arg(&run.config_path)
+            .args(args)
+            .env("SBH_TEST_MODE", "1")
+            .env_remove("XPC_SERVICE_NAME")
+            .env("SBH_TEST_FS_STATS", &table)
+            .env("SBH_OUTPUT_FORMAT", "human")
+            .output()
+            .expect("run sbh");
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    let human = cli(&["status"]);
+    assert!(
+        human.contains(&format!("WARNING: the daemon cannot read {path}")),
+        "{human}"
+    );
+    let report: Value = serde_json::from_str(cli(&["--json", "status"]).trim()).unwrap();
+    assert_eq!(
+        report["daemon"]["unreadable_roots"][0]["path"],
+        path.as_ref()
+    );
+    let report: Value =
+        serde_json::from_str(cli(&["--json", "doctor", "--system"]).trim()).unwrap();
+    assert!(
+        report["system"]["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|check| check["id"] == "reclaim.root_access"
+                && check["status"] == "FAIL"
+                && check["message"]
+                    .as_str()
+                    .is_some_and(|message| message.contains(path.as_ref()))),
+        "{report}"
+    );
+
+    run.wait_until("both notifications", Duration::from_secs(30), |_| {
+        let sent = fs::read_to_string(&notify).unwrap_or_default();
+        sent.contains("\"root_unreadable\"") && sent.contains("idle_reason=roots_unreadable")
+    })
+    .unwrap_or_else(|e| panic!("{e}"));
+    let stderr = run.stderr();
+    assert_eq!(
+        run.stderr_count(&format!("[SBH-DAEMON] cannot read {path}")),
+        1,
+        "said once: {stderr}"
+    );
+    assert!(!stderr.contains("nothing_to_reclaim"), "{stderr}");
+    let status = run.stop();
+    assert!(status.success(), "{status}");
+    assert_log_conforms(&dir.path().join("data"));
+}
+
 /// The operator-host layout on a single-filesystem runner: `/` is Orange
 /// with no root, no pool (read-only) and nothing sbh can act on, while the
 /// fixture mount is Green with a configured root. The v0.5.1 daemon backed

@@ -42,6 +42,8 @@ pub mod rch_staging;
 #[cfg(feature = "daemon")]
 mod recovery_probe;
 #[cfg(feature = "daemon")]
+mod root_access;
+#[cfg(feature = "daemon")]
 pub mod scan_now;
 pub mod self_monitor;
 pub mod service;
