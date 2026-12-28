@@ -119,12 +119,16 @@ fn resolve_via_parent(absolute: &Path) -> Option<PathBuf> {
     let name = absolute.file_name()?;
     let candidate = resolve_ancestor_cached(parent).join(name);
 
-    match std::fs::symlink_metadata(&candidate) {
+    // Not `symlink_metadata`: that asks the server of a network disk mounted
+    // here, and a dead one never answers. The kernel itself knows whether a
+    // mount point is a link, so one `protected_paths` entry for such a disk no
+    // longer stops every scan (bd-ihu7).
+    match std::fs::read_link(&candidate) {
         // The leaf itself is a link: only a full canonicalize is correct.
-        Ok(meta) if meta.file_type().is_symlink() => None,
+        Ok(_) => None,
         // Exists and is not a link, or does not exist yet. Both match the
         // uncached behaviour, since the parent is already canonical.
-        _ => Some(candidate),
+        Err(_) => Some(candidate),
     }
 }
 

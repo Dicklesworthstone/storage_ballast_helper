@@ -38,6 +38,10 @@ Versions with published GitHub Release assets are marked **[release]**. Versions
   and FUSE disks, except where a watched folder lies on one. It names those it
   did not ask, in the JSON output as `pressure.not_asked`. A dead disk also no
   longer ends the daemon's reports about the largest folders.
+- **Protecting a dead disk no longer stops all cleaning** (bd-ihu7). With
+  `/mnt/share/*` in `scanner.protected_paths`, every scan asked that disk
+  whether it is a link, and hung if it was dead. The kernel knows the answer. A
+  protected or excluded folder further down on a dead disk still hangs the scan.
 
 ## v0.9.13 **[release]**
 
