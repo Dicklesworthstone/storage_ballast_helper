@@ -5,6 +5,7 @@
 
 use std::ffi::OsString;
 use std::fs;
+use std::io::Read;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::symlink;
 use std::os::unix::process::CommandExt;
@@ -86,13 +87,19 @@ fn public_maps_query_never_silently_omits_live_byte_named_executables() {
                 // the applet name from the executable path, cannot decode
                 // these names, prints its usage and exits at once.
                 .arg0("sh")
-                .args(["-c", "read line"])
+                .args(["-c", "echo; read line"])
                 .stdin(Stdio::piped())
-                .stdout(Stdio::null())
+                .stdout(Stdio::piped())
                 .stderr(Stdio::null())
                 .spawn()
                 .unwrap(),
         );
+        // `spawn` returns before the kernel has mapped the new program, so its
+        // maps can still lack it (111 of 12,000 starts). A shell that has
+        // written something is mapped.
+        let mut started = [0];
+        let output = child.0.stdout.as_mut().unwrap();
+        output.read_exact(&mut started).unwrap();
         assert!(child.0.try_wait().unwrap().is_none());
         let pid = i32::try_from(child.0.id()).unwrap();
         let proc = PathBuf::from(format!("/proc/{pid}"));
