@@ -12,13 +12,14 @@ use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use crate::core::config::ScoringConfig;
+use crate::monitor::pid::PressureLevel;
 use crate::platform::cleanup_catalog::{CleanupConfidence, CleanupRule, ReclaimCommand};
 use crate::platform::types::{SacredPath, SacredPathSource};
 use crate::platform::{linux, macos};
 use crate::scanner::patterns::{
     ArtifactCategory, ArtifactClassification, StructuralSignals, is_cargo_cache_store,
-    is_cargo_registry_internal_path, is_obvious_build_artifact_basename, is_uv_cache_internal_path,
-    within_protected_swiftpm_store,
+    is_cargo_registry_internal_path, is_obvious_build_artifact_basename, is_tmp_like_path,
+    is_uv_cache_internal_path, within_protected_swiftpm_store,
 };
 use crate::scanner::protection::{
     SacredOverlap, SacredOverlapKind, StowawayScanConfig, find_sacred_overlaps_with_config,
@@ -503,6 +504,8 @@ pub struct ScoringEngine {
     /// Whether this engine scores a Green or Yellow daemon pass; see
     /// [`Self::set_maintenance_pass`]. Off for every other caller.
     maintenance_pass: bool,
+    /// The disk level of the daemon pass; see [`Self::set_pass_level`].
+    pass_level: PressureLevel,
     /// Include the detailed contributions and summary used by decision records.
     emit_evidence_ledger: bool,
     /// Regret calibration factor per category key (`{:?}` of the
@@ -528,6 +531,30 @@ impl ScoringEngine {
     /// urgency: a freshly pressured mount's controller urgency starts low.
     pub fn set_maintenance_pass(&mut self, maintenance: bool) {
         self.maintenance_pass = maintenance;
+    }
+
+    /// Tell the engine the disk level of the daemon pass it scores. Green and
+    /// Yellow make it a maintenance pass (see [`Self::set_maintenance_pass`]);
+    /// from Orange on, build output in temp storage goes sooner (see
+    /// [`TEMP_FAST_TRACK_IDLE_MINUTES`]). Every other caller has neither.
+    pub fn set_pass_level(&mut self, level: PressureLevel) {
+        self.set_maintenance_pass(level < PressureLevel::Orange);
+        self.pass_level = level;
+    }
+
+    /// Whether the minimum age holds this candidate back. The temp fast-track
+    /// lifts this one rule and nothing else: the score and every longer idle
+    /// rule go by the real idle time.
+    fn too_young(&self, input: &CandidateInput) -> bool {
+        input.age < self.min_file_age
+            && !temp_fast_track_applies(
+                input.age,
+                self.min_file_age,
+                self.pass_level,
+                &input.path,
+                &input.classification,
+                || candidate_arrival_age(&input.path),
+            )
     }
 
     /// Apply sbh's own deletion history of warm caches (see
@@ -575,6 +602,7 @@ impl ScoringEngine {
                 scoring.definite_floor_maintenance_idle_hours,
             ),
             maintenance_pass: false,
+            pass_level: PressureLevel::Green,
             emit_evidence_ledger: true,
             category_calibration: HashMap::new(),
             suspended_categories: HashSet::new(),
@@ -911,6 +939,16 @@ impl ScoringEngine {
                     self.definite_floor_maintenance_idle.as_secs() / 3600
                 );
             }
+            // The veto let it pass although it is younger, see `too_young`.
+            if input.age < self.min_file_age {
+                let _ = write!(
+                    ledger.summary,
+                    "{TEMP_FAST_TRACK_NOTE}idle {}s instead of {}m in temp storage at {:?}",
+                    input.age.as_secs(),
+                    self.min_file_age.as_secs() / 60,
+                    self.pass_level
+                );
+            }
             ledger
         } else {
             EvidenceLedger::default()
@@ -1047,7 +1085,7 @@ impl ScoringEngine {
                 "protected bundle/project extension .{extension}"
             )));
         }
-        if input.age < self.min_file_age {
+        if self.too_young(input) {
             return Some(Cow::Owned(format!(
                 "age {}s below minimum {}s",
                 input.age.as_secs(),
@@ -1969,6 +2007,66 @@ pub(crate) fn candidate_arrival_age(path: &Path) -> Option<Duration> {
     #[cfg(test)]
     let now = now + Duration::from_hours(HOURS_AHEAD.get());
     Some(now.duration_since(arrived).unwrap_or(Duration::ZERO))
+}
+
+/// Minutes without a write after which build output in temporary storage may go
+/// at Orange and Red, sooner than `scanner.min_file_age_minutes`.
+///
+/// With 2, 41 of 215 cargo target folders of 50 MB or more were rebuilt within
+/// half an hour, 19 of them within 200 seconds: sbh had hit somebody between
+/// two build steps (bd-ldet).
+pub const TEMP_FAST_TRACK_IDLE_MINUTES: u64 = 10;
+/// The same at Critical, where disk safety comes first.
+pub const TEMP_FAST_TRACK_CRITICAL_IDLE_MINUTES: u64 = 2;
+/// Marks a verdict on a temp folder that did not have to reach the minimum age,
+/// in the summary of its decision record.
+pub const TEMP_FAST_TRACK_NOTE: &str = "; temp_fast_track=";
+
+/// Whether a candidate idle for less than the minimum age may go all the same:
+/// build output or scratch in temporary storage, on a disk at Orange or worse.
+/// The executor's open-file check is the real safety net for a running build;
+/// the minimum age is a second guard, too slow for a disk that is nearly full.
+///
+/// It shortens the wait for an old tree whose contents were recently touched,
+/// not for a tree that has just arrived. JE's policy (bd-macg, 2026-10-14): a
+/// candidate whose root arrived less than the minimum age ago has to wait. On
+/// fmd a JE-approved copy of idle tmpfs scratch into /data/tmp was deleted five
+/// minutes after the copy, and hz2 lost a 1.9 GB copied `node_modules` the same
+/// way. `arrival` is asked last; an unknown arrival means waiting.
+fn temp_fast_track_applies(
+    idle: Duration,
+    min_file_age: Duration,
+    level: PressureLevel,
+    path: &Path,
+    classification: &ArtifactClassification,
+    arrival: impl FnOnce() -> Option<Duration>,
+) -> bool {
+    let idle_minutes = match level {
+        PressureLevel::Green | PressureLevel::Yellow => return false,
+        PressureLevel::Orange | PressureLevel::Red => TEMP_FAST_TRACK_IDLE_MINUTES,
+        PressureLevel::Critical => TEMP_FAST_TRACK_CRITICAL_IDLE_MINUTES,
+    };
+    // A cache proves "regenerable", not "abandoned". Fast-tracking one gave a
+    // live cargo home's stores, minutes old and being compiled from, the
+    // minimum age: first the CACHEDIR.TAG'd registry/ and git/ (bd-d1kt), then,
+    // in a real-build proof on macOS, a default ~/.cargo's registry/src, 174 s
+    // old, under the running build. `node_modules` and Python caches in temp
+    // storage can belong to a running program. A whole cargo home classifies
+    // as a temp directory, so it is left out by name.
+    let category = matches!(
+        classification.category,
+        ArtifactCategory::RustTarget
+            | ArtifactCategory::BuildOutput
+            | ArtifactCategory::AgentWorkspace
+            | ArtifactCategory::TempDir
+    ) && !matches!(
+        classification.pattern_name.as_ref(),
+        "cargo-home-prefix" | "tmp-cargo-home" | "rch-cargo-home" | "dot-cargo-prefix"
+    );
+    category
+        && idle >= Duration::from_mins(idle_minutes)
+        && is_tmp_like_path(path)
+        && arrival().is_some_and(|arrived| arrived >= min_file_age)
 }
 
 /// Whether a folder shows only what npm publishes around the built code:
@@ -4349,6 +4447,135 @@ mod tests {
         let score = engine.score_candidate(&fresh, 0.93);
         assert!(score.vetoed, "{:?}", score.veto_reason);
         assert!(!score.decision.posterior_floor_applied);
+    }
+
+    /// Which folders may go before the minimum age, at which level and after
+    /// how long without a write (bd-ldet).
+    #[test]
+    fn the_temp_fast_track_covers_build_output_in_temp_storage_only() {
+        use crate::monitor::pid::PressureLevel::{Critical, Green, Orange, Red, Yellow};
+        use ArtifactCategory::{
+            AgentWorkspace, BuildOutput, CacheDir, GoCache, NodeModules, PythonCache, RustTarget,
+            TempDir, Unknown,
+        };
+        const NEVER: [Option<u64>; 5] = [None; 5];
+        // Seconds without a write from which it applies, per level.
+        const APPLIES: [Option<u64>; 5] = [None, None, Some(600), Some(600), Some(120)];
+        let old = Some(Duration::from_hours(48));
+        let opaque = "opaque-cargo-target";
+        let cases = [
+            ("/tmp/green-ft", "agent-ft-suffix", AgentWorkspace, APPLIES),
+            ("/data/tmp/job/target", "target", RustTarget, APPLIES),
+            ("/var/tmp/job/dist", "dist", BuildOutput, APPLIES),
+            ("/private/tmp/x", "mktemp-scratch", TempDir, APPLIES),
+            // macOS scanner roots spell /var/tmp this way.
+            ("/private/var/tmp/a-ft", "a", AgentWorkspace, APPLIES),
+            ("/private/var/tmpx/a-ft", "a", AgentWorkspace, NEVER),
+            ("/private/var/db/a-ft", "a", AgentWorkspace, NEVER),
+            ("/tmp/job/.rch-target", opaque, RustTarget, APPLIES),
+            // Outside temp storage nothing, rch's own target dirs included.
+            ("/data/projects/a/.rch-target", opaque, RustTarget, NEVER),
+            ("/data/projects/a/target", "target", RustTarget, NEVER),
+            ("/data/projects/a-ft", "a", AgentWorkspace, NEVER),
+            // Caches and dependencies can be in use without being written to:
+            // the registry under a running build was 174 s old (bd-d1kt).
+            ("/data/tmp/c/registry", "cachedir", CacheDir, NEVER),
+            ("/data/tmp/job/go-build", "go-build", GoCache, NEVER),
+            ("/tmp/node_modules", "node-modules", NodeModules, NEVER),
+            ("/tmp/__pycache__", "python-pycache", PythonCache, NEVER),
+            ("/tmp/whatever", "whatever", Unknown, NEVER),
+            // Whole cargo homes classify as temp directories.
+            ("/data/tmp/h1", "cargo-home-prefix", TempDir, NEVER),
+            ("/data/tmp/h2", "tmp-cargo-home", TempDir, NEVER),
+            ("/tmp/h3", "rch-cargo-home", TempDir, NEVER),
+            ("/tmp/h4", "dot-cargo-prefix", TempDir, NEVER),
+        ];
+        for (path, pattern, category, limits) in cases {
+            let class = ArtifactClassification {
+                pattern_name: Cow::Borrowed(pattern),
+                ..classification(0.9, category)
+            };
+            let applies = |seconds, level, arrival| {
+                super::temp_fast_track_applies(
+                    Duration::from_secs(seconds),
+                    Duration::from_mins(30),
+                    level,
+                    Path::new(path),
+                    &class,
+                    || arrival,
+                )
+            };
+            for (level, limit) in [Green, Yellow, Orange, Red, Critical]
+                .into_iter()
+                .zip(limits)
+            {
+                for seconds in [30, 119, 120, 599, 600, 1799] {
+                    let want = limit.is_some_and(|limit| seconds >= limit);
+                    let got = applies(seconds, level, old);
+                    assert_eq!(got, want, "{path} idle {seconds}s at {level:?}");
+                    // A tree that has just arrived waits, and so does one
+                    // whose arrival nobody can tell (bd-macg).
+                    for arrival in [None, Some(Duration::from_secs(1799))] {
+                        let got = applies(seconds, level, arrival);
+                        assert!(!got, "{path} arrived {arrival:?} ago at {level:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The shortcut lifts the minimum age and nothing else, and the verdict
+    /// shows the real idle time: `age_secs` said 1800 even when the folder had
+    /// been written to two minutes earlier (bd-ldet).
+    #[test]
+    fn a_fast_tracked_folder_keeps_its_real_idle_time() {
+        use crate::monitor::pid::PressureLevel::{Critical, Green, Orange, Red};
+        let tmp = tempfile::tempdir_in("/tmp").unwrap();
+        let mut input = stale_definite_target(tmp.path().join("target").to_str().unwrap());
+        std::fs::create_dir(&input.path).unwrap();
+        let mut score = |minutes, level| {
+            let mut engine = default_engine();
+            engine.set_pass_level(level);
+            input.age = Duration::from_mins(minutes);
+            let score = engine.score_candidate(&input, 0.75);
+            assert_eq!(score.age, input.age, "{minutes} min at {level:?}");
+            score
+        };
+
+        HOURS_AHEAD.set(1);
+        for (minutes, level) in [(12, Orange), (12, Red), (3, Critical)] {
+            let short = score(minutes, level);
+            assert!(!short.vetoed, "{:?}", short.veto_reason);
+            assert_eq!(short.decision.action, DecisionAction::Delete);
+            // Scored by its real idle time: a folder without clear proof does
+            // not go sooner because it counted as half an hour old.
+            assert!(short.factors.age.abs() < f64::EPSILON, "{level:?}");
+            let note = format!(
+                "{}idle {}s instead of 30m in temp storage at {level:?}",
+                super::TEMP_FAST_TRACK_NOTE,
+                minutes * 60
+            );
+            assert!(
+                short.ledger.summary.ends_with(&note),
+                "{}",
+                short.ledger.summary
+            );
+            let full = score(30, level);
+            assert!((full.factors.age - 0.20).abs() < f64::EPSILON, "{level:?}");
+            assert!(!full.ledger.summary.contains(super::TEMP_FAST_TRACK_NOTE));
+        }
+        let held = |score: super::CandidacyScore, seconds: u64| {
+            let want = format!("age {seconds}s below minimum 1800s");
+            assert_eq!(score.veto_reason.as_deref(), Some(want.as_str()));
+        };
+        held(score(9, Orange), 540);
+        held(score(9, Red), 540);
+        held(score(1, Critical), 60);
+        held(score(29, Green), 1740);
+        // The folder itself is only seconds old.
+        HOURS_AHEAD.set(0);
+        held(score(12, Red), 720);
+        held(score(3, Critical), 180);
     }
 
     /// bd-i9uh: at Green (urgency 0.0) trj decided DELETE on a 76 GB shared

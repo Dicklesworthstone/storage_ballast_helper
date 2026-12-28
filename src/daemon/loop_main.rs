@@ -151,7 +151,7 @@ use crate::scanner::regret::{
 };
 use crate::scanner::scoring::{
     ActiveReferenceSummary, ArtifactCertainty, CACHE_REDELETION_MEMORY, CandidacyScore,
-    ScoringEngine, cache_redeletion_counts, candidate_arrival_age, is_warm_cache,
+    ScoringEngine, cache_redeletion_counts, is_warm_cache,
 };
 use crate::scanner::walker::{
     ActiveReferenceIndex, ActiveReferenceScanConfig, Below, DirectoryWalker, FsIdentity, TreeAge,
@@ -222,8 +222,6 @@ const SWAP_THRASH_USED_PCT_THRESHOLD: f64 = 70.0;
 /// Minimum free RAM for high swap use to indicate thrash (anomalous paging
 /// despite ample memory). Per README: "at least 8 GiB of RAM remains free".
 const SWAP_THRASH_MIN_AVAILABLE_RAM_BYTES: u64 = 8 * 1024 * 1024 * 1024;
-/// Even under high pressure, avoid deleting extremely fresh temp artifacts.
-const TEMP_FAST_TRACK_MIN_OBSERVED_AGE: Duration = Duration::from_mins(2);
 /// Recheck macOS Full Disk Access grants without adding pressure-loop noise.
 const FULL_DISK_ACCESS_RECHECK_INTERVAL: Duration = Duration::from_mins(5);
 /// A blocked refresh cannot leave an old grant recorded as current forever.
@@ -4439,13 +4437,7 @@ fn measure_nominated_directory(
     // A complete classification or earlier shallow sample may have seen a
     // newer member than this bounded probe. Keep the youngest observed age.
     if let Some(newest) = probe.newest_mtime {
-        input.age = input.age.min(adjusted_candidate_age(
-            newest.elapsed().unwrap_or(Duration::ZERO),
-            scanner.min_file_age_minutes,
-            request.pressure_level,
-            &input.path,
-            &input.classification,
-        ));
+        input.age = input.age.min(newest.elapsed().unwrap_or(Duration::ZERO));
     }
     Some(probe.complete)
 }
@@ -5373,194 +5365,6 @@ fn is_swap_thrash_risk_inner(memory: &MemoryInfo, zram_backed: bool) -> bool {
 /// Check if swap is backed by zram (compressed memory, not disk).
 fn is_swap_zram_backed() -> bool {
     std::path::Path::new("/sys/block/zram0").exists()
-}
-
-fn normalized_path(path: &Path) -> Cow<'_, str> {
-    let raw = path.to_string_lossy();
-    if std::path::MAIN_SEPARATOR == '\\' {
-        Cow::Owned(raw.replace('\\', "/"))
-    } else {
-        raw
-    }
-}
-
-fn is_tmp_like_path(path: &Path) -> bool {
-    let normalized = normalized_path(path);
-    let text = normalized.as_ref();
-    text == "/tmp"
-        || text.starts_with("/tmp/")
-        || text == "/var/tmp"
-        || text.starts_with("/var/tmp/")
-        || text == "/data/tmp"
-        || text.starts_with("/data/tmp/")
-        || text == "/private/tmp"
-        || text.starts_with("/private/tmp/")
-        // macOS's resolved spelling of /var/tmp, used by its scanner roots.
-        || text == "/private/var/tmp"
-        || text.starts_with("/private/var/tmp/")
-        || crate::scanner::patterns::is_darwin_user_temp_path(path)
-}
-
-/// rch's bare in-tree target dirs (`.rch-target/`, `rch-target/`, plus
-/// underscore variants) are reliably reclaimable build caches that rch
-/// regenerates from scratch on the next dispatch. Under Orange/Red
-/// pressure they should bypass the tmp-only path gate so a 100%-full
-/// project mount can self-heal — the open-file check in the executor
-/// remains the real safety net for in-flight builds.
-fn is_named_in_tree_rch_target(classification: &ArtifactClassification) -> bool {
-    matches!(
-        classification.pattern_name.as_ref(),
-        "rch-target-bare-dot"
-            | "rch-target-bare-dot-underscore"
-            | "rch-target-bare-hyphen"
-            | "rch-target-bare-underscore"
-    )
-}
-
-/// Patterns that name a whole cargo home; they classify as temp directories.
-fn is_cargo_home_pattern(classification: &ArtifactClassification) -> bool {
-    matches!(
-        classification.pattern_name.as_ref(),
-        "cargo-home-prefix" | "tmp-cargo-home" | "rch-cargo-home" | "dot-cargo-prefix"
-    )
-}
-
-fn should_fast_track_temp_age(
-    pressure_level: PressureLevel,
-    path: &Path,
-    classification: &ArtifactClassification,
-) -> bool {
-    if pressure_level < PressureLevel::Orange {
-        return false;
-    }
-    if classification.category == ArtifactCategory::Unknown {
-        return false;
-    }
-    // A cache proves "regenerable", not "abandoned". Fast-tracking one gave
-    // a live cargo home's stores, minutes old and being compiled from, the
-    // configured minimum age: first the CACHEDIR.TAG'd registry/ and git/
-    // (bd-d1kt), then, in a real-build proof on macOS, a default ~/.cargo's
-    // registry/src classified as an opaque cargo cache, 174 s old, deleted at
-    // "age 300 s" under the running build. No cache of any kind, and no cargo
-    // home by name, is fast-tracked.
-    if matches!(
-        classification.category,
-        ArtifactCategory::CacheDir | ArtifactCategory::GoCache
-    ) || is_cargo_home_pattern(classification)
-    {
-        return false;
-    }
-    // Restrict fast-track to tmp-like roots, with one carved-out exception:
-    // explicit bare in-tree rch target dirs (see `is_named_in_tree_rch_target`).
-    if !is_tmp_like_path(path) && !is_named_in_tree_rch_target(classification) {
-        return false;
-    }
-
-    // Never fast-track broad ecosystem caches by category alone.
-    // These are common in /tmp but can also include active dependency trees.
-    if matches!(
-        classification.category,
-        ArtifactCategory::NodeModules | ArtifactCategory::PythonCache
-    ) {
-        return false;
-    }
-
-    // Under Orange+ pressure, fast-track all classified build artifacts in
-    // tmp-like paths. The open-file check in the executor is the real safety
-    // net for in-progress builds; the age floor is a secondary guard that
-    // causes unnecessary delays when disk is critically low.
-    if matches!(
-        classification.category,
-        ArtifactCategory::RustTarget
-            | ArtifactCategory::BuildOutput
-            | ArtifactCategory::CacheDir
-            | ArtifactCategory::GoCache
-            | ArtifactCategory::AgentWorkspace
-            | ArtifactCategory::TempDir
-    ) {
-        return true;
-    }
-
-    if classification.name_confidence >= 0.85 {
-        return true;
-    }
-
-    matches!(
-        classification.pattern_name.as_ref(),
-        "cargo-target-prefix"
-            | "target-suffix"
-            | "dot-target-prefix"
-            | "underscore-target-prefix"
-            | "frankenterm-prefix"
-            | "cargo-home-prefix"
-            | "dot-cargo-prefix"
-            | "agent-ft-suffix"
-            | "tmp-cargo-home"
-            | "rch-cargo-home"
-            | "tmp-codex"
-            | "tmp-pijs"
-            | "tmp-ext"
-            | "pi-agent"
-            | "pi-target"
-            | "pi-opus"
-            | "cass-target"
-            | "br-build"
-            | "rch-target-underscore"
-            | "rch-target-dot"
-            | "rch-target-hyphen"
-            | "rch-target-bare-dot"
-            | "rch-target-bare-dot-underscore"
-            | "rch-target-bare-hyphen"
-            | "rch-target-bare-underscore"
-            | "target-codex"
-    )
-}
-
-fn adjusted_candidate_age(
-    observed_age: Duration,
-    min_file_age_minutes: u64,
-    pressure_level: PressureLevel,
-    path: &Path,
-    classification: &ArtifactClassification,
-) -> Duration {
-    adjusted_candidate_age_after_arrival(
-        observed_age,
-        min_file_age_minutes,
-        pressure_level,
-        path,
-        classification,
-        || candidate_arrival_age(path),
-    )
-}
-
-/// The fast-track shortens the wait for an old tree whose contents were
-/// recently touched, not for a tree that has just arrived. JE's policy
-/// (bd-macg, 2026-10-14): a candidate whose root arrived less than the
-/// minimum age ago keeps its real age. On fmd a JE-approved copy of idle
-/// tmpfs scratch into /data/tmp was deleted five minutes after the copy,
-/// recorded at the 600 s minimum, and hz2 lost a 1.9 GB copied
-/// `node_modules` the same way. `arrival` is asked only when the fast-track
-/// would apply; an unknown arrival keeps the real age.
-fn adjusted_candidate_age_after_arrival(
-    observed_age: Duration,
-    min_file_age_minutes: u64,
-    pressure_level: PressureLevel,
-    path: &Path,
-    classification: &ArtifactClassification,
-    arrival: impl FnOnce() -> Option<Duration>,
-) -> Duration {
-    if !should_fast_track_temp_age(pressure_level, path, classification) {
-        return observed_age;
-    }
-    if observed_age < TEMP_FAST_TRACK_MIN_OBSERVED_AGE {
-        return observed_age;
-    }
-
-    let min_age = Duration::from_secs(min_file_age_minutes.saturating_mul(60));
-    if arrival().is_none_or(|arrived| arrived < min_age) {
-        return observed_age;
-    }
-    observed_age.max(min_age)
 }
 
 fn push_unique_path(paths: &mut Vec<PathBuf>, candidate: PathBuf) {
@@ -17515,13 +17319,7 @@ fn replay_indexed_record(
     let mut input = CandidateInput {
         path: path.clone(),
         size_bytes: size_estimate,
-        age: adjusted_candidate_age(
-            age,
-            scanner_config.min_file_age_minutes,
-            request.pressure_level,
-            path,
-            &classification,
-        ),
+        age,
         classification,
         signals,
         active_references: ActiveReferenceSummary::default(),
@@ -18810,10 +18608,9 @@ fn scanner_thread_main(
         let cache_redeletions = regret.cache_redeletions(SystemTime::now());
         engine.set_cache_redeletions(cache_redeletions.clone());
         // A Green or Yellow pass waits for half-day-idle definite candidates
-        // (bd-i9uh), on all three engines, like the regret view.
-        let maintenance_pass =
-            matches!(request_level, PressureLevel::Green | PressureLevel::Yellow);
-        engine.set_maintenance_pass(maintenance_pass);
+        // (bd-i9uh), and from Orange on temp folders go sooner (bd-ldet): on
+        // all three engines, like the regret view.
+        engine.set_pass_level(request_level);
 
         // If no paths to scan, skip.
         if request.paths.is_empty() {
@@ -19135,7 +18932,7 @@ fn scanner_thread_main(
                 );
                 replay_engine.set_regret(regret_view.0.clone(), regret_view.1.clone());
                 replay_engine.set_cache_redeletions(cache_redeletions.clone());
-                replay_engine.set_maintenance_pass(maintenance_pass);
+                replay_engine.set_pass_level(request_level);
                 for record in &records {
                     heartbeat.beat();
                     if shutdown.load(Ordering::Relaxed) {
@@ -19333,7 +19130,7 @@ fn scanner_thread_main(
             );
             prescan_engine.set_regret(regret_view.0.clone(), regret_view.1.clone());
             prescan_engine.set_cache_redeletions(cache_redeletions.clone());
-            prescan_engine.set_maintenance_pass(maintenance_pass);
+            prescan_engine.set_pass_level(request_level);
             let mut admission =
                 PrescanAdmission::new(&request, &current_scanner_config, &other_disks);
             // A catalog root is one unit under its rule's own minimum age, so
@@ -19575,13 +19372,7 @@ fn scanner_thread_main(
                             let mut input = crate::scanner::scoring::CandidateInput {
                                 path: candidate_path.clone(),
                                 size_bytes: size,
-                                age: adjusted_candidate_age(
-                                    age,
-                                    current_scanner_config.min_file_age_minutes,
-                                    request.pressure_level,
-                                    &candidate_path,
-                                    &candidate_class,
-                                ),
+                                age,
                                 classification: candidate_class,
                                 signals: candidate_signals,
                                 active_references: ActiveReferenceSummary::default(),
@@ -20401,13 +20192,7 @@ fn scanner_thread_main(
             let mut input = crate::scanner::scoring::CandidateInput {
                 path: entry.path.clone(), // Clone needed for input
                 size_bytes: entry.metadata.content_size_bytes,
-                age: adjusted_candidate_age(
-                    age,
-                    current_scanner_config.min_file_age_minutes,
-                    request.pressure_level,
-                    &entry.path,
-                    &classification,
-                ),
+                age,
                 classification,
                 signals: entry.structural_signals,
                 active_references: ActiveReferenceSummary::default(),
@@ -45536,7 +45321,7 @@ mod tests {
     /// when it runs from `/data/projects`, so the same test passed on one
     /// worker and failed every time on the next (#31).
     fn temp_root_scratch_dir() -> tempfile::TempDir {
-        if is_tmp_like_path(&std::env::temp_dir()) {
+        if crate::scanner::patterns::is_tmp_like_path(&std::env::temp_dir()) {
             tempfile::tempdir().unwrap()
         } else {
             tempfile::tempdir_in("/tmp").unwrap()
@@ -64014,396 +63799,6 @@ cat plan.json
         assert!(score.vetoed);
         assert_eq!(score.decision.action, DecisionAction::Keep);
         assert_eq!(score.veto_reason.as_deref(), Some(gap));
-    }
-
-    #[test]
-    fn temp_artifact_age_fast_track_applies_under_red_pressure() {
-        let classification = ArtifactClassification {
-            pattern_name: "agent-ft-suffix".into(),
-            category: ArtifactCategory::AgentWorkspace,
-            name_confidence: 0.90,
-            structural_confidence: 0.70,
-            combined_confidence: 0.84,
-        };
-        let adjusted = adjusted_candidate_age_after_arrival(
-            Duration::from_mins(5),
-            30,
-            PressureLevel::Red,
-            Path::new("/tmp/green-ft"),
-            &classification,
-            || Some(Duration::from_hours(48)),
-        );
-        assert_eq!(adjusted, Duration::from_mins(30));
-    }
-
-    /// macOS scanner roots spell /var/tmp as /private/var/tmp. That spelling
-    /// is a temp root for the age fast-track too; a sibling path is not.
-    #[test]
-    fn macos_private_var_tmp_is_a_temp_root_for_the_age_fast_track() {
-        let classification = ArtifactClassification {
-            pattern_name: "agent-ft-suffix".into(),
-            category: ArtifactCategory::AgentWorkspace,
-            name_confidence: 0.90,
-            structural_confidence: 0.70,
-            combined_confidence: 0.84,
-        };
-        for (path, want) in [
-            ("/private/var/tmp/green-ft", Duration::from_mins(30)),
-            ("/var/tmp/green-ft", Duration::from_mins(30)),
-            ("/private/var/tmpx/green-ft", Duration::from_mins(5)),
-            ("/private/var/db/green-ft", Duration::from_mins(5)),
-        ] {
-            let adjusted = adjusted_candidate_age_after_arrival(
-                Duration::from_mins(5),
-                30,
-                PressureLevel::Red,
-                Path::new(path),
-                &classification,
-                || Some(Duration::from_hours(48)),
-            );
-            assert_eq!(adjusted, want, "{path}");
-        }
-    }
-
-    /// bd-macg (JE's policy, 2026-10-14): a tree that arrived less than the
-    /// minimum age ago keeps its real age under pressure. fmd deleted a fresh
-    /// copy of relocated scratch five minutes after it was made, recorded at
-    /// the 600 s minimum. An old tree with fresh contents is still
-    /// fast-tracked, and an unknown arrival keeps the real age.
-    #[test]
-    fn a_tree_that_just_arrived_is_not_age_fast_tracked() {
-        let scratch = ArtifactClassification {
-            pattern_name: "mktemp-scratch".into(),
-            category: ArtifactCategory::TempDir,
-            name_confidence: 0.90,
-            structural_confidence: 0.70,
-            combined_confidence: 0.84,
-        };
-        let path = Path::new("/data/tmp/tmpfs-relocated-20261014/tmp/x/tmp.B9bB76Il49");
-        let adjusted = |arrival: Option<Duration>| {
-            adjusted_candidate_age_after_arrival(
-                Duration::from_mins(5),
-                10,
-                PressureLevel::Orange,
-                path,
-                &scratch,
-                || arrival,
-            )
-        };
-        assert_eq!(
-            adjusted(Some(Duration::from_mins(5))),
-            Duration::from_mins(5)
-        );
-        assert_eq!(adjusted(None), Duration::from_mins(5));
-        assert_eq!(
-            adjusted(Some(Duration::from_hours(48))),
-            Duration::from_mins(10)
-        );
-
-        // A directory created just now has just arrived.
-        let fresh = tempfile::tempdir().unwrap();
-        let arrived = candidate_arrival_age(fresh.path()).unwrap();
-        assert!(arrived < Duration::from_mins(1), "{arrived:?}");
-        assert!(candidate_arrival_age(&fresh.path().join("missing")).is_none());
-    }
-
-    /// bd-d1kt: on hz2 at Red, the registry/ and git/ of a cargo home that a
-    /// running `cargo test` was compiling from were 5 and 8 minutes old,
-    /// recorded as 1800 s and deleted. A CACHEDIR.TAG says a directory is
-    /// regenerable, not that it is abandoned: it must be its real age.
-    #[test]
-    fn no_cache_or_cargo_home_is_age_fast_tracked() {
-        let class = |pattern_name: &'static str, category| ArtifactClassification {
-            pattern_name: pattern_name.into(),
-            category,
-            name_confidence: 0.9,
-            structural_confidence: 1.0,
-            combined_confidence: 0.9,
-        };
-        let observed = Duration::from_secs(174);
-        let cases = [
-            // The macOS proof: a default ~/.cargo under a temp home.
-            (
-                "/private/tmp/proof/home/.cargo/registry/src",
-                class("opaque-cargo-cache", ArtifactCategory::CacheDir),
-            ),
-            (
-                "/data/tmp/rch-cargo-cache-hz4/registry",
-                class("cachedir-tagged-cache", ArtifactCategory::CacheDir),
-            ),
-            (
-                "/data/tmp/job/go-build",
-                class("opaque-go-build-cache", ArtifactCategory::GoCache),
-            ),
-            (
-                "/data/tmp/cargo-home-x",
-                class("cargo-home-prefix", ArtifactCategory::TempDir),
-            ),
-            (
-                "/tmp/rch-cargo-home-1",
-                class("rch-cargo-home", ArtifactCategory::TempDir),
-            ),
-        ];
-        for (path, classification) in &cases {
-            for level in [
-                PressureLevel::Orange,
-                PressureLevel::Red,
-                PressureLevel::Critical,
-            ] {
-                assert_eq!(
-                    adjusted_candidate_age(observed, 5, level, Path::new(path), classification),
-                    observed,
-                    "{path} at {level:?}"
-                );
-            }
-        }
-        // Build output in temp storage still is.
-        assert_eq!(
-            adjusted_candidate_age_after_arrival(
-                observed,
-                5,
-                PressureLevel::Red,
-                Path::new("/data/tmp/job/target"),
-                &class("opaque-cargo-target", ArtifactCategory::RustTarget),
-                || Some(Duration::from_hours(48)),
-            ),
-            Duration::from_mins(5)
-        );
-    }
-
-    #[test]
-    fn a_cachedir_tagged_cache_is_never_age_fast_tracked() {
-        let tagged = ArtifactClassification {
-            pattern_name: "cachedir-tagged-cache".into(),
-            category: ArtifactCategory::CacheDir,
-            name_confidence: 0.75,
-            structural_confidence: 0.0,
-            combined_confidence: 0.75,
-        };
-        let registry = Path::new("/data/tmp/ftcairo-1013/cargo-home/registry");
-        for level in [
-            PressureLevel::Orange,
-            PressureLevel::Red,
-            PressureLevel::Critical,
-        ] {
-            for observed in [Duration::from_mins(5), Duration::from_mins(8)] {
-                assert_eq!(
-                    adjusted_candidate_age(observed, 30, level, registry, &tagged),
-                    observed,
-                    "{level:?}"
-                );
-            }
-        }
-        // A cache old enough by its real age is unaffected.
-        assert_eq!(
-            adjusted_candidate_age(
-                Duration::from_mins(45),
-                30,
-                PressureLevel::Red,
-                registry,
-                &tagged
-            ),
-            Duration::from_mins(45)
-        );
-        // A named build target beside it is still fast-tracked.
-        let target = ArtifactClassification {
-            pattern_name: "target".into(),
-            category: ArtifactCategory::RustTarget,
-            name_confidence: 0.95,
-            structural_confidence: 0.9,
-            combined_confidence: 0.93,
-        };
-        assert_eq!(
-            adjusted_candidate_age_after_arrival(
-                Duration::from_mins(5),
-                30,
-                PressureLevel::Red,
-                Path::new("/data/tmp/ftcairo-1013/target"),
-                &target,
-                || Some(Duration::from_hours(48)),
-            ),
-            Duration::from_mins(30)
-        );
-    }
-
-    #[test]
-    fn temp_artifact_age_fast_track_skips_non_tmp_or_low_pressure() {
-        let classification = ArtifactClassification {
-            pattern_name: "agent-ft-suffix".into(),
-            category: ArtifactCategory::AgentWorkspace,
-            name_confidence: 0.90,
-            structural_confidence: 0.70,
-            combined_confidence: 0.84,
-        };
-        let base_age = Duration::from_mins(2);
-
-        let low_pressure = adjusted_candidate_age(
-            base_age,
-            30,
-            PressureLevel::Yellow,
-            Path::new("/tmp/green-ft"),
-            &classification,
-        );
-        assert_eq!(low_pressure, base_age);
-
-        let non_tmp = adjusted_candidate_age(
-            base_age,
-            30,
-            PressureLevel::Red,
-            Path::new("/data/projects/green-ft"),
-            &classification,
-        );
-        assert_eq!(non_tmp, base_age);
-    }
-
-    #[test]
-    fn rch_in_tree_target_fast_tracks_outside_tmp_under_red_pressure() {
-        // The bare in-tree `.rch-target/` sitting under /data/projects/...
-        // is the case that left vmi1167313 stuck at 100% disk: not under
-        // /tmp, mtime bumped continuously by active builds. With its
-        // explicit pattern in the in-tree allowlist it should now have
-        // its age veto bypassed under Red pressure.
-        let classification = ArtifactClassification {
-            pattern_name: "rch-target-bare-dot".into(),
-            category: ArtifactCategory::RustTarget,
-            name_confidence: 0.95,
-            structural_confidence: 0.70,
-            combined_confidence: 0.88,
-        };
-        let adjusted = adjusted_candidate_age_after_arrival(
-            Duration::from_mins(5),
-            30,
-            PressureLevel::Red,
-            Path::new("/data/projects/franken_engine/crates/franken-engine/.rch-target"),
-            &classification,
-            || Some(Duration::from_hours(48)),
-        );
-        assert_eq!(adjusted, Duration::from_mins(30));
-    }
-
-    #[test]
-    fn rch_in_tree_target_does_not_fast_track_below_orange_pressure() {
-        // Same in-tree path, but under Yellow (low) pressure: respect the
-        // observed age. We only relax the gate when disk is genuinely tight.
-        // `observed` is well above TEMP_FAST_TRACK_MIN_OBSERVED_AGE (2 min)
-        // so the assertion isolates the pressure gate from the
-        // observed-age threshold.
-        let classification = ArtifactClassification {
-            pattern_name: "rch-target-bare-dot".into(),
-            category: ArtifactCategory::RustTarget,
-            name_confidence: 0.95,
-            structural_confidence: 0.70,
-            combined_confidence: 0.88,
-        };
-        let observed = Duration::from_mins(5);
-        let adjusted = adjusted_candidate_age(
-            observed,
-            30,
-            PressureLevel::Yellow,
-            Path::new("/data/projects/franken_engine/crates/franken-engine/.rch-target"),
-            &classification,
-        );
-        assert_eq!(adjusted, observed);
-    }
-
-    #[test]
-    fn unrelated_in_tree_target_still_blocked_outside_tmp() {
-        // Belt-and-suspenders: a generic `target-suffix` match on an
-        // in-tree path must not get fast-tracked — only the bare rch
-        // patterns are special-cased.
-        let classification = ArtifactClassification {
-            pattern_name: "target-suffix".into(),
-            category: ArtifactCategory::RustTarget,
-            name_confidence: 0.88,
-            structural_confidence: 0.70,
-            combined_confidence: 0.83,
-        };
-        let observed = Duration::from_mins(2);
-        let adjusted = adjusted_candidate_age(
-            observed,
-            30,
-            PressureLevel::Red,
-            Path::new("/data/projects/some_repo/cargo-target"),
-            &classification,
-        );
-        assert_eq!(adjusted, observed);
-    }
-
-    #[test]
-    fn temp_artifact_age_fast_track_accepts_high_confidence_patterns() {
-        let classification = ArtifactClassification {
-            pattern_name: "unknown-temp-pattern".into(),
-            category: ArtifactCategory::AgentWorkspace,
-            name_confidence: 0.90,
-            structural_confidence: 0.30,
-            combined_confidence: 0.60,
-        };
-        let adjusted = adjusted_candidate_age_after_arrival(
-            Duration::from_mins(5),
-            30,
-            PressureLevel::Red,
-            Path::new("/tmp/random-agent-build-cache"),
-            &classification,
-            || Some(Duration::from_hours(48)),
-        );
-        assert_eq!(adjusted, Duration::from_mins(30));
-    }
-
-    #[test]
-    fn temp_artifact_age_fast_track_keeps_very_fresh_paths() {
-        let classification = ArtifactClassification {
-            pattern_name: "agent-ft-suffix".into(),
-            category: ArtifactCategory::AgentWorkspace,
-            name_confidence: 0.90,
-            structural_confidence: 0.70,
-            combined_confidence: 0.84,
-        };
-        let fresh_age = Duration::from_secs(30);
-        let adjusted = adjusted_candidate_age(
-            fresh_age,
-            30,
-            PressureLevel::Red,
-            Path::new("/tmp/green-ft"),
-            &classification,
-        );
-        assert_eq!(adjusted, fresh_age);
-    }
-
-    #[test]
-    fn temp_artifact_age_fast_track_skips_node_modules_and_pycache() {
-        let node_modules = ArtifactClassification {
-            pattern_name: "node-modules".into(),
-            category: ArtifactCategory::NodeModules,
-            name_confidence: 0.97,
-            structural_confidence: 0.80,
-            combined_confidence: 0.92,
-        };
-        let pycache = ArtifactClassification {
-            pattern_name: "python-pycache".into(),
-            category: ArtifactCategory::PythonCache,
-            name_confidence: 0.96,
-            structural_confidence: 0.75,
-            combined_confidence: 0.89,
-        };
-        let age = Duration::from_mins(5);
-
-        let adjusted_node = adjusted_candidate_age(
-            age,
-            30,
-            PressureLevel::Red,
-            Path::new("/tmp/node_modules"),
-            &node_modules,
-        );
-        assert_eq!(adjusted_node, age);
-
-        let adjusted_pycache = adjusted_candidate_age(
-            age,
-            30,
-            PressureLevel::Red,
-            Path::new("/tmp/__pycache__"),
-            &pycache,
-        );
-        assert_eq!(adjusted_pycache, age);
     }
 
     #[test]

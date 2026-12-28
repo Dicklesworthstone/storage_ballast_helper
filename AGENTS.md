@@ -671,6 +671,7 @@ Every tunable default and hard-coded limit the daemon runs with, read from the c
 | deletion | `circuit_breaker_cooldown` | `30 s` | Pause after the breaker trips | `src/scanner/deletion.rs` |
 | deletion | `max_batch_size` | `10` | Executor batch cap before the planner applies | `src/scanner/deletion.rs` |
 | deletion | `reference_time_budget` | `120 s` | Cumulative process-reference observation allowance per requested batch | `src/scanner/deletion.rs` |
+| scanner | `min_file_age_minutes` | `30` | Idle minutes before the daemon, scan or clean takes anything, except through the temp fast-track | `src/core/config.rs` |
 | scanner | `max_depth` | `10` | Walker depth limit | `src/core/config.rs` |
 | scanner | `parallelism` | `half the CPU count, at least 1` | Walker threads (computed on the host) | `src/core/config.rs` |
 | scanner | `min_rescan_interval_secs` | `90` | Shortest gap between scans of one root | `src/core/config.rs` |
@@ -751,6 +752,8 @@ Every tunable default and hard-coded limit the daemon runs with, read from the c
 | rch | `RCH_PRESSURE_PER_JOB_IDLE_MINUTES` | `30` | Per-job idle floor (minutes) under pressure | `src/scanner/scoring.rs` |
 | rch | `RCH_IDLE_PROBE_MAX_ENTRIES_UNDER_PRESSURE` | `2000000` | Entries the idle probe may walk under pressure | `src/scanner/scoring.rs` |
 | scoring | `MKTEMP_SCRATCH_IDLE_HOURS` | `168` | Idle hours before a folder with nothing but a temp name (`tmp.AbC123xyz`, `.tmpAb12Cd`) goes, at every pressure | `src/scanner/scoring.rs` |
+| scoring | `TEMP_FAST_TRACK_IDLE_MINUTES` | `10` | Idle minutes before build output in temporary storage may go at Orange and Red | `src/scanner/scoring.rs` |
+| scoring | `TEMP_FAST_TRACK_CRITICAL_IDLE_MINUTES` | `2` | The same at Critical | `src/scanner/scoring.rs` |
 | scoring | `SMALLEST_REBUILDABLE_BYTES` | `1 MiB` | A smaller `node_modules`, `dist`, `build` or cargo store stays | `src/scanner/scoring.rs` |
 | scoring | `NEXT_BUILD_IDLE_HOURS` | `12` | Idle hours before a Next.js build (`.next`) goes, at every pressure | `src/scanner/scoring.rs` |
 | scoring | `CARGO_STORE_IDLE_DAYS` | `7` | Days after cargo's last use before one of its download stores goes, at every pressure | `src/scanner/scoring.rs` |

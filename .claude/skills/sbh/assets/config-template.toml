@@ -13,7 +13,7 @@ poll_interval_ms = 5000
 # On Linux the default roots are /tmp, /data/tmp and /var/tmp. A list here replaces them.
 # root_paths = ["/tmp", "/data/tmp", "/var/tmp", "/scratch/build"]
 protected_paths = []           # Globs that are never cleaned, e.g. "/data/tmp/keep-*"
-min_file_age_minutes = 5       # Younger folders stay
+min_file_age_minutes = 30      # Younger folders stay
 max_depth = 10
 cross_devices = false
 dry_run = false                # true: report only

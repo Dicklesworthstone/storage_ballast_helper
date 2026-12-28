@@ -39,7 +39,7 @@ After a change: `sbh config validate`, then `sudo sbh daemon reload`.
 | `root_paths` | `["/tmp", "/data/tmp", "/var/tmp"]` | Folders to clean (macOS has its own defaults) |
 | `protected_paths` | `[]` | Glob patterns that are never cleaned |
 | `allow_source_tree_roots` | `false` | Accept a scan root that holds source trees |
-| `min_file_age_minutes` | `5` | Younger folders stay |
+| `min_file_age_minutes` | `30` | Younger folders stay; builds in temp folders wait 10 idle minutes from Orange, 2 at Critical |
 | `max_depth` | `10` | Maximum directory depth |
 | `cross_devices` | `false` | Cross filesystem boundaries |
 | `dry_run` | `false` | Report only, delete nothing |

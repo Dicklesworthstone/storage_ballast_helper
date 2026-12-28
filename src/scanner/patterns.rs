@@ -1133,7 +1133,7 @@ fn is_temp_root_dir(path: &Path) -> bool {
             && is_darwin_user_temp_path(&path.join("entry")))
 }
 
-fn is_tmp_like_path(path: &Path) -> bool {
+pub(crate) fn is_tmp_like_path(path: &Path) -> bool {
     // `/private/var/tmp` is how macOS spells `/var/tmp` once resolved, and the
     // form sbh's macOS scanner roots use; is_temp_root_dir already lists it.
     [
@@ -2169,11 +2169,8 @@ fn builtin_patterns() -> Vec<ArtifactPattern> {
         // to 100+ GB. Without these exact matches the bare names only
         // hit the generic suffix rules — `target-suffix` (0.88) for the
         // hyphen variants and `underscore-target-suffix` (0.92) for the
-        // underscore variants — and the dir's mtime gets bumped
-        // continuously by active builds, so the age veto fires forever
-        // and the disk runs out. Explicit, high-confidence patterns
-        // both stabilize classification and unlock the in-tree
-        // pressure-based age fast-track in `daemon/loop_main.rs`.
+        // underscore variants. Only the v1 walk asks this table about
+        // them: the v2 walk calls them `opaque-cargo-target`.
         // Confidences are set above BOTH conflicting suffix matchers
         // (0.88 and 0.92) so `classify()` deterministically picks the
         // specific rch pattern over the generic suffix fallback.

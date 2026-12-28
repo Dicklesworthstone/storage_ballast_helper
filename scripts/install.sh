@@ -830,7 +830,7 @@ sbh unprotect /path            # Remove marker
 sbh undo --list                # Quarantined folders; `sbh undo <ID>` puts one back
 ```
 
-Config globs: `scanner.protected_paths`. Hard vetoes (always enforced): `.git/` dirs, folders in use, builds an installed program links into, files younger than `min_file_age_minutes`, non-writable parents.
+Config globs: `scanner.protected_paths`. Hard vetoes (always enforced): `.git/` dirs, folders in use, builds an installed program links into, files younger than `min_file_age_minutes` (builds in temp folders: 10 idle minutes from Orange, 2 at Critical), non-writable parents.
 
 ---
 
@@ -883,7 +883,7 @@ sbh tune                       # Suggestions for this system; --apply sets them
 | Skip pre-build check | `sbh check --need 10G` in CI/hook |
 | Delete `.sbh-protect` by hand | `sbh unprotect /path` |
 | Wait for Red to act | Act at Yellow — agent swarms escalate fast |
-| `min_file_age_minutes = 0` | Keep >= 5 to protect in-flight writes |
+| `min_file_age_minutes` below 30 | Keep the default: shorter limits delete builds during a short break |
 
 ---
 

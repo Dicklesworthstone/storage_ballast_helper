@@ -1815,20 +1815,20 @@ still leave a removal without recoverable history.
 
 #### Layer 6: Repeat-Deletion Dampening
 
-When an artifact path is deleted and then recreated (common with build directories in active projects), the dampening tracker applies exponential-backoff cooldowns to prevent deletion loops:
+A path that was just deleted is not deleted again until a cooldown has passed. Each further deletion of the same path doubles it:
 
 ```
-cooldown = base_cooldown * 2^(cycle_count - 1), capped at max_cooldown
+cooldown = base_cooldown * 2^(deletions - 1), capped at max_cooldown
 ```
 
-The first deletion of a given path has no cooldown. After the second deletion, cooldown starts at the base value and doubles with each subsequent cycle.
+This only stops fast loops. It does not stop the common case, a build folder in active use that is deleted, rebuilt and deleted again: such a folder has to be rebuilt and sit idle for a while before it is a candidate again, and by then the cooldown has usually passed. The count starts over when a path has not been deleted for the length of the longest cooldown, and at a daemon restart. To keep a build folder, put a `.sbh-protect` marker in it. rch pools and Go caches have the longer memory described above.
 
 | Parameter | Config Key | Default |
 | --- | --- | --- |
 | Base cooldown | `scanner.repeat_deletion_base_cooldown_secs` | 300s (5 min) |
 | Maximum cooldown | `scanner.repeat_deletion_max_cooldown_secs` | 3600s (1 hour) |
 
-Red and Critical pressure bypasses all dampening. Disk safety takes priority over anti-churn protection.
+Red and Critical pressure bypasses the cooldown, and so does urgency of 0.85 or more. Disk safety takes priority over anti-churn protection.
 
 #### Layer 8: Regret Labels and Per-Category Calibration
 
@@ -2512,16 +2512,16 @@ Source: `src/monitor/special_locations.rs`, `src/daemon/loop_main.rs`
 
 ### Temp Artifact Fast-Track
 
-Under Orange or Red pressure, recognized temporary artifacts in `/tmp`, `/var/tmp`, `/data/tmp`, and `/private/tmp` receive an adjusted age that allows them to cross the deletion threshold sooner. This accelerates cleanup of build debris in temp directories during pressure spikes without bypassing the scoring system entirely.
+Normally the daemon takes nothing that was written to within `scanner.min_file_age_minutes`. From Orange on, it does not wait that long for build output and agent scratch in temporary storage (`/tmp`, `/var/tmp`, `/data/tmp`, their `/private` spellings and the per-user temp folders on macOS). They may go after
 
-Constraints:
-- A 2-minute minimum observed age safety floor prevents deletion of very recently created files, even under pressure.
-- `NodeModules` and `PythonCache` artifact categories are excluded from fast-tracking because they may contain active dependency trees.
-- Only artifacts with high-confidence pattern matches (>= 0.85 name confidence or specific known patterns like `cargo-target-prefix`, `agent-ft-suffix`, `tmp-codex`) qualify.
+- <!-- claim:constants.scoring.TEMP_FAST_TRACK_IDLE_MINUTES -->10<!-- /claim --> minutes without a write at Orange and Red,
+- <!-- claim:constants.scoring.TEMP_FAST_TRACK_CRITICAL_IDLE_MINUTES -->2<!-- /claim --> minutes at Critical.
 
-Green and Yellow pressure levels do not trigger fast-tracking.
+Everything else is checked as usual, with the real idle time: the score, all vetoes and whether a program uses the folder. A folder that was itself created, copied or moved there within `scanner.min_file_age_minutes` still waits that long, and so does one whose own list of entries or permissions changed in that time. Caches, cargo homes, `node_modules` and Python caches always wait, because a running program can need them without writing to them.
 
-Source: `src/daemon/loop_main.rs`
+The decision record keeps the real idle time. Its summary says when the shortcut applied, for example `temp_fast_track=idle 720s instead of 30m in temp storage at Red`. `sbh scan`, `sbh clean` and `sbh explain --why-not` do not use it: they can call a folder too young that the daemon would take.
+
+Source: `src/scanner/scoring.rs`
 
 ### Active Log Truncation
 

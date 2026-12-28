@@ -3354,7 +3354,9 @@ fn replay_decision(
 ) -> Result<ReplayReport, CliError> {
     use storage_ballast_helper::scanner::decision_record::ActionRecord;
     use storage_ballast_helper::scanner::patterns::{ArtifactClassification, StructuralSignals};
-    use storage_ballast_helper::scanner::scoring::urgency_for_pressure_multiplier;
+    use storage_ballast_helper::scanner::scoring::{
+        TEMP_FAST_TRACK_NOTE, urgency_for_pressure_multiplier,
+    };
     use storage_ballast_helper::scanner::walker::structural_signals_for_path;
 
     let category: ArtifactCategory = record
@@ -3389,6 +3391,13 @@ fn replay_decision(
         "open-file and active-reference evidence is not persisted; replayed as none".to_string(),
     );
     let urgency = urgency_for_pressure_multiplier(record.factors.pressure_multiplier);
+    let mut min_file_age_minutes = config.scanner.min_file_age_minutes;
+    if record.summary.contains(TEMP_FAST_TRACK_NOTE) {
+        // When the folder arrived can no longer be asked once it is gone.
+        min_file_age_minutes = min_file_age_minutes.min(record.age_secs / 60);
+        approximations
+            .push("the temp fast-track applied; the minimum age was not checked again".to_string());
+    }
 
     let input = CandidateInput {
         path: record.path.clone(),
@@ -3406,7 +3415,7 @@ fn replay_decision(
         is_open: false,
         excluded: false,
     };
-    let engine = ScoringEngine::from_config(&config.scoring, config.scanner.min_file_age_minutes);
+    let engine = ScoringEngine::from_config(&config.scoring, min_file_age_minutes);
     let replayed = engine.score_candidate(&input, urgency);
 
     let rows = replay_rows(record, &replayed);
@@ -33246,6 +33255,62 @@ daemon_rss_hard_limit_bytes = 524288000 # raised once already
             let line = format!("{}  {}", row.code, row.meaning);
             assert!(help.contains(&line), "help epilog lacks {line:?}");
         }
+    }
+
+    /// The folder is gone by the time anybody replays its deletion, so when it
+    /// arrived cannot be asked again: the record's note has to do (bd-ldet).
+    #[test]
+    fn replaying_a_fast_tracked_deletion_reports_no_drift() {
+        use storage_ballast_helper::scanner::decision_record::{DecisionRecordBuilder, PolicyMode};
+        use storage_ballast_helper::scanner::patterns::{
+            ArtifactClassification, StructuralSignals,
+        };
+        use storage_ballast_helper::scanner::scoring::TEMP_FAST_TRACK_NOTE;
+
+        let config = Config::default();
+        // An engine without the wait gives the verdict the shortcut gives.
+        let engine = ScoringEngine::from_config(&config.scoring, 0);
+        let candidate = CandidateInput {
+            path: PathBuf::from("/tmp/no-such-folder-ldet/job-ft"),
+            size_bytes: 4 * 1024 * 1024 * 1024,
+            age: Duration::from_mins(12),
+            classification: ArtifactClassification {
+                pattern_name: Cow::Borrowed("agent-ft-suffix"),
+                category: ArtifactCategory::AgentWorkspace,
+                name_confidence: 0.9,
+                structural_confidence: 0.7,
+                combined_confidence: 0.84,
+            },
+            signals: StructuralSignals::default(),
+            active_references: ActiveReferenceSummary::default(),
+            is_open: false,
+            excluded: false,
+        };
+        let score = engine.score_candidate(&candidate, 0.75);
+        assert!(!score.vetoed, "{:?}", score.veto_reason);
+        let mut record =
+            DecisionRecordBuilder::new().build(&score, PolicyMode::Live, None, None, None);
+
+        let unexplained = replay_decision(&config, &record).unwrap();
+        assert!(unexplained.drift);
+        assert_eq!(
+            unexplained.replayed_veto.as_deref(),
+            Some("age 720s below minimum 1800s")
+        );
+
+        record.summary.push_str(TEMP_FAST_TRACK_NOTE);
+        let replay = replay_decision(&config, &record).unwrap();
+        assert!(
+            !replay.drift,
+            "{:?} {:?}",
+            replay.replayed_veto, replay.rows
+        );
+        assert!(
+            replay
+                .approximations
+                .iter()
+                .any(|note| note.contains("temp fast-track"))
+        );
     }
 
     #[test]

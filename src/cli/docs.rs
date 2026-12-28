@@ -1339,6 +1339,13 @@ pub fn constants() -> Vec<ConstantDoc> {
         ),
         constant(
             "scanner",
+            "min_file_age_minutes",
+            scanner.min_file_age_minutes,
+            "Idle minutes before the daemon, scan or clean takes anything, except through the temp fast-track",
+            CONFIG,
+        ),
+        constant(
+            "scanner",
             "max_depth",
             scanner.max_depth,
             "Walker depth limit",
@@ -1897,6 +1904,20 @@ pub fn constants() -> Vec<ConstantDoc> {
             "MKTEMP_SCRATCH_IDLE_HOURS",
             crate::scanner::scoring::MKTEMP_SCRATCH_IDLE_HOURS,
             "Idle hours before a folder with nothing but a temp name (`tmp.AbC123xyz`, `.tmpAb12Cd`) goes, at every pressure",
+            "src/scanner/scoring.rs",
+        ),
+        constant(
+            "scoring",
+            "TEMP_FAST_TRACK_IDLE_MINUTES",
+            crate::scanner::scoring::TEMP_FAST_TRACK_IDLE_MINUTES,
+            "Idle minutes before build output in temporary storage may go at Orange and Red",
+            "src/scanner/scoring.rs",
+        ),
+        constant(
+            "scoring",
+            "TEMP_FAST_TRACK_CRITICAL_IDLE_MINUTES",
+            crate::scanner::scoring::TEMP_FAST_TRACK_CRITICAL_IDLE_MINUTES,
+            "The same at Critical",
             "src/scanner/scoring.rs",
         ),
         constant(

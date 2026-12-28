@@ -4,6 +4,27 @@ All notable changes to `storage_ballast_helper` (`sbh`) are documented here.
 
 Versions with published GitHub Release assets are marked **[release]**. Versions without that marker were tagged or referenced in commit messages but not published as GitHub Releases. `scripts/changelog_check.sh --all` audits the markers against GitHub, and `scripts/dsr_release.sh publish` refuses to publish a tag that has no section here. Commit links point to the canonical repository at `https://github.com/Dicklesworthstone/storage_ballast_helper`.
 
+## Unreleased
+
+### Fixed
+
+- **Build folders in temporary storage no longer go after 2 idle minutes at
+  Orange and Red, but after 10** (bd-ldet). Critical keeps 2 minutes. In 7 days
+  on 18 servers, 41 of 215 cargo target folders of 50 MB or more that went
+  through this shortcut were rebuilt within half an hour, 19 of them within 200
+  seconds. That is 19 %, against 5 % of those deleted without it.
+- **The record of such a deletion shows the real idle time** (bd-ldet). It
+  showed `scanner.min_file_age_minutes` instead, for example 1800 seconds even
+  when the folder had been written to two minutes earlier. The summary now says
+  when the shortcut applied.
+- **The shortcut only shortens the wait** (bd-ldet). It also raised the score,
+  which could tip the balance for a folder without clear signs of build output.
+- **`scanner.min_file_age_minutes` is 30 by default, not 5** (bd-shbs). Outside
+  the shortcut, the daemon, `sbh scan` and `sbh clean` leave alone what was
+  written to within that time. `sbh emergency` reads no configuration and keeps
+  its own `--min-age` of 5. A configuration that sets the key keeps its value: a
+  line with 5 or 10 can be removed.
+
 ## v0.9.14 **[release]**
 
 Compare: [`v0.9.13...v0.9.14`](https://github.com/Dicklesworthstone/storage_ballast_helper/compare/v0.9.13...v0.9.14)

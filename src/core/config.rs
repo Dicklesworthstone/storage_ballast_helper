@@ -602,6 +602,12 @@ pub struct ScannerConfig {
     /// directory above it belong to root or the daemon's user and are not
     /// group- or world-writable; anything else is never run.
     pub rch_binary: Option<PathBuf>,
+    /// The daemon, `scan` and `clean` leave alone what was written to more
+    /// recently than this, except that the daemon waits less for build output
+    /// in temporary storage from Orange on (the temp fast-track,
+    /// `scoring::TEMP_FAST_TRACK_IDLE_MINUTES`). With 5 or 10 minutes, build
+    /// folders went while somebody read the build's output, and came back with
+    /// the next build (bd-shbs).
     pub min_file_age_minutes: u64,
     pub max_depth: usize,
     pub parallelism: usize,
@@ -1537,7 +1543,7 @@ impl Default for ScannerConfig {
                 default_rch_staging_bases()
             },
             rch_binary: None,
-            min_file_age_minutes: 5,
+            min_file_age_minutes: 30,
             max_depth: 10,
             parallelism: default_scanner_parallelism(),
             follow_symlinks: false,
