@@ -1830,6 +1830,8 @@ This only stops fast loops. It does not stop the common case, a build folder in 
 
 Red and Critical pressure bypasses the cooldown, and so does urgency of 0.85 or more. Disk safety takes priority over anti-churn protection.
 
+The same two settings time the pause after a refused deletion. A folder that turns out to be in use, to hold a `.git` or to fail another last check is left alone for the base cooldown, twice as long after each further refusal, up to the maximum. This pause holds at every pressure level and across a daemon restart, and ends early when the folder itself changes. Refusals that say nothing about the folder, such as a read-only disk or a shutdown, start no pause.
+
 #### Layer 8: Regret Labels and Per-Category Calibration
 
 A deletion was a mistake when the same directory entry (parent device and inode plus name) is recreated within `scoring.regret_window_minutes` (<!-- claim:constants.scoring.regret_window_minutes -->30<!-- /claim -->) of the deletion while a process has its working directory or an open file under the parent: something still used it. The daemon watches every removal for good, labels each one `regret`, `clean` (the window passed) or `unknown` (recreated with no live user), stores the label in SQLite `decision_outcome` and as a `decision_outcome` JSONL line, and `sbh explain --id <decision-id>` shows it as an `Outcome:` line.
