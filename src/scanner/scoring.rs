@@ -1236,13 +1236,14 @@ pub(crate) const RCH_PRESSURE_POOLED_IDLE_MINUTES: u64 = 60;
 pub const CACHE_REDELETION_MEMORY: Duration = Duration::from_hours(RCH_POOLED_IDLE_HOURS);
 
 /// Whether a path's idle floor backs off per repeat deletion: an rch target
-/// dir, anything in a `.rch-go` dir, or a structurally identified Go cache.
+/// dir or anything in one, anything in a `.rch-go` dir, or a structurally
+/// identified Go cache.
 ///
 /// `GoCache` is produced by the classifier only for a cache's on-disk layout;
 /// a cache-like name or the generic `CacheDir` category is not sufficient.
 #[must_use]
 pub fn is_warm_cache(path: &Path, category: ArtifactCategory) -> bool {
-    classify_rch_target(path).is_some()
+    rch_target_root(path).is_some()
         || rch_go_root(path).is_some()
         || category == ArtifactCategory::GoCache
 }
@@ -1309,6 +1310,12 @@ pub fn classify_rch_target(path: &Path) -> Option<RchTargetKind> {
     Some(RchTargetKind::PerJob)
 }
 
+/// The rch target dir that `path` is, or lies in.
+fn rch_target_root(path: &Path) -> Option<(&Path, RchTargetKind)> {
+    path.ancestors()
+        .find_map(|dir| classify_rch_target(dir).map(|kind| (dir, kind)))
+}
+
 /// Runaway guard for the idle probe below — *not* a correctness knob.
 ///
 /// rch's own test is `find <dir> -mmin -N -print -quit`: early-exit on the first
@@ -1348,6 +1355,12 @@ enum TreeActivity {
 /// reaper instead asks whether the *tree* has seen file activity, and that is
 /// the question we have to answer too.
 fn rch_tree_activity(root: &Path, window: Duration, max_entries: usize) -> TreeActivity {
+    tree_activity(root, window, max_entries, true)
+}
+
+/// [`rch_tree_activity`], which without `folders` looks only at files: a folder
+/// also counts as modified when sbh itself removed something from it.
+fn tree_activity(root: &Path, window: Duration, max_entries: usize, folders: bool) -> TreeActivity {
     let Some(cutoff) = std::time::SystemTime::now().checked_sub(window) else {
         return TreeActivity::Unknown;
     };
@@ -1360,7 +1373,7 @@ fn rch_tree_activity(root: &Path, window: Duration, max_entries: usize) -> TreeA
     // Creating, removing or renaming a direct child can leave the root
     // as the only recent write in an otherwise old cache tree.
     match root_metadata.modified() {
-        Ok(modified) if modified > cutoff => return TreeActivity::Active,
+        Ok(modified) if folders && modified > cutoff => return TreeActivity::Active,
         Ok(_) => {}
         Err(_) => return TreeActivity::Unknown,
     }
@@ -1388,7 +1401,9 @@ fn rch_tree_activity(root: &Path, window: Duration, max_entries: usize) -> TreeA
                 continue;
             }
             match meta.modified() {
-                Ok(modified) if modified > cutoff => return TreeActivity::Active,
+                Ok(modified) if modified > cutoff && (folders || !meta.is_dir()) => {
+                    return TreeActivity::Active;
+                }
                 Ok(_) => {}
                 Err(_) => return TreeActivity::Unknown,
             }
@@ -1407,19 +1422,27 @@ fn rch_tree_activity(root: &Path, window: Duration, max_entries: usize) -> TreeA
 /// Deleting a live pool dir does not reclaim reusable space — it forces every
 /// subsequent dispatch sharing those build dimensions to rebuild the whole
 /// crate graph from cold, and can clip a build already in flight.
+///
+/// So does deleting a part of it, and the part's own age does not show it: a
+/// build for another target reads `<pool>/debug`, its build scripts and macros,
+/// and writes only below `<pool>/<triple>`. A part therefore waits until the
+/// whole dir has been idle (bd-gut4: 465 parts in a week, some 12 minutes
+/// after their last write).
 fn rch_target_veto_reason(
     path: &Path,
     urgency: f64,
     earlier_deletions: u32,
 ) -> Option<Cow<'static, str>> {
-    let kind = classify_rch_target(path)?;
+    let (root, kind) = rch_target_root(path)?;
     let required = kind.idle_floor_after(urgency, earlier_deletions);
     let max_entries = if urgency < RCH_PRESSURE_URGENCY {
         RCH_IDLE_PROBE_MAX_ENTRIES
     } else {
         RCH_IDLE_PROBE_MAX_ENTRIES_UNDER_PRESSURE
     };
-    match rch_tree_activity(path, required, max_entries) {
+    // For a part only files count: once sbh has removed the first part, the
+    // folder above it looks freshly used and would hold the next one back.
+    match tree_activity(root, required, max_entries, root == path) {
         TreeActivity::IdleThroughout => None,
         TreeActivity::Active => Some(Cow::Owned(format!(
             "rch {} target dir has file activity within the {}m idle floor{}",
@@ -1518,7 +1541,7 @@ fn go_cache_redeletion_veto_reason(
 ) -> Option<Cow<'static, str>> {
     if earlier_deletions == 0
         || input.classification.category != ArtifactCategory::GoCache
-        || classify_rch_target(&input.path).is_some()
+        || rch_target_root(&input.path).is_some()
         || rch_go_root(&input.path).is_some()
     {
         return None;
@@ -2699,6 +2722,62 @@ mod tests {
             assert!(rch_target_veto_reason(&job, 0.9, 0).is_none());
         }
 
+        /// bd-gut4: yto deleted `<pool>/debug` ten minutes after a build that
+        /// had written only below `<pool>/<triple>`; the next one had to
+        /// compile it all again.
+        #[test]
+        fn a_part_of_an_rch_dir_waits_until_the_whole_dir_is_idle() {
+            let tmp = tempfile::tempdir().unwrap();
+            for (name, label, just_idle) in [
+                (".rch-target-yto-pool-e4d2", "rch pooled", 90),
+                (".rch-target-yto-job-7-1-1", "rch per-job", 45),
+            ] {
+                let root = tmp.path().join(name);
+                let host = root.join("debug");
+                let target = root.join("x86_64-unknown-linux-gnu/debug");
+                for profile in [&host, &target] {
+                    std::fs::create_dir_all(profile.join("deps")).unwrap();
+                    std::fs::write(profile.join("deps/libfoo.rlib"), b"x").unwrap();
+                }
+                age_tree(&root, Duration::from_hours(200));
+                for part in [&host, &target, &host.join("deps")] {
+                    assert!(rch_target_veto_reason(part, 0.0, 0).is_none(), "{part:?}");
+                }
+
+                age_tree(&target, Duration::from_mins(12));
+                for urgency in [0.0, 1.0] {
+                    let score = default_engine().score_candidate(
+                        &CandidateInput {
+                            path: host.clone(),
+                            size_bytes: 1_182_420_992,
+                            age: Duration::from_hours(200),
+                            classification: classification(0.95, ArtifactCategory::RustTarget),
+                            signals: StructuralSignals::default(),
+                            active_references: ActiveReferenceSummary::default(),
+                            is_open: false,
+                            excluded: false,
+                        },
+                        urgency,
+                    );
+                    let reason = score.veto_reason.as_deref().unwrap_or_default();
+                    assert!(score.vetoed && reason.contains(label), "{reason:?}");
+                }
+
+                age_tree(&target, Duration::from_mins(just_idle));
+                assert!(rch_target_veto_reason(&host, 0.5, 0).is_some(), "{name}");
+                assert!(rch_target_veto_reason(&host, 1.0, 1).is_some(), "{name}");
+                for part in [&host, &target] {
+                    assert!(rch_target_veto_reason(part, 1.0, 0).is_none(), "{part:?}");
+                }
+
+                // The first part goes, and with that the folders above it are
+                // new. That is sbh's own doing and must not hold the second.
+                std::fs::remove_dir_all(&target).unwrap();
+                assert!(rch_target_veto_reason(&host, 1.0, 0).is_none(), "{name}");
+                assert!(rch_target_veto_reason(&root, 1.0, 0).is_some(), "{name}");
+            }
+        }
+
         /// bd-tz67: hz3's frankenterm pool was deleted, rebuilt by the next
         /// job, and deleted again inside the 1h pressure floor, all at
         /// Critical where the repeat-deletion dampener stands aside. Each
@@ -2765,10 +2844,17 @@ mod tests {
             let go = PathBuf::from("/data/projects/lvr/.rch-go/mod");
             let plain = PathBuf::from("/data/projects/ft/target");
             let other_pool = PathBuf::from("/data/projects/fs/.rch-target-hz3-pool-def");
+            let part = other_pool.join("x86_64-unknown-linux-gnu/debug");
             let shared_go = PathBuf::from("/data/tmp/go-build");
             let named_only = PathBuf::from("/data/tmp/go-build-without-markers");
             let counts = cache_redeletion_counts(
                 [
+                    // A part of a pool has a history of its own (bd-gut4).
+                    (
+                        &part,
+                        ArtifactCategory::RustTarget,
+                        now - Duration::from_hours(3),
+                    ),
                     (
                         &pool,
                         ArtifactCategory::RustTarget,
@@ -2825,10 +2911,11 @@ mod tests {
             assert_eq!(counts.get(&pool), Some(&2));
             assert_eq!(counts.get(&go), Some(&1));
             assert_eq!(counts.get(&other_pool), Some(&1));
+            assert_eq!(counts.get(&part), Some(&1));
             assert_eq!(counts.get(&shared_go), Some(&2));
             assert_eq!(counts.get(&plain), None);
             assert_eq!(counts.get(&named_only), None);
-            assert_eq!(counts.len(), 4);
+            assert_eq!(counts.len(), 5);
         }
 
         /// The engine applies a path's own history and nobody else's.

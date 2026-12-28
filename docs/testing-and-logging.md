@@ -126,8 +126,8 @@ macOS-only tests are compiled out here, `#[ignore]` tests are listed.
 <!-- sbh-census:begin -->
 | Target | Tests |
 | --- | --- |
-| `cargo test --lib` (default features, with the TUI) | 6429 |
-| `cargo test --lib --no-default-features --features cli,daemon,sqlite` (lean) | 5420 |
+| `cargo test --lib` (default features, with the TUI) | 6430 |
+| `cargo test --lib --no-default-features --features cli,daemon,sqlite` (lean) | 5421 |
 | `cargo test --bin sbh` | 411 |
 | `cargo test --test agent_scratch_cli` | 2 |
 | `cargo test --test build_reference_coverage` | 6 |
@@ -185,7 +185,7 @@ macOS-only tests are compiled out here, `#[ignore]` tests are listed.
 | `cargo test --test walker_result_batch` | 10 |
 | Integration test files (sum of the `--test` rows) | 715 |
 | E2E shell cases defined in `scripts/e2e_test.sh` | 130 |
-| **Cargo tests on Linux, default features (lib + bin + integration)** | **7555** |
+| **Cargo tests on Linux, default features (lib + bin + integration)** | **7556** |
 <!-- sbh-census:end -->
 
 ### Binary Tests (CLI)

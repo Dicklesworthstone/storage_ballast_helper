@@ -63,6 +63,13 @@ Versions with published GitHub Release assets are marked **[release]**. Versions
   disk at Orange or worse now get a full scan 30 minutes after their last one, at
   the slow pace used while memory is tight. With memory at Critical nothing
   changes, and neither do the rules for what may be deleted.
+- **Parts of rch's shared build folders are no longer deleted while they are in
+  use** (bd-gut4). On a full disk such a folder may go after 60 minutes without
+  a build, but the `debug` and `release` folders in it went after as little as
+  10, since v0.9.0. On ten build servers that was 465 folders and 145 GB in a
+  week, and more than half of them were built again, only to be deleted again.
+  They now wait until the whole folder has been idle that long, and longer after
+  each time sbh has deleted them.
 
 ## v0.9.13 **[release]**
 
