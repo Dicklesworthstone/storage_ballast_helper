@@ -116,6 +116,10 @@ pub fn quarantine_above_is_closed(path: &Path) -> bool {
 /// daemon keeps some: on trj root's lie in `/tmp` and above the rch mirror that
 /// holds `TMPDIR`, on hz4 in `/`. An ordinary user cannot read their entries
 /// (bd-a1fo).
+///
+/// Nor inside the project, where rch puts `TMPDIR` (`<project>/.rch-tmp`): only
+/// the job's own user may enter it, and sbh rates what lies there like source
+/// (bd-5380).
 pub fn tempdir_below_no_store() -> tempfile::TempDir {
     let bases = [
         std::env::temp_dir(),
@@ -127,6 +131,7 @@ pub fn tempdir_below_no_store() -> tempfile::TempDir {
     let usable = |base: &&PathBuf| {
         let mount = storage_ballast_helper::scanner::quarantine::mount_point_of(base);
         base.is_dir()
+            && !base.starts_with(env!("CARGO_MANIFEST_DIR"))
             && !base
                 .ancestors()
                 .any(|dir| dir.starts_with(&mount) && dir.join(".sbh/quarantine").exists())
