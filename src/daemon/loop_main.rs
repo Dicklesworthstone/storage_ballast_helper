@@ -45510,12 +45510,12 @@ mod tests {
     /// artifact is `definite` by rule, which changes what a scanner test
     /// sees; `tempfile::tempdir()` is a temp root on a Mac (`$TMPDIR`) and a
     /// plain tempdir only on the rch workers (their `TMPDIR` is `.rch-tmp`).
-    /// The cargo target directory is neither temp nor source, unless the
-    /// build itself runs from a temp root, in which case the user cache
-    /// directory stands in.
+    /// The project's `target` is neither temp nor source, unless the build
+    /// itself runs from a temp root, in which case the user cache directory
+    /// stands in. Never the `CARGO_TARGET_DIR` of this run: under rch that is
+    /// a pool in use, and sbh keeps everything in it (bd-gut4).
     fn non_temp_scratch_dir() -> tempfile::TempDir {
         let scratch_base = [
-            std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from),
             Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target")),
             std::env::var_os("HOME")
                 .map(|home| PathBuf::from(home).join(".cache").join("sbh-test-scratch")),
