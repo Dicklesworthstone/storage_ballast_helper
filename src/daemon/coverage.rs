@@ -855,7 +855,8 @@ mod tests {
             mount("/", "ext4"),
             mount("/nas", "nfs4"),
             mount("/nas/local", "ext4"),
-            mount("/home/me/remote", "fuse.sshfs"),
+            // Not below `/home`: on a Mac that is a link to somewhere else.
+            mount("/people/me/remote", "fuse.sshfs"),
             mount("/auto", "autofs"),
             mount("/auto/there", "ext4"),
         ];
@@ -863,8 +864,8 @@ mod tests {
             ("/auto/there/cache", false),
             ("/auto/elsewhere", true),
             ("/auto", true),
-            ("/home/me", false),
-            ("/home/me/remote/cache", true),
+            ("/people/me", false),
+            ("/people/me/remote/cache", true),
             ("/nas/me", true),
             // The way to this local disk goes through the other one.
             ("/nas/local/me", true),

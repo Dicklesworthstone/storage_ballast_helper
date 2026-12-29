@@ -167,6 +167,13 @@ impl Parsed {
     /// Nothing is left to look into: the run ended, its journal is whole, and
     /// every file it rewrote was read back unchanged. The exit code says less;
     /// a daemon pass normally ends at its time limit and records 4.
+    #[cfg(any(
+        test,
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    ))]
     fn settled(&self) -> bool {
         self.footer.is_some()
             && !self.truncated_tail

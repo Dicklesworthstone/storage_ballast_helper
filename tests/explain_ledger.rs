@@ -2386,7 +2386,12 @@ fn why_not_answers_for_a_catalog_folder_as_the_preview_does() {
     let named = if report["open_file_scan_complete"] == true {
         verdict.starts_with("score ") && verdict.contains("below scoring.min_score")
     } else {
-        let incomplete = ["sweep incomplete", "did not cover every visible process"];
+        let incomplete = [
+            "sweep incomplete",
+            "did not cover every visible process",
+            // macOS
+            "other-user processes not visible",
+        ];
         verdict.starts_with("vetoed by scoring: ")
             && incomplete.iter().any(|reason| verdict.contains(reason))
     };
