@@ -4,18 +4,6 @@ All notable changes to `storage_ballast_helper` (`sbh`) are documented here.
 
 Versions with published GitHub Release assets are marked **[release]**. Versions without that marker were tagged or referenced in commit messages but not published as GitHub Releases. `scripts/changelog_check.sh --all` audits the markers against GitHub, and `scripts/dsr_release.sh publish` refuses to publish a tag that has no section here. Commit links point to the canonical repository at `https://github.com/Dicklesworthstone/storage_ballast_helper`.
 
-## v0.9.17 **[release]**
-
-Compare: [`v0.9.16...v0.9.17`](https://github.com/Dicklesworthstone/storage_ballast_helper/compare/v0.9.16...v0.9.17)
-
-### Fixed
-
-- **The daemon's compression no longer ends for good when its journal store is
-  full** (bd-a63s). One pass writes one journal, the store holds 4,096, and
-  nothing ever left it, so at 48 passes a day the mode stopped after 85 days.
-  A full store now gives up the oldest journals over 30 days old, and only of
-  runs that ended with every rewritten file read back unchanged.
-
 ## v0.9.16 **[release]**
 
 Compare: [`v0.9.15...v0.9.16`](https://github.com/Dicklesworthstone/storage_ballast_helper/compare/v0.9.15...v0.9.16)
@@ -34,6 +22,15 @@ Compare: [`v0.9.15...v0.9.16`](https://github.com/Dicklesworthstone/storage_ball
   Every pass asked btrfs who shares each of their extents, 45 ms per 128 of
   them, and a few hundred finished files took its whole minute. A service with
   root rights now reads from the extent records that nothing raw is left.
+- **A program that starts another one while sbh reads its memory map no longer
+  counts as unreadable** (bd-659x). The map read empty although the process ran
+  on, which ended a compression pass and held a deletion batch. sbh now opens
+  the map again after a short wait; one that stays empty holds as before.
+- **The daemon's compression no longer ends for good when its journal store is
+  full** (bd-a63s). One pass writes one journal, the store holds 4,096, and
+  nothing ever left it, so at 48 passes a day the mode stopped after 85 days.
+  A full store now gives up the oldest journals over 30 days old, and only of
+  runs that ended with every rewritten file read back unchanged.
 
 ## v0.9.15 **[release]**
 

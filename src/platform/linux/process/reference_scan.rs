@@ -594,8 +594,8 @@ impl<P: ProcAccess> thread_group::ThreadGroup for ReferenceThreads<'_, '_, P> {
     }
 }
 
-/// Waits between re-checks of a process whose argv read empty.
-const EXIT_SETTLE: [Duration; 3] = [
+/// Waits between re-checks of a process whose argv or maps read empty.
+pub(super) const EXIT_SETTLE: [Duration; 3] = [
     Duration::from_millis(2),
     Duration::from_millis(10),
     Duration::from_millis(50),

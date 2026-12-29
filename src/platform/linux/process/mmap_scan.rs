@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 
 use super::mount_views::MountViews;
+use super::reference_scan::EXIT_SETTLE;
 use super::thread_group::{self, ThreadState};
 use super::{OPEN_FILES_MAX_PIDS, OPEN_FILES_SCAN_BUDGET, PROC_ROOT, pid_from_proc_entry_name};
 use crate::core::errors::{Result, SbhError};
@@ -423,14 +424,34 @@ impl<'a, A: Access> Sweep<'a, A> {
 
     fn maps(&mut self, proc_root: &Path, pid: i32) {
         let process = proc_root.join(pid.to_string());
+        // A process that starts another program between open and read has
+        // released the address space the open file belongs to: the file reads
+        // empty while the process runs on. Opened again, it shows the new
+        // program's, which the waits give the kernel time to map (bd-659x).
+        for settle in EXIT_SETTLE {
+            if !self.maps_unexplained(&process, pid) || self.expired() {
+                return;
+            }
+            std::thread::sleep(settle);
+        }
+        if self.maps_unexplained(&process, pid) {
+            self.snapshot.fail(format!(
+                "PID {pid} empty maps without terminal/kernel evidence"
+            ));
+        }
+    }
+
+    /// Record one process's mappings. True if it shows none and
+    /// [`Self::empty_maps_expected`] finds no reason.
+    fn maps_unexplained(&mut self, process: &Path, pid: i32) -> bool {
         let file = match self.access.open(&process.join("maps")) {
             Ok(file) => file,
             Err(error) => {
-                if !disappeared(&error) || !self.access.gone(&process) {
+                if !disappeared(&error) || !self.access.gone(process) {
                     self.snapshot
                         .fail(format!("PID {pid} maps unavailable: {error}"));
                 }
-                return;
+                return false;
             }
         };
         // Looked up at the first file. A kernel thread maps none.
@@ -449,6 +470,7 @@ impl<'a, A: Access> Sweep<'a, A> {
         let mut reader = BufReader::with_capacity(BUFFER_BYTES, counted);
         let mut line = Vec::new();
         let mut lines = 0usize;
+        let mut unexplained = false;
         loop {
             if self.expired() {
                 break;
@@ -458,18 +480,14 @@ impl<'a, A: Access> Sweep<'a, A> {
                 !self.expired()
             }) {
                 Ok(false) => {
-                    if lines == 0 && !self.empty_maps_expected(&process, pid) {
-                        self.snapshot.fail(format!(
-                            "PID {pid} empty maps without terminal/kernel evidence"
-                        ));
-                    }
+                    unexplained = lines == 0 && !self.empty_maps_expected(process, pid);
                     break;
                 }
                 Ok(true) => {}
                 // A task released or reaped between open and read fails the
                 // read with ESRCH; its mappings no longer exist.
                 Err(error) => {
-                    if !(disappeared(&error) && self.empty_maps_expected(&process, pid)) {
+                    if !(disappeared(&error) && self.empty_maps_expected(process, pid)) {
                         self.snapshot
                             .fail(format!("PID {pid} maps read failed: {error}"));
                     }
@@ -491,7 +509,7 @@ impl<'a, A: Access> Sweep<'a, A> {
             match parse_row(pid, &line) {
                 Ok(Some(region)) => {
                     let view = view.get_or_insert_with(|| {
-                        self.views.of(&process).unwrap_or_else(|error| {
+                        self.views.of(process).unwrap_or_else(|error| {
                             self.snapshot
                                 .fail(format!("PID {pid} mounts unavailable: {error}"));
                             Rc::default()
@@ -525,6 +543,7 @@ impl<'a, A: Access> Sweep<'a, A> {
         }
         self.bytes = self.bytes.saturating_add(read_count.get());
         self.expired();
+        unexplained
     }
 
     /// Whether empty maps mean the process has no live address space: it is
@@ -899,6 +918,8 @@ mod tests {
     struct Faults {
         errors: BTreeMap<PathBuf, i32>,
         read_errors: BTreeMap<PathBuf, i32>,
+        /// Maps opened this many times first belong to a released address space.
+        released: Cell<usize>,
         entry_error: Option<PathBuf>,
         absent_pid: Option<i32>,
         clock: Rc<Cell<Instant>>,
@@ -912,6 +933,7 @@ mod tests {
             Self {
                 errors: BTreeMap::new(),
                 read_errors: BTreeMap::new(),
+                released: Cell::new(0),
                 entry_error: None,
                 absent_pid: None,
                 clock: Rc::new(Cell::new(Instant::now())),
@@ -971,6 +993,10 @@ mod tests {
             }
             if let Some(&code) = self.read_errors.get(path) {
                 return Ok(Box::new(FailingReader(code)));
+            }
+            if path.ends_with("maps") && self.released.get() > 0 {
+                self.released.set(self.released.get() - 1);
+                return Ok(Box::new(io::empty()));
             }
             Ok(Box::new(AdvancingReader {
                 inner: Native.open(path)?,
@@ -1119,6 +1145,24 @@ mod tests {
                 .incomplete
                 .is_some()
         );
+    }
+
+    /// bd-659x: maps opened just before an exec read empty for good; opened
+    /// again they are the new program's. A process that stays empty holds.
+    #[test]
+    fn a_process_that_starts_another_program_during_the_sweep_is_read_again() {
+        for (released, complete) in [(1, true), (EXIT_SETTLE.len(), true), (4, false)] {
+            let fixture = Fixture::new();
+            fixture.maps(1, &fixture.row("new-program"));
+            fs::write(fixture.proc.join("1/stat"), task_stat(1, "R", 0, 1)).unwrap();
+            let access = Faults {
+                released: Cell::new(released),
+                ..Faults::default()
+            };
+            let result = fixture.scan(&access, Limits::default());
+            assert_eq!(result.incomplete.is_none(), complete, "{released}");
+            assert_eq!(result.regions.len(), usize::from(complete), "{released}");
+        }
     }
 
     /// bd-q29t: a leader that exits first reads empty maps while its
