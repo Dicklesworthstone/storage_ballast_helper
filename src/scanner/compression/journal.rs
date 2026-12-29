@@ -163,6 +163,21 @@ struct Parsed {
     truncated_tail: bool,
 }
 
+impl Parsed {
+    /// Nothing is left to look into: the run ended, its journal is whole, and
+    /// every file it rewrote was read back unchanged. The exit code says less;
+    /// a daemon pass normally ends at its time limit and records 4.
+    fn settled(&self) -> bool {
+        self.footer.is_some()
+            && !self.truncated_tail
+            && self.operations.iter().all(|(_, report)| {
+                report
+                    .as_ref()
+                    .is_some_and(|report| report.content_verified || !report.mutation_attempted)
+            })
+    }
+}
+
 /// Inspect a journal and re-hash unfinished inputs within a logical-byte and
 /// cooperative time budget.
 ///
@@ -559,13 +574,14 @@ pub(super) use writer::AuditSession;
     )
 ))]
 mod writer {
+    use std::ffi::CStr;
     use std::fmt::Write as _;
     use std::io::Write as _;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, mkdirat, openat, statat};
+    use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, mkdirat, openat, statat, unlinkat};
 
     use super::super::native_recovery::{NativeRecovery, RecoverySurface};
     use super::super::{CompressionJournalAdmission, CompressionRecoveryObserver};
@@ -576,9 +592,12 @@ mod writer {
     static NEXT: AtomicU64 = AtomicU64::new(0);
 
     // Reserve the largest possible run before admitting its first mutation.
-    // History is never removed here: a full store needs operator archival.
+    // A full store gives up settled runs older than RETIRE_AFTER, oldest first,
+    // or the daemon's mode would end for good after 4096 passes (bd-a63s).
+    // Anything else needs operator archival.
     pub(super) const MAX_STORE_BYTES: u64 = 1024 * 1024 * 1024;
     pub(super) const MAX_STORE_FILES: usize = 4096;
+    pub(super) const RETIRE_AFTER: Duration = Duration::from_hours(30 * 24);
     const STORE_SCAN_BUDGET: Duration = Duration::from_secs(2);
 
     pub(in crate::scanner::compression) struct AuditSession {
@@ -878,7 +897,7 @@ mod writer {
         let device = directory.metadata()?.dev();
         let uid = nix::unistd::geteuid().as_raw();
         let mut entries = Dir::read_from(directory)?;
-        let mut files = 0;
+        let mut history = Vec::new();
         let mut bytes = 0_u64;
         loop {
             store_budget(deadline)?;
@@ -890,8 +909,6 @@ mod writer {
             if name.to_bytes() == b"." || name.to_bytes() == b".." {
                 continue;
             }
-            files += 1;
-            require_store_capacity(files, bytes)?;
             // Do not open an observed device or FIFO just to measure it.
             // NOFOLLOW/NONBLOCK also close the symlink/blocking race after stat.
             let observed = statat(directory, name, AtFlags::SYMLINK_NOFOLLOW)?;
@@ -928,9 +945,58 @@ mod writer {
             bytes = bytes
                 .checked_add(charged)
                 .ok_or_else(|| invalid("compression audit store byte accounting overflowed"))?;
-            require_store_capacity(files, bytes)?;
+            history.push((metadata.mtime(), name.to_owned(), charged));
         }
+        let mut files = history.len();
+        let retire_before = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| invalid("clock precedes the journal epoch"))?
+            .saturating_sub(RETIRE_AFTER)
+            .as_secs();
+        history.sort_unstable();
+        for (modified, name, charged) in history {
+            if require_store_capacity(files, bytes).is_ok()
+                || u64::try_from(modified).is_ok_and(|modified| modified >= retire_before)
+            {
+                break;
+            }
+            store_budget(deadline)?;
+            if retire(directory, &name)? {
+                files -= 1;
+                bytes -= charged;
+            }
+        }
+        require_store_capacity(files, bytes)?;
         store_budget(deadline)
+    }
+
+    /// Remove one journal if its run is settled ([`Parsed::settled`]). An
+    /// unfinished, torn, failed or unreadable one stays for its operator.
+    fn retire(directory: &File, name: &CStr) -> io::Result<bool> {
+        let file = File::from(openat(
+            directory,
+            name,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?);
+        file.try_lock_shared().map_err(live_writer)?;
+        let held = HeldLock::new(file);
+        let before = Identity::read(&held.file)?;
+        if before.size > MAX_JOURNAL_BYTES || before.links != 1 {
+            return Ok(false);
+        }
+        let mut bytes = Vec::new();
+        (&held.file)
+            .take(MAX_JOURNAL_BYTES + 1)
+            .read_to_end(&mut bytes)?;
+        if !parse_records(&bytes).is_ok_and(|run| run.settled())
+            || Identity::read(&held.file)? != before
+            || statat(directory, name, AtFlags::SYMLINK_NOFOLLOW)?.st_ino != before.inode
+        {
+            return Ok(false);
+        }
+        unlinkat(directory, name, AtFlags::empty())?;
+        Ok(true)
     }
 
     struct Writer {
@@ -1078,8 +1144,7 @@ mod writer {
             );
             let name = format!("{run_id}.jsonl");
             // Create relative to the verified directory, exclusively. Never
-            // follow a final symlink, overwrite, append to an older run, or
-            // rotate/delete an operator's audit history.
+            // follow a final symlink, overwrite, or append to an older run.
             let path = root.join(&name);
             let creation_surface = directory_surface.child(&path);
             let file = recovery.observe(&creation_surface, "journal_file_create", || {

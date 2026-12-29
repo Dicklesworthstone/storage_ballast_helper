@@ -620,6 +620,86 @@ fn aggregate_limit_counts_sparse_history_before_creating_a_run() {
     }
 }
 
+/// The journal of one pass over one file, up to and including `last`.
+fn history(outcome: &str, rewritten: bool, verified: bool, last: &str) -> Vec<u8> {
+    let (_temp, mut session, file, mut item) = fixture();
+    session.prepare(&mut item, &file).unwrap();
+    if last != "intent" {
+        item.outcome = outcome.into();
+        item.mutation_attempted = rewritten;
+        item.content_verified = verified;
+        item.sha256_after = verified.then(|| ABC.into());
+        session.complete(&item).unwrap();
+    }
+    if last == "footer" {
+        session.finish(4, 1).unwrap();
+    }
+    fs::read(session.path().unwrap()).unwrap()
+}
+
+#[test]
+fn a_full_store_gives_up_only_old_settled_runs() {
+    let done = history("compressed", true, true, "footer");
+    let refused = history("failed", false, false, "footer");
+    let mut torn = done.clone();
+    torn.extend_from_slice(b"{\"schema\"");
+    let day = Duration::from_hours(24);
+    let (old, young) = (writer::RETIRE_AFTER + day, writer::RETIRE_AFTER - day);
+    for (what, content, age, full, goes) in [
+        ("finished at its time limit", &done, old, true, true),
+        ("refused before any rewrite", &refused, old, true, true),
+        ("the store has room", &done, old, false, false),
+        ("too young", &done, young, true, false),
+        (
+            "interrupted in a file",
+            &history("", false, false, "intent"),
+            old,
+            true,
+            false,
+        ),
+        (
+            "no end of run",
+            &history("compressed", true, true, "outcome"),
+            old,
+            true,
+            false,
+        ),
+        (
+            "contents not verified",
+            &history("partial", true, false, "footer"),
+            old,
+            true,
+            false,
+        ),
+        ("torn", &torn, old, true, false),
+        ("not a journal", &b"notes\n".to_vec(), old, true, false),
+    ] {
+        let (temp, mut session, file, mut item) = fixture();
+        let directory = private_store(&temp);
+        let then = std::time::SystemTime::now() - age;
+        // Uses up the budget exactly, is older still, and is no settled run.
+        let filler = private_history(&directory.join("unfinished.jsonl"));
+        if full {
+            filler
+                .set_len(writer::MAX_STORE_BYTES - MAX_JOURNAL_BYTES)
+                .unwrap();
+        }
+        filler.set_modified(then - day).unwrap();
+        let path = directory.join("run.jsonl");
+        let mut run = private_history(&path);
+        run.write_all(content).unwrap();
+        run.set_modified(then).unwrap();
+
+        let result = session.prepare(&mut item, &file);
+        assert_eq!(result.is_ok(), goes || !full, "{what}: {result:?}");
+        assert_eq!(path.exists(), !goes, "{what}");
+        assert!(directory.join("unfinished.jsonl").exists(), "{what}");
+        if path.exists() {
+            assert_eq!(&fs::read(&path).unwrap(), content, "{what}");
+        }
+    }
+}
+
 #[test]
 fn an_active_store_reservation_refuses_a_second_writer_without_creating_a_file() {
     let (temp, mut first, file, mut item) = fixture();
