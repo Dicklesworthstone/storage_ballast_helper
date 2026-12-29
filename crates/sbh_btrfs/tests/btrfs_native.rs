@@ -116,17 +116,14 @@ fn native_compression_preserves_every_byte_size_and_mtime() {
         "{after:?}; FIEMAP now: {}",
         fiemap_now(&path)
     );
-    // Discovery reads FIEMAP, which cannot tell a lone raw block (btrfs never
-    // compresses one sector; each commit landing mid-defrag can split one off,
-    // about 1 run in 80 under forced commits, twice in one run under a parallel
-    // suite) from a bookend into a raw allocation. It may keep such a file for
-    // the executor, whose inspection (asserted above) excludes it.
-    let discovery = discovery_exclusion(&file, deadline()).unwrap();
-    let largest_raw = largest_raw_range(&file, stamp.size);
-    assert!(
-        discovery == Some("already_compressed_extents")
-            || (discovery.is_none() && largest_raw <= file.metadata().unwrap().blksize()),
-        "discovery {discovery:?} with a {largest_raw}-byte raw range; FIEMAP now: {}",
+    // As root, discovery asks the extent items, so a lone raw block (btrfs never
+    // compresses one sector, and a commit landing mid-defrag can split one off)
+    // cannot bring a finished file back in every pass.
+    assert_eq!(
+        discovery_exclusion(&file, deadline()).unwrap(),
+        Some("already_compressed_extents"),
+        "largest raw range {} bytes; FIEMAP now: {}",
+        largest_raw_range(&file, stamp.size),
         fiemap_now(&path)
     );
     let mut actual = Vec::new();

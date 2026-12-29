@@ -317,7 +317,12 @@ pub fn discovery_exclusion(file: &File, deadline: Instant) -> io::Result<Option<
     let inode_flags = ioctl::inode_flags(file)?;
     // A positive inode veto needs no mapping sweep. In particular, querying
     // a large incompressible file must not consume another pass's deadline.
-    let mappings = if inode_flags & ioctl::EXCLUDED_INODE_FLAGS != 0 {
+    // Nor does a file an earlier pass finished: FIEMAP looks up who shares
+    // every extent, 45 ms for 128 of them, on ts2 a whole search for a few
+    // hundred finished files (bd-b0dj).
+    let vetoed = inode_flags & ioctl::EXCLUDED_INODE_FLAGS != 0;
+    let finished = !vetoed && nothing_raw_left(file, stamp.inode, deadline).unwrap_or(false);
+    let mappings = if vetoed || finished {
         Vec::new()
     } else {
         ioctl::fiemap_extents(file, 0, stamp.size, deadline)?
@@ -329,6 +334,20 @@ pub fn discovery_exclusion(file: &File, deadline: Instant) -> io::Result<Option<
     }
     check_deadline(deadline)?;
     Ok(cheap_exclusion(inode_flags, &mappings))
+}
+
+/// Whether [`inspect`] would call the file compressed to the end. Needs the
+/// privilege for tree searches; without it, FIEMAP has to answer.
+fn nothing_raw_left(file: &File, inode: u64, deadline: Instant) -> io::Result<bool> {
+    let sector = file.metadata()?.blksize();
+    let (mut encoded, mut raw) = (false, false);
+    ioctl::visit_items(file, 0, inode, 108, deadline, |_, item| {
+        let parsed = parse_file_extent(item)?;
+        encoded |= parsed.encoded;
+        raw |= parsed.shrinkable_raw(sector);
+        Ok(())
+    })?;
+    Ok(encoded && !raw)
 }
 
 fn cheap_exclusion(inode_flags: u32, mappings: &[ioctl::MappedExtent]) -> Option<&'static str> {

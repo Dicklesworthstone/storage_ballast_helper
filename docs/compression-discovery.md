@@ -56,9 +56,11 @@ checks and sacred-path catalog. Hard-linked files, young/future-dated files,
 small files and already-compressed suffixes are excluded. A bounded native probe
 also excludes NOCOW, NOCOMP, immutable or append-only flags, shared/reflinked
 extents, and files with no raw data remaining before they consume the selection
-budget. The probe does not write back dirty data or require privileged tree
-searches. If it cannot establish an exclusion, the executor still performs its
-ordinary full, fresh inspection; selection alone never establishes eligibility.
+budget. The probe does not write back dirty data. With root it recognizes a
+finished file by a tree search; without, FIEMAP answers, which is much slower on
+a file with many extents. If it cannot establish an exclusion, the executor still
+performs its ordinary full, fresh inspection; selection alone never establishes
+eligibility.
 
 ### Git content is excluded, including untracked build outputs
 

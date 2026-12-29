@@ -18,6 +18,10 @@ Compare: [`v0.9.15...v0.9.16`](https://github.com/Dicklesworthstone/storage_ball
 - **The search for files to compress asks a file's own size and age first**
   (bd-b0dj). It looked at every folder above every file before that, 64 link
   lookups each, and spent 36 CPU-seconds on 14,000 files, most of them too small.
+- **Files that are already compressed no longer use up the search** (bd-b0dj).
+  Every pass asked btrfs who shares each of their extents, 45 ms per 128 of
+  them, and a few hundred finished files took its whole minute. A service with
+  root rights now reads from the extent records that nothing raw is left.
 
 ## v0.9.15 **[release]**
 
