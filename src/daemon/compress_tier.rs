@@ -27,6 +27,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use crate::core::config::{CompressConfig, Config, PressureConfig};
+use crate::daemon::cpu_budget::SEPARATE_CPU;
 use crate::daemon::policy::PolicyEngine;
 use crate::daemon::recovery_probe::RecoveryHolds;
 use crate::logger::compression::CompressionActivity;
@@ -898,6 +899,8 @@ impl CompressTier {
             .name("sbh-compress".to_string())
             .spawn(move || {
                 let _guard = guard;
+                // Cleanup and its scans must not wait for this pass.
+                let _cpu = SEPARATE_CPU.enter();
                 let control = CompressionControl {
                     stop: Some(&stop),
                     journal_admission: None,
@@ -1576,8 +1579,10 @@ fn record_outcome(observation: CompressionObservation<'_>, logger: &ActivityLogg
     }
 }
 
-/// Outcome counts and referenced bytes saved. Saved bytes are not yet free
-/// space: btrfs releases an old extent once nothing references it.
+/// Outcome counts, referenced bytes saved, and one file that was not
+/// compressed with the reason, since a file refused before its journal entry
+/// is recorded nowhere else. Saved bytes are not yet free space: btrfs
+/// releases an old extent once nothing references it.
 fn summarize(report: &CompressionReport) -> String {
     let count = |outcome: &str| {
         report
@@ -1592,9 +1597,21 @@ fn summarize(report: &CompressionReport) -> String {
         .filter_map(|file| file.reclaim.as_ref())
         .map(|reclaim| reclaim.referenced_bytes_saved)
         .sum();
+    let example = ["partial", "failed", "skipped"]
+        .iter()
+        .find_map(|outcome| report.files.iter().find(|file| file.outcome == *outcome))
+        .map(|file| {
+            format!(
+                "; first {}: {}: {}",
+                file.outcome,
+                file.path.display(),
+                file.detail
+            )
+        })
+        .unwrap_or_default();
     format!(
         "pass: {} compressed, {} partial, {} skipped, {} failed, {} unvisited; {} referenced \
-         bytes saved{}",
+         bytes saved{example}{}",
         count("compressed"),
         count("partial"),
         count("skipped"),
@@ -2433,6 +2450,11 @@ pub(super) mod tests {
 
         fn sacred_paths(&self) -> Vec<crate::platform::types::SacredPath> {
             if let Some(gate) = &self.discovery_gate {
+                // A panic here ends the pass before the test hears from it.
+                assert!(
+                    SEPARATE_CPU.covers_this_thread() || cfg!(not(target_os = "linux")),
+                    "the pass is charged to the scan budget"
+                );
                 let _ = self.requests.send(gate.clone());
                 self.gate.wait(gate);
             }
@@ -4407,6 +4429,31 @@ pub(super) mod tests {
         });
         assert!(result.is_break());
         assert_eq!(*cursor.lock().unwrap(), Some(selected[1].clone()));
+    }
+
+    #[test]
+    fn the_summary_names_one_file_that_was_not_compressed_and_the_reason() {
+        let selected = paths();
+        for (outcomes, named) in [
+            (["compressed", "skipped", "failed"], Some(("failed", 2))),
+            (["failed", "failed", "partial"], Some(("partial", 2))),
+            (["skipped", "compressed", "skipped"], Some(("skipped", 0))),
+            (["compressed", "compressed", "compressed"], None),
+        ] {
+            let mut report = execution_report(&selected, &outcomes);
+            for (index, file) in report.files.iter_mut().enumerate() {
+                file.detail = format!("reason {index}");
+            }
+            let message = summarize(&report);
+            match named {
+                Some((outcome, index)) => {
+                    let path = selected[index].display();
+                    let wanted = format!("; first {outcome}: {path}: reason {index}");
+                    assert!(message.contains(&wanted), "{message}");
+                }
+                None => assert!(!message.contains("first"), "{message}"),
+            }
+        }
     }
 
     #[test]

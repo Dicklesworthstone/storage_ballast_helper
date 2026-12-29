@@ -26,6 +26,7 @@ use super::thread_group::{self, ThreadState};
 use super::{OPEN_FILES_MAX_PIDS, OPEN_FILES_SCAN_BUDGET, PROC_ROOT, pid_from_proc_entry_name};
 use crate::core::errors::{Result, SbhError};
 use crate::core::paths::resolve_absolute_path;
+use crate::daemon::cpu_budget::SEPARATE_CPU;
 use crate::platform::types::MappedRegion;
 
 const SNAPSHOT_TTL: Duration = Duration::from_secs(30);
@@ -279,10 +280,13 @@ fn bounded_snapshot(
     let lease = Arc::new(());
     *worker = Arc::downgrade(&lease);
     let (reply, result) = mpsc::sync_channel(1);
+    let separate = SEPARATE_CPU.for_helper();
     let task = std::thread::Builder::new()
         .name("sbh-linux-mappings".to_owned())
         .spawn(move || {
+            let account = separate();
             let snapshot = collect();
+            drop(account);
             drop(lease);
             let _ = reply.send(snapshot);
         });
@@ -1817,6 +1821,22 @@ mod tests {
             )
             .unwrap();
         assert!(current.under(&root).unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_worker_is_left_out_of_the_cpu_budget_only_for_a_caller_that_is() {
+        let worker_covered = || {
+            let (tell, heard) = mpsc::channel();
+            let snapshot = bounded_snapshot(&mut Weak::new(), Duration::from_secs(5), move || {
+                tell.send(SEPARATE_CPU.covers_this_thread()).unwrap();
+                Snapshot::default()
+            });
+            assert!(snapshot.incomplete.is_none());
+            heard.recv().unwrap()
+        };
+        assert!(!worker_covered());
+        let _account = SEPARATE_CPU.enter();
+        assert!(worker_covered());
     }
 
     #[test]

@@ -51,7 +51,7 @@ use crate::daemon::control::{
 };
 use crate::daemon::coverage::{UncoveredMountTracker, UncoveredObservation, roots_in_same_pool};
 use crate::daemon::cpu_budget::{
-    CpuBudget, MAX_TICK_YIELD, PassCpuGuard, STARVED_AFTER, paced_pct,
+    CpuBudget, MAX_TICK_YIELD, PassCpuGuard, SEPARATE_CPU, STARVED_AFTER, paced_pct,
 };
 use crate::daemon::discovery::{BootstrapDiscoverySnapshot, DiscoverySnapshot, RetainedDiscovery};
 use crate::daemon::filesystem_reclaim::{
@@ -2038,14 +2038,24 @@ fn record_dispatching_pass(
     *last_empty_pass_at = None;
 }
 
-/// Process CPU (user+system) this process has consumed so far, in micros.
+/// CPU (user+system) this process has consumed so far, in micros, without a
+/// compression pass that may run beside the scan.
 fn current_scan_cpu_micros() -> Option<u64> {
+    let separate = SEPARATE_CPU.micros();
     let stats = crate::platform::current().self_stats().ok()?;
     Some(
         stats
             .cpu_user_micros
-            .saturating_add(stats.cpu_system_micros),
+            .saturating_add(stats.cpu_system_micros)
+            .saturating_sub(separate),
     )
+}
+
+/// The daemon's CPU time as the CPU budget counts it. A failed reading is 0
+/// before the subtraction and never more than the last good one after it.
+fn budgeted_cpu_secs(monitor: &SelfMonitor) -> f64 {
+    let separate = SEPARATE_CPU.secs();
+    monitor.current_cpu_secs() - separate
 }
 
 #[must_use]
@@ -7531,7 +7541,7 @@ impl MonitoringDaemon {
                     behavior_state.mode.scan_aggressiveness,
                 ),
                 Instant::now(),
-                self_monitor.current_cpu_secs(),
+                budgeted_cpu_secs(&self_monitor),
             )
             .with_burst_secs(config.telemetry.cpu_budget_burst_secs),
         ));
@@ -8612,7 +8622,7 @@ impl MonitoringDaemon {
     /// return how much longer this tick should sleep.
     fn observe_cpu_budget(&mut self, level: PressureLevel) -> Duration {
         let now = Instant::now();
-        let cpu_secs = self.self_monitor.current_cpu_secs();
+        let cpu_secs = budgeted_cpu_secs(&self.self_monitor);
         let (tick, budget_yield, snapshot) = {
             let mut budget = self.cpu_budget.lock();
             let tick = budget.observe(now, cpu_secs);
@@ -30647,6 +30657,66 @@ mod tests {
             assert!(probes.load(Ordering::Relaxed) > 0, "{change}");
             assert!(daemon.wake_next_tick.reload, "{change}");
         }
+    }
+
+    /// A pass uses up to 170 CPU-seconds in five minutes on ts2, and cleanup
+    /// did not scan for seven with the disk at Critical (bd-bbsg).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_compression_pass_is_not_charged_to_the_scan_budget() {
+        const PASS_MICROS: u64 = 300_000;
+        let mut fixture = RegretDaemonFixture::new();
+        let daemon = &mut fixture.daemon;
+        let config = daemon.config.clone();
+        let process_at = |cpu_user_micros| {
+            SelfMonitor::from_telemetry_config(
+                config.paths.state_file.clone(),
+                Arc::new(MockPlatform::healthy().with_self_stats(
+                    crate::platform::types::SelfStats {
+                        rss_bytes: 2048,
+                        virtual_memory_bytes: 4096,
+                        cpu_user_micros,
+                        cpu_system_micros: 0,
+                        idle_wakeups: None,
+                        bytes_read: None,
+                        bytes_written: None,
+                    },
+                )),
+                &config.telemetry,
+            )
+        };
+        let allowance = |daemon: &mut MonitoringDaemon| {
+            daemon.observe_cpu_budget(PressureLevel::Critical);
+            let budget = daemon.cpu_budget.lock();
+            budget.pass_cpu_allowance(PressureLevel::Critical).unwrap()
+        };
+        daemon.self_monitor = process_at(0);
+        // Refills by a hundredth of a second per second: no help here.
+        *daemon.cpu_budget.lock() =
+            CpuBudget::new(1, Instant::now(), budgeted_cpu_secs(&daemon.self_monitor))
+                .with_burst_secs(1.0);
+
+        std::thread::spawn(|| {
+            let _account = SEPARATE_CPU.enter();
+            crate::daemon::cpu_budget::tests::burn(PASS_MICROS);
+        })
+        .join()
+        .unwrap();
+        daemon.self_monitor = process_at(PASS_MICROS);
+        assert!(
+            allowance(daemon) > 0.9,
+            "a scan may start right after the pass"
+        );
+        let scan = current_scan_cpu_micros().unwrap();
+        let process = crate::platform::current().self_stats().unwrap();
+        assert!(
+            process.cpu_user_micros + process.cpu_system_micros >= scan + PASS_MICROS,
+            "a running scan is not charged for it either"
+        );
+
+        // What the daemon uses itself still counts.
+        daemon.self_monitor = process_at(PASS_MICROS + 600_000_000);
+        assert!(allowance(daemon) <= 0.0);
     }
 
     #[cfg(unix)]

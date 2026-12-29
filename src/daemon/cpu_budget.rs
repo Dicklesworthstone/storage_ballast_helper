@@ -4,13 +4,15 @@
 //! `pct/100` of one core and drains by the process's own CPU time (rusage
 //! deltas), so it charges everything the daemon does: scanner passes, the
 //! priority pre-scan, maintenance passes, index work and the monitor tick.
+//! Only a compression pass is left out ([`SEPARATE_CPU`]): it has a limit of
+//! its own and must not hold back cleanup.
 //! When the bucket is in deficit the monitor loop stretches its sleep; the
 //! scanner starts a discretionary pass only with at least
 //! [`PASS_MIN_TOKENS`] in the bucket and may then spend only as much CPU as
 //! the bucket holds ([`CpuBudget::pass_cpu_allowance`]), *measured* while the
 //! pass runs by [`PassCpuGuard`]. Documented bound: over any window of `w`
 //! seconds the daemon's CPU time is at most `pct/100 * w + burst`, plus
-//! what the protected operations and the executor cost.
+//! what the protected operations, the executor and a compression pass cost.
 //!
 //! # Why the allowance is measured and not modelled
 //!
@@ -52,10 +54,13 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
 use crate::daemon::policy::ScanAggressiveness;
 use crate::monitor::pid::PressureLevel;
+#[cfg(target_os = "linux")]
+use crate::platform::linux::process::current_thread_id;
 
 /// The budget percent to pace at while the behavior matrix selects `scan`.
 ///
@@ -689,13 +694,204 @@ impl PassCpuGuard {
     }
 }
 
+/// CPU time the budget leaves out, because the work has a limit of its own.
+///
+/// That is the compression pass: one thread for at most
+/// `compress.policy.timeout_secs` every `compress.interval_minutes`, and the
+/// threads that check for it whether a process uses a file
+/// ([`SeparateCpu::for_helper`]). It waits for those, so together they keep
+/// one core busy at most.
+///
+/// Charged to the budget, one pass kept cleanup from scanning for about seven
+/// minutes with the disk at Critical, and a scan running beside it would have
+/// been stopped for CPU it never used (bd-bbsg).
+pub static SEPARATE_CPU: SeparateCpu = SeparateCpu::new();
+
+/// See [`SEPARATE_CPU`], the one instance outside the tests.
+#[derive(Debug)]
+pub struct SeparateCpu {
+    state: Mutex<SeparateState>,
+}
+
+#[derive(Debug)]
+struct SeparateState {
+    ended_micros: u64,
+    running: Vec<SeparateRun>,
+}
+
+#[derive(Debug)]
+struct SeparateRun {
+    thread: i32,
+    from_micros: u64,
+    seen_micros: u64,
+}
+
+impl SeparateRun {
+    /// What the thread has used since it registered. When it cannot be read,
+    /// the last reading stands, so the sum never falls.
+    fn used_micros(&mut self) -> u64 {
+        if let Some(now) = thread_cpu_micros(self.thread) {
+            self.seen_micros = self.seen_micros.max(now);
+        }
+        self.seen_micros - self.from_micros
+    }
+}
+
+impl SeparateCpu {
+    const fn new() -> Self {
+        Self {
+            state: Mutex::new(SeparateState {
+                ended_micros: 0,
+                running: Vec::new(),
+            }),
+        }
+    }
+
+    /// Leave out what the calling thread uses until the returned value drops.
+    /// A thread whose CPU time cannot be read stays charged to the budget.
+    pub fn enter(&self) -> SeparateThread<'_> {
+        let thread = current_thread_id();
+        if let Some(from_micros) = thread_cpu_micros(thread) {
+            self.state.lock().running.push(SeparateRun {
+                thread,
+                from_micros,
+                seen_micros: from_micros,
+            });
+        }
+        SeparateThread {
+            owner: self,
+            thread,
+        }
+    }
+
+    /// Microseconds left out so far. Ask this before the process's own CPU
+    /// time, which then includes all of it.
+    pub fn micros(&self) -> u64 {
+        let mut state = self.state.lock();
+        let running: u64 = state.running.iter_mut().map(SeparateRun::used_micros).sum();
+        state.ended_micros + running
+    }
+
+    /// [`Self::micros`] in seconds.
+    #[allow(clippy::cast_precision_loss)]
+    pub fn secs(&self) -> f64 {
+        self.micros() as f64 / 1_000_000.0
+    }
+
+    /// For a thread the caller is about to start for its own work: call the
+    /// result on that thread, and its time is left out if the caller's is.
+    pub fn for_helper<'a>(&'a self) -> impl FnOnce() -> Option<SeparateThread<'a>> + Send {
+        let covered = self.covers_this_thread();
+        move || covered.then(|| self.enter())
+    }
+
+    /// Whether what the calling thread uses is left out.
+    pub fn covers_this_thread(&self) -> bool {
+        let thread = current_thread_id();
+        let state = self.state.lock();
+        state.running.iter().any(|run| run.thread == thread)
+    }
+}
+
+/// Ends the separate account of a thread. Drop it on that thread: once a
+/// thread is gone, the time since the last reading is charged to the budget.
+#[derive(Debug)]
+pub struct SeparateThread<'a> {
+    owner: &'a SeparateCpu,
+    thread: i32,
+}
+
+impl Drop for SeparateThread<'_> {
+    fn drop(&mut self) {
+        let mut state = self.owner.state.lock();
+        let found = state
+            .running
+            .iter()
+            .position(|run| run.thread == self.thread);
+        if let Some(index) = found {
+            let used = state.running.swap_remove(index).used_micros();
+            state.ended_micros += used;
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn thread_cpu_micros(thread: i32) -> Option<u64> {
+    crate::platform::linux::process::thread_cpu_micros(thread).ok()
+}
+
+#[cfg(not(target_os = "linux"))]
+const fn current_thread_id() -> i32 {
+    0
+}
+
+/// The daemon compresses on btrfs only, so elsewhere nothing registers.
+#[cfg(not(target_os = "linux"))]
+const fn thread_cpu_micros(_thread: i32) -> Option<u64> {
+    None
+}
+
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     fn budget(pct: u8) -> (CpuBudget, Instant) {
         let now = Instant::now();
         (CpuBudget::new(pct, now, 100.0), now)
+    }
+
+    /// Keeps the calling thread busy for this much CPU time of its own.
+    #[cfg(target_os = "linux")]
+    pub(in crate::daemon) fn burn(micros: u64) {
+        let thread = current_thread_id();
+        let end = thread_cpu_micros(thread).unwrap() + micros;
+        while thread_cpu_micros(thread).unwrap() < end {
+            std::hint::black_box((0_u32..100_000).fold(0, u32::wrapping_add));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_a_registered_threads_cpu_is_left_out_and_it_stays_out_after_the_end() {
+        const BURNT: u64 = 100_000;
+        let separate = &SeparateCpu::new();
+        let (tell, heard) = std::sync::mpsc::channel();
+        let (go_on, wait) = std::sync::mpsc::channel::<()>();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                burn(BURNT);
+                let account = separate.enter();
+                assert!(separate.covers_this_thread());
+                tell.send(separate.micros()).unwrap();
+                burn(BURNT);
+                tell.send(separate.micros()).unwrap();
+                wait.recv().unwrap();
+                drop(account);
+                assert!(!separate.covers_this_thread());
+                tell.send(separate.micros()).unwrap();
+                burn(BURNT);
+            });
+            assert!(heard.recv().unwrap() < BURNT, "time before the start");
+            assert!(heard.recv().unwrap() >= BURNT);
+            let running = separate.micros();
+            assert!(running >= BURNT, "read from another thread");
+            go_on.send(()).unwrap();
+            let ended = heard.recv().unwrap();
+            assert!(ended >= running);
+            scope.spawn(|| burn(BURNT)).join().unwrap();
+            assert_eq!(separate.micros(), ended, "a thread that never registered");
+        });
+        assert!(separate.micros() < 2 * BURNT, "time after the end");
+    }
+
+    #[test]
+    fn a_thread_that_cannot_be_read_keeps_its_last_reading() {
+        let mut run = SeparateRun {
+            thread: -1,
+            from_micros: 10,
+            seen_micros: 40,
+        };
+        assert_eq!(run.used_micros(), 30);
     }
 
     fn secs(s: f64) -> Duration {

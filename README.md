@@ -1655,7 +1655,7 @@ When guardrails report a non-Pass status, a penalty (default 50.0) is added to t
 
 What actually runs at a given pressure is the behavior matrix: memory pressure (rows) crossed with disk pressure (columns) selects a scanner posture, a cleanup posture, a ballast action and a notification severity. `[behavior] preset` (or `SBH_BEHAVIOR_PRESET`) picks `v0.6` (the default: reclaim before the cliff), `v0.5` (the matrix shipped through v0.5.x, for rollback) or `custom` (`v0.6` plus `[behavior.cells.<memory>_<disk>]` overrides, which go through the never-reduce rule in `src/daemon/policy.rs`). The tables are generated from the code by `sbh docs --render README.md`.
 
-The scan posture sets the CPU pace: `aggressive` paces the scanner at twice `telemetry.cpu_budget_pct` (at most one core), `light` and `definite_only` at half, and `normal` at the configured value. Automatic scanner passes, including Critical passes, use the measured CPU allowance; Critical pressure exempts the monitor from yielding so ballast release and monitoring stay responsive. Where watching alone costs more than the budget (thousands of processes, tight memory), a pass still starts <!-- claim:constants.daemon.STARVED_AFTER_MINUTES -->15<!-- /claim --> minutes after the last one at Orange or worse, with at most <!-- claim:constants.daemon.STARVED_PASS_SECS -->60<!-- /claim --> CPU-seconds.
+The scan posture sets the CPU pace: `aggressive` paces the scanner at twice `telemetry.cpu_budget_pct` (at most one core), `light` and `definite_only` at half, and `normal` at the configured value. Automatic scanner passes, including Critical passes, use the measured CPU allowance; Critical pressure exempts the monitor from yielding so ballast release and monitoring stay responsive. Where watching alone costs more than the budget (thousands of processes, tight memory), a pass still starts <!-- claim:constants.daemon.STARVED_AFTER_MINUTES -->15<!-- /claim --> minutes after the last one at Orange or worse, with at most <!-- claim:constants.daemon.STARVED_PASS_SECS -->60<!-- /claim --> CPU-seconds. A compression pass is not counted against this budget: it runs beside cleanup within its own limits ([Lossless Reclaim Before Cleanup](#lossless-reclaim-before-cleanup)).
 
 `definite_only` also limits automatic discovery to candidate-index replay, the existing shallow artifact pre-scan and catalog probes. It defers broad recursive walks; a live switch to `definite_only` or `skip` stops an ongoing general walk at its next checkpoint. Unfinished roots remain pending so ordinary scans can reconcile them when memory pressure eases. With memory at Warn this has a limit: where the disk is at Orange or worse, a pass walks again <!-- claim:constants.daemon.HELD_WALK_MINUTES -->30<!-- /claim --> minutes after the last walk of the same folders, at the same slow pace. A walk that tight memory cut short does not count as one. With memory at Critical the walk stays off. `skip` starts no new automatic scans. Cleanup and ballast authority still follow their behavior-matrix cells, while explicit `scan-now` and SIGUSR1 requests retain their requested reconciliation scope and existing pacing rules.
 
@@ -2246,7 +2246,12 @@ pass; configured Red/Critical compression start thresholds remain supported.
 Ballast release retains its priority. Temporarily deferred candidates stay
 eligible for retry without per-path failure backoff.
 
-Source: `src/daemon/compress_tier.rs`, `src/daemon/loop_main.rs`
+A pass runs on one thread and may use up to one core for as long as
+`compress.policy.timeout_secs` allows, once every `compress.interval_minutes`.
+That CPU time comes on top of `telemetry.cpu_budget_pct`, so a pass does not
+delay the next cleanup scan. The daemon's CPU counters include it.
+
+Source: `src/daemon/compress_tier.rs`, `src/daemon/cpu_budget.rs`, `src/daemon/loop_main.rs`
 
 ### The Ballast System in Depth
 

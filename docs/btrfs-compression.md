@@ -286,6 +286,14 @@ a file (a process opens it, the free-space reserve is reached, the policy
 changes), a later pass finishes the raw remainder instead of skipping the file
 as compressed, and discovery leaves out files with nothing raw left.
 
+A pass runs on one thread and can keep one core busy until it ends. This CPU
+time is not charged to `telemetry.cpu_budget_pct`, which paces the scanner, so
+cleanup keeps scanning during and after a pass. `timeout_secs` and
+`interval_minutes` are what limits it. The daemon's CPU counters include it.
+
+The `[SBH-COMPRESS]` line of a pass counts the outcomes and names the first
+file that was not compressed, with the reason.
+
 When part of a file does not compress, btrfs marks the inode no-compress (`m`
 in lsattr). The rest of that file is still compressed in the same pass: only
 a mark the file had before the pass started stops it. The mark is left in

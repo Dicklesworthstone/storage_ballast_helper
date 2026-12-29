@@ -370,6 +370,19 @@ pub(super) fn read_self_stats() -> Result<SelfStats> {
     })
 }
 
+/// The calling thread's number, for [`thread_cpu_micros`].
+pub(crate) fn current_thread_id() -> i32 {
+    nix::unistd::gettid().as_raw()
+}
+
+/// CPU time of one thread of this process, user and system. The kernel counts
+/// it in the process's own time too, also after the thread has ended.
+pub(crate) fn thread_cpu_micros(thread: i32) -> Result<u64> {
+    let stat = read_proc_file(&format!("/proc/self/task/{thread}/stat"))?;
+    let cpu = parse_proc_self_stat(&stat, clock_ticks_per_second())?;
+    Ok(cpu.user_micros.saturating_add(cpu.system_micros))
+}
+
 fn read_proc_file(path: &str) -> Result<String> {
     fs::read_to_string(path).map_err(|source| SbhError::Io {
         path: PathBuf::from(path),

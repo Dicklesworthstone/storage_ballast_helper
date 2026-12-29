@@ -4,6 +4,24 @@ All notable changes to `storage_ballast_helper` (`sbh`) are documented here.
 
 Versions with published GitHub Release assets are marked **[release]**. Versions without that marker were tagged or referenced in commit messages but not published as GitHub Releases. `scripts/changelog_check.sh --all` audits the markers against GitHub, and `scripts/dsr_release.sh publish` refuses to publish a tag that has no section here. Commit links point to the canonical repository at `https://github.com/Dicklesworthstone/storage_ballast_helper`.
 
+## v0.9.17 **[release]**
+
+Compare: [`v0.9.16...v0.9.17`](https://github.com/Dicklesworthstone/storage_ballast_helper/compare/v0.9.16...v0.9.17)
+
+### Fixed
+
+- **A compression pass no longer keeps cleanup from scanning** (bd-bbsg). The
+  pass was charged to the CPU budget that paces the scanner. On a busy
+  workstation one used 171 CPU-seconds in five minutes, a third of them in the
+  threads that check whether a process uses a file, and no scan started for
+  seven minutes with the disk at Critical. The pass and those threads now count
+  only against the pass's own limits, `compress.policy.timeout_secs` and
+  `compress.interval_minutes`, and may use up to one core beside the scanner.
+  The CPU counters in `state.json` and `metrics.prom` still include it.
+- **The log line of a compression pass names a file that was not compressed,
+  and why** (bd-bbsg). It gave only their number. A file refused before the
+  rewrite was recorded nowhere else.
+
 ## v0.9.16 **[release]**
 
 Compare: [`v0.9.15...v0.9.16`](https://github.com/Dicklesworthstone/storage_ballast_helper/compare/v0.9.15...v0.9.16)
