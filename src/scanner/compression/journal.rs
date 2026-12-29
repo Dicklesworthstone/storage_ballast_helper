@@ -360,7 +360,12 @@ fn parse_records(bytes: &[u8]) -> io::Result<Parsed> {
                     || report.logical_bytes != intent.identity.size
                     || report.sha256_before.as_deref() != Some(intent.sha256_before.as_str())
                     || report.physical_data_bytes_before != Some(intent.physical_data_bytes_before)
-                    || !matches!(report.outcome.as_str(), "compressed" | "partial" | "failed")
+                    || !matches!(
+                        report.outcome.as_str(),
+                        "compressed" | "partial" | "failed" | "skipped"
+                    )
+                    // A stop between intent and first range.
+                    || (report.outcome == "skipped" && report.mutation_attempted)
                     || (report.outcome == "compressed"
                         && (!report.content_verified || !report.mutation_attempted))
                     || (report.content_verified
@@ -592,12 +597,11 @@ mod writer {
     static NEXT: AtomicU64 = AtomicU64::new(0);
 
     // Reserve the largest possible run before admitting its first mutation.
-    // A full store gives up settled runs older than RETIRE_AFTER, oldest first,
-    // or the daemon's mode would end for good after 4096 passes (bd-a63s).
-    // Anything else needs operator archival.
+    // A full store gives up its oldest settled runs, or the daemon's mode would
+    // end for good after 4096 of them (bd-a63s). Anything else needs operator
+    // archival.
     pub(super) const MAX_STORE_BYTES: u64 = 1024 * 1024 * 1024;
     pub(super) const MAX_STORE_FILES: usize = 4096;
-    pub(super) const RETIRE_AFTER: Duration = Duration::from_hours(30 * 24);
     const STORE_SCAN_BUDGET: Duration = Duration::from_secs(2);
 
     pub(in crate::scanner::compression) struct AuditSession {
@@ -948,31 +952,39 @@ mod writer {
             history.push((metadata.mtime(), name.to_owned(), charged));
         }
         let mut files = history.len();
-        let retire_before = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| invalid("clock precedes the journal epoch"))?
-            .saturating_sub(RETIRE_AFTER)
-            .as_secs();
+        let mut retired = Vec::new();
         history.sort_unstable();
-        for (modified, name, charged) in history {
-            if require_store_capacity(files, bytes).is_ok()
-                || u64::try_from(modified).is_ok_and(|modified| modified >= retire_before)
-            {
+        for (_, name, charged) in history {
+            if require_store_capacity(files, bytes).is_ok() {
                 break;
             }
             store_budget(deadline)?;
-            if retire(directory, &name)? {
+            // One that cannot be read stays, and the next one is tried.
+            if settled(directory, &name).unwrap_or(false) {
                 files -= 1;
                 bytes -= charged;
+                retired.push(name);
             }
         }
+        // Nothing goes unless that makes room.
         require_store_capacity(files, bytes)?;
-        store_budget(deadline)
+        store_budget(deadline)?;
+        for name in retired {
+            unlinkat(directory, &name, AtFlags::empty()).map_err(|error| {
+                io::Error::new(
+                    io::Error::from(error).kind(),
+                    format!(
+                        "compression audit store is full and its settled journal {} cannot be removed: {error}",
+                        name.to_string_lossy()
+                    ),
+                )
+            })?;
+        }
+        Ok(())
     }
 
-    /// Remove one journal if its run is settled ([`Parsed::settled`]). An
-    /// unfinished, torn, failed or unreadable one stays for its operator.
-    fn retire(directory: &File, name: &CStr) -> io::Result<bool> {
+    /// Whether this journal's run is settled ([`Parsed::settled`]).
+    fn settled(directory: &File, name: &CStr) -> io::Result<bool> {
         let file = File::from(openat(
             directory,
             name,
@@ -982,21 +994,14 @@ mod writer {
         file.try_lock_shared().map_err(live_writer)?;
         let held = HeldLock::new(file);
         let before = Identity::read(&held.file)?;
-        if before.size > MAX_JOURNAL_BYTES || before.links != 1 {
+        if before.size > MAX_JOURNAL_BYTES {
             return Ok(false);
         }
         let mut bytes = Vec::new();
         (&held.file)
             .take(MAX_JOURNAL_BYTES + 1)
             .read_to_end(&mut bytes)?;
-        if !parse_records(&bytes).is_ok_and(|run| run.settled())
-            || Identity::read(&held.file)? != before
-            || statat(directory, name, AtFlags::SYMLINK_NOFOLLOW)?.st_ino != before.inode
-        {
-            return Ok(false);
-        }
-        unlinkat(directory, name, AtFlags::empty())?;
-        Ok(true)
+        Ok(parse_records(&bytes)?.settled() && Identity::read(&held.file)? == before)
     }
 
     struct Writer {

@@ -51,7 +51,8 @@ fn fixture_with(bytes: Vec<u8>) -> (PathBuf, Vec<u8>, File) {
 }
 
 /// Each FIEMAP extent's (logical, length, flags) as `filefrag -v` sees it,
-/// for failure messages: discovery reads FIEMAP, `inspect` the extent tree.
+/// for failure messages. Discovery reads FIEMAP only where the extent tree,
+/// which `inspect` reads, does not already show a finished file.
 fn fiemap_now(path: &std::path::Path) -> String {
     let output = Command::new("filefrag").arg("-v").arg(path).output();
     match output {
@@ -377,6 +378,11 @@ fn a_lone_raw_tail_block_leaves_a_compressed_file_excluded() {
         assert_eq!(
             after.exclusion(),
             Some("already_encoded_or_compressed"),
+            "tail {tail}"
+        );
+        assert_eq!(
+            discovery_exclusion(&file, deadline()).unwrap(),
+            Some("already_compressed_extents"),
             "tail {tail}"
         );
         assert!(after.physical_data_bytes < before.physical_data_bytes / 4);

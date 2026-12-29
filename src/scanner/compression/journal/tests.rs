@@ -638,66 +638,86 @@ fn history(outcome: &str, rewritten: bool, verified: bool, last: &str) -> Vec<u8
 }
 
 #[test]
-fn a_full_store_gives_up_only_old_settled_runs() {
+fn a_full_store_gives_up_only_settled_runs_and_only_to_make_room() {
     let done = history("compressed", true, true, "footer");
     let refused = history("failed", false, false, "footer");
+    let stopped = history("skipped", false, false, "footer");
+    let interrupted = history("", false, false, "intent");
+    let endless = history("compressed", true, true, "outcome");
+    let unverified = history("partial", true, false, "footer");
     let mut torn = done.clone();
     torn.extend_from_slice(b"{\"schema\"");
-    let day = Duration::from_hours(24);
-    let (old, young) = (writer::RETIRE_AFTER + day, writer::RETIRE_AFTER - day);
-    for (what, content, age, full, goes) in [
-        ("finished at its time limit", &done, old, true, true),
-        ("refused before any rewrite", &refused, old, true, true),
-        ("the store has room", &done, old, false, false),
-        ("too young", &done, young, true, false),
-        (
-            "interrupted in a file",
-            &history("", false, false, "intent"),
-            old,
-            true,
-            false,
-        ),
-        (
-            "no end of run",
-            &history("compressed", true, true, "outcome"),
-            old,
-            true,
-            false,
-        ),
-        (
-            "contents not verified",
-            &history("partial", true, false, "footer"),
-            old,
-            true,
-            false,
-        ),
-        ("torn", &torn, old, true, false),
-        ("not a journal", &b"notes\n".to_vec(), old, true, false),
+    let notes = b"notes\n".to_vec();
+    let full = Some(0);
+    for (what, content, over, goes) in [
+        ("finished at its time limit", &done, full, true),
+        ("refused before any rewrite", &refused, full, true),
+        ("stopped before any rewrite", &stopped, full, true),
+        ("the store has room", &done, None, false),
+        ("no room even without it", &done, Some(1 << 20), false),
+        ("interrupted in a file", &interrupted, full, false),
+        ("no end of run", &endless, full, false),
+        ("contents not verified", &unverified, full, false),
+        ("torn", &torn, full, false),
+        ("not a journal", &notes, full, false),
     ] {
         let (temp, mut session, file, mut item) = fixture();
         let directory = private_store(&temp);
-        let then = std::time::SystemTime::now() - age;
-        // Uses up the budget exactly, is older still, and is no settled run.
+        // Uses up the budget, is older, and is no settled run.
         let filler = private_history(&directory.join("unfinished.jsonl"));
-        if full {
+        if let Some(over) = over {
             filler
-                .set_len(writer::MAX_STORE_BYTES - MAX_JOURNAL_BYTES)
+                .set_len(writer::MAX_STORE_BYTES - MAX_JOURNAL_BYTES + over)
                 .unwrap();
         }
-        filler.set_modified(then - day).unwrap();
+        filler.set_modified(std::time::UNIX_EPOCH).unwrap();
         let path = directory.join("run.jsonl");
         let mut run = private_history(&path);
         run.write_all(content).unwrap();
-        run.set_modified(then).unwrap();
 
         let result = session.prepare(&mut item, &file);
-        assert_eq!(result.is_ok(), goes || !full, "{what}: {result:?}");
+        assert_eq!(result.is_ok(), goes || over.is_none(), "{what}: {result:?}");
         assert_eq!(path.exists(), !goes, "{what}");
         assert!(directory.join("unfinished.jsonl").exists(), "{what}");
         if path.exists() {
             assert_eq!(&fs::read(&path).unwrap(), content, "{what}");
         }
     }
+}
+
+#[test]
+fn a_store_at_its_file_limit_gives_up_one_run_the_oldest_settled() {
+    let (temp, mut session, file, mut item) = fixture();
+    let directory = private_store(&temp);
+    let done = history("compressed", true, true, "footer");
+    let day = |days: u64| std::time::UNIX_EPOCH + Duration::from_hours(24 * days);
+    for (name, days) in [("newer", 2), ("older", 1)] {
+        let mut run = private_history(&directory.join(name));
+        run.write_all(&done).unwrap();
+        run.set_modified(day(days)).unwrap();
+    }
+    for index in 2..writer::MAX_STORE_FILES {
+        let mut note = private_history(&directory.join(format!("note-{index}")));
+        note.write_all(b"notes\n").unwrap();
+        note.set_modified(day(0)).unwrap();
+    }
+    session.prepare(&mut item, &file).unwrap();
+    assert!(!directory.join("older").exists());
+    assert!(directory.join("newer").exists());
+    assert_eq!(
+        fs::read_dir(&directory).unwrap().count(),
+        writer::MAX_STORE_FILES
+    );
+}
+
+/// The daemon stops a pass between intent and first range when pressure
+/// turns Red or it shuts down. Its journal was refused as malformed.
+#[test]
+fn a_run_stopped_before_its_first_range_stays_readable() {
+    let run = parse_records(&history("skipped", false, false, "footer")).unwrap();
+    assert!(run.settled());
+    assert_eq!(run.operations[0].1.as_ref().unwrap().outcome, "skipped");
+    assert!(parse_records(&history("skipped", true, false, "footer")).is_err());
 }
 
 #[test]

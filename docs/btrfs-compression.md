@@ -126,13 +126,14 @@ two-second cooperative budget, and refuses non-regular, non-private, foreign,
 multi-link or uninspectable entries. Filesystem operations themselves can take
 longer than the cooperative budget.
 
-At capacity, a new run first removes settled journals older than 30 days, oldest
-first and only as many as it needs. Settled means the run ended, its journal is
-whole, and every file it rewrote was read back unchanged. Interrupted, torn,
-failed or unreadable journals are never removed and stay available for recovery.
-If that does not make room, apply refuses before rewriting any input and asks the
-operator to archive reviewed completed journals. Below capacity nothing is
-rotated, deleted or pruned. The reservation is an application admission limit,
+At capacity, a new run first removes settled journals, oldest first and only as
+many as it needs. Settled means the run ended, its journal is whole, and every
+file it rewrote was read back unchanged. Journals of interrupted runs, torn or
+unreadable ones, and those with a rewritten file whose contents were not verified
+are never removed and stay available for recovery. If the settled ones do not
+make enough room, none is removed: apply refuses before rewriting any input and
+asks the operator to archive reviewed completed journals. Below capacity nothing
+is rotated, deleted or pruned. The reservation is an application admission limit,
 not disk-space preallocation or a filesystem quota against external writers
 or older binaries that do not honor the directory lock.
 

@@ -428,13 +428,15 @@ impl<'a, A: Access> Sweep<'a, A> {
         // released the address space the open file belongs to: the file reads
         // empty while the process runs on. Opened again, it shows the new
         // program's, which the waits give the kernel time to map (bd-659x).
+        let mut again = false;
         for settle in EXIT_SETTLE {
-            if !self.maps_unexplained(&process, pid) || self.expired() {
+            if !self.maps_unexplained(&process, pid, again) || self.expired() {
                 return;
             }
             std::thread::sleep(settle);
+            again = true;
         }
-        if self.maps_unexplained(&process, pid) {
+        if self.maps_unexplained(&process, pid, again) {
             self.snapshot.fail(format!(
                 "PID {pid} empty maps without terminal/kernel evidence"
             ));
@@ -442,8 +444,10 @@ impl<'a, A: Access> Sweep<'a, A> {
     }
 
     /// Record one process's mappings. True if it shows none and
-    /// [`Self::empty_maps_expected`] finds no reason.
-    fn maps_unexplained(&mut self, process: &Path, pid: i32) -> bool {
+    /// [`Self::empty_maps_expected`] finds no reason. Read `again`, only a
+    /// file counts: the kernel lets readers in once the new stack exists,
+    /// before the program itself is mapped.
+    fn maps_unexplained(&mut self, process: &Path, pid: i32, again: bool) -> bool {
         let file = match self.access.open(&process.join("maps")) {
             Ok(file) => file,
             Err(error) => {
@@ -480,7 +484,8 @@ impl<'a, A: Access> Sweep<'a, A> {
                 !self.expired()
             }) {
                 Ok(false) => {
-                    unexplained = lines == 0 && !self.empty_maps_expected(process, pid);
+                    let nothing = if again { view.is_none() } else { lines == 0 };
+                    unexplained = nothing && !self.empty_maps_expected(process, pid);
                     break;
                 }
                 Ok(true) => {}
@@ -871,7 +876,8 @@ fn path_spellings(path: &Path) -> Vec<PathBuf> {
 mod tests {
     use super::super::thread_group::PF_EXITING;
     use super::*;
-    use std::collections::BTreeMap;
+    use std::cell::RefCell;
+    use std::collections::{BTreeMap, VecDeque};
     use std::rc::Rc;
 
     struct Fixture {
@@ -918,8 +924,8 @@ mod tests {
     struct Faults {
         errors: BTreeMap<PathBuf, i32>,
         read_errors: BTreeMap<PathBuf, i32>,
-        /// Maps opened this many times first belong to a released address space.
-        released: Cell<usize>,
+        /// What the first opens of a maps file show, in order.
+        early_maps: RefCell<VecDeque<&'static [u8]>>,
         entry_error: Option<PathBuf>,
         absent_pid: Option<i32>,
         clock: Rc<Cell<Instant>>,
@@ -933,7 +939,7 @@ mod tests {
             Self {
                 errors: BTreeMap::new(),
                 read_errors: BTreeMap::new(),
-                released: Cell::new(0),
+                early_maps: RefCell::default(),
                 entry_error: None,
                 absent_pid: None,
                 clock: Rc::new(Cell::new(Instant::now())),
@@ -994,9 +1000,10 @@ mod tests {
             if let Some(&code) = self.read_errors.get(path) {
                 return Ok(Box::new(FailingReader(code)));
             }
-            if path.ends_with("maps") && self.released.get() > 0 {
-                self.released.set(self.released.get() - 1);
-                return Ok(Box::new(io::empty()));
+            if path.ends_with("maps")
+                && let Some(early) = self.early_maps.borrow_mut().pop_front()
+            {
+                return Ok(Box::new(early));
             }
             Ok(Box::new(AdvancingReader {
                 inner: Native.open(path)?,
@@ -1148,20 +1155,30 @@ mod tests {
     }
 
     /// bd-659x: maps opened just before an exec read empty for good; opened
-    /// again they are the new program's. A process that stays empty holds.
+    /// again they are the new program's. A process that stays empty holds, and
+    /// so does one whose new program is not mapped yet.
     #[test]
     fn a_process_that_starts_another_program_during_the_sweep_is_read_again() {
-        for (released, complete) in [(1, true), (EXIT_SETTLE.len(), true), (4, false)] {
+        const GONE: &[u8] = b"";
+        const STACK: &[u8] = b"7ffc0000-7ffd0000 rw-p 00000000 00:00 0 [stack]\n";
+        let cases: [(&[&'static [u8]], bool); 5] = [
+            (&[GONE], true),
+            (&[GONE, GONE, GONE], true),
+            (&[GONE, STACK, STACK], true),
+            (&[GONE, GONE, GONE, GONE], false),
+            (&[GONE, STACK, STACK, STACK], false),
+        ];
+        for (early, complete) in cases {
             let fixture = Fixture::new();
             fixture.maps(1, &fixture.row("new-program"));
             fs::write(fixture.proc.join("1/stat"), task_stat(1, "R", 0, 1)).unwrap();
             let access = Faults {
-                released: Cell::new(released),
+                early_maps: RefCell::new(early.iter().copied().collect()),
                 ..Faults::default()
             };
             let result = fixture.scan(&access, Limits::default());
-            assert_eq!(result.incomplete.is_none(), complete, "{released}");
-            assert_eq!(result.regions.len(), usize::from(complete), "{released}");
+            assert_eq!(result.incomplete.is_none(), complete, "{early:?}");
+            assert_eq!(result.regions.len(), usize::from(complete), "{early:?}");
         }
     }
 

@@ -25,12 +25,16 @@ Compare: [`v0.9.15...v0.9.16`](https://github.com/Dicklesworthstone/storage_ball
 - **A program that starts another one while sbh reads its memory map no longer
   counts as unreadable** (bd-659x). The map read empty although the process ran
   on, which ended a compression pass and held a deletion batch. sbh now opens
-  the map again after a short wait; one that stays empty holds as before.
+  the map again after a short wait and holds as before if no file shows up in it.
 - **The daemon's compression no longer ends for good when its journal store is
-  full** (bd-a63s). One pass writes one journal, the store holds 4,096, and
-  nothing ever left it, so at 48 passes a day the mode stopped after 85 days.
-  A full store now gives up the oldest journals over 30 days old, and only of
-  runs that ended with every rewritten file read back unchanged.
+  full** (bd-a63s). A pass over one folder writes one journal, the store holds
+  4,096, and nothing ever left it: with one folder every 30 minutes the mode
+  stopped after 85 days. A full store now gives up its oldest journals, only as
+  many as it needs, and only of runs that ended with every rewritten file read
+  back unchanged.
+- **`--recover-journal` reads the journal of a stopped run** (bd-a63s). A pass
+  stopped just before its first rewrite recorded the file as skipped, which the
+  reader refused as malformed.
 
 ## v0.9.15 **[release]**
 
