@@ -900,12 +900,13 @@ pub struct TelemetryConfig {
     pub daemon_rss_warning_bytes: u64,
     /// RSS hard cap that makes the daemon exit nonzero for service restart.
     pub daemon_rss_hard_limit_bytes: u64,
-    /// CPU budget for the whole daemon as percent of one core (Q7): a token
-    /// bucket with a 5 s burst that scanner passes, pre-scans, maintenance,
-    /// index work and the monitor tick all draw from; in deficit the daemon
-    /// yields. Critical monitor ticks, ballast release, state writes and
-    /// heartbeats never wait; automatic Critical scans still use a finite
-    /// funded slice. 0 disables pacing; accounting still shows in `sbh status`.
+    /// CPU budget for the daemon as percent of one core (Q7): a token bucket
+    /// with a 5 s burst that scanner passes, pre-scans, maintenance, index work
+    /// and the monitor tick all draw from, but not a compression pass; in
+    /// deficit the daemon yields. Critical monitor ticks, ballast release, state
+    /// writes and heartbeats never wait; automatic Critical scans still use a
+    /// finite funded slice. 0 disables pacing; accounting still shows in
+    /// `sbh status`.
     pub cpu_budget_pct: u8,
     /// Depth of the CPU token bucket in CPU-seconds: the most a single
     /// discretionary scan pass may spend, and the size of the burst the

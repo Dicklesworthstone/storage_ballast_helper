@@ -6,7 +6,7 @@ use std::fs::{self, File};
 use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
@@ -119,6 +119,7 @@ pub(super) fn run(
     };
     let mut admitted_bytes = 0_u64;
     let mut identities = BTreeSet::new();
+    let mut builds = BuildDirectories::default();
     let mut audit = AuditSession::new(
         config
             .paths
@@ -161,6 +162,7 @@ pub(super) fn run(
             &control,
             &mut admitted_bytes,
             &mut identities,
+            &mut builds,
             &mut audit,
         );
         let mut stopped = false;
@@ -276,6 +278,7 @@ fn process_file(
     control: &PassControl<'_>,
     admitted_bytes: &mut u64,
     identities: &mut BTreeSet<(u64, u64)>,
+    builds: &mut BuildDirectories,
     audit: &mut AuditSession,
 ) -> io::Result<()> {
     let recovery = Arc::clone(audit.recovery());
@@ -366,7 +369,7 @@ fn process_file(
             file.try_lock().map_err(io::Error::from)
         })?;
     }
-    check_active(&canonical, file.as_raw_fd(), platform)?;
+    check_active(&canonical, &file, builds, platform)?;
     let before = recovery.observe(&surface, "input_inspect", || {
         sbh_btrfs::inspect(&file, control.deadline)
     })?;
@@ -429,12 +432,13 @@ fn process_file(
                 if let Some(selection) = selection {
                     selection.validate_scope(&canonical)?;
                 }
-                // Three /proc sweeps per check: between chunks, at most every
-                // few seconds. A writer is caught by the stamp check on every
-                // chunk and by the final hash; this keeps users' readers and
-                // executables from sharing the file with a rewrite.
+                // Where the kernel gives no answer this walks /proc three
+                // times, so between chunks at most every few seconds. A writer
+                // is caught by the stamp check on every chunk and by the final
+                // hash; this keeps users' readers and executables from sharing
+                // the file with a rewrite.
                 if last_active_check.is_none_or(|at| at.elapsed() >= ACTIVE_RECHECK_INTERVAL) {
-                    check_active(&canonical, file.as_raw_fd(), platform)?;
+                    check_active(&canonical, &file, builds, platform)?;
                     last_active_check = Some(Instant::now());
                 }
                 recovery.observe(&surface, "input_headroom", || {
@@ -501,7 +505,7 @@ fn process_file(
     // here, and a file mapped since is left unverified rather than hashed
     // from its cache.
     let verification_deadline = Instant::now() + file_allowance(before.stamp.size);
-    let from_disk = check_active(&canonical, file.as_raw_fd(), platform)
+    let from_disk = check_active(&canonical, &file, builds, platform)
         .and_then(|()| recovery.observe(&surface, "input_postflight_sync", || file.sync_all()))
         .and_then(|()| {
             recovery.observe(&surface, "input_drop_cache", || {
@@ -667,9 +671,86 @@ fn check_control_overlap(path: &Path, protected: &Path, subtree: bool) -> io::Re
     }
 }
 
-fn check_active(path: &Path, own_fd: i32, platform: &dyn Platform) -> io::Result<()> {
+/// Refuse a file that anything but `file`, the pass's own descriptor, uses, or
+/// that lies in an active build directory.
+///
+/// The kernel answers the first question for one file at once. A walk over
+/// every process took most of a pass on ts2: about 85 of 300 seconds were left
+/// for the rewriting (bd-9jqe). It also misses users outside this process
+/// namespace, and one process starting meanwhile leaves it incomplete.
+fn check_active(
+    path: &Path,
+    file: &File,
+    builds: &mut BuildDirectories,
+    platform: &dyn Platform,
+) -> io::Result<()> {
     let mut retries = INSPECTION_RETRIES;
-    inspect_until_complete(&mut retries, || {
+    match sbh_btrfs::is_only_user(file) {
+        Ok(true) => {}
+        Ok(false) => {
+            // The walk names the process. Whoever it does not find still
+            // counts, unless the file has been closed since.
+            check_processes(path, file.as_raw_fd(), &mut retries, platform)?;
+            if !matches!(sbh_btrfs::is_only_user(file), Ok(true)) {
+                return Err(io::Error::other(
+                    "file is in use, but not by a process sbh can see",
+                ));
+            }
+        }
+        // No leases here, or not permitted: the walk decides alone.
+        Err(_) => check_processes(path, file.as_raw_fd(), &mut retries, platform)?,
+    }
+    builds.check(path, &mut retries, platform)
+}
+
+/// The directories running builds write to, asked for at most once per
+/// [`ACTIVE_RECHECK_INTERVAL`] in a pass: the answer covers every file. A
+/// build that starts right after it goes unseen for up to two intervals, until
+/// a file's next check asks again; what it opens shows at every check.
+#[derive(Default)]
+struct BuildDirectories(Option<(Instant, Vec<(i32, PathBuf)>)>);
+
+impl BuildDirectories {
+    fn check(&mut self, path: &Path, retries: &mut u32, platform: &dyn Platform) -> io::Result<()> {
+        let inside =
+            |builds: &[(i32, PathBuf)]| builds.iter().any(|(_, root)| path.starts_with(root));
+        let in_use = || Inspection::InUse("file is inside an active build directory".into());
+        inspect_until_complete(retries, || {
+            if let Some((asked, builds)) = &self.0
+                && asked.elapsed() < ACTIVE_RECHECK_INTERVAL
+            {
+                return if inside(builds) {
+                    in_use()
+                } else {
+                    Inspection::Clear
+                };
+            }
+            let asked = Instant::now();
+            let (builds, complete) = platform.build_directories_in_use_checked();
+            let in_build = inside(&builds);
+            if complete {
+                self.0 = Some((asked, builds));
+            }
+            if in_build {
+                return in_use();
+            }
+            Inspection::clear_if(
+                complete,
+                "active build-directory inspection was incomplete",
+                None,
+            )
+        })
+    }
+}
+
+/// Walk every process for one that has the file open, executes it or maps it.
+fn check_processes(
+    path: &Path,
+    own_fd: i32,
+    retries: &mut u32,
+    platform: &dyn Platform,
+) -> io::Result<()> {
+    inspect_until_complete(retries, || {
         let open = match platform.open_files_under(path) {
             Ok(open) => open,
             Err(error) => return Inspection::Incomplete(error.to_string()),
@@ -693,7 +774,7 @@ fn check_active(path: &Path, own_fd: i32, platform: &dyn Platform) -> io::Result
             open.incomplete_reason.as_deref(),
         )
     })?;
-    inspect_until_complete(&mut retries, || {
+    inspect_until_complete(retries, || {
         let executables = match platform.executables_under(path) {
             Ok(executables) => executables,
             Err(error) => return Inspection::Incomplete(error.to_string()),
@@ -712,26 +793,10 @@ fn check_active(path: &Path, own_fd: i32, platform: &dyn Platform) -> io::Result
     })?;
     // A scanner's cached absence verdict cannot admit a rewrite. A fresh
     // query shares only sweep serialization and conservative failure backoff.
-    inspect_until_complete(&mut retries, || {
-        match platform.mmap_regions_under_fresh(path) {
-            Ok(mapped) if mapped.is_empty() => Inspection::Clear,
-            Ok(_) => Inspection::InUse("file has active memory mappings".into()),
-            Err(error) => Inspection::Incomplete(error.to_string()),
-        }
-    })?;
-    inspect_until_complete(&mut retries, || {
-        let (build_directories, complete) = platform.build_directories_in_use_checked();
-        if build_directories
-            .iter()
-            .any(|(_, root)| path.starts_with(root))
-        {
-            return Inspection::InUse("file is inside an active build directory".into());
-        }
-        Inspection::clear_if(
-            complete,
-            "active build-directory inspection was incomplete",
-            None,
-        )
+    inspect_until_complete(retries, || match platform.mmap_regions_under_fresh(path) {
+        Ok(mapped) if mapped.is_empty() => Inspection::Clear,
+        Ok(_) => Inspection::InUse("file has active memory mappings".into()),
+        Err(error) => Inspection::Incomplete(error.to_string()),
     })
 }
 
@@ -980,6 +1045,8 @@ mod sandbox_tests {
             PlatformPaths::default(),
         )
         .with_open_files_complete(false);
+        // Somebody has it open, so the kernel does not clear it.
+        let _reader = File::open(&path).unwrap();
         let policy = CompressionPolicy {
             min_size_bytes: 1,
             min_age_secs: 3600,
@@ -992,6 +1059,7 @@ mod sandbox_tests {
                 let mut audit = AuditSession::new(root.join("journal"), 1, &policy);
                 let mut bytes = 0;
                 let mut identities = BTreeSet::new();
+                let mut builds = BuildDirectories::default();
                 let error = with_openat2_denied(denied, || {
                     let result = process_file(
                         &path,
@@ -1012,6 +1080,7 @@ mod sandbox_tests {
                         },
                         &mut bytes,
                         &mut identities,
+                        &mut builds,
                         &mut audit,
                     );
                     assert!(

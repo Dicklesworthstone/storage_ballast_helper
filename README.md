@@ -2246,10 +2246,11 @@ pass; configured Red/Critical compression start thresholds remain supported.
 Ballast release retains its priority. Temporarily deferred candidates stay
 eligible for retry without per-path failure backoff.
 
-A pass runs on one thread and may use up to one core for as long as
-`compress.policy.timeout_secs` allows, once every `compress.interval_minutes`.
-That CPU time comes on top of `telemetry.cpu_budget_pct`, so a pass does not
-delay the next cleanup scan. The daemon's CPU counters include it.
+A pass works on one file at a time and may use up to one core. It starts no file
+after `compress.policy.timeout_secs`, but finishes the one it is rewriting. Its
+CPU time is not counted against `telemetry.cpu_budget_pct`, so a pass does not
+keep the next cleanup scan from starting. The `CPUQuota` of the service still
+covers both, and the daemon's CPU counters include the pass.
 
 Source: `src/daemon/compress_tier.rs`, `src/daemon/cpu_budget.rs`, `src/daemon/loop_main.rs`
 

@@ -888,6 +888,8 @@ mod native_tests {
                     &policy(),
                 );
                 let platform = btrfs_platform().with_open_files_complete(false);
+                // Somebody has it open, so the kernel does not clear it.
+                let _reader = fs::File::open(&path).unwrap();
                 let explicit = run(
                     std::slice::from_ref(&path),
                     &policy(),

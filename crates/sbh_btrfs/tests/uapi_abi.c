@@ -1,4 +1,6 @@
+#include <asm/signal.h>
 #include <linux/btrfs.h>
+#include <linux/fcntl.h>
 #include <linux/fiemap.h>
 #include <linux/fs.h>
 #include <stddef.h>
@@ -13,4 +15,7 @@ _Static_assert(FS_IOC_GETFLAGS == 0x80086601UL, "flags request");
 _Static_assert(FS_IOC_FIEMAP == 0xc020660bUL, "fiemap request");
 _Static_assert(BTRFS_IOC_TREE_SEARCH == 0xd0009411UL, "tree search request");
 _Static_assert(BTRFS_IOC_DEFRAG_RANGE == 0x40309410UL, "defrag request");
-int main(void) { puts("10 Linux UAPI layout/request assertions passed"); }
+_Static_assert(F_SETSIG == 10 && F_SETLEASE == 1024, "lease commands");
+_Static_assert(F_WRLCK == 1 && F_UNLCK == 2, "lease types");
+_Static_assert(SIGURG == 23, "lease break signal");
+int main(void) { puts("13 Linux UAPI layout/request assertions passed"); }

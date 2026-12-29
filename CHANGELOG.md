@@ -13,11 +13,16 @@ Compare: [`v0.9.16...v0.9.17`](https://github.com/Dicklesworthstone/storage_ball
 - **A compression pass no longer keeps cleanup from scanning** (bd-bbsg). The
   pass was charged to the CPU budget that paces the scanner. On a busy
   workstation one used 171 CPU-seconds in five minutes, a third of them in the
-  threads that check whether a process uses a file, and no scan started for
-  seven minutes with the disk at Critical. The pass and those threads now count
-  only against the pass's own limits, `compress.policy.timeout_secs` and
-  `compress.interval_minutes`, and may use up to one core beside the scanner.
-  The CPU counters in `state.json` and `metrics.prom` still include it.
+  threads that read memory maps for it, and no scan started for seven minutes
+  with the disk at Critical. The pass and those threads are now left out of the
+  budget and have only the pass's own limits. The CPU counters in `state.json`
+  and `metrics.prom` still include them; the share of the budget used does not.
+- **Compression asks the kernel whether a file is in use** (bd-9jqe). It walked
+  every process three times per file, and again every 5 seconds during a
+  rewrite: with 31 files in one pass, about two thirds of five minutes. A write
+  lease answers that for one file in microseconds. It also sees users in other
+  containers and in the kernel, which the walk missed. The walk remains to name
+  the process, and for filesystems without leases.
 - **The log line of a compression pass names a file that was not compressed,
   and why** (bd-bbsg). It gave only their number. A file refused before the
   rewrite was recorded nowhere else.

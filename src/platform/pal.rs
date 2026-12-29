@@ -862,6 +862,7 @@ pub struct MockPlatform {
     service_kind: ServiceKind,
     open_files_complete: bool,
     executables_complete: bool,
+    build_directories: (Vec<(i32, PathBuf)>, bool),
     process_list_delay: Duration,
 }
 
@@ -901,6 +902,7 @@ impl MockPlatform {
             service_kind: ServiceKind::None,
             open_files_complete: true,
             executables_complete: true,
+            build_directories: (Vec::new(), true),
             process_list_delay: Duration::ZERO,
         }
     }
@@ -1031,6 +1033,14 @@ impl MockPlatform {
     #[must_use]
     pub fn with_executables_complete(mut self, complete: bool) -> Self {
         self.executables_complete = complete;
+        self
+    }
+
+    /// The directories running builds write to, and whether every process
+    /// could be asked.
+    #[must_use]
+    pub fn with_build_directories(mut self, found: Vec<(i32, PathBuf)>, complete: bool) -> Self {
+        self.build_directories = (found, complete);
         self
     }
 
@@ -1273,6 +1283,10 @@ impl Platform for MockPlatform {
             complete: self.open_files_complete,
             incomplete_reason: None,
         })
+    }
+
+    fn build_directories_in_use_checked(&self) -> (Vec<(i32, PathBuf)>, bool) {
+        self.build_directories.clone()
     }
 
     fn executables_under(&self, path: &Path) -> Result<ExecutablesResult> {

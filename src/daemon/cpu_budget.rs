@@ -138,7 +138,8 @@ const WINDOW: Duration = Duration::from_secs(60);
 pub struct CpuBudgetState {
     /// Budget as percent of one core (0 = disabled).
     pub pct: u8,
-    /// CPU used over the last minute as percent of one core.
+    /// CPU charged to the budget over the last minute as percent of one core,
+    /// so without a compression pass ([`SEPARATE_CPU`]).
     pub used_pct_1m: f64,
     /// CPU-seconds the daemon is over budget right now (0 when within it).
     pub deficit_secs: f64,
@@ -459,7 +460,7 @@ impl CpuBudget {
         Duration::from_secs_f64(self.deficit_secs() / self.rate()).min(cap)
     }
 
-    /// CPU used over the last minute as percent of one core.
+    /// CPU charged over the last minute as percent of one core.
     #[must_use]
     pub fn used_pct_1m(&self, now: Instant) -> f64 {
         let used: f64 = self.samples.iter().map(|(_, cpu)| cpu).sum();
@@ -694,13 +695,14 @@ impl PassCpuGuard {
     }
 }
 
-/// CPU time the budget leaves out, because the work has a limit of its own.
+/// CPU time the budget leaves out, because the work has limits of its own.
 ///
-/// That is the compression pass: one thread for at most
-/// `compress.policy.timeout_secs` every `compress.interval_minutes`, and the
-/// threads that check for it whether a process uses a file
-/// ([`SeparateCpu::for_helper`]). It waits for those, so together they keep
-/// one core busy at most.
+/// That is the compression pass: one thread that starts no file after
+/// `compress.policy.timeout_secs` and gives the last one a bounded allowance,
+/// and the threads that read memory maps for it ([`SeparateCpu::for_helper`]).
+/// It waits for those, so together they keep one core busy at most. The threads
+/// that read one process's environment for it stay charged: they use far less
+/// than the 10 ms the kernel counts in.
 ///
 /// Charged to the budget, one pass kept cleanup from scanning for about seven
 /// minutes with the disk at Critical, and a scan running beside it would have

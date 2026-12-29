@@ -174,7 +174,7 @@ fn render_at(state: &DaemonState, git_sha: &str, now: chrono::DateTime<chrono::U
 
     let mut budget_used = Family::new(
         "sbh_daemon_cpu_budget_used_ratio",
-        "CPU used over the last minute as a fraction of one core.",
+        "CPU charged to the budget over the last minute as a fraction of one core; a compression pass is not.",
         "gauge",
     );
     budget_used.sample(&[], finite(state.cpu_budget.used_pct_1m / 100.0));

@@ -200,6 +200,87 @@ fn encryption_and_other_encodings_are_told_apart_from_compression() {
     assert!(!raw.encoded && !raw.foreign_encoding);
 }
 
+fn test_file(name: &str) -> std::path::PathBuf {
+    let path = std::env::temp_dir().join(format!("sbh-btrfs-{}-{name}", std::process::id()));
+    std::fs::copy("/bin/sh", &path).unwrap();
+    path
+}
+
+#[test]
+fn every_use_of_a_file_by_somebody_else_shows_until_it_ends() {
+    use std::process::{Command, Stdio};
+
+    let path = test_file("users");
+    let file = File::open(&path).unwrap();
+    assert!(is_only_user(&file).unwrap(), "only this descriptor");
+    let same_description = file.try_clone().unwrap();
+    assert!(is_only_user(&file).unwrap(), "a copy of it");
+    drop(same_description);
+
+    let reader = File::open(&path).unwrap();
+    assert!(!is_only_user(&file).unwrap(), "a reader");
+    drop(reader);
+    let writer = File::options().append(true).open(&path).unwrap();
+    assert!(!is_only_user(&file).unwrap(), "a writer");
+    drop(writer);
+    assert!(is_only_user(&file).unwrap(), "both gone");
+
+    // A program holds no descriptor of its file, only mappings.
+    let mut program = Command::new(&path)
+        .args(["-c", "read line"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    assert!(!is_only_user(&file).unwrap(), "a running program");
+    drop(program.stdin.take());
+    program.wait().unwrap();
+    // Whoever is reading its memory map in /proc keeps it a little longer.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !is_only_user(&file).unwrap() {
+        assert!(Instant::now() < deadline, "the program has ended");
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+/// Opening the file while the check holds its lease signals this process. The
+/// default signal would end the test, and later the daemon.
+#[test]
+fn someone_opening_the_file_during_the_check_does_no_harm() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let path = test_file("opened");
+    let file = File::open(&path).unwrap();
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let opener = scope.spawn(|| {
+            let mut longest = Duration::ZERO;
+            while !done.load(Ordering::Relaxed) {
+                let start = Instant::now();
+                drop(File::open(&path).unwrap());
+                longest = longest.max(start.elapsed());
+            }
+            longest
+        });
+        // At least half a second of it, and until both answers have come.
+        let start = Instant::now();
+        let (mut alone, mut in_use) = (0, 0);
+        while start.elapsed() < Duration::from_millis(500)
+            || (alone == 0 || in_use == 0) && start.elapsed() < Duration::from_secs(30)
+        {
+            if is_only_user(&file).unwrap() {
+                alone += 1;
+            } else {
+                in_use += 1;
+            }
+        }
+        done.store(true, Ordering::Relaxed);
+        // The kernel would take a lease that is kept away after 45 seconds.
+        assert!(opener.join().unwrap() < Duration::from_secs(40));
+        assert!(alone > 0 && in_use > 0, "alone {alone}, in use {in_use}");
+    });
+    std::fs::remove_file(path).unwrap();
+}
+
 #[test]
 fn policy_never_overrides_nocow_hardlinks_or_preallocation() {
     for flag in [0x10, 0x20, 0x400, 0x0080_0000] {

@@ -597,6 +597,23 @@ pub fn reclaim_evidence(
     Ok(evidence)
 }
 
+/// Whether nothing but `file`'s own open file description uses its inode.
+///
+/// A descriptor, a mapping and a running program each hold a description, also
+/// in another container, in a process the caller may not inspect and in the
+/// kernel (a loop device). The kernel grants a write lease only to a file with
+/// a single one. The lease is given back at once, normally after about 20
+/// microseconds; walking every process took over a second (ts2, 2026-12-28).
+///
+/// An error means no answer: no lease support, or neither the owner of the
+/// file nor `CAP_LEASE`. An `O_PATH` descriptor does not count, since it can
+/// neither read nor write, and neither does a file an NFS server only keeps
+/// cached. Whoever opens the file meanwhile waits until the lease is given
+/// back, or gets `EWOULDBLOCK` after asking not to wait.
+pub fn is_only_user(file: &File) -> io::Result<bool> {
+    ioctl::try_write_lease(file)
+}
+
 /// `IOPRIO_CLASS_BE`, level 7: the lowest priority every scheduler serves.
 ///
 /// Not the idle class below it. mq-deadline serves that one only while nothing

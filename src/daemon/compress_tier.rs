@@ -899,7 +899,7 @@ impl CompressTier {
             .name("sbh-compress".to_string())
             .spawn(move || {
                 let _guard = guard;
-                // Cleanup and its scans must not wait for this pass.
+                // Scans must not wait for the CPU time of this pass.
                 let _cpu = SEPARATE_CPU.enter();
                 let control = CompressionControl {
                     stop: Some(&stop),

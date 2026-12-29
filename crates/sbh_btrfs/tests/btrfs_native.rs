@@ -9,15 +9,15 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
-use std::os::unix::fs::MetadataExt as _;
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use sbh_btrfs::{
     FileStamp, LowIoPriority, ZstdConsent, compress_range, discovery_exclusion, inspect, is_btrfs,
-    raw_ranges, reclaim_evidence,
+    is_only_user, raw_ranges, reclaim_evidence,
 };
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -343,6 +343,43 @@ fn a_committed_large_extent_is_compressed_completely() {
     );
     assert!(before.stamp.same_contents_and_identity(after.stamp));
     assert_eq!(fs::read(&path).unwrap(), bytes);
+}
+
+/// As in a container: the program has no descriptor of its file, and process
+/// ids of its own.
+#[test]
+#[ignore = "requires an explicitly supplied disposable Btrfs mount and root"]
+fn a_program_running_in_its_own_pid_namespace_uses_its_file() {
+    let (path, _, file) = fixture_with(fs::read("/bin/sh").unwrap());
+    drop(file);
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    let file = File::open(&path).unwrap();
+    // Another test's child process shares the closed descriptor until it
+    // starts its program, and could keep this one from starting.
+    let wait_until_alone = || {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !is_only_user(&file).unwrap() {
+            assert!(Instant::now() < deadline, "somebody keeps the file open");
+        }
+    };
+    wait_until_alone();
+
+    let mut program = Command::new("unshare")
+        .args(["--pid", "--fork"])
+        .arg(&path)
+        .args(["-c", "echo started $$; read line"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut output = program.stdout.take().unwrap();
+    let mut started = [0; 10];
+    output.read_exact(&mut started).unwrap();
+    assert_eq!(&started, b"started 1\n");
+    assert!(!is_only_user(&file).unwrap());
+    drop(program.stdin.take());
+    program.wait().unwrap();
+    wait_until_alone();
 }
 
 #[test]

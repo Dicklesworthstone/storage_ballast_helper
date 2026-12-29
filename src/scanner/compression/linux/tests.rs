@@ -4,23 +4,103 @@ use crate::platform::pal::MockPlatform;
 #[test]
 fn incomplete_process_evidence_never_admits_compression() {
     let path = Path::new("/tmp/cold-input");
-    assert!(check_active(path, -1, &MockPlatform::healthy()).is_ok());
-    assert!(
-        check_active(
-            path,
-            -1,
-            &MockPlatform::healthy().with_open_files_complete(false)
-        )
-        .is_err()
+    let check =
+        |platform: MockPlatform| check_processes(path, -1, &mut { INSPECTION_RETRIES }, &platform);
+    assert!(check(MockPlatform::healthy()).is_ok());
+    assert!(check(MockPlatform::healthy().with_open_files_complete(false)).is_err());
+    assert!(check(MockPlatform::healthy().with_executables_complete(false)).is_err());
+}
+
+/// A child process of another test shares every open file, also one closed
+/// here since, until it starts its program.
+fn wait_until_alone(file: &File) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !sbh_btrfs::is_only_user(file).unwrap() {
+        assert!(Instant::now() < deadline, "somebody keeps the file open");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// The kernel's answer for the one file decides. Walking every process only
+/// finds out who it is, and what it misses still counts.
+#[test]
+fn a_file_nobody_else_has_open_is_cleared_without_a_walk_and_no_other_is() {
+    let temp = crate::tempdir_outside_git();
+    let path = temp.path().canonicalize().unwrap().join("cold.bin");
+    fs::write(&path, b"unchanged contents").unwrap();
+    let file = File::open(&path).unwrap();
+    let check = |platform: &MockPlatform| {
+        check_active(&path, &file, &mut BuildDirectories::default(), platform)
+            .map_err(|error| error.to_string())
+    };
+    let blind = MockPlatform::healthy().with_open_files_complete(false);
+    let healthy = MockPlatform::healthy();
+
+    wait_until_alone(&file);
+    assert_eq!(check(&blind), Ok(()), "the walk was not needed");
+    let same_description = file.try_clone().unwrap();
+    assert_eq!(check(&blind), Ok(()), "the pass's own descriptor");
+    drop(same_description);
+
+    let reader = File::open(&path).unwrap();
+    assert_eq!(
+        check(&blind).unwrap_err(),
+        "open-file inspection was incomplete"
     );
-    assert!(
-        check_active(
-            path,
-            -1,
-            &MockPlatform::healthy().with_executables_complete(false)
-        )
-        .is_err()
+    assert_eq!(
+        check(&healthy).unwrap_err(),
+        "file is in use, but not by a process sbh can see"
     );
+    drop(reader);
+    wait_until_alone(&file);
+    assert_eq!(check(&blind), Ok(()));
+}
+
+#[test]
+fn without_an_answer_from_the_kernel_the_walk_decides() {
+    // Only regular files have leases.
+    let file = File::open("/dev/null").unwrap();
+    assert!(sbh_btrfs::is_only_user(&file).is_err());
+    let check = |platform: &MockPlatform| {
+        let builds = &mut BuildDirectories::default();
+        check_active(Path::new("/tmp/cold-input"), &file, builds, platform)
+    };
+    assert!(check(&MockPlatform::healthy()).is_ok());
+    assert!(check(&MockPlatform::healthy().with_open_files_complete(false)).is_err());
+}
+
+#[test]
+fn build_directories_are_asked_for_once_per_interval_and_apply_to_every_file() {
+    let answer = |build: &str, complete: bool| {
+        MockPlatform::healthy().with_build_directories(vec![(7, PathBuf::from(build))], complete)
+    };
+    let mut builds = BuildDirectories::default();
+    let mut check = |path: &str, platform: &MockPlatform| {
+        builds
+            .check(Path::new(path), &mut 0, platform)
+            .map_err(|error| error.to_string())
+    };
+    let in_build = Err("file is inside an active build directory".to_string());
+    let incomplete = Err("active build-directory inspection was incomplete".to_string());
+
+    // An incomplete answer refuses every file and is not kept for the next.
+    let partly = answer("/build/a", false);
+    assert_eq!(check("/build/a/cold.bin", &partly), in_build);
+    assert_eq!(check("/build/b/cold.bin", &partly), incomplete);
+    assert_eq!(check("/build/b/cold.bin", &partly), incomplete);
+
+    // A complete one is kept, also when it refuses the file that asked.
+    let complete = answer("/build/a", true);
+    assert_eq!(check("/build/a/cold.bin", &complete), in_build);
+    let later = answer("/build/b", true);
+    assert_eq!(check("/build/b/cold.bin", &later), Ok(()));
+    assert_eq!(check("/build/a/cold.bin", &later), in_build);
+    assert_eq!(check("/build/ab/cold.bin", &later), Ok(()));
+
+    let (asked, _) = builds.0.as_mut().unwrap();
+    *asked = asked.checked_sub(ACTIVE_RECHECK_INTERVAL).unwrap();
+    let error = builds.check(Path::new("/build/b/cold.bin"), &mut 0, &later);
+    assert!(error.is_err(), "asked again after the interval");
 }
 
 /// Answers each query of one check in turn; `Clear` once the list runs out.
@@ -138,9 +218,10 @@ fn newly_mapped_files_are_refused_even_when_cached_evidence_is_empty() {
 
     let platform = NewMapping::default();
     let path = Path::new("/tmp/newly-mapped-input");
-    assert!(check_active(path, -1, &platform).is_ok());
+    let check = || check_processes(path, -1, &mut { INSPECTION_RETRIES }, &platform);
+    assert!(check().is_ok());
     assert!(platform.mmap_regions_under(path).unwrap().is_empty());
-    let error = check_active(path, -1, &platform).unwrap_err();
+    let error = check().unwrap_err();
     assert!(error.to_string().contains("active memory mappings"));
     assert_eq!(platform.fresh_queries.load(Ordering::Relaxed), 2);
 }
@@ -284,6 +365,7 @@ fn git_packfile_preview_and_apply_stop_before_hashing_or_journaling() {
             },
             &mut bytes,
             &mut identities,
+            &mut BuildDirectories::default(),
             &mut audit,
         )
         .unwrap_err();
@@ -363,6 +445,7 @@ fn a_revocation_or_expiry_during_chunk_preparation_prevents_the_first_rewrite() 
             .write(true)
             .open(&path)
             .unwrap();
+        wait_until_alone(&file);
         let stop = AtomicBool::new(false);
         let elapsed = AtomicU64::new(0);
         let started = Instant::now();
@@ -389,7 +472,8 @@ fn a_revocation_or_expiry_during_chunk_preparation_prevents_the_first_rewrite() 
                         // controlled preparation pause; the test
                         // does not require a writable Btrfs filesystem.
                         let stamp = FileStamp::read(file)?;
-                        check_active(path, file.as_raw_fd(), &MockPlatform::healthy())?;
+                        let builds = &mut BuildDirectories::default();
+                        check_active(path, file, builds, &MockPlatform::healthy())?;
                         entered.send(()).unwrap();
                         resume.recv_timeout(Duration::from_secs(5)).unwrap();
                         verify_path(path, file, stamp)?;

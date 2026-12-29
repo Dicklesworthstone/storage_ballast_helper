@@ -48,14 +48,29 @@ already encoded, preallocated, inline, hard-linked, NOCOW, NOCOMP, immutable,
 append-only, and unknown extent layouts are excluded. An incomplete process
 inspection is not treated as an empty result.
 
-Compression's mmap checks require a new bounded process sweep; they never
-admit a rewrite using the scanner's cached absence evidence. Concurrent refresh
-or incomplete coverage blocks admission. Recent failed observations retain a
-30-second retry backoff to avoid repeated expensive scans, while continuing to
-refuse compression.
+Whether anybody uses a file is a question for the kernel: it grants a write
+lease only while nothing but the pass's own descriptor refers to the file. A
+descriptor that can read or write, a mapping and a running program all refuse
+the lease, also in another container or in a process that sbh may not inspect.
+The pass gives the lease back at once, normally after some 20 microseconds. A
+program that opens the file in between waits for that; one that asked not to
+wait gets `EWOULDBLOCK` and has to retry.
+
+Only when the lease is refused, or the kernel has no answer (a filesystem
+without leases, a caller that neither owns the file nor has `CAP_LEASE`), does
+the pass walk every process, to name the one that uses the file. After a refused
+lease the file stays refused even if the walk finds nobody, unless a second
+lease is granted. The walk's mmap check requires a new bounded process sweep and
+never admits a rewrite using the scanner's cached absence evidence. Concurrent
+refresh or incomplete coverage blocks admission. Recent failed observations
+retain a 30-second retry backoff to avoid repeated expensive scans, while
+continuing to refuse compression. Active build directories are looked up in the
+process environments at most every 5 seconds, and one complete answer covers
+every file, so a build that has just started can go unseen for up to 10 seconds.
+The files it has open are still refused at every check.
 
 Every apply pass holds a pinned, no-symlink descriptor. The exact inspection
-file descriptor is exempt from open-file checks; other descriptors in the same
+file descriptor is exempt from these checks; other descriptors in the same
 process, including redirected standard output, are not. Cooperating compression
 processes are serialized with an advisory file lock. These measures do not make
 concurrent uncooperative writers or snapshot creation safe.
@@ -248,11 +263,11 @@ anyway:
 - the minimum idle age;
 - the open-file, executable and mmap vetoes, rechecked before the first chunk
   and then at most every 5 seconds while a file is rewritten;
-- the protection markers and rules, the lease veto, the file stamp and the
-  root scope, rechecked before every chunk;
+- the protection markers and rules, the build-target lease veto, the file stamp
+  and the root scope, rechecked before every chunk;
 - a SHA-256 re-read from disk after the rewrite, once the file's cached pages
-  are dropped (hashing them would compare the cache with itself); the mmap
-  veto runs once more just before it, since a mapped page is not dropped.
+  are dropped (hashing them would compare the cache with itself); the vetoes on
+  use run once more just before it, since a mapped page is not dropped.
 
 The file is held through a read-only descriptor, which is all the defrag ioctl
 needs, so running it during the rewrite still works and closing it reports no
@@ -286,13 +301,17 @@ a file (a process opens it, the free-space reserve is reached, the policy
 changes), a later pass finishes the raw remainder instead of skipping the file
 as compressed, and discovery leaves out files with nothing raw left.
 
-A pass runs on one thread and can keep one core busy until it ends. This CPU
-time is not charged to `telemetry.cpu_budget_pct`, which paces the scanner, so
-cleanup keeps scanning during and after a pass. `timeout_secs` and
-`interval_minutes` are what limits it. The daemon's CPU counters include it.
+A pass works on one file at a time and can keep one core busy until it ends.
+This CPU time is not charged to `telemetry.cpu_budget_pct`, which paces the
+scanner, so scans start during and after a pass. Its own limits are the file and
+byte counts, `timeout_secs` for starting files, and the allowance of the file it
+has started. The service's `CPUQuota` (one core in the generated unit) still
+covers pass and scans together. The daemon's CPU counters include the pass; the
+share of the budget used, in `sbh status` and `metrics.prom`, does not.
 
-The `[SBH-COMPRESS]` line of a pass counts the outcomes and names the first
-file that was not compressed, with the reason.
+The `[SBH-COMPRESS]` line of a pass counts the outcomes. It also names one file
+that was not compressed, with the reason: the first partial one, else the first
+failed one, else the first skipped one.
 
 When part of a file does not compress, btrfs marks the inode no-compress (`m`
 in lsattr). The rest of that file is still compressed in the same pass: only

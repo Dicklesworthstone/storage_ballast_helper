@@ -32,6 +32,36 @@ unsafe extern "C" {
     fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
     fn syscall(number: c_long, ...) -> c_long;
     fn sync_file_range(fd: c_int, offset: i64, nbytes: i64, flags: c_uint) -> c_int;
+    fn fcntl(fd: c_int, command: c_int, ...) -> c_int;
+}
+
+// linux/fcntl.h, asm-generic/{fcntl,signal}.h; `tests/uapi_abi.c` checks them.
+const F_SETSIG: c_int = 10;
+const F_SETLEASE: c_int = 1024;
+const F_WRLCK: c_int = 1;
+const F_UNLCK: c_int = 2;
+const SIGURG: c_int = 23;
+
+/// Take a write lease on `file` and give it back at once. `false`: refused,
+/// because the inode has another open file description.
+pub(super) fn try_write_lease(file: &File) -> io::Result<bool> {
+    let set = |command: c_int, value: c_int| {
+        // SAFETY: integer arguments only; the descriptor is borrowed for the call.
+        if unsafe { fcntl(file.as_raw_fd(), command, value) } < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    };
+    // Who opens the file before the lease is given back waits for that, and
+    // the kernel signals this process. SIGIO, the default, would end it; an
+    // unhandled SIGURG is ignored.
+    set(F_SETSIG, SIGURG)?;
+    match set(F_SETLEASE, F_WRLCK) {
+        Ok(()) => set(F_SETLEASE, F_UNLCK).map(|()| true),
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 /// SYNC_FILE_RANGE_WAIT_BEFORE | SYNC_FILE_RANGE_WRITE | SYNC_FILE_RANGE_WAIT_AFTER.
