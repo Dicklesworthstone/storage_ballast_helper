@@ -859,7 +859,8 @@ pub(super) mod tests {
         let separate = &SeparateCpu::new();
         let (tell, heard) = std::sync::mpsc::channel();
         let (go_on, wait) = std::sync::mpsc::channel::<()>();
-        std::thread::scope(|scope| {
+        // `move`: a failed check drops `go_on`, which ends the thread's wait.
+        std::thread::scope(move |scope| {
             scope.spawn(move || {
                 burn(BURNT);
                 let account = separate.enter();
