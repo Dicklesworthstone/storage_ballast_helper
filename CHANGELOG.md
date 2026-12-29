@@ -10,6 +10,17 @@ Compare: [`v0.9.18...v0.9.19`](https://github.com/Dicklesworthstone/storage_ball
 
 ### Fixed
 
+- **A temp folder that somebody gave a name no longer goes for that name**
+  (bd-6rz6). `mktemp -d /tmp/review-1218.XXXXXXXX` makes one. Since v0.9.9 sbh
+  deleted such a folder after a week without a write, unless a document or a
+  patch lay at its top. On one server it deleted five that open tasks named as
+  the place of their logs and tables. Copies existed, but not because of sbh. Of
+  about 18,900 such folders idle for a week on 18 hosts, open tasks pointed to
+  91. They now stay at any age and pressure. Build output in them goes as before.
+  Expect more of them to collect: in five days they had given 2.4 GB of about
+  4,600 GB. Delete them yourself when you are done with them.
+- **A folder whose name starts with `tmp_` or `tmp-` waits a week as well**
+  (bd-6rz6), like `tmp.AbC123xyz` and `.tmpAb12Cd`. One went after a day.
 - **Compression leaves a file alone that holds nothing but single blocks**
   (bd-acfc). btrfs cannot store less than one block, so such a file never gets
   smaller. sbh took that into account only when another part of the file was

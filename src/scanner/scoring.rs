@@ -1794,11 +1794,16 @@ fn is_macos_application_support_cache_path(text: &str) -> bool {
 pub(crate) const MKTEMP_SCRATCH_IDLE_HOURS: u64 = 168;
 
 /// Refuses a folder that only its temp name marks as scratch while it may still
-/// be in use, and for good when it holds a report or a patch: agents keep whole
-/// reviews in such folders (bd-jja6).
+/// be in use, and for good when somebody chose part of the name or when it holds
+/// a report or a patch: agents keep whole reviews in such folders (bd-jja6).
 fn named_scratch_veto_reason(input: &CandidateInput) -> Option<Cow<'static, str>> {
     if !is_known_only_by_temp_name(input) {
         return None;
+    }
+    if has_a_chosen_name(input) {
+        return Some(Cow::Borrowed(
+            "temp folder that somebody gave a name, with no build output in it",
+        ));
     }
     if input.age < Duration::from_hours(MKTEMP_SCRATCH_IDLE_HOURS) {
         return Some(Cow::Owned(format!(
@@ -1814,8 +1819,23 @@ fn named_scratch_veto_reason(input: &CandidateInput) -> Option<Cow<'static, str>
 fn is_known_only_by_temp_name(input: &CandidateInput) -> bool {
     matches!(
         input.classification.pattern_name.as_ref(),
-        "mktemp-scratch" | "dot-tmp"
+        // The last two are what Python's tempfile makes, one time in 37, and
+        // what people call `tmp-review`.
+        "mktemp-scratch"
+            | "dot-tmp"
+            | "generic-tmp-prefix-underscore"
+            | "generic-tmp-prefix-hyphen"
     ) && !input.signals.has_strong_signal()
+}
+
+/// `mktemp -d /tmp/review-1218.XXXXXXXX`: whoever wrote that wanted to find the
+/// folder again. Of about 18,900 such folders idle for a week on 18 hosts, open
+/// tasks pointed to 91, and to none of 9,200 that are called `tmp.AbC123xyz`.
+/// sbh had deleted five more that open tasks cite. In five days, folders with a
+/// chosen name had given 0.05% of the space it freed (bd-6rz6).
+fn has_a_chosen_name(input: &CandidateInput) -> bool {
+    input.classification.pattern_name == "mktemp-scratch"
+        && input.path.file_stem().is_none_or(|stem| stem != "tmp")
 }
 
 /// The age of a candidate comes from a sample of three levels, and people work

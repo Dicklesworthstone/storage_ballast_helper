@@ -3935,7 +3935,98 @@ mod tests {
 
     #[test]
     fn stale_mktemp_scratch_is_reclaimed_but_fresh_scratch_is_kept() {
-        stale_temp_folder_is_reclaimed_but_a_fresh_one_is_kept("fsfs-quickstart.ZH7Q3npF");
+        stale_temp_folder_is_reclaimed_but_a_fresh_one_is_kept("tmp.ZH7Q3npF");
+    }
+
+    /// bd-6rz6: on css one of these went after a day, for its name.
+    #[test]
+    fn a_folder_named_by_pythons_tempfile_waits_as_long_as_one_from_mktemp() {
+        use crate::core::config::ScoringConfig;
+        use crate::scanner::scoring::{ActiveReferenceSummary, CandidateInput, ScoringEngine};
+        use std::time::Duration;
+        let registry = ArtifactPatternRegistry::default();
+        let engine = ScoringEngine::from_config(&ScoringConfig::default(), 30);
+        let base = tempfile::tempdir_in("/tmp").expect("tempdir under /tmp");
+        let week = Duration::from_hours(168);
+        for name in ["tmp_nn6w8bx", "tmp-review"] {
+            let path = base.path().join(name);
+            std::fs::create_dir(&path).unwrap();
+            std::fs::write(path.join("run.log"), "x").unwrap();
+            leave_alone_for_ten_days(&path);
+            for (age, kept) in [
+                (Duration::from_hours(24), true),
+                (week.saturating_sub(Duration::from_mins(1)), true),
+                (week, false),
+            ] {
+                let score = engine.score_candidate(
+                    &CandidateInput {
+                        classification: registry.classify(&path, StructuralSignals::default()),
+                        path: path.clone(),
+                        size_bytes: 3_900_000_000,
+                        age,
+                        signals: StructuralSignals::default(),
+                        active_references: ActiveReferenceSummary::default(),
+                        is_open: false,
+                        excluded: false,
+                    },
+                    1.0,
+                );
+                assert_eq!(score.vetoed, kept, "{name} {age:?}: {score:?}");
+            }
+        }
+    }
+
+    /// bd-6rz6: on csd sbh deleted `/tmp/fgdb-integration-1218.2u9bvbRJ`, which
+    /// an open task named as the place of its logs and tables.
+    #[test]
+    fn a_temp_folder_that_somebody_named_never_goes_for_its_name() {
+        use crate::core::config::ScoringConfig;
+        use crate::scanner::scoring::{
+            ActiveReferenceSummary, CandidateInput, DecisionAction, ScoringEngine,
+        };
+        use std::time::Duration;
+        let registry = ArtifactPatternRegistry::default();
+        let engine = ScoringEngine::from_config(&ScoringConfig::default(), 30);
+        let base = tempfile::tempdir_in("/tmp").expect("tempdir under /tmp");
+        let nothing = StructuralSignals::default();
+        let build = StructuralSignals {
+            has_cachedir_tag: true,
+            ..nothing
+        };
+        for (name, signals, kept) in [
+            ("fgdb-integration-1218.2u9bvbRJ", nothing, true),
+            ("tmp.review.2u9bvbRJ", nothing, true),
+            ("tmp.2u9bvbRJ", nothing, false),
+            // Build output goes by its own rules, also under such a name.
+            ("fgdb-target-1218.2u9bvbRJ", build, false),
+            ("fgdb-reopen-1218.TZJ5DsXh/target", build, false),
+        ] {
+            let path = base.path().join(name);
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(path.join("run.log"), "x").unwrap();
+            leave_alone_for_ten_days(&path);
+            let score = engine.score_candidate(
+                &CandidateInput {
+                    classification: registry.classify(&path, signals),
+                    path,
+                    size_bytes: 3_900_000_000,
+                    age: Duration::from_hours(24 * 365),
+                    signals,
+                    active_references: ActiveReferenceSummary::default(),
+                    is_open: false,
+                    excluded: false,
+                },
+                1.0,
+            );
+            assert_eq!(score.vetoed, kept, "{name}: {score:?}");
+            assert_eq!(
+                score.decision.action == DecisionAction::Delete,
+                !kept,
+                "{name}: {score:?}"
+            );
+            let reason = score.veto_reason.unwrap_or_default();
+            assert_eq!(reason.contains("gave a name"), kept, "{name}: {reason}");
+        }
     }
 
     /// bd-wrhq: these went after half an hour, 23,000 in two and a half days.
@@ -4064,7 +4155,8 @@ mod tests {
         ] {
             let path = base
                 .path()
-                .join(format!("review-{}.tFyUUy5f", entry.replace('/', "-")));
+                .join(entry.replace('/', "-"))
+                .join("tmp.tFyUUy5f");
             let file = path.join(entry);
             std::fs::create_dir_all(file.parent().unwrap()).unwrap();
             std::fs::write(file, "x").unwrap();
