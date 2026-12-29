@@ -9,7 +9,7 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
-use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+use std::os::unix::fs::{FileExt as _, MetadataExt as _, PermissionsExt as _};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -122,7 +122,7 @@ fn native_compression_preserves_every_byte_size_and_mtime() {
     // cannot bring a finished file back in every pass.
     assert_eq!(
         discovery_exclusion(&file, deadline()).unwrap(),
-        Some("already_compressed_extents"),
+        Some("nothing_left_to_compress"),
         "largest raw range {} bytes; FIEMAP now: {}",
         largest_raw_range(&file, stamp.size),
         fiemap_now(&path)
@@ -419,11 +419,42 @@ fn a_lone_raw_tail_block_leaves_a_compressed_file_excluded() {
         );
         assert_eq!(
             discovery_exclusion(&file, deadline()).unwrap(),
-            Some("already_compressed_extents"),
+            Some("nothing_left_to_compress"),
             "tail {tail}"
         );
         assert!(after.physical_data_bytes < before.physical_data_bytes / 4);
         assert!(before.stamp.same_contents_and_identity(after.stamp));
         assert_eq!(fs::read(&path).unwrap(), bytes);
     }
+}
+
+/// A recording of a few clicks: 480 MB long, 25 blocks on disk. Every pass
+/// read all of it twice and rewrote the 25 blocks as they were (bd-acfc).
+#[test]
+#[ignore = "requires an explicitly supplied disposable Btrfs mount and root"]
+fn a_sparse_file_of_single_blocks_is_excluded_until_it_holds_a_larger_extent() {
+    let (path, _, file) = fixture_with(Vec::new());
+    let sector = file.metadata().unwrap().blksize();
+    let block = vec![7_u8; usize::try_from(sector).unwrap()];
+    let distance = 1024 * 1024;
+    for index in 0..8 {
+        file.write_all_at(&block, index * distance).unwrap();
+    }
+    file.set_len(8 * distance).unwrap();
+    file.sync_all().unwrap();
+
+    let scattered = inspect(&file, deadline()).unwrap();
+    assert_eq!(scattered.extents.len(), 8, "{}", fiemap_now(&path));
+    assert_eq!(scattered.physical_data_bytes, 8 * sector);
+    assert_eq!(scattered.exclusion(), Some("only_single_block_extents"));
+    assert_eq!(
+        discovery_exclusion(&file, deadline()).unwrap(),
+        Some("nothing_left_to_compress")
+    );
+
+    // One extent that can shrink makes the whole file a candidate again.
+    file.write_all_at(&block.repeat(16), 8 * distance).unwrap();
+    file.sync_all().unwrap();
+    assert_eq!(inspect(&file, deadline()).unwrap().exclusion(), None);
+    assert_eq!(discovery_exclusion(&file, deadline()).unwrap(), None);
 }

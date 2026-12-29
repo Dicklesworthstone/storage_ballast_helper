@@ -125,6 +125,14 @@ fn a_part_compressed_file_stays_eligible_and_a_compressed_one_does_not() {
     assert_eq!(foreign.exclusion(), Some("encrypted_or_foreign_encoding"));
 }
 
+/// Nothing in it was ever compressed, but nothing in it can shrink either.
+#[test]
+fn a_file_of_single_blocks_only_is_not_a_candidate() {
+    let mut scattered = eligible_map();
+    scattered.raw = false;
+    assert_eq!(scattered.exclusion(), Some("only_single_block_extents"));
+}
+
 #[test]
 fn discovery_excludes_incompressible_and_shared_files_before_work_admission() {
     let raw = ioctl::MappedExtent {
@@ -170,9 +178,9 @@ fn discovery_keeps_raw_remainders_but_never_claims_full_eligibility() {
     assert_eq!(cheap_exclusion(0, &[raw, encoded]), None);
     assert_eq!(
         cheap_exclusion(0, &[encoded]),
-        Some("already_compressed_extents")
+        Some("nothing_left_to_compress")
     );
-    assert_eq!(cheap_exclusion(0, &[]), Some("already_compressed_extents"));
+    assert_eq!(cheap_exclusion(0, &[]), Some("nothing_left_to_compress"));
     // The cheap probe is not an admission check. Unsupported layout details
     // still reach, and must be refused by, the executor's full inspection.
     let unknown = ioctl::MappedExtent {

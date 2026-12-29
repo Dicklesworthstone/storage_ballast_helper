@@ -4,6 +4,22 @@ All notable changes to `storage_ballast_helper` (`sbh`) are documented here.
 
 Versions with published GitHub Release assets are marked **[release]**. Versions without that marker were tagged or referenced in commit messages but not published as GitHub Releases. `scripts/changelog_check.sh --all` audits the markers against GitHub, and `scripts/dsr_release.sh publish` refuses to publish a tag that has no section here. Commit links point to the canonical repository at `https://github.com/Dicklesworthstone/storage_ballast_helper`.
 
+## v0.9.19 **[release]**
+
+Compare: [`v0.9.18...v0.9.19`](https://github.com/Dicklesworthstone/storage_ballast_helper/compare/v0.9.18...v0.9.19)
+
+### Fixed
+
+- **Compression leaves a file alone that holds nothing but single blocks**
+  (bd-acfc). btrfs cannot store less than one block, so such a file never gets
+  smaller. sbh took that into account only when another part of the file was
+  compressed. On one workstation it read all of a sparse 480 MB recording twice
+  in every pass and wrote its 25 blocks back as they were. Nothing was damaged,
+  and each time the log said "compressed". The preview now says
+  `only_single_block_extents`. In the count of files that a search left out,
+  `nothing_left_to_compress` replaces `already_compressed_extents` and includes
+  them.
+
 ## v0.9.18 **[release]**
 
 Compare: [`v0.9.17...v0.9.18`](https://github.com/Dicklesworthstone/storage_ballast_helper/compare/v0.9.17...v0.9.18)

@@ -170,6 +170,10 @@ impl ExtentMap {
             Some("unknown_delayed_or_unsupported_extent_layout")
         } else if self.physical_data_bytes == 0 {
             Some("no_allocated_data")
+        } else if !self.raw {
+            // A sparse file of scattered single blocks: every pass would read
+            // all of it and rewrite each block as it was.
+            Some("only_single_block_extents")
         } else {
             None
         }
@@ -336,18 +340,17 @@ pub fn discovery_exclusion(file: &File, deadline: Instant) -> io::Result<Option<
     Ok(cheap_exclusion(inode_flags, &mappings))
 }
 
-/// Whether [`inspect`] would call the file compressed to the end. Needs the
+/// Whether [`inspect`] would find no raw data that can shrink: the file is
+/// compressed to the end, or it never had more than single blocks. Needs the
 /// privilege for tree searches; without it, FIEMAP has to answer.
 fn nothing_raw_left(file: &File, inode: u64, deadline: Instant) -> io::Result<bool> {
     let sector = file.metadata()?.blksize();
-    let (mut encoded, mut raw) = (false, false);
+    let mut raw = false;
     ioctl::visit_items(file, 0, inode, 108, deadline, |_, item| {
-        let parsed = parse_file_extent(item)?;
-        encoded |= parsed.encoded;
-        raw |= parsed.shrinkable_raw(sector);
+        raw |= parse_file_extent(item)?.shrinkable_raw(sector);
         Ok(())
     })?;
-    Ok(encoded && !raw)
+    Ok(!raw)
 }
 
 fn cheap_exclusion(inode_flags: u32, mappings: &[ioctl::MappedExtent]) -> Option<&'static str> {
@@ -362,7 +365,7 @@ fn cheap_exclusion(inode_flags: u32, mappings: &[ioctl::MappedExtent]) -> Option
         .iter()
         .all(|extent| extent.flags & ioctl::FIEMAP_EXTENT_ENCODED != 0)
     {
-        Some("already_compressed_extents")
+        Some("nothing_left_to_compress")
     } else {
         None
     }
