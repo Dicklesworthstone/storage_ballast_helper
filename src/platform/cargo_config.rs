@@ -15,6 +15,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use super::build_environment::{self, CargoBuildDirEnv, CargoBuildDirTemplate};
+use crate::daemon::coverage::ask;
 
 mod default_outputs;
 
@@ -794,8 +795,9 @@ fn parse(raw: &[u8]) -> Option<Parsed> {
 /// Bounded regular-file reader used for configuration only. Resolve legitimate
 /// dotfile symlinks, reject special files, then verify the opened observation.
 /// No write handles, subprocesses or configuration error text are exposed.
+/// A build can work on a server that is gone, so this waits only so long.
 pub fn read_file(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
-    read_file_with(path, limit, || {})
+    ask(path, move |path| read_file_with(path, limit, || {}))
 }
 
 fn read_file_with(path: &Path, limit: usize, before_verify: impl FnOnce()) -> io::Result<Vec<u8>> {
@@ -1782,6 +1784,18 @@ mod tests {
             "{:?}",
             found.directories
         );
+    }
+
+    #[test]
+    fn a_configuration_on_a_dead_server_is_unknown_and_holds_nobody_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let far = dir.path().canonicalize().unwrap();
+        let file = far.join("config.toml");
+        fs::write(&file, b"[build]\n").unwrap();
+        let [there, gone] =
+            crate::daemon::coverage::with_a_network_disk(&far, || read_file(&file, 100));
+        assert_eq!(there.unwrap(), b"[build]\n");
+        assert_eq!(gone.unwrap_err().kind(), io::ErrorKind::TimedOut);
     }
 
     #[test]

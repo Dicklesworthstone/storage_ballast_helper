@@ -7,6 +7,9 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+use crate::daemon::coverage::{ask, names_silent_disk, silent_mounts, up_to_silent_disk};
+use crate::platform::pal::MountPoint;
+
 /// How long a memoized directory resolution stays trusted.
 ///
 /// `canonicalize` results can only change if a symlink along the chain is
@@ -76,13 +79,63 @@ pub fn clear_resolve_cache() {
 /// same ancestors once per descendant. Walking the chain through the cache
 /// makes that O(1) amortized once the ancestors are warm.
 pub fn resolve_absolute_path(path: &Path) -> PathBuf {
+    resolve(path, &[])
+}
+
+/// [`resolve_absolute_path`] for what the kernel says a process uses: a file it
+/// has open, the folder it works in, its program.
+///
+/// On a disk that may never answer (a network or FUSE mount) the path stays as
+/// it is, which is the answer anyway: the kernel names a file without links.
+/// Asking there can hang for good. One process on a dead server used to stop
+/// all cleanup of its host (bd-2x39).
+pub fn resolve_path_in_use(path: &Path) -> PathBuf {
+    resolve(path, &silent_mounts())
+}
+
+/// [`resolve_path_in_use`] for a path that somebody chose for a program, so that
+/// it can have links: the build directory in an environment, or the name that a
+/// server gave its socket.
+///
+/// A link on such a disk can lead back to this host: a home on a server often
+/// has its caches on a local disk. So that disk is asked, but not for long.
+/// After an error that is no answer it is unknown what the program uses.
+pub fn resolve_chosen_path_in_use(path: &Path) -> io::Result<PathBuf> {
+    let silent = silent_mounts();
+    let known = resolve(path, &silent);
+    if !names_silent_disk(&known, &silent) {
+        return Ok(known);
+    }
+    ask(path, |path| match std::fs::canonicalize(path) {
+        // The program may still have to create it.
+        Err(error) if is_an_answer(&error) => Ok(resolve_uncached(path, &[])),
+        real => real,
+    })
+}
+
+/// Whether a disk has answered with this error: nothing is there, or sbh may
+/// not see it.
+///
+/// Many servers keep even root out of the homes of others, and a FUSE disk
+/// everybody but its user. If that were unknown, one dev server in such a home
+/// would stop all cleanup for as long as it runs. `ENODEV` is what systemd
+/// answers below an automount point whose disk cannot be mounted.
+#[must_use]
+pub fn is_an_answer(error: &io::Error) -> bool {
+    use io::ErrorKind::{NotADirectory, NotFound, PermissionDenied};
+    matches!(error.kind(), NotFound | NotADirectory | PermissionDenied)
+        || error.raw_os_error() == Some(libc::ENODEV)
+}
+
+/// `silent` are the mounts to stop at.
+fn resolve(path: &Path, silent: &[MountPoint]) -> PathBuf {
     let absolute = if path.is_absolute() {
         path.to_path_buf()
     } else {
         env::current_dir().map_or_else(|_| path.to_path_buf(), |cwd| cwd.join(path))
     };
 
-    resolve_via_parent(&absolute).unwrap_or_else(|| resolve_uncached(&absolute))
+    resolve_via_parent(&absolute, silent).unwrap_or_else(|| resolve_uncached(&absolute, silent))
 }
 
 /// Resolve an *ancestor* directory, memoizing the result.
@@ -91,13 +144,16 @@ pub fn resolve_absolute_path(path: &Path) -> PathBuf {
 /// so caching them costs a hash and an allocation each for a hit rate near
 /// zero, while the directories above them are shared by every descendant and
 /// are where the entire win lives.
-fn resolve_ancestor_cached(dir: &Path) -> PathBuf {
+fn resolve_ancestor_cached(dir: &Path, silent: &[MountPoint]) -> PathBuf {
     if let Some(hit) = cache_lookup(dir) {
         return hit;
     }
 
-    let resolved = resolve_via_parent(dir).unwrap_or_else(|| resolve_uncached(dir));
-    cache_store(dir, &resolved);
+    let resolved = resolve_via_parent(dir, silent).unwrap_or_else(|| resolve_uncached(dir, silent));
+    // Who asks without `silent` needs the real answer.
+    if !names_silent_disk(&resolved, silent) {
+        cache_store(dir, &resolved);
+    }
     resolved
 }
 
@@ -106,7 +162,7 @@ fn resolve_ancestor_cached(dir: &Path) -> PathBuf {
 ///
 /// Returns `None` when that shortcut cannot preserve `canonicalize` semantics,
 /// in which case the caller falls back to the uncached path.
-fn resolve_via_parent(absolute: &Path) -> Option<PathBuf> {
+fn resolve_via_parent(absolute: &Path, silent: &[MountPoint]) -> Option<PathBuf> {
     // `realpath` resolves symlinks *before* applying `..`, which cannot be
     // reproduced component-wise. Leave those to the slow path.
     if absolute
@@ -118,7 +174,10 @@ fn resolve_via_parent(absolute: &Path) -> Option<PathBuf> {
 
     let parent = absolute.parent()?;
     let name = absolute.file_name()?;
-    let candidate = resolve_ancestor_cached(parent).join(name);
+    let candidate = resolve_ancestor_cached(parent, silent).join(name);
+    if names_silent_disk(&candidate, silent) {
+        return Some(candidate);
+    }
 
     // Not `symlink_metadata`: that asks the server of a network disk mounted
     // here, and a dead one never answers. The kernel itself knows whether a
@@ -133,7 +192,13 @@ fn resolve_via_parent(absolute: &Path) -> Option<PathBuf> {
     }
 }
 
-fn resolve_uncached(absolute: &Path) -> PathBuf {
+fn resolve_uncached(absolute: &Path, silent: &[MountPoint]) -> PathBuf {
+    if !silent.is_empty()
+        && let Some(up_to_there) = up_to_silent_disk(absolute, silent)
+    {
+        return up_to_there;
+    }
+
     // Try filesystem resolution first (handles symlinks).
     if let Ok(canonical) = std::fs::canonicalize(absolute) {
         return canonical;
@@ -562,7 +627,7 @@ mod tests {
 
         for case in cases {
             clear_resolve_cache();
-            let expected = resolve_uncached(&case);
+            let expected = resolve_uncached(&case, &[]);
 
             clear_resolve_cache();
             let cold = resolve_absolute_path(&case);
@@ -572,6 +637,87 @@ mod tests {
             assert_eq!(cold, expected, "cold mismatch for {}", case.display());
             assert_eq!(warm, expected, "warm mismatch for {}", case.display());
         }
+    }
+
+    /// bd-2x39: whoever asked a dead server where a link on it leads hung for
+    /// good. The links in `nas` tell here whether it was asked.
+    #[cfg(unix)]
+    #[test]
+    fn a_path_in_use_is_not_looked_up_on_a_disk_that_may_never_answer() {
+        let _guard = CACHE_TEST_GUARD.lock();
+        clear_resolve_cache();
+        let host = tempfile::tempdir().unwrap();
+        let host = host.path().canonicalize().unwrap();
+        let (nas, scratch) = (host.join("nas"), host.join("scratch"));
+        std::fs::create_dir_all(nas.join("job")).unwrap();
+        std::fs::create_dir_all(scratch.join("target")).unwrap();
+        std::os::unix::fs::symlink(&scratch, nas.join("back")).unwrap();
+        std::os::unix::fs::symlink(nas.join("back"), host.join("work")).unwrap();
+        std::os::unix::fs::symlink(&scratch, host.join("local")).unwrap();
+        let cases = [
+            (nas.join("back/target"), nas.join("back/target")),
+            (nas.join("back/target/new"), nas.join("back/target/new")),
+            (host.join("work/target"), nas.join("back/target")),
+            (host.join("local/target"), scratch.join("target")),
+            (scratch.join("target"), scratch.join("target")),
+        ];
+        crate::daemon::coverage::with_a_network_disk(&nas, || {
+            for (path, in_use) in &cases {
+                // An answer that is already known asks nobody, so it may be used.
+                clear_resolve_cache();
+                assert_eq!(resolve_path_in_use(path), *in_use, "{}", path.display());
+                // What a protection names is still followed. The answer from
+                // above must not be the one that this gets.
+                let real = resolve_absolute_path(path);
+                assert!(
+                    real.starts_with(scratch.join("target")),
+                    "{}",
+                    real.display()
+                );
+            }
+        });
+
+        // What somebody chose for a build can be here though it goes by there.
+        for (path, real, only_there) in [
+            ("nas/back/target/new", scratch.join("target/new"), true),
+            ("work/target", scratch.join("target"), true),
+            ("nas/job/../../local/target", scratch.join("target"), true),
+            ("nas/job/../out", nas.join("out"), true),
+            ("local/target", scratch.join("target"), false),
+        ] {
+            let [there, gone] = crate::daemon::coverage::with_a_network_disk(&nas, || {
+                clear_resolve_cache();
+                resolve_chosen_path_in_use(&host.join(path))
+            });
+            assert_eq!(there.unwrap(), real, "{path}");
+            if only_there {
+                let why = gone.unwrap_err().to_string();
+                assert_eq!(why, format!("no answer from {}", nas.display()), "{path}");
+            } else {
+                assert_eq!(gone.unwrap(), real, "{path}");
+            }
+        }
+        // "Permission denied" is an answer, and a healthy server gives it.
+        for (error, answer) in [
+            (libc::ENOENT, true),
+            (libc::ENOTDIR, true),
+            (libc::EACCES, true),
+            (libc::ENODEV, true),
+            (libc::ENOTCONN, false),
+            (libc::ESTALE, false),
+            (libc::EIO, false),
+        ] {
+            let error = io::Error::from_raw_os_error(error);
+            assert_eq!(is_an_answer(&error), answer, "{error}");
+        }
+        // A crashed FUSE program answers with an error. Here a loop gives one.
+        std::os::unix::fs::symlink("loop", nas.join("loop")).unwrap();
+        for unknown in crate::daemon::coverage::with_a_network_disk(&nas, || {
+            resolve_chosen_path_in_use(&nas.join("loop/target"))
+        }) {
+            assert!(unknown.is_err(), "{unknown:?}");
+        }
+        clear_resolve_cache();
     }
 
     /// Sibling leaves under a shared ancestor must not each re-resolve the
@@ -586,8 +732,8 @@ mod tests {
         std::fs::create_dir_all(&deep).unwrap();
         // Canonical form of `deep`, for identifying its ancestor chain in the
         // cache below (keys are canonicalized, tmp may traverse symlinks).
-        let canonical_deep = resolve_uncached(&deep);
-        let canonical_tmp = resolve_uncached(tmp.path());
+        let canonical_deep = resolve_uncached(&deep, &[]);
+        let canonical_tmp = resolve_uncached(tmp.path(), &[]);
 
         let ancestors_after = |count: usize| -> usize {
             clear_resolve_cache();

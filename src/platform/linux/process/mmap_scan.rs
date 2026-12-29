@@ -25,7 +25,7 @@ use super::reference_scan::EXIT_SETTLE;
 use super::thread_group::{self, ThreadState};
 use super::{OPEN_FILES_MAX_PIDS, OPEN_FILES_SCAN_BUDGET, PROC_ROOT, pid_from_proc_entry_name};
 use crate::core::errors::{Result, SbhError};
-use crate::core::paths::resolve_absolute_path;
+use crate::core::paths::{resolve_absolute_path, resolve_path_in_use};
 use crate::daemon::cpu_budget::SEPARATE_CPU;
 use crate::platform::types::MappedRegion;
 
@@ -535,7 +535,7 @@ impl<'a, A: Access> Sweep<'a, A> {
                         let path = self
                             .resolved
                             .entry(path)
-                            .or_insert_with_key(|path| resolve_absolute_path(path))
+                            .or_insert_with_key(|path| resolve_path_in_use(path))
                             .clone();
                         self.snapshot.regions.push(MappedRegion {
                             path,

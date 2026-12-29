@@ -292,6 +292,44 @@ fn status_names_tmpfs_block_quota_pressure_without_changing_capacity_or_files() 
     }
 }
 
+/// hz3, 2026-12-28: `/dev/shm` stood at RED, no scan root was on it, and
+/// `status` did not say that sbh would never clean there.
+#[test]
+fn status_says_when_no_scan_root_is_on_a_ram_disk_under_pressure() {
+    let fixture = Fixture::new();
+    let config = fs::read_to_string(&fixture.config).unwrap();
+    let watch = |root: &Path| {
+        let watched = config.replace(
+            &format!("root_paths = [{:?}]", fixture.mount),
+            &format!("root_paths = [{root:?}]"),
+        );
+        fs::write(&fixture.config, watched).unwrap();
+    };
+    let mut full = user(1003, "shm-user");
+    full["used_bytes"] = json!(BLOCK_LIMIT);
+    full["block_hard_limit_bytes"] = json!(BLOCK_LIMIT);
+    for (root, used, unwatched) in [
+        (&fixture.home, BLOCK_LIMIT, true),
+        (&fixture.mount, BLOCK_LIMIT, false),
+        // Nothing to say while it has room.
+        (&fixture.home, 0, false),
+    ] {
+        watch(root);
+        full["used_bytes"] = json!(used);
+        let table = fixture.table("tmpfs", &["rw", "usrquota"], std::slice::from_ref(&full));
+        let status = fixture.status_json(&table);
+        let named = status["pressure"]["mounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|mount| mount["idle_reason"] == "no_root_path_on_device");
+        assert_eq!(named, unwatched, "{root:?} {used}: {status}");
+        let human = fixture.status(&table, false, true);
+        let line = format!("sbh frees nothing on {}:", fixture.mount.display());
+        assert_eq!(human.contains(&line), unwatched, "{root:?} {used}: {human}");
+    }
+}
+
 #[test]
 fn status_names_tmpfs_inode_quota_pressure_while_mount_inodes_remain_free() {
     let fixture = Fixture::new();

@@ -778,8 +778,10 @@ pub enum SkipReason {
     /// current capacity. Missing evidence must not authorize more removals.
     PressureUnavailable,
     /// The recursive repository/protection check could not inspect every
-    /// directory entry. Missing evidence must not authorize either unlink
-    /// or quarantine; a later pass may retry with a complete observation.
+    /// directory entry, the mount table could not be read, or it is not known
+    /// which programs are installed on this host. Missing evidence must not
+    /// authorize either unlink or quarantine; a later pass may retry with a
+    /// complete observation.
     ContainmentIncomplete,
     /// A standalone rustc cache can gain a new independently locked session.
     /// Whole-root quarantine cannot exclude that session; only guarded direct
@@ -798,6 +800,8 @@ pub enum SkipReason {
     /// A link in a program folder, or a service, leads to a program in the
     /// candidate (`installed_programs`).
     InstalledProgram,
+    /// Something is mounted on the candidate or in it (`mount_inside`).
+    MountInside,
 }
 
 impl SkipReason {
@@ -807,7 +811,7 @@ impl SkipReason {
     /// mapping a `skipped_by_reason` JSON key back to its prose. Previously this
     /// list was duplicated at each call site, so adding a variant silently left
     /// it unexplained. `all_covers_every_variant` guards completeness.
-    pub const ALL: [Self; 30] = [
+    pub const ALL: [Self; 31] = [
         Self::TargetFreeReached,
         Self::PathGone,
         Self::FileOpen,
@@ -838,6 +842,7 @@ impl SkipReason {
         Self::BatchTimeSpent,
         Self::BuildOutputNeeded,
         Self::InstalledProgram,
+        Self::MountInside,
     ];
 
     /// Resolve a `skipped_by_reason` key back to its variant.
@@ -882,6 +887,7 @@ impl SkipReason {
             Self::BatchTimeSpent => "batch_time_spent",
             Self::BuildOutputNeeded => "build_output_needed",
             Self::InstalledProgram => "installed_program",
+            Self::MountInside => "mount_inside",
         }
     }
 
@@ -935,7 +941,7 @@ impl SkipReason {
                 "current filesystem capacity is unavailable — target-driven cleanup paused"
             }
             Self::ContainmentIncomplete => {
-                "repository/protection containment scan incomplete — retained for safety"
+                "not everything that could keep it could be checked — retained for safety"
             }
             Self::IncrementalQuarantineUnsupported => {
                 "standalone rustc incremental caches require guarded direct removal; \
@@ -954,6 +960,7 @@ impl SkipReason {
             Self::InstalledProgram => {
                 "a link in a program folder, or a service, runs a program from inside it"
             }
+            Self::MountInside => "something is mounted on it or in it",
         }
     }
 }
@@ -2680,6 +2687,24 @@ impl DeletionExecutor {
         self.preflight_check(candidate, open_paths, &mut sacred, None)
     }
 
+    /// Whether a deletion would refuse the candidate for what it is or holds.
+    ///
+    /// This is [`Self::explain_preflight`] without the answers that change by
+    /// themselves or with the caller: who has it open now, whether this
+    /// process may write there, and which source roots it was started for. A
+    /// preview for a daemon running as another user needs it that way.
+    pub fn explain_contents(
+        &self,
+        candidate: &CandidacyScore,
+    ) -> std::result::Result<(), SkipReason> {
+        self.check_admission(candidate)?;
+        let meta = fs::symlink_metadata(&candidate.path).map_err(|_| SkipReason::PathGone)?;
+        if meta.file_type().is_symlink() {
+            return Err(SkipReason::Symlink);
+        }
+        self.check_contents(candidate, &meta, &mut SacredScanStats::default())
+    }
+
     fn preflight_check(
         &self,
         candidate: &CandidacyScore,
@@ -2688,33 +2713,7 @@ impl DeletionExecutor {
         recovery: Option<&dyn Fn(DeletionRecoveryIncident)>,
     ) -> std::result::Result<(), SkipReason> {
         let path = &candidate.path;
-        // 0. Hardcoded source-tree refusal — runs BEFORE the existence check
-        //    so the result holds even for stat-failing paths. This is the
-        //    carnage-prevention floor: operators cannot disable it via config.
-        //    Background: on 2026-05-16 sbh wiped ~87 working trees under
-        //    /data/projects on trj when its scorer misclassified source crate
-        //    directories as build artifacts. On 2026-05-22 the same scoring
-        //    bug deleted synced frankenterm crate stubs across the vmi worker
-        //    fleet. Hardcoded path refusal makes both impossible regardless
-        //    of `root_paths` / `excluded_paths` config.
-        if is_hardcoded_source_tree(path) {
-            return Err(SkipReason::HardcodedSourceTree);
-        }
-
-        // 0b. A lease is acquired before the target directory is created, so
-        // this check closes the register/scan race as well as the later
-        // scan/delete race. Locked-but-expired or over-quota targets remain
-        // protected until their watchdog terminates the owner and the kernel
-        // releases the lock; they are never deleted in the same cycle.
-        if active_lease::path_is_actively_leased(path)
-            || active_lease::lease_sidecar_blocks_removal(path)
-        {
-            return Err(SkipReason::ActiveLease);
-        }
-
-        // Public plans and per-item callers can bypass `plan()`. Enforce the
-        // receiving executor's policy here, including suspended categories.
-        eligibility::check(candidate, &self.config)?;
+        self.check_admission(candidate)?;
 
         // 1. Path still exists (use symlink_metadata to not follow symlinks).
         let Ok(meta) = fs::symlink_metadata(path) else {
@@ -2785,6 +2784,39 @@ impl DeletionExecutor {
         }
 
         Ok(())
+    }
+
+    /// The first refusals of the preflight. They hold for every caller, and
+    /// for a path that cannot be read as well.
+    fn check_admission(&self, candidate: &CandidacyScore) -> std::result::Result<(), SkipReason> {
+        let path = &candidate.path;
+        // 0. Hardcoded source-tree refusal — runs BEFORE the existence check
+        //    so the result holds even for stat-failing paths. This is the
+        //    carnage-prevention floor: operators cannot disable it via config.
+        //    Background: on 2026-05-16 sbh wiped ~87 working trees under
+        //    /data/projects on trj when its scorer misclassified source crate
+        //    directories as build artifacts. On 2026-05-22 the same scoring
+        //    bug deleted synced frankenterm crate stubs across the vmi worker
+        //    fleet. Hardcoded path refusal makes both impossible regardless
+        //    of `root_paths` / `excluded_paths` config.
+        if is_hardcoded_source_tree(path) {
+            return Err(SkipReason::HardcodedSourceTree);
+        }
+
+        // 0b. A lease is acquired before the target directory is created, so
+        // this check closes the register/scan race as well as the later
+        // scan/delete race. Locked-but-expired or over-quota targets remain
+        // protected until their watchdog terminates the owner and the kernel
+        // releases the lock; they are never deleted in the same cycle.
+        if active_lease::path_is_actively_leased(path)
+            || active_lease::lease_sidecar_blocks_removal(path)
+        {
+            return Err(SkipReason::ActiveLease);
+        }
+
+        // Public plans and per-item callers can bypass `plan()`. Enforce the
+        // receiving executor's policy here, including suspended categories.
+        eligibility::check(candidate, &self.config)
     }
 
     /// Content evidence can expire without changing the candidate's inode.
@@ -2865,8 +2897,12 @@ impl DeletionExecutor {
 
         // 6e. A link or a service leads to a program in it. Nothing opens that
         //     program between two runs, so the open-file check cannot see it.
-        if meta.is_dir() && installed_programs::is_installed_from(path) {
-            return Err(SkipReason::InstalledProgram);
+        if meta.is_dir() {
+            match installed_programs::is_installed_from(path) {
+                Some(false) => {}
+                Some(true) => return Err(SkipReason::InstalledProgram),
+                None => return Err(SkipReason::ContainmentIncomplete),
+            }
         }
 
         Ok(())
@@ -3827,6 +3863,41 @@ fn retain_planning_write_access_with(
     refused
 }
 
+/// Whether something is mounted on `path` or in it.
+///
+/// Removal never goes through a mount, but it finds that out only after it
+/// deleted what it met before, and a rename into quarantine takes the mount
+/// along. This asks only the mount table, never the disk that is mounted.
+/// Elsewhere than on Linux it always says no, and removal still stops there.
+pub(crate) fn mount_inside(path: &Path) -> std::io::Result<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        // Only the way to `path` is resolved. Asking for `path` would ask a
+        // disk that is mounted on it, and nothing is mounted on a link.
+        let resolved = match (path.parent(), path.file_name()) {
+            (Some(parent), Some(name)) => fs::canonicalize(parent).map(|real| real.join(name)),
+            _ => fs::canonicalize(path),
+        };
+        let resolved = match resolved {
+            Ok(resolved) => resolved,
+            // Nothing is mounted in what is gone.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        let table = fs::read("/proc/self/mountinfo")?;
+        Ok(table
+            .split(|byte| *byte == b'\n')
+            .filter_map(|line| line.split(|byte| *byte == b' ').nth(4))
+            .map(crate::platform::linux::disk::unescape_mount_path)
+            .any(|point| point.starts_with(&resolved)))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+        Ok(false)
+    }
+}
+
 /// [`read_only_bind_in`] for this process; false when it cannot be decided,
 /// which keeps the read-only filesystem classification.
 pub(crate) fn read_only_is_mount_local(path: &Path) -> bool {
@@ -4313,8 +4384,18 @@ fn git_query_output(
     })();
     if output.is_none() {
         let _ = child.kill();
+        // It does not die while a FUSE disk owes it an answer.
+        let dead_by = Instant::now() + Duration::from_secs(1);
+        while matches!(child.try_wait(), Ok(None)) {
+            if Instant::now() >= dead_by {
+                // Whenever it dies, somebody has to take note of it.
+                let waits = std::thread::Builder::new().name("sbh-git-ends".to_string());
+                let _ = waits.spawn(move || child.wait());
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
-    let _ = child.wait();
     output
 }
 
@@ -4391,18 +4472,16 @@ fn git_reports_unmatched(git: &mut std::process::Command) -> bool {
 /// (`setgroups(0, NULL)` before `setuid`), so a repository reachable only
 /// through a supplementary group is kept. `Ok(None)` runs Git as the current
 /// user; `Err(())` means the owner cannot be established, so the candidate is
-/// kept.
+/// kept. That is asked for every user: Git would hang on a repository whose
+/// server is gone.
 #[cfg(unix)]
 fn git_query_identity(
     euid: u32,
     dot_git: &Path,
     marker: &fs::Metadata,
 ) -> std::result::Result<Option<(u32, u32)>, ()> {
-    if euid != 0 {
-        return Ok(None);
-    }
     let uid = git_dir_owner(dot_git, marker).ok_or(())?;
-    if uid == 0 {
+    if euid != 0 || uid == 0 {
         return Ok(None);
     }
     let user = nix::unistd::User::from_uid(nix::unistd::Uid::from_raw(uid))
@@ -4456,8 +4535,12 @@ fn git_dir_owner(dot_git: &Path, marker: &fs::Metadata) -> Option<u32> {
     if target.is_empty() || target.contains('\n') {
         return None;
     }
-    let git_dir = fs::canonicalize(dot_git.parent()?.join(target)).ok()?;
-    let git_dir_meta = fs::symlink_metadata(&git_dir).ok()?;
+    // The repository of a worktree can be on a server that is gone.
+    let git_dir = dot_git.parent()?.join(target);
+    let git_dir_meta = crate::daemon::coverage::ask(&git_dir, |git_dir| {
+        fs::symlink_metadata(fs::canonicalize(git_dir)?)
+    })
+    .ok()?;
     (git_dir_meta.is_dir() && git_dir_meta.uid() == marker.uid()).then_some(git_dir_meta.uid())
 }
 
@@ -5687,6 +5770,7 @@ mod tests {
                 SkipReason::BatchTimeSpent => 27,
                 SkipReason::BuildOutputNeeded => 28,
                 SkipReason::InstalledProgram => 29,
+                SkipReason::MountInside => 30,
             }
         }
         let mut seen = [false; SkipReason::ALL.len()];
@@ -7765,6 +7849,97 @@ mod tests {
         }
     }
 
+    /// It used to go up to the mount, and into quarantine with it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_directory_with_a_mount_in_it_is_kept_whole() {
+        use crate::daemon::loop_main::probe_catalog_root;
+        use crate::platform::cleanup_catalog::{CleanupConfidence, ExpandedCatalogRoot};
+        use nix::mount::{MntFlags, MsFlags, mount, umount2};
+        crate::mount_test::isolate!(a_directory_with_a_mount_in_it_is_kept_whole);
+
+        // The daemon must not even look into a cache with a mount in it.
+        let looks_into = |path: &Path| {
+            let root = ExpandedCatalogRoot {
+                path: path.to_path_buf(),
+                rule: "test-catalog-cache",
+                confidence: CleanupConfidence::Definite,
+                min_age: Duration::ZERO,
+            };
+            probe_catalog_root(&root, std::time::SystemTime::now()).is_some()
+        };
+        for mode in [DeletionMode::Unlink, DeletionMode::Quarantine] {
+            let dir = scratch_dir();
+            let root = dir.path().join("scan root");
+            let target = root.join("target");
+            let used = dir.path().join("used");
+            // A bind mount has the device number of the disk it is on.
+            let mounted = target.join("debug/deps");
+            for folder in [&mounted, &used] {
+                fs::create_dir_all(folder).unwrap();
+            }
+            fs::write(target.join("cache.o"), b"beside the mount").unwrap();
+            fs::write(used.join("notes"), b"behind the mount").unwrap();
+            let bind = Some(used.as_path());
+            mount(bind, &mounted, None::<&str>, MsFlags::MS_BIND, None::<&str>).unwrap();
+            let candidate = make_identity_candidate(&target, 50, 0.95);
+            let executor = DeletionExecutor::new(
+                DeletionConfig {
+                    require_identity: true,
+                    mode,
+                    quarantine_roots: vec![root.clone()],
+                    ..offline_config()
+                },
+                None,
+            );
+            let kept = executor.delete_candidate_checked(&candidate, None).unwrap();
+            assert_eq!(kept, CheckedDeletion::Skipped(SkipReason::MountInside));
+            // Nor does it get into a plan, by whatever name.
+            let alias = dir.path().join("alias");
+            std::os::unix::fs::symlink(&root, &alias).unwrap();
+            for name in [&root, &alias] {
+                let planned = make_identity_candidate(&name.join("target"), 50, 0.95);
+                let plan = executor.plan(vec![planned]);
+                assert_eq!(plan.refused[0].1, SkipReason::MountInside);
+            }
+            assert!(!looks_into(&target) && !looks_into(&mounted));
+            for (file, text) in [
+                (target.join("cache.o"), "beside the mount"),
+                (mounted.join("notes"), "behind the mount"),
+            ] {
+                assert_eq!(fs::read_to_string(file).unwrap(), text, "{mode:?}");
+            }
+
+            umount2(&mounted, MntFlags::empty()).unwrap();
+            assert!(looks_into(&target));
+            let gone = executor.delete_candidate_checked(&candidate, None).unwrap();
+            assert!(!matches!(gone, CheckedDeletion::Skipped(_)), "{gone:?}");
+            assert!(!target.exists());
+            assert!(used.join("notes").exists());
+        }
+    }
+
+    /// A disk can be mounted on a candidate after the scan. Whoever asks for the
+    /// candidate then asks that disk, and a dead server never answers.
+    #[cfg(unix)]
+    #[test]
+    fn a_candidate_is_not_asked_for_with_a_dead_server_mounted_on_it() {
+        let dir = scratch_dir();
+        // Whoever looks into this one sees that it is part of a compiler cache.
+        let target = dir.path().join("example_crate-0123456789abc");
+        let session = target.join("s-0123456789-0123456-0123456789abcdefghijklmno");
+        fs::create_dir_all(session).unwrap();
+        let candidate = make_identity_candidate(&target, 50, 0.95);
+        let seen = || {
+            let vetoed = incremental::bind(&candidate).vetoed;
+            (vetoed, incremental::check(&candidate).unwrap_err())
+        };
+        assert_eq!(seen(), (true, SkipReason::Vetoed));
+        for seen in crate::daemon::coverage::with_a_network_disk(&target, seen) {
+            assert_eq!(seen, (false, SkipReason::MountInside));
+        }
+    }
+
     /// EROFS is a mount incident, everything else a refusal: the two must
     /// never be confused, because one pauses the mount and the other asks
     /// the operator to fix the unit.
@@ -9077,9 +9252,17 @@ mod tests {
         fs::remove_file(&link).unwrap();
         fs::write(&link, b"program").unwrap();
         let copied = preflight();
+        // A home whose server never answered may hold such a link.
+        installed_programs::TEST_HOME.set(Some("/sbh-silent/home".into()));
+        let unknown = preflight();
+        let scanned = [builds.path().to_path_buf()];
+        let index = walker::collect_active_reference_index(&MockPlatform::healthy(), &scanned);
         installed_programs::TEST_HOME.set(None);
         assert_eq!(linked, Err(SkipReason::InstalledProgram));
         assert_eq!(copied, Ok(()));
+        assert_eq!(unknown, Err(SkipReason::ContainmentIncomplete));
+        let why = index.incomplete_reason().unwrap();
+        assert!(why.contains("no answer from /sbh-silent/home"), "{why}");
     }
 
     #[test]
@@ -9337,6 +9520,15 @@ mod tests {
         fs::write(&dot_git, format!("gitdir: {}\n", git_dir.display())).unwrap();
         let marker = fs::symlink_metadata(&dot_git).unwrap();
         assert_eq!(git_dir_owner(&dot_git, &marker), owner);
+        // The main repository can be on a server, and that can be gone.
+        let main = dir.path().canonicalize().unwrap().join("main");
+        let far = crate::daemon::coverage::with_a_network_disk(&main, || {
+            (
+                git_dir_owner(&dot_git, &marker),
+                git_query_identity(1, &dot_git, &marker),
+            )
+        });
+        assert_eq!(far, [(owner, Ok(None)), (None, Err(()))]);
     }
 
     #[cfg(unix)]
@@ -9354,7 +9546,10 @@ mod tests {
             setup(&dot_git);
             let marker = fs::symlink_metadata(&dot_git).unwrap();
             assert_eq!(git_dir_owner(&dot_git, &marker), None, "{name}");
-            assert_eq!(git_query_identity(0, &dot_git, &marker), Err(()), "{name}");
+            for euid in [0, 1] {
+                let identity = git_query_identity(euid, &dot_git, &marker);
+                assert_eq!(identity, Err(()), "{name} {euid}");
+            }
         };
         check("symlinked", &|dot_git: &Path| {
             std::os::unix::fs::symlink(&real, dot_git).unwrap();

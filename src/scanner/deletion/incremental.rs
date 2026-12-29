@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use super::{CandidacyScore, DeletionMode, SkipReason};
+use crate::daemon::coverage::is_silent_mount_point;
 use crate::scanner::rustc_incremental::{self, IncrementalCache};
 use crate::scanner::walker::{self, FsEntryKind, FsIdentity};
 
@@ -95,7 +96,8 @@ impl Binding {
 }
 
 fn required_binding(candidate: &CandidacyScore) -> Option<Binding> {
-    if candidate.vetoed {
+    // With such a disk mounted on it, `inspect_candidate` refuses it.
+    if candidate.vetoed || is_silent_mount_point(&candidate.path) {
         return None;
     }
     let metadata = fs::symlink_metadata(&candidate.path).ok()?;
@@ -131,6 +133,10 @@ pub(super) fn bind(candidate: &CandidacyScore) -> Cow<'_, CandidacyScore> {
 }
 
 fn inspect_candidate(candidate: &CandidacyScore) -> Result<Option<IncrementalCache>, SkipReason> {
+    // The scan saw a folder here, and a dead server would not say what it is now.
+    if is_silent_mount_point(&candidate.path) {
+        return Err(SkipReason::MountInside);
+    }
     let labelled = candidate.classification.pattern_name == rustc_incremental::PATTERN_NAME;
     let metadata = fs::symlink_metadata(&candidate.path).map_err(|_| SkipReason::PathGone)?;
     if !metadata.file_type().is_symlink() && rustc_incremental::is_cache_member(&candidate.path) {

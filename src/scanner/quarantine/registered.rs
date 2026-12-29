@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::{QUARANTINE_DIR_NAME, QuarantineStore, device_of};
+use crate::daemon::coverage::ask;
 use crate::scanner::deletion::{Writability, writability};
 
 const NOTES_DIR_NAME: &str = "quarantine-stores";
@@ -42,19 +43,22 @@ pub struct RegisteredStore {
 }
 
 impl RegisteredStore {
+    /// A store on a dead server must not hang the daemon for good (bd-2x39).
     fn observe(root: &Path) -> io::Result<Self> {
-        if !fs::symlink_metadata(root)?.file_type().is_dir() {
-            return Err(io::Error::new(
-                io::ErrorKind::NotADirectory,
-                "quarantine store is not an ordinary directory",
-            ));
-        }
-        let root = fs::canonicalize(root)?;
-        let (device_id, inode) = device_of(&root)?;
-        Ok(Self {
-            root,
-            device_id,
-            inode,
+        ask(root, |root| {
+            if !fs::symlink_metadata(root)?.file_type().is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotADirectory,
+                    "quarantine store is not an ordinary directory",
+                ));
+            }
+            let root = fs::canonicalize(root)?;
+            let (device_id, inode) = device_of(&root)?;
+            Ok(Self {
+                root,
+                device_id,
+                inode,
+            })
         })
     }
 
@@ -192,6 +196,12 @@ mod tests {
             bases(&registered(&state_file)),
             [kept.clone(), replaced.clone(), linked.clone()]
         );
+        // One on a dead server is left alone, and the others are not.
+        let on_a_server = crate::daemon::coverage::with_a_network_disk(&kept, || {
+            bases(&registered(&state_file)).contains(&kept)
+        });
+        assert_eq!(on_a_server, [true, false]);
+        assert_eq!(registered(&state_file).len(), 3);
 
         fs::rename(&replaced, base.join("b-old")).unwrap();
         store_under(&replaced);

@@ -18,7 +18,12 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
 
-use crate::core::paths::resolve_absolute_path;
+use crate::core::paths::{
+    is_an_answer, resolve_absolute_path, resolve_chosen_path_in_use, resolve_path_in_use,
+};
+use crate::daemon::coverage::{
+    ask, names_silent_disk, on_silent_disk, silent_mounts, silent_mounts_apart_from,
+};
 use crate::scanner::scoring::ActiveReferenceSummary;
 
 use super::{FsEntryKind, FsIdentity};
@@ -46,7 +51,8 @@ impl BuildDirectoryScopes {
         if pid <= 0 || !path.is_absolute() {
             return;
         }
-        let path = resolve_absolute_path(path);
+        // Who has a path that somebody chose follows it further than this.
+        let path = resolve_path_in_use(path);
         // A scanner root can itself be inside the active cache. An
         // ancestor-only collector discarded this declaration completely.
         if !self
@@ -129,19 +135,18 @@ impl BuildDirectoryScopes {
 /// Project positive scopes onto the finite candidate roots of an executor
 /// batch. Do not populate every directory below a cache or reinterpret the
 /// ordinary open-ancestor set as subtree declarations.
+///
+/// `false` when a directory is on a disk that does not say where it leads. Any
+/// candidate may be in use then.
 pub(super) fn add_candidate_scopes(
-    directories: Vec<(i32, PathBuf)>,
+    declared: Vec<(i32, PathBuf)>,
     normalized_roots: &[(PathBuf, usize)],
     ancestors: &mut HashSet<PathBuf>,
-) {
-    if directories.is_empty() || normalized_roots.is_empty() {
-        return;
+) -> bool {
+    if declared.is_empty() || normalized_roots.is_empty() {
+        return true;
     }
-    let directories: Vec<_> = directories
-        .into_iter()
-        .filter(|(pid, path)| *pid > 0 && path.is_absolute())
-        .map(|(pid, path)| (pid, resolve_absolute_path(&path)))
-        .collect();
+    let (directories, mut unknown) = where_they_lead(declared);
     let mut scopes = BuildDirectoryScopes {
         roots: normalized_roots
             .iter()
@@ -161,11 +166,69 @@ pub(super) fn add_candidate_scopes(
     // A bind-mounted view can have no lexical relationship to the build's
     // declaration. Inspect only ancestry, never the contents of either tree.
     // This stage only adds refusals; failed metadata cannot erase a path veto.
+    // A local disk can be mounted in a home on a server, so that a folder there
+    // is one of the candidates.
+    let silent = silent_mounts_apart_from(normalized_roots.iter().map(|(root, _)| root.as_path()));
     for candidate in identity_refusals(&directories, normalized_roots, |path| {
-        super::identity_for_path(path, true).ok()
+        if !names_silent_disk(path, &silent) {
+            return super::identity_for_path(path, true).ok();
+        }
+        if unknown.is_some() {
+            return None;
+        }
+        match ask(path, |path| super::identity_for_path(path, true)) {
+            Ok(identity) => return Some(identity),
+            Err(error) if is_an_answer(&error) => {}
+            Err(error) => {
+                let why = || format!("cannot tell which folder {} is: {error}", path.display());
+                unknown.get_or_insert_with(why);
+            }
+        }
+        None
     }) {
         super::add_open_path_ancestor_chain(ancestors, &candidate, normalized_roots);
     }
+    if let Some(why) = &unknown {
+        eprintln!("[SBH-SAFETY] {why}; candidates in this batch are held");
+    }
+    unknown.is_none()
+}
+
+/// Where the folders lead that builds were told to use, and why that is not
+/// known of one. Nothing is deleted then, so no other disk that may never answer
+/// is asked: the waits for several would add up. So would those for a slow one,
+/// and all compilers of a build name the same folders: each is asked for once.
+pub(super) fn where_they_lead(
+    declared: Vec<(i32, PathBuf)>,
+) -> (Vec<(i32, PathBuf)>, Option<String>) {
+    let mut unknown = None;
+    let mut known = HashMap::<PathBuf, PathBuf>::new();
+    let mut directories = Vec::with_capacity(declared.len());
+    for (pid, path) in declared {
+        if pid <= 0 || !path.is_absolute() {
+            continue;
+        }
+        if let Some(directory) = known.get(&path) {
+            directories.push((pid, directory.clone()));
+            continue;
+        }
+        if unknown.is_some() && on_silent_disk(&path, &silent_mounts()) {
+            continue;
+        }
+        match resolve_chosen_path_in_use(&path) {
+            Ok(directory) => {
+                directories.push((pid, directory.clone()));
+                known.insert(path, directory);
+            }
+            Err(error) => {
+                unknown = Some(format!(
+                    "cannot tell where {} of the build with pid {pid} leads: {error}",
+                    path.display()
+                ));
+            }
+        }
+    }
+    (directories, unknown)
 }
 
 /// Additional deny-only alias evidence for this executor batch. Keep the two
@@ -265,6 +328,65 @@ mod tests {
         add_candidate_scopes(vec![(42, cache.clone())], &roots, &mut ancestors);
         assert!(ancestors.contains(&candidate));
         assert!(!ancestors.contains(&cache));
+    }
+
+    /// A home on a server often has its caches on a disk of this host.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_local_disk_mounted_in_a_home_on_a_server_is_the_folder_in_use() {
+        use nix::mount::{MsFlags, mount};
+        crate::mount_test::isolate!(
+            a_local_disk_mounted_in_a_home_on_a_server_is_the_folder_in_use
+        );
+
+        let host = tempfile::tempdir().unwrap();
+        let host = resolve_absolute_path(host.path());
+        let (home, cache, idle) = (host.join("home"), host.join("cache"), host.join("idle"));
+        let named = home.join(".cache");
+        for folder in [&named, &cache, &idle] {
+            fs::create_dir_all(folder).unwrap();
+        }
+        let bind = Some(cache.as_path());
+        mount(bind, &named, None::<&str>, MsFlags::MS_BIND, None::<&str>).unwrap();
+        let roots = super::super::normalized_open_roots(&[cache.clone(), idle.clone()]);
+        let [there, gone] = crate::daemon::coverage::with_a_network_disk(&home, || {
+            let mut used = HashSet::new();
+            let complete = add_candidate_scopes(vec![(42, named.clone())], &roots, &mut used);
+            (used.contains(&cache), used.contains(&idle), complete)
+        });
+        assert_eq!(there, (true, false, true));
+        assert_eq!(gone, (false, false, false));
+    }
+
+    /// One folder that is unknown holds everything back, so the time for another
+    /// dead server would be wasted.
+    #[test]
+    fn after_a_folder_that_is_unknown_no_other_server_is_asked() {
+        let host = tempfile::tempdir().unwrap();
+        let host = resolve_absolute_path(host.path());
+        let home = host.join("home");
+        for folder in ["home/a", "home/b", "cache"] {
+            fs::create_dir_all(host.join(folder)).unwrap();
+        }
+        // A question for this one ends with an error that is no answer.
+        std::os::unix::fs::symlink("broken", home.join("broken")).unwrap();
+        let declared = [
+            (42, home.join("a")),
+            (43, home.join("broken")),
+            (44, home.join("b")),
+            (45, host.join("cache")),
+            // The answer for this one is there already.
+            (46, home.join("a")),
+        ];
+        let [there, gone] = crate::daemon::coverage::with_a_network_disk(&home, || {
+            let (known, unknown) = where_they_lead(declared.to_vec());
+            let pids: Vec<_> = known.into_iter().map(|(pid, _)| pid).collect();
+            (pids, unknown.unwrap())
+        });
+        assert_eq!(there.0, [42, 45, 46]);
+        assert!(there.1.contains("pid 43"), "{}", there.1);
+        assert_eq!(gone.0, [45]);
+        assert!(gone.1.contains("pid 42"), "{}", gone.1);
     }
 
     #[test]

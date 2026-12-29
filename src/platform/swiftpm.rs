@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 
 use super::build_environment::Tool;
 use super::{build_environment, build_invocation};
+use crate::daemon::coverage::ask;
 
 const MAX_ANCESTORS: usize = 32;
 const MAX_MANIFESTS: usize = 512;
@@ -220,7 +221,12 @@ impl Resolver {
 }
 
 /// A dangling or changing manifest symlink is unknown, not proved absence.
+/// A build can work on a server that is gone, so this waits only so long.
 pub fn manifest_exists(path: &Path) -> io::Result<bool> {
+    ask(path, look_for_manifest)
+}
+
+fn look_for_manifest(path: &Path) -> io::Result<bool> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
@@ -467,6 +473,14 @@ mod tests {
         fs::rename(&manifest, temp.path().join("Saved.swift")).unwrap();
         std::os::unix::fs::symlink("missing.swift", &manifest).unwrap();
         assert!(manifest_exists(&manifest).is_err());
+
+        // Nobody waits for a dead server to say whether it has one.
+        let far = temp.path().canonicalize().unwrap();
+        let saved = far.join("Saved.swift");
+        let [there, gone] =
+            crate::daemon::coverage::with_a_network_disk(&far, || manifest_exists(&saved));
+        assert!(there.unwrap());
+        assert_eq!(gone.unwrap_err().kind(), io::ErrorKind::TimedOut);
     }
 
     #[test]

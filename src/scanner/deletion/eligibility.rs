@@ -61,6 +61,11 @@ pub(super) fn check(candidate: &CandidacyScore, config: &DeletionConfig) -> Resu
 /// plan has already been built. Do not cache an unprotected verdict here.
 fn check_path(candidate: &CandidacyScore, config: &DeletionConfig) -> Result<(), SkipReason> {
     let path = &candidate.path;
+    // First, because the walks after this would go through a mount in it. One
+    // from a server that is gone never answers.
+    if super::mount_inside(path).map_err(|_| SkipReason::ContainmentIncomplete)? {
+        return Err(SkipReason::MountInside);
+    }
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         // Planning may describe a disappeared candidate; the existing

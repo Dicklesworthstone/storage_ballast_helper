@@ -8,6 +8,8 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use crate::ballast::manager::{BallastHealth, ReleaseReport};
+use crate::daemon::coverage::{on_silent_disk, silent_mounts_apart_from};
+use crate::platform::pal::MountPoint;
 
 /// Conventional legacy locations, including former user-scope installations.
 /// Only the first level of account directories is enumerated, never user data.
@@ -16,13 +18,22 @@ pub(super) fn legacy_dirs(
     configured: Option<&Path>,
     home: Option<&Path>,
 ) -> Vec<PathBuf> {
-    let homes = conventional_homes(&[PathBuf::from("/home"), PathBuf::from("/Users")]);
+    // A disk that holds a watched folder is asked anyway.
+    let silent = silent_mounts_apart_from(watched.iter().map(PathBuf::as_path));
+    let containers = [PathBuf::from("/home"), PathBuf::from("/Users")];
+    let homes = conventional_homes(&containers, &silent);
     legacy_dirs_with_homes(watched, configured, home, homes)
 }
 
-fn conventional_homes(containers: &[PathBuf]) -> Vec<PathBuf> {
+/// All homes can be on one server. If it is gone, listing them hangs for good.
+/// So an old reserve in them stays unknown, also where the disk is a local one
+/// after all, as with mergerfs, unless a watched folder is on it.
+fn conventional_homes(containers: &[PathBuf], silent: &[MountPoint]) -> Vec<PathBuf> {
     let mut homes = vec![PathBuf::from("/root")];
     for container in containers {
+        if on_silent_disk(container, silent) {
+            continue;
+        }
         let Ok(entries) = std::fs::read_dir(container) else {
             continue;
         };
@@ -657,7 +668,12 @@ mod tests {
         let home = temp.path().join("ubuntu");
         std::fs::create_dir_all(home.join("projects/not-an-account")).unwrap();
         std::fs::write(temp.path().join("not-a-directory"), b"ignored").unwrap();
-        let homes = conventional_homes(&[temp.path().to_path_buf()]);
+        let all = [temp.path().canonicalize().unwrap()];
+        let on_a_server = crate::daemon::coverage::with_a_network_disk(&all[0], || {
+            conventional_homes(&all, &silent_mounts_apart_from([]))
+        });
+        assert_eq!(on_a_server, [[PathBuf::from("/root")], ["/root".into()]]);
+        let homes = conventional_homes(&[temp.path().to_path_buf()], &[]);
         let dirs = legacy_dirs_with_homes(&[], None, None, homes);
         assert!(dirs.contains(&home.join(".local/share/sbh/ballast")));
         assert!(

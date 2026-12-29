@@ -109,8 +109,13 @@ pub(super) fn sweep(proc: &impl ProcAccess, proc_root: &Path, limits: Limits) ->
         };
         // The configuration files of a sandboxed build are where sbh has them.
         let cwd = cwd.map(|cwd| {
-            let elsewhere = view.here(&cwd).next().filter(|_| !cwd.is_dir());
-            elsewhere.unwrap_or(cwd)
+            view.working_directory(&process, cwd)
+                .unwrap_or_else(|likeliest| {
+                    // Its settings can be in another folder, and name any output.
+                    let why = io::Error::new(io::ErrorKind::TimedOut, "no answer from its disk");
+                    result.missing(pid, "cwd", why);
+                    likeliest
+                })
         });
         let (argv, paths) = if matches!(tool, Tool::Go | Tool::Compiler) {
             // The shared invocation parser has no CLI destinations for these
@@ -672,6 +677,65 @@ mod tests {
                 (fixture.pid, PathBuf::from("/cli")),
             ]
         );
+    }
+
+    /// A volume has a path in the folder of the container's image, too, where
+    /// nothing is.
+    #[test]
+    fn a_build_in_a_container_has_its_settings_in_its_volume() {
+        // One on a local disk with a name of its own in the container, and one
+        // on a server with the name that it has on the host.
+        for (volume, on_a_server) in [("job", false), ("nas", true)] {
+            let fixture = Fixture::new();
+            let shown = fixture.root.display();
+            let volume = fixture.root.join(volume);
+            let settings = volume.join("src/.cargo");
+            fs::create_dir_all(&settings).unwrap();
+            fs::create_dir_all(fixture.root.join("image").join(&shown.to_string()[1..])).unwrap();
+            let named = b"[build]\ntarget-dir = \"out\"\n";
+            fs::write(settings.join("config.toml"), named).unwrap();
+            let argv = b"cargo\0build\0";
+            let process = fixture.install(fixture.pid, "rustc", b"HOME=/nonexistent\0", argv);
+            let works_in = if on_a_server {
+                volume.join("src")
+            } else {
+                "/work/src".into()
+            };
+            let cwd = process.join("cwd");
+            symlink(works_in, &cwd).unwrap();
+            let ours = format!(
+                "22 1 8:2 / / rw - ext4 /dev/sdb rw\n\
+                 23 22 0:50 / {shown}/image rw - overlay overlay rw\n\
+                 24 22 0:60 / {shown}/nas rw - nfs4 server:/ rw\n"
+            );
+            let theirs = format!(
+                "90 80 0:50 / / rw - overlay overlay rw\n\
+                 91 90 8:2 {shown}/job /work rw - ext4 /dev/sdb rw\n\
+                 92 90 0:60 / {shown}/nas rw - nfs4 server:/ rw\n"
+            );
+            let ourselves = fixture.proc_root.join("self");
+            for (process, namespace, table) in
+                [(ourselves, "mnt:[1]", ours), (process, "mnt:[2]", theirs)]
+            {
+                fs::create_dir_all(process.join("ns")).unwrap();
+                symlink(namespace, process.join("ns/mnt")).unwrap();
+                symlink("/", process.join("root")).unwrap();
+                fs::write(process.join("mountinfo"), table).unwrap();
+            }
+            let output = (fixture.pid, volume.join("src/out"));
+            let far = fixture.root.join("nas");
+            let [there, gone] = crate::daemon::coverage::with_a_network_disk(&far, || {
+                let found = fixture.collect(&NativeProc);
+                (found.directories.contains(&output), found.complete)
+            });
+            assert_eq!(there, (true, true), "{}", volume.display());
+            // Without its settings it is unknown where this build writes.
+            assert_eq!(gone, (!on_a_server, !on_a_server), "{}", volume.display());
+            // Nor without knowing which folder has them, where sbh has to ask.
+            let collected = || fixture.collect(&NativeProc).complete;
+            let found = crate::daemon::coverage::with_a_network_disk(&cwd, collected);
+            assert_eq!(found, [true, on_a_server], "{}", volume.display());
+        }
     }
 
     #[test]

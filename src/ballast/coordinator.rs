@@ -19,6 +19,7 @@ use crate::ballast::manager::{
 };
 use crate::core::config::BallastConfig;
 use crate::core::errors::Result;
+use crate::daemon::coverage::{on_silent_disk, silent_mounts_apart_from};
 use crate::daemon::service::ServiceSandbox;
 use crate::platform::pal::{MountPoint, Platform};
 
@@ -2668,6 +2669,10 @@ fn stranded_pool_dirs(
                 && std::fs::canonicalize(dir).map_or(true, |real| sandbox.denies_write(&real))
         })
     };
+    // One home on a dead server must not hold up the reserve of every disk
+    // (bd-2x39). What is over there takes no space on this disk, and what is
+    // behind a local disk mounted in there has another name.
+    let silent = silent_mounts_apart_from([mount_path]);
     let (mut retired, mut unreachable) = (Vec::new(), Vec::new());
     for dir in std::iter::once(mount_path)
         .chain(
@@ -2678,6 +2683,7 @@ fn stranded_pool_dirs(
         )
         .map(|root| root.join(BALLAST_SUBDIR))
         .chain(legacy_dirs.iter().cloned())
+        .filter(|dir| !on_silent_disk(dir, &silent))
         .filter(|dir| !same_dir(dir, resolved_dir))
         .filter(|dir| {
             !service
@@ -5289,6 +5295,50 @@ mod tests {
             assert!(!dirs.contains(&live), "{service:?}: {dirs:?}");
             assert!(dirs.contains(&former), "{service:?}: {dirs:?}");
         }
+    }
+
+    /// Asking for one there would hold up the reserve of every other disk.
+    #[test]
+    fn no_reserve_is_looked_for_behind_a_home_on_a_server() {
+        let mount = tempfile::tempdir().unwrap();
+        let mount = mount.path().canonicalize().unwrap();
+        let (home, in_home) = (mount.join("home"), mount.join("home/cache"));
+        let legacy = [home.join("ballast"), mount.join("former/ballast")];
+        // The disk of the pool is mounted in that home, too.
+        let behind = in_home.join(BALLAST_SUBDIR);
+        for dir in legacy.iter().chain([&behind]) {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join(".lock"), b"").unwrap();
+        }
+        let platform = MockPlatform::new(
+            vec![
+                mock_mount(&mount, "/dev/sda1"),
+                mock_mount(&in_home, "/dev/sda1"),
+            ],
+            HashMap::from([&mount, &in_home].map(|at| (at.clone(), mock_stats(at, false)))),
+            mock_memory(),
+            PlatformPaths::default(),
+        );
+        let mounts = platform.mount_points().unwrap();
+        let aliases = HashMap::from([(in_home, mount.clone())]);
+        let stranded = || {
+            stranded_pool_dirs(
+                &mount,
+                &aliases,
+                &mount.join("configured/ballast"),
+                &InstalledService::default(),
+                &legacy,
+                &platform,
+                &mounts,
+            )
+            .0
+        };
+        let mut everywhere = vec![behind, legacy[0].clone(), legacy[1].clone()];
+        everywhere.sort();
+        assert_eq!(stranded(), everywhere);
+        let here = vec![legacy[1].clone()];
+        let found = crate::daemon::coverage::with_a_network_disk(&home, stranded);
+        assert_eq!(found, [here.clone(), here]);
     }
 
     /// A root `sbh ballast status` runs outside the service's sandbox and can

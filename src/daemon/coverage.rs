@@ -14,13 +14,19 @@
 //! global level to Critical.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::ffi::OsString;
 use std::hash::BuildHasher;
+use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::core::config::PressureConfig;
 use crate::monitor::pid::{PressureLevel, classify_level};
-use crate::platform::pal::{FsStats, MountPoint, find_mount};
+use crate::platform::cleanup_catalog::{
+    CATALOG_ROOTS, ExpandedCatalogRoot, catalog_roots_for_mount, user_homes,
+};
+use crate::platform::pal::{FsStats, MountPoint, Platform, find_mount};
 
 /// How often the daemon re-enumerates mounts for this check. Not every tick:
 /// 95328ba removed a per-tick statfs sweep of every mount.
@@ -32,10 +38,9 @@ pub const UNCOVERED_MIN_TOTAL_BYTES: u64 = 1 << 30;
 /// At most this many capacity lookups are attempted per poll, including failures.
 pub const UNCOVERED_MAX_MOUNTS: usize = 64;
 
-/// Kernel pseudo filesystems, RAM-backed and image filesystems, and shares of
-/// a virtual machine's host: like [`NETWORK_FS_TYPES`], none of them holds
-/// local space this host can reclaim. FUSE types (`fuse`, `fuseblk`, `fuse.*`)
-/// are excluded by prefix.
+/// Kernel pseudo filesystems, RAM-backed and image filesystems: like
+/// [`NETWORK_FS_TYPES`], none of them holds local space this host can reclaim.
+/// FUSE types are excluded by name part.
 const NO_LOCAL_SPACE_FS_TYPES: &[&str] = &[
     "proc",
     "sysfs",
@@ -64,11 +69,10 @@ const NO_LOCAL_SPACE_FS_TYPES: &[&str] = &[
     "squashfs",
     "iso9660",
     "overlay",
-    "9p",
-    "virtiofs",
 ];
 
-/// Filesystems whose data lies on another machine.
+/// Filesystems whose data lies on another machine, or on a virtual machine's
+/// host.
 const NETWORK_FS_TYPES: &[&str] = &[
     "nfs",
     "nfs4",
@@ -78,6 +82,14 @@ const NETWORK_FS_TYPES: &[&str] = &[
     "ceph",
     "glusterfs",
     "afs",
+    "afpfs",
+    "webdav",
+    "lustre",
+    "gpfs",
+    "beegfs",
+    "orangefs",
+    "9p",
+    "virtiofs",
 ];
 
 /// Kernel pseudo filesystems. They report a size, sometimes a full one
@@ -120,17 +132,343 @@ pub fn is_kernel_pseudo_fs(fs_type: &str) -> bool {
 ///
 /// A network disk whose server is gone does, and so does a FUSE program that
 /// hangs. Whoever asks one hangs, even beyond `SIGKILL`. A local disk behind a
-/// FUSE driver (`fuseblk`) is as good as any other.
+/// FUSE driver (`fuseblk`) is as good as any other. Linux calls the rest `fuse`
+/// or `fuse.sshfs`; on macOS the name depends on the driver.
 #[must_use]
 pub fn may_never_answer(fs_type: &str) -> bool {
-    NETWORK_FS_TYPES.contains(&fs_type) || fs_type == "fuse" || fs_type.starts_with("fuse.")
+    NETWORK_FS_TYPES.contains(&fs_type)
+        || (fs_type.contains("fuse") && !matches!(fs_type, "fuseblk" | "fusectl"))
+}
+
+/// Every mount in the kernel's table, disks of other machines included.
+#[must_use]
+pub fn all_mounts(platform: &dyn Platform) -> Vec<MountPoint> {
+    let mut mounts = platform.mount_points().unwrap_or_default();
+    mounts.extend(platform.network_mounts());
+    mounts
+}
+
+/// How long one look at the mount table serves [`silent_mounts`].
+#[cfg(not(test))]
+const MOUNT_TABLE_IS_GOOD_FOR: Duration = Duration::from_secs(10);
+
+/// The mounts of this host that decide whether a path is on a disk that
+/// [`may_never_answer`]. The other ones are left out: a host can have a
+/// thousand, and a sweep over all processes asks for every path.
+#[cfg(not(test))]
+#[must_use]
+pub fn silent_mounts() -> Arc<[MountPoint]> {
+    type Look = (Instant, Arc<[MountPoint]>);
+    static KNOWN: parking_lot::Mutex<Option<Look>> = parking_lot::Mutex::new(None);
+    let last = KNOWN.lock().clone();
+    if let Some((as_of, mounts)) = &last
+        && as_of.elapsed() < MOUNT_TABLE_IS_GOOD_FOR
+    {
+        return Arc::clone(mounts);
+    }
+    let platform = crate::platform::current();
+    let mounts = match (platform.mount_points(), last) {
+        // Such a disk is still there when sbh has no descriptor left.
+        (Err(_), Some((_, mounts))) => mounts,
+        (local, _) => {
+            let mut mounts = local.unwrap_or_default();
+            mounts.extend(platform.network_mounts());
+            only_silent(mounts).into()
+        }
+    };
+    *KNOWN.lock() = Some((Instant::now(), Arc::clone(&mounts)));
+    mounts
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What [`silent_mounts`] says in a test, which must not depend on its host.
+    pub(crate) static TEST_SILENT_MOUNTS: std::cell::RefCell<Vec<MountPoint>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// What the test says is mounted.
+#[cfg(test)]
+pub fn silent_mounts() -> Arc<[MountPoint]> {
+    only_silent(TEST_SILENT_MOUNTS.with_borrow(Clone::clone)).into()
+}
+
+/// [`silent_mounts`], with the disks that hold one of `roots` as good as any
+/// other, wherever they are mounted. sbh works there, so it asks them anyway.
+#[must_use]
+pub fn silent_mounts_apart_from<'a>(roots: impl IntoIterator<Item = &'a Path>) -> Vec<MountPoint> {
+    let mut mounts = silent_mounts().to_vec();
+    if !mounts.iter().any(is_silent) {
+        return mounts;
+    }
+    let roots: Vec<_> = roots.into_iter().collect();
+    let holds_a_root = |mount: &MountPoint| {
+        is_silent(mount) && roots.iter().any(|root| root.starts_with(&mount.path))
+    };
+    // Many FUSE programs give all their disks the same name, like `s3fs`.
+    let names_its_server =
+        |mount: &MountPoint| NETWORK_FS_TYPES.contains(&mount.fs_type.as_str()) && is_silent(mount);
+    let asked: HashSet<_> = mounts
+        .iter()
+        .filter(|mount| names_its_server(mount) && holds_a_root(mount))
+        .map(|mount| mount.device.clone())
+        .collect();
+    for mount in &mut mounts {
+        if holds_a_root(mount) || (names_its_server(mount) && asked.contains(&mount.device)) {
+            // It stays in the list, because it can hide an automount point.
+            mount.fs_type.clear();
+        }
+    }
+    mounts
+}
+
+/// How long a disk that [`may_never_answer`] gets for one answer.
+const ANSWERS_WITHIN: Duration = Duration::from_secs(5);
+
+/// What `question` finds out about `path`, also when `path` leads to a disk
+/// that [`may_never_answer`].
+///
+/// A local disk is asked right here, and any other as [`ask_in_time`] does.
+pub fn ask<T: Send + 'static>(
+    path: &Path,
+    question: impl FnOnce(&Path) -> io::Result<T> + Send + 'static,
+) -> io::Result<T> {
+    let mounts = silent_mounts();
+    // The mounts have absolute paths.
+    let from_root = std::path::absolute(path);
+    let Some(there) = up_to_silent_disk(from_root.as_deref().unwrap_or(path), &mounts) else {
+        return question(path);
+    };
+    let disk = find_mount(&there, &mounts).map_or_else(|| there.clone(), |at| at.path.clone());
+    let path = path.to_path_buf();
+    ask_in_time(&disk, move || question(&path))
+}
+
+/// Since when somebody has owed an answer, and how long to wait for it.
+///
+/// After `umount --lazy` it never comes, although another disk may be mounted
+/// there by now. So sbh asks again after an hour, and then after two, four and
+/// so on: each question can leave a thread behind that never ends.
+#[derive(Debug)]
+pub(crate) struct Silence {
+    since: Instant,
+    ask_after: Duration,
+}
+
+impl Silence {
+    pub(crate) fn new() -> Self {
+        Self {
+            since: Instant::now(),
+            ask_after: Duration::from_hours(1),
+        }
+    }
+
+    /// Whether to ask again. Who is told so does it, and nobody else does until
+    /// twice that time has passed.
+    pub(crate) fn is_over(&mut self) -> bool {
+        let over = self.since.elapsed() >= self.ask_after;
+        if over {
+            self.since = Instant::now();
+            self.ask_after *= 2;
+        }
+        over
+    }
+
+    /// As if `time` had passed.
+    #[cfg(test)]
+    pub(crate) fn ages(&mut self, time: Duration) {
+        self.since = self.since.checked_sub(time).unwrap();
+    }
+}
+
+/// Who gave no answer yet, see [`ask_in_time`].
+static UNANSWERED: parking_lot::Mutex<BTreeMap<PathBuf, Silence>> =
+    parking_lot::Mutex::new(BTreeMap::new());
+
+/// What `question` finds out, when that can hang for good because of `disk`.
+///
+/// A thread of its own asks. The caller gets an error after [`ANSWERS_WITHIN`],
+/// and so does at once whoever asks that disk again before the thread returns,
+/// or before the [`Silence`] is over.
+pub fn ask_in_time<T: Send + 'static>(
+    disk: &Path,
+    question: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> io::Result<T> {
+    let no_answer = || {
+        let why = format!("no answer from {}", disk.display());
+        io::Error::new(io::ErrorKind::TimedOut, why)
+    };
+    let owes_one = |silence: &mut Silence| !silence.is_over();
+    if UNANSWERED.lock().get_mut(disk).is_some_and(owes_one) {
+        return Err(no_answer());
+    }
+    let (tell, told) = crossbeam_channel::bounded(1);
+    let asked = disk.to_path_buf();
+    std::thread::Builder::new()
+        .name("sbh-far-disk".to_string())
+        .spawn(move || {
+            let answer = question();
+            // Both under the lock: who has the answer can ask again.
+            let mut unanswered = UNANSWERED.lock();
+            unanswered.remove(&asked);
+            let _ = tell.send(answer);
+            drop(unanswered);
+        })?;
+    if let Ok(answer) = told.recv_timeout(ANSWERS_WITHIN) {
+        return answer;
+    }
+    // Under the lock, so that an answer from just now is not missed.
+    let mut unanswered = UNANSWERED.lock();
+    told.try_recv().unwrap_or_else(|_| {
+        unanswered
+            .entry(disk.to_path_buf())
+            .or_insert_with(Silence::new);
+        Err(no_answer())
+    })
+}
+
+/// What `test` finds while the network disk at `disk` is there, and then while
+/// its server is gone. Nothing of it can be asked then, so a test sees a
+/// question that went there by the answer.
+#[cfg(test)]
+pub(crate) fn with_a_network_disk<T>(disk: &Path, mut test: impl FnMut() -> T) -> [T; 2] {
+    TEST_SILENT_MOUNTS.set(vec![MountPoint {
+        path: disk.to_path_buf(),
+        device: "server:/export".to_string(),
+        fs_type: "nfs4".to_string(),
+        is_ram_backed: false,
+    }]);
+    let there = test();
+    UNANSWERED.lock().insert(disk.to_path_buf(), Silence::new());
+    let gone = test();
+    UNANSWERED.lock().remove(disk);
+    TEST_SILENT_MOUNTS.take();
+    [there, gone]
+}
+
+/// An automount point stays with all that is mounted there: only below the
+/// folders where nothing is does a question call a server.
+fn only_silent(mut mounts: Vec<MountPoint>) -> Vec<MountPoint> {
+    let automounted: Vec<_> = mounts
+        .iter()
+        .filter(|mount| mount.fs_type == "autofs")
+        .map(|mount| mount.path.clone())
+        .collect();
+    mounts.retain(|mount| {
+        is_silent(mount)
+            || automounted
+                .iter()
+                .any(|point| mount.path.starts_with(point))
+    });
+    mounts
+}
+
+/// Whether to stay away from this mount. When the disk with `/` itself does not
+/// answer, nothing on the host does. A container can have such a one.
+fn is_silent(mount: &MountPoint) -> bool {
+    may_never_answer(&mount.fs_type) && mount.path != Path::new("/")
+}
+
+/// Whether a question for `path` goes to a disk that [`may_never_answer`],
+/// for a path without links on the way. This does not look for any, so a sweep
+/// can ask it for every path; [`on_silent_disk`] does.
+#[must_use]
+pub fn names_silent_disk(path: &Path, mounts: &[MountPoint]) -> bool {
+    mounts
+        .iter()
+        .any(|mount| is_silent(mount) && path.starts_with(&mount.path))
+        || find_mount(path, mounts).is_some_and(|mount| mount.fs_type == "autofs")
+}
+
+/// Whether a disk that [`may_never_answer`] is mounted on `path` itself.
+#[must_use]
+pub fn is_silent_mount_point(path: &Path) -> bool {
+    silent_mounts()
+        .iter()
+        .any(|mount| is_silent(mount) && mount.path == path)
+}
+
+/// Links followed in one path, as many as Linux follows.
+const MAX_LINKS: u32 = 40;
+
+/// Whether `path` leads to a disk that [`may_never_answer`].
+#[must_use]
+pub fn on_silent_disk(path: &Path, mounts: &[MountPoint]) -> bool {
+    up_to_silent_disk(path, mounts).is_some()
+}
+
+/// Where `path` leads when that is a disk that [`may_never_answer`]: without
+/// the links on the way there, and as it stands from that disk on.
+///
+/// Asking the path itself would hang already. So this follows the links on the
+/// way one by one and stops at the first name that is on such a disk: reading
+/// a link asks only the disk that holds it. A name below an automount point
+/// where nothing is mounted counts as well: asking for it calls the server.
+#[must_use]
+pub fn up_to_silent_disk(path: &Path, mounts: &[MountPoint]) -> Option<PathBuf> {
+    fn parts(path: &Path) -> Vec<OsString> {
+        path.iter().rev().map(ToOwned::to_owned).collect()
+    }
+    // Without such a disk and without automount points no link needs a look.
+    if mounts.is_empty() {
+        return None;
+    }
+    let silent = |here: &Path, last: bool| {
+        find_mount(here, mounts).is_some_and(|mount| {
+            is_silent(mount) || (mount.fs_type == "autofs" && (last || mount.path != here))
+        })
+    };
+    let mut ahead = parts(path);
+    let mut here = PathBuf::new();
+    let mut links = 0;
+    while let Some(part) = ahead.pop() {
+        if part == ".." {
+            here.pop();
+            continue;
+        }
+        // The first part of an absolute path replaces what was there.
+        here.push(part);
+        if silent(&here, ahead.is_empty()) {
+            here.extend(ahead.into_iter().rev());
+            return Some(here);
+        }
+        if let Ok(target) = std::fs::read_link(&here) {
+            links += 1;
+            if links > MAX_LINKS {
+                // The kernel gives up on such a path too, and at once.
+                return None;
+            }
+            here.pop();
+            ahead.extend(parts(&target));
+        }
+    }
+    None
+}
+
+/// The homes whose caches the catalog names.
+///
+/// One on a disk of another machine is left out: a dead server would hang the
+/// search in all the other homes. So a cache that such a home links back to a
+/// disk of this host stays, too.
+#[must_use]
+pub fn catalog_homes(platform: &dyn Platform, mounts: &[MountPoint]) -> Vec<PathBuf> {
+    user_homes(&platform.user_home(), |home| on_silent_disk(home, mounts))
+}
+
+/// The directories on `device` that catalog cleanup may take.
+#[must_use]
+pub fn catalog_roots_on_device(platform: &dyn Platform, device: u64) -> Vec<ExpandedCatalogRoot> {
+    let mounts = all_mounts(platform);
+    let homes = catalog_homes(platform, &mounts);
+    let left_out = |path: &Path| on_silent_disk(path, &mounts);
+    catalog_roots_for_mount(CATALOG_ROOTS, &homes, left_out, device)
 }
 
 /// Whether `mount` can hold local data that fills up.
 #[must_use]
 pub fn watchable_mount(mount: &MountPoint) -> bool {
     !mount.is_ram_backed
-        && !mount.fs_type.starts_with("fuse")
+        && !mount.fs_type.contains("fuse")
         && !NETWORK_FS_TYPES.contains(&mount.fs_type.as_str())
         && !NO_LOCAL_SPACE_FS_TYPES.contains(&mount.fs_type.as_str())
 }
@@ -504,6 +842,206 @@ fn observed_level(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_folder_that_leads_to_a_disk_without_an_answer_is_known_without_asking() {
+        let mount = |path: &str, fs_type: &str| MountPoint {
+            path: path.into(),
+            device: "x".into(),
+            fs_type: fs_type.into(),
+            is_ram_backed: false,
+        };
+        let mounts = [
+            mount("/", "ext4"),
+            mount("/nas", "nfs4"),
+            mount("/nas/local", "ext4"),
+            mount("/home/me/remote", "fuse.sshfs"),
+            mount("/auto", "autofs"),
+            mount("/auto/there", "ext4"),
+        ];
+        for (path, silent) in [
+            ("/auto/there/cache", false),
+            ("/auto/elsewhere", true),
+            ("/auto", true),
+            ("/home/me", false),
+            ("/home/me/remote/cache", true),
+            ("/nas/me", true),
+            // The way to this local disk goes through the other one.
+            ("/nas/local/me", true),
+            ("/nasty", false),
+        ] {
+            assert_eq!(on_silent_disk(Path::new(path), &mounts), silent, "{path}");
+        }
+        assert!(!on_silent_disk(Path::new("/nas/me"), &[]));
+
+        // `/home/me -> /nas/me` hangs whoever asks for it, by any way there.
+        #[cfg(unix)]
+        {
+            let homes = tempfile::tempdir().unwrap();
+            let homes = homes.path().canonicalize().unwrap();
+            std::fs::create_dir(homes.join("local")).unwrap();
+            for (link, target, silent) in [
+                ("me", "/nas/me", true),
+                ("nested", "me/cache", true),
+                ("sideways", "local/../me", true),
+                ("back", "/nas/../home/me", true),
+                ("here", "local", false),
+                ("loop", "loop", false),
+            ] {
+                let link = homes.join(link);
+                std::os::unix::fs::symlink(target, &link).unwrap();
+                let below = link.join("cache");
+                assert_eq!(on_silent_disk(&below, &mounts), silent, "{target}");
+            }
+            assert_eq!(
+                up_to_silent_disk(&homes.join("nested/deep"), &mounts),
+                Some("/nas/me/cache/deep".into())
+            );
+        }
+    }
+
+    /// The names that macOS gives FUSE disks come from the driver.
+    #[test]
+    fn network_and_fuse_disks_may_never_answer_and_local_ones_do() {
+        for fs_type in [
+            "nfs",
+            "nfs4",
+            "cifs",
+            "smbfs",
+            "afpfs",
+            "webdav",
+            "lustre",
+            "gpfs",
+            "beegfs",
+            "9p",
+            "virtiofs",
+            "fuse",
+            "fuse.sshfs",
+            "macfuse",
+            "osxfuse",
+        ] {
+            assert!(may_never_answer(fs_type), "{fs_type}");
+        }
+        for fs_type in [
+            "ext4", "btrfs", "apfs", "tmpfs", "fuseblk", "fusectl", "autofs", "",
+        ] {
+            assert!(!may_never_answer(fs_type), "{fs_type}");
+        }
+    }
+
+    fn silent_test_mounts(mounts: &[(&str, &str, &str)]) {
+        let mount = |&(path, device, fs_type): &(&str, &str, &str)| MountPoint {
+            path: path.into(),
+            device: device.into(),
+            fs_type: fs_type.into(),
+            is_ram_backed: false,
+        };
+        TEST_SILENT_MOUNTS.set(mounts.iter().map(mount).collect());
+    }
+
+    /// All automount points of systemd have the same device, and one of them
+    /// stands below the disk that it has mounted. So do the disks of many a FUSE
+    /// program.
+    #[test]
+    fn only_the_disk_that_holds_a_root_is_asked() {
+        silent_test_mounts(&[
+            ("/", "overlay", "fuse.overlayfs"),
+            ("/data", "/dev/sda", "ext4"),
+            ("/mnt/a", "systemd-1", "autofs"),
+            ("/mnt/a", "server:/a", "nfs4"),
+            ("/mnt/b", "systemd-1", "autofs"),
+            ("/also/a", "server:/a", "nfs4"),
+            ("/c", "server:/c", "nfs4"),
+            ("/s3/a", "s3fs", "fuse.s3fs"),
+            ("/s3/b", "s3fs", "fuse.s3fs"),
+        ]);
+        let listed: Vec<_> = silent_mounts().iter().map(|at| at.path.clone()).collect();
+        let expected = [
+            "/mnt/a", "/mnt/a", "/mnt/b", "/also/a", "/c", "/s3/a", "/s3/b",
+        ];
+        assert_eq!(listed, expected.map(PathBuf::from));
+
+        for (root, asked) in [
+            ("/data/tmp", vec!["/data/x", "/x"]),
+            ("/mnt/a/tmp", vec!["/data/x", "/x", "/mnt/a/x", "/also/a/x"]),
+            ("/s3/a/tmp", vec!["/data/x", "/x", "/s3/a/x"]),
+        ] {
+            let mounts = silent_mounts_apart_from([Path::new(root)]);
+            for path in [
+                "/data/x",
+                "/x",
+                "/mnt/a/x",
+                "/also/a/x",
+                "/mnt/b/x",
+                "/c/x",
+                "/s3/a/x",
+                "/s3/b/x",
+            ] {
+                let silent = names_silent_disk(Path::new(path), &mounts);
+                assert_eq!(silent, !asked.contains(&path), "{root}: {path}");
+                assert_eq!(silent, on_silent_disk(Path::new(path), &mounts), "{path}");
+            }
+        }
+        assert!(is_silent_mount_point(Path::new("/c")));
+        assert!(!is_silent_mount_point(Path::new("/c/x")));
+        assert!(!is_silent_mount_point(Path::new("/")));
+        TEST_SILENT_MOUNTS.take();
+    }
+
+    #[test]
+    fn a_disk_that_does_not_answer_is_asked_again_when_it_does() {
+        silent_test_mounts(&[("/sbh-test/far", "x", "nfs4"), ("/sbh-test/b", "y", "nfs4")]);
+        let far = Path::new("/sbh-test/far/file");
+        assert_eq!(ask(far, |path| Ok(path.to_path_buf())).unwrap(), far);
+        let gone = ask(far, |path| std::fs::read(path)).unwrap_err();
+        assert_eq!(gone.kind(), io::ErrorKind::NotFound);
+
+        let (answer, waits) = crossbeam_channel::bounded::<()>(0);
+        let hangs = ask(far, move |_| Ok(waits.recv().is_ok())).unwrap_err();
+        assert_eq!(hangs.to_string(), "no answer from /sbh-test/far");
+        // Nobody else hangs there, and other disks go on.
+        let next = ask(far, |_| Ok(())).unwrap_err();
+        assert_eq!(next.kind(), io::ErrorKind::TimedOut);
+        // `cd / && sbh scan sbh-test/far` leads there, too.
+        let here = std::env::current_dir().unwrap();
+        let up: PathBuf = here.iter().skip(1).map(|_| "..").collect();
+        let next = ask(&up.join("sbh-test/far"), |_| Ok(())).unwrap_err();
+        assert_eq!(next.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(ask(Path::new("/sbh-test/b/file"), |_| Ok(1)).unwrap(), 1);
+        assert_eq!(ask(Path::new("/sbh-test/local"), |_| Ok(2)).unwrap(), 2);
+
+        answer.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while ask(far, |_| Ok(())).is_err() {
+            assert!(Instant::now() < deadline, "the disk answers again");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // After `umount --lazy`, nobody answers the first question. An hour
+        // later another disk can be there. If that one does not answer either,
+        // the next question comes after two hours.
+        let (_keep, never) = crossbeam_channel::bounded::<()>(0);
+        let hangs = |path: &Path| {
+            let never = never.clone();
+            ask(path, move |_| Ok(never.recv().is_ok())).is_err()
+        };
+        let passes = |minutes| {
+            let far = Path::new("/sbh-test/far");
+            let time = Duration::from_mins(minutes);
+            UNANSWERED.lock().get_mut(far).unwrap().ages(time);
+        };
+        assert!(hangs(far));
+        passes(50);
+        assert!(ask(far, |_| Ok(())).is_err());
+        passes(20);
+        assert!(hangs(far));
+        passes(100);
+        assert!(ask(far, |_| Ok(())).is_err());
+        passes(30);
+        assert!(ask(far, |_| Ok(())).is_ok());
+        assert!(ask(far, |_| Ok(())).is_ok());
+        TEST_SILENT_MOUNTS.take();
+    }
 
     #[test]
     fn kernel_pseudo_filesystems_are_named_and_others_are_not() {

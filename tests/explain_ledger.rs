@@ -2319,6 +2319,80 @@ fn why_not_scores_a_directory_with_links_beside_it() {
     assert_eq!(report["trace"]["category"], "RustTarget", "{report}");
 }
 
+/// `scan --catalog` named folders that `explain --why-not` called "unknown"
+/// and vetoed, because only the preview knew the catalog.
+#[test]
+fn why_not_answers_for_a_catalog_folder_as_the_preview_does() {
+    // The preview reads every cache of the disk, and no others are on this one.
+    #[cfg(target_os = "linux")]
+    let dir = tempfile::tempdir_in("/dev/shm").unwrap();
+    #[cfg(not(target_os = "linux"))]
+    let dir = scratch();
+    let cache = dir.path().join("home/.cache/some-tool");
+    fs::create_dir_all(&cache).unwrap();
+    fs::write(cache.join("notes.txt"), b"x").unwrap();
+    let elsewhere = dir.path().join("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    let config = explain_config(dir.path(), "");
+    let text = fs::read_to_string(&config).unwrap();
+    let watch = |root: &Path| {
+        let watched = format!("[scanner]\nroot_paths = [\"{}\"]", root.display());
+        fs::write(&config, text.replace("[scanner]", &watched)).unwrap();
+    };
+    let answer = "catalog rule catalog-user-cache-entry keeps it: min idle not reached";
+
+    // No scan root on this disk: the catalog decides there, if the daemon
+    // measures the disk, and none runs here.
+    watch(&dir.path().join("absent"));
+    let report = why_not(&config, &cache, false);
+    let catalog = report["catalog"].as_str().unwrap();
+    assert!(
+        catalog.starts_with(answer) && catalog.contains("unknown here"),
+        "{report}"
+    );
+    assert_eq!(report["verdict"], catalog, "{report}");
+    let report = why_not(&config, &elsewhere, false);
+    assert!(report["catalog"].is_null(), "{report}");
+    #[cfg(target_os = "linux")]
+    {
+        let disk = dir.path().to_str().unwrap();
+        let output = sbh(&config, &["--json", "scan", "--catalog", disk]);
+        let preview: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let rows = preview["roots"].as_array().unwrap();
+        let row = rows
+            .iter()
+            .find(|row| row["path"] == cache.to_str().unwrap())
+            .unwrap_or_else(|| panic!("{preview}"));
+        let same = format!(
+            "catalog rule {} keeps it: {}",
+            row["rule"].as_str().unwrap(),
+            row["kept_because"].as_str().unwrap()
+        );
+        assert_eq!(same, answer);
+        assert!(catalog.ends_with(preview["scans"].as_str().unwrap()));
+    }
+
+    // A scan root on it keeps catalog cleanup away, and scoring decides.
+    watch(&elsewhere);
+    let report = why_not(&config, &cache, false);
+    let catalog = report["catalog"].as_str().unwrap();
+    assert!(
+        catalog.starts_with(answer) && catalog.contains("not run here"),
+        "{report}"
+    );
+    // The preflight would only say that the score keeps it, not why. Who cannot
+    // see every process gets that reason first.
+    let verdict = report["verdict"].as_str().unwrap();
+    let named = if report["open_file_scan_complete"] == true {
+        verdict.starts_with("score ") && verdict.contains("below scoring.min_score")
+    } else {
+        let incomplete = ["sweep incomplete", "did not cover every visible process"];
+        verdict.starts_with("vetoed by scoring: ")
+            && incomplete.iter().any(|reason| verdict.contains(reason))
+    };
+    assert!(named, "{report}");
+}
+
 #[test]
 #[allow(clippy::too_many_lines)]
 fn why_not_names_the_first_rail_for_each_fixture_class() {

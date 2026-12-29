@@ -155,6 +155,17 @@ rejects same-device bind mounts as well as device changes; an unavailable or
 blocked `openat2` fails closed. Other Unix systems use no-follow opens and device
 checks. Symlink children are unlinked as entries without opening their targets.
 
+On Linux the plan, the admission and the last check before the removal each
+compare the candidate with the mount table. One with something mounted on it or
+in it is kept with `mount_inside`, before a direct removal deletes the files
+beside the mount and before a quarantine rename takes the mount along. A network
+or FUSE disk may belong to a server that is gone. The checks that follow this one
+do not ask such a disk when it is mounted on the candidate itself, as long as the
+candidate has the path that the mount table gives. A few checks come earlier and
+can meet a disk that was mounted after the plan. An unreadable mount table produces
+`containment_incomplete`. A nested Btrfs subvolume has no entry in that table:
+there, and on other systems, removal stops only when it reaches the boundary.
+
 Recognized regenerable Go and Cargo caches may add owner traversal/write bits
 through verified directory handles. File permissions are never widened: deleting
 one cache name must not change the permissions of an external hardlink. A

@@ -4,6 +4,81 @@ All notable changes to `storage_ballast_helper` (`sbh`) are documented here.
 
 Versions with published GitHub Release assets are marked **[release]**. Versions without that marker were tagged or referenced in commit messages but not published as GitHub Releases. `scripts/changelog_check.sh --all` audits the markers against GitHub, and `scripts/dsr_release.sh publish` refuses to publish a tag that has no section here. Commit links point to the canonical repository at `https://github.com/Dicklesworthstone/storage_ballast_helper`.
 
+## v0.9.18 **[release]**
+
+Compare: [`v0.9.17...v0.9.18`](https://github.com/Dicklesworthstone/storage_ballast_helper/compare/v0.9.17...v0.9.18)
+
+### Fixed
+
+- **`sbh scan --catalog` no longer calls a directory deletable that a deletion
+  would refuse** (bd-x7ul). It named the pressure level from the score alone. On
+  one workstation 13 of 60 directories drawn at random from the list held a
+  database or a task list. sbh would have kept them, but somebody cleaning up by
+  hand from the list would not. It now asks for markers, protected and excluded
+  paths, and the content checks of the executor, and shows what keeps a
+  directory. The `eligible` field of its JSON is gone: it only said that the idle
+  age was reached. `allocated_bytes`, `size_complete` and `idle_secs` are `null`
+  for a directory that it did not look into.
+- **The same preview no longer promises cleanup on a disk that sbh does not
+  measure** (bd-x7ul), such as a separate `/home` with none of its directories
+  on it. It called catalog scans "enabled" there. It now asks the running daemon,
+  and the new JSON field `scans` says whether they run, why not, or that no
+  daemon is there to say so.
+- **`sbh explain --why-not` knows the catalog** (bd-x7ul). It called these
+  directories "unknown" and vetoed. It now gives the answer of the preview, says
+  when a process uses the directory, and when catalog cleanup does not run on
+  that disk. A directory that the score keeps is no longer reported as "refused
+  by the deletion preflight: vetoed", and a real refusal says what it means.
+- **A directory with a mount in it is kept whole on Linux** (bd-lus9). Removal
+  never went through the mount, but it deleted the files beside it, then stopped
+  there and reported a failure. In quarantine mode the directory was renamed with
+  the mount in it. sbh now looks at the mount table before it touches anything
+  and skips the directory with `mount_inside`.
+- **A home or cache on a network or FUSE disk is left out of catalog cleanup**
+  (bd-x7ul), also one behind a link or an automount point. sbh looked into it,
+  and a server that is gone would have held up the search in all the other homes.
+  A cache that such a home links back to a local disk is left out with it.
+- **One process on a dead network or FUSE disk no longer stops all cleanup of
+  the host** (bd-2x39). It was enough that it worked in a folder there or had a
+  file open. sbh looks up every path that a process uses, and since v0.4.7 it
+  asked that disk too and waited for good. `scan` and `explain` hung the same
+  way, and the service could not be stopped. sbh now takes such a path as the
+  kernel gives it. It still needs an answer from that disk for what may lead back
+  to a local one: the cache, output folder and settings of a running build, and
+  the name that a program gave its socket. A separate thread asks, sbh waits 5
+  seconds for each answer, and without one it deletes nothing while that program
+  runs. A Next.js server over there holds only the `.next` folders. sbh asks such
+  a disk again after an hour. The same limit holds for the main repository of a
+  Git worktree, for a quarantine that `sbh clean` has filled, and for the paths
+  given to `scan`, `clean` and `emergency`. Ballast is no longer looked for in
+  homes over there. Three limits remain. Neither the home of the account that runs
+  sbh nor a folder in `scanner.root_paths` may be on a dead disk: the service and
+  `status` still hang there. And whoever has asked a dead FUSE disk cannot exit
+  before that disk is unmounted with `umount -f`: `scan` and `explain` print their
+  result and then wait.
+- **`scan`, `clean` and `emergency` name a path that they leave out beside JSON,
+  too** (bd-2x39). A typo there gave the counts of the other paths without a word.
+- **A program that was killed there no longer stops all cleanup either**
+  (bd-2x39). When a program ends while one of its threads waits for a dead FUSE
+  disk, that thread stays, and `/proc` shows nothing of the program any more. sbh
+  took that for a process it could not inspect, and deleted nothing until the
+  disk answered. The kernel has marked such a thread to die, and sbh now looks at
+  that mark.
+- **A home on such a disk no longer hangs the scanner** (bd-m5gu). Since v0.9.13
+  it looks in every home, and behind every link in its program folders, for
+  programs that run from a build. A separate thread now does that, too. As long
+  as it gets no answer, sbh still deletes no directories, because any of them may
+  hold such a program. The log and `explain` name the disk. Where systemd says
+  that the disk of an automount point cannot be mounted, nothing is there.
+- **The folders of a build in a container are looked for where they are**
+  (bd-2x39). A volume with a name of its own in the container also has a path in
+  the folder of the container's image, where nothing is. sbh took that one for
+  the working directory and read the build's settings there.
+- **An alert for a disk without a scan root says that its scan has nowhere to
+  go** (bd-9who). The scan was dropped without a word. On two build servers
+  `/dev/shm` was about 80 % full with no `scanner.root_paths` directory on it.
+  `sbh status` says the same for a RAM disk under pressure.
+
 ## v0.9.17 **[release]**
 
 Compare: [`v0.9.16...v0.9.17`](https://github.com/Dicklesworthstone/storage_ballast_helper/compare/v0.9.16...v0.9.17)

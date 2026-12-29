@@ -36,14 +36,27 @@
 //! added in that window. A thread that reads running or unreadable, a count
 //! that is missing, mismatched or changed, or a kept thread gone or replaced
 //! by step 3 leaves the group unproven.
+//!
+//! A thread that waits for a dead FUSE disk never gets to do_exit (bd-2x39).
+//! When its program ends or is killed, the leader becomes a zombie and
+//! `/proc/PID` shows no files any more, so that one thread left the group
+//! unproven until the disk answered. But the kernel has marked it: field 31
+//! shows a SIGKILL pending for the thread itself. Nothing blocks that signal or
+//! takes it back, and `copy_process` starts no thread while it is pending. Such
+//! a thread counts as exiting while it sleeps in state D. A first read can have
+//! the state from just before the signal, and then the thread runs on until it
+//! notices. The read in step 3 cannot: the signal was pending already, so the
+//! thread is in the kernel and dies on its way out.
 
-/// Stat fields 3 (state), 9 (flags), 20 (thread count) and 22 (start time,
-/// in clock ticks since boot) from a record that names `pid`.
+/// Stat fields 3 (state), 9 (flags), 20 (thread count), 22 (start time, in
+/// clock ticks since boot) and 31 (signals pending for the thread itself) from
+/// a record that names `pid`.
 pub(super) struct Stat<'a> {
     pub(super) state: &'a str,
     pub(super) flags: u64,
     pub(super) threads: u64,
     pub(super) start_time: u64,
+    pending: u64,
 }
 
 pub(super) fn parse_stat(raw: &str, pid: i32) -> Option<Stat<'_>> {
@@ -58,6 +71,11 @@ pub(super) fn parse_stat(raw: &str, pid: i32) -> Option<Stat<'_>> {
         flags: fields.get(6)?.parse().ok()?,
         threads: fields.get(17)?.parse().ok()?,
         start_time: fields.get(19)?.parse().ok()?,
+        // Without it nothing is known to be pending.
+        pending: fields
+            .get(28)
+            .and_then(|raw| raw.parse().ok())
+            .unwrap_or_default(),
     })
 }
 
@@ -70,6 +88,14 @@ pub(super) const PF_EXITING: u64 = 0x0000_0004;
 /// Whether a task's state and flags show it inside do_exit or dead.
 pub(super) fn exiting(state: &str, flags: u64) -> bool {
     flags & PF_EXITING != 0 || matches!(state, "Z" | "X" | "x")
+}
+
+const SIGKILL_PENDING: u64 = 1 << (libc::SIGKILL - 1);
+
+/// Whether a thread sleeps in the kernel and can do nothing but die, see the
+/// module documentation. This takes two reads.
+fn dying(stat: &Stat<'_>) -> bool {
+    stat.state == "D" && stat.pending & SIGKILL_PENDING != 0
 }
 
 /// What one read of a thread's stat record showed.
@@ -94,7 +120,7 @@ pub(super) fn exiting_group_count(raw: &str, pid: i32) -> Option<u64> {
 impl ThreadState {
     pub(super) fn from_record(raw: &str, tid: i32) -> Self {
         parse_stat(raw, tid).map_or(Self::Unknown, |stat| Self::Read {
-            exiting: exiting(stat.state, stat.flags),
+            exiting: exiting(stat.state, stat.flags) || dying(&stat),
             start_time: stat.start_time,
         })
     }
@@ -305,6 +331,34 @@ mod tests {
         assert_eq!(exiting_group_count(&record(7, "Z", 0, 2), 7), Some(2));
         assert_eq!(exiting_group_count(&running, 7), None);
         assert_eq!(exiting_group_count(&raw, 8), None);
+        // As measured on Linux 7.0 after SIGKILL, SIGTERM and exit_group, with
+        // a thread that waits for a dead disk.
+        for (state, pending, dies) in [
+            ("D", "256", true),
+            ("D", "16640", true),
+            // It only waits for a disk, or for another signal.
+            ("D", "0", false),
+            ("D", "16384", false),
+            // It has not noticed yet.
+            ("R", "256", false),
+            ("S", "256", false),
+        ] {
+            let mut fields = record(7, state, 0, 2)
+                .split(' ')
+                .map(ToOwned::to_owned)
+                .collect::<Vec<_>>();
+            // "7", "(a)" and "b)" come before stat field 3.
+            fields[3 + 28] = pending.to_string();
+            let waits = fields.join(" ");
+            let expected = if dies { exiting(4242) } else { RUNNING_4242 };
+            assert_eq!(
+                ThreadState::from_record(&waits, 7),
+                expected,
+                "{state} {pending}"
+            );
+            // Such a thread still shows its files, so no other proof is needed.
+            assert_eq!(exiting_group_count(&waits, 7), None);
+        }
     }
 
     const RUNNING_4242: ThreadState = ThreadState::Read {

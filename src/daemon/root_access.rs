@@ -304,7 +304,8 @@ impl LostWorkers {
 
 /// `/data/tmp` for `/data/tmp/claude-*`: the part of a root pattern before its
 /// first `*`.
-fn literal_prefix(pattern: &Path) -> PathBuf {
+#[must_use]
+pub fn literal_prefix(pattern: &Path) -> PathBuf {
     pattern
         .components()
         .take_while(|part| !part.as_os_str().to_string_lossy().contains('*'))

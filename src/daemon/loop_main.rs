@@ -49,7 +49,10 @@ use crate::daemon::control::{
     BallastAction as ControlBallastAction, ControlBackend, ControlCommand, ControlResponse,
     ControlServer, Peer, PolicyAction, persist_policy_mode,
 };
-use crate::daemon::coverage::{UncoveredMountTracker, UncoveredObservation, roots_in_same_pool};
+use crate::daemon::coverage::{
+    UncoveredMountTracker, UncoveredObservation, catalog_roots_on_device, is_silent_mount_point,
+    roots_in_same_pool,
+};
 use crate::daemon::cpu_budget::{
     CpuBudget, MAX_TICK_YIELD, PassCpuGuard, SEPARATE_CPU, STARVED_AFTER, paced_pct,
 };
@@ -122,7 +125,7 @@ use crate::platform::types::{
 use crate::scanner::coverage::Hold;
 use crate::scanner::deletion::{
     DeletionConfig, DeletionExecutor, DeletionMode, DeletionPlan, DeletionReport, FreedBasis,
-    SkipReason, retain_planning_write_access,
+    SkipReason, mount_inside, retain_planning_write_access,
 };
 use crate::scanner::engine::{ScannerEngine, SelectedScannerEngine};
 use crate::scanner::events::{
@@ -161,6 +164,7 @@ use crate::scanner::walker::{
 
 #[path = "quarantine_worker.rs"]
 mod quarantine_worker;
+pub use crate::daemon::root_access::literal_prefix;
 pub use quarantine_worker::quarantine_path_hold;
 use quarantine_worker::{QuarantineFirst, QuarantineSweepContext, QuarantineSweeper};
 
@@ -4122,7 +4126,10 @@ pub struct ProbedCatalogRoot {
 }
 
 /// Probe one catalog root once: allocated size, newest mtime and source
-/// markers. `None` when it is no longer a directory.
+/// markers. `None` when it is no longer a directory or has a mount in it.
+///
+/// No deletion takes a root with a mount in it, and looking into a mount from a
+/// dead server would hang the scanner.
 ///
 /// The scanner and `sbh scan --catalog` share this, so the preview judges what
 /// a pass judges.
@@ -4131,6 +4138,9 @@ pub fn probe_catalog_root(
     root: &ExpandedCatalogRoot,
     now: SystemTime,
 ) -> Option<ProbedCatalogRoot> {
+    if mount_inside(&root.path).unwrap_or(true) {
+        return None;
+    }
     let std_meta = std::fs::symlink_metadata(&root.path)
         .ok()
         .filter(std::fs::Metadata::is_dir)?;
@@ -7238,12 +7248,7 @@ impl MonitoringDaemon {
         self.catalog_observer = Some(BoundedObserver::new(
             Arc::new(move |key: &CatalogObservationKey| {
                 collect_catalog_observation(key, platform.as_ref(), |device| {
-                    let homes = cleanup_catalog::user_homes(&platform.user_home());
-                    cleanup_catalog::catalog_roots_for_mount(
-                        cleanup_catalog::CATALOG_ROOTS,
-                        &homes,
-                        device,
-                    )
+                    catalog_roots_on_device(platform.as_ref(), device)
                 })
             }),
             ttl,
@@ -14389,12 +14394,7 @@ impl MonitoringDaemon {
                 return roots.clone();
             }
             let roots = cleanup_catalog::device_of(mount).map_or_else(Vec::new, |device| {
-                let homes = cleanup_catalog::user_homes(&self.platform.user_home());
-                cleanup_catalog::catalog_roots_for_mount(
-                    cleanup_catalog::CATALOG_ROOTS,
-                    &homes,
-                    device,
-                )
+                catalog_roots_on_device(self.platform.as_ref(), device)
             });
             (now, roots)
         };
@@ -14943,6 +14943,27 @@ impl MonitoringDaemon {
             && (!assessment.filling_fast || !self.config.notifications.forecasts || forecast_sent())
     }
 
+    /// Whether every configured root is known to be on another disk, so that a
+    /// scan for this one has nowhere to go. A root that could not be observed
+    /// may be on it.
+    fn no_scan_root_on_disk_of(&self, sample: &FsStatsSample) -> bool {
+        let elsewhere = |root: &FsStatsSample| {
+            root.stats.mount_point != sample.stats.mount_point && !root.same_disk_as(sample)
+        };
+        !self.config.scanner.cross_devices
+            && self
+                .left_out
+                .values()
+                .all(|last| last.as_deref().is_some_and(elsewhere))
+            && self.config.scanner.root_paths.iter().all(|root| {
+                self.fs_collector.is_missing(root)
+                    || self
+                        .fs_collector
+                        .collect_admission_sample(root)
+                        .is_ok_and(|root| elsewhere(&root))
+            })
+    }
+
     #[allow(clippy::too_many_lines)]
     fn check_special_locations(
         &mut self,
@@ -15031,7 +15052,13 @@ impl MonitoringDaemon {
             if replaced {
                 self.reset_special_episode(&location.path);
             }
-            let assessment = rule.assess(location, stats, rate, ram_backed);
+            let mut assessment = rule.assess(location, stats, rate, ram_backed);
+            if assessment.alert != SpecialAlert::None && self.no_scan_root_on_disk_of(&sample) {
+                assessment.reason.push_str(
+                    "; this alert starts no cleanup, since no scanner.root_paths directory is on \
+                     that filesystem",
+                );
+            }
             let emit = self.special_alerts.should_emit(
                 &location.path,
                 assessment.alert,
@@ -19920,16 +19947,15 @@ fn scanner_thread_main(
                 .iter()
                 .filter(|root| !probed.contains(&root.path))
             {
-                scan_safety.observe(
-                    &omitted.path,
-                    crate::scanner::walker::identity_for_path(&omitted.path, false).ok(),
-                    true,
-                );
+                // Not asked when it is where a dead server is mounted.
+                let identity = (!is_silent_mount_point(&omitted.path))
+                    .then(|| crate::scanner::walker::identity_for_path(&omitted.path, false).ok());
+                scan_safety.observe(&omitted.path, identity.flatten(), true);
             }
+            let looked_into = entries.len() + skipped_young;
             let message = format!(
-                "catalog scan: {} root(s) probed, {} skipped as recently used, {} candidate unit(s): {}",
-                request.catalog_roots.len(),
-                skipped_young,
+                "catalog scan: {looked_into} root(s) probed, {skipped_young} skipped as recently used, {} not looked into (gone, or something is mounted in them),{} candidate unit(s): {}",
+                request.catalog_roots.len() - looked_into,
                 entries.len(),
                 entries
                     .iter()
@@ -42246,6 +42272,111 @@ mod tests {
             daemon.swap_thrash_active,
             "missing RAM evidence cannot prove recovery"
         );
+    }
+
+    /// hz3 and hz4, 2026-12-28: `/dev/shm` was 80 % full and in no
+    /// `scanner.root_paths`. The scan its alert asked for was dropped, and
+    /// nothing said so.
+    #[test]
+    fn a_special_alert_says_when_no_scan_root_is_on_its_disk() {
+        use crate::daemon::notifications::{FileConfig, NotificationConfig};
+        use crate::platform::pal::{FsStats, MountPoint, PlatformPaths};
+
+        let mut fixture = RegretDaemonFixture::new();
+        let base = fixture.directory.path().to_path_buf();
+        let special = base.join("shm");
+        let notifications = base.join("special-alerts.jsonl");
+        // The same RAM disk, mounted a second time.
+        let again = base.join("again");
+        std::fs::create_dir_all(special.join("scratch")).unwrap();
+        std::fs::create_dir(&again).unwrap();
+        std::fs::create_dir(base.join("disk")).unwrap();
+        let daemon = &mut fixture.daemon;
+        let mount = |path: &Path, device: &str, fs_type: &str| MountPoint {
+            path: path.to_path_buf(),
+            device: device.into(),
+            fs_type: fs_type.into(),
+            is_ram_backed: fs_type == "tmpfs",
+        };
+        let stats = |path: &Path, fs_type: &str, free: u64| FsStats {
+            fs_type: fs_type.into(),
+            ..disk_pressure_sample(&path.to_string_lossy(), 16 << 30, free)
+        };
+        daemon.platform = Arc::new(MockPlatform::new(
+            vec![
+                mount(&base, "/dev/disk", "ext4"),
+                mount(&special, "/dev/ram0", "tmpfs"),
+                mount(&again, "/dev/ram0", "tmpfs"),
+            ],
+            HashMap::from([
+                (base.clone(), stats(&base, "ext4", 12 << 30)),
+                (special.clone(), stats(&special, "tmpfs", 1 << 30)),
+                (again.clone(), stats(&again, "tmpfs", 1 << 30)),
+            ]),
+            MemoryInfo {
+                total_bytes: 64 << 30,
+                available_bytes: 32 << 30,
+                swap_total_bytes: 0,
+                swap_free_bytes: 0,
+            },
+            PlatformPaths::default(),
+        ));
+        daemon.fs_collector = FsStatsCollector::new(Arc::clone(&daemon.platform), Duration::ZERO);
+        daemon.notification_manager = NotificationManager::from_config(&NotificationConfig {
+            channels: vec!["file".into()],
+            min_notify_interval_secs: 0,
+            urgent_notify_interval_secs: 0,
+            file: FileConfig {
+                path: notifications.clone(),
+            },
+            ..NotificationConfig::default()
+        });
+        let disk = || base.join("disk");
+        // The roots, whether scans go on to other disks, and whether another
+        // root was left out because its disk gave no answer.
+        let cases = [
+            // On the other disk, also beside one that is not there.
+            (vec![disk(), special.join("absent")], false, false, true),
+            (vec![disk(), special.join("scratch")], false, false, false),
+            (vec![disk(), again], false, false, false),
+            // It exists, but not in this mount table: it may be on any disk.
+            (vec![PathBuf::from("/")], false, false, false),
+            (vec![disk()], true, false, false),
+            (vec![disk()], false, true, false),
+        ];
+        for (roots, cross_devices, left_out, _) in &cases {
+            daemon.config.scanner.root_paths.clone_from(roots);
+            daemon.config.scanner.cross_devices = *cross_devices;
+            daemon.left_out = left_out
+                .then(|| (base.join("far"), None))
+                .into_iter()
+                .collect();
+            // A new location has a new alert.
+            daemon.replace_special_locations(SpecialLocationRegistry::new(Vec::new()));
+            daemon.replace_special_locations(SpecialLocationRegistry::new(vec![SpecialLocation {
+                path: special.clone(),
+                kind: SpecialKind::DevShm,
+                buffer_pct: 20,
+                scan_interval: Duration::ZERO,
+                priority: 255,
+            }]));
+            daemon.check_special_locations(None);
+        }
+        assert!(daemon.notification_manager.drain(Duration::from_secs(2)));
+        let events: Vec<Value> = std::fs::read_to_string(notifications)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(events.len(), cases.len(), "{events:?}");
+        for (event, case) in events.iter().zip(cases) {
+            let reason = event["reason"].as_str().unwrap();
+            assert_eq!(
+                reason.ends_with("no scanner.root_paths directory is on that filesystem"),
+                case.3,
+                "{case:?}: {reason}"
+            );
+        }
     }
 
     /// A special location under pressure queues a scan but releases no

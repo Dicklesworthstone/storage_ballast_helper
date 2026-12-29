@@ -2478,6 +2478,27 @@ file_size_bytes = 1048576
         );
     }
 
+    // The counts are those of one folder only, so the typo has to be named.
+    let typo = smoke_root.join("tpyo").to_string_lossy().into_owned();
+    for args in [
+        &["--config", &config, "--json", "scan", &root, &typo][..],
+        &[
+            "--config",
+            &config,
+            "--json",
+            "clean",
+            &root,
+            &typo,
+            "--dry-run",
+        ],
+    ] {
+        let result = run_owned_cli_case("isolated_smoke_typo", args);
+        assert_cli_success(&result, args[3]);
+        parse_json_stdout(&result);
+        let named = format!("skipping invalid path {typo}");
+        assert!(result.stderr.contains(&named), "{}", result.stderr);
+    }
+
     assert!(
         artifact.exists(),
         "clean --dry-run must not remove the synthetic artifact"
@@ -2569,6 +2590,8 @@ fn the_catalog_preview_names_the_scan_roots_on_that_disk() {
     let config = tempfile::NamedTempFile::new().expect("create a config");
     let config_path = config.path().to_string_lossy();
 
+    // No daemon writes there, whatever this host runs.
+    let state = format!("{elsewhere}/state.json");
     for (roots, expected, scans) in [
         (
             format!("\"{elsewhere}\", \"{here}\""),
@@ -2578,12 +2601,12 @@ fn the_catalog_preview_names_the_scan_roots_on_that_disk() {
         (
             format!("\"{elsewhere}\", \"{here}/absent\""),
             serde_json::json!([]),
-            "catalog scans enabled:".to_string(),
+            "unknown here, since no running daemon says which disks it measures".to_string(),
         ),
     ] {
         fs::write(
             config.path(),
-            format!("[scanner]\nroot_paths = [{roots}]\n"),
+            format!("[paths]\nstate_file = \"{state}\"\n[scanner]\nroot_paths = [{roots}]\n"),
         )
         .expect("write the config");
         let preview = |json: &[&str]| {
@@ -2596,6 +2619,7 @@ fn the_catalog_preview_names_the_scan_roots_on_that_disk() {
         };
         let payload: Value = serde_json::from_str(preview(&["--json"]).trim()).expect("JSON");
         assert_eq!(payload["scan_roots_on_disk"], expected, "{roots}");
+        assert_eq!(payload["scans"], scans, "{roots}");
         assert_eq!(payload["enabled"], true, "{roots}");
         let text = preview(&[]);
         assert!(text.contains(&scans), "{roots}: {text}");
@@ -3440,8 +3464,10 @@ fn daemon_exits_nonzero_when_rss_hard_cap_exceeded() {
     );
 
     let state_path = state_dir.join("state.json");
+    // The daemon waits a second for this write, and says so when a busy disk
+    // took longer.
     let state = storage_ballast_helper::daemon::self_monitor::SelfMonitor::read_state(&state_path)
-        .expect("hard cap exit should persist state");
+        .unwrap_or_else(|error| panic!("hard cap exit should persist state: {error}; {stderr}"));
     assert!(
         state.memory_rss_bytes > 1,
         "state should contain fatal RSS sample, got {}",

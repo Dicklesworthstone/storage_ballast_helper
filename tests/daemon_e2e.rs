@@ -4474,6 +4474,7 @@ fn control_socket_serves_ping_scan_now_policy_and_shutdown() {
         (&fixture_mount, 1_000_000_000_000, 550_000_000_000, false),
         quiet_root_mount(),
     ]);
+    let watched = fixtures.root.to_string_lossy().into_owned();
     let scenario = ScenarioConfig {
         root_paths: vec![fixtures.root],
         ..ScenarioConfig::default()
@@ -4597,6 +4598,47 @@ fn control_socket_serves_ping_scan_now_policy_and_shutdown() {
     let status_cli = payload_of(&cli(&["--json", "status"]));
     assert_eq!(status_cli["source"], "socket", "{status_cli}");
     assert_eq!(status_cli["daemon_running"], true, "{status_cli}");
+
+    // Whether catalog cleanup runs on a disk is for this daemon to say. The
+    // configuration that asks it watches another folder and cannot know. The
+    // daemon's own catalog cleanup stays off: the caches here are real ones.
+    {
+        let asking = config_path.with_file_name("asking.toml");
+        let mut text = config_text;
+        for (own, other) in [
+            (watched.as_str(), "/sbh-watches-nothing"),
+            (
+                "catalog_roots_on_pressured_device = false",
+                "catalog_roots_on_pressured_device = true",
+            ),
+        ] {
+            assert!(text.contains(own), "{own}: {text}");
+            text = text.replace(own, other);
+        }
+        fs::write(&asking, text).unwrap();
+        let home = dir.path().canonicalize().unwrap().join("home");
+        let cache = home.join(".cache/some-tool");
+        fs::create_dir_all(&cache).unwrap();
+        let expected = "not run here, since the daemon has a scan root on this disk";
+        let mut last = Value::Null;
+        run.wait_until("the daemon's answer", Duration::from_secs(60), |_| {
+            let output = Command::new(common::sbh_bin_path())
+                .arg("--config")
+                .arg(&asking)
+                .args(["--json", "explain", "--why-not"])
+                .arg(&cache)
+                .env("HOME", &home)
+                .env("SBH_TEST_MODE", "1")
+                .env_remove("XPC_SERVICE_NAME")
+                .env("SBH_TEST_FS_STATS", &table)
+                .output()
+                .expect("run sbh");
+            last = payload_of(&output)["catalog"].take();
+            last.as_str()
+                .is_some_and(|catalog| catalog.ends_with(expected))
+        })
+        .unwrap_or_else(|e| panic!("{e}: {last}"));
+    }
 
     // shutdown: the daemon exits 0 by itself and unlinks the socket.
     let halt = cli(&["--json", "daemon", "shutdown"]);

@@ -1309,8 +1309,16 @@ reads leaves its other catalog candidates for the next pass.
 A file read within that age keeps the directory too, where the mount records
 reads. A `noatime` mount does not, and macOS records only the first read after a
 write, so a cache that is only read looks idle there. `sbh scan --catalog` says
-so; protect what you want to keep. The `systemd-private-*` directories in
-`/var/tmp` belong to services and are never candidates.
+so; protect what you want to keep. It names for each directory the level from
+which sbh can delete it, or what keeps it: its age, a marker, an exclusion, or
+content that the executor refuses, such as a repository at any depth or a
+database in its first three levels. `sbh explain --why-not DIR` gives the same
+answer for one directory, and says when a process uses it right now. Both also
+say when catalog cleanup does not run on that disk at all, as beside a scan
+root. Where the configuration does not settle that, only the running daemon knows,
+so they ask it, and without one the answer is "unknown". They cannot see whether
+the daemon's service unit lets it write in a directory. The `systemd-private-*`
+directories in `/var/tmp` belong to services and are never candidates.
 
 An empty scan's idle backoff belongs to the resource it examined. If a mount
 switches between byte, inode, and swap pressure, its next actionable observation
@@ -1694,7 +1702,7 @@ Two protection mechanisms prevent cleanup of important directories:
 - **Config globs**: Shell-style patterns in `scanner.protected_paths` (e.g., `/data/projects/production-*`). Evaluated at scan time against every candidate path.
 - **Target-only roots**: a root in `scanner.target_only_roots` (macOS default `/private/tmp/claude-*`, the coding-agent scratch root) stays protected as a whole except for pure, idle cargo target dirs. Such a dir has `CACHEDIR.TAG` or `.rustc_info.json` at its top, and its top level holds only what cargo writes there (`debug`, `release`, `release-*` profiles holding a build, `doc`, an empty `tmp`, `package`, target triples such as `wasm32-wasip1`, cargo's lock and report files, plus `.DS_Store` and `.metadata_never_index`; benchmark baselines such as `criterion/` keep it). No `.sbh-protect` or `.git` is in it, inside it or between it and the root, and it is not at or below an `excluded_paths` entry other than the root itself (operators exclude the scratch root so the main scanner skips it); it was not created or modified, and nothing in it was modified, within `scanner.target_only_idle_hours` (<!-- claim:constants.scanner.target_only_idle_hours -->24<!-- /claim --> by default); no process holds a file open in it or works in it; and no installed program runs from it (see below). While the root's mount is at Yellow or above, the daemon checks the roots every <!-- claim:constants.daemon.TARGET_TIER_PASS_MINUTES -->10<!-- /claim --> minutes and sends what passes through the usual policy, planner and executor checks, pinned to the directories it surveyed; the executor drops anything outside the root. Only the `protected_paths` patterns that protect the root as a whole (the root, a parent, or everything in it) are not applied; a pattern naming something inside the root, such as `**/target`, still is. A marker always wins. A root may not be `/` or contain `..`. A user-scoped macOS daemon cannot see other users' processes, so it keeps every candidate; use the system-scope service.
 - **rch staging bases**: an rch worker keeps a copy of each project it builds under its staging base (`transfer.remote_base`), one tree per `<base>/<project>/<tree>`. sbh keeps project source, so these trees are pruned only through rch's own `rch cache clean`, which keeps any tree modified within its `--older` window and validates every path. While the mount of a base in `scanner.rch_staging_bases` (Linux default `/data/tmp/rch`; `[]` turns this off) is at Orange or worse, the daemon in Enforce mode, and never under `scanner.dry_run`, passes over it at most every <!-- claim:constants.daemon.RCH_STAGING_PASS_MINUTES -->30<!-- /claim --> minutes. It asks rch which trees have been idle for <!-- claim:constants.daemon.RCH_STAGING_ORANGE_IDLE_HOURS -->72<!-- /claim --> hours at Orange, <!-- claim:constants.daemon.RCH_STAGING_RED_IDLE_HOURS -->48<!-- /claim --> at Red and <!-- claim:constants.daemon.RCH_STAGING_CRITICAL_IDLE_HOURS -->24<!-- /claim --> at Critical. Then, one project directory at a time, it re-asks and checks every tree rch would prune, or could within the hour: no `.sbh-protect` at it, above it or anywhere inside it, no overlap with `protected_paths`, not at or below `excluded_paths` or a source tree, and no process holding a file open in it or working in it. Only when all of them pass does it run `rch cache clean --project=<name> --execute`; otherwise the whole project stays. The `rch` it runs is `scanner.rch_binary`, or else the first of `/usr/local/bin/rch`, `/usr/bin/rch`, `/root/.local/bin/rch` and `/root/.cargo/bin/rch`. That file and every directory above it must belong to root or the daemon's user and be writable by no one else. It runs with a cleared environment, and a run that hangs is killed.
-- **Installed programs**: a folder stays as long as a link such as `~/.local/bin/tool` leads to a program in it, or a systemd unit, a launchd job or a cron job names a file in it. A program that is not running holds nothing open, so the open-file check cannot see this. `sbh` looks for such links in `/usr/local/bin`, `/usr/local/sbin`, `/opt/homebrew/bin` and, in every home, in `.local/bin`, `bin`, `.cargo/bin`, `.bun/bin` and `go/bin`. An installed copy does not need the build it came from.
+- **Installed programs**: a folder stays as long as a link such as `~/.local/bin/tool` leads to a program in it, or a systemd unit, a launchd job or a cron job names a file in it. A program that is not running holds nothing open, so the open-file check cannot see this. `sbh` looks for such links in `/usr/local/bin`, `/usr/local/sbin`, `/opt/homebrew/bin` and, in every home, in `.local/bin`, `bin`, `.cargo/bin`, `.bun/bin` and `go/bin`. An installed copy does not need the build it came from. A home or program can be on a network or FUSE disk that does not answer. Any build may then hold a program that is installed there, so until the disk answers, directories stay, and the log names it. Only a single link or service that leads to a FUSE disk whose program has crashed is passed over, because nothing runs from there. A home that the service may not read, for example on NFS with `root_squash`, or that is not mounted at that moment is passed over without a word: put a `.sbh-protect` into a build that only a link in such a home leads to.
 - **Sacred status**: `sbh status --sacred` lists active marker/config protections, the sacred catalog size, and how many current scan candidates overlap sacred paths.
 
 `sbh protect` reports marker creation separately from persistent registration.
@@ -1770,7 +1778,7 @@ stuck in a native filesystem call holds its slot until that call returns.
 
 #### Layer 2: Pre-Flight Safety Checks
 
-Before any deletion is executed, an eight-point pre-flight check must pass:
+Before any deletion is executed, a nine-point pre-flight check must pass:
 
 1. **Path still exists**: Uses `symlink_metadata()` (doesn't follow symlinks) to verify the target hasn't been removed by another process since scoring.
 2. **Not a symlink**: Symlinks are rejected because `remove_dir_all` follows symlinks into the target, which could destroy data outside watched directories.
@@ -1780,6 +1788,7 @@ Before any deletion is executed, an eight-point pre-flight check must pass:
 6. **No stowaway sacred state**: Depth-limited scans reject cleanup candidates that contain protected marker directories or database state such as `.git/`, `.beads/`, `*.db`, `*.sqlite`, `*.sqlite3`, or `*.fsqlite`.
 7. **Not open by any process**: The deletion executor checks platform open-file evidence before reclaiming a target tree. Linux scans `/proc/*/fd` symlinks; macOS uses the PAL/libproc open-file collector. If that pre-flight evidence is incomplete, the batch fails conservative instead of deleting an in-use directory.
 8. **No active-target lease**: The executor probes the stable kernel lock derived from the candidate and its ancestors, both during pre-flight and immediately before mutation. A locked target is skipped even when its metadata is expired, over quota, unreadable, or tampered; the watchdog cancels the owner and deletion waits for the kernel to release the lock. This closes the gap where open-file evidence can miss build outputs between compiler phases.
+9. **Nothing mounted in it** (Linux): A directory with a mount on it or in it is kept whole. Removal never goes through a mount, but without this check it would stop there with the files beside it already deleted.
 
 Any single check failure causes the candidate to be skipped (not failed), so it doesn't trip the circuit breaker.
 
@@ -2476,6 +2485,11 @@ RAM-backed filesystems (`/dev/shm`, tmpfs, ramfs) require tighter monitoring tha
 
 Priority determines scan order when multiple locations need attention in the same cycle. Higher-priority locations are checked first.
 
+An alert asks for a scan of its own disk. Where no `scanner.root_paths` directory
+is on that disk, as for `/dev/shm` by default, the scan has nowhere to go, and the
+alert says so. A RAM disk holds no ballast either, so unless the daemon knows of a
+cache on it, `sbh status` names it too.
+
 Each location learns its own capacity-consumption rate, including mounts outside
 `scanner.root_paths`. A fresh observation from the main mount monitor supplies a
 prior while the local estimator warms up. Cached readings retain their original
@@ -2982,7 +2996,11 @@ Directories with tens of thousands of entries (e.g., `/data/tmp` with 60K+ child
 
 #### Open-File Detection
 
-Before any candidate is scored for deletion, the walker collects active-reference evidence across visible processes. On Linux, this reads every process's open files, working folder, program and mapped files under `/proc`. A program in a sandbox or container has mounts of its own and shows its files under those paths, so sbh also reads its mount table and works out where the files are on the host. On macOS, it uses PAL/libproc process, fd, executable, and mmap probes to produce the same safety signal. Two budget limits prevent this scan from hanging the daemon on busy machines:
+Before any candidate is scored for deletion, the walker collects active-reference evidence across visible processes. On Linux, this reads every process's open files, working folder, program and mapped files under `/proc`. A program in a sandbox or container has mounts of its own and shows its files under those paths, so sbh also reads its mount table and works out where the files are on the host. On macOS, it uses PAL/libproc process, fd, executable, and mmap probes to produce the same safety signal.
+
+A server that is gone hangs whoever asks for a file on its disk. So `sbh` takes a path on a network or FUSE disk as the kernel gives it, without a question to that disk, and other processes there do not hold up cleanup. There are two exceptions: a running build whose cache, output folder or settings are over there, and a program that serves a socket with a name over there. Such a path can be a link back to a local disk, and only the server knows. A separate thread asks, and `sbh` waits a few seconds. Without an answer it deletes nothing while that program runs, and the log and `sbh explain` name the disk. The same goes for a build in a container when `sbh` gets no answer about the folder it works in. A Next.js server that works over there holds only the `.next` folders. Ballast is still released. "Permission denied" is an answer for a folder or a socket: many servers keep even root out of the homes of others, and such a path then counts as it stands. Settings of a running build that `sbh` may not read still stop the cleanup, because they can name any output folder. `sbh` asks a disk that owes it an answer again after an hour, and then at growing intervals. On a dead FUSE disk such a question also keeps the asking program from ending: `sbh scan` and `sbh explain` print their result but do not exit, and the service does not stop, until the disk is unmounted with `umount -f` or the program that serves it ends.
+
+Two budget limits prevent the scan of the processes from hanging the daemon on busy machines:
 
 | Budget | Limit | Purpose |
 | --- | --- | --- |
@@ -3640,7 +3658,8 @@ For test harness conventions and structured logging registration, see `docs/test
   leaves the folder out until then and cleans the others.
 - An excluded or protected path that gives no answer stops all cleaning, on
   Linux too. The check names it. Bring its disk back, or take the path out of
-  the configuration and restart the service.
+  the configuration and restart the service. The home of the account that runs
+  sbh counts as one, because some built-in protections are in it.
 
 ### "Dashboard shows DEGRADED"
 - Confirm daemon is running: Linux `systemctl status sbh`; macOS

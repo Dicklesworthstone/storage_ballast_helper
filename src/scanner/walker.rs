@@ -21,6 +21,8 @@ use std::time::{Duration, Instant, SystemTime};
 use crossbeam_channel as channel;
 
 use crate::core::errors::{Result, SbhError};
+use crate::core::paths::resolve_path_in_use;
+use crate::daemon::coverage::{ask, ask_in_time, names_silent_disk, silent_mounts_apart_from};
 use crate::platform::pal::Platform;
 use crate::scanner::patterns::{
     ArtifactClassification, ArtifactPatternRegistry, OpaqueTreeClassification, OpaqueTreeContext,
@@ -3516,7 +3518,7 @@ fn add_open_path_ancestor_chain(
     if !target.is_absolute() {
         return;
     }
-    let normalized_target = crate::core::paths::resolve_absolute_path(target);
+    let normalized_target = resolve_path_in_use(target);
     let stop_at = if normalized_roots.is_empty() {
         None
     } else {
@@ -3682,12 +3684,13 @@ fn checked_open_path_ancestors_with_builds(
         return (ancestors, descriptor_complete);
     }
     let (directories, build_complete) = build_snapshot();
-    build_scopes::add_candidate_scopes(
+    let all_known = build_scopes::add_candidate_scopes(
         directories,
         &normalized_open_roots(root_paths),
         &mut ancestors,
     );
-    (ancestors, descriptor_complete && build_complete)
+    let complete = descriptor_complete && build_complete && all_known;
+    (ancestors, complete)
 }
 
 /// Collect open path ancestors using a specific platform implementation.
@@ -3718,11 +3721,12 @@ pub(crate) fn collect_open_path_ancestors_with_check(
     // Preserve positive build-scope evidence even when its own observation or
     // a later fd query is incomplete. Either missing source revokes coverage.
     let (build_directories, build_complete) = platform.build_directories_in_use_checked();
-    build_scopes::add_candidate_scopes(build_directories, &normalized_roots, &mut ancestors);
+    let all_known =
+        build_scopes::add_candidate_scopes(build_directories, &normalized_roots, &mut ancestors);
     if !continue_scan() {
         return (ancestors, false);
     }
-    let mut incomplete = !build_complete;
+    let mut incomplete = !build_complete || !all_known;
     // A process working inside a tree uses it, whatever it holds open. The
     // Linux sweep counts it too, in `reference_scan::open_targets_with`.
     if let Ok(processes) = platform.process_list_without_command_lines() {
@@ -3826,11 +3830,22 @@ fn is_next_server_elsewhere(process: &crate::platform::types::ProcessInfo) -> bo
     else {
         return false;
     };
-    // The folder of a container may be one that sbh does not have.
+    // The build can be a link to a disk that its folder is not on.
+    let build = folder.join(".next");
+    let is_built = ask(&build, |build| Ok(build.is_dir()));
+    let has_sources = || ask(folder, |folder| Ok(holds_next_sources(folder)));
+    match is_built.and_then(|built| Ok(built || has_sources()?)) {
+        Ok(true) => return false,
+        Ok(false) => {}
+        // It is on a disk that does not answer.
+        Err(_) => return true,
+    }
+    // The folder of a container may be one that sbh does not have, even on a
+    // server that only the container knows.
     let own = PathBuf::from(format!("/proc/{}/cwd", process.pid));
-    ![folder, &own]
-        .iter()
-        .any(|folder| folder.join(".next").is_dir() || holds_next_sources(folder))
+    let there = own.clone();
+    let has_a_site = move || Ok(there.join(".next").is_dir() || holds_next_sources(&there));
+    !ask_in_time(&own, has_a_site).unwrap_or(false)
 }
 
 /// Whether a process may run on any Next.js build, see
@@ -3926,12 +3941,11 @@ impl ActiveReferenceIndex {
 
     #[must_use]
     pub fn summary_for_identity(&self, identity: FsIdentity) -> ActiveReferenceSummary {
-        let mut summary = self
-            .evidence
-            .references_by_identity
-            .get(&identity)
-            .cloned()
-            .unwrap_or_default();
+        self.point_summary(self.evidence.references_by_identity.get(&identity))
+    }
+
+    fn point_summary(&self, known: Option<&ActiveReferenceSummary>) -> ActiveReferenceSummary {
+        let mut summary = known.cloned().unwrap_or_default();
         if let Some(reason) = self.incomplete_reason() {
             summary.mark_incomplete(reason.to_string());
         }
@@ -3950,19 +3964,28 @@ impl ActiveReferenceIndex {
         // Path and identity summaries can contain the same descriptor or
         // mapping. Only add the build flags, which merge by process ID.
         let scope = use_scope(path);
+        let evidence = &self.evidence;
+        let used = |path: &Path, identity| {
+            // On a disk that may never answer, a use is known by its path alone.
+            if evidence.references_by_identity.contains_key(&identity) {
+                self.summary_for_identity(identity)
+            } else {
+                self.point_summary(evidence.references.get(path))
+            }
+        };
         let mut summary = if scope == path {
-            self.summary_for_identity(identity)
+            used(path, identity)
         } else {
             identity_for_path(scope, true).map_or_else(
                 |error| {
-                    let mut unknown = self.summary_for_identity(identity);
+                    let mut unknown = used(path, identity);
                     unknown.mark_incomplete(format!(
                         "cannot tell whether {} is in use: {error}",
                         scope.display()
                     ));
                     unknown
                 },
-                |scope| self.summary_for_identity(scope),
+                |identity| used(scope, identity),
             )
         };
         if super::protection::is_next_build(path)
@@ -3980,7 +4003,7 @@ impl ActiveReferenceIndex {
     where
         F: FnMut(&mut ActiveReferenceSummary),
     {
-        let normalized = crate::core::paths::resolve_absolute_path(reference_path);
+        let normalized = resolve_path_in_use(reference_path);
         let stop_at = roots
             .iter()
             .filter(|root| normalized.starts_with(root))
@@ -3990,6 +4013,8 @@ impl ActiveReferenceIndex {
             return;
         };
 
+        // No candidate is on another disk mounted below the root.
+        let silent = silent_mounts_apart_from([stop_at]);
         let evidence = Arc::make_mut(&mut self.evidence);
         let mut current = Some(normalized.as_path());
         while let Some(path) = current {
@@ -4002,7 +4027,9 @@ impl ActiveReferenceIndex {
                 add(&mut summary);
                 evidence.references.insert(path.to_path_buf(), summary);
             }
-            if let Ok(meta) = fs::symlink_metadata(path) {
+            if !names_silent_disk(path, &silent)
+                && let Ok(meta) = fs::symlink_metadata(path)
+            {
                 add(evidence
                     .references_by_identity
                     .entry(entry_metadata(&meta).identity())
@@ -4048,13 +4075,14 @@ fn collect_process_owners(
                             .working_directory = true;
                     });
                 }
-                if is_next_server_elsewhere(&process) {
+                // One is enough, and each can be a wait for a dead server.
+                if index.evidence.next_server_elsewhere.is_none()
+                    && is_next_server_elsewhere(&process)
+                {
                     let (pid, name) = (process.pid, &process.name);
-                    Arc::make_mut(&mut index.evidence)
-                        .next_server_elsewhere
-                        .get_or_insert_with(|| {
-                            format!("pid {pid} ({name}) may run on this build: it works in a folder without one")
-                        });
+                    Arc::make_mut(&mut index.evidence).next_server_elsewhere = Some(format!(
+                        "pid {pid} ({name}) may run on this build: it works in a folder without one"
+                    ));
                 }
                 app_instances.extend(AppInstance::of_process(&process));
                 process_names.insert(process.pid, process.name);
@@ -4064,6 +4092,22 @@ fn collect_process_owners(
     }
     code_sign_clones::add_owners(index, roots, &app_instances);
     process_names
+}
+
+/// A build that an installed program runs from is in use between two runs, too.
+fn add_installed_programs(roots: &[PathBuf], index: &mut ActiveReferenceIndex) {
+    let known = super::installed_programs::known();
+    if let Some(why) = &known.incomplete {
+        index
+            .note_incomplete(|| format!("cannot tell which builds hold installed programs: {why}"));
+    }
+    for installed in &known.programs {
+        index.add_reference(roots, &installed.program, |summary| {
+            summary
+                .installed_at
+                .get_or_insert_with(|| installed.installed_at.clone());
+        });
+    }
 }
 
 /// Collect structured active-reference evidence under scan roots using the PAL.
@@ -4095,13 +4139,7 @@ pub fn collect_active_reference_index(
         index.complete = false;
     }
     let process_names = collect_process_owners(platform, &roots, &mut index);
-    for installed in super::installed_programs::known().iter() {
-        index.add_reference(&roots, &installed.program, |summary| {
-            summary
-                .installed_at
-                .get_or_insert_with(|| installed.installed_at.clone());
-        });
-    }
+    add_installed_programs(&roots, &mut index);
 
     // The cargo home and target directory a live build names are in use for
     // as long as it runs, whatever it holds open (bd-d1kt). Coverage matters:
@@ -4109,6 +4147,10 @@ pub fn collect_active_reference_index(
     let (build_directories, build_complete) = platform.build_directories_in_use_checked();
     if !build_complete {
         index.note_incomplete(|| fell_short("build-directory sweep"));
+    }
+    let (build_directories, unknown) = build_scopes::where_they_lead(build_directories);
+    if let Some(why) = unknown {
+        index.note_incomplete(|| why);
     }
     for (pid, directory) in build_directories {
         let name = process_names.get(&pid);
@@ -4419,6 +4461,7 @@ pub fn is_path_open<S: std::hash::BuildHasher>(
 mod tests {
     use super::*;
     use crate::core::config::ScoringConfig;
+    use crate::daemon::coverage::with_a_network_disk;
     use crate::platform::pal::MountPoint;
     use crate::scanner::patterns::ArtifactPatternRegistry;
     use crate::scanner::protection;
@@ -5311,6 +5354,107 @@ mod tests {
             assert_eq!(used("idle/dist"), None, "{name} {folder}");
             assert_eq!(serves_an_unknown_next_build(&platform).unwrap(), keeps);
         }
+        // Only the server knows about a site on its disk, and it can be gone.
+        // The folder of the second one has nothing but a link to its build.
+        std::os::unix::fs::symlink(root.join("other/app"), root.join("home/.next")).unwrap();
+        for folder in ["other", "home"] {
+            let platform = TestActiveRefPlatform {
+                processes: vec![crate::platform::types::ProcessInfo {
+                    cwd: Some(root.join(folder)),
+                    ..process(i32::MAX, server, None)
+                }],
+                ..Default::default()
+            };
+            let keeps = || serves_an_unknown_next_build(&platform).unwrap();
+            let far = with_a_network_disk(&root.join("other"), keeps);
+            assert_eq!(far, [false, true], "{folder}");
+        }
+    }
+
+    /// A home on a server often has its caches on a local disk. Only the server
+    /// knows that, so without it any candidate can be the cache of a build.
+    #[cfg(unix)]
+    #[test]
+    fn a_cache_behind_a_link_in_a_network_home_is_in_use() {
+        let tmp = TempDir::new().unwrap();
+        let host = crate::core::paths::resolve_absolute_path(tmp.path());
+        let (home, root) = (host.join("home"), host.join("scratch"));
+        let (cache, idle) = (root.join("cargo"), root.join("idle"));
+        for folder in [&home, &cache, &idle] {
+            fs::create_dir_all(folder).unwrap();
+        }
+        let named = home.join(".cargo");
+        std::os::unix::fs::symlink(&cache, &named).unwrap();
+        let platform = TestActiveRefPlatform {
+            build_directories: vec![(42, named.clone())],
+            ..Default::default()
+        };
+        let batch = [cache.clone(), idle.clone()];
+        let [there, gone] = with_a_network_disk(&home, || {
+            let index = collect_active_reference_index(&platform, std::slice::from_ref(&root));
+            let used = |folder: &Path| {
+                let identity = identity_for_path(folder, false).unwrap();
+                let summary = index.summary_for_candidate(folder, identity);
+                !summary.processes.is_empty()
+            };
+            let why = index.incomplete_reason().map(String::from);
+            let (open, complete) = collect_open_path_ancestors_with_platform(&platform, &batch);
+            (
+                (used(&cache), used(&idle), why),
+                (open.contains(&cache), open.contains(&idle), complete),
+            )
+        });
+        assert_eq!(there, ((true, false, None), (true, false, true)));
+        let why = format!(
+            "cannot tell where {} of the build with pid 42 leads: no answer from {}",
+            named.display(),
+            home.display()
+        );
+        assert_eq!(gone, ((false, false, Some(why)), (false, false, false)));
+
+        #[cfg(target_os = "linux")]
+        {
+            let complete = with_a_network_disk(&home, || {
+                let builds = || (platform.build_directories.clone(), true);
+                checked_open_path_ancestors_with_builds(&[], true, &batch, builds).1
+            });
+            assert_eq!(complete, [true, false]);
+        }
+    }
+
+    /// A lookup there can hang. A candidate on such a disk below its root, which
+    /// takes `cross_devices` or a second root in there, is known by its path.
+    #[test]
+    fn the_folders_of_a_network_disk_are_not_looked_up() {
+        let tmp = TempDir::new().unwrap();
+        let root = crate::core::paths::resolve_absolute_path(tmp.path());
+        let nas = root.join("nas");
+        fs::create_dir(&nas).unwrap();
+        fs::write(nas.join("log"), b"open").unwrap();
+        let platform = TestActiveRefPlatform {
+            open_files: vec![crate::platform::types::OpenFile {
+                pid: 42,
+                path: nas.join("log"),
+                fd: Some(3),
+                kind: crate::platform::types::OpenFileKind::Regular,
+                mode: crate::platform::types::OpenFileMode::Read,
+            }],
+            ..Default::default()
+        };
+        let looked_up = with_a_network_disk(&nas, || {
+            let index = collect_active_reference_index(&platform, std::slice::from_ref(&root));
+            [&nas, &root].map(|folder| {
+                let identity = identity_for_path(folder, false).unwrap();
+                let summary = index.summary_for_candidate(folder, identity);
+                assert_eq!(summary.processes.len(), 1, "{}", folder.display());
+                assert_eq!(summary.processes[0].open_file_descriptors, 1);
+                index
+                    .evidence
+                    .references_by_identity
+                    .contains_key(&identity)
+            })
+        });
+        assert_eq!(looked_up, [[false, true]; 2]);
     }
 
     #[test]

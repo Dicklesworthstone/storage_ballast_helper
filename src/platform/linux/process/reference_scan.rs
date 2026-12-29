@@ -19,10 +19,15 @@ use super::mount_views::{MountViews, View};
 use super::thread_group::{self, ThreadState};
 use super::{
     OPEN_FILES_MAX_PIDS, OPEN_FILES_SCAN_BUDGET, PROC_ROOT, open_file_kind_for_fd,
-    open_file_mode_for_fd, pid_from_proc_entry_name, resolve_absolute_path,
+    open_file_mode_for_fd, pid_from_proc_entry_name,
 };
 use crate::core::errors::{Result, SbhError};
-use crate::platform::types::{ExecutablesResult, OpenFile, OpenFilesResult, ProcessInfo};
+use crate::core::paths::{resolve_absolute_path, resolve_chosen_path_in_use, resolve_path_in_use};
+use crate::daemon::coverage::{ask, names_silent_disk, silent_mounts_apart_from};
+use crate::platform::pal::MountPoint;
+use crate::platform::types::{
+    ExecutablesResult, OpenFile, OpenFileKind, OpenFilesResult, ProcessInfo,
+};
 
 mod build_environment;
 mod memory_reads;
@@ -128,6 +133,14 @@ impl Default for Limits {
     }
 }
 
+/// An open file of a process, before its path.
+struct Descriptor<'a> {
+    /// The folder of the process in `/proc`, and the file's link there.
+    process: &'a Path,
+    link: &'a Path,
+    fd: i32,
+}
+
 struct Sweep<'a, P> {
     proc: &'a P,
     limits: Limits,
@@ -139,6 +152,8 @@ struct Sweep<'a, P> {
     descriptor_limit: Option<(i32, usize)>,
     /// The first process that could not be inspected and was not seen to exit.
     unproven: Option<i32>,
+    /// Why it is not known where the first such socket lies.
+    lost_socket: Option<String>,
     /// Bound socket paths by inode, read once, when the first socket
     /// descriptor is seen.
     unix_sockets: Option<unix_sockets::Table>,
@@ -156,6 +171,7 @@ impl<'a, P: ProcAccess> Sweep<'a, P> {
             descriptors_seen: 0,
             descriptor_limit: None,
             unproven: None,
+            lost_socket: None,
             unix_sockets: None,
             views: MountViews::default(),
         }
@@ -190,7 +206,8 @@ impl<'a, P: ProcAccess> Sweep<'a, P> {
 
     /// Why the sweep is incomplete, when one process accounts for it.
     fn incomplete_reason(&self, proc_root: &Path) -> Option<String> {
-        self.descriptor_limit_reason(proc_root).or_else(|| {
+        let known = self.descriptor_limit_reason(proc_root);
+        known.or_else(|| self.lost_socket.clone()).or_else(|| {
             let pid = self.unproven?;
             let comm = self.comm(proc_root, pid);
             Some(format!("pid {pid} ({comm}) could not be inspected"))
@@ -203,9 +220,11 @@ impl<'a, P: ProcAccess> Sweep<'a, P> {
         self.unproven.get_or_insert(pid);
     }
 
-    /// The `[SBH-SAFETY]` explanation for a descriptor cap, if one was hit.
-    fn descriptor_limit_note(&self, proc_root: &Path) -> Option<String> {
-        self.descriptor_limit_reason(proc_root).map(|reason| {
+    /// The `[SBH-SAFETY]` explanation for a cause that the next sweep will meet
+    /// again: a descriptor cap, or a socket on a disk that gives no answer.
+    fn lasting_note(&self, proc_root: &Path) -> Option<String> {
+        let known = self.descriptor_limit_reason(proc_root);
+        known.or_else(|| self.lost_socket.clone()).map(|reason| {
             format!("[SBH-SAFETY] open-file sweep incomplete: {reason}; candidates are held")
         })
     }
@@ -296,16 +315,32 @@ impl<'a, P: ProcAccess> Sweep<'a, P> {
         Ok(pids)
     }
 
-    fn fds(&mut self, proc_root: &Path, pid: i32, roots: &[PathBuf], out: &mut Vec<OpenFile>) {
-        self.fd_targets(proc_root, pid, |process, fd, fd_path, target| {
-            let path = resolve_absolute_path(&target);
+    /// `silent` are the mounts below the roots whose disks may never answer.
+    fn fds(
+        &mut self,
+        proc_root: &Path,
+        pid: i32,
+        roots: &[PathBuf],
+        silent: &[MountPoint],
+        out: &mut Vec<OpenFile>,
+    ) {
+        let own = i32::try_from(std::process::id()) == Ok(pid);
+        self.fd_targets(proc_root, pid, |descriptor, target| {
+            let path = resolve_path_in_use(&target);
             if roots.iter().any(|root| path.starts_with(root)) {
+                // sbh has to tell its own folders from its files, no others.
+                // Who asks for a file of another process can wait for good, and
+                // not every disk that is gone is still in the mount table.
                 out.push(OpenFile {
                     pid,
+                    kind: if own && !names_silent_disk(&path, silent) {
+                        open_file_kind_for_fd(descriptor.link)
+                    } else {
+                        OpenFileKind::Unknown
+                    },
                     path,
-                    fd: Some(fd),
-                    kind: open_file_kind_for_fd(fd_path),
-                    mode: open_file_mode_for_fd(process, fd),
+                    fd: Some(descriptor.fd),
+                    mode: open_file_mode_for_fd(descriptor.process, descriptor.fd),
                 });
             }
         });
@@ -320,7 +355,7 @@ impl<'a, P: ProcAccess> Sweep<'a, P> {
         &mut self,
         proc_root: &Path,
         pid: i32,
-        mut visit: impl FnMut(&Path, i32, &Path, PathBuf),
+        mut visit: impl FnMut(&Descriptor<'_>, PathBuf),
     ) -> Option<Rc<View>> {
         let process = proc_root.join(pid.to_string());
         let fd_dir = process.join("fd");
@@ -376,6 +411,11 @@ impl<'a, P: ProcAccess> Sweep<'a, P> {
                     continue;
                 }
             };
+            let descriptor = Descriptor {
+                process: &process,
+                link: &fd_path,
+                fd,
+            };
             if !target.is_absolute() {
                 // A listening AF_UNIX socket links as `socket:[inode]`; its
                 // file is named only in /proc/net/unix. tmux, ssh-agent and
@@ -386,10 +426,19 @@ impl<'a, P: ProcAccess> Sweep<'a, P> {
                     socket_inode(&target).and_then(|inode| self.unix_socket_path(proc_root, inode))
                 {
                     let view = view.get_or_insert_with(|| self.view(&process, pid));
-                    for here in view.here(&bound) {
-                        visit(&process, fd, &fd_path, here);
+                    for path in view.here(&bound).chain([bound.clone()]) {
+                        // The program chose this name, so it can have links.
+                        match resolve_chosen_path_in_use(&path) {
+                            Ok(real) => visit(&descriptor, real),
+                            Err(error) => {
+                                self.complete = false;
+                                self.lost_socket.get_or_insert_with(|| {
+                                    let socket = path.display();
+                                    format!("cannot tell where the socket {socket} of pid {pid} is: {error}")
+                                });
+                            }
+                        }
                     }
-                    visit(&process, fd, &fd_path, bound);
                 } else if !pseudo_target(&target)
                     || (target
                         .as_os_str()
@@ -406,9 +455,9 @@ impl<'a, P: ProcAccess> Sweep<'a, P> {
             }
             let view = view.get_or_insert_with(|| self.view(&process, pid));
             for here in view.here(&target) {
-                visit(&process, fd, &fd_path, here);
+                visit(&descriptor, here);
             }
-            visit(&process, fd, &fd_path, target);
+            visit(&descriptor, target);
             if self.expired() {
                 break;
             }
@@ -445,7 +494,7 @@ impl<'a, P: ProcAccess> Sweep<'a, P> {
         let mut executables: Vec<_> = view
             .here(&target)
             .chain(std::iter::once(target.clone()))
-            .map(|path| resolve_absolute_path(&path))
+            .map(|path| resolve_path_in_use(&path))
             .filter(|path| roots.iter().any(|root| path.starts_with(root)))
             .collect();
         executables.dedup();
@@ -703,14 +752,15 @@ fn open_targets_with(
             break;
         }
         let own = Some(pid) == current;
-        let view = sweep.fd_targets(proc_root, pid, |_, _, _, target| {
+        let view = sweep.fd_targets(proc_root, pid, |_, target| {
             // sbh's own directory handles are its scanner walking a tree (or
             // the executor and quarantine at work), not a user of what is
             // below them. Counting them skipped as FileOpen whatever candidate
             // the scanner was still walking when its batch arrived, which then
             // backed off and could park the mount for a whole rescan interval.
-            // sbh's own regular files (logs, databases) still count.
-            if own && fs::metadata(&target).is_ok_and(|metadata| metadata.is_dir()) {
+            // sbh's own regular files (logs, databases) still count. A thread
+            // that waits for a dead server can have a folder there open.
+            if own && ask(&target, |target| fs::metadata(target)).is_ok_and(|meta| meta.is_dir()) {
                 return;
             }
             add_target_spellings(&mut targets, target);
@@ -783,7 +833,7 @@ fn open_targets_with(
             }
         );
     }
-    if let Some(note) = sweep.descriptor_limit_note(proc_root) {
+    if let Some(note) = sweep.lasting_note(proc_root) {
         eprintln!("{note}");
     }
     let mut targets: Vec<_> = targets.into_iter().collect();
@@ -881,15 +931,16 @@ fn open_files_with_roots(
         .pids(proc_root)
         .map_err(|error| SbhError::io(proc_root, error))?;
     let mut files = Vec::new();
+    let silent = silent_mounts_apart_from(roots.iter().map(PathBuf::as_path));
     for pid in pids {
         if sweep.expired() {
             break;
         }
-        sweep.fds(proc_root, pid, &roots, &mut files);
+        sweep.fds(proc_root, pid, &roots, &silent, &mut files);
     }
-    // Only a descriptor cap persists from sweep to sweep and needs an operator;
-    // a process missed once travels with the result instead of the log.
-    if let Some(note) = sweep.descriptor_limit_note(proc_root) {
+    // Only a lasting cause needs an operator; a process missed once travels with
+    // the result instead of the log.
+    if let Some(note) = sweep.lasting_note(proc_root) {
         eprintln!("{note}");
     }
     let incomplete_reason = sweep.incomplete_reason(proc_root);
@@ -1125,7 +1176,8 @@ mod tests {
             vec![&low, &high]
         );
         for file in result.files {
-            assert_eq!(file.kind, crate::platform::types::OpenFileKind::Regular);
+            // Nobody asks for a file of another process: that can hang.
+            assert_eq!(file.kind, OpenFileKind::Unknown);
             assert_eq!(file.mode, crate::platform::types::OpenFileMode::ReadWrite);
             assert_eq!(fs::read(file.path).unwrap(), b"retained artifact");
         }
@@ -1137,21 +1189,67 @@ mod tests {
         let target = fixture.root.join("held-open");
         let _held = fs::File::create(&target).unwrap();
         let pid = i32::try_from(std::process::id()).unwrap();
-        let mut sweep = Sweep::new(&NativeProc, Limits::default());
-        let mut files = Vec::new();
-        sweep.fds(
-            Path::new(PROC_ROOT),
-            pid,
-            std::slice::from_ref(&fixture.root),
-            &mut files,
-        );
-        sweep.expired();
-        assert!(sweep.complete);
-        assert!(
-            files
-                .iter()
-                .any(|file| file.pid == pid && file.path == target)
-        );
+        let on_a_dead_server = [MountPoint {
+            path: fixture.root.clone(),
+            device: "server:/export".to_string(),
+            fs_type: "nfs4".to_string(),
+            is_ram_backed: false,
+        }];
+        for (silent, kind) in [
+            (&[][..], OpenFileKind::Regular),
+            (&on_a_dead_server[..], OpenFileKind::Unknown),
+        ] {
+            let mut sweep = Sweep::new(&NativeProc, Limits::default());
+            let mut files = Vec::new();
+            let roots = std::slice::from_ref(&fixture.root);
+            sweep.fds(Path::new(PROC_ROOT), pid, roots, silent, &mut files);
+            sweep.expired();
+            assert!(sweep.complete);
+            let held = files.iter().find(|file| file.path == target).unwrap();
+            assert_eq!((held.pid, held.kind), (pid, kind));
+        }
+    }
+
+    /// bd-2x39: with `TMPDIR` in a home on a server, a socket has a name over
+    /// there and can lie in a folder of this host all the same.
+    #[test]
+    fn a_socket_with_a_name_on_a_server_is_found_where_it_lies() {
+        let fixture = Fixture::new();
+        let home = fixture.proc_root.with_file_name("home");
+        fs::create_dir(&home).unwrap();
+        symlink(&fixture.root, home.join("tmp")).unwrap();
+        let lies = fixture.root.join("tmp.AbC123xyzQ/agent.sock");
+        fs::create_dir(lies.parent().unwrap()).unwrap();
+        fs::write(&lies, b"stands for a socket").unwrap();
+        symlink("socket:[4242]", fixture.pid(77).join("fd/5")).unwrap();
+        fs::create_dir(fixture.proc_root.join("net")).unwrap();
+        fs::write(
+            fixture.proc_root.join("net/unix"),
+            format!(
+                "Num       RefCount Protocol Flags    Type St Inode Path\n\
+                 0000000000000000: 00000002 00000000 00010000 0001 01  4242 \
+                 {}/tmp/tmp.AbC123xyzQ/agent.sock\n",
+                home.display()
+            ),
+        )
+        .unwrap();
+        let [there, gone] = crate::daemon::coverage::with_a_network_disk(&home, || {
+            let found = fixture.scan(&NativeProc, Limits::default());
+            let last_check =
+                open_targets_with(&NativeProc, &fixture.proc_root, Limits::default()).unwrap();
+            (found, last_check)
+        });
+        let (found, last_check) = there;
+        assert_eq!((found.complete, last_check.1), (true, true));
+        assert_eq!(found.files.len(), 1);
+        assert_eq!(found.files[0].path, lies);
+        assert!(last_check.0.contains(&lies), "{:?}", last_check.0);
+        // Without an answer that socket could lie in any folder.
+        let (found, last_check) = gone;
+        assert_eq!((found.complete, last_check.1), (false, false));
+        let why = found.incomplete_reason.unwrap();
+        let expected = format!("of pid 77 is: no answer from {}", home.display());
+        assert!(why.ends_with(&expected), "{why}");
     }
 
     #[test]
@@ -1272,19 +1370,23 @@ mod tests {
             },
         );
         let mut files = Vec::new();
-        capped.fds(&fixture.proc_root, 7, &roots, &mut files);
+        capped.fds(&fixture.proc_root, 7, &roots, &[], &mut files);
         assert!(!capped.complete);
         assert_eq!(capped.descriptor_limit, Some((7, 1)));
-        let note = capped.descriptor_limit_note(&fixture.proc_root).unwrap();
+        let note = capped.lasting_note(&fixture.proc_root).unwrap();
         assert!(
             note.contains("pid 7 (bfs) has more than 1 open descriptors"),
             "{note}"
         );
 
         let mut whole = Sweep::new(&NativeProc, Limits::default());
-        whole.fds(&fixture.proc_root, 7, &roots, &mut Vec::new());
+        whole.fds(&fixture.proc_root, 7, &roots, &[], &mut Vec::new());
         assert!(whole.complete);
-        assert_eq!(whole.descriptor_limit_note(&fixture.proc_root), None);
+        assert_eq!(whole.lasting_note(&fixture.proc_root), None);
+        // The final check before a deletion has no other place to name it.
+        whole.lost_socket = Some("cannot tell where it is".to_string());
+        let note = whole.lasting_note(&fixture.proc_root).unwrap();
+        assert!(note.contains("cannot tell where it is"), "{note}");
 
         // The PAL result carries the same cause, for the scanner and explain.
         let result = fixture.scan(
@@ -1448,17 +1550,17 @@ mod tests {
             .unwrap();
         }
         fs::create_dir_all(fixture.proc_root.join("net")).unwrap();
-        fs::write(
-            fixture.proc_root.join("net").join("unix"),
-            format!(
+        let bind_to = |name: &Path| {
+            let table = format!(
                 "Num       RefCount Protocol Flags    Type St Inode Path\n\
                  0000000000000000: 00000002 00000000 00010000 0001 01  4242 {}\n\
                  0000000000000000: 00000002 00000000 00010000 0001 01  4343 @abstract\n\
                  0000000000000000: 00000003 00000000 00000000 0001 03  4444\n",
-                served.display()
-            ),
-        )
-        .unwrap();
+                name.display()
+            );
+            fs::write(fixture.proc_root.join("net/unix"), table).unwrap();
+        };
+        bind_to(&served);
 
         let result = fixture.scan(&NativeProc, Limits::default());
         assert!(result.complete);
@@ -1470,6 +1572,31 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![(77, served.clone())]
         );
+        let (targets, complete) =
+            open_targets_with(&NativeProc, &fixture.proc_root, Limits::default()).unwrap();
+        assert!(complete);
+        assert!(targets.contains(&served), "{targets:?}");
+
+        // In a container the folder can have another name.
+        let ours = "22 1 8:2 / / rw - ext4 /dev/sdb rw\n".to_string();
+        let volume = fixture.root.display();
+        let theirs = format!(
+            "90 80 0:50 / / rw - overlay overlay rw\n\
+             91 90 8:2 {volume} /work rw - ext4 /dev/sdb rw\n"
+        );
+        let ourselves = fixture.proc_root.join("self");
+        for (process, namespace, table) in
+            [(ourselves, "mnt:[1]", ours), (process, "mnt:[2]", theirs)]
+        {
+            fs::create_dir_all(process.join("ns")).unwrap();
+            symlink(namespace, process.join("ns/mnt")).unwrap();
+            symlink("/", process.join("root")).unwrap();
+            fs::write(process.join("mountinfo"), table).unwrap();
+        }
+        bind_to(Path::new("/work/tmux-1000/default"));
+        let result = fixture.scan(&NativeProc, Limits::default());
+        assert!(result.complete);
+        assert!(result.files.iter().any(|file| file.path == served));
         let (targets, complete) =
             open_targets_with(&NativeProc, &fixture.proc_root, Limits::default()).unwrap();
         assert!(complete);
@@ -1586,6 +1713,13 @@ mod tests {
             open_targets_with(&NativeProc, &fixture.proc_root, Limits::default()).unwrap();
         assert!(complete);
         assert_eq!(targets, vec![own_log.clone()]);
+
+        // A handle that a thread left behind on a dead server is not looked at.
+        let counts = crate::daemon::coverage::with_a_network_disk(&fixture.root, || {
+            let found = open_targets_with(&NativeProc, &fixture.proc_root, Limits::default());
+            found.unwrap().0.contains(&walked)
+        });
+        assert_eq!(counts, [false, true]);
 
         // Another process holding the same directory is a user of it.
         let other = own.checked_add(1).unwrap();
@@ -2246,6 +2380,18 @@ mod tests {
         let result = fixture.scan_executables(&NativeProc, Limits::default());
         assert!(result.complete);
         assert!(result.processes.is_empty());
+
+        // The program was killed while a thread waits for a dead disk: there
+        // SIGKILL is pending, in stat field 31.
+        fs::write(process.join("stat"), task_stat(1, "Z", 0, 2)).unwrap();
+        thread_stat(&process, 1, "Z", 0);
+        for (pending, dies) in [("256", true), ("0", false)] {
+            let waits = task_stat(2, "D", 0, 2);
+            let raw = format!("{} {}{pending}\n", waits.trim_end(), "0 ".repeat(8));
+            fs::write(process.join("task/2/stat"), raw).unwrap();
+            let result = fixture.scan_executables(&NativeProc, Limits::default());
+            assert_eq!(result.complete, dies, "{pending}");
+        }
     }
 
     #[test]

@@ -2528,7 +2528,10 @@ pub(super) mod tests {
         let linked = select_in(&root, &MockPlatform::healthy());
         fs::remove_file(&link).unwrap();
         let unlinked = select_in(&root, &MockPlatform::healthy());
+        TEST_HOME.set(Some("/sbh-silent/home".into()));
+        let unanswered = select_in(&root, &MockPlatform::healthy());
         TEST_HOME.set(None);
+        assert_eq!(names(&unanswered), [""; 0]);
         assert_eq!(names(&linked), ["target-idle"]);
         assert_eq!(linked.left.get("vetoed"), Some(&1));
         assert_eq!(names(&unlinked), ["target-idle", "target-installed"]);

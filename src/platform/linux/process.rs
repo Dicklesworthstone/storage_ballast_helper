@@ -9,7 +9,6 @@ use std::time::Instant;
 use parking_lot::RwLock;
 
 use crate::core::errors::{Result, SbhError};
-use crate::core::paths::resolve_absolute_path;
 use crate::platform::pal::{check_process_sampling_deadline, sample_process_io_with_identity};
 use crate::platform::types::{
     DeletedOpenFilesLimits, DeletedOpenFilesReport, ExecutablesResult, MappedRegion,
@@ -469,17 +468,10 @@ fn process_info_for_pid(
 /// Where a process works, as sbh has it. The path that `/proc` shows stays when
 /// it leads there too, and when there is no other.
 fn working_directory(proc_path: &Path, views: &mut mount_views::MountViews) -> Option<PathBuf> {
-    use std::os::unix::fs::MetadataExt as _;
-
-    let link = proc_path.join("cwd");
-    let shown = fs::read_link(&link).ok()?;
+    let shown = fs::read_link(proc_path.join("cwd")).ok()?;
     let view = views.of(proc_path).unwrap_or_default();
-    let Some(here) = view.here(&shown).next() else {
-        return Some(shown);
-    };
-    let id = |path: &Path| fs::metadata(path).map(|meta| (meta.dev(), meta.ino())).ok();
-    let leads_there = id(&shown).is_some_and(|shown| Some(shown) == id(&link));
-    Some(if leads_there { shown } else { here })
+    let found = view.working_directory(proc_path, shown);
+    Some(found.unwrap_or_else(|likeliest| likeliest))
 }
 
 fn read_command_line(proc_path: &std::path::Path) -> Vec<String> {
@@ -558,7 +550,7 @@ fn mapped_region_from_maps_line(pid: i32, line: &str, root: &Path) -> Option<Map
         .ok()
         .flatten()
         .map(|mut region| {
-            region.path = resolve_absolute_path(&region.path);
+            region.path = crate::core::paths::resolve_absolute_path(&region.path);
             region
         })
         .filter(|region| region.path.starts_with(root))

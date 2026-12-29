@@ -292,9 +292,12 @@ pub const CATALOG_ROOTS: &[CatalogRoot] = &[
 ///
 /// The daemon's own home plus, on Unix, every `/etc/passwd` account with
 /// UID >= 1000 whose home directory exists. Homes the process cannot read
-/// simply expand to nothing.
+/// simply expand to nothing. One that is `left_out` is not even looked at.
 #[must_use]
-pub fn user_homes(current_home: &Path) -> Vec<std::path::PathBuf> {
+pub fn user_homes(
+    current_home: &Path,
+    left_out: impl Fn(&Path) -> bool,
+) -> Vec<std::path::PathBuf> {
     let mut homes = vec![current_home.to_path_buf()];
     #[cfg(unix)]
     if let Ok(passwd) = std::fs::read_to_string("/etc/passwd") {
@@ -310,12 +313,12 @@ pub fn user_homes(current_home: &Path) -> Vec<std::path::PathBuf> {
                 continue;
             }
             let home = std::path::PathBuf::from(fields[5]);
-            if home.is_dir() && !homes.contains(&home) {
+            if !homes.contains(&home) {
                 homes.push(home);
             }
         }
     }
-    homes.retain(|home| home.is_dir() && home != Path::new("/"));
+    homes.retain(|home| home != Path::new("/") && !left_out(home) && home.is_dir());
     homes
 }
 
@@ -335,15 +338,53 @@ fn is_service_private_tmp(name: &std::ffi::OsStr) -> bool {
 ///
 /// A template's trailing `*` is resolved one level (directories only, and
 /// never a service's private temp directory); a path already produced by an
-/// earlier (more specific) rule is not produced again by a later one.
+/// earlier (more specific) rule is not produced again by a later one. A path
+/// that is `left_out` is not even looked at.
 #[must_use]
 pub fn expand_catalog_roots(
     roots: &[CatalogRoot],
     homes: &[std::path::PathBuf],
+    left_out: impl Fn(&Path) -> bool,
+) -> Vec<ExpandedCatalogRoot> {
+    expand(roots, homes, left_out, None)
+}
+
+/// The catalog root that the directory `path` is, if it is one.
+///
+/// It looks only at directories of that name, not at every cache of every
+/// home. `path` must be canonical.
+#[must_use]
+pub fn catalog_root_at(
+    roots: &[CatalogRoot],
+    homes: &[std::path::PathBuf],
+    left_out: impl Fn(&Path) -> bool,
+    path: &Path,
+) -> Option<ExpandedCatalogRoot> {
+    let name = path.file_name()?;
+    expand(roots, homes, left_out, Some(name))
+        .into_iter()
+        .find(|root| root.path.canonicalize().is_ok_and(|real| real == path))
+}
+
+/// [`expand_catalog_roots`], or only the directories that are called `only`.
+fn expand(
+    roots: &[CatalogRoot],
+    homes: &[std::path::PathBuf],
+    left_out: impl Fn(&Path) -> bool,
+    only: Option<&std::ffi::OsStr>,
 ) -> Vec<ExpandedCatalogRoot> {
     let mut expanded: Vec<ExpandedCatalogRoot> = Vec::new();
-    let mut push = |path: std::path::PathBuf, root: &CatalogRoot| {
-        if path.is_dir() && !expanded.iter().any(|seen| seen.path == path) {
+    let mut push = |path: std::path::PathBuf, root: &CatalogRoot, follow: bool| {
+        // A question to a path that is left out may never be answered.
+        if left_out(&path) {
+            return;
+        }
+        let is_dir = if follow {
+            path.is_dir()
+        } else {
+            std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir())
+        };
+        if is_dir && !expanded.iter().any(|seen| seen.path == path) {
             expanded.push(ExpandedCatalogRoot {
                 path,
                 rule: root.name,
@@ -362,6 +403,15 @@ pub fn expand_catalog_roots(
                 let Some(parent) = base.parent() else {
                     continue;
                 };
+                if let Some(name) = only {
+                    if !is_service_private_tmp(name) {
+                        push(parent.join(name), root, false);
+                    }
+                    continue;
+                }
+                if left_out(parent) {
+                    continue;
+                }
                 let Ok(entries) = std::fs::read_dir(parent) else {
                     continue;
                 };
@@ -373,10 +423,10 @@ pub fn expand_catalog_roots(
                     .collect();
                 children.sort();
                 for child in children {
-                    push(child, root);
+                    push(child, root, false);
                 }
-            } else {
-                push(base, root);
+            } else if only.is_none_or(|name| base.file_name() == Some(name)) {
+                push(base, root, true);
             }
         }
     }
@@ -390,9 +440,10 @@ pub fn expand_catalog_roots(
 pub fn catalog_roots_for_mount(
     roots: &[CatalogRoot],
     homes: &[std::path::PathBuf],
+    left_out: impl Fn(&Path) -> bool,
     mount_device: u64,
 ) -> Vec<ExpandedCatalogRoot> {
-    expand_catalog_roots(roots, homes)
+    expand_catalog_roots(roots, homes, left_out)
         .into_iter()
         .filter(|root| device_of(&root.path) == Some(mount_device))
         .collect()
@@ -706,8 +757,8 @@ const fn str_starts_with(text: &str, prefix: &str) -> bool {
 #[cfg(test)]
 mod catalog_root_tests {
     use super::{
-        AgeThreshold, CATALOG_ROOTS, CatalogRoot, CleanupConfidence, catalog_roots_for_mount,
-        device_of, expand_catalog_roots, mount_records_reads, user_homes,
+        AgeThreshold, CATALOG_ROOTS, CatalogRoot, CleanupConfidence, catalog_root_at,
+        catalog_roots_for_mount, device_of, expand_catalog_roots, mount_records_reads, user_homes,
     };
     use std::fs;
     use std::path::Path;
@@ -734,7 +785,7 @@ mod catalog_root_tests {
     #[test]
     fn expansion_returns_only_existing_catalog_dirs_and_never_projects_or_toolchains() {
         let home = fixture_home();
-        let roots = expand_catalog_roots(CATALOG_ROOTS, &[home.path().to_path_buf()]);
+        let roots = expand_catalog_roots(CATALOG_ROOTS, &[home.path().to_path_buf()], |_| false);
         let paths: Vec<&Path> = roots.iter().map(|r| r.path.as_path()).collect();
 
         for expected in [
@@ -802,7 +853,7 @@ mod catalog_root_tests {
         let b = tempfile::tempdir().unwrap();
         fs::create_dir_all(b.path().join(".cache/deep/deeper")).unwrap();
         let homes = vec![a.path().to_path_buf(), b.path().to_path_buf()];
-        let roots = expand_catalog_roots(CATALOG_ROOTS, &homes);
+        let roots = expand_catalog_roots(CATALOG_ROOTS, &homes, |_| false);
         assert!(roots.iter().any(|r| r.path == a.path().join(".cache/pip")));
         assert!(roots.iter().any(|r| r.path == b.path().join(".cache/deep")));
         assert!(
@@ -834,7 +885,7 @@ mod catalog_root_tests {
             template: "$HOME/tmp/*",
             ..*rule
         };
-        let roots = expand_catalog_roots(&[rule], &[home.path().to_path_buf()]);
+        let roots = expand_catalog_roots(&[rule], &[home.path().to_path_buf()], |_| false);
         let names: Vec<_> = roots
             .iter()
             .filter_map(|root| root.path.file_name())
@@ -842,17 +893,73 @@ mod catalog_root_tests {
         assert_eq!(names, ["old-job", "systemd-build"]);
     }
 
+    /// `explain --why-not` asks for one directory: it must get the rule that
+    /// the search in all the homes gives, and none for a directory inside.
+    #[test]
+    fn one_directory_has_the_catalog_root_that_the_whole_search_finds() {
+        let home = fixture_home();
+        let homes = [home.path().canonicalize().unwrap()];
+        let found: Vec<_> = expand_catalog_roots(CATALOG_ROOTS, &homes, |_| false)
+            .into_iter()
+            .filter(|root| root.path.starts_with(&homes[0]))
+            .collect();
+        assert!(!found.is_empty());
+        let at = |path: &Path| catalog_root_at(CATALOG_ROOTS, &homes, |_| false, path);
+        for root in found {
+            let inside = root.path.join("inside");
+            fs::create_dir_all(&inside).unwrap();
+            let path = root.path.clone();
+            assert_eq!(at(&path), Some(root));
+            assert_eq!(at(&inside), None);
+        }
+        assert_eq!(at(Path::new("/")), None);
+
+        // The search in all the homes takes no link in a cache folder, so the
+        // folder that one leads to is no cache.
+        #[cfg(unix)]
+        {
+            let linked = homes[0].join("projects/linked");
+            fs::create_dir(&linked).unwrap();
+            std::os::unix::fs::symlink(&linked, homes[0].join(".cache/linked")).unwrap();
+            assert_eq!(at(&linked), None);
+        }
+    }
+
+    /// A `.cache` on a dead server hung every search. Whoever leaves a path out
+    /// must be asked about it before the disk is.
+    #[test]
+    fn a_catalog_path_that_is_left_out_is_not_searched() {
+        let home = fixture_home();
+        let homes = [home.path().canonicalize().unwrap()];
+        let pip = homes[0].join(".cache/pip");
+        let asked = std::cell::RefCell::new(Vec::new());
+        for (dead, others_stay) in [(".cache", false), (".cache/pip", true)] {
+            let dead = homes[0].join(dead);
+            let left_out = |path: &Path| {
+                asked.borrow_mut().push(path.to_path_buf());
+                path.starts_with(&dead)
+            };
+            let found = expand_catalog_roots(CATALOG_ROOTS, &homes, left_out);
+            assert!(!found.iter().any(|root| root.path.starts_with(&dead)));
+            let other = homes[0].join(".cache/go-build");
+            assert_eq!(found.iter().any(|root| root.path == other), others_stay);
+            assert_eq!(catalog_root_at(CATALOG_ROOTS, &homes, left_out, &pip), None);
+        }
+        // Reading a folder on that disk would hang already.
+        assert!(asked.borrow().contains(&homes[0].join(".cache")));
+    }
+
     #[test]
     fn mount_filter_keeps_only_roots_on_that_device() {
         let home = fixture_home();
         let device = device_of(home.path()).expect("device id");
-        let same = catalog_roots_for_mount(CATALOG_ROOTS, &[home.path().to_path_buf()], device);
-        assert!(!same.is_empty(), "fixture roots live on the home's device");
-        let other = catalog_roots_for_mount(
-            CATALOG_ROOTS,
-            &[home.path().to_path_buf()],
-            device.wrapping_add(1),
+        let homes = [home.path().to_path_buf()];
+        let on = |device| catalog_roots_for_mount(CATALOG_ROOTS, &homes, |_| false, device);
+        assert!(
+            !on(device).is_empty(),
+            "fixture roots live on the home's device"
         );
+        let other = on(device.wrapping_add(1));
         assert!(
             other.is_empty(),
             "roots on another device are never derived"
@@ -862,7 +969,7 @@ mod catalog_root_tests {
     #[test]
     fn user_homes_includes_the_current_home_and_only_existing_dirs() {
         let home = tempfile::tempdir().unwrap();
-        let homes = user_homes(home.path());
+        let homes = user_homes(home.path(), |_| false);
         assert_eq!(
             homes.first().map(std::path::PathBuf::as_path),
             Some(home.path())
@@ -870,10 +977,12 @@ mod catalog_root_tests {
         assert!(homes.iter().all(|h| h.is_dir()));
         assert!(!homes.iter().any(|h| h == Path::new("/")));
         assert!(
-            user_homes(Path::new("/nonexistent-home-xyz"))
+            user_homes(Path::new("/nonexistent-home-xyz"), |_| false)
                 .iter()
                 .all(|h| h.is_dir())
         );
+        let without = user_homes(home.path(), |asked| asked == home.path());
+        assert_eq!(without, homes[1..]);
     }
 
     #[test]

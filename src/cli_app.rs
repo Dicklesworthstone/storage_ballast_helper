@@ -35,12 +35,17 @@ use storage_ballast_helper::core::config::{
     Config, ConfigWriteTransaction, PathsConfig, ScannerEngineMode, sacred_config_path_for,
     update_sacred_config,
 };
+use storage_ballast_helper::daemon::coverage::{
+    all_mounts, ask, catalog_homes, catalog_roots_on_device, is_kernel_pseudo_fs, may_never_answer,
+    on_silent_disk,
+};
 use storage_ballast_helper::daemon::loop_main::{
     CATALOG_AGE_CHECK_BUDGET, DaemonArgs as RuntimeDaemonArgs, MonitoringDaemon, ProbedCatalogRoot,
-    catalog_tree_age, mildest_deletion_level, probe_catalog_root, quarantine_path_hold,
+    catalog_tree_age, literal_prefix, mildest_deletion_level, probe_catalog_root,
+    quarantine_path_hold,
 };
 use storage_ballast_helper::daemon::mount_controller::{
-    IdleReason, MountStateRecord, ReclaimCapability,
+    IdleReason, MountStateRecord, ReclaimCapability, SurfaceKind,
 };
 use storage_ballast_helper::daemon::policy::{ActiveMode, BehaviorDispatchTable, disk_label};
 use storage_ballast_helper::daemon::process_io_history::ProcessIoHistory;
@@ -67,7 +72,8 @@ use storage_ballast_helper::monitor::inode_pressure::{
 use storage_ballast_helper::monitor::pid::{PressureLevel, classify_level};
 use storage_ballast_helper::platform::cleanup_catalog::ExpandedCatalogRoot;
 use storage_ballast_helper::platform::pal::{
-    BlockDeviceInfo, FsStats, InodeStats, MemoryInfo, Platform, ServiceManager, detect_platform,
+    BlockDeviceInfo, FsStats, InodeStats, MemoryInfo, MountPoint, Platform, ServiceManager,
+    detect_platform,
 };
 use storage_ballast_helper::platform::quota::{
     TMPFS_QUOTA_FRESHNESS_SECS, TmpfsQuotaMount, TmpfsQuotaReport, TmpfsQuotaState, quota_level,
@@ -2213,6 +2219,9 @@ struct WhyNotReport {
     verdict: String,
     protection: Option<String>,
     excluded: bool,
+    /// What catalog cleanup would do, for a folder the catalog names.
+    catalog: Option<String>,
+    folder_use: FolderUse,
     scanner_note: Option<String>,
     trace: Option<ScanTrace>,
     preflight: Option<std::result::Result<(), &'static str>>,
@@ -2232,7 +2241,18 @@ fn run_explain_why_not(
     let path = path
         .canonicalize()
         .map_err(|e| CliError::User(format!("{}: {e}", path.display())))?;
-    let report = why_not_report(config, &path, counterfactual)?;
+    let mut report = why_not_report(config, &path, counterfactual)?;
+    if let Some(catalog) = explain_catalog_root(config, &path)? {
+        let mut answer = catalog.describe(&report.folder_use);
+        if catalog.scans != CatalogScans::Run {
+            answer = format!("{answer}; catalog scans: {}", catalog.scans.text());
+        }
+        // Where they do not run, only the scanner can take the folder.
+        if !matches!(catalog.scans, CatalogScans::NotHere(_)) {
+            report.verdict.clone_from(&answer);
+        }
+        report.catalog = Some(answer);
+    }
     match output_mode(cli) {
         OutputMode::Json => write_json_line(&why_not_json(&report, level))?,
         OutputMode::Human => print!("{}", format_why_not(&report, level)),
@@ -2816,6 +2836,8 @@ fn why_not_report(
         verdict: String::new(),
         protection: protection_reason.clone(),
         excluded,
+        catalog: None,
+        folder_use: FolderUse::Unknown,
         scanner_note: None,
         trace: None,
         preflight: None,
@@ -2889,6 +2911,15 @@ fn why_not_report(
         candidate.classification.category,
     );
     candidate.active_references = active_references;
+    // Without anything found there may still be a reason: a sweep that could
+    // not see every process, as for anybody but root.
+    let reason = candidate.active_references.safe_reclaim_reason();
+    report.folder_use = match reason.map(Cow::into_owned) {
+        Some(reason) if candidate.active_references.is_in_use() => FolderUse::Found(reason),
+        _ if candidate.is_open => FolderUse::Found("a process has a file in it open".to_string()),
+        None if active_reference_checked => FolderUse::Unused,
+        _ => FolderUse::Unknown,
+    };
 
     let sacred_paths = active_sacred_paths(config)?;
     let (observation, sacred_overlaps) = score_candidate_with_deferred_sacred_check(
@@ -2924,10 +2955,14 @@ fn why_not_report(
         },
         None,
     );
-    let preflight = executor
-        .explain_preflight(&score, Some(&open_set))
-        .map_err(storage_ballast_helper::scanner::deletion::SkipReason::as_str);
-    report.preflight = Some(preflight);
+    let preflight = executor.explain_preflight(&score, Some(&open_set));
+    report.preflight = Some(preflight.map_err(SkipReason::as_str));
+    // The preflight turns away what the score keeps too, without saying why.
+    let kept_by_score =
+        score.total_score < min_score || score.decision.action != DecisionAction::Delete;
+    let refusal = preflight.err().filter(|reason| {
+        !(kept_by_score && matches!(reason, SkipReason::Vetoed | SkipReason::BelowThreshold))
+    });
 
     if with_counterfactuals {
         report.counterfactuals = explain_counterfactuals(&engine, &candidate, &score);
@@ -2943,8 +2978,12 @@ fn why_not_report(
             "vetoed by scoring: {}",
             score.veto_reason.as_deref().unwrap_or("unspecified")
         )
-    } else if let Some(Err(reason)) = &report.preflight {
-        format!("refused by the deletion preflight: {reason}")
+    } else if let Some(reason) = refusal {
+        format!(
+            "refused by the deletion preflight: {} ({})",
+            reason.as_str(),
+            reason.explanation()
+        )
     } else if score.total_score < min_score {
         format!(
             "score {:.2} is below scoring.min_score {min_score:.2}",
@@ -3142,6 +3181,7 @@ fn why_not_json(
         "verdict": report.verdict,
         "protection": report.protection,
         "excluded": report.excluded,
+        "catalog": report.catalog,
         "scanner_note": report.scanner_note,
         "trace": trace,
         "preflight": preflight,
@@ -3176,6 +3216,9 @@ fn format_why_not(
             "no"
         }
     );
+    if let Some(catalog) = &report.catalog {
+        let _ = writeln!(out, "  catalog:    {catalog}");
+    }
     if let Some(note) = &report.scanner_note {
         let _ = writeln!(out, "  scanner:    {note}");
         return out;
@@ -6102,8 +6145,10 @@ fn installed_service_scope_check(
         }
     };
     let catalog = if config.scanner.catalog_roots_on_pressured_device {
-        let homes = cleanup_catalog::user_homes(&platform.user_home());
-        cleanup_catalog::expand_catalog_roots(cleanup_catalog::CATALOG_ROOTS, &homes)
+        let mounts = all_mounts(platform);
+        let homes = catalog_homes(platform, &mounts);
+        let left_out = |path: &Path| on_silent_disk(path, &mounts);
+        cleanup_catalog::expand_catalog_roots(cleanup_catalog::CATALOG_ROOTS, &homes, left_out)
             .into_iter()
             .map(|root| root.path)
             .collect()
@@ -7460,7 +7505,7 @@ fn collect_blame_report_at(
     let processes = platform
         .process_list()
         .map_err(|error| CliError::Runtime(error.to_string()))?;
-    let open_file_roots = canonical_blame_roots(config);
+    let open_file_roots = canonical_scan_roots(config);
     let (open_files_by_pid, open_file_error_count) =
         collect_blame_open_files(platform, &open_file_roots);
     let mut io_error_count = 0;
@@ -7551,12 +7596,22 @@ fn blame_recent_totals(
     (0, 0)
 }
 
-fn canonical_blame_roots(config: &Config) -> Vec<PathBuf> {
+/// The scan roots that are there. One whose disk gives no answer gets a word:
+/// what is reported would read as that of all.
+fn canonical_scan_roots(config: &Config) -> Vec<PathBuf> {
     config
         .scanner
         .root_paths
         .iter()
-        .filter_map(|path| path.canonicalize().ok())
+        .filter_map(|path| {
+            let found = ask(path, Path::canonicalize);
+            if let Err(error) = &found
+                && error.kind() == io::ErrorKind::TimedOut
+            {
+                eprintln!("Warning: {} is left out: {error}", path.display());
+            }
+            found.ok()
+        })
         .collect()
 }
 
@@ -10694,9 +10749,7 @@ fn logging_placement_doctor_check(
     let level = read_live_daemon_state(&config.paths.state_file, chrono::Utc::now(), None)
         .ok()
         .and_then(|state| {
-            let records: Vec<MountStateRecord> =
-                serde_json::from_value(state.get("mount_controllers").cloned()?).ok()?;
-            records
+            daemon_mount_records(Some(&state))
                 .into_iter()
                 .find(|record| record.mount == placement.device)
                 .map(|record| record.level)
@@ -10902,7 +10955,7 @@ fn quarantine_folders(config: &Config) -> Vec<PathBuf> {
     for known in quarantine::registered(&config.paths.state_file) {
         if let Some(base) = known.base()
             && !folders.iter().any(|folder| {
-                folder == base || folder.canonicalize().is_ok_and(|real| real == base)
+                folder == base || ask(folder, Path::canonicalize).is_ok_and(|real| real == base)
             })
         {
             folders.push(base.to_path_buf());
@@ -10929,7 +10982,7 @@ fn watched_folders(config: &Config) -> Vec<PathBuf> {
         .scanner
         .root_paths
         .iter()
-        .flat_map(|root| [Some(root.clone()), root.canonicalize().ok()])
+        .flat_map(|root| [Some(root.clone()), ask(root, Path::canonicalize).ok()])
         .flatten()
         .collect()
 }
@@ -12864,15 +12917,6 @@ fn collect_sacred_status_report(config: &Config) -> Result<SacredStatusReport, C
     })
 }
 
-fn canonical_scan_roots(config: &Config) -> Vec<PathBuf> {
-    config
-        .scanner
-        .root_paths
-        .iter()
-        .filter_map(|path| path.canonicalize().ok())
-        .collect()
-}
-
 fn active_sacred_paths(
     config: &Config,
 ) -> Result<Vec<storage_ballast_helper::platform::types::SacredPath>, CliError> {
@@ -13598,9 +13642,7 @@ fn render_status(
         .mount_points()
         .map_err(|e| CliError::Runtime(e.to_string()))?
         .into_iter()
-        .filter(|mount| {
-            !storage_ballast_helper::daemon::coverage::is_kernel_pseudo_fs(&mount.fs_type)
-        })
+        .filter(|mount| !is_kernel_pseudo_fs(&mount.fs_type))
         .collect();
 
     // Liveness: the daemon's exclusive lock next to state.json is
@@ -13741,9 +13783,26 @@ fn render_status(
     let (mounts, mut not_asked): (Vec<_>, Vec<_>) = mounts
         .into_iter()
         .partition(|mount| status_asks_mount(mount, &config.scanner.root_paths, &unreadable_roots));
-    not_asked.extend(platform.network_mounts().into_iter().filter(|mount| {
-        !storage_ballast_helper::daemon::coverage::is_kernel_pseudo_fs(&mount.fs_type)
-    }));
+    not_asked.extend(
+        platform
+            .network_mounts()
+            .into_iter()
+            .filter(|mount| !is_kernel_pseudo_fs(&mount.fs_type)),
+    );
+    let disks = FsStatsCollector::new(std::sync::Arc::clone(&platform), Duration::ZERO);
+    let table = all_mounts(platform.as_ref());
+    let records = daemon_mount_records(live_reserve_state.as_ref());
+    let unwatched = |mount: &MountPoint, level: &str| {
+        ram_disk_without_scan_root(
+            mount,
+            level,
+            &config.scanner,
+            &unreadable_roots,
+            &records,
+            &table,
+            &disks,
+        )
+    };
     // Inode limits also apply to tmpfs. Keep their counters explicit and
     // combine their pressure with byte and quota evidence in the main table.
     let inode_mounts: Vec<_> = mounts
@@ -13835,6 +13894,7 @@ fn render_status(
             let mut overall_level = "green";
             let mut snapshot_warnings = Vec::new();
             let mut purgeable_notices = Vec::new();
+            let mut not_scanned = Vec::new();
             for mount in &mounts {
                 let Ok(capacity) = platform.capacity(&mount.path) else {
                     continue;
@@ -13864,6 +13924,9 @@ fn render_status(
                 if let Some(notice) = purgeable_storage_notice(&capacity) {
                     purgeable_notices.push(notice);
                 }
+                if unwatched(mount, level) {
+                    not_scanned.push(mount.path.display().to_string());
+                }
 
                 let ram_note = if platform.is_ram_backed(&mount.path).unwrap_or(false) {
                     " (tmpfs)"
@@ -13878,6 +13941,12 @@ fn render_status(
                     format_bytes(capacity.available_bytes),
                     free_pct,
                     level.to_uppercase(),
+                );
+            }
+            if !not_scanned.is_empty() {
+                println!(
+                    "  sbh frees nothing on {}: no scanner.root_paths directory is there.",
+                    not_scanned.join(", ")
                 );
             }
 
@@ -14312,6 +14381,9 @@ fn render_status(
                 }
 
                 let mut mount_payload = status_mount_json(&capacity, level, free_pct);
+                if unwatched(mount, level) {
+                    mount_payload["idle_reason"] = json!(IdleReason::NoSurface.as_str());
+                }
                 if let Some(quota) = quota.filter(|quota| quota.pressured()) {
                     mount_payload["quota_pressure"] = quota_mount_status_json(quota);
                     mount_payload["filesystem_level"] = json!(byte_level);
@@ -15163,7 +15235,7 @@ fn status_asks_mount(
     unreadable: &[UnreadableRoot],
 ) -> bool {
     let on_mount = |path: &Path| path.starts_with(&mount.path);
-    !storage_ballast_helper::daemon::coverage::may_never_answer(&mount.fs_type)
+    !may_never_answer(&mount.fs_type)
         || (roots.iter().any(|root| on_mount(root))
             && !unreadable
                 .iter()
@@ -15199,6 +15271,55 @@ fn status_mount_pressure<'a>(
         return None;
     }
     Some((byte_level, level))
+}
+
+/// What the running daemon last wrote in `state` about each mount it measures.
+fn daemon_mount_records(state: Option<&Value>) -> Vec<MountStateRecord> {
+    state
+        .and_then(|state| state.get("mount_controllers"))
+        .and_then(|records| serde_json::from_value(records.clone()).ok())
+        .unwrap_or_default()
+}
+
+/// Whether a RAM disk is short of something while every folder that sbh cleans
+/// is known to be on another disk, and the daemon's `records` name nothing that
+/// it could clean there either. The daemon's alert says the same.
+fn ram_disk_without_scan_root(
+    mount: &MountPoint,
+    level: &str,
+    scanner: &storage_ballast_helper::core::config::ScannerConfig,
+    unreadable: &[UnreadableRoot],
+    records: &[MountStateRecord],
+    mounts: &[MountPoint],
+    disks: &FsStatsCollector,
+) -> bool {
+    let elsewhere = |root: &Path| {
+        // A disk that may never answer is not this one, and is not asked. A
+        // folder that the daemon cannot read may hang whoever asks it, too.
+        on_silent_disk(root, mounts)
+            || (!unreadable
+                .iter()
+                .any(|known| Path::new(&known.path) == root)
+                && (matches!(root.try_exists(), Ok(false))
+                    || matches!(disks.on_one_disk(&mount.path, root), Ok(false))))
+    };
+    let daemon_cleans = |record: &MountStateRecord| {
+        Path::new(&record.mount) == mount.path && record.surface != SurfaceKind::None
+    };
+    mount.is_ram_backed
+        && pressure_severity(level) > 0
+        && !records.iter().any(daemon_cleans)
+        && !scanner.cross_devices
+        && scanner
+            .root_paths
+            .iter()
+            .chain(&scanner.rch_staging_bases)
+            .all(|root| elsewhere(root))
+        // These may be patterns, and a match can be on any disk further down.
+        && scanner.target_only_roots.iter().all(|pattern| {
+            let above = literal_prefix(pattern);
+            !mount.path.starts_with(&above) && elsewhere(&above)
+        })
 }
 
 fn quota_mount_status_json(mount: &TmpfsQuotaMount) -> Value {
@@ -16877,44 +16998,376 @@ fn current_process_cpu_micros() -> Option<u64> {
     )
 }
 
-/// The mildest pressure level at which a catalog pass deletes this root, or
-/// why no level does.
+/// What it takes to tell what the daemon would do with a catalog root.
 ///
-/// It scores at full urgency, so the answer is the earliest the root can go;
-/// at lower urgency scoring may still hold it.
-fn catalog_root_verdict(
-    root: &ExpandedCatalogRoot,
-    probed: &ProbedCatalogRoot,
-    config: &Config,
-    table: &BehaviorDispatchTable,
+/// It leaves out what only the daemon knows: which processes use the root, its
+/// pauses after a deletion that turned out to be wrong, and whether its unit
+/// lets it write there.
+struct CatalogPreview {
+    table: BehaviorDispatchTable,
+    engine: ScoringEngine,
+    min_score: f64,
+    rails: CatalogRails,
+    mounts: Vec<MountPoint>,
     now: SystemTime,
-) -> Result<&'static str, String> {
-    use storage_ballast_helper::scanner::scoring::DecisionAction;
+}
 
-    if probed.idle < root.min_age {
-        return Err("min idle not reached".to_string());
+impl CatalogPreview {
+    fn new(config: &Config, mounts: Vec<MountPoint>, now: SystemTime) -> Result<Self, CliError> {
+        let mut engine =
+            ScoringEngine::from_config(&config.scoring, config.scanner.min_file_age_minutes);
+        apply_ledger_scoring_history(config, &mut engine);
+        Ok(Self {
+            table: BehaviorDispatchTable::from_config(&config.behavior)
+                .map_err(|e| CliError::Runtime(format!("behavior config: {e}")))?,
+            engine,
+            min_score: config.scoring.min_score,
+            rails: CatalogRails::new(config, &mounts)?,
+            mounts,
+            now,
+        })
     }
-    let engine = ScoringEngine::from_config(&config.scoring, config.scanner.min_file_age_minutes);
-    let (_, score, _) = nominate_cli_entry(
-        &probed.entry,
-        &ArtifactPatternRegistry::default(),
-        &engine,
-        now,
-        1.0,
-        config.scoring.min_score,
-    )
-    .ok_or("not a cleanup candidate")?;
-    if score.vetoed {
-        return Err(score
-            .veto_reason
-            .map_or_else(|| "vetoed".to_string(), std::borrow::Cow::into_owned));
+
+    /// What the daemon would do with `root` on a disk where it cleans by the
+    /// catalog: the mildest level that can delete it, or what keeps it. `None`
+    /// when the folder is gone, and no size and age for one that nobody may
+    /// look into.
+    fn answer(
+        &mut self,
+        root: &ExpandedCatalogRoot,
+    ) -> Option<(Option<ProbedCatalogRoot>, Result<&'static str, String>)> {
+        // First of all: looking into the folder would ask that disk, and one
+        // on a dead server never answers.
+        let real = root.path.canonicalize().ok()?;
+        if self
+            .mounts
+            .iter()
+            .any(|mount| mount.path.starts_with(&real))
+        {
+            let reason = SkipReason::MountInside.explanation();
+            return Some((None, Err(reason.to_string())));
+        }
+        let probed = probe_catalog_root(root, self.now)?;
+        // The daemon can look into it, so nothing here says what it would do.
+        let closed = std::fs::read_dir(&root.path)
+            .is_err_and(|error| error.kind() == io::ErrorKind::PermissionDenied);
+        if closed {
+            let reason = "this user may not look into it, so ask as root";
+            return Some((Some(probed), Err(reason.to_string())));
+        }
+        let verdict = self.score(root, &probed).and_then(|(level, score)| {
+            self.rails.check(&score)?;
+            whole_root_is_old(root, self.now)?;
+            Ok(level)
+        });
+        Some((Some(probed), verdict))
     }
-    if score.decision.action != DecisionAction::Delete {
-        return Err("scoring keeps it".to_string());
+
+    /// The mildest pressure level at which a catalog pass can delete this
+    /// root, or why no level does.
+    ///
+    /// It scores at full urgency, so the answer is the earliest the root can
+    /// go; at lower urgency scoring may still hold it.
+    fn score(
+        &self,
+        root: &ExpandedCatalogRoot,
+        probed: &ProbedCatalogRoot,
+    ) -> Result<(&'static str, CandidacyScore), String> {
+        use storage_ballast_helper::scanner::scoring::DecisionAction;
+
+        if probed.idle < root.min_age {
+            return Err("min idle not reached".to_string());
+        }
+        let (_, score, _) = nominate_cli_entry(
+            &probed.entry,
+            &ArtifactPatternRegistry::default(),
+            &self.engine,
+            self.now,
+            1.0,
+            self.min_score,
+        )
+        .ok_or("not a cleanup candidate")?;
+        if score.vetoed {
+            return Err(score
+                .veto_reason
+                .map_or_else(|| "vetoed".to_string(), std::borrow::Cow::into_owned));
+        }
+        if score.decision.action != DecisionAction::Delete {
+            return Err("scoring keeps it".to_string());
+        }
+        if score.size_bytes == 0 {
+            return Err("deleting it frees no space".to_string());
+        }
+        let level = mildest_deletion_level(&self.table, score.decision.certainty)
+            .map(disk_label)
+            .ok_or("the behavior matrix never deletes it")?;
+        Ok((level, WalkScore::new(score, &probed.entry).into_score()))
     }
-    mildest_deletion_level(table, score.decision.certainty)
-        .map(disk_label)
-        .ok_or_else(|| "the behavior matrix never deletes it".to_string())
+}
+
+/// What a deletion asks of a catalog root beyond its score. A folder it
+/// refuses is one that nobody should take off the preview by hand either.
+struct CatalogRails {
+    protection: ProtectionRegistry,
+    excluded_paths: Vec<PathBuf>,
+    /// Exclusions and protected paths on disks that may never answer, and the
+    /// setting each is from. Resolving one would hang the preview, so they are
+    /// compared by name.
+    silent: Vec<(PathBuf, &'static str)>,
+    sacred_paths: Vec<storage_ballast_helper::platform::types::SacredPath>,
+    executor: DeletionExecutor,
+}
+
+impl CatalogRails {
+    fn new(config: &Config, mounts: &[MountPoint]) -> Result<Self, CliError> {
+        let mut silent = Vec::new();
+        // As it is written, and with the links before that disk followed.
+        let mut answers = |path: PathBuf, setting| {
+            let dead = on_silent_disk(&path, mounts);
+            if dead {
+                let resolved = path.ancestors().find_map(|above| {
+                    let below = path.strip_prefix(above).ok()?;
+                    let known = !on_silent_disk(above, mounts);
+                    known
+                        .then(|| above.canonicalize().ok())?
+                        .map(|above| above.join(below))
+                });
+                silent.extend(resolved.map(|path| (path, setting)));
+                silent.push((path, setting));
+            }
+            !dead
+        };
+        let mut asked = config.clone();
+        let scanner = &mut asked.scanner;
+        scanner
+            .excluded_paths
+            .retain(|path| answers(path.clone(), "scanner.excluded_paths"));
+        scanner.protected_paths.retain(|pattern| {
+            let start = literal_prefix(Path::new(pattern.trim()));
+            answers(start, "scanner.protected_paths")
+        });
+        let sacred_paths = active_sacred_paths(&asked)?;
+        let patterns = &asked.scanner.protected_paths;
+        let excluded_paths = asked.scanner.excluded_paths.clone();
+        Ok(Self {
+            protection: ProtectionRegistry::new(
+                (!patterns.is_empty()).then_some(patterns.as_slice()),
+            )
+            .map_err(|e| CliError::Runtime(e.to_string()))?,
+            excluded_paths: excluded_paths.clone(),
+            silent,
+            sacred_paths: sacred_paths.clone(),
+            executor: DeletionExecutor::new(
+                DeletionConfig {
+                    min_score: config.scoring.min_score,
+                    sacred_paths,
+                    excluded_paths,
+                    ..Default::default()
+                },
+                None,
+            ),
+        })
+    }
+
+    /// The first thing that keeps this root. The executor has the last word;
+    /// the checks before it are its own, asked here for what exactly it found.
+    fn check(&mut self, score: &CandidacyScore) -> Result<(), String> {
+        let path = &score.path;
+        let resolved = storage_ballast_helper::core::paths::resolve_absolute_path(path);
+        let by_name = |other: &Path| {
+            [path, &resolved]
+                .iter()
+                .any(|path| other.starts_with(path) || path.starts_with(other))
+        };
+        if let Some((_, setting)) = self.silent.iter().find(|(other, _)| by_name(other)) {
+            return Err(format!("overlaps {setting}"));
+        }
+        self.protection
+            .discover_ancestor_markers(path)
+            .map_err(|e| unread(&format!("its protection markers could not be checked: {e}")))?;
+        if let Some(reason) = self.protection.protection_reason(path) {
+            return Err(reason);
+        }
+        if protection::path_overlaps_exclusion(path, &self.excluded_paths) {
+            return Err("overlaps scanner.excluded_paths".to_string());
+        }
+        let overlaps = protection::find_sacred_overlaps(path, &self.sacred_paths)
+            .map_err(|e| unread(&format!("its contents could not be checked: {e}")))?;
+        if let Some(overlap) = overlaps.first() {
+            return Err(overlap.summary());
+        }
+        self.executor
+            .explain_contents(score)
+            .map_err(|reason| match reason {
+                SkipReason::ContainmentIncomplete => unread(reason.explanation()),
+                _ => reason.explanation().to_string(),
+            })
+    }
+}
+
+/// `reason`, for something that could not be read. A daemon that runs as root
+/// can read more than another user, so its answer may be a different one.
+fn unread(reason: &str) -> String {
+    if running_as_root() {
+        reason.to_string()
+    } else {
+        format!("{reason}; ask as root")
+    }
+}
+
+/// What catalog cleanup would do with one folder.
+struct CatalogAnswer {
+    rule: &'static str,
+    verdict: Result<&'static str, String>,
+    scans: CatalogScans,
+}
+
+/// Whether the daemon cleans by the catalog on one disk.
+#[derive(Debug, PartialEq, Eq)]
+enum CatalogScans {
+    Run,
+    /// It does not, and this says why.
+    NotHere(String),
+    /// Only a running daemon could say so.
+    Unknown,
+}
+
+impl CatalogScans {
+    fn text(&self) -> &str {
+        match self {
+            Self::Run => "enabled",
+            Self::NotHere(reason) => reason,
+            Self::Unknown => "unknown here, since no running daemon says which disks it measures",
+        }
+    }
+}
+
+/// Whether a process needs a folder, as far as this user can see.
+enum FolderUse {
+    /// One does, and this is what it does there.
+    Found(String),
+    /// None was found, but not every process could be looked at.
+    Unknown,
+    Unused,
+}
+
+impl CatalogAnswer {
+    fn describe(&self, folder_use: &FolderUse) -> String {
+        let rule = self.rule;
+        match (&self.verdict, folder_use) {
+            (Err(reason), _) => format!("catalog rule {rule} keeps it: {reason}"),
+            (Ok(_), FolderUse::Found(what)) => {
+                format!("catalog rule {rule} keeps it for now: {what}")
+            }
+            (Ok(level), FolderUse::Unused) => {
+                format!("catalog rule {rule} can delete it from {level} on")
+            }
+            (Ok(level), FolderUse::Unknown) => format!(
+                "catalog rule {rule} can delete it from {level} on, unless a process uses it \
+                 that this check could not see"
+            ),
+        }
+    }
+}
+
+/// What catalog cleanup would do with `path`; `None` for a folder the catalog
+/// does not name. The scanner's patterns do not know these folders, so scoring
+/// calls them "unknown".
+fn explain_catalog_root(config: &Config, path: &Path) -> Result<Option<CatalogAnswer>, CliError> {
+    use storage_ballast_helper::platform::cleanup_catalog::{CATALOG_ROOTS, catalog_root_at};
+
+    let platform = detect_platform().map_err(|e| CliError::Runtime(e.to_string()))?;
+    let mounts = all_mounts(platform.as_ref());
+    let homes = catalog_homes(platform.as_ref(), &mounts);
+    let left_out = |path: &Path| on_silent_disk(path, &mounts);
+    let Some(root) = catalog_root_at(CATALOG_ROOTS, &homes, left_out, path) else {
+        return Ok(None);
+    };
+    let (_, scans) = catalog_scans_on_disk_of(config, &platform, &mounts, path);
+    let mut preview = CatalogPreview::new(config, mounts, SystemTime::now())?;
+    Ok(preview.answer(&root).map(|(_, verdict)| CatalogAnswer {
+        rule: root.rule,
+        verdict,
+        scans,
+    }))
+}
+
+/// The scan roots on the disk of `path`, and whether catalog scans run there.
+/// Which disks the daemon measures and what it may do on them depends on more
+/// than the configuration, so this asks the running one.
+fn catalog_scans_on_disk_of(
+    config: &Config,
+    platform: &std::sync::Arc<dyn Platform>,
+    mounts: &[MountPoint],
+    path: &Path,
+) -> (Vec<String>, CatalogScans) {
+    use storage_ballast_helper::platform::cleanup_catalog::device_of;
+
+    let disks = FsStatsCollector::new(std::sync::Arc::clone(platform), Duration::ZERO);
+    // A folder on a disk that may never answer is not asked: it is not here.
+    let scan_roots: Vec<_> = config
+        .scanner
+        .root_paths
+        .iter()
+        .filter(|root| {
+            !on_silent_disk(root, mounts) && matches!(disks.on_one_disk(path, root), Ok(true))
+        })
+        .map(|root| root.to_string_lossy().into_owned())
+        .collect();
+    let state = read_live_daemon_state(&config.paths.state_file, chrono::Utc::now(), None).ok();
+    // The daemon takes only catalog roots with the device number of a mount
+    // it measures. Btrfs gives each subvolume one of its own.
+    let device = device_of(path);
+    let scans = catalog_scans(
+        config.scanner.catalog_roots_on_pressured_device,
+        &scan_roots,
+        state.as_ref(),
+        |mount| device.is_some() && !on_silent_disk(mount, mounts) && device_of(mount) == device,
+    );
+    (scan_roots, scans)
+}
+
+/// Whether catalog scans run on a disk, going by what the running daemon last
+/// wrote in `state` about the mounts that are `here`.
+fn catalog_scans(
+    enabled: bool,
+    scan_roots: &[String],
+    state: Option<&Value>,
+    here: impl Fn(&Path) -> bool,
+) -> CatalogScans {
+    if !enabled {
+        let reason = "disabled by scanner.catalog_roots_on_pressured_device";
+        return CatalogScans::NotHere(reason.to_string());
+    }
+    let records = daemon_mount_records(state);
+    let surfaces: Vec<_> = records
+        .iter()
+        .filter(|record| here(Path::new(&record.mount)))
+        .map(|record| record.surface)
+        .collect();
+    if surfaces.contains(&SurfaceKind::Catalog) {
+        return CatalogScans::Run;
+    }
+    if !scan_roots.is_empty() {
+        return CatalogScans::NotHere(format!(
+            "not run here, since scanner.root_paths has {} on this disk",
+            scan_roots.join(", ")
+        ));
+    }
+    let reason = if surfaces.contains(&SurfaceKind::Configured) {
+        "not run here, since the daemon has a scan root on this disk"
+    } else if surfaces.contains(&SurfaceKind::CrossDevice) {
+        "not run here, since scans of scanner.root_paths go to this disk too"
+    } else if !surfaces.is_empty() {
+        "not run here now: the daemon reports no catalog cleanup for this disk"
+    } else if records.is_empty() || state.is_some_and(reserve_discovery_pending) {
+        // It writes no records before its first look at the disks, and the
+        // ones it measures for their ballast come later still.
+        return CatalogScans::Unknown;
+    } else {
+        "not run here, since the daemon does not measure this disk"
+    };
+    CatalogScans::NotHere(reason.to_string())
 }
 
 /// The daemon reads all of a root before it deletes it, and so does the
@@ -16930,14 +17383,14 @@ fn whole_root_is_old(root: &ExpandedCatalogRoot, now: SystemTime) -> Result<(), 
     ) {
         TreeAge::Old => Ok(()),
         TreeAge::Changed => Err("a file in it was used more recently".to_string()),
-        TreeAge::Unknown => Err("not all of it could be read in time".to_string()),
+        TreeAge::Unknown => Err(unread("not all of it could be read in time")),
     }
 }
 
 #[allow(clippy::too_many_lines)]
-/// `sbh scan --catalog [MOUNT]`: the same derivation, probe and scoring the
-/// daemon runs for a pressured device with no configured root, so an operator
-/// can see which caches it would delete there, and from which pressure level.
+/// `sbh scan --catalog [MOUNT]`: the derivation, probe, scoring and refusals of
+/// the daemon for a pressured device with no configured root, so an operator
+/// can see which caches it can delete there, and from which pressure level.
 /// Nothing is deleted.
 fn render_catalog_preview(cli: &Cli, config: &Config, mount: &Path) -> Result<(), CliError> {
     use storage_ballast_helper::platform::cleanup_catalog;
@@ -16947,11 +17400,21 @@ fn render_catalog_preview(cli: &Cli, config: &Config, mount: &Path) -> Result<()
         rule: &'static str,
         confidence: &'static str,
         min_age_hours: u64,
-        allocated_bytes: u64,
-        size_complete: bool,
-        idle_secs: u64,
-        eligible: bool,
+        /// `None` when nobody looked into it.
+        probed: Option<ProbedCatalogRoot>,
         verdict: Result<&'static str, String>,
+    }
+    impl Row {
+        fn size(&self) -> Option<u64> {
+            let probed = self.probed.as_ref()?;
+            Some(probed.entry.metadata.content_size_bytes)
+        }
+        fn size_complete(&self) -> Option<bool> {
+            self.probed.as_ref().map(|probed| probed.complete)
+        }
+        fn idle_secs(&self) -> Option<u64> {
+            self.probed.as_ref().map(|probed| probed.idle.as_secs())
+        }
     }
 
     let platform = detect_platform().map_err(|e| CliError::Runtime(e.to_string()))?;
@@ -16964,38 +17427,23 @@ fn render_catalog_preview(cli: &Cli, config: &Config, mount: &Path) -> Result<()
             mount.display()
         )));
     };
-    let homes = cleanup_catalog::user_homes(&platform.user_home());
-    let roots =
-        cleanup_catalog::catalog_roots_for_mount(cleanup_catalog::CATALOG_ROOTS, &homes, device);
-    let table = BehaviorDispatchTable::from_config(&config.behavior)
-        .map_err(|e| CliError::Runtime(format!("behavior config: {e}")))?;
+    let mounts = all_mounts(platform.as_ref());
+    let homes = catalog_homes(platform.as_ref(), &mounts);
+    let roots = catalog_roots_on_device(platform.as_ref(), device);
     let records_reads = cleanup_catalog::mount_records_reads(&mount);
-    // The daemon cleans these caches only on a disk that has no scan root.
-    let disks = FsStatsCollector::new(std::sync::Arc::clone(&platform), Duration::ZERO);
-    let scan_roots: Vec<String> = config
-        .scanner
-        .root_paths
-        .iter()
-        .filter(|root| disks.on_one_disk(&mount, root).unwrap_or(false))
-        .map(|root| root.to_string_lossy().into_owned())
-        .collect();
-    let now = SystemTime::now();
+    let (scan_roots, scans) = catalog_scans_on_disk_of(config, &platform, &mounts, &mount);
+    let mut preview = CatalogPreview::new(config, mounts, SystemTime::now())?;
 
     let rows: Vec<Row> = roots
         .iter()
         .filter_map(|root| {
-            let probed = probe_catalog_root(root, now)?;
-            let verdict = catalog_root_verdict(root, &probed, config, &table, now)
-                .and_then(|level| whole_root_is_old(root, now).map(|()| level));
+            let (probed, verdict) = preview.answer(root)?;
             Some(Row {
                 path: root.path.clone(),
                 rule: root.rule,
                 confidence: root.confidence.label(),
                 min_age_hours: root.min_age.as_secs() / 3600,
-                allocated_bytes: probed.entry.metadata.content_size_bytes,
-                size_complete: probed.complete,
-                idle_secs: probed.idle.as_secs(),
-                eligible: probed.idle >= root.min_age,
+                probed,
                 verdict,
             })
         })
@@ -17007,16 +17455,7 @@ fn render_catalog_preview(cli: &Cli, config: &Config, mount: &Path) -> Result<()
                 "Catalog roots on {} (device {device}), {} user home(s), catalog scans {}:",
                 mount.display(),
                 homes.len(),
-                if !config.scanner.catalog_roots_on_pressured_device {
-                    "disabled by scanner.catalog_roots_on_pressured_device".to_string()
-                } else if scan_roots.is_empty() {
-                    "enabled".to_string()
-                } else {
-                    format!(
-                        "not run here, since scanner.root_paths has {} on this disk",
-                        scan_roots.join(", ")
-                    )
-                }
+                scans.text()
             );
             if rows.is_empty() {
                 println!("  (none: no known-safe cache location exists on this device)");
@@ -17032,9 +17471,14 @@ fn render_catalog_preview(cli: &Cli, config: &Config, mount: &Path) -> Result<()
                         row.path.display(),
                         row.rule,
                         row.confidence,
-                        format_bytes(row.allocated_bytes),
-                        if row.size_complete { " " } else { "+" },
-                        row.idle_secs / 3600,
+                        row.size().map_or_else(|| "?".to_string(), format_bytes),
+                        if row.size_complete() == Some(false) {
+                            "+"
+                        } else {
+                            " "
+                        },
+                        row.idle_secs()
+                            .map_or_else(|| "?".to_string(), |secs| (secs / 3600).to_string()),
                         match &row.verdict {
                             Ok(level) => (*level).to_string(),
                             Err(reason) => format!("kept ({reason})"),
@@ -17044,9 +17488,8 @@ fn render_catalog_preview(cli: &Cli, config: &Config, mount: &Path) -> Result<()
                 println!(
                     "  A '+' after a size means the probe hit its budget and the tree is larger. \
                      'Deleted from' is the mildest pressure level at which the daemon can delete \
-                     the directory while the disk of {} has no scan root. Protection markers, open \
-                     files and sacred paths are checked again before each deletion.",
-                    mount.display()
+                     the directory, on a disk where catalog scans run. Everything is checked \
+                     again before a deletion, and whether a process uses the directory only then."
                 );
                 if !records_reads {
                     println!(
@@ -17064,6 +17507,7 @@ fn render_catalog_preview(cli: &Cli, config: &Config, mount: &Path) -> Result<()
                 "mount": mount.to_string_lossy(),
                 "device": device,
                 "enabled": config.scanner.catalog_roots_on_pressured_device,
+                "scans": scans.text(),
                 "scan_roots_on_disk": scan_roots,
                 "rescan_interval_secs": config.scanner.catalog_rescan_interval_secs,
                 "records_reads": records_reads,
@@ -17073,10 +17517,9 @@ fn render_catalog_preview(cli: &Cli, config: &Config, mount: &Path) -> Result<()
                     "rule": row.rule,
                     "confidence": row.confidence,
                     "min_age_hours": row.min_age_hours,
-                    "allocated_bytes": row.allocated_bytes,
-                    "size_complete": row.size_complete,
-                    "idle_secs": row.idle_secs,
-                    "eligible": row.eligible,
+                    "allocated_bytes": row.size(),
+                    "size_complete": row.size_complete(),
+                    "idle_secs": row.idle_secs(),
                     "deleted_from_level": row.verdict.as_ref().ok(),
                     "kept_because": row.verdict.as_ref().err(),
                 })).collect::<Vec<_>>(),
@@ -17096,7 +17539,7 @@ fn render_catalog_preview(cli: &Cli, config: &Config, mount: &Path) -> Result<()
 // derivation.
 /// Resolve scan roots: CLI paths, or the configured watched paths when no
 /// paths are given. Canonicalized to absolute paths for protection checks;
-/// invalid paths are skipped with a human-mode warning.
+/// invalid paths are skipped, see [`warn_of_skipped_path`].
 fn resolve_scan_roots(
     cli: &Cli,
     requested: &[PathBuf],
@@ -17109,20 +17552,32 @@ fn resolve_scan_roots(
     };
     let root_paths: Vec<PathBuf> = raw_roots
         .into_iter()
-        .filter_map(|p| match p.canonicalize() {
-            Ok(abs) => Some(abs),
-            Err(e) => {
-                if output_mode(cli) == OutputMode::Human {
-                    eprintln!("Warning: skipping invalid path {}: {}", p.display(), e);
-                }
-                None
-            }
+        .filter_map(|p| {
+            // `canonicalize` alone does not ask the disk that is mounted on `p`.
+            let found = ask(&p, |p| {
+                let abs = p.canonicalize()?;
+                std::fs::metadata(&abs)?;
+                Ok(abs)
+            });
+            let default =
+                |error: &io::Error| requested.is_empty() && error.kind() == io::ErrorKind::NotFound;
+            found
+                .map_err(|error| warn_of_skipped_path(cli, &p, &error, default(&error)))
+                .ok()
         })
         .collect();
     if root_paths.is_empty() {
         return Err(CliError::User("no valid scan paths found".to_string()));
     }
     Ok(root_paths)
+}
+
+/// Also beside JSON, whose counts would read as those of all paths. Only a
+/// `default` folder that this host does not have would be noise there.
+fn warn_of_skipped_path(cli: &Cli, path: &Path, why: &dyn std::fmt::Display, default: bool) {
+    if !default || output_mode(cli) == OutputMode::Human {
+        eprintln!("Warning: skipping invalid path {}: {why}", path.display());
+    }
 }
 
 #[allow(clippy::too_many_lines)]
@@ -18740,12 +19195,8 @@ fn run_clean(cli: &Cli, args: &CleanArgs) -> Result<(), CliError> {
         .filter_map(|root| match &root.binding {
             Ok((path, _)) => Some(path.clone()),
             Err(error) => {
-                if output_mode(cli) == OutputMode::Human {
-                    eprintln!(
-                        "Warning: skipping invalid path {}: {error}",
-                        root.requested.display()
-                    );
-                }
+                let default = root.missing && args.paths.is_empty();
+                warn_of_skipped_path(cli, &root.requested, error, default);
                 None
             }
         })
@@ -19186,7 +19637,7 @@ impl QuarantineKeeper {
                 .scanner
                 .root_paths
                 .iter()
-                .filter_map(|root| identity_for_path(root, true).ok())
+                .filter_map(|root| ask(root, |root| identity_for_path(root, true)).ok())
                 .map(|identity| identity.device_id)
                 .collect(),
             watched: watched_folders(config),
@@ -21860,6 +22311,8 @@ fn recovery_capacity_snapshot(
 struct CleanupRoot {
     requested: PathBuf,
     binding: Result<(PathBuf, FsIdentity), String>,
+    /// There was nothing at `requested`.
+    missing: bool,
 }
 
 fn capture_cleanup_roots(paths: &[PathBuf]) -> Vec<CleanupRoot> {
@@ -21870,12 +22323,15 @@ fn capture_cleanup_roots(paths: &[PathBuf]) -> Vec<CleanupRoot> {
         .iter()
         .filter(|path| seen.insert(path.as_path()))
         .map(|path| {
-            let binding = path.canonicalize().and_then(|resolved| {
+            let binding = ask(path, |path| {
+                let resolved = path.canonicalize()?;
                 let identity = identity_for_path(&resolved, false)?;
                 Ok((resolved, identity))
             });
+            let missing = |error: &io::Error| error.kind() == io::ErrorKind::NotFound;
             CleanupRoot {
                 requested: path.clone(),
+                missing: binding.as_ref().is_err_and(missing),
                 binding: binding.map_err(|error| error.to_string()),
             }
         })
@@ -22153,7 +22609,7 @@ fn cleanup_root_skip(
                 return Some(SkipReason::IdentityMismatch);
             }
             Err(_)
-                if root.requested.canonicalize().is_ok_and(|appeared| {
+                if ask(&root.requested, Path::canonicalize).is_ok_and(|appeared| {
                     // A new boundary on either side of a followed link also
                     // protects the candidate's descendants and ancestors.
                     let overlaps = |candidate: &Path, scope: &Path| {
@@ -23012,9 +23468,8 @@ fn run_emergency(cli: &Cli, args: &EmergencyArgs) -> Result<(), CliError> {
         match &root.binding {
             Ok((resolved, _)) => root_paths.push(resolved.clone()),
             Err(error) => {
-                if output_mode(cli) == OutputMode::Human {
-                    eprintln!("Warning: skipping invalid path {}: {error}", path.display());
-                }
+                let default = root.missing && args.paths.is_empty();
+                warn_of_skipped_path(cli, path, error, default);
             }
         }
     }
@@ -25739,10 +26194,11 @@ mod tests {
         // back on Linux, and it counts as activity.
         let today = SystemTime::now();
         let next_month = today + Duration::from_hours(30 * 24);
-        let config = Config::default();
-        let table = BehaviorDispatchTable::from_config(&config.behavior).unwrap();
+        let ledger = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.paths.sqlite_db = ledger.path().join("activity.sqlite3");
         // The tree's one child, whose name decides the structural evidence.
-        let verdict = |rule: &str, path: &str, child: &str, now: SystemTime| {
+        let sized = |rule: &str, path: &str, child: &str, now: SystemTime, size: u64| {
             let rule = CATALOG_ROOTS
                 .iter()
                 .find(|root| root.name == rule)
@@ -25763,9 +26219,14 @@ mod tests {
             let mut probed = probe_catalog_root(&root, now).unwrap();
             // Scoring reads the location from the path, and the size here.
             probed.entry.path = PathBuf::from(path);
-            probed.entry.metadata.content_size_bytes = 2 << 30;
-            catalog_root_verdict(&root, &probed, &config, &table, now)
+            probed.entry.metadata.content_size_bytes = size;
+            CatalogPreview::new(&config, Vec::new(), now)
+                .unwrap()
+                .score(&root, &probed)
+                .map(|(level, _)| level)
         };
+        let verdict =
+            |rule: &str, path: &str, child: &str, now| sized(rule, path, child, now, 2 << 30);
         let (any, pip, var_tmp) = (
             "catalog-user-cache-entry",
             "catalog-pip-cache",
@@ -25787,6 +26248,11 @@ mod tests {
             verdict(any, "/home/dev/.cache/tool", "CACHEDIR.TAG", today),
             Err("min idle not reached".to_string())
         );
+        // The daemon deletes no folder for bytes that it does not hold.
+        assert_eq!(
+            sized(var_tmp, "/var/tmp/old-job", "output", next_month, 0),
+            Err("deleting it frees no space".to_string())
+        );
         for marker in [".git", "Cargo.toml", "Package.swift"] {
             let source = verdict(any, "/home/dev/.cache/checkout", marker, next_month);
             assert!(
@@ -25794,6 +26260,210 @@ mod tests {
                 "{marker}: {source:?}"
             );
         }
+    }
+
+    /// ts2 2026-12-28: the preview called 1,168 folders deletable, and 13 of 60
+    /// drawn at random held a database or a task list that no deletion takes.
+    #[cfg(unix)]
+    #[test]
+    fn the_catalog_preview_keeps_what_a_deletion_refuses() {
+        use storage_ballast_helper::platform::cleanup_catalog::CleanupConfidence;
+
+        // Not below a repository, whose files a deletion refuses as well.
+        let base = tempfile::tempdir_in("/tmp").unwrap();
+        let base = base.path().canonicalize().unwrap();
+        let next_month = SystemTime::now() + Duration::from_hours(30 * 24);
+        let mut config = Config::default();
+        // The second of each leads to a disk that would hang whoever asks it.
+        let [linked, held] = ["linked/remote", "held/remote"].map(|link| {
+            let link = base.join(link);
+            std::fs::create_dir(link.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink("/sbh-silent/remote", &link).unwrap();
+            link
+        });
+        // Another name for the same folder, for the setting and for the cache.
+        let alias = base.join("alias");
+        std::os::unix::fs::symlink(&base, &alias).unwrap();
+        let linked = alias.join(linked.strip_prefix(&base).unwrap());
+        config.scanner.excluded_paths = vec![base.join("excluded/inner"), linked];
+        config.scanner.protected_paths = vec![
+            "**/kept-by-pattern".to_string(),
+            format!("{}/job-*", held.display()),
+        ];
+        let mount = |path: PathBuf, fs_type: &str| MountPoint {
+            path,
+            device: "server:/export".into(),
+            fs_type: fs_type.into(),
+            is_ram_backed: false,
+        };
+        let mounts = vec![
+            mount("/sbh-silent".into(), "nfs4"),
+            mount(base.join("mounted"), "ext4"),
+            mount(base.join("mounted-below/a/b"), "nfs4"),
+        ];
+        config.paths.sqlite_db = base.join("activity.sqlite3");
+        let mut preview = CatalogPreview::new(&config, mounts, next_month).unwrap();
+        // Root may look into every folder.
+        let closed = (!effective_user_is_root()).then_some("may not look into it");
+        // One file in each folder, and what keeps the folder because of it.
+        for (file, kept_because) in [
+            ("free/output/log.txt", None),
+            ("tasks/.beads/issues.jsonl", Some(".beads")),
+            ("database/state.sqlite", Some("state.sqlite")),
+            // A deletion looks three levels down for a database, and all the
+            // way for a marker.
+            ("deep/a/b/c/d/state.sqlite", None),
+            ("marked/.sbh-protect", Some("protected by .sbh-protect")),
+            ("marked-below/a/b/c/d/.sbh-protect", Some(".sbh-protect")),
+            ("clone/repo/.git/HEAD", Some(".git")),
+            (
+                "kept-by-pattern/log.txt",
+                Some("protected by config pattern: **/kept-by-pattern"),
+            ),
+            ("excluded/inner/log.txt", Some("scanner.excluded_paths")),
+            ("linked/log.txt", Some("scanner.excluded_paths")),
+            ("held/log.txt", Some("scanner.protected_paths")),
+            ("alias/held/log.txt", Some("scanner.protected_paths")),
+            ("mounted/log.txt", Some("something is mounted")),
+            ("mounted-below/log.txt", Some("something is mounted")),
+            ("used/log.txt", Some("used more recently")),
+            ("closed/log.txt", closed),
+        ] {
+            let file = base.join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, vec![b'x'; 1 << 20]).unwrap();
+            let depth = if file.starts_with(&alias) { 2 } else { 1 };
+            let below = file.strip_prefix(&base).unwrap().iter();
+            let name: PathBuf = below.take(depth).collect();
+            let mode = |mode| {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(base.join(&name), std::fs::Permissions::from_mode(mode))
+            };
+            if name == Path::new("used") {
+                // The sample that is scored passes over links.
+                let latest = file.with_file_name("latest");
+                std::os::unix::fs::symlink("log.txt", &latest).unwrap();
+                let now = filetime::FileTime::from_system_time(next_month);
+                filetime::set_symlink_file_times(&latest, now, now).unwrap();
+            } else if name == Path::new("closed") {
+                mode(0o000).unwrap();
+            }
+            let root = ExpandedCatalogRoot {
+                path: base.join(&name),
+                rule: "catalog-var-tmp-entry",
+                confidence: CleanupConfidence::Unclear,
+                min_age: Duration::from_hours(7 * 24),
+            };
+            let (probed, verdict) = preview.answer(&root).unwrap();
+            // The test's folder has to go in the end.
+            mode(0o755).unwrap();
+            // Whatever is mounted there may never answer, so nobody asks it.
+            assert_eq!(
+                probed.is_none(),
+                name.to_string_lossy().starts_with("mounted")
+            );
+            match kept_because {
+                None => assert_eq!(verdict, Ok("orange")),
+                Some(expected) => assert!(
+                    verdict.as_ref().is_err_and(|why| why.contains(expected)),
+                    "{name:?}: {verdict:?} does not name {expected:?}"
+                ),
+            }
+        }
+    }
+
+    /// Only the running daemon knows on which disks it cleans by the catalog.
+    /// Guessing it from the configuration was wrong for btrfs subvolumes, which
+    /// share a disk and are separate for the daemon.
+    #[test]
+    fn catalog_scans_run_where_the_running_daemon_says_so() {
+        use SurfaceKind::{BallastOnly, Catalog, Configured, CrossDevice};
+
+        let state = |pending: bool, records: &[(&str, SurfaceKind)]| {
+            let records: Vec<_> = records
+                .iter()
+                .map(|(mount, surface)| {
+                    json!({
+                        "mount": mount,
+                        "state": "maintain",
+                        "surface": surface,
+                        "level": "green",
+                        "urgency": 0.0,
+                    })
+                })
+                .collect();
+            json!({"discovery": {"pending": pending}, "mount_controllers": records})
+        };
+        let ask = |state: Option<Value>, roots: &[&str]| {
+            let roots: Vec<_> = roots.iter().map(ToString::to_string).collect();
+            catalog_scans(true, &roots, state.as_ref(), |mount| {
+                mount == Path::new("/home")
+            })
+        };
+        let run = "enabled";
+        let unknown = "unknown here";
+        for (pending, records, expected) in [
+            (false, &[("/", Configured), ("/home", Catalog)][..], run),
+            (
+                false,
+                &[("/", Catalog), ("/home", Configured)],
+                "the daemon has a scan root",
+            ),
+            (
+                false,
+                &[("/home", CrossDevice)],
+                "scans of scanner.root_paths go to this disk too",
+            ),
+            (false, &[("/home", BallastOnly)], "not run here now"),
+            (false, &[("/home", SurfaceKind::None)], "not run here now"),
+            (false, &[("/", Catalog)], "does not measure this disk"),
+            // It has not looked at all its disks yet.
+            (true, &[("/", Catalog)], unknown),
+            (true, &[("/", Catalog), ("/home", Catalog)], run),
+            (false, &[], unknown),
+        ] {
+            let scans = ask(Some(state(pending, records)), &[]);
+            assert!(scans.text().contains(expected), "{records:?}: {scans:?}");
+        }
+        assert_eq!(ask(None, &[]), CatalogScans::Unknown);
+        let root = ask(None, &["/home/dev/tmp"]);
+        assert!(root.text().contains("has /home/dev/tmp on this disk"));
+        // The daemon may not have read the new configuration yet.
+        let old = ask(
+            Some(state(false, &[("/home", Catalog)])),
+            &["/home/dev/tmp"],
+        );
+        assert_eq!(old, CatalogScans::Run);
+        let off = catalog_scans(false, &[], None, |_| true);
+        assert!(off.text().starts_with("disabled by"), "{off:?}");
+    }
+
+    #[test]
+    fn a_catalog_answer_says_whether_a_process_uses_the_folder() {
+        let answer = |verdict| CatalogAnswer {
+            rule: "catalog-uv-cache",
+            verdict,
+            scans: CatalogScans::Run,
+        };
+        let open = FolderUse::Found("pid 7 (uv) has it open".into());
+        assert_eq!(
+            answer(Ok("red")).describe(&FolderUse::Unused),
+            "catalog rule catalog-uv-cache can delete it from red on"
+        );
+        // Anybody but root sees only some of the processes.
+        assert_eq!(
+            answer(Ok("red")).describe(&FolderUse::Unknown),
+            "catalog rule catalog-uv-cache can delete it from red on, unless a process uses it \
+             that this check could not see"
+        );
+        assert_eq!(
+            answer(Ok("red")).describe(&open),
+            "catalog rule catalog-uv-cache keeps it for now: pid 7 (uv) has it open"
+        );
+        assert_eq!(
+            answer(Err("path contains .git".into())).describe(&open),
+            "catalog rule catalog-uv-cache keeps it: path contains .git"
+        );
     }
 
     /// The daemon reads all of a cache before it deletes it, so the preview
@@ -25976,6 +26646,127 @@ mod tests {
                 status_asks_mount(&mount(path, fs_type), &roots, &unreadable),
                 asked,
                 "{path} ({fs_type}), unreadable: {unreadable:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_ram_disk_is_called_unwatched_only_when_no_cleanup_can_reach_it() {
+        let base = tempfile::tempdir().unwrap();
+        let base = base.path().canonicalize().unwrap();
+        let [ram, on_ram, other_disk] = ["ram", "ram/tmp", "tmp"].map(|name| base.join(name));
+        std::fs::create_dir_all(&on_ram).unwrap();
+        std::fs::create_dir(&other_disk).unwrap();
+        let mount = MountPoint {
+            path: ram.clone(),
+            device: "tmpfs".into(),
+            fs_type: "tmpfs".into(),
+            is_ram_backed: true,
+        };
+        let system = MountPoint {
+            path: "/".into(),
+            device: "/dev/system".into(),
+            fs_type: "ext4".into(),
+            is_ram_backed: false,
+        };
+        let network = MountPoint {
+            path: "/nas".into(),
+            device: "server:/export".into(),
+            fs_type: "nfs4".into(),
+            is_ram_backed: false,
+        };
+        let stats = [&system, &mount].map(|mount| {
+            let stats = FsStats {
+                total_bytes: 1 << 40,
+                free_bytes: 1 << 39,
+                available_bytes: 1 << 39,
+                fs_type: mount.fs_type.clone(),
+                mount_point: mount.path.clone(),
+                is_readonly: false,
+            };
+            (mount.path.clone(), stats)
+        });
+        let platform = MockPlatform::new(
+            vec![system, mount.clone()],
+            HashMap::from(stats),
+            MemoryInfo {
+                total_bytes: 64 << 30,
+                available_bytes: 32 << 30,
+                swap_total_bytes: 0,
+                swap_free_bytes: 0,
+            },
+            PlatformPaths::default(),
+        );
+        let disks = FsStatsCollector::new(std::sync::Arc::new(platform), Duration::ZERO);
+        let unreadable = ["/closed", "/nas/builds"].map(|path| UnreadableRoot {
+            path: path.into(),
+            exclusion: false,
+            error: "no answer".into(),
+            next: String::new(),
+        });
+        let ask = |level: &str, records: &[MountStateRecord], config: &Config| {
+            ram_disk_without_scan_root(
+                &mount,
+                level,
+                &config.scanner,
+                &unreadable,
+                records,
+                std::slice::from_ref(&network),
+                &disks,
+            )
+        };
+        let with_root = |root: &Path| {
+            let mut config = Config::default();
+            config.scanner.root_paths = vec![root.into()];
+            config.scanner.rch_staging_bases.clear();
+            config
+        };
+        let absent = with_root(Path::new("/not/there"));
+        for (root, expected) in [
+            (Path::new("/not/there"), true),
+            (&other_disk, true),
+            (&on_ram, false),
+            // Nobody can say which disk that one is on.
+            (Path::new("/closed"), false),
+            // A disk of another machine is not the RAM disk, whatever it says.
+            (Path::new("/nas/builds"), true),
+        ] {
+            assert_eq!(ask("red", &[], &with_root(root)), expected, "{root:?}");
+        }
+        assert!(!ask("green", &[], &absent));
+        let mut config = absent.clone();
+        config.scanner.cross_devices = true;
+        assert!(!ask("red", &[], &config));
+        let mut config = absent.clone();
+        config.scanner.rch_staging_bases = vec!["/closed".into()];
+        assert!(!ask("red", &[], &config));
+        for (pattern, expected) in [
+            (ram.join("claude-*"), false),
+            ("/*/claude".into(), false),
+            ("/not/there/*".into(), true),
+        ] {
+            let mut config = absent.clone();
+            config.scanner.target_only_roots = vec![pattern.to_str().unwrap().into()];
+            assert_eq!(ask("red", &[], &config), expected, "{pattern:?}");
+        }
+        // The daemon has the last word: a cache can be on a RAM disk, too.
+        for (surface, disk, expected) in [
+            ("none", &ram, true),
+            ("catalog", &ram, false),
+            ("catalog", &other_disk, true),
+        ] {
+            let record = serde_json::from_value(json!({
+                "mount": disk,
+                "state": "reclaim",
+                "surface": surface,
+                "level": "red",
+                "urgency": 1.0,
+            }))
+            .unwrap();
+            assert_eq!(
+                ask("red", &[record], &absent),
+                expected,
+                "{surface} on {disk:?}"
             );
         }
     }
