@@ -64,9 +64,11 @@ concurrent uncooperative writers or snapshot creation safe.
 
 Defaults are a 16 MiB minimum file size, 24-hour modification age, 128 files,
 8 GiB of admitted logical input, a 300-second cooperative deadline, and a 1 GiB
-available-space reserve plus two 16 MiB rewrite chunks. Apply uses idle I/O
-priority and fresh protection, process, identity, and headroom checks between
-chunks. Logical input limits bound work, not expected savings.
+available-space reserve plus two 16 MiB rewrite chunks. Apply uses the lowest
+best-effort I/O priority (not the idle class, which mq-deadline makes wait up to
+ten seconds per request on a busy disk) and fresh protection, process, identity,
+and headroom checks between chunks. Logical input limits bound work, not
+expected savings.
 
 Use `--min-size-bytes`, `--min-age-secs`, `--max-files`, `--max-bytes`,
 `--timeout-secs`, and `--min-free-bytes` to select limits. Safety floors refuse

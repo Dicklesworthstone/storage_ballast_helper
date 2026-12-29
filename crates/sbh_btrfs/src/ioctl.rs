@@ -480,11 +480,12 @@ mod tests {
     }
 
     #[test]
-    fn idle_priority_is_restored() {
+    fn a_pass_runs_at_the_lowest_priority_a_busy_disk_still_serves() {
         let previous = get_ioprio().unwrap();
         {
-            let priority = crate::IdleIoPriority::enter().unwrap();
-            assert_eq!(get_ioprio().unwrap(), 3 << 13);
+            let priority = crate::LowIoPriority::enter().unwrap();
+            let now = get_ioprio().unwrap();
+            assert_eq!((now >> 13, now & 7), (2, 7), "best effort, level 7");
             priority.restore().unwrap();
         }
         assert_eq!(get_ioprio().unwrap(), previous);

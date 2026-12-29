@@ -646,6 +646,38 @@ mod native_tests {
         assert_eq!(protected.report().directories_opened, 0);
     }
 
+    /// The search looked up every folder above every file, 64 readlinks each,
+    /// though the size alone ruled most of them out (bd-b0dj).
+    #[test]
+    fn a_files_own_metadata_is_asked_before_the_folders_above_it() {
+        let dir = crate::tempdir_outside_git();
+        let root = dir.path().canonicalize().unwrap();
+        for name in ["small.bin", "large.bin", "free.bin"] {
+            cold(&root.join(name));
+        }
+        fs::write(root.join("small.bin"), b"cold").unwrap();
+        let mut config = Config::default();
+        for name in ["small.bin", "large.bin"] {
+            let path = root.join(name).to_string_lossy().into_owned();
+            config.scanner.protected_paths.push(path);
+        }
+        let selection = discover(
+            std::slice::from_ref(&root),
+            &CompressionPolicy {
+                min_size_bytes: 5,
+                ..policy()
+            },
+            &DiscoveryLimits::default(),
+            &config,
+            &MockPlatform::healthy(),
+        )
+        .unwrap();
+        let skipped = &selection.report().skipped;
+        assert_eq!(skipped.get("below_minimum_size"), Some(&1), "{skipped:?}");
+        assert_eq!(skipped.get("protected_or_leased"), Some(&1), "{skipped:?}");
+        assert_eq!(selection.paths(), [root.join("free.bin")]);
+    }
+
     #[test]
     fn depth_and_byte_limits_are_real_and_outside_cursors_are_refused() {
         let dir = crate::tempdir_outside_git();

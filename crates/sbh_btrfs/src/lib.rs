@@ -578,21 +578,30 @@ pub fn reclaim_evidence(
     Ok(evidence)
 }
 
-/// Temporarily lower only the calling thread's I/O priority to IDLE.
+/// `IOPRIO_CLASS_BE`, level 7: the lowest priority every scheduler serves.
+///
+/// Not the idle class below it. mq-deadline serves that one only while nothing
+/// else waits, or after ten seconds, and on a busy disk something always
+/// waits: on ts2 (2026-12-28) one fsync of a pass took 10.09 s, and cold reads
+/// of idle files ran at 89 MB/s instead of 215.
+const LOWEST_SERVED_IOPRIO: i32 = (2 << 13) | 7;
+
+/// Temporarily lower only the calling thread's I/O priority, to
+/// [`LOWEST_SERVED_IOPRIO`].
 /// Not Send/Sync: restoration must happen on the same thread that acquired it.
 #[derive(Debug)]
-pub struct IdleIoPriority {
+pub struct LowIoPriority {
     previous: i32,
     restored: bool,
     same_thread: PhantomData<Rc<()>>,
 }
 
-impl IdleIoPriority {
-    /// Enter idle I/O priority. Failure must abort an apply pass, not silently
+impl LowIoPriority {
+    /// Enter low I/O priority. Failure must abort an apply pass, not silently
     /// run a multi-gigabyte rewrite at ordinary priority.
     pub fn enter() -> io::Result<Self> {
         let previous = ioctl::get_ioprio()?;
-        ioctl::set_ioprio(3 << 13)?; // IOPRIO_CLASS_IDLE
+        ioctl::set_ioprio(LOWEST_SERVED_IOPRIO)?;
         Ok(Self {
             previous,
             restored: false,
@@ -608,7 +617,7 @@ impl IdleIoPriority {
     }
 }
 
-impl Drop for IdleIoPriority {
+impl Drop for LowIoPriority {
     fn drop(&mut self) {
         if !self.restored {
             let _ = ioctl::set_ioprio(self.previous);

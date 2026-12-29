@@ -544,6 +544,44 @@ mod native {
             .is_empty())
         }
 
+        /// What a file's own metadata rules out. `None` admits nothing: the Git,
+        /// protection, lease and extent checks follow.
+        fn metadata_exclusion(
+            &self,
+            path: &Path,
+            file: &File,
+            metadata: &fs::Metadata,
+        ) -> io::Result<Option<&'static str>> {
+            if self
+                .limits
+                .after
+                .as_deref()
+                .is_some_and(|after| path <= after)
+            {
+                return Ok(Some("before_cursor"));
+            }
+            let stamp = FileStamp::read(file)?;
+            Ok(if stamp.links != 1 {
+                Some("hard_linked_or_unlinked")
+            } else if stamp.size < self.policy.min_size_bytes {
+                Some("below_minimum_size")
+            } else if !super::super::cold_enough(
+                metadata.modified()?,
+                self.now,
+                self.policy.min_age_secs,
+            ) {
+                Some("young_or_future_timestamp")
+            } else if super::super::already_compressed(path) {
+                Some("compressed_suffix")
+            } else if stamp.size > self.policy.max_bytes {
+                // This file cannot fit even an empty pass. Skipping it is
+                // necessary for a continuation to reach its smaller siblings.
+                Some("exceeds_full_byte_budget")
+            } else {
+                None
+            })
+        }
+
         #[allow(clippy::too_many_lines)] // one directory step, in order
         fn visit(&mut self, task: &Task) -> Result<(), VisitError> {
             self.budget()?;
@@ -584,6 +622,15 @@ mod native {
             let metadata = file.metadata()?;
             if metadata.file_type().is_symlink() || (!metadata.is_dir() && !metadata.is_file()) {
                 self.skip("symlink_or_special_file");
+                return Ok(());
+            }
+            // The checks below look at every folder above the entry. Most files
+            // are too small, too young or already behind the cursor, which
+            // their own metadata shows for nothing.
+            if metadata.is_file()
+                && let Some(reason) = self.metadata_exclusion(&path, &file, &metadata)?
+            {
+                self.skip(reason);
                 return Ok(());
             }
             // Use the same fresh Git ancestry veto as explicit-file execution.
@@ -646,33 +693,8 @@ mod native {
                 }
                 return Ok(());
             }
-            if self
-                .limits
-                .after
-                .as_ref()
-                .is_some_and(|after| path <= *after)
-            {
-                self.skip("before_cursor");
-                return Ok(());
-            }
             let stamp = FileStamp::read(&file)?;
-            if stamp.links != 1 {
-                self.skip("hard_linked_or_unlinked");
-            } else if stamp.size < self.policy.min_size_bytes {
-                self.skip("below_minimum_size");
-            } else if !super::super::cold_enough(
-                metadata.modified()?,
-                self.now,
-                self.policy.min_age_secs,
-            ) {
-                self.skip("young_or_future_timestamp");
-            } else if super::super::already_compressed(&path) {
-                self.skip("compressed_suffix");
-            } else if stamp.size > self.policy.max_bytes {
-                // This file cannot fit even an empty pass. Skipping it is
-                // necessary for a continuation to reach its smaller siblings.
-                self.skip("exceeds_full_byte_budget");
-            } else if let Some(reason) = native_exclusion(
+            if let Some(reason) = native_exclusion(
                 &self.selection.native.roots[task.root].file,
                 relative,
                 stamp,

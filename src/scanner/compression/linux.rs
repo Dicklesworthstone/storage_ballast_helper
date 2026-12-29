@@ -13,7 +13,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use nix::sys::statvfs::{FsFlags, fstatvfs};
 use rustix::fs::OFlags;
-use sbh_btrfs::{FileStamp, IdleIoPriority, MAX_CHUNK_BYTES, ZstdConsent};
+use sbh_btrfs::{FileStamp, LowIoPriority, MAX_CHUNK_BYTES, ZstdConsent};
 
 use super::discovery::Selection;
 use super::journal::{AuditSession, digest};
@@ -133,10 +133,10 @@ pub(super) fn run(
         None
     })
     .with_journal_admission(authority.journal_admission);
-    // Apply passes run all verification and rewrite I/O at idle priority. A
+    // Apply passes run all verification and rewrite I/O at low priority. A
     // failure to lower priority is an error, not permission to run at normal IO.
     let priority = if mode.apply {
-        Some(IdleIoPriority::enter()?)
+        Some(LowIoPriority::enter()?)
     } else {
         None
     };
@@ -842,7 +842,7 @@ const INSPECTION_RETRIES: u32 = 10;
 const INSPECTION_RETRY_WAIT: Duration = Duration::from_millis(if cfg!(test) { 1 } else { 500 });
 
 /// Time a started file gets to be hashed, rewritten and hashed again: a minute
-/// plus 4 MiB/s (idle I/O priority on a loaded disk), at most an hour.
+/// plus 4 MiB/s (low I/O priority on a loaded disk), at most an hour.
 fn file_allowance(size: u64) -> Duration {
     Duration::from_secs(60 + size / (4 * 1024 * 1024)).min(Duration::from_hours(1))
 }

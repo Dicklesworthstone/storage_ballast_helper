@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use sbh_btrfs::{
-    FileStamp, IdleIoPriority, ZstdConsent, compress_range, discovery_exclusion, inspect, is_btrfs,
+    FileStamp, LowIoPriority, ZstdConsent, compress_range, discovery_exclusion, inspect, is_btrfs,
     raw_ranges, reclaim_evidence,
 };
 
@@ -90,7 +90,7 @@ fn native_compression_preserves_every_byte_size_and_mtime() {
         "mount must not enable automatic compression"
     );
     assert_eq!(discovery_exclusion(&file, deadline()).unwrap(), None);
-    let priority = IdleIoPriority::enter().unwrap();
+    let priority = LowIoPriority::enter().unwrap();
     let mut admissions = 0;
     compress_range(
         &file,

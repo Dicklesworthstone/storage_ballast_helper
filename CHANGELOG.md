@@ -4,6 +4,21 @@ All notable changes to `storage_ballast_helper` (`sbh`) are documented here.
 
 Versions with published GitHub Release assets are marked **[release]**. Versions without that marker were tagged or referenced in commit messages but not published as GitHub Releases. `scripts/changelog_check.sh --all` audits the markers against GitHub, and `scripts/dsr_release.sh publish` refuses to publish a tag that has no section here. Commit links point to the canonical repository at `https://github.com/Dicklesworthstone/storage_ballast_helper`.
 
+## v0.9.16 **[release]**
+
+Compare: [`v0.9.15...v0.9.16`](https://github.com/Dicklesworthstone/storage_ballast_helper/compare/v0.9.15...v0.9.16)
+
+### Fixed
+
+- **Compression on btrfs no longer waits for a quiet disk** (bd-b0dj). It read
+  and wrote in the idle I/O class, which the mq-deadline scheduler serves only
+  while nothing else waits, or after ten seconds. On a busy workstation a pass
+  needed 256 seconds for one file of 1 GB, and single flushes took up to 10.
+  It now uses the lowest best-effort priority.
+- **The search for files to compress asks a file's own size and age first**
+  (bd-b0dj). It looked at every folder above every file before that, 64 link
+  lookups each, and spent 36 CPU-seconds on 14,000 files, most of them too small.
+
 ## v0.9.15 **[release]**
 
 Compare: [`v0.9.14...v0.9.15`](https://github.com/Dicklesworthstone/storage_ballast_helper/compare/v0.9.14...v0.9.15)
