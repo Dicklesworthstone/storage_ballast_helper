@@ -389,13 +389,16 @@ pub struct CleanupWalkLimits {
     pub time_budget: Duration,
 }
 
-/// Why discovery stopped before receiving the end of the walk.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Why discovery ended before it had seen everything.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CleanupWalkStop {
     /// The retained observation limit was reached.
     EntryLimit,
     /// Discovery or streamed scoring used its wall-time allowance.
     TimeBudget,
+    /// This folder lists more entries than a bounded walk takes from one
+    /// folder. The walk itself ran to its end.
+    LongListing(PathBuf),
 }
 
 /// A completed CLI walk, including evidence that a subtree could not be
@@ -425,7 +428,8 @@ pub struct CleanupPreview<I> {
     pub scanned_entries: usize,
     /// Opaque candidate roots observed by this pass.
     pub opaque_pruned_dirs: usize,
-    /// A cooperative discovery/scoring limit left some scope unfinished.
+    /// A limit left some scope unfinished: of discovery and scoring, or of the
+    /// entries taken from one folder.
     pub budget_stop: Option<CleanupWalkStop>,
     /// Scored rows in walk order, with final traversal and veto dispositions.
     pub rows: I,
@@ -591,7 +595,7 @@ impl CleanupWalk {
         limits: Option<CleanupWalkLimits>,
     ) -> Result<Self> {
         let started = Instant::now();
-        let (mut walk, mut stream) = Self::start(config, protection)?;
+        let (mut walk, mut stream) = Self::start(config, protection, limits.is_some())?;
         let budget = limits.map(|limits| (started, limits));
         let budget_stop = loop {
             match Self::receive_entry(&mut stream, budget, walk.entries.len()) {
@@ -626,7 +630,15 @@ impl CleanupWalk {
         }
     }
 
-    fn start(config: WalkerConfig, protection: ProtectionRegistry) -> Result<(Self, WalkStream)> {
+    /// No later pass takes up what this walk leaves, so it reads each listing
+    /// to the end. A bounded walk goes level by level: one huge folder would
+    /// use up its limits before anything in it was seen in full, so there the
+    /// daemon's window stays.
+    fn start(
+        config: WalkerConfig,
+        protection: ProtectionRegistry,
+        bounded: bool,
+    ) -> Result<(Self, WalkStream)> {
         let platform = detect_platform()?;
         let coverage = RootCoverage::new(
             &config.root_paths,
@@ -650,6 +662,11 @@ impl CleanupWalk {
                 .collect()
         });
         let walker = DirectoryWalker::new(config, protection).with_other_disks(other_disks);
+        let walker = if bounded {
+            walker.without_name_budget()
+        } else {
+            walker.with_whole_listings()
+        };
         let stream = walker.stream()?;
         Ok((
             Self {
@@ -689,8 +706,12 @@ impl CleanupWalk {
         // Reaching the entry limit exactly at EOF is still a complete walk.
         // Only the final worker receipt establishes this; an empty channel
         // while workers are active cannot authorize cleanup.
-        self.budget_stop =
-            budget_stop.filter(|_| self.gaps.as_ref().is_none_or(|gaps| !gaps.is_finished()));
+        self.budget_stop = budget_stop
+            .filter(|_| self.gaps.as_ref().is_none_or(|gaps| !gaps.is_finished()))
+            .or_else(|| {
+                let folder = self.gaps.as_ref()?.long_listing()?;
+                Some(CleanupWalkStop::LongListing(folder.to_path_buf()))
+            });
     }
 
     /// Score discovery receipts without retaining their full metadata payloads.
@@ -706,7 +727,7 @@ impl CleanupWalk {
         top: usize,
         report_only: impl Fn(&CandidacyScore) -> bool,
     ) -> Result<CleanupPreview<impl Iterator<Item = (CandidacyScore, T, WalkRejection)>>> {
-        let (walk, stream) = Self::start(config, protection)?;
+        let (walk, stream) = Self::start(config, protection, false)?;
         Ok(walk.score_stream(stream, None, score_entry, retain, top, report_only))
     }
 
@@ -725,7 +746,7 @@ impl CleanupWalk {
         report_only: impl Fn(&CandidacyScore) -> bool,
     ) -> Result<CleanupPreview<impl Iterator<Item = (CandidacyScore, T, WalkRejection)>>> {
         let started = Instant::now();
-        let (walk, stream) = Self::start(config, protection)?;
+        let (walk, stream) = Self::start(config, protection, true)?;
         Ok(walk.score_stream(
             stream,
             Some((started, limits)),
@@ -1303,6 +1324,60 @@ mod tests {
         assert!(actual.iter().any(|(score, (), reason)| {
             score.path == root.join("complete") && *reason == WalkRejection::Admitted
         }));
+    }
+
+    /// bd-cv0w: no later pass takes up what a command leaves. An unbounded one
+    /// reads a listing to the end. A bounded one keeps the daemon's window and
+    /// says which folder it did not get through.
+    #[test]
+    fn a_command_reads_a_huge_folder_whole_or_names_it() {
+        let tmp = tempfile::tempdir_in("/tmp").unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let long = root.join("long");
+        std::fs::create_dir(&long).unwrap();
+        for index in 0..=crate::scanner::walker::MAX_ENTRIES_PER_DIR {
+            std::fs::File::create(long.join(index.to_string())).unwrap();
+        }
+        let config = WalkerConfig {
+            root_paths: vec![root],
+            max_depth: 8,
+            follow_symlinks: false,
+            cross_devices: false,
+            parallelism: 1,
+            excluded_paths: HashSet::new(),
+            opaque_pruning: false,
+        };
+        let limits = |max_entries| CleanupWalkLimits {
+            max_entries,
+            time_budget: Duration::from_mins(5),
+        };
+        let admitted = |walk: &CleanupWalk| {
+            let score = preview_observation(&walk.entries[0], false).into_score();
+            walk.rejections([&score])
+        };
+
+        let whole =
+            CleanupWalk::collect(config.clone(), ProtectionRegistry::marker_only()).unwrap();
+        assert_eq!(whole.budget_stop, None);
+        assert_eq!(admitted(&whole), [WalkRejection::Admitted]);
+
+        let bounded = CleanupWalk::collect_bounded(
+            config.clone(),
+            ProtectionRegistry::marker_only(),
+            limits(100),
+        )
+        .unwrap();
+        assert_eq!(
+            bounded.budget_stop,
+            Some(CleanupWalkStop::LongListing(long))
+        );
+        assert_eq!(admitted(&bounded), [WalkRejection::Uncovered]);
+
+        // A limit that ended the walk is the nearer reason.
+        let stopped =
+            CleanupWalk::collect_bounded(config, ProtectionRegistry::marker_only(), limits(0))
+                .unwrap();
+        assert_eq!(stopped.budget_stop, Some(CleanupWalkStop::EntryLimit));
     }
 
     #[test]

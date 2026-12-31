@@ -2844,7 +2844,10 @@ safety admission and cleanup follow the bounded scan.
 When a limit interrupts discovery, only fully inspected subtrees remain eligible
 for removal. Unseen descendants and unavailable coverage always keep an
 enclosing artifact safe. JSON reports `discovery_budget.limit_reached` and
-`stop_reason` (`entry_limit` or `time_budget`). An interrupted best-effort scan
+`stop_reason` (`entry_limit`, `time_budget` or `long_listing`). With `long_listing`
+the walk ended by itself, but the directory in `discovery_budget.long_listing` has
+more entries than emergency mode takes from one directory: name directories inside
+it, or use `sbh clean`, which reads all of it. An interrupted best-effort scan
 returns partial-success status `4` unless every recovery goal is verified;
 existing failures keep their nonzero status. A filesystem that has already
 recovered does not need a complete inventory to succeed.
@@ -2995,6 +2998,8 @@ An atomic `in_flight` counter tracks ready, deferred, and running work. When the
 #### Per-Directory Iteration Cap
 
 Directories with tens of thousands of entries (e.g., `/data/tmp` with 60K+ children, `node_modules` flats) can monopolize a worker thread for seconds. A pass stats and queues at most <!-- claim:constants.walker.MAX_ENTRIES_PER_DIR -->65536<!-- /claim --> entries of one directory. A directory with more is taken a window at a time: the next pass continues where this one stopped, and after the last entry the window starts over, so no entry is skipped on every pass. Every name in the listing, up to <!-- claim:constants.walker.MAX_NAMES_READ_PER_DIR -->1048576<!-- /claim -->, is still read: a `.sbh-protect` marker anywhere in it protects the directory, and structural signals (`.git`, `Cargo.lock`, `deps/`, `build/`) count wherever they appear. This keeps any single pathological directory from starving other workers.
+
+That is how the daemon walks. A command that walks once has no next pass, so `sbh scan`, `sbh clean`, `sbh explain --why-not` and `sbh status --sacred` read every directory to its end, however long that takes. `sbh emergency` takes one window of each directory: it works level by level within a time limit, and one huge directory would use the limit up before anything in it was seen in full. It names a directory it did not get through.
 
 #### Open-File Detection
 

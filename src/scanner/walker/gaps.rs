@@ -44,6 +44,9 @@ pub struct WalkGaps {
     /// Ground policy, depth or a mount boundary keeps the walk out of. The
     /// walk is complete without it; deleting a folder around it is not safe.
     skipped: HashMap<PathBuf, Below>,
+    /// Folders whose listing was longer than the walk's window. Each is among
+    /// `unfinished` too, where nothing says why.
+    long_listings: HashSet<PathBuf>,
     /// Whether `skipped` already holds folders standing for places below them.
     folded: bool,
     roots: HashSet<PathBuf>,
@@ -67,6 +70,17 @@ impl WalkGaps {
 
     pub fn leave_unfinished(&mut self, path: &Path, below: Below) {
         note(&mut self.unfinished, path, below);
+    }
+
+    /// The walk processed one window of this folder's listing, and the listing
+    /// goes on.
+    pub fn cut_short(&mut self, path: &Path) {
+        self.long_listings.insert(path.to_path_buf());
+    }
+
+    /// The first folder, in path order, whose listing was cut short.
+    pub fn long_listing(&self) -> Option<&Path> {
+        self.long_listings.iter().min().map(PathBuf::as_path)
     }
 
     pub fn skip(&mut self, path: &Path, below: Below) {

@@ -4,6 +4,29 @@ All notable changes to `storage_ballast_helper` (`sbh`) are documented here.
 
 Versions with published GitHub Release assets are marked **[release]**. Versions without that marker were tagged or referenced in commit messages but not published as GitHub Releases. `scripts/changelog_check.sh --all` audits the markers against GitHub, and `scripts/dsr_release.sh publish` refuses to publish a tag that has no section here. Commit links point to the canonical repository at `https://github.com/Dicklesworthstone/storage_ballast_helper`.
 
+## Unreleased since v0.9.19
+
+Compare: [`v0.9.19...HEAD`](https://github.com/Dicklesworthstone/storage_ballast_helper/compare/v0.9.19...HEAD)
+
+### Fixed
+
+- **`sbh scan`, `sbh clean`, `sbh explain --why-not` and `sbh status --sacred` read
+  a directory of any length to its end** (bd-cv0w). They stopped after 65,536
+  entries of one directory and did not say so. The daemon does the same in each
+  pass, but its next pass goes on from there, and a command has no next pass. On
+  one workstation `/build/tmp` had 371,707 entries, so a scan never came to
+  306,000 of them, and `explain --why-not` said of a finished build in it that it
+  was a link, on another disk, or inside another build. Past 1,048,576 names in
+  one directory a command looked at nothing in it. The daemon was not affected.
+- **`sbh explain --why-not` looks only at the directory it is asked about**
+  (bd-cv0w). It put every directory beside it on an exclusion list first and
+  resolved the path of each. In the same `/build/tmp` that took 60 seconds for a
+  wrong answer; the right one now takes 6.
+- **`sbh emergency` names a directory that it did not get through** (bd-cv0w). It
+  keeps the limit of 65,536 entries per directory, because its 60 seconds would
+  otherwise go into one of them. The new `stop_reason` is `long_listing`, and the
+  exit code is 4 unless the target is reached.
+
 ## v0.9.19 **[release]**
 
 Compare: [`v0.9.18...v0.9.19`](https://github.com/Dicklesworthstone/storage_ballast_helper/compare/v0.9.18...v0.9.19)

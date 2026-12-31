@@ -8,6 +8,7 @@
 #![allow(clippy::cast_possible_truncation)]
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -1512,6 +1513,9 @@ pub struct DirectoryWalker {
     pause: Arc<AtomicBool>,
     /// Entries of one directory processed per pass.
     dir_window: u32,
+    /// Names read from one directory per pass.
+    name_budget: u32,
+    only_child: Option<OsString>,
     /// Whether a walked directory's entry carries its immediate files' size.
     measure_files: bool,
     /// Optional durable branch priority; current traversal still supplies all
@@ -1533,6 +1537,8 @@ impl DirectoryWalker {
             cancel: Arc::new(AtomicBool::new(false)),
             pause: Arc::new(AtomicBool::new(false)),
             dir_window: MAX_ENTRIES_PER_DIR,
+            name_budget: MAX_NAMES_READ_PER_DIR,
+            only_child: None,
             measure_files: true,
             dispatch_cursor: None,
             #[cfg(test)]
@@ -1611,9 +1617,46 @@ impl DirectoryWalker {
         self
     }
 
+    /// Process every entry of a listing, however long, for a walk that no
+    /// other one follows. The daemon takes such a directory a window at a time
+    /// and goes on where its last pass stopped. A command that walks once
+    /// started at the top each time, and never saw the rest: of ts2's
+    /// `/build/tmp`, 306,000 of 371,707 entries (bd-cv0w).
+    #[must_use]
+    pub fn with_whole_listings(mut self) -> Self {
+        self.dir_window = u32::MAX;
+        self.without_name_budget()
+    }
+
+    /// Read every name of a listing, but process only one window of it, for a
+    /// single walk with limits of its own. A walk that measures files gives up
+    /// a listing longer than the name budget: it cannot resume it, and an
+    /// unread name might be a marker. The walk's gaps name the folders whose
+    /// window left something out.
+    #[must_use]
+    pub fn without_name_budget(mut self) -> Self {
+        self.name_budget = u32::MAX;
+        self
+    }
+
+    /// Of what the roots hold, look at this one child. The names beside it are
+    /// still read, for a marker and for what they say about the root, but
+    /// nothing else about them is asked.
+    #[must_use]
+    pub fn with_only_child(mut self, name: &OsStr) -> Self {
+        self.only_child = Some(name.to_os_string());
+        self
+    }
+
     #[cfg(test)]
     fn with_dir_window(mut self, entries: u32) -> Self {
         self.dir_window = entries.max(1);
+        self
+    }
+
+    #[cfg(test)]
+    fn with_name_budget(mut self, names: u32) -> Self {
+        self.name_budget = names;
         self
     }
 
@@ -1728,7 +1771,14 @@ impl DirectoryWalker {
 
         let windows = Arc::new(DirWindows {
             size: self.dir_window,
-            starts: oversized_window_starts().lock().clone(),
+            names: self.name_budget,
+            only_child: self.only_child.clone(),
+            // A walk that takes everything starts at the top.
+            starts: if self.dir_window == u32::MAX {
+                HashMap::new()
+            } else {
+                oversized_window_starts().lock().clone()
+            },
             reads: read_ahead::shared(),
             gaps: Arc::clone(&gaps),
             dispatch_cursor,
@@ -2167,7 +2217,7 @@ fn process_directory(
         // A file-sizing or follow-symlink walk cannot retain observations;
         // it leaves this directory unfinished and emits no children at the
         // cap, rather than treating a potentially unseen marker as absent.
-        if names_this_visit >= MAX_NAMES_READ_PER_DIR {
+        if names_this_visit >= windows.names {
             results.mark_unfinished(dir_path);
             completion.interrupted = true;
             if retain_reads {
@@ -2205,7 +2255,7 @@ fn process_directory(
         };
 
         // Per-directory budget: names are cheap to read, so every one is
-        // checked (up to MAX_NAMES_READ_PER_DIR), and a `.sbh-protect` marker
+        // checked (up to the walk's name budget), and a `.sbh-protect` marker
         // anywhere in the listing protects the directory. Stats and queueing
         // are bounded to this pass's window; later passes move it on.
         let index = read.total_count;
@@ -2262,6 +2312,14 @@ fn process_directory(
         }
 
         if !window.contains(&index) {
+            continue;
+        }
+        if depth == 0
+            && windows
+                .only_child
+                .as_ref()
+                .is_some_and(|only| *only != name_os)
+        {
             continue;
         }
 
@@ -2373,6 +2431,9 @@ fn process_directory(
     let next_start = next_window_start(window_start, read.total_count, windows.size);
     if !enters_children && !read.children.is_empty() {
         windows.omit_beyond(dir_path);
+    }
+    if next_start.is_some() {
+        windows.gaps.lock().cut_short(dir_path);
     }
     if next_start.is_some() || read.entries_incomplete {
         // A window or failed child observation left part of this ground
@@ -3284,7 +3345,8 @@ pub const MAX_NAMES_READ_PER_DIR: u32 = 16 * MAX_ENTRIES_PER_DIR;
 
 /// The next pass's window start, per directory that listed more entries than
 /// its window. Process-wide, so the daemon's successive passes take turns
-/// through a large directory; a one-shot CLI walk starts at the top.
+/// through a large directory. A command that walks once has no next pass, see
+/// [`DirectoryWalker::with_whole_listings`].
 static OVERSIZED_WINDOW_STARTS: OnceLock<parking_lot::Mutex<HashMap<PathBuf, u32>>> =
     OnceLock::new();
 
@@ -3296,6 +3358,10 @@ fn oversized_window_starts() -> &'static parking_lot::Mutex<HashMap<PathBuf, u32
 struct DirWindows {
     /// Entries processed per directory per pass.
     size: u32,
+    /// Names read per directory per pass.
+    names: u32,
+    /// See [`DirectoryWalker::with_only_child`].
+    only_child: Option<OsString>,
     /// Window starts as of the walk's start, read without locking.
     starts: HashMap<PathBuf, u32>,
     /// Speculative name enumeration, never subtree-completion evidence.
@@ -8037,6 +8103,8 @@ mod tests {
             let mut results = ResultBatch::new(&result_tx, 1, &worker_gaps);
             let windows = DirWindows {
                 size: MAX_ENTRIES_PER_DIR,
+                names: MAX_NAMES_READ_PER_DIR,
+                only_child: None,
                 starts: HashMap::new(),
                 reads: Arc::default(),
                 gaps: Arc::clone(&worker_gaps),
@@ -8598,6 +8666,8 @@ mod tests {
         let mut results = ResultBatch::new(&tx, 1, &gaps);
         let windows = DirWindows {
             size: MAX_ENTRIES_PER_DIR,
+            names: MAX_NAMES_READ_PER_DIR,
+            only_child: None,
             starts: HashMap::new(),
             reads: Arc::default(),
             gaps: Arc::clone(&gaps),
@@ -9256,6 +9326,70 @@ mod tests {
         // Windows of 4 over 10 entries: 4, 4, the last 2, then from the top.
         assert_eq!(per_pass, [4, 4, 2, 4]);
         assert_eq!(seen, expected);
+    }
+
+    /// bd-cv0w: `scan`, `clean` and `explain --why-not` walk once, so what one
+    /// window leaves out nobody comes back for.
+    #[test]
+    fn a_walk_that_no_other_follows_takes_a_listing_of_any_length() {
+        let tmp = TempDir::new().unwrap();
+        let big = tmp.path().join("big");
+        let expected: HashSet<_> = (0..10).map(|n| big.join(format!("c{n:02}"))).collect();
+        for child in &expected {
+            fs::create_dir_all(child).unwrap();
+        }
+        // Returns the children it came to, whether the walk was complete, and
+        // the folder it cut short.
+        let walk = |walker: DirectoryWalker| {
+            let mut stream = walker.stream().unwrap();
+            let seen: HashSet<_> = stream
+                .by_ref()
+                .map(|entry| entry.path)
+                .filter(|path| path.parent() == Some(big.as_path()))
+                .collect();
+            let gaps = stream.gaps_after_cancel(Duration::ZERO).unwrap();
+            let cut = gaps.long_listing().map(Path::to_path_buf);
+            (seen, gaps.is_finished(), cut)
+        };
+        let walker = || {
+            DirectoryWalker::new(test_config(tmp.path()), ProtectionRegistry::marker_only())
+                .with_dir_window(4)
+        };
+
+        // A daemon pass before it moved the window on; the whole listing
+        // starts at the top all the same.
+        let (seen, finished, cut) = walk(walker());
+        assert_eq!((seen.len(), finished, cut), (4, false, Some(big.clone())));
+        let (seen, finished, cut) = walk(walker().with_name_budget(6).with_whole_listings());
+        assert_eq!((&seen, finished, cut), (&expected, true, None));
+
+        // Past the name budget a walk that measures files gives the folder up.
+        // Without one it still takes a window of it, and says what it cut.
+        let (seen, finished, cut) = walk(walker().with_name_budget(6));
+        assert_eq!((seen.len(), finished, cut), (0, false, None));
+        let (seen, finished, cut) = walk(walker().with_name_budget(6).without_name_budget());
+        assert_eq!((seen.len(), finished, cut), (4, false, Some(big.clone())));
+
+        // `explain --why-not` wants one child, and that one as it is.
+        let inner = big.join("c09/inner");
+        fs::create_dir(&inner).unwrap();
+        let only_child = || {
+            DirectoryWalker::new(test_config(&big), ProtectionRegistry::marker_only())
+                .with_whole_listings()
+                .with_only_child(OsStr::new("c09"))
+                .walk()
+                .unwrap()
+                .into_iter()
+                .map(|entry| entry.path)
+                .collect::<HashSet<_>>()
+        };
+        assert_eq!(only_child(), HashSet::from([big.join("c09"), inner]));
+
+        // A marker protects the folder wherever the listing has it.
+        fs::write(big.join(".sbh-protect"), "").unwrap();
+        let (seen, _, _) = walk(walker().with_whole_listings());
+        assert!(seen.is_empty(), "{seen:?}");
+        assert_eq!(only_child(), HashSet::new());
     }
 
     #[cfg(unix)]

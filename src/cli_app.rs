@@ -2746,44 +2746,23 @@ fn walk_single_entry(
     protection: ProtectionRegistry,
     path: &Path,
 ) -> Result<Option<storage_ballast_helper::scanner::walker::WalkEntry>, CliError> {
-    let Some(parent) = path.parent() else {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
         return Err(CliError::User(
             "cannot explain the filesystem root; name a directory under a scan root".to_string(),
         ));
     };
     let selected_scanner_engine = SelectedScannerEngine::for_mode(config.scanner.engine);
-    // The walker scores entries below its roots, so it is rooted at the
-    // parent; every sibling directory is excluded so that only the target is
-    // walked. Explaining one directory in mac-studio's `$TMPDIR` walked all
-    // of it and did not finish in 170 s (bd-g3g3).
-    //
-    // Links stay out of the list: an exclusion covers what a link points at.
-    // One dangling link made the walker refuse the whole walk (rch leaves
-    // `<job>.rch-alias` links behind in `/data/tmp`), and a link to the
-    // target excluded the target itself.
-    let mut excluded_paths = config
-        .scanner
-        .excluded_paths
-        .iter()
-        .cloned()
-        .collect::<HashSet<_>>();
-    // Other disks beside the target are left out as such: an exclusion gets
-    // resolved, and a dead network disk would hang whoever does that.
     let platform = detect_platform().map_err(|e| CliError::Runtime(e.to_string()))?;
     let other_disks = other_disks_to_skip(
         platform.as_ref(),
         &[parent.to_path_buf()],
         config.scanner.cross_devices,
     );
-    if let Ok(siblings) = std::fs::read_dir(parent) {
-        excluded_paths.extend(
-            siblings
-                .flatten()
-                .filter(|sibling| sibling.file_type().is_ok_and(|kind| kind.is_dir()))
-                .map(|sibling| sibling.path())
-                .filter(|sibling| sibling != path && !other_disks.contains(sibling)),
-        );
-    }
+    // The walker scores entries below its roots, so it is rooted at the
+    // parent, and of what lies there it looks at the target alone. Explaining
+    // one directory in mac-studio's `$TMPDIR` walked all of it and did not
+    // finish in 170 s (bd-g3g3). Excluding every sibling instead resolved the
+    // path of each, over 110 s in ts2's `/build/tmp` (bd-cv0w).
     let walker = DirectoryWalker::new(
         WalkerConfig {
             root_paths: vec![parent.to_path_buf()],
@@ -2791,12 +2770,15 @@ fn walk_single_entry(
             follow_symlinks: config.scanner.follow_symlinks,
             cross_devices: config.scanner.cross_devices,
             parallelism: 1,
-            excluded_paths,
+            excluded_paths: config.scanner.excluded_paths.iter().cloned().collect(),
             opaque_pruning: selected_scanner_engine.opaque_pruning(),
         },
         protection,
     )
-    .with_other_disks(other_disks);
+    .with_other_disks(other_disks)
+    // The target can be anywhere in its parent's listing.
+    .with_whole_listings()
+    .with_only_child(name);
     let entries = walker
         .walk()
         .map_err(|e| CliError::Runtime(e.to_string()))?;
@@ -12977,7 +12959,9 @@ fn count_sacred_scan_overlaps(
         &walker_config.root_paths,
         walker_config.cross_devices,
     );
-    let walker = DirectoryWalker::new(walker_config, registry).with_other_disks(other_disks);
+    let walker = DirectoryWalker::new(walker_config, registry)
+        .with_other_disks(other_disks)
+        .with_whole_listings();
     let entries = walker
         .walk()
         .map_err(|e| CliError::Runtime(e.to_string()))?;
@@ -23173,7 +23157,7 @@ fn finish_emergency_report(
     receipts: &EmergencyReceipts,
     dir_count: usize,
     scan_elapsed: Duration,
-    scan_stop: Option<CleanupWalkStop>,
+    scan_stop: Option<&CleanupWalkStop>,
     unchecked: Option<&str>,
     goals: &[RecoveryGoal],
     interruption: Option<(&'static str, CliError)>,
@@ -23211,12 +23195,19 @@ fn finish_emergency_report(
     let scan_stop_reason = scan_stop.map(|stop| match stop {
         CleanupWalkStop::EntryLimit => "entry_limit",
         CleanupWalkStop::TimeBudget => "time_budget",
+        CleanupWalkStop::LongListing(_) => "long_listing",
     });
+    let long_listing = match scan_stop {
+        Some(CleanupWalkStop::LongListing(folder)) => Some(folder),
+        _ => None,
+    };
     match output_mode(cli) {
         OutputMode::Human => {
             print_clean_summary(&report);
             ballast.print_summary();
-            if let Some(reason) = scan_stop_reason {
+            if let Some(folder) = long_listing {
+                println!("  {}", long_listing_note(folder));
+            } else if let Some(reason) = scan_stop_reason {
                 println!(
                     "  Discovery stopped at {reason}; only fully inspected subtrees were eligible."
                 );
@@ -23274,6 +23265,7 @@ fn finish_emergency_report(
             payload["discovery_budget"] = json!({
                 "limit_reached": scan_stop.is_some(),
                 "stop_reason": scan_stop_reason,
+                "long_listing": long_listing,
             });
             payload["total_reclaimed_bytes_estimate"] =
                 json!(report.bytes_freed.saturating_add(ballast.bytes_freed));
@@ -23291,24 +23283,39 @@ fn finish_emergency_report(
     result
 }
 
+/// What `sbh emergency` left out of one huge folder, and how to go on.
+fn long_listing_note(folder: &Path) -> String {
+    format!(
+        "{} lists more than {} entries and the rest were not looked at; name folders in it to go on, or use sbh clean, which reads all of it",
+        folder.display(),
+        storage_ballast_helper::scanner::walker::MAX_ENTRIES_PER_DIR,
+    )
+}
+
 fn emergency_discovery_completion_result(
     result: Result<(), CliError>,
-    scan_stop: Option<CleanupWalkStop>,
+    scan_stop: Option<&CleanupWalkStop>,
     goals: &[RecoveryGoal],
 ) -> Result<(), CliError> {
-    if result.is_ok()
-        && scan_stop.is_some()
-        && (goals.is_empty()
-            || goals
-                .iter()
-                .any(|goal| goal.issue.is_some() || !goal.targets_met))
-    {
-        return Err(CliError::Partial(
+    let Some(stop) = scan_stop.filter(|_| {
+        result.is_ok()
+            && (goals.is_empty()
+                || goals
+                    .iter()
+                    .any(|goal| goal.issue.is_some() || !goal.targets_met))
+    }) else {
+        return result;
+    };
+    Err(CliError::Partial(match stop {
+        CleanupWalkStop::LongListing(folder) => format!(
+            "recovery is not verified, and {}",
+            long_listing_note(folder)
+        ),
+        CleanupWalkStop::EntryLimit | CleanupWalkStop::TimeBudget => {
             "emergency discovery reached its budget before recovery was verified; narrow PATH or increase --scan-budget-secs or --max-scan-entries to continue"
-                .into(),
-        ));
-    }
-    result
+                .into()
+        }
+    }))
 }
 
 fn emergency_ballast_completion_result(
@@ -23819,7 +23826,7 @@ fn run_emergency(cli: &Cli, args: &EmergencyArgs) -> Result<(), CliError> {
             &receipts,
             dir_count,
             scan_elapsed,
-            budget_stop,
+            budget_stop.as_ref(),
             unchecked.as_deref(),
             &goals,
             None,
@@ -23877,7 +23884,7 @@ fn run_emergency(cli: &Cli, args: &EmergencyArgs) -> Result<(), CliError> {
         &receipts,
         dir_count,
         scan_elapsed,
-        budget_stop,
+        budget_stop.as_ref(),
         unchecked.as_deref(),
         &goals,
         confirmation_error.map(|error| ("deletion confirmation", error)),
@@ -30574,13 +30581,19 @@ daemon_rss_hard_limit_bytes = 524288000 # raised once already
             targets_met: true,
             issue: None,
         };
-        for stop in [CleanupWalkStop::EntryLimit, CleanupWalkStop::TimeBudget] {
-            assert_eq!(
-                emergency_discovery_completion_result(Ok(()), Some(stop), &[])
-                    .unwrap_err()
-                    .exit_code(),
-                4,
-            );
+        for (stop, advice) in [
+            (CleanupWalkStop::EntryLimit, "--max-scan-entries"),
+            (CleanupWalkStop::TimeBudget, "--scan-budget-secs"),
+            // No limit to raise there: only a narrower path goes on (bd-cv0w).
+            (
+                CleanupWalkStop::LongListing(PathBuf::from("/huge")),
+                "/huge lists more than 65536 entries and the rest were not looked at",
+            ),
+        ] {
+            let stop = &stop;
+            let error = emergency_discovery_completion_result(Ok(()), Some(stop), &[]).unwrap_err();
+            assert_eq!(error.exit_code(), 4);
+            assert!(error.to_string().contains(advice), "{error}");
             assert!(
                 emergency_discovery_completion_result(
                     Ok(()),
